@@ -1,22 +1,17 @@
 import i18n from "@/i18n";
+import { Modal } from "antd";
 import { sourceReferenceListEdit } from "./production-reference-policy";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
 import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "@basketikun/canvas-agent/reference-contract";
-import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
 import { BackendApiError, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, prepareProductionTargets, type ProductionTarget } from "@/services/backend-api";
 
 type Input = Parameters<CanvasProductionEditing["reverseSyncPrompt"]>[0];
-type Handler = CanvasProductionEditing["reverseSyncPrompt"];
 type ContinuationBoundaryInput = Parameters<CanvasProductionEditing["setContinuationBoundary"]>[0];
 type ContinuationBoundariesInput = Parameters<CanvasProductionEditing["setContinuationBoundaries"]>[0];
-type ContinuationBoundaryHandler = (input: { boundaries: Array<{ targetId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>; requireNext?: boolean }) => Promise<{ sourceSaved: boolean }>;
-// Capability routing only: edits still use the production editor's existing persistent command journal.
-const editors = new Map<string, { token: symbol; handler: Handler }>();
-const boundaryEditors = new Map<string, { token: symbol; handler: ContinuationBoundaryHandler }>();
-const membershipEditors = new Map<string, { token: symbol; handler: ClipMembershipHandler }>();
-type ClipMembershipHandler = (input: { nodeId: string; segmentId: string; position: "before" | "after" } | { nodeId: string; segmentId: string; action: "delete" }) => Promise<{ sourceSaved: boolean; targetId?: string }>;
+
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value : [];
 const canonicalReferenceMedia = (ref?: Record<string, unknown>) => JSON.stringify([
     ref?.storageKey || ref?.url || "", ref?.sourceNodeId || "", ref?.assetId || "",
@@ -54,22 +49,6 @@ function removeKeyframeSubjectReferences(shot: Record<string, any>, removedFrame
         if (removedSubjects.has(subjectId) && !stillKeyframed.has(subjectId) && !attended.has(subjectId) && !speaking.has(subjectId)) return [];
         return [{ ...usage, pictureBindingIds }];
     });
-}
-
-export function registerProductionPromptEditor(projectId: string, handler: Handler) {
-    const token = Symbol(projectId);
-    editors.set(projectId, { token, handler });
-    return () => { if (editors.get(projectId)?.token === token) editors.delete(projectId); };
-}
-export function registerProductionClipMembershipEditor(projectId: string, handler: ClipMembershipHandler) {
-    const token = Symbol(projectId);
-    membershipEditors.set(projectId, { token, handler });
-    return () => { if (membershipEditors.get(projectId)?.token === token) membershipEditors.delete(projectId); };
-}
-export function registerProductionBoundaryEditor(projectId: string, handler: ContinuationBoundaryHandler) {
-    const token = Symbol(projectId);
-    boundaryEditors.set(projectId, { token, handler });
-    return () => { if (boundaryEditors.get(projectId)?.token === token) boundaryEditors.delete(projectId); };
 }
 
 export function sourceSegmentForCanvasClip(nodes: Array<{ id: string; metadata?: Record<string, any> }>, source: Record<string, any>, nodeId: string, segmentId: string) {
@@ -363,9 +342,14 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
         if (!clip || projection?.promptAssemblyVersion !== 2 || projection.artifactId !== input.artifactId
             || projection.sourceHash !== input.sourceHash || projection.promptHash !== input.basePromptHash) throw new Error("PROMPT_REVERSE_SYNC_BASELINE_MISMATCH");
-        const editor = editors.get(projectId);
-        if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY");
-        return editor.handler(input);
+        const targetId = String(projection.targetId || "");
+        if (!targetId) throw new Error("PROMPT_REVERSE_SYNC_BASELINE_MISMATCH");
+        const { owner, production, director } = await readFormalOwner(targetId);
+        const { project } = await fetchBackendProject(projectId);
+        const segmentId = sourceSegmentForCanvasClip(rows(project.nodes) as any, director.source as Record<string, any>, input.nodeId, input.segmentId);
+        await editEpisodeProduction(owner, production.revision, [{ type: "reverse_sync_director_prompt", segmentId, artifactId: input.artifactId,
+            sourceHash: input.sourceHash, basePromptHash: input.basePromptHash, prompt: input.prompt, canvasRevision: Number(project.revision) }], nanoid());
+        return { sourceSaved: true };
     }, getStoryboardTrack: async (input: { nodeId?: string }): Promise<CanvasStoryboardTracks> => {
         await flush();
         const response = await fetchCanvasStoryboardTracks(projectId, input?.nodeId);
@@ -530,22 +514,65 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         } catch { return result; }
     }, addClipAtBoundary: async (input: { nodeId: string; segmentId: string; position: "before" | "after" }) => {
         await flush();
-        const node = getNode(input.nodeId), segments = node?.metadata?.segments;
-        const clip = Array.isArray(segments) ? segments.find(item => item.id === input.segmentId) : undefined;
-        const projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
-        if (!clip || typeof projection?.targetId !== "string") throw new Error("CLIP_MEMBERSHIP_NOT_FORMAL: 当前 Clip 不是正式制作 Clip，请在 H3 工作台本地管理");
-        const editor = membershipEditors.get(projectId);
-        if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY: 制作台未连接，无法在 H3 端新增 Clip");
-        return editor.handler({ nodeId: input.nodeId, segmentId: input.segmentId, position: input.position });
+        const { project } = await fetchBackendProject(projectId);
+        const nodes = rows(project.nodes) as any;
+        const owner = await ownerForCanvas();
+        const { production } = await fetchEpisodeProduction(owner);
+        const director = production.draft.director;
+        if (!director || !isSubjectPromptAssembly(director.source)) throw new Error(i18n.t("director.workspace.unsupportedProductionFormat"));
+        const source = director.source as Record<string, any>;
+        const groupId = sourceSegmentForCanvasClip(nodes, source, input.nodeId, input.segmentId);
+        const clipSegments = rows(source.segments);
+        const index = clipSegments.findIndex(segment => String(segment.id || "") === String(groupId));
+        if (index < 0) throw new Error(`正式制作 Clip 不存在：${groupId}`);
+        const position = input.position;
+        const anchorGroup = position === "after" ? clipSegments[index] : clipSegments[index - 1];
+        if (!anchorGroup) throw new Error("该边界没有可插入新 Clip 的锚点，请在制作台调整 Clip 分组");
+        const anchorShotIds = new Set(rows(anchorGroup.shot_ids).map(String));
+        const anchorShot = rows(source.shots).filter(shot => anchorShotIds.has(String(shot.id))).slice(-1)[0];
+        if (!anchorShot) throw new Error("锚点 Clip 没有镜头，无法插入新 Clip");
+        const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1);
+        const clipId = `CLIP_${nanoid()}`;
+        const segment: Record<string, unknown> = {
+            ...(anchorGroup.mode_lock !== undefined ? { mode_lock: anchorGroup.mode_lock } : {}),
+            ...(anchorGroup.styleTemplateId !== undefined ? { styleTemplateId: anchorGroup.styleTemplateId } : {}),
+            mode: anchorGroup.mode || "Ref2VA", id: clipId,
+        };
+        const anchorCamera = anchorShot.camera && typeof anchorShot.camera === "object" ? anchorShot.camera as Record<string, any> : {};
+        const camera = { ...anchorCamera, framing: anchorCamera.framing || "MS",
+            editorial_reason: `由场次 H3 工作台在${position === "after" ? "该 Clip 之后" : "该 Clip 之前"}新增 Clip` };
+        const operation: ProductionOperation = { type: "edit_director_shot", action: "insert", segment, anchorShotId: String(anchorShot.id),
+            shot: { id: `SHOT_${nanoid()}`, title: `新 Clip 镜头 ${clipSegments.length + 1}`,
+                visual: anchorShot.visual ? `${String(anchorShot.visual).slice(0, 40)}（新 Clip 待制作台细化）` : "新 Clip 镜头待制作台细化",
+                camera, scene_id: anchorShot.scene_id, timeline_id: anchorShot.timeline_id,
+                duration_frames: Math.round(4 * fps), keyframes: [], utterance_refs: [], audio: {} } };
+        await editEpisodeProduction(owner, production.revision, [operation], nanoid());
+        return { sourceSaved: true, targetId: clipId };
     }, deleteClip: async (input: { nodeId: string; segmentId: string }) => {
         await flush();
-        const node = getNode(input.nodeId), segments = node?.metadata?.segments;
-        const clip = Array.isArray(segments) ? segments.find(item => item.id === input.segmentId) : undefined;
+        const { project } = await fetchBackendProject(projectId);
+        const nodes = rows(project.nodes) as any;
+        const node = nodes.find((item: Record<string, any>) => String(item.id) === input.nodeId) || (getNode(input.nodeId) as any);
+        const clipSegmentsOnNode = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
+        const clip = clipSegmentsOnNode.find((item: Record<string, any>) => item.id === input.segmentId);
         const projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
         if (!clip || typeof projection?.targetId !== "string") throw new Error("CLIP_MEMBERSHIP_NOT_FORMAL: 当前 Clip 不是正式制作 Clip，请直接删除 H3 轨内片段");
-        const editor = membershipEditors.get(projectId);
-        if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY: 制作台未连接，无法在 H3 端删除 Clip");
-        return editor.handler({ nodeId: input.nodeId, segmentId: input.segmentId, action: "delete" });
+        const owner = await ownerForCanvas();
+        const { production } = await fetchEpisodeProduction(owner);
+        const director = production.draft.director;
+        if (!director) throw new Error("CONTINUATION_BOUNDARY_SOURCE_UNAVAILABLE");
+        const groupId = sourceSegmentForCanvasClip(nodes, director.source as Record<string, any>, input.nodeId, input.segmentId);
+        const clipSegments = rows(director.source.segments);
+        const index = clipSegments.findIndex(segment => String(segment.id || "") === String(groupId));
+        if (index < 0) throw new Error(`正式制作 Clip 不存在：${groupId}`);
+        const confirmed = await new Promise<boolean>(resolve => Modal.confirm({
+            title: i18n.t("productionCanvas.deleteClipConfirm", { clip: `Clip ${index + 1}` }),
+            okText: i18n.t("productionCanvas.deleteClip"), okType: "danger", cancelText: i18n.t("common.cancel"),
+            onOk: () => resolve(true), onCancel: () => resolve(false),
+        }));
+        if (!confirmed) return { sourceSaved: false };
+        await editEpisodeProduction(owner, production.revision, [{ type: "delete_director_clip", segmentId: groupId, expectedCanvasRevision: Number(project.revision), confirmed: true }], nanoid());
+        return { sourceSaved: true, targetId: groupId };
     }, setContinuationBoundary: async (input: ContinuationBoundaryInput) => {
         return setContinuationBoundaries({ nodeId: input.nodeId, boundaries: [{ segmentId: input.segmentId, tailFrameContinuation: input.tailFrameContinuation, motionContextEnabled: input.motionContextEnabled, videoContinuation: input.videoContinuation }] }, true);
     }, setContinuationBoundaries: async (input: ContinuationBoundariesInput) => setContinuationBoundaries(input, false) };
@@ -561,13 +588,11 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             if (!clip || !targetId || typeof boundary.tailFrameContinuation !== "boolean" || typeof boundary.motionContextEnabled !== "boolean") throw new Error("CONTINUATION_BOUNDARY_PROJECTION_MISMATCH");
             return { targetId, tailFrameContinuation: boundary.tailFrameContinuation, motionContextEnabled: boundary.motionContextEnabled, videoContinuation: boundary.videoContinuation === true };
         });
-        const editor = boundaryEditors.get(projectId);
-        if (editor) return editor.handler({ boundaries, ...(requireNext ? { requireNext: true } : {}) });
         const context = (await fetchProductionCanvasContext(projectId)).context;
         const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
             : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
                 : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
-        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
+        if (!owner) throw new Error("PRODUCTION_OWNER_MISSING");
         const production = (await fetchEpisodeProduction(owner)).production;
         const director = production.draft.director;
         const sourceSegments = Array.isArray(director?.source.segments) ? director.source.segments as Array<Record<string, unknown>> : [];

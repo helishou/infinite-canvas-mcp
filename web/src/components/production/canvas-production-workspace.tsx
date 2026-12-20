@@ -232,8 +232,7 @@ export function ProductionDirectory({ filter = "", onLocate, onOpenDirector }: {
         if (kind === "scene") { useAgentStore.getState().closePanel(); }
         else if (edit || !nodeId || kind === "story") { useProductionWorkspaceStore.getState().setPanelTab("object"); useAgentStore.getState().openPanel(); }
     };
-    // 统一的命令入口：制作页注册了 commandRunner 就走它（带 pending 记账与远端刷新）；
-    // 画布页没有监听器，原来只 dispatch 窗口事件，点了完全没反应 —— 这里兜底直接打后端。
+    // 统一命令入口：画布目录与画布页都直接走 Backend 正式写接口。
     const runCommand = async (key: string, command: ProductionCommand) => {
         onLocate?.();
         const owner = context.owner;
@@ -244,19 +243,14 @@ export function ProductionDirectory({ filter = "", onLocate, onOpenDirector }: {
         setPendingAction(key);
         store.setCommandBusy(owner.id, true);
         try {
-            const runner = store.commandRunner;
-            if (runner) {
-                await runner(command);
-            } else {
-                const latest = await fetchEpisodeProduction(target);
-                const revision = Number(latest.production.revision);
-                const result = command.kind === "prepare"
-                    ? await prepareProductionTargets(target, revision, command.targets, nanoid())
-                    : command.kind === "arrange"
-                        ? await arrangeProductionScene(target, revision, command.sceneId, nanoid())
-                        : await editEpisodeProduction(target, revision, command.ops, nanoid());
-                useProductionWorkspaceStore.getState().setSnapshot(owner.id, result.production, useProductionWorkspaceStore.getState().readiness);
-            }
+            const latest = await fetchEpisodeProduction(target);
+            const revision = Number(latest.production.revision);
+            const result = command.kind === "prepare"
+                ? await prepareProductionTargets(target, revision, command.targets, nanoid())
+                : command.kind === "arrange"
+                    ? await arrangeProductionScene(target, revision, command.sceneId, nanoid())
+                    : await editEpisodeProduction(target, revision, command.ops, nanoid());
+            useProductionWorkspaceStore.getState().setSnapshot(owner.id, result.production, useProductionWorkspaceStore.getState().readiness);
             message.success(t("productionCanvas.commandDone", { defaultValue: "已完成" }));
         } catch (error) { message.error(String(error)); }
         finally {

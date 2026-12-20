@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
-import { buildDirectorClipStoryboardOperation, createProductionEditing, registerProductionBoundaryEditor, registerProductionPromptEditor, sourceSegmentForCanvasClip } from "./production-editing";
+import { buildDirectorClipStoryboardOperation, createProductionEditing, sourceSegmentForCanvasClip } from "./production-editing";
 import i18n from "@/i18n";
 import { BackendApiError } from "@/services/backend-api";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
@@ -58,18 +58,32 @@ test("storyboard replacement and clearing edit the workbench opening keyframe re
     assert.equal((source.shots[0].keyframes[0]).sourceNode.nodeId, "OLD");
 });
 
-test("SDK reverse synchronization awaits canvas persistence and receives an explicit editor receipt", async () => {
-    const order: string[] = [], current = node();
-    const remove = registerProductionPromptEditor("canvas", async request => { order.push("edit"); assert.deepEqual(request, input); return { sourceSaved: true }; });
-    try {
-        const service = createProductionEditing("canvas", () => current, async () => { order.push("flush"); });
-        assert.deepEqual(await service.reverseSyncPrompt(input), { sourceSaved: true });
-        assert.deepEqual(order, ["flush", "edit"]);
-    } finally { remove(); }
+const leaseResponse = () => Response.json({ lease: { active: true, owned: true, expiresAt: Date.now() + 600_000 } });
+
+test("canvas prompt reverse synchronization awaits persistence and posts the structured edit", async t => {
+    const order: string[] = [], writes: Array<{ path: string; body: any }> = [], current = node();
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.includes("/draft-sessions/")) return leaseResponse();
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [current] } });
+        if (path.endsWith("/drama/episodes/ep/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) { writes.push({ path, body: JSON.parse(String(init?.body)) }); return Response.json({ ok: true, production: {} }); }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => current, async () => { order.push("flush"); });
+    assert.deepEqual(await service.reverseSyncPrompt(input), { sourceSaved: true });
+    assert.deepEqual(order, ["flush"]);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].path, "/drama/episodes/ep/production/ops");
+    assert.deepEqual(writes[0].body.ops, [{ type: "reverse_sync_director_prompt", segmentId: "SOURCE_C4", artifactId: "ART",
+        sourceHash: "source", basePromptHash: "prompt", prompt: "A changed action.", canvasRevision: 3 }]);
 });
-test("missing editors and changed compiled identities fail visibly without a source write", async () => {
+
+test("changed compiled identities fail visibly without a source write", async () => {
     const current = node(), service = createProductionEditing("missing", () => current, async () => {});
-    await assert.rejects(service.reverseSyncPrompt(input), /PRODUCTION_EDITOR_NOT_READY/);
     await assert.rejects(service.reverseSyncPrompt({ ...input, basePromptHash: "stale" }), /PROMPT_REVERSE_SYNC_BASELINE_MISMATCH/);
 });
 
@@ -252,43 +266,59 @@ test("H3 owner edit translates only the exact old canvasEdit validator rejection
     }
 });
 
-test("H3 continuation settings reverse-sync through the production boundary editor", async () => {
-    const order: string[] = [], request = { boundaries: [{ targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false, videoContinuation: false }], requireNext: true };
-    const remove = registerProductionBoundaryEditor("canvas", async input => { order.push("edit"); assert.deepEqual(input, request); return { sourceSaved: true }; });
-    try {
-        const service = createProductionEditing("canvas", () => node(), async () => { order.push("flush"); });
-        assert.deepEqual(await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: true, motionContextEnabled: false }), { sourceSaved: true });
-        assert.deepEqual(order, ["flush", "edit"]);
-        // videoContinuation 必须穿透到编辑器（2026-11-08 修复：此前漏传导致开关永远弹回关闭）。
-        const captured: Array<Record<string, unknown>> = [];
-        const removeCapture = registerProductionBoundaryEditor("canvas", async input => { captured.push(...input.boundaries as Array<Record<string, unknown>>); return { sourceSaved: true }; });
-        try {
-            await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: true });
-            assert.equal(captured[0].videoContinuation, true);
-        } finally { removeCapture(); }
-        await assert.rejects(service.setContinuationBoundary({ nodeId: "H3", segmentId: "missing", tailFrameContinuation: true, motionContextEnabled: false }), /CONTINUATION_BOUNDARY_PROJECTION_MISMATCH/);
-    } finally { remove(); }
+test("H3 continuation settings write formal boundary operations directly", async t => {
+    const order: string[] = [], writes: any[] = [], current = node();
+    const productionDirector = { source: { segments: [{ id: "SOURCE_C4", shot_ids: ["s1"] }, { id: "SOURCE_C5", shot_ids: ["s2"] }], shots: [] }, boundaries: [] };
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.includes("/draft-sessions/")) return leaseResponse();
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/drama/episodes/ep/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: productionDirector } } });
+        if (path.endsWith("/ops")) { writes.push(JSON.parse(String(init?.body))); return Response.json({ ok: true, production: {} }); }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => current, async () => { order.push("flush"); });
+    assert.deepEqual(await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: true, motionContextEnabled: false }), { sourceSaved: true });
+    assert.deepEqual(order, ["flush"]);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].ops, [{ type: "set_director_boundary", boundary: {
+        from: "SOURCE_C4", to: "SOURCE_C5", tailFrame: true, motionContext: false, videoContinuation: false, reason: "由 H3 Clip 设置保存续段衔接",
+    } }]);
+    // videoContinuation 必须穿透到边界操作（2026-11-08 修复：此前漏传导致开关永远弹回关闭）。
+    await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: true });
+    assert.equal(writes[1].ops[0].boundary.videoContinuation, true);
+    await assert.rejects(service.setContinuationBoundary({ nodeId: "H3", segmentId: "missing", tailFrameContinuation: true, motionContextEnabled: false }), /CONTINUATION_BOUNDARY_PROJECTION_MISMATCH/);
 });
 
-test("global H3 continuation settings resolve every formal Clip and submit one boundary batch", async () => {
-    const order: string[] = [], current = node();
+test("global H3 continuation settings resolve every formal Clip and submit one boundary batch", async t => {
+    const order: string[] = [], writes: any[] = [], current = node();
     current.metadata!.segments!.push({ id: "canvas-clip-next", productionClipProjection: { targetId: "SOURCE_C5" } });
-    const request = { boundaries: [
-        { targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false, videoContinuation: false },
-        { targetId: "SOURCE_C5", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: false },
-    ] };
-    const remove = registerProductionBoundaryEditor("canvas", async input => { order.push("edit"); assert.deepEqual(input, request); return { sourceSaved: true }; });
-    try {
-        const service = createProductionEditing("canvas", () => current, async () => { order.push("flush"); });
-        assert.deepEqual(await service.setContinuationBoundaries({ nodeId: "H3", boundaries: [
-            { segmentId: "canvas-clip", tailFrameContinuation: true, motionContextEnabled: false },
-            { segmentId: "canvas-clip-next", tailFrameContinuation: false, motionContextEnabled: false },
-        ] }), { sourceSaved: true });
-        assert.deepEqual(order, ["flush", "edit"]);
-        await assert.rejects(service.setContinuationBoundaries({ nodeId: "H3", boundaries: [
-            { segmentId: "missing", tailFrameContinuation: true, motionContextEnabled: false },
-        ] }), /CONTINUATION_BOUNDARY_PROJECTION_MISMATCH/);
-    } finally { remove(); }
+    const productionDirector = { source: { segments: [{ id: "SOURCE_C4", shot_ids: ["s1"] }, { id: "SOURCE_C5", shot_ids: ["s2"] }], shots: [] }, boundaries: [] };
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.includes("/draft-sessions/")) return leaseResponse();
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/drama/episodes/ep/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: productionDirector } } });
+        if (path.endsWith("/ops")) { writes.push(JSON.parse(String(init?.body))); return Response.json({ ok: true, production: {} }); }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => current, async () => { order.push("flush"); });
+    assert.deepEqual(await service.setContinuationBoundaries({ nodeId: "H3", boundaries: [
+        { segmentId: "canvas-clip", tailFrameContinuation: true, motionContextEnabled: false },
+        { segmentId: "canvas-clip-next", tailFrameContinuation: false, motionContextEnabled: false },
+    ] }), { sourceSaved: true });
+    assert.deepEqual(order, ["flush"]);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].ops, [{ type: "set_director_boundary", boundary: {
+        from: "SOURCE_C4", to: "SOURCE_C5", tailFrame: true, motionContext: false, videoContinuation: false, reason: "由 H3 Clip 设置保存续段衔接",
+    } }]);
+    await assert.rejects(service.setContinuationBoundaries({ nodeId: "H3", boundaries: [
+        { segmentId: "missing", tailFrameContinuation: true, motionContextEnabled: false },
+    ] }), /CONTINUATION_BOUNDARY_PROJECTION_MISMATCH/);
 });
 
 test("H3 storyboard reordering, timing, new slots, and adopted images compile into formal Shot edits", () => {
@@ -392,13 +422,6 @@ test("a production Clip keeps its final Shot and accepts any image bound to its 
     assert.deepEqual(operation.keyframeBindings, [{ shotId: "s1", assetId: "storyboard:unadopted", bindingId: "unadopted", nodeId: "IMAGE_NODE", containerNodeId: "H3", storageKey: "image:unknown" }]);
 });
 
-test("an old editor cleanup cannot unregister a newer owner binding", async () => {
-    const older = registerProductionPromptEditor("replacement", async () => ({ sourceSaved: false }));
-    const newer = registerProductionPromptEditor("replacement", async () => ({ sourceSaved: true }));
-    older();
-    try { assert.equal((await createProductionEditing("replacement", () => node(), async () => {}).reverseSyncPrompt(input)).sourceSaved, true); }
-    finally { newer(); }
-});
 test("canvas node and physical Clip identity resolve to the authoritative source Segment ID", () => {
     const source = { segments: [{ id: "SOURCE_C4", shot_ids: ["S1"] }] };
     const node = { id: "H3", metadata: { segments: [{ id: "canvas-clip", productionClipProjection: { targetId: "SOURCE_C4" } }] } };

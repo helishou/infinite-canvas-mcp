@@ -6,7 +6,7 @@ import { productionObjectForNode, productionObjectPath, productionObjectState, t
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useMediaPreviewStore } from "@/stores/use-media-preview-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
-import { productionSegments } from "@/lib/production-source";
+import { productionSegmentRuntimeMatches, productionSegments, segmentShotIds } from "@/lib/production-source";
 import { viewportForCanvasNodes } from "@/lib/canvas/canvas-navigation";
 import { createCanvasGraphIndexSelector } from "@/lib/canvas/canvas-graph-index";
 import { Suspense, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -21,7 +21,7 @@ import { resolveComfyImageSize } from "@/services/api/comfyui";
 import { uploadImage, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
 import { canvasImageCopyTarget, copyCanvasImageContent } from "@/lib/canvas/canvas-image-copy";
 import { getMediaBlob } from "@/services/file-storage";
-import { isBackendAvailabilityError, backendMediaUrl, createBackendProject, fetchProductionCanvasContext, request, resolveComfyMediaUrl, syncBackendCanvasCharacterAssets } from "@/services/backend-api";
+import { isBackendAvailabilityError, backendMediaUrl, createBackendProject, fetchProductionCanvasContext, request, resolveComfyMediaUrl, startCanvasGeneration, syncBackendCanvasCharacterAssets } from "@/services/backend-api";
 import { runCanvasImageTask } from "@/services/api/canvas-image";
 import { runCanvasVideoTask } from "@/services/api/canvas-video";
 import { translateText } from "@/services/api/translation";
@@ -1452,23 +1452,56 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             useAgentStore.getState().openPanel();
         } },
     ] : [];
-    // 统一的 node-action 派发：只有制作页在监听这个事件，画布独立打开时改为提示 + 跳转，避免按钮空转。
-    const dispatchProductionNodeAction = (detail: Record<string, unknown>) => {
-        if (!useProductionWorkspaceStore.getState().commandRunner) {
-            void message.info({ content: t("productionCanvas.actionNeedsProduction", { defaultValue: "这个操作在制作页执行，已切换到该对象" }), duration: 2.5 });
-            return false;
-        }
-        window.dispatchEvent(new CustomEvent("production-node-action", { detail }));
-        return true;
-    };
+    // 画布节点工具栏直接执行生成/来源操作，不再经由旧制作台事件桥。
     const nodeAction = (action: "source" | "generate" | "video") => {
         if (!toolbarObject) return;
         useProductionWorkspaceStore.getState().setSelectedObject(toolbarObject);
-        // production-node-action 只有制作页在听；画布独立打开时没有任何监听器，
-        // 点了会完全没反应。这里改成把人送到制作页对应对象，别让按钮空转。
-        if (!dispatchProductionNodeAction({ owner: toolbarObject.owner, object: toolbarObject, action })) {
-            navigate(productionObjectPath(toolbarObject));
-        }
+        const object = toolbarObject;
+        const canvasId = object.canvasId || projectId;
+        const production = productionRecord;
+        void (async () => {
+            try {
+                const director = production?.draft.director;
+                if (!director || !object.nodeId || canvasId !== projectId) throw new Error(t("productionCanvas.targetUnavailable"));
+                const assetId = object.targetKind === "shot" ? director.shotInputs[object.targetId || ""]?.keyframeAssetId : object.targetId;
+                if (action === "source") {
+                    const artifact = director.artifacts.find(item => item.targetId === (object.targetKind === "segment" ? object.targetId : assetId));
+                    modal.info({ title: `${object.title} · ${t("productionCanvas.objectSource")}`, width: 720, content: <div className="space-y-3"><p>{t("productionCanvas.sourceVersion", { version: production.publishedVersion || "—" })}</p><p className="break-all text-xs text-muted-foreground">{t("productionCanvas.sourceNode")}: {object.nodeId}{object.segmentId && ` · ${object.segmentId}`}</p>{artifact && <details><summary className="cursor-pointer">{t("director.workspace.completePrompts")}</summary><p className="mt-3 text-xs text-muted-foreground">{t("productionCanvas.sourceDraftHint")}</p><pre className="mt-3 max-h-[45dvh] overflow-auto whitespace-pre-wrap break-words text-sm">{artifact.prompt}</pre></details>}</div> });
+                    return;
+                }
+                if (action === "video" && object.targetKind === "shot") {
+                    const groups = productionSegments(production).filter(segment => segmentShotIds(segment).includes(String(object.targetId || "")));
+                    if (groups.length !== 1) {
+                        navigate(productionObjectPath({ ...object, workspace: "production" }));
+                        void message.info(t("productionCanvas.chooseClip"));
+                        return;
+                    }
+                    const sourceSegment = groups[0];
+                    const matches = productionSegmentRuntimeMatches(nodesRef.current, String(sourceSegment.id), object.owner);
+                    const runtime = matches.length === 1 ? matches[0] : undefined;
+                    if (!runtime) throw new Error(t("productionCanvas.targetUnavailable"));
+                    navigate(productionObjectPath({ ...object, workspace: "production", targetKind: "segment", targetId: String(sourceSegment.id), nodeId: runtime.node.id, segmentId: String(runtime.segment.id) }));
+                    await startCanvasGeneration({ mode: "video", operation: "h3-run", projectId: canvasId, nodeId: runtime.node.id, segmentId: String(runtime.segment.id) });
+                    return;
+                }
+                if (object.targetKind === "segment") {
+                    if (!object.segmentId) throw new Error(t("productionCanvas.targetUnavailable"));
+                    await startCanvasGeneration({ mode: "video", operation: "h3-run", projectId: canvasId, nodeId: object.nodeId, segmentId: object.segmentId });
+                    return;
+                }
+                const cards = director.source.asset_cards;
+                const savedCard = assetId && Array.isArray(cards) ? cards.find((card: Record<string, unknown>) => String(card.asset_id || card.id || "") === assetId) : undefined;
+                const prompt = typeof savedCard?.prompt === "string" ? savedCard.prompt.trim() : "";
+                if (!prompt) {
+                    navigate(productionObjectPath(object));
+                    void message.info(t("productionCanvas.saveAssetPromptFirst"));
+                    return;
+                }
+                await startCanvasGeneration({ mode: "image", projectId: canvasId, nodeId: object.nodeId, prompt });
+            } catch (error) {
+                void message.error(error instanceof Error ? error.message : String(error));
+            }
+        })();
     };
     const productionPrimaryActions = toolbarObject ? [
         { ...productionToolbarItems[0], title: t(toolbarSharedSource ? "productionCanvas.source" : "productionCanvas.editObject"), label: t(toolbarSharedSource ? "productionCanvas.source" : "productionCanvas.editObject"), onClick: toolbarSharedSource ? () => { navigate(`/canvas/${encodeURIComponent(toolbarSharedSource.sourceProjectId)}?workspace=assets&edit=1&nodeId=${encodeURIComponent(toolbarSharedSource.sourceNodeId)}&target=asset%3A${encodeURIComponent(toolbarSharedSource.assetId)}`); useProductionWorkspaceStore.getState().setPanelTab("object"); useAgentStore.getState().openPanel(); } : productionToolbarItems[0].onClick },
