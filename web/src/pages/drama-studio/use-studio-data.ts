@@ -1177,7 +1177,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const clipsBusy = (clipMediaQuery.data?.clips || []).some((clip) => BUSY.has(String(clip.status || "").toLowerCase()))
             || (clipTaskIndex?.runningChildren.length || 0) > 0
             || (clipTaskIndex?.queuedChildren.length || 0) > 0
-            || (clipTaskIndex?.runningParentIds.length || 0) > 0;
+            || (clipTaskIndex?.activeParents.length || 0) > 0;
         const assetsBusy = (assetsQuery.data || []).some((raw) => {
             const item = (raw || {}) as Record<string, unknown>;
             const data = (item.data && typeof item.data === "object" ? item.data : {}) as Record<string, unknown>;

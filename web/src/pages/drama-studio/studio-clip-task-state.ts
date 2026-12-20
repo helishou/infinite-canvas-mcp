@@ -30,6 +30,7 @@ export type ClipTaskEntry = {
     segmentId: string;
     parentTaskId?: string;
     updatedAt: string;
+    createdAt?: string;
 };
 
 export type ClipTaskIndex = {
@@ -38,7 +39,7 @@ export type ClipTaskIndex = {
     latestWithoutNode: Map<string, ClipTaskEntry>;
     runningChildren: ClipTaskEntry[];
     queuedChildren: ClipTaskEntry[];
-    runningParentIds: string[];
+    activeParents: Array<{ taskId: string; status: "queued" | "running"; createdAt?: string }>;
 };
 
 const ACTIVE_CHILD = new Set(["queued", "running", "awaiting_confirmation"]);
@@ -47,17 +48,19 @@ function taskTime(task: CanvasTaskLite): string {
     return String(task.updatedAt || task.createdAt || "");
 }
 
-/** 父任务 canvas-h3-run 本身不绑单段语义（只做 running 计数兜底），不进逐段最新态。 */
+/** 父任务 canvas-h3-run 本身不绑单段语义（仅在没有在途子任务时显示等待），不进逐段最新态。 */
 export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIndex {
     const latestByLocation = new Map<string, ClipTaskEntry>();
     const latestWithoutNode = new Map<string, ClipTaskEntry>();
     const runningChildren: ClipTaskEntry[] = [];
     const queuedChildren: ClipTaskEntry[] = [];
-    const runningParentIds: string[] = [];
+    const activeParents: ClipTaskIndex["activeParents"] = [];
     for (const task of tasks) {
         const status = String(task.status || "").toLowerCase();
         if (String(task.kind || "") === "canvas-h3-run") {
-            if (status === "running" || status === "queued") runningParentIds.push(String(task.id));
+            if (status === "running" || status === "queued") {
+                activeParents.push({ taskId: String(task.id), status, createdAt: task.createdAt });
+            }
             continue;
         }
         // Other job types can carry the same segmentId (e.g. prompt writing).
@@ -71,6 +74,7 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
             segmentId,
             parentTaskId: task.parentTaskId ? String(task.parentTaskId) : undefined,
             updatedAt: taskTime(task),
+            createdAt: task.createdAt,
         };
         const nodeId = String(task.nodeId || "").trim();
         const index = nodeId ? latestByLocation : latestWithoutNode;
@@ -84,7 +88,7 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
         if (status === "running" || status === "awaiting_confirmation") runningChildren.push(entry);
         else if (status === "queued" || status === "pending") queuedChildren.push(entry);
     }
-    return { latestByLocation, latestWithoutNode, runningChildren, queuedChildren, runningParentIds };
+    return { latestByLocation, latestWithoutNode, runningChildren, queuedChildren, activeParents };
 }
 
 export function findLatestClipTask(index: ClipTaskIndex | null, nodeId: string | undefined, segmentId: string, unique: boolean) {
@@ -123,31 +127,45 @@ export function resolveEffectiveClipStatus(input: {
     return clipStatus;
 }
 
-/** 底部栏计数：pipeline jobCounts 为主源，canvas 活动子任务补差（按 runtimeTaskId 去重），永不读不到就报 0。 */
-export function deriveStudioBottomCounts(input: {
-    pipelineRunning?: number;
-    pipelineQueued?: number;
-    pipelineSucceeded?: number;
-    /** pipeline 侧已计入的 running 运行时任务 id（segmentJobs[].runtimeTaskId 等）。 */
-    pipelineRunningTaskIds?: Iterable<string>;
-    pipelineQueuedTaskIds?: Iterable<string>;
-    canvasRunningChildIds?: Iterable<string>;
-    canvasQueuedChildIds?: Iterable<string>;
-    canvasRunningParentCount?: number;
-}): { running: number; queued: number; succeeded: number } {
-    const countedRunning = new Set([...(input.pipelineRunningTaskIds || [])].map(String).filter(Boolean));
-    const countedQueued = new Set([...(input.pipelineQueuedTaskIds || [])].map(String).filter(Boolean));
-    let running = Number(input.pipelineRunning || 0);
-    for (const id of input.canvasRunningChildIds || []) {
-        if (id && !countedRunning.has(String(id))) running += 1;
+type QueueReceipt = { runtimeTaskId?: unknown };
+export type CanvasQueueEntry = {
+    taskId: string;
+    status: "queued" | "running";
+    segmentId?: string;
+    kind: "video" | "parent";
+    createdAt?: string;
+    waitReason?: string;
+};
+
+/** Both the counter and queue render this same set of otherwise unlisted exact receipts. */
+export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
+    pipelineJobs: readonly QueueReceipt[]): CanvasQueueEntry[] {
+    if (!index) return [];
+    const represented = new Set(pipelineJobs.map(job => String(job.runtimeTaskId || "")).filter(Boolean));
+    const children = [...index.runningChildren, ...index.queuedChildren];
+    const parentsWithActiveChild = new Set(children.map(child => child.parentTaskId));
+    const rows: CanvasQueueEntry[] = [];
+    for (const child of children) {
+        if (!child.taskId || represented.has(child.taskId)) continue;
+        represented.add(child.taskId);
+        const queued = child.status !== "running";
+        rows.push({
+            taskId: child.taskId, kind: "video", segmentId: child.segmentId, createdAt: child.createdAt,
+            status: queued ? "queued" : "running",
+            waitReason: child.status === "awaiting_confirmation" ? "等待执行器确认原请求结果"
+                : queued ? "视频尚未开始执行" : undefined,
+        });
     }
-    // 父任务在跑但子任务尚未创建/刚终态交接的间隙：至少计 1（父任务本身）。
-    if (running === 0 && Number(input.canvasRunningParentCount || 0) > 0) running = 1;
-    let queued = Number(input.pipelineQueued || 0);
-    for (const id of input.canvasQueuedChildIds || []) {
-        if (id && !countedQueued.has(String(id))) queued += 1;
+    for (const parent of index.activeParents) {
+        if (!parent.taskId || represented.has(parent.taskId)
+            || parentsWithActiveChild.has(parent.taskId)) continue;
+        represented.add(parent.taskId);
+        rows.push({
+            ...parent, kind: "parent", status: "queued",
+            waitReason: parent.status === "queued" ? "H3 批次等待派发" : "尚无在途段视频，等待派发或结果回写",
+        });
     }
-    return { running, queued, succeeded: Number(input.pipelineSucceeded || 0) };
+    return rows;
 }
 
 /** 状态 pill 颜色只由 tone 决定：同 tone 同色（busy=蓝，blocked/stale=黄，禁止同文案两种颜色）。 */

@@ -4,7 +4,7 @@ import {
     buildClipTaskIndex,
     findLatestClipTask,
     resolveEffectiveClipStatus,
-    deriveStudioBottomCounts,
+    supplementalCanvasQueue,
     segmentPillToneClass,
 } from "./studio-clip-task-state.js";
 
@@ -38,7 +38,7 @@ test("父任务不进逐段表，running 子任务单独可数", () => {
     ]);
     assert.equal(findLatestClipTask(idx, "node-a", "clip-a", true)?.taskId, "child-run");
     assert.equal(findLatestClipTask(idx, "node-a", "clip-b", true)?.taskId, "child-good");
-    assert.deepEqual(idx.runningParentIds, ["parent"]);
+    assert.deepEqual(idx.activeParents.map(parent => parent.taskId), ["parent"]);
     assert.equal(idx.runningChildren.length, 2);
 });
 
@@ -68,14 +68,24 @@ test("同一段较新的提示词和图片任务不遮盖已完成视频，也�
     assert.deepEqual(idx.queuedChildren, []);
 });
 
-test("底部计数：pipeline=0 但 canvas 有 running 子任务 → 非 0；父任务兜底至少 1", () => {
-    const a = deriveStudioBottomCounts({ pipelineRunning: 0, canvasRunningChildIds: ["h3-x"], canvasRunningParentCount: 1 });
-    assert.equal(a.running, 1);
-    const b = deriveStudioBottomCounts({ pipelineRunning: 0, canvasRunningParentCount: 1 });
-    assert.equal(b.running, 1);
-    // pipeline 已计入同一 runtimeTaskId 时不双计
-    const c = deriveStudioBottomCounts({ pipelineRunning: 1, pipelineRunningTaskIds: ["h3-x"], canvasRunningChildIds: ["h3-x"], canvasRunningParentCount: 1 });
-    assert.equal(c.running, 1);
+test("补充队列显示确切 H3 视频回执，去重并把派发和确认与执行区分", () => {
+    const idx = buildClipTaskIndex([
+        { id: "with-child", kind: "canvas-h3-run", status: "running" },
+        { id: "waiting-parent", kind: "canvas-h3-run", status: "running" },
+        { id: "running", kind: "canvas-video", segmentId: "a", status: "running", parentTaskId: "with-child", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "confirmation", kind: "canvas-video", segmentId: "b", status: "awaiting_confirmation" },
+        { id: "queued", kind: "canvas-video", segmentId: "c", status: "queued" },
+        { id: "done", kind: "canvas-video", segmentId: "d", status: "succeeded" },
+        { id: "prompt", kind: "canvas-text", segmentId: "a", status: "running" },
+    ]);
+    const rows = supplementalCanvasQueue(idx, []);
+    assert.deepEqual(rows.map(row => [row.taskId, row.status]), [
+        ["running", "running"], ["confirmation", "queued"], ["queued", "queued"], ["waiting-parent", "queued"],
+    ]);
+    assert.equal(rows[0].createdAt, "2026-01-01T00:00:00Z");
+    assert.match(rows[1].waitReason || "", /确认原请求/);
+    assert.deepEqual(supplementalCanvasQueue(idx, [{ runtimeTaskId: "running" }, { runtimeTaskId: "waiting-parent" }])
+        .map(row => row.taskId), ["confirmation", "queued"]);
 });
 
 test("pill 同 tone 同色：busy 蓝、blocked/stale 黄", () => {

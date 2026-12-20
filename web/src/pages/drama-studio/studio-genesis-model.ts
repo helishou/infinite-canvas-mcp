@@ -1,5 +1,5 @@
 import type { DramaPipelineStatus } from "@/services/backend-api";
-import { deriveStudioBottomCounts, type ClipTaskIndex } from "./studio-clip-task-state";
+import { supplementalCanvasQueue, type ClipTaskIndex } from "./studio-clip-task-state";
 
 export type GenesisChapterTruth = { count: number; wordCount?: number };
 
@@ -39,22 +39,23 @@ export function formatGenesisCount(value: number): string {
     return Math.floor(value).toLocaleString("zh-CN");
 }
 
+export function studioCanvasQueue(pipeline: DramaPipelineStatus | null, clips?: ClipTaskIndex | null) {
+    const jobs = [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])];
+    return supplementalCanvasQueue(clips, jobs.filter(job => job.status === "running" || job.status === "queued"));
+}
+
 // 与页脚共用同一口径：正式作业 + 尚未计入的画布任务。旧后端没有 jobCounts 时才从作业明细计数。
 export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips?: ClipTaskIndex | null) {
-    if (!pipeline?.ok || (!pipeline.jobCounts && !pipeline.jobs && !pipeline.segmentJobs)) return null;
-    const jobs = [...(pipeline.jobs || []), ...(pipeline.segmentJobs || [])];
+    const additional = studioCanvasQueue(pipeline, clips);
+    if (!additional.length && (!pipeline?.ok || (!pipeline.jobCounts && !pipeline.jobs && !pipeline.segmentJobs))) return null;
+    const jobs = [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])];
     const running = jobs.filter(job => job.status === "running");
     const queued = jobs.filter(job => job.status === "queued");
-    return deriveStudioBottomCounts({
-        pipelineRunning: pipeline.jobCounts?.running ?? running.length,
-        pipelineQueued: pipeline.jobCounts?.queued ?? queued.length,
-        pipelineSucceeded: pipeline.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length,
-        pipelineRunningTaskIds: running.map(job => String(job.runtimeTaskId || "")),
-        pipelineQueuedTaskIds: queued.map(job => String(job.runtimeTaskId || "")),
-        canvasRunningChildIds: clips?.runningChildren.map(entry => entry.taskId),
-        canvasQueuedChildIds: clips?.queuedChildren.map(entry => entry.taskId),
-        canvasRunningParentCount: clips?.runningParentIds.length,
-    });
+    return {
+        running: (pipeline?.jobCounts?.running ?? running.length) + additional.filter(job => job.status === "running").length,
+        queued: (pipeline?.jobCounts?.queued ?? queued.length) + additional.filter(job => job.status === "queued").length,
+        succeeded: pipeline?.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length,
+    };
 }
 
 function stageState(job: Record<string, unknown> | undefined, paused: boolean): StepState {
@@ -126,7 +127,7 @@ export function deriveStudioProgress(input: {
             String(failed.job?.error || "作业未完成，请查看失败详情。")),
         failedJobId: typeof failed.job?.id === "string" ? failed.job.id : undefined,
     };
-    if (pipeline.jobCounts?.failed || pipeline.jobs?.some(row => row.status === "failed")) {
+    if (pipeline?.jobCounts?.failed || pipeline.jobs?.some(row => row.status === "failed")) {
         return show("failed", "有作业失败", "有作业失败", "请在“待处理”中查看失败详情和重试选项。");
     }
     const cancelled = phases.find(p => p.status === "cancelled");

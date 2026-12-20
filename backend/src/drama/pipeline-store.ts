@@ -331,6 +331,21 @@ export class PipelineStore {
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */
     appendAttemptRecord(id: string, entry: Record<string, unknown>): void { this.appendAttempt(id, entry); }
 
+    /** Update only the still-pending prompt owned by this exact canvas receipt. */
+    settleDirectPromptFailure(job: JobRow, receipt: { id?: string; projectId?: string; segmentId?: string }, error: string): boolean {
+        // Old receipts may have no location. They can close the queue row,
+        // but are never enough evidence to change the current prompt state.
+        if (!receipt.id || !receipt.projectId || !receipt.segmentId) return true;
+        const payload = this.jobPayload(job);
+        if (receipt.segmentId !== payload.segmentId || !this.db.prepare(
+            "SELECT 1 FROM drama_episodes WHERE id=? AND drama_id=? AND canvas_id=?"
+        ).get(job.episode_id, job.drama_id, receipt.projectId)) return false;
+        this.db.prepare(`UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=?
+            WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')`)
+            .run(error, new Date().toISOString(), job.episode_id, receipt.segmentId, receipt.id);
+        return true;
+    }
+
     /** 回填 queued 作业的运行任务号（直写对账：任务仍在跑时补齐，供 updateTask 同步命中）。 */
     backfillTaskId(id: string, taskId: string): void {
         this.db.prepare("UPDATE drama_pipeline_jobs SET task_id=?, updated_at=? WHERE id=? AND status='queued'").run(taskId, new Date().toISOString(), id);
@@ -557,8 +572,14 @@ export class PipelineStore {
 
     parkedReceiptDramaIds(): string[] {
         const rows = this.db.prepare(`SELECT DISTINCT j.drama_id FROM drama_pipeline_jobs j
-            INNER JOIN drama_pipelines p ON p.drama_id=j.drama_id
-            WHERE p.status<>'running' AND j.status='running' AND COALESCE(j.task_id,'')<>''`)
+            LEFT JOIN drama_pipelines p ON p.drama_id=j.drama_id
+            WHERE COALESCE(p.status, 'draft')<>'running' AND (
+                (p.drama_id IS NOT NULL AND j.status='running' AND COALESCE(j.task_id,'')<>'')
+                OR (j.status IN ('queued','running') AND j.kind='segment_prompt' AND CASE WHEN json_valid(j.payload_json) THEN
+                    json_extract(j.payload_json, '$.directWrite')=1 AND
+                    (COALESCE(j.task_id,'')<>'' OR COALESCE(json_extract(j.payload_json, '$.recoveryTaskId'),'')<>'')
+                    ELSE 0 END)
+            )`)
             .all() as { drama_id: string }[];
         return rows.map(row => row.drama_id);
     }

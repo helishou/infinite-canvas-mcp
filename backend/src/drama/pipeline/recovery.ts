@@ -7,7 +7,7 @@ import { MAX_ATTEMPTS } from "./stages.js";
 import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 
 type Payload = Record<string, unknown>;
-type Task = { id?: string; kind?: string; status: string; clipEvents?: unknown; error?: unknown; result?: unknown; result_json?: unknown };
+type Task = { id?: string; kind?: string; status: string; projectId?: string; segmentId?: string; clipEvents?: unknown; input?: Record<string, unknown>; error?: unknown; result?: unknown; result_json?: unknown };
 type Observation =
     | { state: "succeeded" | "failed" | "active"; task: Task }
     | { state: "missing"; authoritative: boolean }
@@ -21,7 +21,7 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt">;
+        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "settleDirectPromptFailure">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     // null means the exact ID is absent from the authoritative local ledger;
@@ -151,8 +151,8 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
     for (const job of store.listJobs(dramaId, ["queued", "running"])) {
         const payload = store.jobPayload(job);
         const direct = Boolean(payload.directWrite);
-        if (parkedOnly && (direct || !job.task_id || job.status !== "running")) continue;
-        if (direct ? job.status !== "queued" || job.kind !== "segment_prompt" : job.status !== "running") continue;
+        if (parkedOnly && !direct && (!job.task_id || job.status !== "running")) continue;
+        if (direct ? job.kind !== "segment_prompt" : job.status !== "running") continue;
         if (!matchesEpisode(job, payload) || ports.locallyRunning(job.id)) continue;
         // ensureSegmentPromptJobRow can reuse a scheduler row without replacing its old
         // recoveryTaskId. Only a missing live binding permits that historical fallback.
@@ -161,6 +161,13 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
         const taskId = String(job.task_id || pendingTaskId || (direct ? payload.recoveryTaskId : "") || "");
         if (!taskId && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
         const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
+        // When parked, a direct writer still belongs to the canvas task
+        // center. Reconcile only its exact terminal receipt; do not claim it.
+        if (direct && (parkedOnly || job.status === "running")) {
+            if (observation.state !== "succeeded" && observation.state !== "failed") continue;
+            if (observation.task.id !== taskId || (observation.task.kind !== "canvas-text"
+                && !(observation.task.kind === "canvas-browser-script" && observation.task.input?.mode === "text"))) continue;
+        }
         if (pendingTaskId && ("task" in observation)
             && (observation.task.id !== pendingTaskId || observation.task.kind !== "canvas-h3-run")) continue;
         // Never turn a lost receipt into an automatic resubmit. Only a bound
@@ -261,6 +268,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                     ...(plan.message.startsWith("SEGMENT_VIDEO_SNAPSHOT_MISMATCH:") && plan.message.includes(WORKFLOW_REVISION_CHANGED)
                         ? { expectedWorkflowRevisions: undefined } : {}),
                 });
+                if (direct && "task" in observation && !store.settleDirectPromptFailure(job, observation.task, plan.message)) return false;
                 store.fail(job.id, plan.message);
                 const context = direct ? "直写队列对账" : "任务终态对账";
                 store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,

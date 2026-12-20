@@ -51,7 +51,7 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
-import { deriveStudioProgress, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
+import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQueryClient } from "@tanstack/react-query";
 import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
@@ -2465,6 +2465,21 @@ function DramaStudioInner() {
                 }),
         ];
         // 三个页签都是同一批流水线作业，只是过滤状态不同；按 id 去重后按状态桶+真实时间排序。
+        const clipsByTask = new Map(clipMedia.filter(clip => clip.canvasTaskId)
+            .map(clip => [clip.canvasTaskId, clip]));
+        for (const task of studioCanvasQueue(pipeline, clipTaskIndex)) {
+            const clip = clipsByTask.get(task.taskId);
+            queueJobs.push({
+                id: `canvas:${task.taskId}`,
+                title: task.kind === "parent"
+                    ? `第${current?.no ?? "?"}集 · H3 视频批次`
+                    : `第${current?.no ?? "?"}集 · ${clip?.title || "段视频"}`,
+                status: task.status, error: "", kind: task.kind === "parent" ? "H3 视频批次" : "段视频",
+                episodeId: current?.id, stage: task.kind === "video" ? "video" : undefined,
+                segmentId: clip?.targetId, runtimeTaskId: task.taskId,
+                waitReason: task.waitReason, createdAt: task.createdAt,
+            });
+        }
         const seenQueueIds = new Set<string>();
         const rows = queueJobs
             .filter((j) => {
@@ -2479,7 +2494,7 @@ function DramaStudioInner() {
             });
         const ordered = orderStudioQueue(rows);
         return queueFilter === "all" ? ordered.slice(0, QUEUE_ALL_LIMIT) : ordered;
-    }, [queueOpen, errorInbox, batches, pipeline, episodeById, queueFilter]);
+    }, [queueOpen, errorInbox, batches, pipeline, episodeById, queueFilter, clipTaskIndex, clipMedia, current?.id, current?.no]);
 
     // 改编提交后把该集的新作业滚进可见区；作业还没到达时保留焦点，等下一次状态刷新再试。
     useEffect(() => {
@@ -3717,7 +3732,7 @@ function DramaStudioInner() {
                                             : "text-rose-500";
                                 // 影策 queue-bar.tsx:93-101：第 4 列是专属错误/等待槽（error 优先、wait 次之），
                                 // 无真值就留空；状态本身由图标表达，不把错误/等待混进状态文案。
-                                const waitNote = job.status === "queued" && job.waitReason ? job.waitReason : "";
+                                const waitNote = (job.status === "queued" || job.status === "running") ? job.waitReason || "" : "";
                                 const jobError = ["failed", "queued"].includes(job.status) ? localizeJobText(job.error) : "";
                                 const detailText = jobError || waitNote;
                                 const statusTitle = jobStatusText(job.status);
@@ -4047,7 +4062,7 @@ function DramaStudioInner() {
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
                         {queueDetail.waitReason ? (
                             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400" data-studio-queue-wait-reason>
-                                排队原因：{queueDetail.waitReason}
+                                等待原因：{queueDetail.waitReason}
                             </div>
                         ) : null}
                         {/* 对齐影策 JobDetailModal：只留四格时间 + 模型/类型 + 提示词 + 产物，

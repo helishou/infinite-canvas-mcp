@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "../db.js";
 import { PipelineStore } from "./pipeline-store.js";
 import { DramaPipeline } from "./pipeline.js";
@@ -20,7 +21,7 @@ function fixture(t: TestContext) {
         store.enqueue({ id, dramaId, episodeId, kind, stage: kind, dedupeKey: id, payload: { segmentId: id } });
         return store.job(id)!;
     };
-    return { db, store, peer, add };
+    return { db, store, peer, add, path };
 }
 
 test("account admission claims only the actual remaining SQLite slot across schedulers and deduplicates bound tasks", t => {
@@ -168,4 +169,89 @@ test("a receipt recreated during observation is not freed by the stale missing r
     await recoverTasks("drama", ports);
     assert.deepEqual(store.job(row.id), before);
     assert.equal(store.activeAccountCount(), 1);
+});
+
+test("parked direct prompt rows settle exact terminal receipts but never restart the task", async t => {
+    const { store, add } = fixture(t);
+    store.upsert({ dramaId: "paused-prompts", status: "paused", pauseReason: "paused_by_user" });
+    store.upsert({ dramaId: "running-prompts", status: "running" });
+    const receipts = new Map<string, { id: string; kind: string; status: string; error?: string }>();
+    for (const [id, drama, status, kind] of [
+        ["canceled", "paused-prompts", "cancelled", "canvas-text"],
+        ["empty", "manual-draft", "succeeded", "canvas-text"],
+        ["busy", "paused-prompts", "running", "canvas-text"],
+        ["wrong-kind", "paused-prompts", "failed", "canvas-video"],
+        ["missing", "paused-prompts", "", "canvas-text"],
+        ["running-drama", "running-prompts", "failed", "canvas-text"],
+    ]) {
+        add(id, drama, "segment_prompt");
+        const taskId = id + "-receipt";
+        if (status) receipts.set(taskId, { id: taskId, kind, status, error: "original receipt error" });
+        if (id !== "empty") store.backfillTaskId(id, taskId);
+        store.setJobRecovery(id, { directWrite: true, recoveryTaskId: id === "empty" ? taskId : "older-receipt" });
+    }
+    add("scheduler-only", "paused-prompts", "segment_prompt");
+    const reads: string[] = [];
+    const pipeline = new DramaPipeline({ token: "t", store, readRecoveryTask: async id => {
+        reads.push(id);
+        return receipts.get(id) || null;
+    } });
+    t.after(() => pipeline.stop());
+    const scan = async () => {
+        await (pipeline as any).rebuildRuntimeState();
+        for (let i = 0; i < 50 && (pipeline as any).parkedReceiptScans.size; i++) {
+            await new Promise(resolve => setImmediate(resolve));
+        }
+    };
+    await scan();
+    assert.equal(store.get("paused-prompts")?.status, "paused");
+    assert.equal(store.get("manual-draft"), undefined);
+    assert.equal(store.job("canceled")?.status, "failed");
+    assert.equal(store.job("canceled")?.task_id, "canceled-receipt");
+    assert.match(store.job("canceled")?.error || "", /original receipt error/);
+    assert.equal(store.job("empty")?.status, "failed");
+    assert.match(store.job("empty")?.error || "", /未写回画布/);
+    for (const id of ["busy", "wrong-kind", "missing", "scheduler-only", "running-drama"]) {
+        assert.equal(store.job(id)?.status, "queued");
+    }
+    assert.deepEqual(new Set(reads), new Set(["canceled-receipt", "empty-receipt", "busy-receipt", "wrong-kind-receipt", "missing-receipt"]));
+    const canceled = store.job("canceled");
+    await scan();
+    assert.deepEqual(store.job("canceled"), canceled);
+    assert.equal(canceled?.attempt, 0);
+});
+
+test("parked prompt settlement updates the owning pending card but cannot overwrite another attempt", async t => {
+    const { db, store, path } = fixture(t);
+    const dramaId = "drama";
+    const episodeId = "ep";
+    const projectId = "ep-canvas";
+    db.upsertCanvasFolder({ id: dramaId, name: dramaId, isDrama: true, createdAt: new Date().toISOString() });
+    db.createCanvasProject({ id: projectId, nodes: [], connections: [] });
+    db.upsertDramaEpisode({ id: episodeId, dramaId, canvasId: projectId, episodeNumber: 1, title: episodeId, synopsis: "" });
+    const raw = new DatabaseSync(path);
+    try {
+        const row = raw.prepare(`INSERT INTO episode_segment_prompt_states(episode_id,segment_id,prompt_status,task_id,updated_at)
+            VALUES (?,?,'running',?,?)`);
+        for (const segmentId of ["owned", "new-attempt", "wrong-canvas"]) {
+            row.run(episodeId, segmentId, segmentId === "new-attempt" ? "newer-task" : segmentId + "-task", new Date().toISOString());
+            db.ensureSegmentPromptJobRow({ id: episodeId, dramaId }, segmentId, segmentId + "-task");
+        }
+        const ports: RecoveryPorts = {
+            store, episodeIds: async () => [], segmentIds: async () => undefined,
+            readTask: async id => {
+                const segmentId = id.slice(0, -"-task".length);
+                return { id, kind: "canvas-text", status: "failed", segmentId,
+                    projectId: segmentId === "wrong-canvas" ? "other-canvas" : projectId };
+            },
+            locallyRunning: () => false, repairResult: async () => assert.fail("cannot write prompt"), retryTime: () => assert.fail("cannot retry"),
+            afterCommit: () => assert.fail("cannot dispatch"),
+        };
+        await recoverTasks(dramaId, ports, true);
+        const status = (segmentId: string) => raw.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE segment_id=?").get(segmentId)?.prompt_status;
+        assert.equal(status("owned"), "failed");
+        assert.equal(status("new-attempt"), "running");
+        assert.equal(status("wrong-canvas"), "running");
+        assert.equal(store.listJobs(dramaId).find(job => store.jobPayload(job).segmentId === "wrong-canvas")?.status, "queued");
+    } finally { raw.close(); }
 });

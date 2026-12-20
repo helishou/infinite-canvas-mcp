@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- In a test episode, open the queue while a video runs directly from H3. Check that the same task appears once, and a batch that has not dispatched a child or an executor awaiting confirmation is shown as waiting. Rebuild a parked pipeline with a terminal prompt task receipt; the old queue row should settle without resubmission.
 - Delete a one-shot segment from the script or storyboard. Cancel must leave it intact; confirmation removes the segment from production and the canvas while preserving archived media. A concurrent edit must reject a stale confirmation.
 - Open the final-cut page for an episode with only some segment videos. Check that preview identifies the segment, that the next playable segment can be selected, and that each blocker links to its storyboard card. After verification and composition, the player should show the full cut; a stale cut remains separately downloadable.
 - In Project Assets → Characters → Voice sample, bind an audio asset or an existing preset, save the bound sample as a preset, and reload. Editing or removing a preset must not change an existing character binding. The Settings page no longer contains a voice library.
