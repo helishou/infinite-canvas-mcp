@@ -233,8 +233,36 @@ try {
             await fresh.click({ position: { x: 35, y: 15 } });
             await fresh.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]').locator(".minimax-ref-clip.has-ref").nth(3).waitFor();
             assert.equal(writes.length, start + 5, "reload must not write references again");
+            const freshGrid = fresh.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
+            await freshGrid.locator(".minimax-ref-clip.has-ref").nth(3).dblclick();
+            const editor = page.getByRole("dialog", { name: "参考素材职责" });
+            const remove = editor.getByRole("button", { name: "去除素材" });
+            const beforeRemoval = structuredClone(editorial(row(right)));
+            oldValidator = true;
+            try {
+                await remove.click();
+                await page.getByText(/前后端版本不一致/).waitFor();
+                assert.equal(writes.length, start + 6);
+                assert.equal(writes.at(-1).status, 400);
+                assert.deepEqual(editorial(row(right)), beforeRemoval, "a rejected removal leaves the committed Clip intact");
+            } finally { oldValidator = false; }
+            // Retry using the same open reference editor. Do not reselect or reopen the image after a rejection.
+            await remove.click();
+            await waitForWrite(start + 7);
+            await editor.waitFor({ state: "hidden" });
+            await reopen();
+            const afterDelete = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await afterDelete.click({ position: { x: 35, y: 15 } });
+            const finalGrid = afterDelete.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
+            await finalGrid.locator(".minimax-ref-clip.has-ref").nth(2).waitFor();
+            assert.equal(await finalGrid.locator(".minimax-ref-clip.has-ref").count(), 3);
+            assert.deepEqual(compileReferenceSubmission(project(), row(right)).references.map(item => item.storageKey),
+                ["image:alternate", "image:mountain", "image:blocking"]);
+            assert.deepEqual(row(right).storyboardShots, beforeRemoval.storyboardShots);
+            assert.equal(row(right).prompt, beforeRemoval.prompt);
+            assert.equal(writes.length, start + 7, "reload must not resubmit the removal");
             assert.deepEqual(editorial(row(left)), sourceClipBefore);
-            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace and add");
+            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add and remove");
         }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {
                 if (!loaded.has(theme)) { loaded.add(theme); reset(); }

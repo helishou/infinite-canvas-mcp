@@ -178,6 +178,48 @@ test("删除已经脱离分镜卡的残留 storyboard 引用时仍从运行参�
     ]);
 });
 
+test("删除分镜图只解除选中的绑定，保留同图的其他镜头与普通参考", () => {
+    const base = storyboardSegment();
+    const first = refsForSegment(base)[0];
+    const ordered = [first, { ...first, bindingId: "second-frame" },
+        { ...first, bindingId: "scene-use", role: "scene" as const }];
+    const segment = { ...withSegmentRefs(base, ordered), storyboardShots: [
+        { id: "first", duration: 3, referenceBindingId: first.bindingId },
+        { id: "second", duration: 5, referenceBindingId: "second-frame" },
+    ] };
+    const updated = removeStoryboardImageReference(segment, first);
+    assert.deepEqual(refsForSegment(updated).map(ref => ref.bindingId), ["second-frame", "scene-use"]);
+    assert.deepEqual(boardsOf(updated), [
+        { id: "first", image: undefined, duration: 3 },
+        { id: "second", image: first.storageKey, duration: 5 },
+    ]);
+});
+
+test("两个格子共用同一个绑定时，格内清图只解除所选格，直到最后一格才删除引用", () => {
+    const base = storyboardSegment();
+    const target = refsForSegment(base)[0];
+    const segment = { ...base, storyboardShots: [
+        { id: "first", duration: 3, referenceBindingId: target.bindingId },
+        { id: "second", duration: 5, referenceBindingId: target.bindingId },
+    ] };
+    const cleared = removeStoryboardImageReference(segment, target, "first");
+    assert.deepEqual(boardsOf(cleared).map(item => item.image), [undefined, target.storageKey]);
+    assert.equal(refsForSegment(cleared).some(ref => ref.bindingId === target.bindingId), true);
+    assert.equal(removeStoryboardImageReference(cleared, target, "first"), cleared);
+    const last = removeStoryboardImageReference(cleared, target, "second");
+    assert.deepEqual(boardsOf(last).map(item => [item.image, item.duration]), [[undefined, 3], [undefined, 5]]);
+    assert.equal(refsForSegment(last).some(ref => ref.bindingId === target.bindingId), false);
+});
+
+test("旧分镜轨清图也保留原来的格子、时长和顺序", () => {
+    const { storyboardShots: _shots, ...legacy } = storyboardSegment();
+    const [target] = refsForSegment(legacy);
+    const expected = boardsOf(legacy).map((item, index) => index === 0 ? { ...item, image: undefined } : item);
+    const updated = removeStoryboardImageReference(legacy, target);
+    assert.deepEqual(boardsOf(updated), expected);
+    assert.equal(refsForSegment(updated).some(ref => ref.bindingId === target.bindingId), false);
+});
+
 test("删除分镜卡时同步删掉它的参考素材，不该残留在 ref 区", () => {
     const segment = storyboardSegment();
     const updated = removeStoryboardShot(segment, "shot-1");

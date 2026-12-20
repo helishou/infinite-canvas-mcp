@@ -99,7 +99,7 @@ type H3TimelineProps = {
     total: number;
     displayReference?: (segment: H3Segment, ref: H3Ref) => H3Ref;
     onRemoveRef: (segmentId: string, ref: H3Ref) => void;
-    onEditRef: (segmentId: string, ref: H3Ref) => void;
+    onEditRef: (segmentId: string, ref: H3Ref, shotId?: string) => void;
     onRequestReplaceRef: (segmentId: string, ref: H3Ref) => void;
     onRequestPickRef: (segmentId: string, slotIndex: number) => void;
     /** 空分镜请求绑定参考图：进入画布选节点模式，选中后把图片绑到该分镜。 */
@@ -847,7 +847,7 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
                     }}
                     onDoubleClick={(event) => {
                         event.stopPropagation();
-                        if (item.ref) onEditRef(segment.id, item.ref);
+                        if (item.ref) onEditRef(segment.id, item.ref, item.id);
                     }}
                         onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setTimelineMenu({ kind: "storyboard", segmentId: segment.id, x: event.clientX, y: event.clientY, afterId: item.id, index }); }}
                     >

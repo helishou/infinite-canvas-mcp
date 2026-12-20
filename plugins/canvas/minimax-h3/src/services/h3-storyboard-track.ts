@@ -144,22 +144,27 @@ export function dropUnboundStoryboardReferences(segment: H3Segment): H3Segment {
     };
 }
 
-export function removeStoryboardImageReference(segment: H3Segment, reference: H3Ref) {
+export function removeStoryboardImageReference(segment: H3Segment, reference: H3Ref, shotId?: string) {
     if (reference.type !== "image" || inferReferenceRole(reference) !== "storyboard") return segment;
     const refs = refsForSegment(segment);
-    const target = refs.find((ref) => reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference));
-    if (!target) return segment;
-    const storyboardShots = segment.storyboardShots
-        ? segment.storyboardShots.map((shot) => shot.referenceBindingId === target.bindingId
-            ? { id: shot.id, duration: shot.duration }
-            : { ...shot })
-        : storyboardTrackItems(segment).filter((item) => !item.ref || !sameRef(item.ref, target)).map(({ id, ref, duration }) => ({
-            id, duration, ...(ref?.bindingId ? { referenceBindingId: ref.bindingId } : {}),
-        }));
+    // A single archive can fill several independent slots. Select a binding, not every use of its media.
+    const candidates = refs.filter(ref => ref.type === "image" && inferReferenceRole(ref) === "storyboard"
+        && (reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference)));
+    if (candidates.length !== 1) return segment;
+    const target = candidates[0];
+    // Materialize legacy, reference-derived slots before clearing the image; the Shot must survive.
+    const shots = segment.storyboardShots ?? shotsFromItems(storyboardTrackItems(segment));
+    if (shotId && !shots.some(shot => shot.id === shotId && shot.referenceBindingId === target.bindingId)) return segment;
+    const storyboardShots = shots.map(shot => (!shotId || shot.id === shotId) && shot.referenceBindingId === target.bindingId
+        ? { id: shot.id, duration: shot.duration }
+        : shot);
+    // When opened from a Shot, another slot may still own the very same binding.
+    if (storyboardShots.some(shot => shot.referenceBindingId === target.bindingId))
+        return { ...segment, storyboardShots };
     const storyboardDurations = { ...(segment.storyboardDurations || {}) };
     if (target.bindingId) delete storyboardDurations[target.bindingId];
-    const updated = withSegmentRefs({ ...segment, storyboardDurations }, refs.filter((ref) => !sameRef(ref, target)));
-    return { ...updated, storyboardModeEnabled: true, storyboardShots };
+    const updated = withSegmentRefs(segment, refs.filter(ref => ref !== target));
+    return { ...updated, storyboardDurations, storyboardModeEnabled: true, storyboardShots };
 }
 
 export function setStoryboardMode(segment: H3Segment, enabled: boolean) {

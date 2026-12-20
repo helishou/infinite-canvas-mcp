@@ -88,7 +88,11 @@ export function splitH3MetadataPatch(patch: Record<string, unknown>) {
 }
 
 // 保持现有子组件接口，但明确将视图字段从共享文档中剥离。
-export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
+type H3LocalContext = Omit<CanvasNodeContext, "updateMetadata"> & {
+    updateMetadata(patch: Parameters<CanvasNodeContext["updateMetadata"]>[0]): void | Promise<boolean>;
+};
+
+export function useH3LocalView(ctx: CanvasNodeContext): H3LocalContext {
     const view = ctx.view;
     const React = getReact();
     const selected = React.useRef<{ view: typeof view; raw: Record<string, unknown>; snapshot: Record<string, unknown> } | null>(null);
@@ -174,7 +178,7 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                 if (hasOrdinarySegmentChanges) ordinaryPatch.segments = ordinarySegments;
                 else delete ordinaryPatch.segments;
             }
-            void (async () => {
+            return (async () => {
                 if (!ctx.production?.replaceStoryboardTrack) throw new Error("正式制作分镜需要制作台 Shot 操作接收；当前工作台未连接。");
                 for (const { before, segment } of routed) {
                     const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: String(segment.id), segment, baselineSegment: before });
@@ -229,8 +233,10 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                     });
                 }
                 if (Object.keys(ordinaryPatch).length) ctx.updateMetadata(ordinaryPatch);
+                return true;
             })().catch(error => {
                 window.dispatchEvent(new CustomEvent("minimax-h3:production-edit-error", { detail: { message: error instanceof Error ? error.message : String(error) } }));
+                return false;
             });
         },
     };
