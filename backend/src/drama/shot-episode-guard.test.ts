@@ -4,19 +4,21 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { BackendDatabase } from "../db.js";
-import { EpisodeProductionService, shotEpisodeMismatch } from "./production.js";
+import { EpisodeProductionService } from "./production.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
+
+import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 
 const EMPTY_PRODUCTION = JSON.stringify(emptyEpisodeProduction());
 
 test("跨集镜头 ID 被识别：第 1 集镜头写到第 4 集", () => {
     const ops = [{ type: "patch_director_source", entity: "shot", id: "SHOT-EP1-PALACE-009", patch: { text: "x" } }];
-    assert.deepEqual(shotEpisodeMismatch(ops, 4), { id: "SHOT-EP1-PALACE-009", embedded: 1 });
+    assert.equal(shotEpisodeMismatch(ops as Parameters<typeof shotEpisodeMismatch>[0], 4)?.targetId, "SHOT-EP1-PALACE-009");
 });
 
 test("同集镜头 ID 放行：第 4 集镜头写到第 4 集", () => {
     const ops = [{ type: "patch_director_source", entity: "shot", id: "shot-ep4s9-c", patch: { text: "x" } }];
-    assert.equal(shotEpisodeMismatch(ops, 4), null);
+    assert.equal(shotEpisodeMismatch(ops as Parameters<typeof shotEpisodeMismatch>[0], 4), undefined);
 });
 
 test("无集号的随机镜头 ID 不触发校验", () => {
@@ -24,17 +26,17 @@ test("无集号的随机镜头 ID 不触发校验", () => {
         { type: "patch_director_source", entity: "shot", id: "SHOT_55UagzSM3D-ZXjqGaNE4W", patch: {} },
         { type: "set_director_clip_prompt", shotId: "shot-k7b533p6rsaa", prompt: ["x"], confirmed: true },
     ];
-    assert.equal(shotEpisodeMismatch(ops, 4), null);
+    assert.equal(shotEpisodeMismatch(ops as Parameters<typeof shotEpisodeMismatch>[0], 4), undefined);
 });
 
 test("多种带 shotId 的操作类型同样纳入校验", () => {
     const ops = [{ type: "set_director_clip_prompt", shotId: "SHOT-EP2-001", prompt: ["x"], confirmed: true }];
-    assert.deepEqual(shotEpisodeMismatch(ops, 4), { id: "SHOT-EP2-001", embedded: 2 });
+    assert.equal(shotEpisodeMismatch(ops as Parameters<typeof shotEpisodeMismatch>[0], 4)?.targetId, "SHOT-EP2-001");
 });
 
 test("无集号上下文（projectScope）不做校验", () => {
     const ops = [{ type: "patch_director_source", entity: "shot", id: "SHOT-EP1-009", patch: {} }];
-    assert.equal(shotEpisodeMismatch(ops, 0), null);
+    assert.equal(shotEpisodeMismatch(ops as Parameters<typeof shotEpisodeMismatch>[0], 0), undefined);
 });
 
 test("真实 edit 拒绝跨集镜头写入，且不产生任何落库", t => {
@@ -49,7 +51,7 @@ test("真实 edit 拒绝跨集镜头写入，且不产生任何落库", t => {
     assert.throws(
         () => service.edit("ep4", {
             operationId: "wrong-episode", expectedRevision: 740,
-            ops: [{ type: "patch_director_source", entity: "shot", id: "SHOT-EP1-PALACE-009", patch: { description: "古镜壁" } }],
+            ops: [{ type: "patch_director_source", entity: "shot", id: "shot-ep1s9-c", patch: { description: "古镜壁" } }],
         }),
         (error: any) => error?.diagnostics?.[0]?.code === "EPISODE_SHOT_MISMATCH",
     );

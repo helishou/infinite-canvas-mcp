@@ -2,10 +2,11 @@ import type { ProductionOperation } from "@basketikun/canvas-agent/drama/product
 
 /** Only inspect Shot addresses. A Subject, filename or spoken line may legitimately mention another episode. */
 export function shotEpisodeMismatch(ops: ProductionOperation[], episodeNumber: number) {
+    if (!Number.isInteger(episodeNumber) || episodeNumber <= 0) return undefined;
     for (const [index, op] of ops.entries()) {
         for (const [field, shotId] of shotAddresses(op)) {
             if (typeof shotId !== "string") continue;
-            for (const match of shotId.matchAll(/(?:^|[-_])EP(\d+)(?=$|[-_.:])/gi)) {
+            for (const match of shotId.matchAll(/(?:^|[-_])EP(\d+)(?=$|[-_.:]|s\d)/gi)) {
                 if (Number(match[1]) !== episodeNumber) return {
                     code: "EPISODE_SHOT_MISMATCH", path: `ops.${index}.${field}`, targetId: shotId, severity: "error" as const,
                     message: `镜头 ${shotId} 标记为第 ${match[1]} 集，写入目标是第 ${episodeNumber} 集。请核对目标分集和镜头 ID；本批次未写入。`,
