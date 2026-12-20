@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { refsForSegment, replaceSegmentReference, withSegmentRefs } from "./h3-data";
-import { assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, rebindStoryboardShot, reorderStoryboardShots, removeStoryboardImageReference, removeStoryboardShot, storyboardTrackItems } from "./h3-storyboard-track";
+import { clipFrameAnchorLabel, unboundClipFrames, assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, rebindStoryboardShot, reorderStoryboardShots, removeStoryboardImageReference, removeStoryboardShot, storyboardTrackItems } from "./h3-storyboard-track";
 import { remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 import type { H3Ref, H3Segment } from "../types";
 
@@ -286,4 +286,27 @@ test("同一张图可替换尾帧，已存在的同用途候选则不重复占�
     assert.deepEqual(updated.referenceOrder, segment.referenceOrder);
     assert.equal(updated.referenceBindings?.find(ref => ref.id === "disabled")?.enabled, false);
     assert.equal(updated.prompt, segment.prompt);
+});
+
+
+test("正式分镜按绑定身份读取关键帧；独立首尾帧、同图其他用途和禁用帧不填空镜头", () => {
+    const ref = (id: string, role: "keyframe" | "scene", usage: "reference" | "first_frame" | "last_frame", enabled = true) => ({
+        id, assetId: id, label: id, role, usage, enabled, mediaType: "image" as const, storageKey: "image:shared", tags: [],
+    });
+    const clip: H3Segment = { id: "clip", duration: 9, productionClipProjection: { targetId: "clip" },
+        storyboardShots: [{ id: "first", duration: 2 }, { id: "second", duration: 4, referenceBindingId: "owned" },
+            { id: "last", duration: 3, referenceBindingId: "disabled" }],
+        referenceBindings: [ref("intro", "scene", "first_frame"), ref("owned", "keyframe", "reference"),
+            ref("outro", "keyframe", "last_frame"), ref("independent", "keyframe", "reference"), ref("disabled", "keyframe", "reference", false)],
+    };
+    const original = structuredClone(clip);
+    assert.deepEqual(storyboardTrackItems(clip).map(row => [row.id, row.ref?.bindingId]), [
+        ["first", undefined], ["second", "owned"], ["last", undefined],
+    ]);
+    const anchors = unboundClipFrames(refsForSegment(clip), storyboardTrackItems(clip));
+    assert.deepEqual(anchors.map(ref => [ref.bindingId, clipFrameAnchorLabel(ref)]), [
+        ["intro", "Clip 首帧"], ["outro", "Clip 尾帧"], ["independent", "Clip 关键帧"],
+    ]);
+    assert.equal(dropUnboundStoryboardReferences(clip).storyboardShots?.[1].referenceBindingId, "owned");
+    assert.deepEqual(clip, original);
 });

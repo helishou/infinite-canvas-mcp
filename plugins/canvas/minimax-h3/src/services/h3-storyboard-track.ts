@@ -31,10 +31,15 @@ export function isStoryboardModeEnabled(segment: H3Segment) {
     return segment.storyboardModeEnabled ?? (segment.storyboardShots !== undefined || storyboardRefsForSegment(segment).length > 0);
 }
 
-export function storyboardTrackItems(segment: H3Segment) {
-    const refs = storyboardRefsForSegment(segment);
-    const refsByBindingId = new Map(refs.flatMap((ref) => ref.bindingId ? [[ref.bindingId, ref] as const] : []));
-    const shots: H3StoryboardShot[] = segment.storyboardShots ?? refs.map((ref, index) => ({
+const isTrackFrame = (ref: H3Ref) => ref.enabled !== false && ref.type === "image"
+    && ["storyboard", "keyframe"].includes(inferReferenceRole(ref));
+
+export function storyboardTrackItems(segment: H3Segment, allRefs = refsForSegment(segment)) {
+    const frames = allRefs.filter(isTrackFrame);
+    const refsByBindingId = new Map(frames.flatMap((ref) => ref.bindingId ? [[ref.bindingId, ref] as const] : []));
+    // Only historical storyboard-role refs imply a legacy slot. A Clip keyframe must
+    // have an explicit Shot binding to enter the timed lane, even when it is a first/last frame.
+    const shots: H3StoryboardShot[] = segment.storyboardShots ?? frames.filter(ref => inferReferenceRole(ref) === "storyboard").map((ref, index) => ({
         id: ref.bindingId || `legacy-storyboard-${index}`,
         referenceBindingId: ref.bindingId,
         duration: segment.storyboardDurations?.[ref.bindingId || ""],
@@ -59,6 +64,18 @@ export function storyboardTrackItems(segment: H3Segment) {
         start += duration;
         return item;
     });
+}
+
+/** Clip-wide frame references are editable previews, not timed Shots or new runtime inputs. */
+export function unboundClipFrames(refs: H3Ref[], items: ReturnType<typeof storyboardTrackItems>) {
+    const occupied = new Set(items.flatMap(item => item.ref?.bindingId ? [item.ref.bindingId] : []));
+    return refs.filter(ref => ref.enabled !== false && ref.type === "image" && !occupied.has(ref.bindingId || "")
+        && (isTrackFrame(ref) || ref.usage === "first_frame" || ref.usage === "last_frame"));
+}
+
+export function clipFrameAnchorLabel(ref: H3Ref) {
+    return ref.usage === "first_frame" ? "Clip 首帧" : ref.usage === "last_frame" ? "Clip 尾帧"
+        : inferReferenceRole(ref) === "storyboard" ? "Clip 分镜参考" : "Clip 关键帧";
 }
 
 function shotsFromItems(items: ReturnType<typeof storyboardTrackItems>): H3StoryboardShot[] {
@@ -134,7 +151,7 @@ export function rebindStoryboardShot(segment: H3Segment, oldBindingId: string | 
 export function dropUnboundStoryboardReferences(segment: H3Segment): H3Segment {
     const shots = segment.storyboardShots;
     if (!shots?.length) return segment;
-    const ids = new Set(storyboardRefsForSegment(segment).flatMap((ref) => ref.bindingId ? [ref.bindingId] : []));
+    const ids = new Set(refsForSegment(segment).filter(isTrackFrame).flatMap((ref) => ref.bindingId ? [ref.bindingId] : []));
     if (!shots.some((shot) => shot.referenceBindingId && !ids.has(shot.referenceBindingId))) return segment;
     return {
         ...segment,
@@ -145,10 +162,10 @@ export function dropUnboundStoryboardReferences(segment: H3Segment): H3Segment {
 }
 
 export function removeStoryboardImageReference(segment: H3Segment, reference: H3Ref, shotId?: string) {
-    if (reference.type !== "image" || inferReferenceRole(reference) !== "storyboard") return segment;
+    if (!isTrackFrame(reference) || (inferReferenceRole(reference) !== "storyboard" && !shotId)) return segment;
     const refs = refsForSegment(segment);
     // A single archive can fill several independent slots. Select a binding, not every use of its media.
-    const candidates = refs.filter(ref => ref.type === "image" && inferReferenceRole(ref) === "storyboard"
+    const candidates = refs.filter(ref => isTrackFrame(ref) && inferReferenceRole(ref) === inferReferenceRole(reference)
         && (reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference)));
     if (candidates.length !== 1) return segment;
     const target = candidates[0];

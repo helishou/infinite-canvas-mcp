@@ -32,7 +32,7 @@ import { defaultPrompt } from "../constants";
 import { compactSegmentStarts } from "../hooks/useH3Segments";
 import { applyH3GlobalSettings } from "../services/h3-global-settings";
 import { displayReferenceName, fixedManualArchiveImage, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
-import { addStoryboardShot, assignStoryboardShotRef, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
+import { addStoryboardShot, assignStoryboardShotRef, clipFrameAnchorLabel, unboundClipFrames, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { sameRef } from "../services/h3-compatibility";
 import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop, readH3ReferenceOrigin, writeH3ReferenceOrigin } from "../services/h3-refs";
 import { H3Icon } from "./H3Icon";
@@ -715,7 +715,9 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         const allRefs = refsForSegment(segment);
         const mode = String(segment.taskMode || segment.mode || "ref2va");
         const storyboardMode = supportsStoryboardTrack(segment) && isStoryboardModeEnabled(segment);
-        const storyboardLaneVisible = supportsStoryboardTrack(segment) && (storyboardMode || !storyboardTrackItems(segment).length);
+        const items = storyboardTrackItems(segment, allRefs);
+        const occupied = new Set(items.flatMap(item => item.ref?.bindingId ? [item.ref.bindingId] : []));
+        const storyboardLaneVisible = supportsStoryboardTrack(segment) && (storyboardMode || !items.length);
         const orderedRefs = orderReferencesForSubmission(allRefs,
             (segment.storyboardShots || []).map((shot) => String(shot.referenceBindingId || "")).filter(Boolean),
             (ref) => ref.bindingId,
@@ -724,7 +726,7 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         const orderedEntries = orderedRefs.map((ref, index) => ({ ref, index }));
         const typeCounts: Record<H3Ref["type"], number> = { image: 0, video: 0, audio: 0 };
         const indexedRefs = orderedEntries.map((entry) => ({ ...entry, ordinal: ++typeCounts[entry.ref.type] }));
-        const refs = indexedRefs.filter(({ ref }) => !storyboardMode || ref.type !== "image" || inferReferenceRole(ref) !== "storyboard");
+        const refs = indexedRefs.filter(({ ref }) => !storyboardMode || !occupied.has(ref.bindingId || ""));
         // 多参考模式（ref2va）槽位不设上限：至少铺 9 格，之后每多一个参考就多一格，
         // 最后一格永远是空槽（点击可在画布上选节点，也仍可拖素材进），用来继续加参考。
         const slotCount = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Math.max(9, refs.length + 1);
@@ -773,7 +775,9 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
     const renderStoryboardTrack = (segment: H3Segment) => {
         if (!supportsStoryboardTrack(segment)) return null;
         const enabled = isStoryboardModeEnabled(segment);
-        const items = storyboardTrackItems(segment);
+        const allRefs = refsForSegment(segment);
+        const items = storyboardTrackItems(segment, allRefs);
+        const clipFrames = enabled || !items.length ? unboundClipFrames(allRefs, items) : [];
         const hasStoryboards = items.length > 0;
         const left = Number(segment.start || 0) * 100;
         const clipDuration = Math.max(0.5, Number(segment.duration || 1));
@@ -781,14 +785,26 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         const projected = items.map((item, index) => ({ ...item, duration: storyboardResize?.segmentId === segment.id && storyboardResize.index === index ? storyboardResize.leftDuration : storyboardResize?.segmentId === segment.id && storyboardResize.index + 1 === index ? items[index - 1].duration + items[index].duration - storyboardResize.leftDuration : item.duration }));
         let cursor = 0;
         return <>
+            {hasStoryboards || clipFrames.length ? <div className={`minimax-storyboard-controls${width < 190 ? " is-compact" : ""}${width < 90 ? " is-tiny" : ""}`} data-segment-id={segment.id}
+                style={{ left: `${left + (width < 90 ? 1 : 5)}px`, maxWidth: `${width - (width < 90 ? 2 : 10)}px` }}>
             {hasStoryboards ? <button
                 type="button"
                 className={`minimax-storyboard-mode-toggle ${enabled ? "is-on" : ""}`}
-                style={{ left: `${left + 5}px` }}
-                aria-pressed={enabled}
+                aria-pressed={enabled} aria-label={enabled ? "分镜轨 · 开" : "分镜轨 · 关"}
                 title={enabled ? "关闭当前 Clip 的分镜时间轨" : "开启当前 Clip 的分镜时间轨"}
                 onClick={(event) => { event.stopPropagation(); onSegmentChange(setStoryboardMode(segment, !enabled)); }}
-            >{enabled ? "分镜轨 · 开" : "分镜轨 · 关"}</button> : null}
+            >{width < 90 && clipFrames.length ? "轨" : enabled ? "分镜轨 · 开" : "分镜轨 · 关"}</button> : null}
+            {clipFrames.map(ref => {
+                const media = displayReference?.(segment, ref) || ref;
+                const label = clipFrameAnchorLabel(ref) + " · 未绑定分镜";
+                const url = media.storageKey ? ctx.mediaUrl(media.storageKey) : media.url;
+                return <button key={ref.bindingId} type="button" className="minimax-clip-frame-anchor" data-reference-binding-id={ref.bindingId}
+                    title={label + "：" + ref.name + "；点击编辑参考素材职责"} aria-label={label + "：" + ref.name}
+                    onClick={event => { event.stopPropagation(); onEditRef(segment.id, ref); }}>
+                    {url ? <img src={url} alt="" loading="lazy" draggable={false} /> : null}<span>{label}</span>
+                </button>;
+            })}
+            </div> : null}
             {enabled || !hasStoryboards ? <div className="minimax-storyboard-lane" data-segment-id={segment.id} style={{ left: `${left}px`, width: `${width}px` }} onClick={(event) => { event.stopPropagation(); selectTimelineClip(segment); }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setTimelineMenu({ kind: "storyboard", segmentId: segment.id, x: event.clientX, y: event.clientY }); }}>
                 {projected.length ? projected.map((item, index) => {
                     const start = cursor;

@@ -52,6 +52,7 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
     const existingSlotBindingIds = new Set(existingSlots.map(slot => String(slot.referenceBindingId || "")).filter(Boolean));
 
     const frameFor = (shot: Record<string, any>) => {
+        if (recordOf(data.settings).storyboardImageMode === "skip") return undefined;
         if (subjectAssembly) return shotStoryboardKeyframe(rowsOf(shot.keyframes)) as Record<string, any> | undefined;
         const input = recordOf(shotInputs[String(shot.id)]);
         if (input.keyframePolicy === "none" || !input.keyframeAssetId) return undefined;
@@ -85,10 +86,19 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
     }
 
     // 只替换「被分镜格占用的图引用」，角色/场景/普通参考原样保留；指向已消失格子的旧分镜图一并清掉。
-    const referenceBindings = [
-        ...existingRefs.filter(reference => !isShotFrameBinding(reference) || !existingSlotBindingIds.has(String(reference.id || ""))),
-        ...slotBindings,
-    ];
+    const activeSlots = new Map(slotBindings.map(binding => [String(binding.id), binding]));
+    const knownSlotIds = new Set([...existingSlotBindingIds, ...activeSlots.keys()]);
+    const referenceBindings = existingRefs.flatMap(reference => {
+        const id = String(reference.id || "");
+        if (!isShotFrameBinding(reference)) return [reference];
+        const projected = activeSlots.get(id);
+        if (projected) {
+            activeSlots.delete(id);
+            return [projected];
+        }
+        return knownSlotIds.has(id) ? [] : [reference];
+    });
+    referenceBindings.push(...activeSlots.values());
     return {
         duration: timing.duration,
         storyboardModeEnabled: true,

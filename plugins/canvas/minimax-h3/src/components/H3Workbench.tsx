@@ -430,7 +430,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         if (!segment) return false;
         // 分镜图走专用入口（摘掉分镜卡上的图、保留分镜格），否则 storyboardShots 会留下指向已删
         // bindingId 的孤立引用 → 轨道上出现一张永远空着的分镜卡。
-        if (ref.type === "image" && inferReferenceRole(ref) === "storyboard") {
+        if (ref.type === "image" && (inferReferenceRole(ref) === "storyboard" || shotId && inferReferenceRole(ref) === "keyframe")) {
             const updated = removeStoryboardImageReference(segment, ref, shotId);
             return updated !== segment && commitSegmentChange(updated);
         }

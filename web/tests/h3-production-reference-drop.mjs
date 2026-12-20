@@ -262,7 +262,30 @@ try {
             assert.equal(row(right).prompt, beforeRemoval.prompt);
             assert.equal(writes.length, start + 7, "reload must not resubmit the removal");
             assert.deepEqual(editorial(row(left)), sourceClipBefore);
-            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add and remove");
+            // A Clip-level keyframe can be part of the actual prompt submission without owning any Shot.
+            // It should be visible on the upper track, without creating or filling a Shot or renumbering references.
+            const clipFrame = ref("extra", "keyframe");
+            const anchorInput = { referenceBindings: [a, clipFrame], referenceOrder: [a.id, clipFrame.id] };
+            db.applyCanvasProjectOperations(canvasId, undefined, [
+                { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: anchorInput },
+            ], { operationId: "clip-frame-" + theme, runtimeWrite: true, source: { kind: "system" } });
+            const beforeInspect = structuredClone(editorial(row(left)));
+            const referencesBeforeInspect = compileReferenceSubmission(project(), row(left)).references.map(({ id, ordinal }) => [id, ordinal]);
+            await reopen();
+            const anchorNode = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await anchorNode.click({ position: { x: 35, y: 15 } });
+            const header = anchorNode.locator('.minimax-storyboard-controls[data-segment-id="' + left.segmentId + '"]');
+            const badge = header.locator('button.minimax-clip-frame-anchor[data-reference-binding-id="' + clipFrame.id + '"]');
+            await badge.waitFor();
+            assert.match(await badge.innerText(), /Clip 关键帧.*未绑定分镜/);
+            const slotLane = anchorNode.locator('.minimax-storyboard-lane[data-segment-id="' + left.segmentId + '"]');
+            assert.equal(await slotLane.locator('.minimax-storyboard-card.is-empty').count(), beforeInspect.storyboardShots.length);
+            await badge.click();
+            await editor.waitFor();
+            assert.equal(writes.length, start + 7, "opening a Clip keyframe from the track is read-only");
+            assert.deepEqual(editorial(row(left)), beforeInspect);
+            assert.deepEqual(compileReferenceSubmission(project(), row(left)).references.map(({ id, ordinal }) => [id, ordinal]), referencesBeforeInspect);
+            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
         }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {
                 if (!loaded.has(theme)) { loaded.add(theme); reset(); }

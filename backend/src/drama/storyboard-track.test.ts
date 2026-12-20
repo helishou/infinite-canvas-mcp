@@ -65,6 +65,34 @@ test("clearing the Shot keyframe empties the slot and drops its storyboard refer
     assert.deepEqual(track.referenceBindings, []);
 });
 
+test("a shot's exact archived binding is projected only once even if it was not in a saved slot", () => {
+    const data = production({ S1: [opening("FRAME", "N")] }, {
+        FRAME: { storageKey: "image:shot", canvasReferenceBindingId: "known-frame" },
+    });
+    const existing = { storyboardShots: [], referenceBindings: [
+        { id: "known-frame", role: "keyframe", mediaType: "image", storageKey: "image:shot" },
+    ] };
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, existing)!;
+    assert.equal(track.storyboardShots[0].referenceBindingId, "known-frame");
+    assert.deepEqual(track.referenceBindings.map(ref => [ref.id, ref.role]), [["known-frame", "storyboard"]]);
+    assert.equal(existing.referenceBindings[0].role, "keyframe");
+});
+
+test("explicit text-only settings keep Shot timings and standalone Clip anchors on read", () => {
+    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:shot" } });
+    data.settings = { storyboardImageMode: "skip" };
+    const clipAnchor = { id: "clip-first", role: "keyframe", usage: "first_frame", mediaType: "image", storageKey: "image:anchor" };
+    const existing = {
+        storyboardShots: [{ id: "S1", duration: 2, referenceBindingId: "shot-only" }],
+        referenceBindings: [clipAnchor, { id: "shot-only", role: "storyboard", mediaType: "image", storageKey: "image:shot" }],
+    };
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, existing)!;
+    assert.deepEqual(track.storyboardShots, [{ id: "S1", duration: 2 }, { id: "S2", duration: 1 }]);
+    assert.deepEqual(track.referenceBindings, [clipAnchor]);
+    assert.equal(data.director.assets.FRAME.storageKey, "image:shot");
+    assert.equal(existing.storyboardShots[0].referenceBindingId, "shot-only");
+});
+
 test("legacy shotInputs keyframes stay projectable and manual segments are left alone", () => {
     const data = {
         director: { assets: { OLD: { storageKey: "image:legacy", nodeId: "N" } },
