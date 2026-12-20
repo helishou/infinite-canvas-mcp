@@ -1314,6 +1314,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         shotContinuity: "Shot continuity",
         finalSeekShot: "Jump to shot {{shot}}",
         finalMissingVideo: "No video yet",
+        finalReviewByClip: "The assembled video is from an earlier version. Shot review uses the selected Clip videos.",
+        finalDownloadPrevious: "Download previous cut",
         finalReadyToCompose: "All selected videos are verified and ready to compose.",
         finalWaitingToCompose: "Each segment needs a selected video matching its current inputs before composition.",
         finalReadyCount: "Ready to compose: {{ready}}/{{total}}",

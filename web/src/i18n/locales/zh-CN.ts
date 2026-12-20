@@ -1317,6 +1317,8 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         shotContinuity: "本镜连续性",
         finalSeekShot: "跳转到第 {{shot}} 镜",
         finalMissingVideo: "尚无视频",
+        finalReviewByClip: "已合成的视频是旧版。逐镜预览和批注使用各段当前采用的视频。",
+        finalDownloadPrevious: "下载旧版成片",
         finalReadyToCompose: "全部段视频已核对，可以合成成片",
         finalWaitingToCompose: "所有剧情段都有与当前输入一致的视频后即可合成",
         finalReadyCount: "可合成 {{ready}}/{{total}} 段",

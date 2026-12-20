@@ -55,6 +55,10 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === "/drama/episodes/ep0") return route.fulfill({ json: {
             ok: true, canvas: { id: "canvas0", revision: canvasRevision, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
         } });
+        if (path === "/generation-logs") return route.fulfill({ json: { ok: true, logs: [{
+            id: "log-first-v2", status: "success", projectId: "canvas0", nodeId: "h3", segmentId: "clip-A",
+            outputs: [{ storageKey: "video:first-v2" }], startedAt: "2025-02-03T10:02:00Z", finishedAt: "2025-02-03T10:03:00Z",
+        }] } });
         if (path === production) return route.fulfill({ json: { ok: true, production: {
             episodeId: "ep0", revision, draft: { director: { source, sourceHash, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
         } } });
@@ -257,12 +261,15 @@ export async function checkStudioFinal(page, origin, theme) {
     await dialog.getByText(oldLine, { exact: true }).waitFor();
     await dialog.getByText(/0\.80.*3\.00.*句内识别词间隔较长/).waitFor();
     const auditVideo = dialog.locator("video");
-    await page.waitForFunction(() => document.querySelector('[role="dialog"] video')?.readyState >= 1, undefined, { timeout: 10_000 });
+    // The closed cut-point modal keeps its video mounted; only poll the visible dialogue player.
+    const visibleAuditVideo = '[role="dialog"]:not([aria-hidden="true"]) video';
+    await page.waitForFunction(selector => Array.from(document.querySelectorAll(selector))
+        .some(video => video.getClientRects().length > 0 && video.readyState >= 1), visibleAuditVideo, { timeout: 10_000 });
     await auditVideo.evaluate(v => v.addEventListener("seeked", () => {
         v.pause(); v.dataset.auditSeek = String(v.currentTime);
     }, { once: true }));
     await dialog.getByRole("button", { name: "复听此处" }).click();
-    await page.waitForFunction(() => !!document.querySelector('[role="dialog"] video')?.dataset.auditSeek, undefined, { timeout: 10_000 });
+    await dialog.locator("video[data-audit-seek]").waitFor({ timeout: 10_000 });
     assert.ok(Math.abs(await auditVideo.evaluate(v => Number(v.dataset.auditSeek)) - 0.55) < 0.12, "review the gap with pre-roll, not the beginning of its line");
     // A workflow-only revision must preserve a valid report, with zero audit reads or writes.
     const previousStatus = await panel.locator("[data-studio-final-status]").textContent();
@@ -311,5 +318,40 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.equal(await dialog.getByText(newLine, { exact: true }).count(), 0);
     assert.equal(auditRequests.length, 4);
     await page.keyboard.press("Escape");
+    // Replacing an adopted take leaves the previous assembled file downloadable. Review must
+    // now play the replacement itself, so a note cannot describe F1 while being saved against A2.
+    const oldFinal = workflow.finalResource.storageKey;
+    currentA.resultStorageKey = "video:first-v2";
+    select("A", "first-v2");
+    // The adopted A2 log is newer than F1; no explicit stale flag is needed.
+    assert.notEqual(workflow.finalResource.stale, true);
+    revision++;
+    const concatsBefore = concat.length, auditsBefore = auditRequests.length;
+    await notifyClipChange();
+    await panel.locator("[data-studio-final-stale]").waitFor();
+    await row(1).locator("[data-studio-preview-action]").click();
+    await expectShot(1, "video:first-v2", 0);
+    const historical = panel.locator("[data-studio-download-final]");
+    assert.equal(await historical.isEnabled(), true);
+    assert.equal(workflow.finalResource.storageKey, oldFinal);
+    const replacementNote = panel.locator('[data-studio-shot-note="1"]');
+    await replacementNote.fill("复核替换后的推门动作");
+    const saved = page.waitForResponse(r => r.request().method() === "POST"
+        && new URL(r.url()).pathname === production + "/ops"
+        && r.request().postDataJSON().ops[0].patch.finalReviewNotes?.some(n => n.text === "复核替换后的推门动作"));
+    await replacementNote.press("Enter");
+    await saved;
+    assert.equal(workflow.finalReviewNotes.find(n => n.text === "复核替换后的推门动作")?.videoKey, "video:first-v2");
+    // A new assembly can be reviewed again; a later explicit invalidation switches it back to Clips.
+    workflow.finalResource = { storageKey: "video:final-v2", at: "2025-02-03T10:04:00Z" };
+    revision++;
+    await notifyClipChange();
+    await expectShot(1, "video:final-v2", 0);
+    workflow.finalResource.stale = true;
+    revision++;
+    await notifyClipChange();
+    await expectShot(1, "video:first-v2", 0);
+    assert.equal(concat.length, concatsBefore);
+    assert.equal(auditRequests.length, auditsBefore);
     console.log(theme, "passed: full shot list, missing video, cross-Clip seek/navigation/download, stable review notes, ordered composition and final seek");
 }
