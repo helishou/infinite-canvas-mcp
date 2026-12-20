@@ -5,7 +5,7 @@ import type { H3Ref, H3ReferenceRetention, H3Segment, H3SubjectDefinition } from
 import { H3Icon } from "./H3Icon";
 import { StoryboardDialogueStrip } from "./StoryboardDialogueStrip";
 import type { StoryboardSpeakerOption } from "./StoryboardDialogueStrip";
-import { inferReferenceRole, refsForSegment, refsForSubmission, segmentRefsPatch, withSegmentRefs } from "../services/h3-data";
+import { displayReferenceName, inferReferenceRole, refsForSegment, refsForSubmission, segmentRefsPatch, withSegmentRefs } from "../services/h3-data";
 import { sameRef } from "../services/h3-compatibility";
 import { orderedGroupStoryboardRefs } from "../services/h3-refs";
 import { storyboardShotMarkers } from "../services/h3-storyboard-markers";
@@ -686,11 +686,12 @@ function editorReferenceOptions(ctx: CanvasNodeContext, segment: H3Segment | und
   for (const { ref, ordinal } of mentionItems) {
     const group = ref.groupId ? segment?.h3CharacterGroups?.[ref.groupId] : undefined;
     const isOutfit = Boolean(group && ref.outfitId);
-    const label = isOutfit ? `服装 · ${ref.name}` : ref.type === "image" ? `图片${ordinal}` : ref.type === "video" ? `视频${ordinal}` : `音频${ordinal}`;
+    const name = displayReferenceName(ref, ordinal, "");
+    const label = isOutfit ? `服装 · ${name}` : ref.type === "image" ? `图片${ordinal}` : ref.type === "video" ? `视频${ordinal}` : `音频${ordinal}`;
     const owner = ref.type === "image" ? mapping.subjectMap.find(subject => subject.pictures.includes(ordinal)) : undefined;
     const token = `<${ref.type === "image" ? "Picture" : ref.type === "video" ? "Video" : "Audio"} ${ordinal}>`;
-    refs.push({ label, displayLabel: isOutfit ? label : ref.name || label,
-      title: isOutfit ? `${group?.characterName || "角色"} · 服装参考` : ref.name,
+    refs.push({ label, displayLabel: isOutfit ? label : name || label,
+      title: isOutfit ? `${group?.characterName || "角色"} · 服装参考` : name,
       kind: ref.type, previewUrl: ref.url,
       insert: owner ? `<Subject ${owner.ordinal}> is the visual content referenced from ${token}` : token,
       tokens: ref.bindingId ? [token, `{{ref:${ref.bindingId}}}`] : [token] });
