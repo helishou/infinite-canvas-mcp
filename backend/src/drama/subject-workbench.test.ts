@@ -914,3 +914,51 @@ test("v2 Shot saves existing picture bindings and keyframes through separate sou
     assert.deepEqual(resolveSubjectPictureBindingIds(explicitSubject, explicitUsage).bindingIds, []);
     assert.deepEqual((service.get("ep").draft.director!.source.subject_registry as any[])[0].pictureBindings.map((binding: any) => binding.id).sort(), ["P_ALT", "P_ID"]);
 });
+
+test("formal Shot Picture edits distinguish planned source nodes from claims on an exact archived result", async t => {
+    const service = fixture(t, true, (db, directory) => {
+        const filePath = path.join(directory, "valid.png");
+        fs.writeFileSync(filePath, Buffer.from("picture"));
+        db.upsertMediaFile({ storageKey: "image:chosen", filePath, mimeType: "image/png", bytes: 7, width: 1, height: 1, durationMs: null, createdAt: new Date().toISOString() });
+        const images = [{ id: "valid", storageKey: "image:chosen" }];
+        db.applyCanvasProjectOperations("CANVAS_EP", undefined, [
+            { type: "add_node", id: "EMPTY", nodeType: "character", position: { x: 0, y: 0 }, metadata: { characterImages: [] } },
+            { type: "add_node", id: "FILLED", nodeType: "character", position: { x: 0, y: 0 }, metadata: { characterImages: images, characterPrimaryIndex: 0 } },
+        ], { runtimeWrite: true });
+    });
+    const director = directorV2(), source = director.source as any;
+    const subject = source.subject_registry[0], base = subject.pictureBindings[0];
+    subject.pictureBindings = [
+        { ...base, id: "planned", assetId: "DRAFT", sourceNode: { projectId: "CANVAS_EP", nodeId: "EMPTY" }, selection: { mode: "node_selection" } },
+        { ...base, id: "gone", assetId: "EXACT", sourceNode: { projectId: "CANVAS_EP", nodeId: "EMPTY" }, selection: { mode: "selected_result", resultId: "absent" }, defaultFor: [] },
+        { ...base, id: "valid", assetId: "VALID", sourceNode: { projectId: "CANVAS_EP", nodeId: "FILLED" }, selection: { mode: "selected_result", resultId: "valid" }, defaultFor: [] },
+    ];
+    const usage = { ...source.shots[0].subject_usages[0], pictureBindingMode: "explicit", pictureBindingIds: [] };
+    source.shots[0].subject_usages = [usage];
+    director.sourceHash = directorHash(source);
+    const saved = await service.edit("ep", { operationId: "seed-selection-options", ops: [{ type: "set_director_production", director }] });
+    const request = (operationId: string, selected: string[]) => ({ operationId, ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { subject_usages: [{ ...usage, pictureBindingIds: selected }] } }] });
+    const planned = request("planned-selection", ["planned"]);
+    const advisory = await service.preflight("ep", { action: "edit", request: planned });
+    assert.equal(advisory.valid, true);
+    assert.ok(advisory.diagnostics.some(item => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.severity === "warning" && item.path.includes("planned")));
+    const committed = await service.edit("ep", planned);
+    assert.equal(committed.revision, saved.revision + 1);
+    assert.ok(productionWriteReceipt(committed).writeDiagnostics?.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("planned")));
+    const broken = request("pinned-selection", ["planned", "gone"]);
+    const rejected = await service.preflight("ep", { action: "edit", request: broken });
+    assert.equal(rejected.valid, false);
+    assert.ok(rejected.diagnostics.some(item => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("gone")));
+    await assert.rejects(async () => service.edit("ep", broken), (error: any) => error.diagnostics.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("gone")));
+    assert.equal(service.get("ep").revision, committed.revision);
+    const scopedReplace = { operationId: "same-selection-via-scoped-replace", ops: [{ type: "replace_director_clip_storyboard", segmentId: "C1",
+        patch: true, shots: [{ id: "S1", subject_usages: [{ ...usage, pictureBindingIds: ["gone"] }] }] }] };
+    await assert.rejects(async () => service.edit("ep", scopedReplace), (error: any) => error.diagnostics.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING"));
+    assert.equal(service.get("ep").revision, committed.revision);
+    const fixed = await service.edit("ep", request("pinned-selection", ["planned", "valid"]));
+    assert.equal(fixed.revision, committed.revision + 1);
+    assert.equal(productionWriteReceipt(fixed).writeDiagnostics, undefined, "unchanged planned selections do not warn again");
+    assert.deepEqual((fixed.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["planned", "valid"]);
+    const text = await service.edit("ep", { operationId: "unrelated", ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { title: "Another title" } }] });
+    assert.equal(productionWriteReceipt(text).writeDiagnostics, undefined);
+});

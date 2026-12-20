@@ -93,6 +93,7 @@ import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receip
 import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-storage.js";
 import type { NativeProductionTarget } from "./native-generation.js";
 import { applyDraftOperation, defersProjection } from "./production-edit/dispatch.js";
+import { changedSubjectPictureClaims } from "./production-edit/picture-claims.js";
 import { invalidateStructure, record, type EditContext } from "./production-edit/contract.js";
 
 export { legacySharedBindingIds, localBindingsShadowedByShared } from "./production-edit/subjects.js";
@@ -296,6 +297,8 @@ const PRODUCTION_TABLES = {
  */
 export type SubjectPictureResolutionContext = {
     canvasProjects?: Map<string, ReturnType<BackendDatabase["getCanvasProject"]>>;
+    /** Edit preflight: check only newly chosen subject bindings; a floating selection may still be a draft. */
+    editBindingIds?: ReadonlySet<string>;
     h3Modes?: { canvas: ReturnType<BackendDatabase["getCanvasProject"]>; index: ReturnType<typeof productionClipModes> };
 };
 
@@ -444,10 +447,11 @@ export class EpisodeProductionService {
         const director = structuredClone(input), productionCanvasId = this.episodeInfo(id).canvasId;
         stripLegacySharedAssetPointers(director);
         this.validateSubjectEntityOwnership(id, director);
-        if (!productionCanvasId) throw new Error("SUBJECT_IMAGE_PRODUCTION_CANVAS_MISSING: 制作对象尚未绑定画布");
+        const editBindingIds = shared?.editBindingIds;
+        if (!productionCanvasId && !editBindingIds) throw new Error("SUBJECT_IMAGE_PRODUCTION_CANVAS_MISSING: 制作对象尚未绑定画布");
         const assetPlans = clipRows(director.source.asset_plan), subjects = clipRows(director.source.subject_registry);
         const shotsById = new Map(clipRows(director.source.shots).map(shot => [String(shot.id), shot]));
-        const canvas = this.cachedCanvasProject(productionCanvasId, shared?.canvasProjects);
+        const canvas = productionCanvasId ? this.cachedCanvasProject(productionCanvasId, shared?.canvasProjects) : null;
         const index = shared?.h3Modes && shared.h3Modes.canvas === canvas ? shared.h3Modes.index
             : productionClipModes(canvas?.nodes, { kind: this.ownerKind, id });
         if (shared) shared.h3Modes = { canvas, index };
@@ -552,11 +556,18 @@ export class EpisodeProductionService {
             if (previewSubjects.size && !previewSubjects.has(subjectId)) continue;
             const bindingId = String(binding.id || ""), assetId = String(binding.assetId || bindingId);
             if (!forCompilation && previewSubjects.has(subjectId)) usedBindings.add(bindingId);
-            if (!usedBindings.has(bindingId)) continue;
+            if (editBindingIds ? !editBindingIds.has(bindingId) : !usedBindings.has(bindingId)) continue;
             const bindingPath = sourcePath || `subject_registry.${subjectId}.pictureBindings.${bindingId}`;
             const plan = assetPlans.find(asset => String(asset.asset_id || asset.id) === assetId);
             const ref = binding.sourceNode && typeof binding.sourceNode === "object" ? binding.sourceNode as Record<string, any> : {};
             const projectId = String(ref.projectId || ""), nodeId = String(ref.nodeId || "");
+            const pendingEditPicture = Boolean(editBindingIds && (!productionCanvasId || projectId === productionCanvasId)
+                && binding.selection?.mode !== "selected_result" && !director.assets[assetId]?.storageKey);
+            if (!productionCanvasId) {
+                unresolvedBinding({ code: "SUBJECT_IMAGE_PRODUCTION_CANVAS_MISSING", path: `${bindingPath}.sourceNode`, targetId: bindingId,
+                    message: `资产 ${assetId} 尚未绑定制作画布，生成前请绑定可读取的图片来源`, severity: "error" }, bindingId, pendingEditPicture);
+                continue;
+            }
             const project = projectId ? projectCache.get(projectId) || this.db.getCanvasProject(projectId) : null;
             if (projectId && !projectCache.has(projectId)) projectCache.set(projectId, project);
             const node = (project?.nodes as Array<Record<string, any>> | undefined)?.find(item => item.id === nodeId);
@@ -575,7 +586,7 @@ export class EpisodeProductionService {
             // Quick Storyboard frames are already archived H3 reference assets. They
             // have no image-node owner; verify the exact H3 Clip binding, then resolve
             // their bytes by storageKey instead of dereferencing a fabricated node.
-            const directStoredMedia = !isSharedAsset && Boolean(old?.storageKey)
+            const directStoredMedia = !(editBindingIds && binding.selection?.mode === "selected_result") && !isSharedAsset && Boolean(old?.storageKey)
                 && (!projectId && !nodeId || archivedQuickStoryboardReference);
             const sharedBindingError = (stage: NonNullable<ProductionDiagnostic["details"]>["stage"], reason: string, message: string): never => {
                 throw new ProductionValidationError([{
@@ -618,12 +629,13 @@ export class EpisodeProductionService {
                     clipIds.length ? `Clip：${clipIds.join("、")}` : undefined,
                     shotId ? `Shot：${shotId}` : undefined,
                 ].filter(Boolean).join("；");
-                throw new ProductionValidationError([{
+                unresolvedBinding({
                     code: "SUBJECT_IMAGE_SOURCE_MISSING", path: `${bindingPath}.sourceNode`, targetId: bindingId,
                     ...(shotId ? { shotId } : {}),
-                    message: `图片参考来源画布或节点不存在${location ? `（${location}）` : ""}`,
+                    message: `资产 ${assetId} 的图片来源节点 ${nodeId} 不存在${location ? `（${location}）` : ""}；请重新绑定图片来源`,
                     severity: "error",
-                }]);
+                }, bindingId, pendingEditPicture);
+                continue;
             }
             if (isSharedAsset) {
                 if (!sharedSource) sharedBindingError("source_resolution", "shared_source_missing", "共享素材计划缺少正式来源身份");
@@ -678,7 +690,11 @@ export class EpisodeProductionService {
                 slot = { id: `asset:${assetId}`, storageKey: old!.storageKey, generationTaskId: old!.generationTaskId };
             } else if (smartImageNode) {
                 const resolved = selectSmartImageResult({ ...metadata, images: orderedImages }, binding.selection as any);
-                if (resolved.error || !resolved.image) throw new ProductionValidationError([{ code: "SUBJECT_IMAGE_RESULT_MISSING", path: `${bindingPath}.selection`, targetId: bindingId, message: resolved.error || "智能节点没有有效结果", severity: "error" }]);
+                if (resolved.error || !resolved.image) {
+                    unresolvedBinding({ code: "SUBJECT_IMAGE_RESULT_MISSING", path: `${bindingPath}.selection`, targetId: bindingId,
+                        message: `资产 ${assetId} 的节点 ${nodeId}：${resolved.error || "没有有效结果"}；请生成或重选已归档图片`, severity: "error" }, bindingId, pendingEditPicture);
+                    continue;
+                }
                 slot = resolved.image as Record<string, any>;
             } else {
                 const selectedResultId = String(binding.selection?.mode === "selected_result" ? binding.selection.resultId || "" : "");
@@ -699,7 +715,7 @@ export class EpisodeProductionService {
                     : references[0];
                 if (!reference?.storageKey) {
                     if (selectedResultId && references.some(item => item.storageKey)) throw new ProductionValidationError([{ code: "SUBJECT_IMAGE_RESULT_MISSING", path: `${bindingPath}.selection`, targetId: bindingId, message: `所选图片结果 ${selectedResultId} 不属于当前来源节点`, severity: "error" }]);
-                    unresolvedBinding({ code: "SUBJECT_IMAGE_RESULT_MISSING", path: `${bindingPath}.selection`, targetId: bindingId, message: "来源节点没有可读取的归档图片", severity: "error" }, bindingId, !old?.storageKey);
+                    unresolvedBinding({ code: "SUBJECT_IMAGE_RESULT_MISSING", path: `${bindingPath}.selection`, targetId: bindingId, message: `资产 ${assetId} 的来源节点 ${nodeId} 没有可读取的归档图片；请生成或重选已归档图片`, severity: "error" }, bindingId, editBindingIds ? pendingEditPicture : !old?.storageKey);
                     continue;
                 }
                 const referencedCharacterImage = selectedCharacterImage || characterImages.find(image => String(image.storageKey || "") === String(reference.storageKey || ""));
@@ -1994,7 +2010,11 @@ export class EpisodeProductionService {
         if (diagnostics.length) { result.nextActions = diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []); return result; }
         let candidate = current.draft;
         try {
-            if (input.action === "edit") candidate = this.simulateEditedCandidate(episodeId, input.request).draft;
+            if (input.action === "edit") {
+                const edited = this.simulateEditedCandidate(episodeId, input.request);
+                candidate = edited.draft;
+                diagnostics.push(...edited.pictureDiagnostics);
+            }
             else if (input.action === "publish") candidate = await this.publishedCandidate(current, input.request.stage, input.request.scope);
             else if (input.action === "compile") {
                 if (!current.draft.director) throw new ProductionValidationError([{ code: "COMPILE_STAGE_NOT_READY", path: "director", message: "请先保存正式导演源稿，再准备编译。", severity: "error" }]);
@@ -3931,7 +3951,12 @@ export class EpisodeProductionService {
             if (!link || link.sourceVersion !== record.publishedVersion || fingerprint(link) !== fingerprint(draft.keyframes[operation.shotId])) throw new Error("关键帧已不是当前发布版本的媒体，不能自动通过");
             published!.keyframeReviews[operation.shotId] = draft.keyframeReviews[operation.shotId];
         }
+        const pictureDiagnostics: ProductionDiagnostic[] = [];
         if (draft.director) {
+            if (isSubjectPromptAssembly(draft.director.source)) {
+                const editBindingIds = changedSubjectPictureClaims(record.draft.director?.source, draft.director.source, input.ops);
+                if (editBindingIds.size) this.resolveSubjectPictureInputs(episodeId, draft.director, [], false, undefined, pictureDiagnostics, { editBindingIds });
+            }
             if (record.draft.director && isSubjectPromptAssembly(draft.director.source)) {
                 const diagnostics = measure("model_prompt_text_validation", () =>
                     changedModelTextIdDiagnostics(record.draft.director!.source, draft.director!.source));
@@ -3941,7 +3966,7 @@ export class EpisodeProductionService {
             const projectId = this.episodeInfo(episodeId).canvasId;
             if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true));
         }
-        return { draft, published, directPromptWrites };
+        return { draft, published, directPromptWrites, pictureDiagnostics };
     }
 
     async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>) {
@@ -4039,6 +4064,7 @@ export class EpisodeProductionService {
         const requestHash = overwriteCompiledPromptTargets?.size
             ? fingerprint({ input, overwriteCompiledPromptTargets: [...overwriteCompiledPromptTargets].sort() }) : fingerprint(input);
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
+        let pictureAdvisories: ProductionDiagnostic[] = [];
         let validatedDirectorFingerprint: string | null | undefined;
         const mutate = (record: ProductionRecord) => {
             // An explicit delete baseline protects the confirmed shot membership, even before canvas materialization.
@@ -4065,7 +4091,8 @@ export class EpisodeProductionService {
                     packets.push(packet); adoptedTasks.push({ taskId: task.id, result: output });
                 }
             }
-            const { draft, published, directPromptWrites: written } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, overwriteCompiledPromptTargets);
+            const { draft, published, directPromptWrites: written, pictureDiagnostics } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, overwriteCompiledPromptTargets);
+            pictureAdvisories = pictureDiagnostics;
             for (const [targetId, prompt] of written) directPromptWrites.set(targetId, prompt);
             if (repartitionShotIds.size || membershipPatchTargets.size) {
                 const before = new Map(record.draft.clipGroups.map(group => [group.id, group.shotIds.join("~")]));
@@ -4198,7 +4225,7 @@ export class EpisodeProductionService {
             skipCanvasProjection: Boolean(archiveOp || canvasClipEdit || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
                 op.type === "set_final_cutpoint_review" || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };
-        const commitPrepared = () => {
+        const commitPrepared = (sourceAdvisories: ProductionDiagnostic[] = []) => {
             const commitStartedAt = performance.now();
             const result = this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, mutate, commitOptions);
             canvasCommits.forEach(commit => this.db.notifyCanvasCommit(commit));
@@ -4210,7 +4237,12 @@ export class EpisodeProductionService {
             // 直改熔断放行回执标记：本批次含经熔断放行的 set_director_clip_prompt 时标 source=direct_clip_edit。
             if (input.ops.some((op: any) => op.type === "set_director_clip_prompt" && op.allowDirectClipEdit === true)) (result as any).source = "direct_clip_edit";
             onStage?.("commit_prepared", Math.round(performance.now() - commitStartedAt));
-            return result;
+            const advisory = [...pictureAdvisories, ...sourceAdvisories];
+            const writeDiagnostics = advisory.slice(0, 20).map(item => ({
+                code: item.code, targetId: item.targetId, path: item.path, severity: item.severity,
+                message: item.message.length > 240 ? `${item.message.slice(0, 239)}…` : item.message,
+            }));
+            return writeDiagnostics.length ? Object.assign(result, { writeDiagnostics, writeDiagnosticCount: advisory.length }) : result;
         };
         if (!shouldValidateSource) return commitPrepared();
         if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
@@ -4238,14 +4270,7 @@ export class EpisodeProductionService {
         return validation.catch(error => {
             if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return [] as ProductionDiagnostic[];
             throw error;
-        }).finally(() => onStage?.("acheng_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => {
-            const result = commitPrepared();
-            const writeDiagnostics = advisory.slice(0, 20).map(item => ({
-                code: item.code, targetId: item.targetId, path: item.path, severity: item.severity,
-                message: item.message.length > 240 ? `${item.message.slice(0, 239)}…` : item.message,
-            }));
-            return writeDiagnostics.length ? Object.assign(result, { writeDiagnostics, writeDiagnosticCount: advisory.length }) : result;
-        });
+        }).finally(() => onStage?.("acheng_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => commitPrepared(advisory));
     }
 
     async previewImpact(episodeId: string, stage: "script" | "shots" | "director"): Promise<ProductionImpact> {
