@@ -350,7 +350,9 @@ export class HermesAgent {
                 // 带上编辑器 MCP 规格：网关重启后只有指纹落盘，规格必须由客户端补交，
                 // 否则那一轮会报「此聊天的 API 密钥已更改」(launch_credentials_unavailable)。
                 await client.loadSession(thread.sessionId, thread.cwd, mcpServers);
-                const session: HermesSession = { sessionId: thread.sessionId, model: thread.model };
+                // A loaded ACP session can still be using the old model. The thread already
+                // contains the requested selection for this turn, not an ACP acknowledgement.
+                const session: HermesSession = { sessionId: thread.sessionId, model: "" };
                 this.sessions.set(thread.id, session);
                 return session;
             } catch (error) {

@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Switch model during a Director turn. The current turn keeps its model; queued prompts keep the model chosen at enqueue. Reopen a saved Hermes session and verify a new model is applied before the next prompt.
 - Remove an unbound Clip first-frame reference from its tile and from the anchor detail. Reload and confirm the shots, remaining references and shared media are unchanged.
 - Reorder references in the H3 prompt editor. Check that numeric labels and tooltips follow the current order and descriptive character and outfit names remain intact.
 - Verify Shot-bound keyframes appear in their Shot. Inspect a Clip-level keyframe from the track header and confirm it does not fill a Shot or change submitted Picture numbers.

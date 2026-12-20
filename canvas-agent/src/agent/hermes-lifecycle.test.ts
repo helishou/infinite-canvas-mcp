@@ -163,6 +163,23 @@ test("主动取消只清理本会话审批，不把 -32603 或残片当成功；
     assert.deepEqual(f.frames.filter(x => !x.method).map(x => x.result.outcome), [{ outcome: "cancelled" }, { outcome: "selected", optionId: "yes" }]);
 });
 
+test("恢复旧 Hermes 会话时，先切换本轮所选模型再发送", { timeout: 8000 }, async t => {
+    const f = fixture(t);
+    const db = new Map<string, unknown>([["ai.config", { channels: [{ id: "fixture", kind: "hermes", models: [{ name: "old" }, { name: "new" }] }] }]]);
+    const agent = new HermesAgent({ get: key => db.get(key), set: (key, value) => db.set(key, structuredClone(value)) }, "http://127.0.0.1:1", "fake");
+    const { id } = agent.startThread(process.cwd(), "fixture::old");
+    (db.get("agent.hermes.thread:" + id) as Frame).sessionId = "saved-session";
+    await agent.warm();
+
+    const turn = agent.run("换模型", f.emit, [], { threadId: id, model: "fixture::new" });
+    const request = await f.prompt("换模型");
+    const updates = f.frames.filter(frame => frame.method === "session/load" || frame.method === "session/set_model" || frame.method === "session/prompt");
+    assert.deepEqual(updates.map(frame => frame.method), ["session/load", "session/set_model", "session/prompt"]);
+    assert.deepEqual(updates[1].params, { sessionId: "saved-session", modelId: "new" });
+    await f.send({ id: request.id, result: { stopReason: "end_turn" } });
+    await turn;
+});
+
 test("导演历史保留原始提问、未完成文本和真实错误，读取进行中的会话不伪造中断", { timeout: 8000 }, async t => {
     const f = fixture(t);
     const db = new Map<string, unknown>([["ai.config", { channels: [{ id: "test", kind: "hermes", models: [{ name: "fake" }] }] }]]);

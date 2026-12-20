@@ -266,6 +266,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
     const [reconnectEpoch, setReconnectEpoch] = useState(0);
     const loadThreadsSequenceRef = useRef(0);
     const threadMessagesRef = useRef(new Map<string, AgentChatItem[]>());
+    const unsentModelRef = useRef<{ threadId: string; model: string } | null>(null);
     const pendingHistoryModelRef = useRef<{ threadId: string; model: string } | null>(null);
     const authoritativeHistoryTurnsRef = useRef(new Set<string>());
     const liveTurnKeysRef = useRef(new Set<string>());
@@ -311,7 +312,9 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
             const latest = useAgentStore.getState();
             if (sequence !== loadThreadsSequenceRef.current || latest.activeThreadId !== threadId) return false;
             const historyModel = String(thread.thread?.model || "").trim();
-            if (historyModel) {
+            const unsentModel = unsentModelRef.current;
+            if (historyModel && (!unsentModel || unsentModel.threadId !== threadId || unsentModel.model === historyModel)) {
+                if (unsentModel?.threadId === threadId) unsentModelRef.current = null;
                 const selected = selectAvailableAgentModel(latest.models, historyModel, latest.reasoningEffort);
                 if (selected.model === historyModel) {
                     pendingHistoryModelRef.current = null;
@@ -994,8 +997,19 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
             if (queuedItem) setAgentState({ sending: false });
             return queuedItem && isBusyNow ? { status: "busy" } : queuedItem ? { status: "failed", error: t("agent.queue.sendFailed") } : false;
         }
-        const availableModel = currentBeforeSend.models.find((item) => item.model === currentBeforeSend.model);
-        const requestedEffort = availableModel?.supportedReasoningEfforts.some((item) => item.reasoningEffort === currentBeforeSend.reasoningEffort) ? currentBeforeSend.reasoningEffort : undefined;
+        const requestedModel = queuedPayload?.model ?? currentState.model;
+        const chosenEffort = queuedPayload?.reasoningEffort ?? currentState.reasoningEffort;
+        const availableModel = currentBeforeSend.models.find((item) => item.model === requestedModel);
+        const cannotSendModel = requestedModel && !availableModel
+            ? rt("selectedModelUnavailable", { model: requestedModel })
+            : modelNeedsNewConversation(availableModel, expectedThreadId) ? rt("queuedModelRuntimeChanged") : "";
+        if (cannotSendModel) {
+            setAgentState({ sending: false });
+            if (queuedItem) return { status: "failed", error: cannotSendModel };
+            message.warning(cannotSendModel);
+            return false;
+        }
+        const requestedEffort = availableModel?.supportedReasoningEfforts.some((item) => item.reasoningEffort === chosenEffort) ? chosenEffort : undefined;
         loadThreadsSequenceRef.current += 1;
         const requestThreadId = expectedThreadId;
         setAgentState({ ...(!queuedItem && !scopedTaskInput ? { prompt: "", attachments: [], canvasReferences: [] } : {}), productionTurnObject: object, activity: rt("sending"), sending: true, loadingThreads: false, activeTurnId: "", messages: currentBeforeSend.messages });
@@ -1550,6 +1564,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
         loadThreadsSequenceRef.current += 1;
         threadMessagesRef.current.clear();
         pendingHistoryModelRef.current = null;
+        unsentModelRef.current = null;
         authoritativeHistoryTurnsRef.current.clear();
         liveTurnKeysRef.current.clear();
         threadOperationRef.current = 0;
@@ -1643,6 +1658,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
         // 按该模型所属渠道记住选择，作为该渠道下次新对话的初始模型。
         const modelByEngine = rememberModelByEngine(current.modelByEngine, selected);
         const engine = modelEngine(selected);
+        unsentModelRef.current = { threadId: current.activeThreadId, model };
         setAgentState({ model, reasoningEffort: effort || "", modelByEngine, ...(engine ? { agentEngine: engine } : {}) });
         if (needsConversation && await startNewThread({ preserveSkill: true })) message.info(rt("modelConversationCreated"));
     };
