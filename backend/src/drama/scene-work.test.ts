@@ -10,11 +10,12 @@ import { directorSceneWorkSchema, dramaProductionPlanSchema, type DirectorProduc
 import { mergeSceneSource, SceneWorkCoordinator } from "./scene-work.js";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "./production.js";
-import { ProductionCompilationService } from "./compilation.js";
 import { promptHash } from "./director.js";
 import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import { createStores } from "../stores/index.js";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import type { H3Segment } from "../canvas/h3-run-input.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { validateSharedAssetSourceIdentity } from "./shared-assets.js";
@@ -42,19 +43,18 @@ function fixture(t: test.TestContext) {
     const source = { version: 2, prompt_assembly: { version: 2 }, brief: "confirmed", fps_num: 24, fps_den: 1, subject_registry: [], character_registry: [], scene_registry: [], script_scenes: [{ id: "A", scene_id: "ROOM", beat_ids: ["a"] }, { id: "B", scene_id: "ROOM", beat_ids: ["b"] }], shots: [], segments: [], utterances: [], asset_plan: [], asset_cards: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } };
     const director: DirectorProduction = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" }, source, sourceHash: compilationHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], workflow: {}, unresolved: [], executionAuthorized: false };
     service.edit("ep", { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { parallelScenes: true, reviewPolicy: { mode: "manual", shared: "manual", scene: "manual" } } }] });
-    const compilations = new ProductionCompilationService(service, path.join(root, "compile"));
-    const coordinator = new SceneWorkCoordinator(service, compilations, undefined, "ep", { run: async () => { throw new Error("model must not run before shared review"); } });
+    const coordinator = new SceneWorkCoordinator(service, undefined, "ep", { run: async () => { throw new Error("model must not run before shared review"); } });
     t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
     return { root, db, service, director, coordinator };
 }
 
-function compilableFixture(t: test.TestContext) {
+function compilableFixture(t: test.TestContext, firstMode: "T2VA" | "Ref2VA" = "T2VA") {
     const value = fixture(t), current = value.service.get("ep"), director = structuredClone(current.draft.director!);
     director.source.scene_registry = [{ id: "ROOM", name: "Room" }];
     director.source.ledger.timelines = ["A", "B"].map(id => ({ id: `timeline-${id}`, start_frame: 0 }));
     director.source.shots = ["A", "B"].map((id, index) => ({ id: `S${id}`, source_scene_id: id, scene_id: "ROOM", story_beat_ids: [id.toLowerCase()],
         timeline_id: `timeline-${id}`, story_order: index, duration_frames: 120, visual: `Scene ${id} action.`, camera: { framing: "MS", attention_subject_ids: [] }, subject_usages: [], keyframes: [], utterance_refs: [] }));
-    director.source.segments = ["A", "B"].map(id => ({ id: `SEG-${id}`, timeline_id: `timeline-${id}`, shot_ids: [`S${id}`], mode: "T2VA" }));
+    director.source.segments = ["A", "B"].map(id => ({ id: `SEG-${id}`, timeline_id: `timeline-${id}`, shot_ids: [`S${id}`], mode: id === "A" ? firstMode : "T2VA" }));
 
     director.sourceHash = compilationHash(director.source);
     value.service.edit("ep", { operationId: "seed-compilable-source", expectedRevision: current.revision, ops: [{ type: "set_director_production", director }] });
@@ -127,7 +127,7 @@ function sharedReviewFixture(t: test.TestContext, partial = false, verdict: "app
     service.edit(id, { operationId: "shared-seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { parallelScenes: true, reviewPolicy: { mode: "automatic", shared: "automatic", scene: "automatic" } } }] });
     service.publish(id, { operationId: "shared-publish", expectedRevision: 1, stage: "director" });
     const agents: any[] = [];
-    const coordinator = new SceneWorkCoordinator(service, new ProductionCompilationService(service, path.join(root, "shared-compile")), undefined, "canvas", { run: async request => {
+    const coordinator = new SceneWorkCoordinator(service, undefined, "canvas", { run: async request => {
         agents.push(request); request.onThread("review-thread"); request.onTurn?.("review-turn");
         const payload = JSON.parse(request.prompt.slice(request.prompt.lastIndexOf("\n") + 1));
         assert.equal(request.review, true); assert.equal(request.images?.length, payload.media.length);
@@ -193,7 +193,7 @@ test("shared review authorization can wait for media and resume after restart wi
     db.applyCanvasProjectOperations(id, undefined, [{ type: "update_node", id: "K1", metadata: { propName: "K1", propImage: { storageKey: "image:K1", url: "/media/K1.png", name: "K1", width: 8, height: 8, bytes: 2, mimeType: "image/png", sha256: promptHash("K1") } } }]);
     service.bindDirectorAsset(id, service.get(id).publishedVersion, "K1", "image:K1");
     let calls = 0;
-    const recovered = new SceneWorkCoordinator(service, new ProductionCompilationService(service, path.join(root, "restarted-compile")), undefined, "canvas", { run: async request => {
+    const recovered = new SceneWorkCoordinator(service, undefined, "canvas", { run: async request => {
         calls++; assert.equal(request.model, "frozen-model"); assert.equal(request.effort, "high");
         const payload = JSON.parse(request.prompt.slice(request.prompt.lastIndexOf("\n") + 1));
         return { threadId: "recover-audit", output: { verdict: "approved", evidence: "mock vision inspected", inspectedMedia: payload.media.map((item: any) => item.storageKey), unresolved: [] } };
@@ -239,7 +239,7 @@ test("shared review restart consumes the cached completed response without anoth
     assert.equal(work.status, "awaiting_review");
     service.edit(id, { operationId: "restore-precrash-state", expectedRevision: current.revision, ops: [{ type: "set_director_workflow", patch: { sharedReviewWorks: { [work.workId]: { ...work, status: "running" } } } }] }, undefined, true);
     let called = 0;
-    const recovered = new SceneWorkCoordinator(service, new ProductionCompilationService(service, path.join(root, "recovered")), undefined, "canvas", { run: async () => { called++; throw new Error("must not rerun model"); } });
+    const recovered = new SceneWorkCoordinator(service, undefined, "canvas", { run: async () => { called++; throw new Error("must not rerun model"); } });
     recovered.recover(id);
     await waitForState(() => service.get(id).draft.director!.workflow.sharedReviewWorks![work.workId].status, status => status === "succeeded", "cached review recovery");
     assert.equal(called, 0); assert.equal(service.get(id).draft.director!.workflow.sharedReviewWorks![work.workId].status, "succeeded");
@@ -293,7 +293,7 @@ test("none review policy starts scene work without shared media or a review-agen
     service.edit("ep", { operationId: "seed-no-review", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { reviewPolicy: { mode: "none", shared: "none", scene: "none" } } }] });
     let calls = 0;
-    const coordinator = new SceneWorkCoordinator(service, new ProductionCompilationService(service, path.join(root, "scene-none")), undefined, "ep", { run: async request => {
+    const coordinator = new SceneWorkCoordinator(service, undefined, "ep", { run: async request => {
         calls++;
         assert.notEqual(request.review, true);
         throw new Error("stop after confirming source work started");
@@ -408,6 +408,7 @@ test("scene source merge rejects shared and other-scene writes, keeps unrelated 
     source.shots = [{ id: "S-A", source_scene_id: "A", scene_id: "ROOM", story_order: 0, duration_frames: 120, visual: "visible event" }];
     source.segments = [{ id: "SEG-A", shot_ids: ["S-A"], mode: "T2VA" }];
     assert.ok(mergeSceneSource(director, work, { ...response, sourceJson: JSON.stringify(source) }).director);
+    assert.throws(() => mergeSceneSource(director, work, { ...response, sourceJson: JSON.stringify(source), clipPrompts: [{segmentId:"SEG-A", prompt:testClipBody("Refer to <Picture 1>")}] }), /SCENE_CLIP_PICTURE_UNRESOLVED/);
     source.shots[0].source_scene_id = "B";
     assert.throws(() => mergeSceneSource(director, work, { ...response, sourceJson: JSON.stringify(source) }), /OUTSIDE_SCOPE/);
     source.shots = []; source.brief = "changed shared story";
@@ -504,18 +505,10 @@ test("authorizing an unfinished work does not restart its running worker or unpa
     assert.ok(after.every(work => work.generationAuthorized));
 });
 
-test("scene coordinator progresses independent source, scoped compilation and H3 closeout without legacy review gates", async t => {
+test("scene coordinator progresses independent source, direct H3 authoring and frozen canvas closeout without legacy review gates", async t => {
     const { service, db, root, director } = compilableFixture(t), stores = createStores(db);
     director.engine = resolveAchengEngine();
     service.edit("ep", { operationId: "runtime", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { storyboardImageMode: "skip", h3Model: "fake-h3", videoAspectRatio: "16:9", videoAspectRatioConfirmed: true, reviewPolicy: { mode: "mixed", shared: "manual", scene: "automatic" } } }] });
-    const compiler = (input: DirectorProduction) => {
-        const artifacts = (input.source.segments as any[]).map(segment => {
-            const prompt = `integrated_multimodal_description:\n[Shot 1] ${segment.id} moves.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A\n`;
-            return { id: segment.id, targetId: segment.id, kind: "h3" as const, status: "ready" as const, prompt, sha256: promptHash(prompt), sourceHash: input.sourceHash, references: [], receipt: { engine: input.engine, promptHash: promptHash(prompt), sourceHash: input.sourceHash, engineRuntimeId: input.engine.runtimeId, validator: "mock" } };
-        });
-        return { director: { ...input, artifacts }, exitCode: 0, diagnostics: [], audit: {}, sourceAdjustments: [], acceptance: {} };
-    };
-    const compilation = new ProductionCompilationService(service, path.join(root, "compiler"), compiler);
     let generated = 0;
     const generation = { start: async (command: any) => {
         generated++; const task = stores.tasks.create(command.idempotencyKey, "canvas-h3-run", command, {});
@@ -525,7 +518,7 @@ test("scene coordinator progresses independent source, scoped compilation and H3
         stores.tasks.update(task.id, { status: "succeeded", result: { media: [{ storageKey }] } }); return { taskId: task.id };
     } } as unknown as CanvasGenerationService;
     const runner = new EpisodeProductionRunner(service, stores, generation);
-    const coordinator = new SceneWorkCoordinator(service, compilation, runner, "episode", { run: async request => {
+    const coordinator = new SceneWorkCoordinator(service, runner, "episode", { run: async request => {
         if (request.review) {
             const payload = JSON.parse(request.prompt.slice(request.prompt.lastIndexOf("\n") + 1));
             return { threadId: "review", output: { verdict: payload.source.script_scenes[0].id === "A" ? "needs_human" : "approved", evidence: "mock scene A needs a creative decision; B can proceed", inspectedMedia: [], unresolved: [] } };
@@ -535,14 +528,22 @@ test("scene coordinator progresses independent source, scoped compilation and H3
         source.shots = [{ id: `shot-${sceneId}`, source_scene_id: sceneId, scene_id: "ROOM", story_beat_ids: [sceneId === "A" ? "a" : "b"], timeline_id: sceneId === "A" ? "timeline-A" : "timeline-B", story_order: storyOrder,
             duration_frames: 120, visual: "move", camera: { framing: "MS", attention_subject_ids: [] }, subject_usages: [], keyframes: [], utterance_refs: [] }];
         source.segments = [{ id: `segment-${sceneId}`, timeline_id: sceneId === "A" ? "timeline-A" : "timeline-B", shot_ids: [`shot-${sceneId}`], mode: "T2VA" }];
-        return { threadId: `agent-${sceneId}`, output: { status: "complete", sourceJson: JSON.stringify(source), shotInputsJson: JSON.stringify({ [`shot-${sceneId}`]: { assetIds: [], keyframePolicy: "none" } }), boundariesJson: "[]", evidence: ["mock authoring"], unresolved: [], cursor: "" } };
+        return { threadId: `agent-${sceneId}`, output: { status: "complete", sourceJson: JSON.stringify(source), shotInputsJson: JSON.stringify({ [`shot-${sceneId}`]: { assetIds: [], keyframePolicy: "none" } }), boundariesJson: "[]", clipPrompts: [{ segmentId: `segment-${sceneId}`, prompt: `subject_definitions:\nA figure.\nsummary:\nScene ${sceneId}.\nretention_analysis:\nN/A\ndetailed_description:\n[Shot 1] Scene ${sceneId} moves.\noverall_soundscape:\nFootsteps.\nnon_diegetic_music:\nN/A` }], evidence: ["mock authoring"], unresolved: [], cursor: "" } };
     } });
-    compilation.onSettled = id => coordinator.wake(id);
     const startInput = { operationId: "parallel-start", expectedRevision: service.get("ep").revision, sceneIds: ["A", "B"], generateMedia: true };
     coordinator.start("ep", startInput);
-    await waitForState(() => { coordinator.wake("ep"); return coordinator.inspect("ep").works.map(work => work.status); }, statuses => statuses.length === 2 && statuses.every(status => status === "succeeded"), "parallel scenes complete H3 closeout", 10000);
+    await waitForState(() => { coordinator.wake("ep"); return coordinator.inspect("ep").works.map(work => ({ status: work.status, stage: work.stage, error: work.error })); }, states => states.length === 2 && states.every(work => work.status === "succeeded"), "parallel scenes complete H3 closeout", 10000);
     const works = coordinator.inspect("ep").works;
     assert.equal(generated, 2);
+    assert.equal(service.get("ep").publishedVersion, 0, "the scene is authored and run from draft canvas inputs");
+    assert.deepEqual(service.get("ep").draft.director!.artifacts, []);
+    for (const id of ["A", "B"]) {
+        const target = `segment-${id}`;
+        const [live] = service.canvasEditorialState("ep", [`segment:${target}`]);
+        assert.match(String(live.current.prompt), new RegExp(`Scene ${id} moves`));
+        const batch = service.listBatches("ep").find(run => run.targets.includes(`segment:${target}`))!;
+        assert.deepEqual(batch.executionSnapshot?.targets.map(item => item.id), [`segment:${target}`]);
+    }
     const formalWorks = service.get("ep").draft.director!.workflow.sceneWorks!;
     const b = Object.values(formalWorks).find(work => work.sceneId === "B")!;
     assert.ok(b.workArtifacts?.length);
@@ -552,7 +553,107 @@ test("scene coordinator progresses independent source, scoped compilation and H3
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(coordinator.inspect("ep").works.length, works.length);
     assert.equal(generated, 2, "completed work must not generate again");
+    const [a,bInput] = service.canvasEditorialState("ep", ["segment:segment-A","segment:segment-B"]);
+    const aResult = service.listBatches("ep").find(batch=>batch.targets.includes("segment:segment-A"))!.submitted[0].taskId;
+    const bResult = service.listBatches("ep").find(batch=>batch.targets.includes("segment:segment-B"))!.submitted[0].taskId;
+    const status = () => service.workflowReadiness("ep","draft").targets.find(t=>t.id==="segment:segment-A")!.status;
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:a.nodeId!,segmentId:a.segmentId!,patch:{resultStorageKey:`video:${bResult}`}}],{runtimeWrite:true});
+    assert.notEqual(status(), "complete", "a different Clip's verified video is not this Clip's result");
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:a.nodeId!,segmentId:a.segmentId!,patch:{resultStorageKey:`video:${aResult}`}}],{runtimeWrite:true});
+    assert.equal(status(),"complete");
+    await service.edit("ep",{operationId:"author-edit", ops:[{type:"set_director_clip_prompt",nodeId:a.nodeId!,segmentId:a.segmentId!,prompt:String(bInput.current.prompt),confirmed:true,allowDirectClipEdit:true,reason:"a different first shot has been requested"}]});
+    assert.notEqual(status(), "complete", "an author edit invalidates the frozen result");
 });
+
+const testClipBody = (text: string) => `subject_definitions:\nA figure.\nsummary:\n${text}.\nretention_analysis:\nN/A\ndetailed_description:\n[Shot 1] ${text}.\noverall_soundscape:\nFootsteps.\nnon_diegetic_music:\nN/A`;
+
+test("legacy compile cursor preserves archive receipts, manual Clip text and an unauthorized media budget", async t => {
+    const { service, db } = compilableFixture(t);
+    const runner = new EpisodeProductionRunner(service, createStores(db), { start: () => { throw Error("unexpected media"); } } as unknown as CanvasGenerationService);
+    const coordinator = new SceneWorkCoordinator(service, runner, "episode", { run: async () => { throw Error("unexpected author"); } });
+    const d = service.get("ep").draft.director!, scope = compilationScopeInput(d, { sceneId: "A" });
+    await runner.prepareTargets("ep", service.get("ep").revision, ["segment:SEG-A"], "prepare-original", { sceneId: "A", inputHash: scope.inputHash }, { directClipSync: true });
+    const [row] = service.canvasEditorialState("ep", ["segment:SEG-A"]), original = testClipBody("The original editor's wording");
+    await service.edit("ep", { operationId: "original-text", ops: [{ type: "set_director_clip_prompt", nodeId: row.nodeId!, segmentId: row.segmentId!, prompt: original, confirmed: true }] });
+    service.edit("ep", { operationId:"model",ops:[{type:"set_settings",patch:{h3Model:"test-h3", videoAspectRatio:"16:9", videoAspectRatioConfirmed:true}}] });
+    const saved = await service.startBatch("ep", { runId:"old-media", idempotencyKey:"old-media", expectedRevision:service.get("ep").revision, version:0, scope:"selected", inputBasis:"canvas", targets:["segment:SEG-A"] });
+    const work = directorSceneWorkSchema.parse({ workId: "old-work", sceneId: "A", stage: "compile", status: "pending", compilationId: "archive-compile", artifactIds: ["archive-artifact"], runIds: [saved.runId], inputHash: scope.inputHash, sourceHash: d.sourceHash, inputRevision: 1, generationAuthorized: false, policy:{ mode:"none", shared:"none", scene:"none" }, updatedAt: new Date().toISOString() });
+    service.edit("ep", { operationId:"old-cursor", ops:[{ type:"set_director_workflow", patch:{ sceneWorks:{ [work.workId]:work } } }] }, undefined,true);
+    coordinator.recover("ep");
+    await waitForState(() => coordinator.inspect("ep").works[0], row => row?.status === "awaiting_media", "old media remains in flight");
+    assert.equal(service.listBatches("ep").length, 1);
+    assert.deepEqual(service.getBatch("ep", "old-media")?.submitted, []);
+    service.updateRun({ ...saved, status:"cancelled" });
+    coordinator.recover("ep");
+    await waitForState(() => coordinator.inspect("ep").works[0], row => row?.status === "succeeded", "legacy cursor finishes source only");
+    const final = coordinator.inspect("ep").works[0];
+    assert.equal(final.compilationId, "archive-compile"); assert.deepEqual(final.artifactIds, ["archive-artifact"]);
+    assert.equal(service.canvasEditorialState("ep", ["segment:SEG-A"])[0].current.prompt, original);
+    assert.equal(service.listBatches("ep").length, 1);
+    assert.equal(service.get("ep").publishedVersion, 0);
+    await service.edit("ep", { operationId:"archive", ops:[{ type:"set_archived", archived:true }] });
+    const archivedRevision = service.get("ep").revision;
+    coordinator.wake("ep"); coordinator.recover("ep"); await coordinator.advance("ep", work.workId);
+    assert.equal(service.get("ep").revision, archivedRevision);
+});
+
+async function simulatePropScene(t: test.TestContext, editDuringGeneration = false) {
+    const { service, db, root, director } = compilableFixture(t, "Ref2VA"), stores = createStores(db);
+    director.engine = resolveAchengEngine();
+    const shots = director.source.shots as any[];
+    shots[0].subject_usages = [{ subjectId:"LAMP", presentation:"visible", referencePurpose:["prop"], continuityFactIds:[], pictureBindingMode:"default" }];
+    director.source.subject_registry = [{ id:"LAMP", kind:"prop", entityRef:{ ownerKind:"episode",ownerId:"ep",kind:"asset",id:"LAMP" }, pictureBindings:[] }];
+    director.source.asset_plan = [{ id:"LAMP", asset_id:"LAMP", entity_id:"LAMP", kind:"prop", asset_name:"Lamp", canvas_scope:"episode", shot_ids:["SA"], depends_on:[], version:"v1" }];
+    director.source.asset_cards = [{ id:"LAMP", asset_id:"LAMP", asset_kind:"prop", prompt:"A green enamel desk lamp.", references:[] }];
+    director.sourceHash = compilationHash(director.source);
+    service.edit("ep", { operationId:"reference-fixture", ops:[{ type:"set_director_production", director },{type:"set_settings",patch:{ storyboardImageMode:"skip", imageModel:"test-image", h3Model:"test-h3", videoAspectRatio:"16:9", videoAspectRatioConfirmed:true }}] });
+    const commands: string[] = [];
+    const generation = { start: async (command: any) => {
+        const image = command.mode === "image"; commands.push(command.mode);
+        const task = stores.tasks.create(command.idempotencyKey, image ? "canvas-image" : "canvas-h3-run", command, {});
+        const media = image ? "green lamp" : "video", storageKey = image ? "lamp.png" : "lamp-video.mp4", filePath = path.join(root, storageKey);
+        fs.writeFileSync(filePath, media); db.upsertMediaFile({ storageKey, filePath, mimeType: image ? "image/png" : "video/mp4", bytes: media.length, width: 16, height: 9, durationMs: image ? null : 5000, createdAt: new Date().toISOString() });
+        if (image) {
+            assert.equal(command.prompt, "A green enamel desk lamp.");
+            if (editDuringGeneration) await service.edit("ep", { operationId:"change-shot", ops:[{ type:"patch_director_source", entity:"shot", id:"SA", patch:{visual:"The lamp is now offscreen."} }] });
+            db.applyCanvasProjectOperations("canvas",undefined,[{ type:"update_node",id:command.nodeId,metadata:{ storageKey, propImage:{ storageKey,url:"/media/lamp.png",sha256:promptHash(media),name:"Lamp",mimeType:"image/png" } }}],{runtimeWrite:true});
+        } else {
+            db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:command.nodeId,segmentId:command.segmentId,patch:{resultStorageKey:storageKey}}],{runtimeWrite:true});
+        }
+        stores.tasks.update(task.id,{status:"succeeded",result:{ media:[{storageKey}] }}); return { taskId:task.id };
+    }} as unknown as CanvasGenerationService;
+    const runner = new EpisodeProductionRunner(service, stores, generation);
+    const coordinator = new SceneWorkCoordinator(service, runner, "episode", { run:async request => {
+        const source = JSON.parse(request.prompt.slice(request.prompt.lastIndexOf("\n")+1)).source;
+        return { threadId:"lamp-author",output:{ status:"complete",sourceJson:JSON.stringify(source),shotInputsJson:JSON.stringify({ SA:{ assetIds:["LAMP"], keyframePolicy:"none" } }),boundariesJson:"[]",clipPrompts:[{ segmentId:"SEG-A",prompt:testClipBody("The lamp flickers") }],evidence:["lamp"],unresolved:[],cursor:"" }};
+    } });
+    coordinator.start("ep",{operationId:"lamp-scene",expectedRevision:service.get("ep").revision,sceneIds:["A"],generateMedia:true});
+    await waitForState(() => { coordinator.wake("ep"); const w=coordinator.inspect("ep").works[0]; return {s:w?.status,e:w?.error,stage:w?.stage,commands}; }, a=>a.s===(editDuringGeneration ? "blocked" : "succeeded"),"scene-owned image and H3",5000);
+    if (editDuringGeneration) {
+        assert.match(coordinator.inspect("ep").works[0].error || "", /SCENE_INPUT_CHANGED/);
+        assert.deepEqual(commands, ["image"]);
+        assert.equal(service.canvasEditorialState("ep",["segment:SEG-A"])[0].current.prompt, "");
+        return;
+    }
+    assert.deepEqual(commands, ["image","video"]);
+    assert.deepEqual(service.get("ep").draft.director!.shotInputs.SA.assetIds,["LAMP"]);
+    const [row] = service.canvasEditorialState("ep",["segment:SEG-A"]);
+    assert.match(String(row.current.prompt), /The lamp flickers/);
+    assert.doesNotMatch(String(row.current.prompt), /<Picture 1>/, "display-only Picture numbering is not inserted into authored prose");
+    assert.deepEqual((row.current.referenceBindings as any[]).filter(r=>r.enabled!==false).map(r=>r.storageKey),["lamp.png"]);
+    const projectedCanvas = db.getCanvasProject("canvas")!;
+    const submittedRefs = compileH3Submission(projectedCanvas, row.current as H3Segment, "ref2va").compilation.references;
+    assert.deepEqual(submittedRefs.map(ref => [ref.token, ref.storageKey]), [["<Picture 1>", "lamp.png"]]);
+    const video = service.listBatches("ep").find(batch=>batch.targets.includes("segment:SEG-A"))!;
+    assert.equal((video.executionSnapshot?.project.canvasReferenceDigests as any)["lamp.png"],promptHash("green lamp"));
+    assert.equal(service.get("ep").publishedVersion,0);
+    const media = db.getMediaFile("lamp.png")!;
+    fs.writeFileSync(media.filePath, "replacement lamp");
+    db.upsertMediaFile({ ...media, sha256:promptHash("replacement lamp"), bytes:16 });
+    assert.notEqual(service.workflowReadiness("ep","draft").targets.find(t=>t.id==="segment:SEG-A")?.status,"complete", "a changed reference digest invalidates an old result");
+}
+test("direct SceneWork archives a scene-owned prop and uses its saved Picture binding in the H3 snapshot", t => simulatePropScene(t));
+test("an author changing the scene during image generation keeps the proposed H3 text out of the current Clip", t => simulatePropScene(t, true));
 
 test("scene start failures name the setting and the usable scene directory", t => {
     const { service, coordinator } = fixture(t);

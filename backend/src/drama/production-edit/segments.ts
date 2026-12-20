@@ -396,8 +396,10 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
         && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
-    const prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
-    if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
+    if (ctx.supersededClipPromptTarget !== op.segmentId) {
+        const prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
+        if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
+    }
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{
         type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch,

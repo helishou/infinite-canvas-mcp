@@ -441,7 +441,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     const compilations = new ProductionCompilationService(service, service.compilationRoot());
     compilations.recover(base);
     const refreshes = new ClipRefreshCoordinator(service, runner, base);
-    const scenes = new SceneWorkCoordinator(service, compilations, runner, base, agents);
+    const scenes = new SceneWorkCoordinator(service, runner, base, agents);
     sceneCoordinators.set(`${service.compilationRoot()}:${base}`, scenes);
     const sceneOwner = (id: string) => {
         const canonical = service.get(id).episodeId;
@@ -449,7 +449,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (!coordinator) throw new Error("场次协调服务尚未就绪");
         return { id: canonical, coordinator };
     };
-    compilations.onSettled = id => { queueMicrotask(() => scenes.wake(id)); };
     events?.subscribe(event => {
         if (event.type !== "drama-production.updated" || !event.entityId) return;
         queueMicrotask(() => {

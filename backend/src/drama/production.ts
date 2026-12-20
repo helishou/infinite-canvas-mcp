@@ -3,6 +3,7 @@ import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLo
 import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
 import { clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
+import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
 import { invalidateEpisodePrompts } from "./production-edit/prompt-invalidation.js";
 import { planClipSync } from "./production-edit/clip-sync.js";
 import { occupiedContinuityFrame, rebaseContinuityChanges } from "./production-edit/continuity-merge.js";
@@ -11,7 +12,7 @@ import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-a
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
-import { matchesSourceClipTiming, sourceClipTiming } from "./clip-timing.js";
+import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
@@ -54,7 +55,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
-import { authoredReferenceIssues, compileReferenceSubmission, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
+import { authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
 import { captureCanvasClipVideos, captureCanvasClipSummary, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
@@ -74,7 +75,7 @@ import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js"
 import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
 import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
-import { buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, REGROUPED_CLIP_ARCHIVE_LABEL, type ReferenceSync } from "./clip-inputs.js";
+import { remapEditedClipPictureTags, buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, REGROUPED_CLIP_ARCHIVE_LABEL, type ReferenceSync } from "./clip-inputs.js";
 import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
 import { structureEditTargetIds } from "./production-structure-targets.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
@@ -84,6 +85,8 @@ import { productionSceneCreationOperations } from "./production-scene-nodes.js";
 import { listArchivedDirectorScenes } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
 import { auditContinuityFactBindings } from "./continuity-binding.js";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import { archivedMediaDigest } from "../canvas/archived-media-digest.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
 import { productionClipModes, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
@@ -96,6 +99,31 @@ export { legacySharedBindingIds, localBindingsShadowedByShared } from "./product
 
 type Row = { revision: number; draft_json: string; published_json: string | null; published_version: number; updated_at: string; archived_at: string | null };
 export type ProductionImpact = { changedSceneIds: string[]; affectedShotIds: string[]; imageShotIds: string[]; clipGroupIds: string[]; missingAssetNodeIds: string[]; assetIds?: string[] };
+type AddressedClipEdit = Extract<ProductionOperation, { type: "set_segment_reference_policy" | "replace_director_clip_storyboard" }>;
+
+function isAddressedClipEdit(op: ProductionOperation): op is AddressedClipEdit {
+    return (op.type === "set_segment_reference_policy" || op.type === "replace_director_clip_storyboard") && Boolean(op.canvasEdit);
+}
+
+function rejectClipEditScope(message: string): never {
+    throw new ProductionValidationError([{ code: "CLIP_CANVAS_EDIT_SCOPE", path: "request.ops", severity: "error", message }]);
+}
+
+function authoredClipBody(project: Record<string, unknown>, clip: Record<string, unknown>, text: string) {
+    // Compare editable text, ignoring only a verifiably generated leading legend.
+    if (!text.startsWith("参考图对应：")) return text.trim();
+    const newline = text.indexOf("\n");
+    const body = newline < 0 ? "" : text.slice(newline + 1);
+    const refs = compileReferenceSubmission(project, { ...clip, prompt: "" }).references;
+    return (ensurePictureTagsForBindings(body, refs) === text ? body : text).trim();
+}
+
+function isLocalClipSourcePatch(op: ProductionOperation, shotIds: ReadonlySet<string>) {
+    return op.type === "patch_director_source" && op.entity === "shot" && op.id && shotIds.has(op.id)
+        && !["scene_id", "source_scene_id", "timeline_id", "story_order", "start_frame", "end_frame"]
+            .some(field => Object.hasOwn(op.patch, field));
+}
+
 export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
 export type ProductionTargetOccupancy = { targetId: string; status: string; runId?: string; taskIds: string[]; tasks: Array<{ taskId: string; status: string }>; nextAction: NonNullable<ProductionDiagnostic["nextAction"]> };
 const readinessStampBootId = crypto.randomUUID();
@@ -2557,7 +2585,22 @@ export class EpisodeProductionService {
                 const frozen = batch.executionSnapshot?.targets.find(target => target.id === `segment:${segmentId}` && target.nodeId === group.nodeId && target.segmentId === group.segmentId);
                 if (batch.executionSnapshot) {
                     const project = this.db.getCanvasProject(this.episodeInfo(id).canvasId!);
-                    if (!frozen || !project || frozen.inputHash !== inputHash(effectiveTargetInput(project, group.nodeId!, group.segmentId!, this.db.h3ExecutionDefaults()))) return false;
+                    if (!frozen || !project || !clip || batch.executionSnapshot.canvasId !== project.id ||
+                        frozen.inputHash !== inputHash(effectiveTargetInput(project, group.nodeId!, group.segmentId!, this.db.h3ExecutionDefaults([frozen.id])))) return false;
+                    // Current-canvas runs have no publication requirement. Match the actual
+                    // submitted Picture keys/digests for this Clip, not sibling batch inputs.
+                    const saved = batch.executionSnapshot.project;
+                    const savedNode = (saved.nodes as Array<Record<string, any>>).find(node => node.id === frozen.nodeId);
+                    const savedClip = savedNode?.metadata?.segments?.find((row: Record<string, unknown>) => row.id === frozen.segmentId);
+                    if (!savedClip) return false;
+                    const mode = String(frozen.command.params?.taskMode || "");
+                    const digests = (saved.canvasReferenceDigests || {}) as Record<string, string>;
+                    const sceneDigest = (key: string) => this.db.getMediaFile(key)?.sha256 || undefined;
+                    const keys = (canvas: Record<string, unknown>, segment: Record<string, unknown>, digest: (key: string) => string | undefined) =>
+                        compileH3Submission(canvas, segment, mode, digest).editableReferences.flatMap(ref => ref.storageKey ? [ref.storageKey] : []);
+                    const submittedKeys = keys(saved, savedClip, key => digests[key] || sceneDigest(key));
+                    return inputHash(submittedKeys) === inputHash(keys(project, clip, sceneDigest)) &&
+                        submittedKeys.every(key => digests[key] && digests[key] === archivedMediaDigest(this.db.getMediaFile(key)));
                 }
                 const original = this.version(id, batch.version).snapshot.director;
                 const scope = { targetIds: [segmentId] };
@@ -3568,6 +3611,30 @@ export class EpisodeProductionService {
         group.segmentId = repaired.segmentId;
     }
 
+    /** Timing is a deterministic storyboard projection; it never needs the retired compiler or rewrites prose. */
+    private syncPatchedClipTiming(draft: EpisodeProductionData, context: EditContext, shotIds: ReadonlySet<string>) {
+        const canvasId = context.canvasId(), canvas = canvasId && this.db.getCanvasProject(canvasId);
+        if (!canvas) return;
+        const groups = draft.clipGroups.filter(group => group.shotIds.some(id => shotIds.has(id)));
+        if (!groups.length) return;
+        const index = segmentExecutionIndex(canvas.nodes, context.owner, { targetIds: new Set(groups.map(group => group.id)) });
+        const operations: CanvasOperation[] = [];
+        for (const group of groups) {
+            const live = index.byTarget.get(group.id);
+            if (!live || index.ambiguous.has(group.id) || live.clip.sourceShotId !== group.shotIds.join("~")) continue;
+            const timing = sourceClipTiming(draft.director!.source, group);
+            if (!timing || matchesSourceClipTiming(live.clip, timing)) continue;
+            operations.push({ type: "update_h3_segment", nodeId: live.nodeId, segmentId: live.segmentId, patch: {
+                duration: timing.duration, storyboardShots: timedStoryboardSlots(timing, live.clip.storyboardShots),
+                ...(live.clip.resultStorageKey || live.clip.result ? { inputOutdated: true } : {}),
+            } });
+        }
+        if (operations.length) this.db.applyCanvasProjectOperations(canvas.id, Number(canvas.revision), operations, {
+            runtimeWrite: true, withinTransaction: true, deferredCommits: context.canvasCommits,
+            source: { kind: "system", clientId: "production:clip-timing", label: "同步 Clip 镜头时长" },
+        });
+    }
+
     private editedCandidate(episodeId: string, record: ProductionRecord, input: ProductionEdit, canvasCommits: CanvasCommit[], sceneRuntime = false, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>) {
         const measure = <T>(name: string, action: () => T): T => {
             const startedAt = performance.now();
@@ -3576,12 +3643,50 @@ export class EpisodeProductionService {
         };
         const draft = measure("candidate_draft_clone", () => structuredClone(record.draft));
         const published = record.published ? measure("candidate_published_clone", () => structuredClone(record.published)) : null;
+        const addressedEdits = input.ops.filter(isAddressedClipEdit);
+        const addressed = addressedEdits[0];
+        const mixed = addressed && input.ops.length > 1;
+        let priorClip: { project: Record<string, unknown>; clip: Record<string, unknown> } | undefined;
+        const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
+        const owner = { kind: this.ownerKind, id: episodeId };
+        if (addressed) {
+            if (record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
+            if (input.adoptions) rejectClipEditScope("H3 Clip 编辑不能与采纳混批");
+        }
+        if (mixed) {
+            const address = addressed.canvasEdit!;
+            const targetId = addressed.segmentId;
+            const canvas = this.episodeInfo(episodeId).canvasId === address.projectId ? this.db.getCanvasProject(address.projectId) : null;
+            const group = draft.clipGroups.find(item => item.id === targetId);
+            const anchor = canvas && segmentExecutionIndex(canvas.nodes, owner, { targetIds: new Set([targetId]) }).byTarget.get(targetId);
+            if (!group || !anchor || anchor.nodeId !== address.nodeId || anchor.segmentId !== address.segmentId)
+                rejectClipEditScope("画布 Clip 和源稿必须使用同一个正式落点");
+            priorClip = { project: canvas!, clip: structuredClone(anchor.clip) };
+            if (Number(canvas!.revision) !== address.expectedCanvasRevision)
+                throw Object.assign(new Error("画布版本已变化，请刷新后重试"), { code: "CLIP_CANVAS_REVISION_CHANGED" });
+            const localShots = new Set(group.shotIds);
+            const pairedPrompt = input.ops[promptIndex];
+            const editIndex = input.ops.indexOf(addressed);
+            if (addressedEdits.length !== 1 || editIndex !== (promptIndex < 0 ? input.ops.length - 1 : promptIndex - 1)
+                || input.ops.slice(0, editIndex).some(op => !isLocalClipSourcePatch(op, localShots))
+                || addressed.type === "replace_director_clip_storyboard" && (!addressed.patch
+                    || addressed.shots.some(shot => !localShots.has(String(shot.id || "")))))
+                rejectClipEditScope("请按顺序提交同一 Clip 的 Shot 补丁、一项 H3 参考或分镜编辑，以及可选的最终完整提示词");
+            if (pairedPrompt && pairedPrompt.type === "set_director_clip_prompt"
+                && (!pairedPrompt.prompt || pairedPrompt.replacements
+                    || (pairedPrompt.shotId ? !localShots.has(pairedPrompt.shotId)
+                        : pairedPrompt.nodeId !== address.nodeId || pairedPrompt.segmentId !== address.segmentId)
+                    || (pairedPrompt.canvasRevision !== undefined && pairedPrompt.canvasRevision !== address.expectedCanvasRevision)
+                    || (pairedPrompt.expectedRevision !== undefined && pairedPrompt.expectedRevision !== address.expectedCanvasRevision)))
+                rejectClipEditScope("最终提示词须是同一 Clip 的完整正文，且预期画布版本与本批基线一致");
+        }
         const revisions = { baseRevision: input.expectedRevision ?? record.revision, currentRevision: record.revision };
         const allowMissingSourceEntityCreate = revisions.baseRevision >= revisions.currentRevision;
         const directPromptWrites = new Map<string, { prompt: string; sourceHash: string }>();
         const context: EditContext = {
-            db: this.db, owner: { kind: this.ownerKind, id: episodeId }, sourceVersion: record.publishedVersion,
+            db: this.db, owner, sourceVersion: record.publishedVersion,
             canvasCommits, sceneRuntime, overwriteCompiledPromptTargets, allowMissingSourceEntityCreate,
+            ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId } : {}),
             productionRevision: record.revision,
             hasClipHistory: targetId => {
                 if (this.ownerKind === "episode" && this.db.db.prepare(
@@ -3611,11 +3716,17 @@ export class EpisodeProductionService {
         };
         const history = new SourceHistory(this.db.db, context.owner);
         let directorProjectionDirty = false, lastProjectionOperation = -1;
+        const changedTimingShots = new Set<string>();
         const flushDirectorProjection = () => {
             if (!directorProjectionDirty) return;
             const operation = input.ops[lastProjectionOperation];
-            try { measure("deferred_director_projection", () => projectDirector(draft)); }
-            catch (error) {
+            try {
+                measure("deferred_director_projection", () => projectDirector(draft));
+                if (changedTimingShots.size && draft.director && isSubjectPromptAssembly(draft.director.source)) {
+                    this.syncPatchedClipTiming(draft, context, changedTimingShots);
+                    changedTimingShots.clear();
+                }
+            } catch (error) {
                 if (error instanceof ProductionValidationError) throw error;
                 console.error("[edit-op-error] op=", operation?.type, "index=", lastProjectionOperation, "msg=", error instanceof Error ? error.message : String(error), "\nSTACK=", error instanceof Error ? (error.stack || "") : "");
                 throw new ProductionValidationError([{ code: "INVALID_OPERATION", ...this.editOperationFailure(operation, lastProjectionOperation, error), path: `request.ops.${lastProjectionOperation}`, targetId: operation && "id" in operation ? String(operation.id) : undefined, severity: "error" }]);
@@ -3647,22 +3758,61 @@ export class EpisodeProductionService {
                 }
                 const deferProjection = defersProjection(operation);
                 if (directorProjectionDirty && !deferProjection) flushDirectorProjection();
-                measure(`operation_${operation.type}`, () => {
-                    if (operation.type === "restore_archived_scene_results") {
+                const sourceTimingShot = operation.type === "patch_director_source" && operation.entity === "shot" && operation.id
+                    && Object.hasOwn(operation.patch, "duration_frames") ? operation.id : undefined;
+                const durationBefore = sourceTimingShot ? clipRows(draft.director?.source.shots).find(shot => shot.id === sourceTimingShot)?.duration_frames : undefined;
+                if (mixed && isAddressedClipEdit(operation)) {
+                    // Its requested baseline was verified before the first write. Only
+                    // this transaction's own source projection can have advanced it.
+                    const canvas = operation.canvasEdit!;
+                    operation = { ...operation, canvasEdit: { ...canvas, expectedCanvasRevision: Number(this.db.getCanvasProjectRevision(canvas.projectId)) } };
+                } else if (mixed && index === promptIndex && operation.type === "set_director_clip_prompt") {
+                    const address = addressed.canvasEdit!;
+                    const project = this.db.getCanvasProject(address.projectId);
+                    const live = project && segmentExecutionIndex(project.nodes, owner,
+                        { targetIds: new Set([addressed.segmentId]) }).byTarget.get(addressed.segmentId);
+                    if (!live || live.nodeId !== address.nodeId || live.segmentId !== address.segmentId)
+                        rejectClipEditScope("最终提示词的正式画布落点在编辑期间发生了变化");
+                    const oldBody = authoredClipBody(priorClip!.project, priorClip!.clip, String(priorClip!.clip.prompt || ""));
+                    const newBody = authoredClipBody(priorClip!.project, priorClip!.clip, operation.prompt!);
+                    if (oldBody && oldBody.replace(/\s+/g, " ") === newBody.replace(/\s+/g, " ")) {
+                        const oldMap = compileReferenceSubmission(priorClip!.project, { ...priorClip!.clip, prompt: "" });
+                        const newMap = compileReferenceSubmission(project!, { ...live.clip, prompt: "" });
+                        for (const [, index] of noDialogue(oldBody).matchAll(/<Picture\s+(\d+)\s*>/giu)) {
+                            const ordinal = Number(index);
+                            const oldBinding = oldMap.references.find(ref => ref.mediaType === "image" && ref.ordinal === ordinal);
+                            const newBinding = newMap.references.find(ref => ref.mediaType === "image" && ref.ordinal === ordinal);
+                            const oldOwner = oldMap.subjectMap.find(row => row.pictures.includes(ordinal));
+                            const newOwner = newMap.subjectMap.find(row => row.pictures.includes(ordinal));
+                            if (oldBinding?.id !== newBinding?.id || oldOwner?.id !== newOwner?.id)
+                                throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: <Picture ${ordinal}>（原主体 ${oldOwner?.id || "无"}）的绑定已变化，请修改最终正文中的引用`),
+                                    { code: "CLIP_PICTURE_CONFLICT" });
+                        }
+                        const rebased = remapEditedClipPictureTags(project!, { ...priorClip!.clip, prompt: oldBody }, live.clip);
+                        if (rebased !== oldBody) throw Object.assign(new Error("CLIP_PICTURE_CONFLICT: 图片编号或主体已变化，请在最终正文中确认正确的引用"), { code: "CLIP_PICTURE_CONFLICT" });
+                    }
+                    // Bind to the already-checked physical address; the Shot path can
+                    // repair/create targets and is intentionally unnecessary here.
+                    operation = { ...operation, shotId: undefined, nodeId: address.nodeId, segmentId: address.segmentId,
+                        canvasRevision: Number(this.db.getCanvasProjectRevision(address.projectId)) };
+                }
+                const applied = operation;
+                measure(`operation_${applied.type}`, () => {
+                    if (applied.type === "restore_archived_scene_results") {
                         if (!published) throw new Error("尚无发布版本，不能核验迁移前 H3 结果");
-                        this.restoreArchivedSceneResults(episodeId, record, draft, published, operation, input.operationId, canvasCommits);
-                    } else if (operation.type === "select_director_result") {
-                        this.selectDirectorResult(episodeId, draft, operation, input.operationId, canvasCommits);
-                    } else if (operation.type === "set_final_cutpoint_review") {
+                        this.restoreArchivedSceneResults(episodeId, record, draft, published, applied, input.operationId, canvasCommits);
+                    } else if (applied.type === "select_director_result") {
+                        this.selectDirectorResult(episodeId, draft, applied, input.operationId, canvasCommits);
+                    } else if (applied.type === "set_final_cutpoint_review") {
                         const director = draft.director;
                         const canvasId = this.episodeInfo(episodeId).canvasId;
                         const project = canvasId ? this.db.getCanvasProject(canvasId) : null;
                         if (!director || !project) throw new Error("切点复核需要当前制作稿和画布");
                         const ordered = clipRows(director.source.segments).map(row => row.id);
-                        const leftIndex = ordered.indexOf(operation.left.targetId);
+                        const leftIndex = ordered.indexOf(applied.left.targetId);
                         const targets = segmentExecutionTargets(project.nodes, context.owner);
-                        if (leftIndex < 0 || ordered[leftIndex + 1] !== operation.right.targetId ||
-                            [operation.left, operation.right].some(side => {
+                        if (leftIndex < 0 || ordered[leftIndex + 1] !== applied.right.targetId ||
+                            [applied.left, applied.right].some(side => {
                                 const live = targets.get(side.targetId);
                                 return !live || live.nodeId !== side.nodeId || live.segmentId !== side.segmentId
                                     || live.clip.resultStorageKey !== side.storageKey
@@ -3671,32 +3821,34 @@ export class EpisodeProductionService {
                                 code: "CUTPOINT_INPUT_CHANGED", severity: "error", path: `request.ops.${index}`,
                                 message: "切点顺序或视频版本已变更，请刷新后复核当前版本",
                             }]);
-                        const { left, right, decision } = operation;
+                        const { left, right, decision } = applied;
                         director.workflow.finalCutpointReviews = [
                             ...(director.workflow.finalCutpointReviews ?? []).filter(row => row.left.targetId !== left.targetId || row.right.targetId !== right.targetId),
                             { left, right, decision },
                         ];
-                    } else if (operation.type === "review_director_asset") {
-                        const asset = draft.director?.assets[operation.assetId];
-                        if (operation.version === 0 && asset?.generationTaskId) {
+                    } else if (applied.type === "review_director_asset") {
+                        const asset = draft.director?.assets[applied.assetId];
+                        if (applied.version === 0 && asset?.generationTaskId) {
                             const task = this.db.getTask(String(asset.generationTaskId));
-                            const media = this.db.getMediaFile(operation.storageKey);
+                            const media = this.db.getMediaFile(applied.storageKey);
                             const outputs = task ? [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as any[] : [])] : [];
-                            if (!task || task.status !== "succeeded" || task.nodeId !== operation.nodeId || asset.nodeId !== operation.nodeId || asset.storageKey !== operation.storageKey
-                                || draft.director!.sourceHash !== operation.sourceHash || !outputs.some(output => output.storageKey === operation.storageKey) || !media || promptHashBytes(media.filePath) !== operation.sha256) throw new Error("审核对象与本次成功归档任务不一致");
-                            Object.assign(asset, { status: operation.verdict, evidence: operation.evidence, sha256: operation.sha256 });
+                            if (!task || task.status !== "succeeded" || task.nodeId !== applied.nodeId || asset.nodeId !== applied.nodeId || asset.storageKey !== applied.storageKey
+                                || draft.director!.sourceHash !== applied.sourceHash || !outputs.some(output => output.storageKey === applied.storageKey) || !media || promptHashBytes(media.filePath) !== applied.sha256) throw new Error("审核对象与本次成功归档任务不一致");
+                            Object.assign(asset, { status: applied.verdict, evidence: applied.evidence, sha256: applied.sha256 });
                         } else {
                             if (!published) throw new Error("当前素材缺少可核验的生成来源");
-                            this.applyDirectorAssetReview(episodeId, draft, published, operation, record.publishedVersion);
+                            this.applyDirectorAssetReview(episodeId, draft, published, applied, record.publishedVersion);
                         }
                     } else {
-                        if (operation.type === "delete_director_asset") {
-                            const active = this.listBatches(episodeId).find(batch => ["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.includes(`asset:${operation.id}`));
+                        if (applied.type === "delete_director_asset") {
+                            const active = this.listBatches(episodeId).find(batch => ["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.includes(`asset:${applied.id}`));
                             if (active) throw new Error(`ASSET_RUN_ACTIVE: 资产正被生产批次 ${active.runId} 使用`);
                         }
-                        applyDraftOperation(draft, operation, context);
+                        applyDraftOperation(draft, applied, context);
                     }
                 });
+                if (sourceTimingShot && durationBefore !== clipRows(draft.director?.source.shots).find(shot => shot.id === sourceTimingShot)?.duration_frames)
+                    changedTimingShots.add(sourceTimingShot);
                 if (deferProjection) { directorProjectionDirty = true; lastProjectionOperation = index; }
             } catch (error) {
                 if (error instanceof ProductionValidationError) throw error;
@@ -3864,8 +4016,8 @@ export class EpisodeProductionService {
                 severity: "error",
             }]);
         }
-        const canvasClipEdit = input.ops.find(op => (op.type === "set_segment_reference_policy" || op.type === "replace_director_clip_storyboard") && op.canvasEdit);
-        if (canvasClipEdit && (input.ops.length !== 1 || input.adoptions || canvasPreparation)) throw new Error("CLIP_CANVAS_EDIT_SCOPE: H3 Clip 编辑必须单独提交");
+        const canvasClipEdit = input.ops.find(isAddressedClipEdit);
+        if (canvasClipEdit && canvasPreparation) rejectClipEditScope("H3 Clip 编辑不能与画布布局准备混批");
         const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" && !op.canvasEdit ? [op.segmentId] : []);
         // commitOptions receives this reference before the edit candidate is built.
         const clipSync: ReturnType<typeof planClipSync> = { targets: undefined, pending: new Set() };
@@ -3987,6 +4139,18 @@ export class EpisodeProductionService {
             } : undefined,
             beforeCommit: (record, previous) => {
                 for (const task of adoptedTasks) this.db.updateTask(task.taskId, { result: { ...task.result, adoption: directorAdoption(input.operationId, record.revision, record.draft.director!.sourceHash, input.ops, String(task.result.artifactHash)) } });
+                if (canvasClipEdit && input.ops.at(-1)?.type === "set_director_clip_prompt" && this.ownerKind === "episode") {
+                    const address = canvasClipEdit.canvasEdit!;
+                    const canvas = this.db.getCanvasProject(address.projectId);
+                    const target = canvas && segmentExecutionIndex(canvas.nodes, { kind: this.ownerKind, id: episodeId },
+                        { targetIds: new Set([canvasClipEdit.segmentId]) }).byTarget.get(canvasClipEdit.segmentId);
+                    const written = directPromptWrites.get(canvasClipEdit.segmentId);
+                    if (!written || !target || target.nodeId !== address.nodeId || target.segmentId !== address.segmentId
+                        || target.clip.prompt !== written.prompt || target.clip.promptSourceHash !== written.sourceHash
+                        || written.sourceHash !== record.draft.director?.sourceHash)
+                        throw new Error("CLIP_ATOMIC_WRITE_VERIFICATION_FAILED: 源稿与画布提示词未同时落盘");
+                    completeAuthorizedPromptWrite(this.db.db, episodeId, canvasClipEdit.segmentId);
+                }
                 beforeCommit?.(record, previous);
             },
             onStage,

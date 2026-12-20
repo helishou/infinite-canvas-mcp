@@ -3693,3 +3693,82 @@ test("formal MCP prompt save rejects verified wearer/picture conflicts atomicall
     assert.equal(actual.prompt, prompt);
     assert.ok(!f.episode.diagnoseBindings("ep", "seg1").integrity.issues.some(i => i.code === "prompt_subject_reference_conflict"));
 });
+
+test("atomically saves a Shot patch, addressed H3 references and final authored Picture tags", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    (d.source.segments as any[])[0].mode = "Ref2VA";
+    d.artifacts = [];
+    for (const input of Object.values(d.shotInputs)) {
+        input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId;
+    }
+    await save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const base = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1", "segment:seg2"], "prepare-atomic-clip");
+    const canvas = () => f.db.getCanvasProject(projectId)!;
+    const group = base.draft.clipGroups.find(item => item.id === "seg1")!;
+    const live = (targetId = "seg1") => ((canvas().nodes as any[]).flatMap(n => n.metadata?.segments ?? [])).find(row => row.productionClipProjection?.targetId === targetId);
+    const refs = ["a", "b"].map(id => ({ id, assetId: id, label: id, storageKey: `image:${id}`, role: "character_identity", subjectId: id === "a" ? "ACTOR_A" : "ACTOR_B", mediaType: "image", usage: "reference", enabled: true }));
+    const oldBody = h3Prompt("A visitor steadies the object shown in <Picture 1>.");
+    f.db.applyCanvasProjectOperations(projectId, Number(canvas().revision), [{
+        type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!,
+        patch: { prompt: oldBody, promptSourceHash: base.draft.director!.sourceHash, referenceBindings: refs, referenceOrder: ["a", "b"],
+            resultStorageKey: "video:prior", results: [{ storageKey: "video:prior", prompt: oldBody }] },
+    }], { operationId: "seed-atomic-clip-canvas", runtimeWrite: true });
+    const address = { projectId, nodeId: group.nodeId!, segmentId: group.segmentId!, expectedCanvasRevision: Number(canvas().revision) };
+    const events: number[] = [];
+    f.db.onCanvasCommit(commit => events.push(commit.revision));
+    const state = () => f.db.db.prepare("SELECT * FROM episode_segment_prompt_states WHERE episode_id='ep' ORDER BY segment_id").all();
+    const first = { type: "patch_director_source", entity: "shot", id: "s1", patch: { visual: "She puts down the second object.", duration_frames: 144 } };
+    const reference = { type: "set_segment_reference_policy", canvasEdit: address, segmentId: "seg1", mode: "manual", order: ["b", "a"], disabled: ["a"] };
+    const sameIdNewOwner = { ...reference, order: ["a", "b"], disabled: [], additionsMode: "replace",
+        additions: [{ ...refs[0], subjectId: "ACTOR_REPLACEMENT" }], excluded: [] };
+    assert.equal(compileReferenceSubmission(canvas(), live()).subjectMap.find(subject => subject.pictures.includes(1))?.id, "ACTOR_A");
+    const prompt = { type: "set_director_clip_prompt", shotId: "s1", confirmed: true, allowDirectClipEdit: true,
+        reason: "Explicitly update the edited Clip.", canvasRevision: address.expectedCanvasRevision };
+    const nextBody = h3Prompt("A visitor sets the replacement shown in <Picture 1> onto the table.");
+    const request = { operationId: "atomic-clip-save", expectedRevision: base.revision, ops: [first, reference, { ...prompt, prompt: nextBody }] };
+    const beforeCanvas = canvas(), beforeState = state(), other = live("seg2");
+    const assertRolledBack = (id: string) => {
+        assert.equal(f.episode.get("ep").revision, base.revision);
+        assert.deepEqual(canvas(), beforeCanvas);
+        assert.deepEqual(state(), beforeState);
+        assert.deepEqual(events, []);
+        assert.equal(f.db.db.prepare("SELECT 1 FROM episode_production_operations WHERE operation_id=?").get(id), undefined);
+    };
+    for (const [id, ops, error] of [
+        ["atomic-retarget", [first, reference, { ...prompt, prompt: oldBody }], /CLIP_PICTURE_CONFLICT/],
+        ["atomic-new-wearer", [first, sameIdNewOwner, { ...prompt, prompt: oldBody }], /CLIP_PICTURE_CONFLICT.*ACTOR_A/],
+        ["atomic-malformed", [first, reference, { ...prompt, prompt: "incomplete" }], /PROMPT_INCOMPLETE_H3_SIX_SECTION/],
+        ["atomic-foreign-shot", [{ ...first, id: "s2" }, reference, { ...prompt, prompt: nextBody }], /同一 Clip/],
+    ] as const) {
+        await assertThrowsOrRejects(() => f.episode.edit("ep", { ...request, operationId: id, ops }), error);
+        assertRolledBack(id);
+    }
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { ...request, operationId: "atomic-stale", expectedRevision: base.revision - 1 }), /版本/);
+    assertRolledBack("atomic-stale");
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { ...request, operationId: "atomic-canvas-stale", ops: [first,
+        { ...reference, canvasEdit: { ...address, expectedCanvasRevision: address.expectedCanvasRevision - 1 } }, { ...prompt, prompt: nextBody },
+    ] }), /画布版本/);
+    assertRolledBack("atomic-canvas-stale");
+
+    const result = await f.episode.edit("ep", request);
+    const saved = f.episode.get("ep"), clip = live();
+    assert.equal(result.revision, base.revision + 1);
+    assert.equal((saved.draft.director!.source.shots as any[])[0].visual, first.patch.visual);
+    assert.deepEqual((saved.draft.director!.source.segments as any[])[0].referenceOverrides.disabled, ["a"]);
+    assert.match(clip.prompt, /replacement shown in <Picture 1>/);
+    assert.equal(clip.promptSourceHash, saved.draft.director!.sourceHash);
+    assert.equal(clip.duration, 6);
+    assert.deepEqual(clip.storyboardShots.map((shot: any) => [shot.id, shot.duration]), [["s1", 6]]);
+    assert.equal(clip.inputOutdated, true);
+    assert.deepEqual(clip.results, [{ storageKey: "video:prior", prompt: oldBody }]);
+    assert.deepEqual(compileReferenceSubmission(canvas(), clip).references.map(ref => [ref.id, ref.ordinal]), [["b", 1]]);
+    assert.deepEqual(live("seg2"), other, "the sibling Clip is not rewritten");
+    assert.equal((state().find((row: any) => row.segment_id === "seg1") as any).prompt_status, "ready");
+    assert.equal(f.stores.tasks.list().length, 0);
+    const committed = canvas(), revisions = [...events];
+    assert.equal((await f.episode.edit("ep", request)).replayed, true);
+    assert.deepEqual(canvas(), committed);
+    assert.deepEqual(events, revisions);
+});

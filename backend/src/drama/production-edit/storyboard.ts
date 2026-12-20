@@ -76,7 +76,7 @@ export function canvasForClipEdit(draft: EpisodeProductionData, targetId: string
 
 /** Remove optional Clip anchors without rebuilding or modifying formal Shots. */
 function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director_clip_storyboard">,
-    ctx: Pick<EditContext, "db" | "owner" | "canvasId" | "canvasCommits">) {
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId" | "canvasCommits" | "supersededClipPromptTarget">) {
     if (!op.patch || !op.canvasEdit || !op.removedStoryboardBindingIds?.length || op.segment || op.shotInputs || op.keyframeBindings) {
         throw new Error("CLIP_FRAME_REMOVE_INVALID: 缺少有效的 Clip 关键帧解除关联操作");
     }
@@ -99,7 +99,7 @@ function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director
     }
     const patch: Record<string, unknown> = { referenceBindings };
     if (Array.isArray(existing.referenceOrder)) patch.referenceOrder = existing.referenceOrder.filter((id: string) => !ids.has(id));
-    if (typeof existing.prompt === "string") {
+    if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
         patch.prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
     }
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
@@ -113,7 +113,7 @@ function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director
 export function writeClipStoryboard(
     draft: EpisodeProductionData,
     op: Op<"replace_director_clip_storyboard">,
-    ctx: Pick<EditContext, "db" | "mediaHash" | "owner" | "canvasId" | "canvasCommits">,
+    ctx: Pick<EditContext, "db" | "mediaHash" | "owner" | "canvasId" | "canvasCommits" | "supersededClipPromptTarget">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     if (!op.shots.length) return detachClipFrames(draft, op, ctx);
@@ -161,7 +161,7 @@ export function writeClipStoryboard(
     const storyboardPatch: Record<string, unknown> = {
         ...(referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0) ? { referenceBindings } : {}),
         ...storyboard };
-    if (typeof existing.prompt === "string") {
+    if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
         const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...storyboardPatch });
         if (prompt !== existing.prompt) storyboardPatch.prompt = prompt;
     }
