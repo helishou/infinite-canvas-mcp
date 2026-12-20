@@ -1,7 +1,7 @@
 import i18n from "@/i18n";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
-import { clipReferenceEditFingerprint, clipStoryboardEditState } from "@basketikun/canvas-agent/reference-contract";
+import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "@basketikun/canvas-agent/reference-contract";
 import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
 import { BackendApiError, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, prepareProductionTargets, type ProductionTarget } from "@/services/backend-api";
@@ -297,8 +297,8 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
 type AtomicCanvasEdit = Extract<ProductionOperation, { type: "set_segment_reference_policy" | "replace_director_clip_storyboard" }>;
 
 // A stale server can reject this required address before executing the operation.
-// Match only this one validation error; never retry with a weaker write.
-function rejectsAtomicCanvasAddress(error: BackendApiError) {
+// Match only known legacy validation failures; never retry with a weaker write.
+function rejectsAtomicCanvasEdit(error: BackendApiError, op: AtomicCanvasEdit) {
     if (error.status !== 400) return false;
     let issues: unknown = error.details.issues ?? error.details.diagnostics;
     if (issues === undefined && typeof error.details.error === "string") {
@@ -307,6 +307,12 @@ function rejectsAtomicCanvasAddress(error: BackendApiError) {
     if (!Array.isArray(issues) || issues.length !== 1) return false;
     const issue = rows(issues)[0];
     const path = issue?.path;
+    const shotList = path === "ops.0.shots"
+        || Array.isArray(path) && path.length === 3 && path[0] === "ops" && path[1] === 0 && path[2] === "shots";
+    if (op.type === "replace_director_clip_storyboard" && op.patch && op.canvasEdit
+        && !op.shots.length && op.removedStoryboardBindingIds?.length && shotList) {
+        return issue.code === "too_small" && issue.type === "array" && issue.minimum === 1;
+    }
     const firstOperation = path === "ops.0"
         || Array.isArray(path) && path.length === 2 && path[0] === "ops" && path[1] === 0;
     if (!firstOperation) return false;
@@ -321,7 +327,7 @@ async function editAtomicCanvasClip(owner: ProductionTarget, revision: number, o
     try {
         return await editEpisodeProduction(owner, revision, [op]);
     } catch (error) {
-        if (error instanceof BackendApiError && rejectsAtomicCanvasAddress(error)) {
+        if (error instanceof BackendApiError && rejectsAtomicCanvasEdit(error, op)) {
             throw new Error(i18n.t("canvasRecovery.h3ProductionVersionMismatch"), { cause: error });
         }
         throw error;
@@ -435,10 +441,11 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const { tracks } = await fetchCanvasStoryboardTracks(projectId, input.nodeId);
         const track = tracks[input.segmentId];
         const current = { ...clip, ...track };
-        const baseline = clipStoryboardEditState(input.baselineSegment);
-        const fresh = clipStoryboardEditState(current);
         const edited: Record<string, unknown> = { ...input.segment, productionClipProjection: projection };
-        const next = clipStoryboardEditState(edited);
+        const legacyRemoval = removesLegacyClipAnchor(input.baselineSegment, edited);
+        const baseline = clipStoryboardEditState(input.baselineSegment, legacyRemoval);
+        const fresh = clipStoryboardEditState(current, legacyRemoval);
+        const next = clipStoryboardEditState(edited, legacyRemoval);
         const structureChanged = baseline.layout !== next.layout;
         const changedShots = new Set([...baseline.slots].filter(([id, state]) => next.slots.get(id) !== state).map(([id]) => id));
         const conflict = () => {

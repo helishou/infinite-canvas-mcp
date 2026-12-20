@@ -3,7 +3,7 @@ import { getReact } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { readDefaultLayoutPanes } from "../services/h3-defaults";
 import { inferReferenceRole } from "../services/h3-data";
-import { clipReferenceEditFingerprint, clipStoryboardEditState } from "../../../../../canvas-agent/src/canvas/reference-contract";
+import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "../../../../../canvas-agent/src/canvas/reference-contract";
 
 export const H3_LOCAL_VIEW_DEFAULTS = {
     selectedSegmentId: "",
@@ -45,7 +45,8 @@ export function ordinaryReferenceEditChanged(before: Record<string, any>, after:
 }
 
 export function storyboardEditChanged(before: Record<string, unknown>, after: Record<string, unknown>) {
-    const left = clipStoryboardEditState(before), right = clipStoryboardEditState(after);
+    const legacyRemoval = removesLegacyClipAnchor(before, after);
+    const left = clipStoryboardEditState(before, legacyRemoval), right = clipStoryboardEditState(after, legacyRemoval);
     return left.layout !== right.layout || left.unbound !== right.unbound
         || [...left.slots].some(([id, value]) => right.slots.get(id) !== value);
 }

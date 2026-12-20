@@ -332,9 +332,9 @@ async function boundClip(t: test.TestContext, prompt: string, director = seededD
     return { service, db, revision, project, clip, address, prepare, request };
 }
 
-test("detaching an unbound Clip first frame only removes its binding and regenerates the automatic legend", async t => {
+for (const role of ["keyframe", "other"]) test(`detaching an unbound Clip first frame (role=${role}) preserves Shots and regenerates the automatic legend`, async t => {
     const f = await boundClip(t, "Original.");
-    const anchor = { ...slot("first", "image", "keyframe"), usage: "first_frame" };
+    const anchor = { ...slot("first", "image", role), usage: "first_frame" };
     const retained = [slot("a"), slot("b")];
     const refs = { referenceBindings: [retained[0], anchor, retained[1]], referenceOrder: ["a", "first", "b"] };
     const set = (operationId: string, patch: Record<string, unknown>) => {

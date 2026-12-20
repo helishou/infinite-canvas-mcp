@@ -12,7 +12,7 @@ import { formalStoryboardTrack, remapEditedClipPictureTags } from "../clip-input
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
 import { ensurePictureTagsForBindings } from "./prompt.js";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, isClipStoryboardFrame } from "@basketikun/canvas-agent/reference-contract";
 
 export function archiveScene(
     draft: EpisodeProductionData,
@@ -90,8 +90,7 @@ function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director
     const detached = new Set<string>();
     const referenceBindings = before.filter(ref => {
         const id = String(ref.id || "");
-        if (!ids.has(id) || used.has(id) || !["storyboard", "keyframe"].includes(ref.role)
-            || (ref.mediaType || "image") !== "image") return true;
+        if (!ids.has(id) || used.has(id) || !isClipStoryboardFrame(ref)) return true;
         detached.add(id);
         return false;
     });

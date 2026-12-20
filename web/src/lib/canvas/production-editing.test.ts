@@ -147,6 +147,47 @@ test("storyboard writeback patches only edited shots after a concurrent Studio c
         /分镜已在别处修改|storyboard changed elsewhere/i);
     assert.equal(writes.length, 1);
 });
+test("removing a legacy Clip anchor posts a frame-only edit once and explains the old validator rejection", async t => {
+    const originalFetch = globalThis.fetch;
+    const originalLanguage = i18n.language;
+    t.after(async () => { globalThis.fetch = originalFetch; await i18n.changeLanguage(originalLanguage); });
+    await i18n.changeLanguage("zh-CN");
+    const live = node();
+    const first = { id: "legacy-frame", assetId: "asset", mediaType: "image", role: "other", usage: "first_frame", storageKey: "frame.png" };
+    const baseline = { ...live.metadata!.segments![0], referenceBindings: [first], storyboardShots: [{ id: "s1", duration: 1 }] };
+    live.metadata!.segments![0] = baseline;
+    const after = { ...baseline, referenceBindings: [] };
+    const posts: any[] = [];
+    const oldIssue = { code: "too_small", minimum: 1, type: "array", path: ["ops", 0, "shots"], message: "Array must contain at least 1 element(s)" };
+    let issue: object | undefined = oldIssue;
+    globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/production-context")) return Response.json({ context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/storyboard-track")) return Response.json({ tracks: {} });
+        if (path.endsWith("/production")) return Response.json({ production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) {
+            posts.push(JSON.parse(String(init?.body)));
+            return issue ? Response.json({ error: JSON.stringify([issue]) }, { status: 400 }) : Response.json({ ok: true });
+        }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => live, async () => {});
+    const edit = () => service.replaceStoryboardTrack({ nodeId: "H3", segmentId: "canvas-clip", baselineSegment: baseline, segment: after, readBackSegment: false });
+    await assert.rejects(edit, /前后端版本不一致/);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].expectedRevision, 7);
+    assert.deepEqual(posts[0].ops, [{ type: "replace_director_clip_storyboard", segmentId: "SOURCE_C4",
+        patch: true, shots: [], removedStoryboardBindingIds: [first.id],
+        canvasEdit: { projectId: "canvas", nodeId: "H3", segmentId: "canvas-clip", expectedCanvasRevision: 3 } }]);
+    issue = { ...oldIssue, minimum: 2 };
+    await assert.rejects(edit, error => error instanceof BackendApiError);
+    assert.equal(posts.length, 2);
+    issue = undefined;
+    assert.equal((await edit()).sourceSaved, true);
+    assert.equal(posts.length, 3);
+});
+
 test("H3 owner edit translates only the exact old canvasEdit validator rejection, without retrying", async t => {
     const originalFetch = globalThis.fetch;
     const originalLanguage = i18n.language;

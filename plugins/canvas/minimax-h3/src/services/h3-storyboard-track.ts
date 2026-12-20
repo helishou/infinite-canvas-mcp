@@ -4,6 +4,7 @@ import { readH3PromptSection, replaceH3PromptSection } from "../../../../../canv
 import type { H3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import { stripDuplicateTransition } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-rules";
 import { orderStoryboardReferencesFirst, remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
+import { isClipStoryboardFrame } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { sameRef } from "./h3-compatibility";
 import { storyboardShotLabelMarkers } from "./h3-storyboard-markers";
 import { inferReferenceRole, refsForSegment, refsForSubmission, withSegmentRefs } from "./h3-data";
@@ -68,9 +69,9 @@ export function storyboardTrackItems(segment: H3Segment, allRefs = refsForSegmen
 
 /** Clip-wide frame references are editable previews, not timed Shots or new runtime inputs. */
 export function unboundClipFrames(refs: H3Ref[], items: ReturnType<typeof storyboardTrackItems>) {
-    const occupied = new Set(items.flatMap(item => item.ref?.bindingId ? [item.ref.bindingId] : []));
-    return refs.filter(ref => ref.enabled !== false && ref.type === "image" && !occupied.has(ref.bindingId || "")
-        && (isTrackFrame(ref) || ref.usage === "first_frame" || ref.usage === "last_frame"));
+    const occupied = new Set(items.flatMap(item => item.referenceBindingId ? [item.referenceBindingId] : []));
+    return refs.filter(ref => ref.enabled !== false && !occupied.has(ref.bindingId || "")
+        && isClipStoryboardFrame({ mediaType: ref.type, role: inferReferenceRole(ref), usage: ref.usage }));
 }
 
 export function clipFrameAnchorLabel(ref: H3Ref) {

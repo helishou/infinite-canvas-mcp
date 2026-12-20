@@ -483,16 +483,33 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
 }
 
+/** Explicit frame role or first/last-frame usage; ordinary references are not removable here. */
+export function isClipStoryboardFrame(ref: Record<string, unknown>) {
+    return (ref.mediaType || "image") === "image"
+        && (ref.role === "storyboard" || ref.role === "keyframe"
+            || ref.usage === "first_frame" || ref.usage === "last_frame");
+}
+
+/** An older Clip may store its first/last frame under an ordinary role. Route
+ * only removal of such rows through the detach command; role/usage edits stay ordinary. */
+export function removesLegacyClipAnchor(before: Record<string, unknown>, after: Record<string, unknown>) {
+    const refs = (segment: Record<string, unknown>) =>
+        (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(recordOf);
+    const remaining = new Set(refs(after).map(ref => ref.id));
+    return refs(before).some(ref => ref.id && !remaining.has(ref.id)
+        && ref.role !== "storyboard" && ref.role !== "keyframe" && isClipStoryboardFrame(ref));
+}
+
 /** Only authored Shot slot values: archive URLs, UI labels and unrelated references are not edit identities. */
-export function clipStoryboardEditState(segment: Record<string, unknown>) {
+export function clipStoryboardEditState(segment: Record<string, unknown>, includeLegacyAnchors = false) {
     const rows = Array.isArray(segment.storyboardShots) ? segment.storyboardShots.map(recordOf) : [];
     const refs = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(recordOf)
-        .filter(ref => ref.role === "storyboard" || ref.role === "keyframe");
+        .filter(ref => isClipStoryboardFrame(ref) && (includeLegacyAnchors || ref.role === "storyboard" || ref.role === "keyframe"));
     const byId = new Map(refs.map(ref => [String(ref.id || ""), ref]));
     const boundIds = new Set(rows.map(slot => String(slot.referenceBindingId || "")));
     const media = (ref: Record<string, unknown> = {}) => [
         String(ref.id || ""), String(ref.storageKey || ref.url || ""), String(ref.sourceNodeId || ""),
-        String(ref.assetId || ""), ref.enabled !== false, String(ref.role || ""),
+        String(ref.assetId || ""), ref.enabled !== false, String(ref.role || ""), includeLegacyAnchors ? String(ref.usage || "") : "",
     ];
     return {
         layout: canonicalProduction(rows.map(slot => [String(slot.id || ""), Number(slot.duration)])),
