@@ -43,6 +43,9 @@ try {
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
         // The actual route also mounts the app shell; never reach an Agent/provider during this fixture.
+        // Set the app's prompt-source refresh interval to off; unrelated scheduled cache writes are still unexpected.
+        if (checkFinalEntry && request.method() === "GET" && url.pathname === "/settings/data/prompt-sources")
+            return route.fulfill({ json: { ok: true, value: { sources: [], schedule: { intervalMinutes: 0, lastFetchedAt: "" } } } });
         if (checkFinalEntry && /^\/agent\//.test(url.pathname)) return route.fulfill({ json: { ok: true, data: [] } });
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         if (layout && request.resourceType() === "image") return route.fulfill({
