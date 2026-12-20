@@ -4279,13 +4279,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             })()}</span>
                         </div>
                         {outcome && (
-                            <div className="text-[11px] leading-4 text-muted-foreground">
-                                <p className="break-words" data-studio-segment-dispatch={outcome.status}>
-                                    {outcome.status === "scheduled" ? "本次已排入生成队列"
-                                        : outcome.status === "reused" ? "本次复用：已有成片与本次生成输入一致"
-                                        : outcome.status === "blocked" ? `本次未入队：${outcome.reason}`
-                                        : "本次回执未确认该段是否入队，请先查看队列"}
-                                </p>
+                            <div className="flex min-w-0 text-[11px] leading-4 text-muted-foreground" data-studio-segment-dispatch={outcome.status}>
+                                {outcome.status === "blocked" ? (
+                                    <Tooltip title={outcome.reason} trigger={["hover", "focus"]}>
+                                        <span tabIndex={0} className="cursor-help truncate text-amber-700 dark:text-amber-300">未入队：{outcome.reason}</span>
+                                    </Tooltip>
+                                ) : outcome.status === "unconfirmed" ? (
+                                    <span className="text-amber-700 dark:text-amber-300">入队未确认，请查队列</span>
+                                ) : (
+                                    <Tooltip title={outcome.status === "scheduled" ? "本次已排入生成队列" : "已有成片与本次生成输入一致"} trigger={["hover", "focus"]}>
+                                        <span tabIndex={0} className="cursor-help truncate">{outcome.status === "scheduled" ? "已入队" : "已复用成片"}</span>
+                                    </Tooltip>
+                                )}
                             </div>
                         )}
                         {/* 画布参考按当前 Picture 顺序显示；分镜图不等于上一段尾帧。 */}
@@ -4312,24 +4317,24 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     {chips.map((t, ti) => {
                                         const chipLabel = t.aliasOrdinals.length
                                             ? `图 ${[t.ordinal, ...t.aliasOrdinals].join("/")}` : t.label;
-                                        const tooltip = [referenceHoverText(t), t.aliasOrdinals.length
+                                        // 只有后端明确未附图时才标记。悬停一次即可看到原因和素材身份。
+                                        const missingLabel = referenceMissingLabel(t);
+                                        const tooltip = [missingLabel, referenceHoverText(t), t.aliasOrdinals.length
                                             ? `同图引用：${t.aliasOrdinals.map(n => `图 ${n}`).join("、")}` : ""].filter(Boolean).join("\n");
                                         const cls = "inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px] text-muted-foreground";
-                                        // 只有后端 segment.state.references 真值 sent=false 才显示未附图；无 state 时为 null，原有展示不回归。
-                                        const missingLabel = referenceMissingLabel(t);
                                         const body = (
                                             <>
-                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: 40, aspectRatio: "16 / 9" }} title={missingLabel || tooltip}>
+                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: 40, aspectRatio: "16 / 9" }}>
                                                     {t.sheet ? <SubmissionSheet sheet={t.sheet} /> : t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
                                                         ? <BoardThumb storageKey={t.storageKey} url={t.url} label={chipLabel} dim={Boolean(missingLabel)} />
                                                         : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{chipLabel.replace("图 ", "")}</span>}
                                                     <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">{chipLabel}</em>
-                                                    {missingLabel ? <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-rose-500" title={missingLabel} data-studio-segment-ref-missing /> : null}
+                                                    {missingLabel ? <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-rose-500" aria-hidden data-studio-segment-ref-missing /> : null}
                                                 </span>
                                                 {matrix ? <span className="truncate text-[11px] text-foreground/45">{t.name}</span> : null}
                                                 {/* 影策 SegmentInputs：原因写在缩略图 tooltip + 角标上，每个参考图仍是紧凑独立项；
                                                     不把长文案塞进 inline-flex chip，避免把后面的「图 2/图 3」挤到一边。 */}
-                                                {missingLabel ? <span className="sr-only" data-studio-segment-ref-reason title={missingLabel}>{missingLabel}</span> : null}
+                                                {missingLabel ? <span className="sr-only" data-studio-segment-ref-reason>{missingLabel}</span> : null}
                                             </>
                                         );
                                         // 影策即使未附图也能点开资产卡（segment-parts.tsx:143-150）：只要能定位到资产就可点，
@@ -4348,26 +4353,33 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             else onSwitchToAssets?.();
                                         };
                                         return (
-                                            <Tooltip key={t.bindingId || ti} title={tooltip} mouseEnterDelay={0.3}>
+                                            <Tooltip key={t.bindingId || ti} title={<span className="whitespace-pre-line">{tooltip}</span>} mouseEnterDelay={0.25} trigger={["hover", "focus"]}>
                                                 {linked ? (
                                                     <button type="button" data-studio-segment-ref-open={t.assetId || t.nodeId}
                                                         aria-label={chipLabel} onClick={openChip}
                                                         className={cn(cls, "cursor-pointer transition hover:border-foreground/25 hover:text-foreground")}>
                                                         {body}
                                                     </button>
-                                                ) : <div className={cls} aria-label={chipLabel}>{body}</div>}
+                                                ) : <div className={cn(cls, "cursor-help")} tabIndex={0} aria-label={chipLabel}>{body}</div>}
                                             </Tooltip>
                                         );
                                     })}
                                     {c.submittedThumbnails.length < c.thumbnails.length ? (
-                                        <span className="self-center text-[11px] text-muted-foreground" data-studio-submitted-count>
-                                            提交时合并为 {c.submittedThumbnails.filter(t => t.media === "image").length} 张图
-                                        </span>
+                                        <Tooltip title="相同参考图只提交一次，保留对应的引用编号" trigger={["hover", "focus"]}>
+                                            <span tabIndex={0} className="cursor-help self-center text-[11px] text-muted-foreground" data-studio-submitted-count>
+                                                实际提交 {c.submittedThumbnails.filter(t => t.media === "image").length} 张
+                                            </span>
+                                        </Tooltip>
                                     ) : null}
                             </div>
                             );
                         })() : (
-                            <div className="text-[11px] text-muted-foreground/80">本段尚未配置参考资产，可进入剧情段补充。</div>
+                            <Tooltip title="打开本段可检查和补充参考图" trigger={["hover", "focus"]}>
+                                <button type="button" className="self-start text-left text-[11px] text-muted-foreground hover:text-foreground"
+                                    onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }}>
+                                    无参考图
+                                </button>
+                            </Tooltip>
                         )}
                         {/* 镜头内容预览（对齐影策 storyboard.tsx:163-194 + drama.css:5600-5648）：
                             单镜 = 画面最多 3 行 + 台词最多 2 行；多镜 = **每镜一行**（nowrap + ellipsis）+ 还有N镜。
@@ -5179,16 +5191,13 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 <p className={cn("text-[11px]", promptDirty ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")} data-studio-prompt-foot>
                                     {savingPrompt ? "保存中…" : promptDirty ? "未保存 · 失焦或 ⌘↵ 保存，Esc 放弃" : c.promptCustom ? "已保存（手写改写）" : "已保存"}
                                 </p>
-                                {c.promptCustom ? (
-                                    <span className="text-muted-foreground" title="手写改写无独立模型稿保存位置；需要模型稿请点「重新撰写提示词」">已手写改写</span>
-                                ) : null}
-                                </div>
+                                 </div>
                                 {/* 字数真值：统计实际提交正文（含 <Picture N>），按码点计，口径与影策 Array.from / 后端 RuneCount 一致。
                                     有模型 promptMaxChars 真值时按硬上限校验并禁止保存；无真值时回落本地软提醒。 */}
                                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px]" data-studio-prompt-chars>
                                     {/* 影策 segment-dialog.tsx:748-751：提示词 {n} / {max} 字（无千分位，title 说明校验口径）。 */}
                                     <span title="与视频模型校验口径一致：开头的参考图说明 + 正文" className={overModelLimit ? "text-rose-500" : overSoftLimit ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}>
-                                        提示词 {sentChars}{promptMaxChars !== null ? ` / ${promptMaxChars}` : ""} 字
+                                        提示词 {sentChars} 字
                                     </span>
                                     <span className="text-muted-foreground">
                                         {promptMaxChars !== null ? `上限 ${promptMaxChars} 字` : `软上限 ${LOCAL_PROMPT_SOFT_LIMIT_CHARS.toLocaleString()} 字`}
@@ -5201,9 +5210,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         </p>
                                     ) : null
                                 ) : overSoftLimit ? (
-                                    <p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-400" role="status" data-studio-prompt-soft-limit>
-                                        当前正文 {sentChars.toLocaleString()} 字，已超过本地软上限 {LOCAL_PROMPT_SOFT_LIMIT_CHARS.toLocaleString()} 字。当前段出片模型未提供 promptMaxChars 真值，这里是输入卫生提醒，不会阻止保存；过长提示词可能影响生成，建议精简。
-                                    </p>
+                                    <Tooltip title="当前模型未声明字数上限。这是本地建议，仍可保存；提示词过长可能影响生成。" trigger={["hover", "focus"]}>
+                                        <p tabIndex={0} className="cursor-help text-[11px] text-amber-600 dark:text-amber-400" role="status" data-studio-prompt-soft-limit>超过建议字数，仍可保存</p>
+                                    </Tooltip>
                                 ) : null}
                                 {promptRefInvalid ? (
                                     <p className="text-[11px] leading-relaxed text-rose-500" role="alert" data-studio-prompt-invalid-ref>

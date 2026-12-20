@@ -167,7 +167,14 @@ try {
     await toggle(2);
     alreadyCompleted = true;
     await generate(1);
-    await firstCard.locator('[data-studio-segment-dispatch="reused"]').waitFor();
+    const reusedReceipt = firstCard.locator('[data-studio-segment-dispatch="reused"]');
+    await reusedReceipt.waitFor();
+    assert.equal(await reusedReceipt.innerText(), "已复用成片");
+    const reuseExplanation = page.getByRole("tooltip").filter({ hasText: "已有成片与本次生成输入一致" });
+    await reusedReceipt.getByText("已复用成片", { exact: true }).hover();
+    await reuseExplanation.waitFor({ state: "visible" });
+    await page.mouse.move(0, 0);
+    await reuseExplanation.waitFor({ state: "hidden" });
     const hardRetry = page.getByRole("button", { name: "强制重拍", exact: true });
     await hardRetry.waitFor();
     assert.equal(submits.length, 3);
@@ -203,7 +210,9 @@ try {
     await checkbox(2).uncheck();
     await checkbox(1).check();
     await generate(1);
-    await firstCard.locator('[data-studio-segment-dispatch="unconfirmed"]').waitFor();
+    const unconfirmedReceipt = firstCard.locator('[data-studio-segment-dispatch="unconfirmed"]');
+    await unconfirmedReceipt.waitFor();
+    assert.equal(await unconfirmedReceipt.innerText(), "入队未确认，请查队列");
     assert.equal(await checkbox(1).isChecked(), true, "the Clip stays selected without a matched receipt");
     assert.equal(submits.length, 6, "an unknown result never replays the request");
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
