@@ -75,17 +75,30 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     const transcript = { storageKey: mediaKey, durationSeconds: 2, words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }], noSpeechProbability: 0.02 };
     stores.tasks.update(next.taskId, { status: "succeeded", result: { transcripts: [transcript] } });
     const result = await (await get(next.taskId)).json();
+    assert.equal(result.revision, 0, "the receipt identifies even a stored draft with revision zero");
+    assert.equal(result.sourceHash, "draft-A");
     assert.equal(result.report.status, "matched");
     assert.equal(result.report.lines[0].id, "u");
     installed = false;
     assert.equal((await (await post(mediaKey)).json()).state, "ready", "reuse an existing successful local transcript without probing Whisper");
     assert.equal(count(), 3);
     const updatedSource = { ...source, utterances: [{ ...source.utterances[0], text: "等等" }] };
-    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'")
+    db.db.prepare("UPDATE episode_productions SET revision=revision+1, draft_json=? WHERE episode_id='ep'")
         .run(JSON.stringify({ director: { sourceHash: "draft-B", source: updatedSource } }));
     const changed = await (await get(next.taskId)).json();
     assert.equal(changed.sourceHash, "draft-B");
     assert.equal(changed.report.lines[0].status, "suspected_omission");
+    assert.equal(changed.revision, 1);
+    const beforeReopen = invocations;
+    const reopened = await (await post(mediaKey)).json();
+    assert.equal(reopened.report.lines[0].text, "等等", "reopening the same archived take compares the current formal draft");
+    assert.equal(reopened.revision, changed.revision);
+    assert.equal(invocations, beforeReopen);
+    db.db.prepare("UPDATE episode_productions SET revision=revision+1, draft_json=? WHERE episode_id='ep'")
+        .run(JSON.stringify({ director: { source: updatedSource } }));
+    const legacy = await (await get(next.taskId)).json();
+    assert.equal(legacy.sourceHash ?? null, null);
+    assert.equal(legacy.revision, 2, "a hashless draft can still bind evidence to the same stored revision");
     db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(draft);
     db.db.prepare("UPDATE canvas_nodes SET node_json=json_set(node_json,'$.metadata.segments[0].resultStorageKey','video:replacement') WHERE node_id='h3'").run();
     assert.equal((await get(next.taskId)).status, 409, "a late result must never appear against another selected take");

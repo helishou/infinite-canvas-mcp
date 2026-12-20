@@ -47,7 +47,22 @@ export function clipAuditScript(source: Row, targetId: string): Expected[] | und
 }
 
 const tokens = (text: string) => text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{M}\p{N}])+/gu) ?? [];
-type Atom = { token: string; word: string; ordinal: number; start: number; end: number; confidence: number };
+type Atom = { token: string; word: string; ordinal: number; start: number; end: number; observedEnd: number; confidence: number };
+type DialogueReviewCue = { kind: "intra_line_gap"; start: number; end: number };
+// A review threshold, not an acoustic silence detector. Only whole, reliable text matches reach here.
+const REVIEW_GAP_SEC = 2;
+function intraLineCues(slice: Atom[]): DialogueReviewCue[] {
+    const cues: DialogueReviewCue[] = [];
+    for (let i = 1; i < slice.length; i++) {
+        const left = slice[i - 1], right = slice[i];
+        // Multiple tokens from one ASR word share one span. Never bridge skipped/invalid words,
+        // or report a gap covered by an earlier overlapping word elsewhere in the transcript.
+        if (right.ordinal === left.ordinal + 1 && left.observedEnd === left.end
+            && left.confidence >= 0.6 && right.confidence >= 0.6 && right.start - left.end >= REVIEW_GAP_SEC)
+            cues.push({ kind: "intra_line_gap", start: left.end, end: right.start });
+    }
+    return cues;
+}
 const within = (x: number, lo: number, hi: number) => Math.max(0, lo - x, x - hi);
 const reliable = (a: Atom[]) => a.length > 0 && a.every(x => x.confidence >= 0.35) && a.reduce((s, x) => s + x.confidence, 0) / a.length >= 0.6;
 
@@ -55,14 +70,18 @@ export function compareClipDialogue(script: Expected[], transcript?: ClipTranscr
     const words = transcript?.words ?? [];
     const duration = transcript?.durationSeconds ?? 0;
     // All tokens from a Whisper word share its observed span. Never interpolate character timestamps.
-    const axis: Atom[] = words.flatMap((w, ordinal) => typeof w.word === "string" && Number.isFinite(w.start)
-        && Number.isFinite(w.end) && w.start >= 0 && w.end > w.start && w.end <= duration + 0.15
-        ? tokens(w.word).map(token => ({ token, ordinal, word: w.word, start: w.start, end: w.end, confidence: w.probability })) : []);
+    let observedEnd = 0;
+    const axis: Atom[] = words.flatMap((w, ordinal) => {
+        if (typeof w.word !== "string" || !Number.isFinite(w.start) || !Number.isFinite(w.end)
+            || !(w.start >= 0 && w.end > w.start && w.end <= duration + 0.15)) return [];
+        observedEnd = Math.max(observedEnd, w.end);
+        return tokens(w.word).map(token => ({ token, ordinal, word: w.word, start: w.start, end: w.end, observedEnd, confidence: w.probability }));
+    });
     const uncertain = !axis.length || !(duration > 0) || (transcript?.noSpeechProbability ?? 1) > 0.5
         || axis.some((a, i) => i > 0 && a.start < axis[i - 1].start);
     const claims = new Set<number>();
     const lines = script.map(l => ({ id: l.id, shotId: l.shotId, text: l.text, expectedStart: l.expectedStart, expectedEnd: l.expectedEnd,
-        status: "inconclusive" as Status, heardStart: null as number | null, heardEnd: null as number | null, heardText: "", message: "" }));
+        status: "inconclusive" as Status, heardStart: null as number | null, heardEnd: null as number | null, heardText: "", reviewCues: [] as DialogueReviewCue[], message: "" }));
     // Reserve complete occurrences first, nearest to their authored window. This stops an omitted
     // first occurrence or a partial sentence from stealing the one recording of a later repeated line.
     const matches = script.map((s, i) => {
@@ -110,12 +129,13 @@ export function compareClipDialogue(script: Expected[], transcript?: ClipTranscr
             } else l.message = "只匹配到句首，无法区分改词、漏词或识别误差";
             continue;
         }
+        l.reviewCues = intraLineCues(slice);
         if ((s.expectedStart !== null && Math.abs(l.heardStart - from) > 0.5) || l.heardStart < from - 0.5 || l.heardEnd > to + 0.5) {
             l.status = "timing_mismatch"; l.message = "识别到整句，但开口或收尾与正式镜头时间窗不符"; continue;
         }
         l.status = "matched"; l.message = "转录匹配整句";
     }
-    const status = !lines.length ? "no_dialogue" : lines.some(l => !["matched", "inconclusive"].includes(l.status)) ? "review"
+    const status = !lines.length ? "no_dialogue" : lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
         : lines.some(l => l.status === "inconclusive") ? "inconclusive" : "matched";
     return { status, lines, note };
 }

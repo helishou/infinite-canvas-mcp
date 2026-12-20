@@ -1271,6 +1271,12 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         review: "Flagged lines need a listen",
         inconclusive: "Not enough speech evidence",
         noDialogue: "No scripted dialogue",
+        listen: "Listen",
+        intraLineGap: "{{start}}–{{end}} s: Long gap between recognized words; listen back to check",
+        listenGap: "Listen here",
+        staleVersion: "The Clip, selected take, or script changed. The old check is hidden.",
+        recheckCurrent: "Check current version",
+        receiptMismatch: "The check does not match the current script. Refresh the studio and try again.",
     },
     cutpoint: {
         title: "Manual cut-point review",

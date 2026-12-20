@@ -20,6 +20,8 @@ export async function checkStudioFinal(page, origin, theme) {
     }
     const production = "/drama/episodes/ep0/production";
     const workflow = {};
+    let revision = 1, sourceHash = "draft-A", receiptHash;
+    const auditRequests = [];
     const concat = [];
     let confirmFinal;
     const finalConfirmed = new Promise(resolve => { confirmFinal = resolve; });
@@ -54,8 +56,19 @@ export async function checkStudioFinal(page, origin, theme) {
             ok: true, canvas: { id: "canvas0", revision: canvasRevision, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
         } });
         if (path === production) return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision: 1, draft: { director: { source, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
+            episodeId: "ep0", revision, draft: { director: { source, sourceHash, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
         } } });
+        if (path === "/drama/episodes/ep0/clips/A/dialogue-audit") {
+            const key = request.method() === "POST" ? request.postDataJSON().storageKey : new URL(request.url()).searchParams.get("storageKey");
+            assert.equal(key, "video:first");
+            auditRequests.push(request.method());
+            return route.fulfill({ json: {
+                ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, storageKey: key, message: "已按当前制作稿核对",
+                report: { status: "review", note: "", lines: [{ id: "u1", text: source.utterances[0].text, status: "matched",
+                    expectedStart: 0, expectedEnd: 3.5, heardStart: 0, heardEnd: 3.5, heardText: "", message: "",
+                    reviewCues: [{ kind: "intra_line_gap", start: 0.8, end: 3.0 }] }] },
+            } });
+        }
         if (path === production + "/ops" && request.method() === "POST") {
             const [op] = request.postDataJSON().ops;
             assert.equal(op.type, "set_director_workflow");
@@ -231,5 +244,72 @@ export async function checkStudioFinal(page, origin, theme) {
     await video.evaluate(el => { el.currentTime = 0.001; });
     await expectShot(1, "video:final", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-complete.png" });
+    // An open review belongs to a specific formal script as well as the chosen video.
+    // Simulate the existing authoritative production refresh. Neither refreshing nor playing media may call ASR.
+    const audit = panel.locator("[data-studio-dialogue-audit]");
+    const dialog = page.getByRole("dialog");
+    const oldLine = "旧稿：等我一下", newLine = "新稿：现在出发";
+    source.utterances = [{ id: "u1", text: oldLine, start: { shotId: "S1", localFrame: 0 }, end: { shotId: "S1", localFrame: 23 } }];
+    await notifyClipChange();
+    await row(1).getByText(oldLine, { exact: false }).waitFor();
+    assert.deepEqual(auditRequests, []);
+    await audit.click();
+    await dialog.getByText(oldLine, { exact: true }).waitFor();
+    await dialog.getByText(/0\.80.*3\.00.*句内识别词间隔较长/).waitFor();
+    const auditVideo = dialog.locator("video");
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] video')?.readyState >= 1, undefined, { timeout: 10_000 });
+    await auditVideo.evaluate(v => v.addEventListener("seeked", () => {
+        v.pause(); v.dataset.auditSeek = String(v.currentTime);
+    }, { once: true }));
+    await dialog.getByRole("button", { name: "复听此处" }).click();
+    await page.waitForFunction(() => !!document.querySelector('[role="dialog"] video')?.dataset.auditSeek, undefined, { timeout: 10_000 });
+    assert.ok(Math.abs(await auditVideo.evaluate(v => Number(v.dataset.auditSeek)) - 0.55) < 0.12, "review the gap with pre-roll, not the beginning of its line");
+    // A workflow-only revision must preserve a valid report, with zero audit reads or writes.
+    const previousStatus = await panel.locator("[data-studio-final-status]").textContent();
+    revision++;
+    workflow.finalResource.at = "2025-02-03T10:01:00.000Z";
+    await notifyClipChange();
+    await page.waitForFunction(previous => document.querySelector("[data-studio-final-status]")?.textContent !== previous, previousStatus, { timeout: 10_000 });
+    await dialog.getByText(oldLine, { exact: true }).waitFor();
+    assert.deepEqual(auditRequests, ["POST"]);
+    // Editing the actual source instantly hides the old text, but rechecking is explicit.
+    sourceHash = "draft-B"; revision++;
+    source.utterances[0].text = newLine;
+    await notifyClipChange();
+    await row(1).getByText(newLine, { exact: false }).waitFor();
+    const recheck = dialog.getByRole("button", { name: "核对当前版本" });
+    await recheck.waitFor();
+    assert.equal(await dialog.getByText(oldLine, { exact: true }).count(), 0);
+    assert.deepEqual(auditRequests, ["POST"]);
+    await recheck.click();
+    await dialog.getByText(newLine, { exact: true }).waitFor();
+    assert.equal(auditRequests.length, 2);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    // A stale server response must not pass merely because its selected media key still matches.
+    receiptHash = "draft-A";
+    await audit.click();
+    await dialog.getByRole("alert").waitFor();
+    assert.equal(await dialog.getByText(newLine, { exact: true }).count(), 0);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    receiptHash = undefined;
+    await audit.click();
+    await dialog.getByText(newLine, { exact: true }).waitFor();
+    // Losing the currently adopted Clip is also a change, and restoring it must not revive the old snapshot.
+    const currentA = segments.find(s => s.productionClipProjection.targetId === "A");
+    delete currentA.resultStorageKey;
+    await notifyClipChange();
+    await page.waitForFunction(() => document.querySelector("[data-studio-dialogue-audit]")?.disabled);
+    await recheck.waitFor();
+    assert.equal(await recheck.isDisabled(), true);
+    assert.equal(await dialog.getByText(newLine, { exact: true }).count(), 0);
+    currentA.resultStorageKey = "video:first";
+    await notifyClipChange();
+    await page.waitForFunction(() => !document.querySelector("[data-studio-dialogue-audit]")?.disabled);
+    assert.equal(await recheck.isEnabled(), true);
+    assert.equal(await dialog.getByText(newLine, { exact: true }).count(), 0);
+    assert.equal(auditRequests.length, 4);
+    await page.keyboard.press("Escape");
     console.log(theme, "passed: full shot list, missing video, cross-Clip seek/navigation/download, stable review notes, ordered composition and final seek");
 }

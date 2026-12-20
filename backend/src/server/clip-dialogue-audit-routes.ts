@@ -31,9 +31,9 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const target = segmentExecutionTargets(nodes, { kind: "episode", id: episodeId }, { targetIds: new Set([targetId]) }).get(targetId);
             if (target?.clip.resultStorageKey !== key) return stale();
             // Stored source only, without building a production projection or materialising a draft on a poll.
-            const row = db.db.prepare(`SELECT json_extract(draft_json,'$.director.source') AS source,
+            const row = db.db.prepare(`SELECT revision, json_extract(draft_json,'$.director.source') AS source,
                 json_extract(draft_json,'$.director.sourceHash') AS sourceHash FROM episode_productions WHERE episode_id=?`)
-                .get(episodeId) as { source?: string; sourceHash?: string } | undefined;
+                .get(episodeId) as { revision: number; source?: string; sourceHash?: string | null } | undefined;
             const script = row?.source ? clipAuditScript(JSON.parse(row.source), targetId) : undefined;
             if (!script) return unavailable("无可核对的正式镜头分组或时长");
             const media = db.getMediaFile(key);
@@ -43,7 +43,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const ready = (transcript?: ClipTranscript) => {
                 const report = compareClipDialogue(script, transcript);
                 if (target.clip.inputOutdated === true) report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
-                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", sourceHash: row?.sourceHash, storageKey: key, report });
+                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", sourceHash: row?.sourceHash, revision: row?.revision, storageKey: key, report });
             };
             if (!script.length || script.every(line => line.crossBoundary)) return ready();
             // Previous results used track-relative audio, which could lose the opening delay.

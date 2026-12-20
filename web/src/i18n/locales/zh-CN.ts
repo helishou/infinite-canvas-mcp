@@ -1274,6 +1274,12 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         review: "有疑点待复听",
         inconclusive: "语音证据不足",
         noDialogue: "无正式对白",
+        listen: "复听",
+        intraLineGap: "{{start}}–{{end}} 秒：句内识别词间隔较长，建议复听",
+        listenGap: "复听此处",
+        staleVersion: "当前段、采用版本或制作稿已变化，旧核对结果已隐藏。",
+        recheckCurrent: "核对当前版本",
+        receiptMismatch: "核对结果与当前制作稿不一致，请刷新制作台后重新核对。",
     },
     cutpoint: {
         title: "人工切点复核",

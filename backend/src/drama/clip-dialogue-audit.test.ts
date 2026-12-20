@@ -64,3 +64,40 @@ test("incoming cross-Clip dialogue referenced by an intermediate Shot is not sil
     assert.equal(lines[0].id, "spanning");
     assert.equal(compareClipDialogue(lines).status, "inconclusive");
 });
+
+test("a whole-line match preserves its status and gives the guarded ASR interval to replay", () => {
+    const s = script(u("1", "且慢，动手。", at("a", 0), at("b", 50)));
+    const gapped = compareClipDialogue(s, tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)));
+    assert.equal(gapped.status, "review");
+    assert.equal(gapped.lines[0].status, "matched");
+    assert.equal(gapped.lines[0].heardText, "且慢 动手");
+    assert.deepEqual(gapped.lines[0].reviewCues, [{ kind: "intra_line_gap", start: 0.48, end: 3.61 }]);
+
+    // Same tokens at natural cadence; a single timestamp covering many characters cannot be subdivided.
+    for (const transcript of [tr(w("且慢", 0.2, 0.48), w("动手", 0.64, 0.98)), tr(w("且慢动手", 0.2, 3.88))]) {
+        const r = compareClipDialogue(s, transcript);
+        assert.equal(r.status, "matched");
+        assert.deepEqual(r.lines[0].reviewCues, []);
+    }
+    // The threshold is inclusive; the cue does not displace an existing authored-window mismatch.
+    const boundary = (start: number) => compareClipDialogue(script(u("1", "且慢动手")), tr(w("且慢", 0, 0.5), w("动手", start, 2.8))).lines[0];
+    assert.deepEqual(boundary(2.49).reviewCues, []);
+    assert.equal(boundary(2.5).status, "timing_mismatch");
+    assert.deepEqual(boundary(2.5).reviewCues, [{ kind: "intra_line_gap", start: 0.5, end: 2.5 }]);
+    // Separating two scripted utterances isn't a within-line cue.
+    const two = script(u("1", "且慢"), u("2", "动手", at("b", 40), at("b", 50)));
+    assert.deepEqual(compareClipDialogue(two, tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88))).lines.map(l => l.reviewCues), [[], []]);
+});
+
+test("uncertain, partial, skipped and overlapping timing evidence cannot create review cues", () => {
+    const s = script(u("1", "且慢动手", at("a", 0), at("b", 50)));
+    for (const transcript of [
+        tr(w("且慢", 0.2, 0.48, 0.2), w("动手", 3.61, 3.88)),
+        tr(w("且慢", 0.2, 0.48, 0.5), w("动手", 3.61, 3.88)),
+        { ...tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)), noSpeechProbability: 0.91 },
+        tr(w("且", 0.2, 0.48), w("慢动", 3.61, 3.88)), // partial prefix
+        tr(w("且慢", 0.2, 0.48), w("另", -1, 2), w("动手", 3.61, 3.88)),
+        tr(w("且", 0.2, 3.7), w("慢", 0.3, 0.48), w("动手", 3.61, 3.88)),
+        tr(w("啊", 0, 3.7), w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)), // outside this line but covers the gap
+    ]) assert.deepEqual(compareClipDialogue(s, transcript).lines[0].reviewCues, []);
+});

@@ -13,6 +13,7 @@ type AuditLine = {
     heardStart: number | null;
     heardEnd: number | null;
     heardText: string;
+    reviewCues?: { kind: "intra_line_gap"; start: number; end: number }[];
     message: string;
 };
 
@@ -27,6 +28,9 @@ type AuditResponse = {
     state: "pending" | "ready" | "unavailable";
     message: string;
     taskId?: string;
+    storageKey?: string;
+    sourceHash?: string;
+    revision?: number;
     report?: AuditReport;
 };
 
@@ -40,7 +44,8 @@ const reportLabels: Record<AuditReport["status"], string> = {
     matched: "dialogueAudit.matched", review: "dialogueAudit.review", inconclusive: "dialogueAudit.inconclusive", no_dialogue: "dialogueAudit.noDialogue",
 };
 const fmtTime = (time: number | null) => time == null ? "—" : `${time.toFixed(1)} 秒`;
-const keyFor = (ep: string, clip: Clip | undefined) => clip ? JSON.stringify([ep, clip.targetId, clip.storageKey]) : "";
+const keyFor = (ep: string, clip: Clip | undefined, sourceHash?: string, revision?: number) =>
+    clip ? JSON.stringify([ep, clip.targetId, clip.storageKey, sourceHash ? ["hash", sourceHash] : ["revision", revision ?? null]]) : "";
 const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
     const abort = () => { clearTimeout(id); reject(signal.reason); };
     const id = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
@@ -48,27 +53,32 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
     else signal.addEventListener("abort", abort, { once: true });
 });
 
-export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episodeId: string; clip?: Clip; pausePreview?: () => void }) {
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision }: {
+    episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
+}) {
     const { t } = useTranslation();
     const activeRun = useRef<AbortController | null>(null);
     const video = useRef<HTMLVideoElement>(null);
     const [opened, setOpened] = useState<Clip>();
-    const [openedKey, setOpenedKey] = useState("");
+    const [openedKey, setOpenedKey] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
     const [status, setStatus] = useState("");
     const [report, setReport] = useState<AuditReport>();
     const [error, setError] = useState("");
-    const clipKey = keyFor(episodeId, clip);
+    const clipKey = keyFor(episodeId, clip, sourceHash, revision);
     const changed = Boolean(opened && clipKey !== openedKey);
     useEffect(() => () => activeRun.current?.abort(), []);
     useEffect(() => {
-        if (changed) activeRun.current?.abort();
+        if (changed) {
+            activeRun.current?.abort();
+            setOpenedKey(null);
+        }
     }, [changed]);
 
     function close() {
         activeRun.current?.abort();
         setOpened(undefined);
-        setOpenedKey("");
+        setOpenedKey(null);
         setReport(undefined);
         setError("");
         setStatus("");
@@ -102,6 +112,12 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
                 interval = Math.min(5_000, Math.round(interval * 1.5));
             }
             if (run.signal.aborted) return;
+            if (result.state === "ready" && (result.storageKey !== clip.storageKey
+                || (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision))) {
+                setStatus("");
+                setError(t("dialogueAudit.receiptMismatch"));
+                return;
+            }
             setReport(result.report);
             setStatus(result.message || "");
         } catch (err) {
@@ -114,9 +130,9 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
         }
     }
 
-    function listen(line: AuditLine) {
+    function listen(time: number) {
         if (!video.current) return;
-        video.current.currentTime = Math.max(0, (line.heardStart ?? line.expectedStart ?? 0) - 0.25);
+        video.current.currentTime = Math.max(0, time - 0.25);
         void video.current.play().catch(() => undefined);
     }
 
@@ -130,7 +146,10 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
             <Modal open={Boolean(opened)} onCancel={close} title={`${t("dialogueAudit.title")} · ${opened?.label || ""}`} footer={null} width={670} destroyOnHidden>
                 <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
                 {opened && (changed
-                    ? <p role="status" className="text-sm text-muted-foreground">当前段或采用版本已变化。关闭后重新选择要核对的成片。</p>
+                    ? <div className="space-y-2">
+                        <p role="status" className="text-sm text-muted-foreground">{t("dialogueAudit.staleVersion")}</p>
+                        <Button size="small" disabled={!clip} onClick={() => void start()}>{t("dialogueAudit.recheckCurrent")}</Button>
+                    </div>
                     : <div className="space-y-3">
                         <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
                             className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label="当前段成片复听" />
@@ -149,7 +168,13 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
                                                 {line.heardText && line.status !== "matched" ? <p className="break-words text-xs text-muted-foreground">识别：{line.heardText}</p> : null}
                                                 {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
                                             </div>
-                                            <Button size="small" onClick={() => listen(line)}>复听</Button>
+                                            <Button size="small" onClick={() => listen(line.heardStart ?? line.expectedStart ?? 0)}>{t("dialogueAudit.listen")}</Button>
+                                            {line.reviewCues?.map(cue => (
+                                                <div key={`${cue.kind}:${cue.start}:${cue.end}`} className="col-span-2 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                                                    <p className="text-muted-foreground">{t("dialogueAudit.intraLineGap", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}</p>
+                                                    <Button size="small" onClick={() => listen(cue.start)}>{t("dialogueAudit.listenGap")}</Button>
+                                                </div>
+                                            ))}
                                         </li>
                                     ))}
                                 </ol>
