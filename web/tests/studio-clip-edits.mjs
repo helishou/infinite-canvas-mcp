@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+
+// Actual Studio editor, intercepted HTTP. Deliberately change independent source and canvas revisions.
+export async function checkStudioClipEdits(page, origin) {
+    let rejectedText;
+    const target = "formal", id = "clip", canvas = "canvas0", episode = "ep0";
+    const original = { id: "scene-slot", assetId: "asset-scene", label: "布景 A", role: "scene", usage: "reference",
+        enabled: true, mediaType: "image", storageKey: "image:a", url: "/media/a" };
+    const clip = { id, productionClipProjection: { targetId: target }, prompt: "现场原文", referenceBindings: [original], referenceOrder: [original.id] };
+    const source = { shots: [{ id: "shot", visual: "布景", duration_frames: 96 }], segments: [{ id: target, shot_ids: ["shot"] }] };
+    let revision = 4, canvasRevision = 10, failRemoval = true, posts = 0, promptWrites = 0;
+    const production = () => ({ episodeId: episode, revision, draft: { director: { source }, clipGroups: [{ id: target, nodeId: "h3", segmentId: id, shotIds: ["shot"] }] } });
+    const project = () => ({ id: canvas, revision: canvasRevision, nodes: [
+        { id: "h3", type: "minimax-h3:video", metadata: { segments: [clip] } },
+        { id: "b", type: "image", metadata: { title: "替换镜头", storageKey: "image:b" } },
+    ] });
+    await page.route("**/*", async route => {
+        const req = route.request(), path = new URL(req.url()).pathname;
+        let json;
+        if (path === "/drama/episodes/ep0/production") json = { production: production() };
+        if (path === "/drama/episodes/ep0") json = { canvas: project() };
+        if (path === "/canvas/projects/canvas0") json = { project: project() };
+        if (path === "/drama/episodes/ep0/production/ops") {
+            const { expectedRevision, ops: [op] } = req.postDataJSON(); posts++;
+            assert.equal(op.canvasEdit.nodeId, "h3"); assert.equal(op.canvasEdit.segmentId, id);
+            if (expectedRevision !== revision || op.canvasEdit.expectedCanvasRevision !== canvasRevision)
+                return route.fulfill({ status: 409, json: { code: "REVISION_CONFLICT", error: "制作稿已变化" } });
+            const added = op.additions.find(r => r.id === original.id);
+            if (!added && failRemoval) return route.fulfill({ status: 400, json: { error: "校验失败",
+                diagnostics: [{ message: "CLIP_PICTURE_CONFLICT: <Picture 1> 仍被当前正文引用" }] } });
+            assert.deepEqual(op.excluded.map(r => r.id), [original.id]);
+            clip.referenceBindings = added ? [added] : []; clip.referenceOrder = op.order;
+            source.segments[0].referenceOverrides = { mode: op.mode, order: op.order, additions: op.additions, excluded: op.excluded };
+            revision++; canvasRevision++;
+            json = { production: production() };
+        }
+        if (path === "/canvas/projects/canvas0/ops") {
+            const { operations: [op], expectedRevision, strictRevision, operationId } = req.postDataJSON();
+            promptWrites++;
+            assert.equal(op.nodeId, "h3"); assert.equal(op.segmentId, id); assert.equal(strictRevision, true);
+            assert.equal(expectedRevision, canvasRevision);
+            if (promptWrites === 1) {
+                rejectedText = op.patch.prompt; canvasRevision++; clip.prompt = "提交前一刻的版本";
+                return route.fulfill({ status: 409, json: { code: "REVISION_CONFLICT", error: "画布版本已变化" } });
+            }
+            Object.assign(clip, op.patch); canvasRevision++;
+            json = { revision: canvasRevision, operationId, operationResults: [{ ok: true, updatedSegmentIds: [id] }] };
+        }
+        if (!json) return route.fallback();
+        return route.fulfill({ json: { ok: true, ...json } });
+    });
+    await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0");
+    await page.locator('[data-studio-panel="script"]').waitFor({ timeout: 180000 });
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    const policy = page.locator("[data-studio-segment-reference-policy]");
+    await policy.locator("summary").click();
+    const remove = policy.locator("[data-studio-ref-remove]");
+    await remove.click();
+    await policy.getByRole("alert").filter({ hasText: /Picture 1/ }).waitFor();
+    assert.equal(clip.referenceBindings.length, 1);
+    await policy.locator("[data-studio-ref-replace]").click();
+    const picker = page.locator("[data-studio-ref-manage-modal]");
+    await page.locator('[data-studio-ref-manage-item="image:b"]').click();
+    revision++; // Concurrent save after the picker opened.
+    await page.locator("[data-studio-ref-manage-apply]").click();
+    await picker.getByRole("alert").filter({ hasText: "制作稿已变化" }).waitFor();
+    assert.equal(clip.referenceBindings[0].storageKey, original.storageKey);
+    await picker.getByRole("button", { name: /核对当前参考/ }).click();
+    await page.locator("[data-studio-ref-manage-apply]").click();
+    await picker.waitFor({ state: "hidden" });
+    assert.equal(clip.referenceBindings[0].storageKey, "image:b");
+    failRemoval = false;
+    await remove.click();
+    await remove.waitFor({ state: "hidden" });
+    assert.equal(clip.referenceBindings.length, 0);
+    const editor = page.locator("[data-studio-prompt-editor-wrap] [contenteditable=true]");
+    await editor.fill("保留我的编辑"); clip.prompt = "另一位作者的正文"; canvasRevision++;
+    await editor.press("Control+Enter");
+    const conflict = page.locator("[data-studio-prompt-conflict]");
+    await conflict.waitFor(); await conflict.locator("summary").click();
+    assert.equal(await conflict.locator("pre").textContent(), clip.prompt);
+    assert.equal(await editor.textContent(), "保留我的编辑");
+    assert.equal(await page.locator("[data-studio-seg-restore]").count(), 0);
+    assert.equal(posts, 4); assert.equal(promptWrites, 0);
+    // Review the conflict, keep local input. A writer wins again between the next GET and POST;
+    // the observed revision prevents even this narrow race from changing the remote prompt.
+    const complete = "subject_definitions:\n一人\n\nsummary:\n缓步\n\nretention_analysis:\nN/A\n\ndetailed_description:\n[Shot 1] 缓步\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A";
+    await conflict.getByRole("button").click();
+    await editor.fill(complete);
+    const observedDraft = await editor.innerText();
+    const post = () => page.waitForResponse(res => new URL(res.url()).pathname === "/canvas/projects/canvas0/ops");
+    const [rejected] = await Promise.all([post(), editor.press("Control+Enter")]);
+    assert.equal(rejected.status(), 409);
+    assert.equal(clip.prompt, "提交前一刻的版本"); assert.equal(await editor.innerText(), observedDraft);
+    await conflict.waitFor();
+    await conflict.getByRole("button").click();
+    const [ack] = await Promise.all([post(), editor.press("Control+Enter")]);
+    assert.equal(ack.status(), 200);
+    await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
+    assert.equal(clip.prompt, rejectedText); assert.match(clip.prompt, /\[Shot 1\] 缓步/); assert.equal(promptWrites, 2);
+    console.log("Studio: scoped replacement/removal; actionable Picture and revision errors; prompt draft retained across read/write races, saved only after review.");
+}

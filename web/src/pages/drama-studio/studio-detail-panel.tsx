@@ -8,7 +8,7 @@ import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
     BookOpen, Sparkles, RefreshCw, Clapperboard, Download, Film, Play, FileUp,
-    AlertCircle, LoaderCircle, Loader2, Check, Eye, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
+    AlertCircle, LoaderCircle, Loader2, Check, Eye, Info, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
     ArrowUpToLine, ArrowDownToLine, ArrowUp, ArrowDown, RotateCcw, Wrench,
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
@@ -21,6 +21,8 @@ import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { canEditStudioReference, confirmedStudioSlot, studioEditFailure, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
+import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioDialogueAudit } from "./studio-dialogue-audit";
 import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-review";
@@ -568,7 +570,7 @@ export function referenceHoverText(t: { ordinal?: unknown; label?: unknown; name
  * 细分；画布 H3 段 status/errorDetails/inputOutdated 是本地真实字段，原有分支全部保留。
  * 任何字段缺失都只回落到本地真能证实的态，不编造等待原因、上游阶段或失败原因。
  */
-export type SegmentCardTone = "idle" | "busy" | "failed" | "stale" | "ready" | "blocked";
+export type SegmentCardTone = "idle" | "busy" | "failed" | "stale" | "ready" | "blocked" | "review";
 export type SegmentCardState = { tone: SegmentCardTone; label: string; detail?: string };
 /** 本地提示词撰写的逐段进度：影策服务端 promptStatus 未落地时由发起方就地维护，段卡与按钮共用这份真值。 */
 export type PromptWritePhase = "queued" | "running";
@@ -580,6 +582,7 @@ export function segmentCardState(input: {
     prompt: string;
     artStatus?: string;
     outputState?: StudioClipMedia["outputState"];
+    outputReviewReason?: StudioClipMedia["outputReviewReason"];
     /** 画布 H3 段的 status（本地真值）；未传 stateVideoStatus 时用它判视频态。 */
     videoStatus?: string;
     inputOutdated?: boolean;
@@ -650,7 +653,19 @@ export function segmentCardState(input: {
     if (videoStatus === "stale") return { tone: "stale", label: "视频需重新生成" };
     // inputOutdated 是 H3 段真实字段：提示词/参考图变更后当前视频为旧版（对齐影策 stale「视频需重新生成」）。
     if (input.inputOutdated) return { tone: "stale", label: "视频需重新生成（输入已更改）", detail: "本段提示词或参考图已变更，当前视频为旧版。" };
-    if (input.outputState === "unverified") return { tone: "stale", label: "已选视频待核对", detail: "视频仍可查看，目前没有足够回执证明它与当前输入一致。" };
+    if (input.outputState === "unverified") {
+        const reason = input.outputReviewReason;
+        const detailByReason: Record<NonNullable<typeof reason>, string> = {
+            missing_timing: "当前分镜缺少可用时长。先到分镜检查这一段的镜头时长。",
+            schedule_issue: "当前分镜时间未通过校验。先到分镜检查镜头切点和时长。",
+            missing_prompt: "没有当前提示词可供比对。先查看本段保存的提示词。",
+            missing_fingerprint: "这条视频没有留下生成时的输入记录，无法核对提示词、参考图和生成设置。",
+            incomplete_status: "这条视频缺少成功完成的任务记录。可在本段视频版本中查看来源。",
+            input_comparison_unavailable: "有生成记录，但无法确认其中的提示词、参考图和生成设置与当前一致。",
+            evidence_out_of_sync: "当前画布与读到的核验版本不一致。刷新制作台可重新读取同一版本。",
+        };
+        return { tone: "review", label: "已选视频未核实", detail: (reason ? detailByReason[reason] : "暂未读到可用于核对的视频生成记录。") + " 视频仍可预览，暂不计入当前成片；无需仅因此重生成。" };
+    }
     if (input.outputState === "history_only") return { tone: "idle", label: "仅有历史视频" };
     if (input.outputState === "archive_missing") return { tone: "blocked", label: "已选视频归档缺失" };
     if (input.outputState === "outdated") return { tone: "stale", label: "已选视频输入已更改" };
@@ -874,9 +889,8 @@ export type SegmentReferenceView = {
 export type SegmentLookOption = { storageKey: string; name: string };
 /** 可替换到的角色及其造型（段级换角色/换造型二合一用）。 */
 export type SegmentCharacterOption = { subjectId: string; nodeId: string; name: string; looks: SegmentLookOption[] };
-export type SegmentReferenceTruth = {
-    canvasId: string; nodeId: string; canvasSegmentId: string; revision: number;
-    bindings: SegmentReferenceView[]; mode: "auto" | "manual"; order: string[]; disabled: string[];
+export type SegmentReferenceTruth = StudioReferenceEditBase & {
+    bindings: SegmentReferenceView[]; mode: "auto" | "manual"; disabled: string[];
     /** 按来源角色节点归并的造型候选（无 characterImages 的节点不出现）。 */
     looksByNode: Record<string, SegmentLookOption[]>;
     /** 本项目全部可替换角色（有造型目录且能对上制作稿主体）。 */
@@ -886,7 +900,7 @@ async function projectSegmentReferenceTruth(
     target: ReturnType<typeof panelSegmentSnapshot>, segmentId: string, production: EpisodeProduction | undefined,
     readSharedCanvas: (id: string) => Promise<Row | null>,
 ): Promise<SegmentReferenceTruth> {
-    if (!target.seg) throw new Error("段数据已变化，请刷新后重试");
+    if (!target.seg || !production) throw new Error("段数据已变化，请刷新后重试");
     const subjectRegistry = sourceOf(production)?.subject_registry;
     // The editor and the board share the same confirmed project, order and group expansion.
     const raw: Row[] = studioClipReferences(target.project, target.seg).referenceBindings;
@@ -979,7 +993,8 @@ async function projectSegmentReferenceTruth(
     const mode = policy?.mode === "manual" ? "manual" : "auto";
     return {
         canvasId: target.canvasId, nodeId: target.nodeId, canvasSegmentId: target.canvasSegmentId,
-        revision: target.revision,
+        revision: target.revision, productionRevision: production.revision, targetId: segmentId,
+        stored: rows(target.seg.referenceBindings), policy: policy ?? {},
         bindings, mode, order, disabled: bindings.filter(b => b.id && !b.groupId && !b.enabled).map(b => b.id), looksByNode, characters,
     };
 }
@@ -2522,7 +2537,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             : (settledServerWrite || localWrite || (canvasHasPrompt && !writingStatus && serverPromptStatus !== "stale" ? undefined : segState?.promptStatus));
         const promptDisplayStatus = str(effectivePromptStatus).toLowerCase();
         const state = segmentCardState({
-            prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, outputState: clip?.outputState ?? (videoUrl ? "unverified" : "none"), inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
+            prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, outputState: clip?.outputState ?? (videoUrl ? "unverified" : "none"), outputReviewReason: clip?.outputReviewReason, inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
             promptStatus: effectivePromptStatus,
             promptError: localWriteError && !localWrite ? localWriteError : localWrite ? undefined : settledServerWrite === "failed" ? str(segState?.promptError) || undefined : segState?.promptError,
             waitReason: localWrite === "queued" ? PROMPT_WRITE_WAIT : localWrite ? undefined : segState?.waitReason,
@@ -2598,7 +2613,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     /** 把全局暂停转回运行（点生成/重试时调用）。 */
     onAutoResume?: () => Promise<void>;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
-    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite) => Promise<void>;
+    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite, baseline?: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     /** 未附图 chip 点击：带资产身份跳到资产库并聚焦该资产（影策 segment-parts.tsx:143-150 的 onOpenCast 同语义）。 */
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
@@ -2666,13 +2681,19 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         setBatchReceipt(null);
     };
     // 影策「段编辑弹窗」：点「打开剧情段」进这里，不再只跳画布
-    const [editIdx, setEditIdx] = useState<number | null>(null);
+    const [editorTarget, setEditorTarget] = useState<string | null>(null);
+    const locatedIndex = editorTarget === null ? -1 : cards.findIndex(card => card.id === editorTarget);
+    const editIdx = locatedIndex >= 0 ? locatedIndex : null;
     const [editPrompt, setEditPrompt] = useState("");
+    const latestDraft = useRef(editPrompt);
+    latestDraft.current = editPrompt;
     // 影策 segment-dialog.tsx:747 同口径：失焦或 ⌘↵ 自动保存，Esc 放弃，切段/关闭不再拦一次确认。
     // 基线在开段 / 保存成功 / 恢复模型版时重置。
     const [promptBaseline, setPromptBaseline] = useState("");
     const [savingPrompt, setSavingPrompt] = useState(false);
-    const promptDirty = editIdx !== null && editPrompt.trim() !== promptBaseline.trim();
+    const pendingPrompt = useRef<Promise<boolean> | null>(null);
+    const [promptConflict, setPromptConflict] = useState<StudioPromptConflict | null>(null);
+    const promptDirty = editIdx !== null && editPrompt !== promptBaseline;
     const editingCard = editIdx !== null ? cards[editIdx] : undefined;
     // 影策 referenceUsage 的本地对齐：正文 <Picture N> 必须落在本段 thumbnails[].ordinal 内，非法则红字提示并禁止保存。
     // 只把图片引用的编号算进来：视频/音频不占 Picture 号（ordinal = 0）。
@@ -3177,10 +3198,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         const nextId = cards[idx]?.id;
         const switching = nextId !== editingSegmentId;
         focusShotRef.current = shotId || null;
-        setEditIdx(idx);
+        setPromptConflict(null);
+        setEditorTarget(nextId ?? null);
         setEditPrompt(text);
         setPromptBaseline(text);
         if (switching) {
+            setRefEditIssue(""); setReplacement(null); setRefManageOpen(false);
             // 切段同帧清掉上一段的异步读数（effect 在提交后才跑），否则首帧旧列表配新段标题闪一次。
             setVersionRead(undefined); setPreviewVersion(null);
             setSegmentVoices([]); setVoiceTruth(null); setVoicesError("");
@@ -3191,7 +3214,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
      *  非法引用 / 超模型上限 / 保存失败才停在原地，避免把用户打的字丢掉。 */
     const guardPromptDiscard = (next: () => void) => {
         if (!promptDirty) { next(); return; }
-        if (promptRefInvalid || (overModelLimit && promptMaxChars !== null)) { next(); return; }
+        // Validation or a conflict leaves this editor open with its unsaved text.
         void handleSavePrompt().then((ok) => { if (ok) next(); });
     };
 
@@ -3200,7 +3223,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const openEditingSegmentInCanvas = async () => {
         if (!editingSegmentId || savingPrompt || (promptDirty && !(await handleSavePrompt()))) return;
         setSelected(new Set([editingSegmentId]));
-        setEditIdx(null);
+        setEditorTarget(null);
         onOpenCanvas(editingSegmentId);
     };
 
@@ -3289,10 +3312,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     // Commit the exact Clip and the production revision shown in this editor.
     // Retrying the same stale order against freshly fetched revisions loses edits.
     const saveReferenceOrder = async (truth: SegmentReferenceTruth, order: string[], disabled: string[]) => {
-        if (!production || !editingSegmentId) throw new Error("制作稿已变化，请刷新后重试");
+        if (!production || !editingSegmentId || truth.targetId !== editingSegmentId) throw new Error("制作稿已变化，请刷新后重试");
         if (promptDirty || savingPrompt) throw new Error("请先保存当前提示词，再调整参考图");
-        await editEpisodeProduction(ep.id as never, production.revision, [{
-            type: "set_segment_reference_policy", segmentId: editingSegmentId, mode: "manual", order, disabled,
+        await editEpisodeProduction(ep.id as never, truth.productionRevision, [{
+            type: "set_segment_reference_policy", segmentId: truth.targetId, mode: "manual", order, disabled,
             canvasEdit: { projectId: truth.canvasId, nodeId: truth.nodeId, segmentId: truth.canvasSegmentId, expectedCanvasRevision: truth.revision },
         }]);
     };
@@ -3303,24 +3326,24 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         const target = index + delta;
         if (index < 0 || index >= ids.length || target < 0 || target >= ids.length) return;
         [ids[index], ids[target]] = [ids[target], ids[index]];
-        setRefBusy(`move:${index}`);
+        setRefBusy(`move:${index}`); setRefEditIssue("");
         try {
             await saveReferenceOrder(refTruth, ids, refTruth.disabled);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
             onChanged?.();
-        } catch (error) { message.error(`参考图排序失败：${(error as Error).message}`); }
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshPanelSnapshot().catch(() => {}); }
         finally { setRefBusy(null); }
     };
     const handleReferenceToggle = async (bindingId: string, enabled: boolean) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
         if (!bindingId || !refTruth.bindings.some(b => b.id === bindingId && !b.groupId)) return;
         const disabled = enabled ? refTruth.disabled.filter(id => id !== bindingId) : [...new Set([...refTruth.disabled, bindingId])];
-        setRefBusy(`toggle:${bindingId}`);
+        setRefBusy(`toggle:${bindingId}`); setRefEditIssue("");
         try {
             await saveReferenceOrder(refTruth, refTruth.order, disabled);
             message.success(enabled ? "参考图已启用，画布已同步" : "参考图已禁用，不随本段视频请求发送");
             onChanged?.();
-        } catch (error) { message.error(`参考图启停失败：${(error as Error).message}`); }
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshPanelSnapshot().catch(() => {}); }
         finally { setRefBusy(null); }
     };
     const handleReferenceRestoreAuto = async () => {
@@ -3365,6 +3388,31 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
 
     // ===== 参考图管理统一入口：本项目资产 / 本集分集图 / 上传，三者都落到画布 H3 段真实 referenceBindings =====
     const [refManageOpen, setRefManageOpen] = useState(false);
+    const [replacement, setReplacement] = useState<{ truth: SegmentReferenceTruth; id: string } | null>(null);
+    const [refEditIssue, setRefEditIssue] = useState("");
+    const replacementCurrent = replacement && refTruth?.targetId === replacement.truth.targetId
+        && refTruth.canvasId === replacement.truth.canvasId && refTruth.nodeId === replacement.truth.nodeId
+        && refTruth.canvasSegmentId === replacement.truth.canvasSegmentId
+        && (refTruth.revision !== replacement.truth.revision || refTruth.productionRevision !== replacement.truth.productionRevision)
+        ? refTruth.bindings.find(row => row.id === replacement.id && canEditStudioReference(refTruth.stored.find(stored => stored.id === row.id)))
+        : undefined;
+    const commitReferenceSlot = async (truth: SegmentReferenceTruth, id: string, picture?: StudioArchivedPicture) => {
+        if (truth.targetId !== editingSegmentId || !ep.canvasId || truth.canvasId !== ep.canvasId || refBusy || savingPrompt) return false;
+        if (promptDirty) { message.warning(t("studioLayout.savePromptBeforeReferences")); return false; }
+        setRefBusy(id); setRefEditIssue("");
+        try {
+            const op = studioReferenceSlotOp(truth, id, picture);
+            const saved = await editEpisodeProduction(ep.id, truth.productionRevision, [op]);
+            if (!saved.ok || !confirmedStudioSlot(saved.production, truth, id, picture)) throw new Error(t("studioLayout.referenceUnconfirmed"));
+        } catch (error) {
+            setRefEditIssue(studioEditFailure(error));
+            void refreshPanelSnapshot().catch(() => {});
+            return false;
+        } finally { setRefBusy(null); }
+        message.success(t(picture ? "studioLayout.referenceReplaced" : "studioLayout.referenceRemoved"));
+        void refreshPanelSnapshot().catch(() => message.warning(t("studioLayout.referenceSavedRefresh")));
+        return true;
+    };
     const [refManageSource, setRefManageSource] = useState<"project" | "episode" | "upload">("project");
     const [refManageSelected, setRefManageSelected] = useState<Record<string, ManageImageItem>>({});
     const [refManageEpisodeItems, setRefManageEpisodeItems] = useState<ManageImageItem[]>([]);
@@ -3472,7 +3520,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 data: { dataUrl: image.url, storageKey: image.storageKey, width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType },
             });
             const key = image.storageKey || image.url;
-            if (key) setRefManageSelected(prev => ({ ...prev, [key]: { key, storageKey: image.storageKey || "", url: image.url, label: title } }));
+            if (key) setRefManageSelected(prev => ({ ...(replacement ? {} : prev), [key]: { key, storageKey: image.storageKey || "", url: image.url, label: title } }));
             message.success("已上传并加入本项目资产，点「加入本段参考」写入");
         } catch (error) {
             message.error(`上传失败：${(error as Error).message}`);
@@ -3485,6 +3533,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     /** 统一落盘：候选以 ReferenceBinding 写入制作稿 referenceOverrides.additions + 登记参考资产；画布段由读时派生投影，不再双写。 */
     const handleReferenceManageApply = async () => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后重试");
+        if (replacement) {
+            const items = Object.values(refManageSelected);
+            if (items.length !== 1 || !items[0].storageKey) return void message.warning(t("studioLayout.selectArchivedPicture"));
+            setRefManageBusy(true);
+            try {
+                if (await commitReferenceSlot(replacement.truth, replacement.id, items[0])) {
+                    setRefManageOpen(false); setReplacement(null); setRefManageSelected({});
+                }
+            } finally { setRefManageBusy(false); }
+            return;
+        }
         const boundKeys = new Set(refTruth.bindings.map(b => b.storageKey).filter(Boolean));
         const chosen = Object.values(refManageSelected).filter(item => item.storageKey && !boundKeys.has(item.storageKey));
         if (!chosen.length) return void message.info("所选图片已在本段参考图中，无需重复加入");
@@ -3839,9 +3898,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             }
         })();
     };
-    const handleSavePrompt = async (): Promise<boolean> => {
+    const handleSavePrompt = (): Promise<boolean> => {
+        if (pendingPrompt.current) return pendingPrompt.current;
+        const request = saveCurrentPrompt().finally(() => { pendingPrompt.current = null; });
+        pendingPrompt.current = request;
+        return request;
+    };
+    const saveCurrentPrompt = async (): Promise<boolean> => {
         const card = cards[editIdx ?? -1];
-        if (!card) return false;
+        if (!card || promptConflict) return false;
+        if (!promptDirty) return true;
         if (promptRefInvalid) {
             message.warning(`提示词里的 ${promptRefUsage.unknown.map(n => `<Picture ${n}>`).join("、")} 不是本段参考图，请先改成正确编号再保存`);
             return false;
@@ -3861,41 +3927,21 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         } catch (error) { message.error(`保存失败：${(error as Error).message}`); return false; }
         setSavingPrompt(true);
         try {
-            await onSaveSegmentPrompt(card.id, savingText);
+            await onSaveSegmentPrompt(card.id, savingText, undefined, promptBaseline);
             setPromptBaseline(savingText);
             message.success("提示词已保存");
-            return true;
-        } catch (error) { message.error(`保存失败：${(error as Error).message}`); return false; }
-        finally { setSavingPrompt(false); }
+            return latestDraft.current === savingText;
+        } catch (error) {
+            if (error instanceof StudioPromptConflict) setPromptConflict(error);
+            else message.error(studioEditFailure(error));
+            return false;
+        } finally { setSavingPrompt(false); }
     };
     /** 影策 segment-dialog.tsx:747 的「失焦或 ⌘↵ 保存」：脏了才写，正在保存/非法引用/超上限时不写。 */
     const autosavePrompt = () => {
         if (!promptDirty || savingPrompt || promptRefInvalid || (overModelLimit && promptMaxChars !== null)) return;
         void handleSavePrompt();
     };
-    /** 影策「恢复模型版」：把模型生成的原版提示词（artifact.prompt）写回画布，清掉手动改写。 */
-    const handleRestorePrompt = async () => {
-        const card = cards[editIdx ?? -1];
-        if (!card || !card.prompt) return void message.warning("本段没有模型原版提示词");
-        if (promptMaxChars !== null && isPromptOverModelLimit(card.prompt, promptMaxChars)) {
-            return void message.error(`模型原版提示词超过视频模型上限 ${promptMaxChars} 个字符，无法恢复`);
-        }
-        if (!onSaveSegmentPrompt) return void message.warning("保存入口尚未就绪");
-        // 恢复模型版本同样过六段闸：本段当前正文（card.prompt 即模型原版）是六段式时，
-        // 恢复正文必须六段完整；不合规时报错、不写画布，保留当前编辑框/段上正文。
-        try {
-            assertManualSaveSixSectionPrompt(card.prompt, card.prompt);
-        } catch (error) { return void message.error(`恢复失败：${(error as Error).message}`); }
-        setSavingPrompt(true);
-        try {
-            await onSaveSegmentPrompt(card.id, card.prompt);
-            setEditPrompt(card.prompt);
-            setPromptBaseline(card.prompt);
-            message.success("已恢复模型生成的原版提示词");
-        } catch (error) { message.error(`恢复失败：${(error as Error).message}`); }
-        finally { setSavingPrompt(false); }
-    };
-
     // 影策 .drama-studio-board.is-landscape：横屏项目卡片最小 400px，竖屏 320px。
     const boardAspect = (() => {
         const ratio = String((production?.draft as Record<string, any> | undefined)?.settings?.videoAspectRatio || "16:9");
@@ -4119,7 +4165,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     const outcome = batchOutcomeByTarget.get(c.id);
                     const videoFailed = ["error", "failed"].includes(videoStatusNorm);
                     const postprocessFailed = videoFailed && c.state.label === "视频后处理失败";
-                    const statusDetail = (videoBusy || videoFailed ? c.state.detail : undefined)
+                    const statusDetail = (videoBusy || videoFailed || c.state.tone === "review" ? c.state.detail : undefined)
                         || (videoBusy && c.state.label === "等待上一段" && c.firstFrame ? `等待第 ${c.firstFrame.fromSegment} 段的尾帧` : undefined);
                     // 影策 storyboard.tsx:215 三分支文案：queued+wait=等待中 / firstFramePending=等上一段 / 其余=生成中。
                     // 不拿提示词状态冒充视频状态；封面只留占位不压大字。
@@ -4220,6 +4266,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 <span data-studio-segment-state={c.state.tone} className={cn("inline-flex h-5 max-w-[62%] min-w-0 shrink-0 items-center gap-1 rounded-full px-2 font-semibold", segmentPillToneClass(c.state.tone))} data-studio-pill-tone={c.state.tone}>
                                     {c.state.tone === "ready" ? <Check className="size-3" />
                                         : c.state.tone === "failed" ? <AlertCircle className="size-3" />
+                                        : c.state.tone === "review" ? <Info className="size-3 shrink-0" aria-hidden />
                                         : c.state.tone === "busy" ? <Loader2 className="size-3 animate-spin" />
                                         : <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden />}
                                     <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : compactStateLabel(c.state.label)}</span>
@@ -4460,7 +4507,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 // destroyOnHidden：关闭即卸载整棵弹窗子树并清 src，杜绝原生 <video> 在隐藏弹窗里继续播放/出声。
                 // 副作用是每次重开重挂（提示词编辑器重挂载）——开段已走 openPromptSegment 同步基线，可接受。
                 destroyOnHidden
-                onCancel={() => guardPromptDiscard(() => setEditIdx(null))}
+                onCancel={() => guardPromptDiscard(() => setEditorTarget(null))}
                 keyboard={!promptDirty}
                 width={1360}
                 centered
@@ -4478,7 +4525,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             <span className="flex flex-wrap items-center gap-2 pb-2">
                                 <span className="text-[16px] font-semibold leading-[1.3]">{cards[editIdx].title}</span>
                                 <span className="text-[11px] text-muted-foreground">总时长 {formatClipSec(cards[editIdx].sec)}</span>
-                                <span className={cn("inline-flex h-[22px] items-center rounded-full px-2 text-[11px] font-semibold", cards[editIdx].state.tone === "ready" ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-500" : cards[editIdx].state.tone === "stale" ? "bg-amber-500/12 text-amber-600 dark:text-amber-500" : cards[editIdx].state.tone === "failed" ? "bg-rose-500/12 text-rose-500" : "bg-foreground/[0.06] text-muted-foreground")}>{compactStateLabel(cards[editIdx].state.label)}</span>
+                                <span className={cn("inline-flex h-[22px] items-center rounded-full px-2 text-[11px] font-semibold", segmentPillToneClass(cards[editIdx].state.tone))}>{compactStateLabel(cards[editIdx].state.label)}</span>
                                 <span className="text-[11px] text-muted-foreground">{cards[editIdx].shots.length} 镜</span>
                             </span>
                         </span>
@@ -4504,7 +4551,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             <button type="button" disabled={editIdx === null || editIdx >= cards.length - 1} onClick={() => { const i = (editIdx ?? 0) + 1; guardPromptDiscard(() => openPromptSegment(i)); }} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-2 text-muted-foreground disabled:opacity-40">下一段 ›</button>
                         </div>
                         <div className="flex gap-2">
-                            <button type="button" onClick={() => guardPromptDiscard(() => setEditIdx(null))} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground">关闭</button>
+                            <button type="button" onClick={() => guardPromptDiscard(() => setEditorTarget(null))} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground">关闭</button>
                             <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground" data-studio-seg-to-canvas>在画布中精修</button>
                             {/* 影策 segment-dialog.tsx:747 没有「保存提示词」按钮：失焦/⌘↵ 自动保存，这里不再放显式按钮。 */}
                         </div>
@@ -4726,11 +4773,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-border bg-background px-2 font-medium text-foreground transition hover:bg-muted/70">
                                     <Film className="size-3.5 text-muted-foreground" /> 项目资产窗口
                                 </button>
-                                <button type="button" onClick={() => { setRefManageSelected({}); setRefManageSource("episode"); setRefManageOpen(true); }} data-studio-seg-manage-refs title="从本集分集图导入"
+                                <button type="button" onClick={() => { setRefManageSelected({}); setReplacement(null); setRefEditIssue(""); setRefManageSource("episode"); setRefManageOpen(true); }} data-studio-seg-manage-refs title="从本集分集图导入"
                                     style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-border bg-background px-2 font-medium text-foreground transition hover:bg-muted/70">
                                     <FolderOpen className="size-3.5 text-muted-foreground" /> 从素材库导入
                                 </button>
-                                <button type="button" onClick={() => { setRefManageSelected({}); setRefManageSource("upload"); setRefManageOpen(true); }} data-studio-seg-upload-refs
+                                <button type="button" onClick={() => { setRefManageSelected({}); setReplacement(null); setRefEditIssue(""); setRefManageSource("upload"); setRefManageOpen(true); }} data-studio-seg-upload-refs
                                     style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-border bg-background px-2 font-medium text-foreground transition hover:bg-muted/70">
                                     <Upload className="size-3.5 text-muted-foreground" /> 上传图片
                                 </button>
@@ -4880,6 +4927,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             </button>
                                         </div>
                                         <p className="mb-2 text-[11px] leading-relaxed text-muted-foreground">图片编号与画布一致；实际合并结果见提交预览。上/下移与引用开关写入制作稿，恢复自动则改回源稿派生。</p>
+                                        {refEditIssue && !refManageOpen ? <p role="alert" className="text-xs text-rose-500">{refEditIssue}</p> : null}
                                         {refError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{refError}</p> : null}
                                         {voicesError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{voicesError}</p> : null}
                                         {refLoading ? (
@@ -4966,6 +5014,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                             </div>
                                                                         </div>
                                                                     )}
+                                                                    {refTruth && canEditStudioReference(refTruth.stored.find(row => row.id === b.id)) && <div className="mt-1 flex gap-2 text-[11px]">
+                                                                        <button type="button" disabled={Boolean(refBusy)} data-studio-ref-replace={b.id} onClick={() => {
+                                                                            setReplacement({ truth: refTruth, id: b.id }); setRefManageSelected({}); setRefEditIssue("");
+                                                                            setRefManageSource("episode"); setRefManageOpen(true);
+                                                                        }}>{t("director.crud.replaceImage")}</button>
+                                                                        <button type="button" disabled={Boolean(refBusy)} data-studio-ref-remove={b.id}
+                                                                            onClick={() => void commitReferenceSlot(refTruth, b.id)}>{t("studioLayout.removeClipReference")}</button>
+                                                                    </div>}
                                                                     {showLookRow ? (
                                                                         <div className="mt-1.5 flex items-center gap-1 border-t border-border/60 pt-1.5" data-studio-ref-look-row={b.id}>
                                                                             <span className="shrink-0 text-[10px] text-muted-foreground">造型</span>
@@ -5086,7 +5142,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         ) : null}
                                         <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(false)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-seg-copy-prompt>复制提示词</button>
                                         <button type="button" disabled={!editPrompt.trim()} title="按当前编辑内容预览提交正文和参考图编号" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(true)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-copy-submission>复制提交全文</button>
-                                        <button type="button" disabled={savingPrompt || !c.prompt} onClick={() => void handleRestorePrompt()} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-restore title="用模型生成的原版提示词覆盖当前手动改写">恢复模型版本</button>
+                                        {onRestoreSegmentPrompt && <button type="button" disabled={savingPrompt || promptDirty} onClick={() => { void onRestoreSegmentPrompt(c.id).then(() => onChanged?.()).catch(error => message.error(studioEditFailure(error))); }} className="inline-flex h-7 items-center rounded-lg border border-border px-2 text-xs disabled:opacity-50" data-studio-seg-restore>恢复模型版本</button>}
                                         {/* 影策弹窗工具栏右侧主按钮「重新生成视频」：本地出片在画布，点了定位到本段画布 H3 节点。 */}
                                         <button type="button" disabled={!c.prompt || promptRefInvalid} onClick={() => { setSelected(new Set([c.id])); onOpenCanvas(c.id); }}
                                             title={!c.prompt ? "提示词就绪后才能生成视频" : promptRefInvalid ? "提示词含非法 Picture 编号，请先修正" : "在画布中定位本段 H3 节点并重新生成视频"}
@@ -5095,6 +5151,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         </button>
                                     </div>
                                 </div>
+                                {promptConflict && <div role="alert" className="rounded border border-amber-500/50 p-2 text-xs" data-studio-prompt-conflict>
+                                    <p>{t("studioLayout.promptConflict")}</p>
+                                    <details><summary>{t("studioLayout.showSavedPrompt")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap">{promptConflict.current}</pre></details>
+                                    <button type="button" className="mt-1 underline" onClick={() => { setPromptBaseline(promptConflict.current); setPromptConflict(null); }}>{t("studioLayout.keepPromptDraft")}</button>
+                                </div>}
                                 {!c.prompt ? <p className="text-[11px] text-muted-foreground" data-studio-seg-prompt-hint>提示词就绪后才能生成视频</p> : null}
                                 {/* 旧的一排「@引用 <图N>」chip 已删（与富编辑器引用条重复）；插入引用统一走引用条与正文 pill。 */}
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
@@ -5106,7 +5167,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     onChange={(next) => setEditPrompt(next)}
                                     onEscape={() => {
                                         if (!promptDirty) return;
-                                        setEditPrompt(promptBaseline);
+                                        const baseline = promptConflict?.current ?? promptBaseline;
+                                        setEditPrompt(baseline); setPromptBaseline(baseline); setPromptConflict(null);
                                         message.info("已放弃本次提示词修改");
                                     }}
                                     tokens={c.thumbnails.filter(t => t.media !== "image" || t.ordinal > 0).map((t: any) => ({ n: Number(t.ordinal) || 0, media: str(t.media) || "image", kind: str(t.roleKind) || referenceKindOf(`${refChipLabel(t)} ${String(t.label || "")}`), url: t.url, name: String(t.name || "").replace(/^<图\d+>$/, "") }))}
@@ -5162,7 +5224,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 <div data-studio-seg-video-preview>
                                     <div className="mb-1 flex items-center justify-between">
                                         <span className="text-[11px] font-bold">第 {editIdx !== null ? editIdx + 1 : 0} 段视频</span>
-                                        <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[11px]", c.state.tone === "ready" ? "bg-emerald-500/15 text-emerald-500" : c.state.tone === "stale" ? "bg-amber-500/15 text-amber-500" : "bg-muted text-muted-foreground")}>{c.state.label}</span>
+                                        <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[11px]", segmentPillToneClass(c.state.tone))}>{c.state.label}</span>
                                     </div>
                                     {c.videoUrl ? (
                                         <video key={c.videoUrl} src={c.videoUrl} controls playsInline preload="metadata" className="aspect-video w-full rounded-md border border-border bg-black" data-studio-seg-player />
@@ -5176,6 +5238,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 </div>
                                 {/* 影策 segment-dialog.tsx:240-261：右栏失败/等待原因块。local state.detail 已派生真值，
                                     后处理失败由下方 reprocessPreview 专门呈现，这里不重复。 */}
+                                {c.state.tone === "review" && c.state.detail ? (
+                                    <div className="flex gap-2 rounded-md border border-violet-500/25 bg-violet-500/[0.08] p-2 text-[11px] leading-relaxed text-violet-800 dark:text-violet-200" data-studio-seg-review>
+                                        <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                                        <p>{c.state.detail}</p>
+                                    </div>
+                                ) : null}
                                 {c.state.tone === "failed" && c.state.detail && !reprocessPreview?.reprocessable ? (
                                     <div className="mt-3 rounded border border-rose-500/40 bg-rose-500/5 px-2 py-1.5 text-[11px] text-rose-600 dark:text-rose-300" role="alert" data-studio-seg-error>
                                         <strong className="block font-semibold">{c.state.label}</strong>
@@ -5304,16 +5372,22 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 title={<span className="text-sm font-semibold">参考图管理 · 第 {(editIdx ?? 0) + 1} 段</span>}
                 footer={
                     <div className="flex items-center justify-between">
-                        <span className="text-[11px] text-muted-foreground">已添加 {Object.keys(refManageSelected).length} 项 · 已在段内的不会重复加入</span>
+                        <span className="text-[11px] text-muted-foreground">{replacement ? t("studioLayout.selectArchivedPicture") : `已添加 ${Object.keys(refManageSelected).length} 项 · 已在段内的不会重复加入`}</span>
                         <div className="flex gap-2">
                             <button type="button" onClick={() => setRefManageOpen(false)} className="h-8 rounded border border-border px-3 text-[11px] text-muted-foreground">取消</button>
-                            <button type="button" disabled={refManageBusy || !Object.keys(refManageSelected).length} onClick={() => void handleReferenceManageApply()} className="h-8 rounded bg-primary px-3 text-[11px] font-medium text-primary-foreground disabled:opacity-50" data-studio-ref-manage-apply>{refManageBusy ? "写入中…" : "加入本段参考"}</button>
+                            <button type="button" disabled={refManageBusy || !Object.keys(refManageSelected).length} onClick={() => void handleReferenceManageApply()} className="h-8 rounded bg-primary px-3 text-[11px] font-medium text-primary-foreground disabled:opacity-50" data-studio-ref-manage-apply>{refManageBusy ? "写入中…" : replacement ? t("director.crud.replaceImage") : "加入本段参考"}</button>
                         </div>
                     </div>
                 }
                 data-studio-ref-manage-modal
             >
                 <div className="space-y-3">
+                    {replacement && refEditIssue && <div role="alert" className="space-y-1 text-xs text-rose-500"><p>{refEditIssue}</p>
+                        {replacementCurrent && refTruth && <button type="button" className="flex items-center gap-2 underline" onClick={() => {
+                            setReplacement({ id: replacement.id, truth: refTruth }); setRefEditIssue("");
+                        }}>{replacementCurrent.url && <img className="size-8 object-contain" src={replacementCurrent.url} alt="" />}
+                        {t("studioLayout.reviewLatestSlot", { name: replacementCurrent.name || replacementCurrent.label })}</button>}
+                    </div>}
                     <div className="flex gap-1.5" data-studio-ref-manage-sources>
                         {([["project", "本项目资产"], ["episode", "本集分集图"], ["upload", "上传"]] as const).map(([key, label]) => (
                             <button key={key} type="button" aria-pressed={refManageSource === key} onClick={() => setRefManageSource(key)} className={cn("rounded border px-2.5 py-1 text-[11px] transition", refManageSource === key ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-muted")} data-studio-ref-manage-source={key}>{label}</button>
@@ -5366,7 +5440,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     const selected = Boolean(refManageSelected[item.key]);
                                     const kindLabel = REF_MANAGE_KIND_LABEL[item.kind || "image"] || "";
                                     return (
-                                        <button key={item.key} type="button" aria-pressed={selected} title={`${item.label}${kindLabel ? `（${kindLabel}）` : ""}`} onClick={() => setRefManageSelected(prev => { const next = { ...prev }; if (next[item.key]) delete next[item.key]; else next[item.key] = item; return next; })} className={cn("overflow-hidden rounded border text-left transition", selected ? "border-primary ring-2 ring-primary/30" : "border-border hover:border-foreground/40")} data-studio-ref-manage-item={item.key} data-studio-ref-manage-item-kind={item.kind || "image"}>
+                                        <button key={item.key} type="button" aria-pressed={selected} title={`${item.label}${kindLabel ? `（${kindLabel}）` : ""}`} onClick={() => setRefManageSelected(prev => { const next = replacement ? {} as Record<string, ManageImageItem> : { ...prev }; if (prev[item.key]) delete next[item.key]; else next[item.key] = item; return next; })} className={cn("overflow-hidden rounded border text-left transition", selected ? "border-primary ring-2 ring-primary/30" : "border-border hover:border-foreground/40")} data-studio-ref-manage-item={item.key} data-studio-ref-manage-item-kind={item.kind || "image"}>
                                             <div className="relative aspect-[4/3] w-full bg-muted">
                                                 {item.url ? <img src={item.url} alt="" className="h-full w-full object-cover" /> : null}
                                                 {kindLabel ? <span className="absolute left-1 top-1 rounded bg-background/85 px-1 text-[9px] text-muted-foreground">{kindLabel}</span> : null}
@@ -6087,7 +6161,7 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     generatingSegmentIds?: ReadonlySet<string>;
     onSwitchToScript: () => void;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
-    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite) => Promise<void>;
+    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite, baseline?: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
     onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;

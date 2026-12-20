@@ -224,6 +224,8 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(falseDelivery.counts.running, 1);
     assert.equal(falseDelivery.counts.missingPrompt, 1);
     const receipts = await (await fetch(url + "/canvas/projects/next-false-delivery?view=selected-outputs&token=fixture")).json() as any;
+    assert.equal(receipts.selectedOutputs.find((r: any) => r.segmentId === "prompt-empty")?.reviewReason, "missing_prompt");
+    assert.equal(receipts.selectedOutputs.find((r: any) => r.segmentId === "outdated")?.reviewReason, undefined);
     assert.equal(receipts.project, undefined, "Canvas receives a compact evidence-only response");
     assert.deepEqual(Object.fromEntries(receipts.selectedOutputs.map((row: any) => [row.segmentId, row.state])),
         Object.fromEntries(falseDelivery.clips.map((row: any) => [row.segmentId, row.outputState])));

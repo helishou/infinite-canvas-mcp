@@ -142,7 +142,11 @@ test("draft segment.state 真值接进段卡片：状态细分与未附图原因
     const noState = structuredClone(production);
     delete noState.draft.director.source.segments[0].state;
     const legacy = boardData(noState, readyClip).cards[0];
-    assert.equal(legacy.state.label, "已选视频待核对", "legacy raw success + video key lacks proof of current inputs");
+    assert.equal(legacy.state.label, "已选视频未核实", "legacy raw success + video key lacks proof of current inputs");
+    assert.equal(legacy.state.tone, "review");
+    const state = segmentCardState({ prompt: "p", outputState: "unverified", outputReviewReason: "missing_fingerprint" });
+    assert.match(state.detail ?? "", /没有留下生成时的输入记录.*仍可预览.*不计入当前成片/);
+    assert.equal(segmentCardState({ prompt: "p", outputState: "outdated" }).tone, "stale");
     assert.equal(legacy.thumbnails[0].sent, undefined);
     assert.equal(referenceMissingLabel(legacy.thumbnails[0]), null);
 });

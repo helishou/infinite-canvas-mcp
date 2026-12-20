@@ -204,7 +204,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 return sceneDigests.get(key);
             };
             const evidence = [...targets.values()].some(({ clip }) => clip.resultStorageKey || (Array.isArray(clip.results) && clip.results.length))
-                ? new Map(new H3RunPlanner(createStores(backend)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r.state])) : undefined;
+                ? new Map(new H3RunPlanner(createStores(backend)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r])) : undefined;
             const videoDimensions = new Map<string, { width: number; height: number } | undefined>();
             for (const [targetId, { clip: segment, nodeId, segmentId }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
@@ -219,8 +219,9 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                         ? { width, height } : undefined);
                 }
                 const dimensions = videoDimensions.get(storageKey);
+                const output = evidence?.get(JSON.stringify([nodeId, segmentId]));
                 state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey,
-                    state: evidence?.get(JSON.stringify([nodeId, segmentId])) ?? "none", ...(dimensions ? { dimensions } : {}) };
+                    state: output?.state ?? "none", ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}), ...(dimensions ? { dimensions } : {}) };
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true

@@ -17,7 +17,7 @@ import {
     fetchBackendGenerationLogs,
     fetchClipVideosCurrent,
     BackendApiError, fetchVersionCompareVersions, fetchDramaVersionDurations, type StudioVersionDuration,
-    type ClipVideoTruth, type SelectedClipOutputState,
+    type ClipVideoTruth, type SelectedClipOutputState, type SelectedClipOutputReviewReason,
     createBackendDramaEpisode,
     updateBackendDramaEpisode,
     deleteBackendDramaEpisode,
@@ -46,7 +46,7 @@ import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, 
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { waitForStudioPromptTask } from "./studio-prompt-task";
-import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
+import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertStudioPromptBaseline, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
 import { buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
@@ -177,6 +177,7 @@ export type StudioClipMedia = {
     videoDimensions?: StudioVideoDimensions;
     selectedStorageKey?: string;
     outputState?: SelectedClipOutputState;
+    outputReviewReason?: SelectedClipOutputReviewReason | "evidence_out_of_sync";
     id: string;
     /** 画布 H3 段所属节点 ID；段卡「生成」直接提交视频任务时用它定位节点。 */
     nodeId?: string;
@@ -242,7 +243,7 @@ export type StudioSegmentState = {
     videoReprocessable?: boolean;
     /** 后端派生的视频阶段（对齐影策 videoStatus：queued/loading/running/ready/stale/failed）。无真值缺省。 */
     videoStatus?: string;
-    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; dimensions?: StudioVideoDimensions };
+    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -729,6 +730,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             title: String(s.title || node.title || "剧情段"),
             selectedStorageKey: key,
             storageKey: key, outputState,
+            outputReviewReason: outputState === "unverified" ? (matchingEvidence?.reviewReason ?? (evidence && !matchingEvidence ? "evidence_out_of_sync" : undefined)) : undefined,
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
@@ -1477,7 +1479,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 把一段的完整视频提示词写回画布 H3 clip.prompt（视频生成真正读取的字段）。
      * 供「段编辑弹窗」手动保存与 writeSegmentPrompt 的 LLM 撰写共用同一条真实写回链路。
      */
-    const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean, write?: SegmentPromptWrite) => {
+    const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean, write?: SegmentPromptWrite, baseline?: string) => {
         try {
             const { canvasId, nodeId, canvasSegmentId, project, draft } = await resolveSegmentCanvasTarget(episodeId, segmentId);
             const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
@@ -1487,7 +1489,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             // 此处对 custom=true 与写回重试同样生效，同判据不重复拦截合规正文。
             {
                 const currentSegment = ((node?.metadata?.segments || []) as any[]).find((s: any) => String(s?.id || "") === canvasSegmentId);
-                const currentPrompt = String(currentSegment?.prompt || "");
+                if (!currentSegment) throw new Error("Clip 已移除或移动，请核对目标；编辑框原文已保留");
+                const currentPrompt = String(currentSegment.prompt || "");
+                if (custom) assertStudioPromptBaseline(baseline, currentPrompt);
                 const hasProjection = Boolean(currentSegment?.productionClipProjection?.targetId);
                 if (custom === true && (hasProjection || /^subject_definitions:/m.test(currentPrompt))) {
                     assertManualSaveSixSectionPrompt(hasProjection && !/^subject_definitions:/m.test(currentPrompt) ? "subject_definitions:\n" : currentPrompt, promptText);
@@ -1499,25 +1503,30 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             const receipt = await applyBackendCanvasOperations(canvasId, [{
                 type: "update_h3_segment", nodeId, segmentId: canvasSegmentId, patch,
                 ...(write ? { promptWriteTaskId: write.promptWriteTaskId } : {}),
-            }], Number(project.revision || 0));
-            const applied = (receipt.operationResults || []).some(value => {
+            }], Number(project.revision || 0), undefined, undefined, { strictRevision: true }).catch(async error => {
+                if (custom && error instanceof BackendApiError && error.status === 409
+                    && ["REVISION_CONFLICT", "FIELD_CONFLICT"].includes(String(error.details.code))) {
+                    // Prefer the conflict receipt; older servers can omit the snapshot. Neither path writes.
+                    const remote = (error.details.project ?? (await fetchBackendProject(canvasId).catch(() => null))?.project) as Record<string, unknown> | undefined;
+                    if (remote?.id === canvasId) {
+                        const target = studioLiveClipIndex(remote.nodes, episodeId, draft).byTarget.get(segmentId);
+                        if (target?.nodeId === nodeId && target.segmentId === canvasSegmentId)
+                            assertStudioPromptBaseline(baseline, String(target.clip.prompt ?? ""));
+                    }
+                }
+                throw error;
+            });
+            const applied = receipt.ok && (receipt.operationResults || []).some(value => {
                 const item = value as { ok?: boolean; skipped?: boolean; updatedSegmentIds?: string[] };
                 return item.ok === true && !item.skipped && item.updatedSegmentIds?.includes(canvasSegmentId);
             });
             if (!applied) throw new Error("后端没有确认本段提示词已写入");
         } catch (error) {
+            if (custom) throw error;
             throw new SegmentPromptWritebackError(error, promptText, write);
         }
-        await refreshEpisode(episodeId);
-    };
-
-    /**
-     * 已无「恢复模型稿」动作：模型稿在画布段没有合法落点（basePrompt 在 Clip 白名单外，写入必被 400 拒），
-     * 此函数仅保留导出兼容，调用即明确报错并指引重新撰写，不再静默读一个永远写不进去的字段。
-     * 段卡的「恢复模型稿」入口同步移除；需要模型稿时点段卡「重新撰写提示词」（custom=false，prompt 即模型稿）。
-     */
-    const restoreSegmentPrompt = async (_episodeId: string, _segmentId: string) => {
-        throw new Error("模型稿无独立保存位置（basePrompt 不在画布段合法字段内）；请点「重新撰写提示词」生成模型稿，或在编辑框手写修改当前提示词");
+        // A subsequent display refresh cannot undo the already confirmed Clip write.
+        await refreshEpisode(episodeId).catch(() => undefined);
     };
 
     /**
@@ -1881,7 +1890,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         detailLoading: detailPending,
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,
-        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, restoreSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode, toggleBatch,
+        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode, toggleBatch,
         listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels: fetchStudioClipVideoModels, setSegmentVideoModels: saveStudioClipVideoModels,
     };
 }

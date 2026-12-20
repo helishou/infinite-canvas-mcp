@@ -90,6 +90,9 @@ test("补充队列显示确切 H3 视频回执，去重并把派发和确认与�
 
 test("pill 同 tone 同色：busy 蓝、blocked/stale 黄", () => {
     assert.match(segmentPillToneClass("busy"), /sky/);
+    assert.match(segmentPillToneClass("review"), /violet/);
+    assert.notEqual(segmentPillToneClass("review"), segmentPillToneClass("stale"));
+    assert.notEqual(segmentPillToneClass("review"), segmentPillToneClass("blocked"));
     assert.match(segmentPillToneClass("blocked"), /amber/);
     assert.equal(segmentPillToneClass("blocked"), segmentPillToneClass("stale"));
 });

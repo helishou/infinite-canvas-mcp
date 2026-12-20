@@ -82,3 +82,13 @@ export function segmentPromptWritebackRetry(error: unknown, segmentId: string): 
     }
     return null;
 }
+
+
+/** A revision can advance for unrelated work. Only reject when the actual edited text changed;
+ * the subsequent strict canvas operation guards the window between this comparison and commit. */
+export class StudioPromptConflict extends Error {
+    constructor(readonly current: string) { super("本段提示词已被修改，编辑框中的内容尚未保存"); }
+}
+export function assertStudioPromptBaseline(baseline: string | undefined, current: string) {
+    if (baseline === undefined || baseline !== current) throw new StudioPromptConflict(current);
+}

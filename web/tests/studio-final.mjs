@@ -212,7 +212,7 @@ export async function checkStudioFinal(page, origin, theme) {
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-partial.png" });
-    assert.equal(await readiness.innerText(), "可合成 0/3 段 · 待核对 2 段 · 缺片 1 段");
+    assert.equal(await readiness.innerText(), "可合成 0/3 段 · 未核实 2 段 · 缺片 1 段");
     assert.equal(await compose.isDisabled(), true, "a playable Clip alone is not verified");
     select("A", "first");
     select("C", "third");
@@ -253,7 +253,7 @@ export async function checkStudioFinal(page, origin, theme) {
     // Canvas order C, OLD, A, B. The current result can outlive its matching history row.
     segments.push({ ...clip("B", 2, "second"), results: [{ storageKey: "video:previous" }] });
     await notifyClipChange();
-    await panel.getByText("可合成 2/3 段 · 待核对 1 段", { exact: true }).waitFor();
+    await panel.getByText("可合成 2/3 段 · 未核实 1 段", { exact: true }).waitFor();
     await row(3).locator("[data-studio-preview-action]").click();
     await expectShot(3, "video:second", 0);
     assert.equal(await compose.isDisabled(), true, "B has a selected video but no matching receipt");

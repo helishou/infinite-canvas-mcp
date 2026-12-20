@@ -18,6 +18,7 @@ import {
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
 
+export type H3SelectedOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable";
 export type H3SelectedOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only";
 type BlockedClip = { nodeId: string; segmentId: string; clipNumber: number; reason: string };
 
@@ -343,10 +344,10 @@ export class H3RunPlanner {
         const { project: derived, stale, missingTiming, scheduleIssues } = this.projectWithDerivedStoryboard(project.id, project);
         if (!derived) return [];
         const staleInputs = new Set(stale);
-        const incomplete = new Set([...missingTiming, ...scheduleIssues.keys()]);
+        const timingMissing = new Set(missingTiming);
         const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
         const input: H3RunInput = { projectId: project.id, requireMatchingOutput: true };
-        const states: Array<{ nodeId: string; segmentId: string; state: H3SelectedOutputState }> = [];
+        const states: Array<{ nodeId: string; segmentId: string; state: H3SelectedOutputState; reviewReason?: H3SelectedOutputReviewReason }> = [];
         for (const node of (derived.nodes ?? []) as Array<Record<string, unknown>>) {
             const id = String(node.id || "");
             if (!id || (nodeId && id !== nodeId) || !String(node.type || "").includes("minimax")) continue;
@@ -371,10 +372,17 @@ export class H3RunPlanner {
                     states.push({ nodeId: id, segmentId, state: "outdated" });
                 } else if (segment.firstPassReady === true || ["loading", "queued", "running", "error", "failed", "cancelled", "awaiting_confirmation"].includes(String(segment.status))) {
                     states.push({ nodeId: id, segmentId, state: "history_only" });
-                } else if (incomplete.has(storyboardTargetKey(id, segmentId)) || segment.status !== "success" || !segment.prompt?.trim() || !segment.cacheFingerprint || !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true)) {
-                    states.push({ nodeId: id, segmentId, state: "unverified" });
                 } else {
-                    states.push({ nodeId: id, segmentId, state: "current" });
+                    const target = storyboardTargetKey(id, segmentId);
+                    const reviewReason: H3SelectedOutputReviewReason | undefined =
+                        timingMissing.has(target) ? "missing_timing"
+                        : scheduleIssues.has(target) ? "schedule_issue"
+                        : !segment.prompt?.trim() ? "missing_prompt"
+                        : segment.status !== "success" ? "incomplete_status"
+                        : !segment.cacheFingerprint ? "missing_fingerprint"
+                        : !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true) ? "input_comparison_unavailable"
+                        : undefined;
+                    states.push(reviewReason ? { nodeId: id, segmentId, state: "unverified", reviewReason } : { nodeId: id, segmentId, state: "current" });
                 }
             });
         }

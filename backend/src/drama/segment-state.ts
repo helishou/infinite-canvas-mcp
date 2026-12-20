@@ -55,7 +55,7 @@ export type SegmentRequestState = {
 };
 
 /** 画布 H3 段的真实字段（只读拷贝）。 */
-type SelectedVideo = { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; dimensions?: { width: number; height: number }; state: import("../canvas/h3-run-planner.js").H3SelectedOutputState | "none" };
+type SelectedVideo = { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; dimensions?: { width: number; height: number }; state: import("../canvas/h3-run-planner.js").H3SelectedOutputState | "none"; reviewReason?: import("../canvas/h3-run-planner.js").H3SelectedOutputReviewReason };
 export type SegmentStateClip = {
     selectedVideo?: SelectedVideo;
     status?: string;
