@@ -56,6 +56,7 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-spec";
 import {
     buildSegmentWriterPrompt,
+    formalClipScheduleIssue, renderWriterClipSchedule,
     projectWriterDialogue,
     writerDialogueWarnings,
     buildSegmentCondensePrompt,
@@ -3070,6 +3071,10 @@ export class DramaPipeline {
             // 旧制作台遗留模板（第N段视频/【视觉与首帧】/9:16）虽非空，但不是 H3 格式，必须重写，
             // 否则会永久跳过、混进交付。forceRewrite 则忽略一切旧 prompt 全量重写。
             if (!options.forceRewrite && isH3Prompt(String(target.prompt || ""))) {
+                // A legacy six-section prompt can still contradict today's cut. Never silently
+                // mark it successful or overwrite an existing edit with a new paid request.
+                const schedule = formalClipScheduleIssue(source, segmentId, target.prompt);
+                if (schedule) throw Object.assign(new Error(schedule.message), schedule);
                 skipped += 1;
                 // 段已有可出片提示词：记为 succeeded（不重复跑 LLM，与集级 skipped 同口径）。
                 this.upsertSegmentJob({ dramaId, episodeId, episodeNumber: Number(episode?.episodeNumber || 0), index, segmentId,
@@ -3077,7 +3082,9 @@ export class DramaPipeline {
                 continue;
             }
             const shotIds: string[] = Array.isArray(segment.shot_ids) ? segment.shot_ids.map(String) : [];
-            const writerShotIds = shotIds.filter(id => shotById.has(id));
+            if (!shotIds.length || new Set(shotIds).size !== shotIds.length || shotIds.some(id => !shotById.has(id)))
+                throw new Error(`CLIP_SHOT_SCHEDULE_MISMATCH: ${segmentId} 的分镜归属缺失或重复，未请求模型撰写`);
+            const writerShotIds = shotIds;
             const orderedShots = writerShotIds.map(id => shotById.get(id)!);
             const dialoguePlan = projectWriterDialogue(source, orderedShots, fps, utterances);
             const writerShots: SegmentWriterShot[] = orderedShots.map((shot, i) => {
@@ -3231,6 +3238,7 @@ export class DramaPipeline {
                 if (!sixSection.ok) throw new Error(`${sixSection.error}; 段 ${index + 1}「${segment.title || index}」成稿不完整，拒绝写回，请重新撰写`);
 
                 // C5：按选定视频模型的 promptMaxChars 真值自动精简重跑（对齐影策 condenseSegmentPrompt）
+                cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
                 const videoModel = String(promptOpts.videoModel || "").trim();
                 const maxChars = this.resolveVideoPromptMaxChars?.(videoModel);
                 const condense = await this.condensePromptToLimit(cleaned, maxChars, (text, limit) =>
@@ -3238,7 +3246,7 @@ export class DramaPipeline {
                         ? this.generateText([H3_CONDENSE_SYSTEM_PROMPT, "", buildH3SixSectionCondensePrompt(text, limit)].join("\n"), {
                             model: promptOpts.videoPromptModel,
                             reasoningEffort: promptOpts.textThinking?.prompt,
-                        }, dramaId, jobId).then(cleanWrittenPrompt)
+                        }, dramaId, jobId).then(raw => renderWriterClipSchedule(source, segmentId, cleanWrittenPrompt(raw)))
                         : this.generateText([CONDENSE_SYSTEM_PROMPT, "", buildSegmentCondensePrompt(text, limit, noRefs)].join("\n"), {
                             model: promptOpts.videoPromptModel,
                             reasoningEffort: promptOpts.textThinking?.prompt,
@@ -3266,6 +3274,7 @@ export class DramaPipeline {
             }
             // 写回前最后一道六段校验：精简/对齐后仍不得把残稿（缺段或 *_placeholder）当成功写回画布段。
             // 覆盖 recoveredText 分支的 isH3Prompt 已先行拦截；此处统一兜住精简回包二次变残的情况。
+            if (recovered !== undefined) cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
 

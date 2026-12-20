@@ -1,3 +1,4 @@
+import type { BatchPreflightSummary } from "../canvas/generation-contract.js";
 import { z } from "zod";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
 export { productionSceneEntries, productionScriptGroups } from "./production-directory.js";
@@ -1114,7 +1115,7 @@ export function isGlobalCompilationBlocker(item: DiagnosticActionFields & { code
     return !item.targetId && globalCompilationFailures.has(item.code || "") && blocksCompilationDiagnostic(item);
 }
 
-export type ProductionPreflight = { readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; compileReady?: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
+export type ProductionPreflight = { batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; compileReady?: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 
 export type ProductionScene = z.infer<typeof productionSceneSchema>;

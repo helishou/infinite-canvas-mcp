@@ -1,4 +1,4 @@
-import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
+import { h3PreviousClip, h3SourceMediaProblem } from "../canvas/h3-boundary-source.js";
 /**
  * 视频生成前只读体检的 HTTP 路由（忠实移植影策 cloudAgentHandleCanvasPreflight 的入口语义）。
  *
@@ -150,11 +150,9 @@ async function buildVideoPrerunReport(
             if (targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
                 const previousSelected = targets.has(clipKey(dependency.nodeId, text(previous.id)));
                 // Tail-frame execution already waits on that exact predecessor in a live task.
-                const waitingForTail = previous.tailFrameContinuation === true && Boolean(previous.parentTaskId)
-                    && ["queued", "loading"].includes(text(previous.status).toLowerCase());
-                if (!previousSelected && !waitingForTail && !text(previous.result).trim()) {
-                    const predecessorName = text(previous.title || previous.id);
-                    dependencyIssue = `本段启用了${previous.tailFrameContinuation === true ? "尾帧" : "视频"}续接，依赖上一段「${predecessorName}」的已归档视频。请先生成上一段，或核对衔接设置`;
+                if (!previousSelected && !planner.clips.canWaitForTail(canvasId, dependency.nodeId, previous)) {
+                    const problem = h3SourceMediaProblem(previous, key => planner.clips.hasSelectedArchive({ resultStorageKey: key }));
+                    if (problem) dependencyIssue = `本段依赖上一段「${text(previous.title || previous.id || dependency.sourceTargetId || "未绑定")}」：${problem}。请先核对该段，再复查本段。`;
                 }
             }
             const references: PrerunReference[] = [];

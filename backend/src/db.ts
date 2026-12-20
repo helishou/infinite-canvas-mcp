@@ -1,4 +1,4 @@
-import { cleanWrittenPrompt, formalClipScheduleIssue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { cleanWrittenPrompt, formalClipScheduleIssue, renderWriterClipSchedule, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
@@ -3165,7 +3165,7 @@ export class BackendDatabase {
             (Array.isArray(segments) && !segments.some(segment => String(recordOf(segment).id) === segmentId))) {
             throw collaborationError("PROMPT_WRITE_STALE", "本段制作稿已变化，请刷新制作台");
         }
-        return { project: project as CanvasProject };
+        return { project: project as CanvasProject, source: recordOf(director.source) };
     }
 
     /** A Studio provider result is written through ordinary canvas ops. The task
@@ -3175,10 +3175,11 @@ export class BackendDatabase {
         if (!target) return;
         let writeback: Record<string, unknown>;
         try {
-            const prompt = segmentPromptTaskText(task.result);
+            let prompt = segmentPromptTaskText(task.result);
             const check = validateH3SixSectionPrompt(prompt);
             if (!prompt || !check.ok) throw new Error(uncommittedSegmentPromptError(task.result));
-            const { project } = this.requireStudioPromptTarget(task.projectId, task.segmentId, target);
+            const { project, source } = this.requireStudioPromptTarget(task.projectId, task.segmentId, target);
+            prompt = renderWriterClipSchedule(source, task.segmentId!, prompt);
             const operationId = `studio-segment-prompt:${task.id}`;
             const commit = this.applyCanvasProjectOperations(project.id, undefined, [{
                 type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.clipId,
@@ -3272,7 +3273,7 @@ export class BackendDatabase {
                 }
                 const studio = this.studioPromptTarget(task.kind, task.input);
                 if (studio && (studio.nodeId !== target.nodeId || studio.clipId !== target.segmentId
-                    || studio.sourceHash !== String(director.sourceHash || "") || segmentPromptTaskText(task.result) !== text)) {
+                    || studio.sourceHash !== String(director.sourceHash || "") || renderWriterClipSchedule(recordOf(director.source), target.targetId, segmentPromptTaskText(task.result)) !== text)) {
                     throw collaborationError("PROMPT_WRITE_STALE", "已写出的提示词不再属于当前段或版本，请重新读取本段");
                 }
                 if (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text) {

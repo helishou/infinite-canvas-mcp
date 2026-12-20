@@ -11,7 +11,7 @@ import { noDialogue } from "../canvas/h3-subject-map.js";
 import { readH3PromptSection } from "../plugins/minimax-h3/prompt-sections.js";
 import { writerDialogueCues, type WriterDialogue } from "./writer-dialogue.js";
 export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
-export { formalClipScheduleIssue } from "./formal-clip-schedule.js";
+export { formalClipScheduleIssue, renderWriterClipSchedule } from "./formal-clip-schedule.js";
 
 export type SegmentWriterShot = {
     /** 镜头内序号对应的起止秒（素材稿时间码以此为准）。 */
@@ -294,7 +294,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += `Write the MiniMax H3 r2v prompt for segment ${input.index + 1} of ${input.count} ("${input.title}"), ${secText(input.totalSec)}s, ${input.shots.length} shot(s). Body in English.\n\n`;
     if (budget > 0) b += `LENGTH: keep the whole prompt under ${budget} characters (video model hard limit). Cut decoration first, never cut dialogue, timecodes, shot blocks or picture tokens.\n\n`;
     if (input.skillContent && input.skillContent.trim()) {
-        b += `WRITING SKILL — follow its structure and method strictly (it overrides any other structure notes):\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
+        b += `WRITING SKILL — follow its method within the immutable formal shot schedule:\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
     }
     if (!noRefs && input.referenceLegend?.length) {
         b += `REFERENCE PICTURES (use these exact tokens, define each once in subject_definitions, never skip or renumber):\n${input.referenceLegend.map((line) => `- ${line}`).join("\n")}\n\n`;
@@ -310,7 +310,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "retention_analysis:\n";
     b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action.\n";
     b += "detailed_description:\n";
-    b += "  Style sentence first, then one block per shot: `[Shot K] START–ENDs —` framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Keep the shot count, order, timecodes and dialogue from the source draft unchanged.\n";
+    b += "  Style sentence first. Use these exact line-start content slots in order: " + input.shots.map((_, i) => `[Shot ${i + 1}]`).join(", ") + ". After each label supply only in-shot framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. The application inserts shot windows from the formal storyboard. Do not supply a second shot range or cut instruction. Preserve the dialogue from the source draft.\n";
     b += "overall_soundscape:\n";
     b += "  Ambient and action sounds, concrete and audible.\n";
     b += "non_diegetic_music:\n";
@@ -318,7 +318,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "HARD RULES:\n";
     b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words.\n";
     b += "Speech cues use the Clip clock. Carry authored onset/end and full delivery into detailed_description. For unmarked timing, begin early and reserve the indicated release before the next line or cut. Trim lead-in silence, gasps and trailing action first; never shorten words to fit. Put timing and delivery outside <d>. Preserve a cross-cut line once, without restarting at the cut.\n";
-    b += "2. Keep each shot's start/end seconds and shot order identical to the source draft; do not add or remove shots.\n";
+    b += "2. Write within each source window; never add, remove, split, merge or reorder its content slots.\n";
     b += "3. Reference tokens: use only the picture numbers listed above; write <Picture N>, never 参考图N.\n";
     b += noRefs
         ? "4. No reference pictures are bound: do NOT write <Picture N> or any picture token; describe looks from the established character design.\n"

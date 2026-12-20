@@ -790,3 +790,28 @@ test("Studio scene aliases are paired with the submission compiler's current key
     assert.deepEqual(runtime?.bindingsBySegment?.["E01-SEG01"].map(binding => binding.storageKey), [left, right]);
     assert.deepEqual(clipOf(db, "clip-1").referenceBindings.map((binding: { storageKey: string }) => binding.storageKey), ["image:old-left", "image:old-right"]);
 });
+
+test("Studio settles model text with frame-owned headers while retaining the original provider receipt", t => {
+    const { db } = fixture(t);
+    const source = { fps_num: 24000, fps_den: 1001, shots: [{ id: "a", duration_frames: 72 }, { id: "b", duration_frames: 48 }],
+        segments: [{ id: "E01-SEG01", shot_ids: ["b", "a"] }] };
+    const hash = "b".repeat(64);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify({ director: { source, sourceHash: hash } }));
+    const target = { nodeId: "h3", clipId: "clip-1", sourceHash: hash };
+    const settle = (id: string, raw: string) => {
+        db.createTask(id, "canvas-text", { mode: "text", projectId: "canvas", segmentId: "E01-SEG01", params: { studioPromptTarget: target } }, {});
+        db.updateTask(id, { status: "running" });
+        return db.updateTask(id, { status: "succeeded", result: { texts: [{ content: raw }] } });
+    };
+    const raw = validPrompt("window").replace("演员甲隔门等候。", "[Shot 1] Rain falls.\n[Shot 2] The gate opens.");
+    const saved = settle("in-shot-author", raw);
+    assert.equal((saved.result?.studioPromptWriteback as { ok: boolean }).ok, true);
+    assert.deepEqual(saved.result?.texts, [{ content: raw }], "keep paid raw output separate");
+    const canonical = clipOf(db, "clip-1").prompt;
+    assert.equal(canonical, raw.replace("[Shot 1]", "[Shot 1] 0–2.002s —").replace("[Shot 2]", "[Shot 2] 2.002–5.005s —"));
+    const invalid = settle("wrong-cut", raw.replace("[Shot 2]", "[Shot 2] 1–5s"));
+    assert.match(String((invalid.result?.studioPromptWriteback as { error: string }).error), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+    assert.equal(clipOf(db, "clip-1").prompt, canonical);
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+});

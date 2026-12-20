@@ -1,5 +1,5 @@
 import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-agent/runtime-fields";
-import { h3PreviousClip } from "./h3-boundary-source.js";
+import { h3PreviousClip, h3SourceMediaProblem, h3TailSourceTask } from "./h3-boundary-source.js";
 import { assertReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 import { applyH3StyleTemplate, isH3StyleTemplateId, styleTemplateFromPrompt } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import type { RuntimeTask } from "../db.js";
@@ -24,7 +24,7 @@ const logger = createLogger("h3-runner");
 type RunHooks = {
     assertActive: (parentId: string) => void;
     patchSegment: (projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>, expectedResultStorageKey?: string) => void;
-    waitForTailFrameSource: (parentId: string, projectId: string, nodeId: string, snapshot: H3Segment, frozen?: boolean) => Promise<H3Segment>;
+    waitForTailFrameSource: (parentId: string, projectId: string, nodeId: string, snapshot: H3Segment) => Promise<H3Segment>;
     captureTailFrame: (videoPath: string, name: string) => Promise<ReturnType<Stores["media"]["store"]>>;
 };
 
@@ -215,20 +215,24 @@ export class H3ChildSubmission {
     ) {
         const { segments, segment, project } = clip;
         const input = parent.input as H3RunInput;
-        const { previous: previousSnapshot, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
+        const { previous: previousSnapshot, nodeId: sourceNodeId } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
         const sourceId = String(previousSnapshot?.id || "");
         const completed = completedByKey.get(`${sourceNodeId}:${sourceId}`);
-        const previousOutput = formal && completed?.specification ? {} : recordOf(completed?.output);
+        const previousOutput = completed?.specification ? {} : recordOf(completed?.output);
         const selectedSource = input.runPlan?.plans.find(item => item.nodeId === sourceNodeId && item.segmentId === sourceId);
-        if (formal && selectedSource && previousSnapshot && (previousSnapshot.tailFrameContinuation || previousSnapshot.videoContinuation) && !previousOutput.url) {
+        if (selectedSource && previousSnapshot && (previousSnapshot.tailFrameContinuation || previousSnapshot.videoContinuation) && !previousOutput.url) {
             throw new Error("本次批次的上一段还没有成功成片，不能取旧视频继续生成。请先完成上一段。");
         }
-        const waitForActive = !formal || (previousSnapshot?.parentTaskId && ["queued", "loading"].includes(String(previousSnapshot.status)));
+        const pinnedTask = previousSnapshot && h3TailSourceTask(previousSnapshot);
         const previous = previousOutput.url && previousSnapshot
             ? { ...previousSnapshot, result: String(previousOutput.url), resultStorageKey: String(previousOutput.storageKey || "") }
-            : previousSnapshot?.tailFrameContinuation === true && sourceId && waitForActive
-                ? await this.hooks.waitForTailFrameSource(parent.id, input.projectId, sourceNodeId, previousSnapshot, formal)
+            : pinnedTask && previousSnapshot?.id
+                ? await this.hooks.waitForTailFrameSource(parent.id, input.projectId, sourceNodeId, previousSnapshot)
                 : previousSnapshot;
+        if (!previousOutput.url && !pinnedTask && previous && (previous.tailFrameContinuation || previous.videoContinuation)) {
+            const problem = h3SourceMediaProblem(previous, key => !!this.stores.media.meta(key));
+            if (problem) throw new Error(`无法接续 Clip「${sourceId}」：${problem}`);
+        }
         // Previous output is read only for tail extraction or post-processing; AV latent carries Motion Context.
         const chained = parent.input.runFromCurrent === true && plan.segmentIndex > 0;
         const { usePreviousAsReference, useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, chained, params);

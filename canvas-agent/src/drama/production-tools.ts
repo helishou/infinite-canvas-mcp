@@ -160,7 +160,7 @@ export type ProductionToolName = keyof typeof productionToolSchemas;
 export const productionToolNames = Object.keys(productionToolSchemas) as ProductionToolName[];
 export const isProductionTool = (name: string): name is ProductionToolName => Object.hasOwn(productionToolSchemas, name);
 export const productionToolDescriptions: Record<ProductionToolName, string> = {
-    production_preflight: "按显式 kind/id 检查制作请求；只读，不提交媒体。默认仅返回摘要；view=diagnostics 或 targets 分页读取完整诊断/目标，默认每页 20 条、最多 50 条，使用 cursor 续页。单条超大诊断使用同工具 chunkBytes 分块。request 必须符合 action 对应的请求结构：edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。",
+    production_preflight: "按显式 kind/id 检查制作请求；只读，不提交媒体。默认仅返回摘要；生成批次 batch.status 区分 ready、partial、blocked 和 empty，generationReady 只表示全通过；view=diagnostics 或 targets 分页读取完整诊断/目标，默认每页 20 条、最多 50 条，使用 cursor 续页。单条超大诊断使用同工具 chunkBytes 分块。request 必须符合 action 对应的请求结构：edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。",
     production_get: "默认读取 kind/id 制作摘要；view=numbering 分页返回当前制作页统一编号、稳定 Segment/Shot ID、标题与时长，按 nextCursor 续读。源稿、产物目录、单个提示词或单目标工作台内容分别使用 production_get_source、production_get_artifact_index、production_get_artifact、production_get_workbench；本工具不接受全量视图。",
     production_get_source: "读取指定 sourceSection，或用 sourceSections 一次读取多段（最多 8 段，如 shots、segments、script_scenes、settings）——同类分区优先合并成一次调用，不要同一秒内并发逐段读。只查局部字段时用 fields（顶层字段名），返回 partialSource/sourceFields、稳定 ID 与缺失字段，不附带画布输入或任务上下文；部分结果不能用于整稿替换。省略 fields 保持完整章节。script、production_shots、clip_groups、keyframes、keyframe_reviews、settings 是制作正文分区，其余章节来自导演源稿。单段默认每页 20 条、最多 50 条，用 cursor 续页；多段返回各段完整内容与 counts，不分页也不分块，体积超限时退回单段。读取单个对象可传唯一 targetIds 和 chunkBytes 分块。v2 的 sourceSection=shots 额外返回与当前页 Shot 对应的 targetClipMappings（shotId→segmentIds），用于核对当前分组；正式写入返修仍优先传稳定 Shot ID 给 production_edit 的相应 op，由 Backend 在事务内重新解析当前 Segment 映射。",
     production_get_artifact_index: "分页读取轻量产物目录，不含提示词和引用；默认每页 20 条，最多 50 条。",
@@ -248,7 +248,8 @@ function projectPreflight(response: any, input: { kind: string; id: string; acti
     if (!source || typeof source !== "object") return response;
     const requestHash = createHash("sha256").update(JSON.stringify(input.request)).digest("hex");
     const revision = source.revision ?? source.canvasRevision ?? null;
-    const binding = { kind: input.kind, id: input.id, action: input.action, revision, requestHash, view: input.view, pageSize: input.pageSize };
+    const contentHash = createHash("sha256").update(JSON.stringify([source.diagnostics, source.readyTargets, source.blockedTargets, source.warnings])).digest("hex");
+    const binding = { kind: input.kind, id: input.id, action: input.action, revision, requestHash, contentHash, view: input.view, pageSize: input.pageSize };
     const decode = () => {
         if (!input.cursor) return { offset: 0, chunkIndex: null as number | null, byteOffset: 0 };
         try {
@@ -260,9 +261,9 @@ function projectPreflight(response: any, input: { kind: string; id: string; acti
     const encode = (value: { offset?: number; chunkIndex?: number; byteOffset?: number }) => Buffer.from(JSON.stringify({ binding, ...value })).toString("base64url");
     if (input.view === "summary") {
         const { diagnostics = [], readyTargets = [], blockedTargets = [], warnings = [], ...meta } = source;
-        return { ...response, preflight: { ...meta, view: "summary", counts: { diagnostics: diagnostics.length, readyTargets: readyTargets.length, blockedTargets: blockedTargets.length, warnings: warnings.length }, nextRead: { tool: "production_preflight", input: { kind: input.kind, id: input.id, action: input.action, request: input.request, view: "diagnostics", pageSize: 20 } } } };
+        return { ...response, preflight: { ...meta, view: "summary", counts: { diagnostics: diagnostics.length, readyTargets: readyTargets.length, blockedTargets: blockedTargets.length, warnings: warnings.length }, nextRead: { tool: "production_preflight", input: { kind: input.kind, id: input.id, action: input.action, request: input.request, view: blockedTargets.length ? "targets" : "diagnostics", pageSize: 20 } } } };
     }
-    const list = input.view === "targets" ? [...(source.readyTargets || []).map((targetId: string) => ({ targetId, status: "ready" })), ...(source.blockedTargets || []), ...(source.warnings || []).map((item: any) => ({ ...item, status: "warning" }))] : (source.diagnostics || []);
+    const list = input.view === "targets" ? [...(source.readyTargets || []).map((targetId: string) => ({ targetId, status: "ready" })), ...(source.blockedTargets || []).map((item: any) => ({ ...item, status: "blocked" })), ...(source.warnings || []).map((item: any) => ({ ...item, status: "warning" }))] : (source.diagnostics || []);
     const position = decode();
     if (position.chunkIndex !== null) {
         if (!input.chunkBytes) throw new Error("分块续读必须继续提供 chunkBytes");

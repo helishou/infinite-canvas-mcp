@@ -61,6 +61,7 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-extract";
 import {
     buildSegmentWriterPrompt,
+    renderWriterClipSchedule,
     projectWriterDialogue,
     writerDialogueWarnings,
     buildH3SixSectionCondensePrompt,
@@ -1557,7 +1558,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const shotIds: string[] = (Array.isArray(seg?.shot_ids) ? seg.shot_ids : Array.isArray(group?.shot_ids) ? group.shot_ids : [])
             .map(String).filter(Boolean);
         const shotById = new Map<string, any>(((Array.isArray(source.shots) ? source.shots : []) as any[]).map((s) => [String(s.id), s]));
-        const segShots = shotIds.map((id) => shotById.get(id)).filter(Boolean) as any[];
+        if (new Set(shotIds).size !== shotIds.length || shotIds.some(id => !shotById.has(id)))
+            throw new Error("CLIP_SHOT_SCHEDULE_MISMATCH: 正式镜头缺失或重复，无法撰写该段");
+        const segShots = shotIds.map((id) => shotById.get(id)) as any[];
 
         // 写作者使用当前 Clip 的已解析 Picture 序号，不读旧编译产物。
         const refNums = Object.values(studioClipReferences(project, live.clip).authoredOrdinals || {}).sort((a, b) => a - b);
@@ -1657,13 +1660,16 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (!raw) throw new Error("模型没有返回提示词");
         // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
         let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
+        try { promptText = renderWriterClipSchedule(source, segmentId, promptText); }
+        catch (error) { throw new SegmentPromptWritebackError(error, promptText, { promptWriteTaskId: started.taskId, sourceHash }); }
         if (maxChars > 0 && Array.from(promptText).length > maxChars) {
             const condensed = await startBrowserAwareCanvasGeneration({
                 mode: "text", model, projectId: canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
             }).then(({ taskId }) => waitForStudioPromptTask(taskId, deadline)).then(result => result.text).catch(() => "");
-            promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
+            try { promptText = selectCondensedSegmentPrompt(promptText, renderWriterClipSchedule(source, segmentId, cleanWrittenPrompt(condensed))); }
+            catch { /* The shorter candidate changed the cut. Keep the validated original. */ }
         }
         const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
         if (maxChars > 0 && Array.from(promptText).length > maxChars) warnings.push(`提示词仍超过当前模型的 ${maxChars} 字上限，已保留完整正文，请出片前精简`);
