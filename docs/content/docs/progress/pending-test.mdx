@@ -1082,6 +1082,7 @@ Inline `h3_update_clips` also requires `expectedRevision`; frozen `preparedId` m
 - Open a drama from Projects and confirm it opens Studio. Old production, director, episode and scene bookmarks keep their selected context and do not render a second workbench; old standalone canvas links open the canvas.
 - In Studio, open **Tools → Drama planning** and check that source text and topic can still be edited. Importing a script should open the source tab in Studio.
 - Run `cd web && node tests/director-studio-navigation.mjs` for the real-router regression with isolated API fixtures. Canvas controls and draft recovery should remain available from the canvas.
+- In Studio, verify the continuity ledger tab switches draft/published and saves/checks against the current episode production without mounting the legacy workbench. On the canvas page, the object drawer shows only the current object and an "Open in the new Studio" entry; retired `request_director_shot_refresh` / `request_director_clip_refresh` operations are rejected by input validation.
 
 ## Legacy receipt migration and startup
 
