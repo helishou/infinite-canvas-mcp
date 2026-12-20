@@ -121,6 +121,20 @@ export async function checkStudioCovers(page, origin, theme) {
     await expectTransparent();
     firstMetadata.resolve();
     await waitForSize("320 × 180");
+    const reviewCard = card(1).locator('xpath=ancestor::*[@data-segment]');
+    const reviewPill = reviewCard.locator('[data-studio-segment-state="review"]');
+    const reviewDetail = /视频仍可预览，暂不计入当前成片/;
+    await reviewPill.waitFor();
+    assert.equal(await reviewCard.getByText(reviewDetail).count(), 0, "status details must not occupy space inside the card");
+    await reviewPill.hover();
+    const reviewTooltip = page.getByRole("tooltip").filter({ hasText: reviewDetail });
+    await reviewTooltip.waitFor({ state: "visible" });
+    await page.mouse.move(0, 0);
+    await reviewTooltip.waitFor({ state: "hidden" });
+    await reviewPill.focus();
+    await reviewTooltip.waitFor({ state: "visible" });
+    await reviewPill.blur();
+    await reviewTooltip.waitFor({ state: "hidden" });
     const beforeClick = requests.length;
     // Even when the optional poster fails, clicking the same card must play its real video.
     await card(2).click();
