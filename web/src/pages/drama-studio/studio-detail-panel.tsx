@@ -4165,7 +4165,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     const outcome = batchOutcomeByTarget.get(c.id);
                     const videoFailed = ["error", "failed"].includes(videoStatusNorm);
                     const postprocessFailed = videoFailed && c.state.label === "视频后处理失败";
-                    const statusDetail = (videoBusy || videoFailed || c.state.tone === "review" ? c.state.detail : undefined)
+                    const statusDetail = c.state.detail
                         || (videoBusy && c.state.label === "等待上一段" && c.firstFrame ? `等待第 ${c.firstFrame.fromSegment} 段的尾帧` : undefined);
                     // 影策 storyboard.tsx:215 三分支文案：queued+wait=等待中 / firstFramePending=等上一段 / 其余=生成中。
                     // 不拿提示词状态冒充视频状态；封面只留占位不压大字。
@@ -4262,8 +4262,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </button>
                             <div className="flex min-w-0 flex-col gap-2">
                         <div className="flex items-center gap-2 overflow-hidden text-[11px]">
-                            <Tooltip title={c.state.detail || `第 ${c.index + 1} 段状态：${c.state.label}`} mouseEnterDelay={0.3}>
-                                <span data-studio-segment-state={c.state.tone} className={cn("inline-flex h-5 max-w-[62%] min-w-0 shrink-0 items-center gap-1 rounded-full px-2 font-semibold", segmentPillToneClass(c.state.tone))} data-studio-pill-tone={c.state.tone}>
+                            <Tooltip title={statusDetail} mouseEnterDelay={0.25} trigger={["hover", "focus"]}>
+                                <span tabIndex={statusDetail ? 0 : undefined} data-studio-segment-state={c.state.tone} className={cn("inline-flex h-5 max-w-[62%] min-w-0 shrink-0 items-center gap-1 rounded-full px-2 font-semibold focus-visible:ring-1 focus-visible:ring-inset", segmentPillToneClass(c.state.tone), statusDetail && "cursor-help")} data-studio-pill-tone={c.state.tone}>
                                     {c.state.tone === "ready" ? <Check className="size-3" />
                                         : c.state.tone === "failed" ? <AlertCircle className="size-3" />
                                         : c.state.tone === "review" ? <Info className="size-3 shrink-0" aria-hidden />
@@ -4278,15 +4278,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 return cap ? ` · 上限 ${cap}s` : c.mode ? ` · ${c.mode}` : "";
                             })()}</span>
                         </div>
-                        {(statusDetail || outcome) && (
-                            <div className="space-y-0.5 text-[11px] leading-4 text-muted-foreground">
-                                {statusDetail && <p className="break-words" data-studio-segment-status-detail>{statusDetail}</p>}
-                                {outcome && <p className="break-words" data-studio-segment-dispatch={outcome.status}>
+                        {outcome && (
+                            <div className="text-[11px] leading-4 text-muted-foreground">
+                                <p className="break-words" data-studio-segment-dispatch={outcome.status}>
                                     {outcome.status === "scheduled" ? "本次已排入生成队列"
                                         : outcome.status === "reused" ? "本次复用：已有成片与本次生成输入一致"
                                         : outcome.status === "blocked" ? `本次未入队：${outcome.reason}`
                                         : "本次回执未确认该段是否入队，请先查看队列"}
-                                </p>}
+                                </p>
                             </div>
                         )}
                         {/* 画布参考按当前 Picture 顺序显示；分镜图不等于上一段尾帧。 */}
