@@ -87,7 +87,7 @@ test("Studio status and history keep one live owner scope across queued, archive
     const missing = await read("/status?episodeId=foreign");
     assert.deepEqual(missing.jobs, []);
     assert.deepEqual(missing.segmentJobs, []);
-    assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "等待本段视频提示词完成", "no successful prompt was seeded for this Clip");
+    assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "无法核对本段当前制作稿与画布，请刷新后重试", "no formal Clip reader was attached");
     db.setSetting("drama.pipeline.options.show", { acceptingWork: false, sampleMode: true, budgetMicrocredits: 123 });
     db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='live'").run(now);
     const archived = await read("/status?segmentJobs=0");
@@ -110,7 +110,8 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
         listEpisodes: () => episodes,
         readEpisode(id) {
             if (id === "ep3") store.addApproval("show", "approve", "ep1");
-            return { segments, canvasSegmentIds: new Map(), readVideoDependencies: () => new Map(segments.map((segment, i) =>
+            return { segments, canvasSegmentIds: new Map(), readPromptInputs: () => new Map(segments.map(s => [s.id,
+                { projectId: id, clipId: s.id, issue: null, activeWriter: false }])), readVideoDependencies: () => new Map(segments.map((segment, i) =>
                 [segment.id, i === 1 ? { previousSegmentId: segments[3].id, previousCanvasSegmentId: "canvas-3",
                     previousActive: false, previousReady: false } : null] as const)) };
         },

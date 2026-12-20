@@ -44,17 +44,15 @@ function segmentVideo(store: PipelineStore, index: number, status: "queued" | "f
     return id;
 }
 
-test("自愈：失败的段挡住了后续段时会重新排队并重置 attempt", t => {
+test("自愈：旧段没有稳定身份时不按前后序号重跑收费任务", t => {
     const { store, pipeline } = fixture(t);
     const failed = segmentVideo(store, 0, "failed", "TASK_FAILED: fetch failed");
     segmentVideo(store, 1, "queued");
     const stale = new Date(Date.now() - 40 * 60_000).toISOString();
     store.db.prepare("UPDATE drama_pipeline_jobs SET updated_at=? WHERE id=?").run(stale, failed);
 
-    assert.equal(pipeline.recoverStaleBlockers(), 1);
-    const job = store.job(failed)!;
-    assert.equal(job.status, "queued");
-    assert.equal(job.attempt, 0, "重排必须重置 attempt，否则 retryFailed 仍会跳过它");
+    assert.equal(pipeline.recoverStaleBlockers(), 0);
+    assert.equal(store.job(failed)?.status, "failed");
 });
 
 test("自愈：没有作业在等它时不动，避免把历史失败重新花钱跑一遍", t => {
@@ -101,7 +99,7 @@ test("video self-heal follows the exact Clip edge, not the episode ordinal", t =
     const unrelated = segmentVideo(store, 0, "failed", "ECONNREFUSED", "unrelated");
     const previous = segmentVideo(store, 2, "failed", "ECONNREFUSED", "previous");
     segmentVideo(store, 1, "queued", "", "next");
-    (pipeline as any).segmentQueueReader = { readVideoDependencies: () => new Map([
+    (pipeline as any).segmentQueueReader = { readPromptInputs: () => new Map([["next", { clipId: "clip-next", issue: null }]]), readVideoDependencies: () => new Map([
         ["unrelated", null], ["previous", null],
         ["next", { previousSegmentId: "previous", previousCanvasSegmentId: "clip-previous",
             previousActive: false, previousReady: false }],

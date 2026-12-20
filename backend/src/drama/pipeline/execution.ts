@@ -58,6 +58,9 @@ export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefi
 }
 
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
+    if (job.kind === "segment_prompt" && job.error?.startsWith("DIRECT_WRITE_NOT_COMMITTED:")) {
+        return "请在制作台当前 Clip 重新撰写或手动保存提示词";
+    }
     if (job.kind === "render" && job.error?.startsWith("RENDER_SUBMISSION_UNKNOWN:")) return "合成提交结果未知，请先核对任务中心";
     if (!["video", "segment_video"].includes(job.kind)) return null;
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
@@ -112,7 +115,7 @@ type Outcome =
     | { action: "dependency" | "failed"; message: string; delay?: number };
 
 export function classifyFailure(message: string, attempt: number): Outcome {
-    if (message.includes("TASK_HISTORY_PRUNED")) return { action: "failed", message };
+    if (message.includes("TASK_HISTORY_PRUNED") || /^TASK_CANCEL(?:L)?ED:/.test(message)) return { action: "failed", message };
     if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }

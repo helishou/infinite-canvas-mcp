@@ -1,4 +1,5 @@
 import { uncommittedSegmentPromptError } from "../../segment-prompt-events.js";
+import type { PromptInput } from "./prompt-input.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
@@ -21,12 +22,13 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "settleDirectPromptFailure">;
+        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "settleDirectPromptFailure">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     // null means the exact ID is absent from the authoritative local ledger;
     // undefined, a network error, and remote HTTP 404 are not that proof.
     readTask(taskId: string): Promise<Task | null | undefined>;
+    readPromptInput?(episodeId: string, targetId: string): PromptInput | undefined;
     locallyRunning(jobId: string): boolean;
     repairResult(job: JobRow, task: Task): Promise<unknown>;
     matchVideo?(job: JobRow, payload: Payload, task: Task): Promise<boolean>;
@@ -93,7 +95,7 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
     const message = observation.state === "succeeded"
         ? `JOB_RESULT_LOST_AFTER_RELOAD: 任务 ${taskId} 已完成，但本轮写回上下文丢失；重跑以落产物`
         : `TASK_${status.toUpperCase()}: ${String(error || status)}`;
-    return { action: "fail", message, retry: !payload.directWrite && job.attempt < MAX_ATTEMPTS };
+    return { action: "fail", message, retry: !payload.directWrite && !(job.kind === "segment_video" && (status === "cancelled" || status === "canceled")) && job.attempt < MAX_ATTEMPTS };
 }
 
 function matchesEpisode(job: JobRow, payload: Payload) {
@@ -107,6 +109,9 @@ export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
     for (const job of store.listJobs(dramaId, ["queued"])) {
         if (job.kind !== "segment_prompt" && job.kind !== "segment_video") continue;
         const payload = store.jobPayload(job);
+        // The direct-write path checks current owners (including writers without
+        // a job-side receipt), target and output together under the commit guard.
+        if (payload.directWrite && ports.readPromptInput) continue;
         const episodeId = String(job.episode_id || payload.episodeId || "");
         const segmentId = String(payload.segmentId || "");
         if (!episodeId || !segmentId || !matchesEpisode(job, payload)) continue;
@@ -159,8 +164,37 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
         const submission = job.kind === "segment_video" ? payload.videoSubmission as { command?: { idempotencyKey?: string } } | undefined : undefined;
         const pendingTaskId = !job.task_id ? submission?.command?.idempotencyKey : undefined;
         const taskId = String(job.task_id || pendingTaskId || (direct ? payload.recoveryTaskId : "") || "");
-        if (!taskId && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
+        const checkDirect = direct && job.status === "queued" && ports.readPromptInput;
+        if (!taskId && !checkDirect && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
         const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
+        // A display row has no executor of its own. Reconcile only once no real
+        // writer remains. A transient read failure/HTTP 404 is not that proof.
+        if (checkDirect && (!taskId || observation.state === "succeeded" || observation.state === "failed"
+            || (observation.state === "missing" && observation.authoritative))) {
+            const receipt = "task" in observation ? observation.task : undefined;
+            const id = String(payload.segmentId || "");
+            if (!job.episode_id || !id || (receipt && (receipt.id !== taskId || (receipt.segmentId && receipt.segmentId !== id)
+                || (receipt.kind !== "canvas-text" && !(receipt.kind === "canvas-browser-script" && receipt.input?.mode === "text"))))) continue;
+            store.commitCurrentJob(job, () => {
+                if (ports.locallyRunning(job.id)) return false;
+                let input;
+                try { input = checkDirect(job.episode_id!, id); } catch { return false; }
+                if (!input || input.activeWriter || (receipt?.projectId && receipt.projectId !== input.projectId)) return false;
+                const marker = (receipt?.input?.params as Payload | undefined)?.studioPromptTarget as Payload | undefined;
+                const exact = input.clipId && (!payload.canvasSegmentId || payload.canvasSegmentId === input.clipId)
+                    && (!marker || (marker.nodeId === input.nodeId && marker.clipId === input.clipId));
+                // Unresolved references block video generation, not an already
+                // saved prompt. The job records current input, not provider success.
+                const ready = exact && input.issue?.code !== "SEGMENT_PROMPT_EMPTY";
+                const message = ready ? "" : "DIRECT_WRITE_NOT_COMMITTED: " + (exact ? input.issue?.message : "该任务缺少匹配的正式 Clip，请同步分镜并在当前段重新撰写");
+                if (!store.settlePendingDirectPrompt(job, taskId, ready ? null : message)) return false;
+                if (ready) store.succeed(job.id, { directWriteReconciled: true, source: "saved_clip", segmentId: id, canvasSegmentId: input.clipId });
+                else store.fail(job.id, message);
+                store.log(dramaId, ready ? "直写记录已核对本段已保存的提示词，未重新提交" : message, ready ? "info" : "warn", job.episode_id, job.id);
+                return true;
+            });
+            continue;
+        }
         // When parked, a direct writer still belongs to the canvas task
         // center. Reconcile only its exact terminal receipt; do not claim it.
         if (direct && (parkedOnly || job.status === "running")) {
