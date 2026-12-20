@@ -7,10 +7,13 @@
 - MCP 的 production_edit 默认使用精简参数声明，完整校验仍在提交边界执行。已知操作字段可直接提交；嵌套对象详情不明时定向读取 `production_get_contract(operationType)`，已持有相同引擎和合同版本的内容就复用。不得将精简声明当作完整字段白名单；需要完整工具声明的客户端可新建 `schema=full` 连接。
 - 含视频的 ledger v2 可用本机当前激活 runtime 的 continuity 模块检查当前范围；报告供导演查看，不作为每次保存、发布或生成的前置关卡。不要从旧 `state_in/state_out`、空事件或历史 evidence 字符串推断新事实，不修改派生快照。若缺共同事实，保留 needs_human 与未解项，不猜测事实；旧稿需要转换合同时仍使用显式 `upgrade_director_continuity` 并匹配预览 sourceHash/revision。
 - 查询正式源稿的局部字段时，使用 production_get_source 的 sourceSection、targetIds 和 fields，不读取整条 Shot 的无关正文。fields 仅选择顶层键，稳定 ID 会保留，缺失字段看 missingFields；partialSource 结果只用于核对和局部编辑，不能填成完整 source 进行整稿替换。未请求 fields 时仍可完整读取，分页与分块需要读完。条件复用必须持有相同 fields/范围的已读内容；SOURCE_FIELDS_UNSUPPORTED 时先确认 Backend 加载版本，不原样重复或静默拉取整稿。
-- 同一修订里的多处改动用一次 production_edit 的 ops 数组打包提交（如 patch_director_source + set_director_clip_prompt），不按字段分次写；写成功后回读一次核对即可，不整稿回读。
-成片逐镜修改意见写在 workflow.finalReviewNotes；导演对某镜成功 patch_director_source(entity=shot) 落稿即自动消费该镜意见，无需手工清理或原样回写。
-set_director_clip_prompt 改写已出片 Clip 的正文会自动标记「视频需重新生成（输入已更改）」，正文未变或段无视频则不标；无需手工维护 inputOutdated。
-局部返修最省路径：一次 production_edit 打包 patch_director_source(entity=shot) + set_director_clip_prompt(shotId, prompt, confirmed:true)，expectedRevision 与 canvasRevision 都可省略（服务端事务内以当前版本提交，只拒绝比库内更新的基线），无需先读制作稿或画布 revision。
-撰写 H3 提示词时的画面主源是 shot.imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只有 imagePrompt 为空时才被读取，新镜头不必再写 visual。
+- 成片逐镜修改意见保存在 `workflow.finalReviewNotes`；成功提交该镜的 `patch_director_source(entity:"shot")` 即消费对应意见。撰写画面以 `shot.imagePrompt`（起幅构图）为主，缺失时才参考旧 `visual`。
 
-- 正式 Clip 缺提示词或源字段更新后，按当前镜头与实际参考撰写完整正文，通过 `production_edit` 的 `set_director_clip_prompt` 写回；源稿调整可同批提交。发布不需要先手工准备旧编译产物。
+## 正式 Clip：源镜、H3 参考与正文一起保存
+
+- 只改源镜与正文：一次 `production_edit` 先放本镜的 `patch_director_source`，再放 `set_director_clip_prompt`；用 `shotId` 定位整段，或给物理 `nodeId + segmentId`，不要混用。该路径可省略版本。正文写入用完整六段 `prompt` 和 `confirmed:true`；仅能确认未发布、无内容及执行记录的空白 Clip 首写可不带覆盖理由。覆盖已有正文或改已发布/出片的 Clip 须同时传 `allowDirectClipEdit:true` 和至少 8 字的具体 `reason`。保留源稿对白、镜序和时长，不靠重编译取回或替代正文。
+- 同时改变 H3 参考或分镜轨时，两种版本都必须匹配当前读数：外层 `expectedRevision` 是制作稿修订；在中间操作的 `canvasEdit:{projectId,nodeId,segmentId,expectedCanvasRevision}` 填物理落点及画布修订。该操作自己的 `segmentId` 是源稿 Segment ID，可能与物理 Clip ID 不同。可用 `production_get_source` 定向读 `segments` 的 `shot_ids/referenceOverrides` 和制作稿 revision；用 `h3_get_clip` 以制作段 ID 定位，物理 ID 取返回的 `segment.id`。按物理地址读 `h3_get_clip_references`，核对 `revision`、绑定和主体。
+- 同一次 `production_edit.ops` 按此顺序：① 零或多个本 Clip 现有镜头的 `patch_director_source(entity:"shot")`，不移动镜头归属、顺序或起止帧；② **仅一项**带 `canvasEdit` 的 `set_segment_reference_policy`，或带 `canvasEdit`、`patch:true` 的 `replace_director_clip_storyboard`；③ 若正文也变，最后放同 Clip 的 `set_director_clip_prompt`，使用最终完整 `prompt`（不传 `replacements`），其中可选 `canvasRevision` 只能是同一画布基线。不要混入其他 Clip、重分组或 `adoptions`。缺正式落点时先准备指定目标，重新读地址与版本。
+- 普通参考图按绑定 ID 编辑，不按 `<Picture N>`、标题或数组下标寻址。排序/停用走 `mode:"manual",order,disabled`；停用不是解绑。换图/解绑还要传 `additionsMode:"replace"`：`additions` 是保留的全部**手工新增/覆写**项加本次新增项，不是把所有派生图或角色组回存为副本。`excluded` 放原绑定的归档键、角色、用途及主体等身份字段，避免派生图重新出现；同键的其他用途保留。替换固定素材时用真实已归档的 `storageKey` 和 `mediaBinding:"fixed_archive"`；替换/解绑分镜及关键帧须走分镜轨操作，不混入普通 additions。Subject 的某镜服装选择写源镜的 `subject_usages`；候选登记不等于该 Shot 已选用。不要仅凭同名主体或资产号改指图片。
+- 依本段可编辑图片编号撰写引用；对照 `references` 的绑定 ID/归档键与 `subjectMap` 中的主体编号和 pictures。合成分镜或合并场景会改变实际提交槽位，不能直接用执行侧序号替换可编辑正文。可用 `{{picture:绑定ID}}` 指明所要素材。仍被正文使用的素材被删除或改换主体时，在本次最终正文中改写/删除相应引用；不能复用旧正文使原编号悄悄指向另一个人。不另写正文时，未被引用的图可解绑，仍被引用的标签只能随同一绑定安全换号。版本或 Picture 归属冲突即整批不落；读最新范围再用新 operationId 提交修正内容。仅回执丢失时原样重放原 operationId、版本和内容。
+- 保存后定向核实变动：源稿读该 Shot 或段的改动字段；H3 读同一物理 Clip 的 `h3_get_clip_references` 与 `h3_get_clip_prompt(view:"semantic")`（有 nextCursor 就续读）。核对启用图的媒体、主体、编号和正文逐处对应，勿用“条数相同”代替。正文或输入已改只代表输入已保存，已有视频及历史保留；不自动生成、发布或提交任务。

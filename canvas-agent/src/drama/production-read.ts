@@ -61,7 +61,9 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
     if (input.cursor) {
         let cursor: any;
         try { cursor = JSON.parse(decodeURIComponent(input.cursor)); } catch { throw new Error("INVALID_CURSOR"); }
-        if (cursor.selection !== selection) throw new Error("READ_CURSOR_EXPIRED: 读取对象或版本已变化，请从当前版本重新读取");
+        if (cursor.selection !== selection) throw Object.assign(new Error("READ_CURSOR_EXPIRED: 读取范围或版本已变化；丢弃此前该范围的页或分块，从第一页重新读取。"), {
+            code: "READ_CURSOR_EXPIRED", details: { currentRevision: production.revision },
+        });
         offset = z.number().int().nonnegative().parse(cursor.offset);
     }
     // 续页仍须返回未读部分；不能让条件读取把同版本的下一页吞掉。
@@ -312,6 +314,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         ...(clipRefreshes.length ? { sourceSaved: true, clipRefreshes, ...(clipRefreshes.length === 1 ? { clipRefresh: clipRefreshes[0] } : {}), mediaSubmitted: false } : {}),
         ...(clipRefreshSummary ? { clipRefreshSummary, ...(input.operationId ? { nextAction: { tool: "production_get_clip_refresh", input: { kind, id: ownerId, operationId: input.operationId } } } : {}) } : {}),
         ...pick(input, ["operationId", "sceneId", "projectId", "episodeId"]),
+        ...(p.targetIdentity ? { targetIdentity: pick(p.targetIdentity, ["kind", "id", "episodeId", "dramaId", "dramaName", "episodeNumber", "episodeTitle", "revision"]) } : {}),
         production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine },
         ...(utteranceWriteChecks.length ? { writeVerification: { status: utteranceWriteChecks.every((item: any) => item.status === "verified") ? "verified" : "mismatch", fields: utteranceWriteChecks } } : {}),
         ...(result.canvas ? { canvas: { ...pick(result.canvas, ["id", "projectId", "revision"]), nodeCount: count(result.canvas.nodes), connectionCount: count(result.canvas.connections) } } : {}),

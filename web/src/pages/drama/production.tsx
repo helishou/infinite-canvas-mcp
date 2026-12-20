@@ -865,10 +865,13 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
     setReceiptRecovering(true);
     try {
       let receipt: Awaited<ReturnType<typeof fetchProductionOperationReceipt>> | undefined;
+      let committedWithoutReceipt = false;
       try { receipt = await fetchProductionOperationReceipt(target, command.operationId); }
       catch (error) {
         // Older Backend builds do not expose receipt reads; exact idempotent replay remains safe.
-        if (!(error instanceof BackendApiError) || error.status !== 404) throw error;
+        if (error instanceof BackendApiError && error.status === 409 && error.details.code === "OPERATION_RECEIPT_UNAVAILABLE" && error.details.committed === true) {
+          committedWithoutReceipt = true;
+        } else if (!(error instanceof BackendApiError) || error.status !== 404) throw error;
       }
       if (receipt?.found && receipt.production) {
         pendingCommandRef.current = null;
@@ -879,20 +882,20 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
         message.success(t("drama.production.receiptRecovered"));
         return;
       }
-      if (!receipt) {
+      if (!receipt && !committedWithoutReceipt) {
         // Older Backend builds lack the read endpoint; recover by exact idempotent replay.
         await sendCommand(command, true);
         await refreshRemote();
         message.success(t("drama.production.receiptRecovered"));
         return;
       }
-      // Production edits and their receipt commit atomically. No durable receipt means
-      // this command did not commit; drop only the command lock and preserve local edits.
+      // A pruned receipt leaves durable proof of the commit, not its old snapshot.
+      // Both known outcomes release only this command lock and preserve newer local edits.
       pendingCommandRef.current = null;
       pending(null);
       setRemoteRevision(null);
       await refreshRemote();
-      message.info(t("drama.production.receiptNotFound"));
+      message.info(t(committedWithoutReceipt ? "drama.production.receiptPruned" : "drama.production.receiptNotFound"));
     }
     catch (error) { fail(error); }
     finally { receiptRecoveryInFlight.current = false; setReceiptRecovering(false); }

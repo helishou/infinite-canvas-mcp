@@ -84,6 +84,33 @@ test("HTTP source fields reduce a targeted read without fetching hidden canvas c
     assert.equal(JSON.parse(old.content[0].text).error.retryPolicy, "after_input_change");
     assert.match(JSON.stringify(old.content), /SOURCE_FIELDS_UNSUPPORTED/);
     assert.ok(!JSON.stringify(old).includes("private-authored-performance"));
+    // Page through a filtered subset while a concurrent edit inserts a Shot before the old offset.
+    const template = saved.draft.director.source.shots[0];
+    saved.draft.director.source.shots.push({ ...template, id: "shot-b" }, { ...template, id: "unrelated" });
+    const scope = { ...input, targetIds: ["inserted", "shot", "shot-b"], fields: ["duration_frames"], snapshot: "draft", pageSize: 1 };
+    const oldFirst = value(await call("production_get_source", scope)).production;
+    assert.deepEqual(oldFirst.source.items.map((v: any) => v.id), ["shot"]);
+    saved.draft.director.source.shots.unshift({ ...template, id: "inserted" }); saved.revision++;
+    const expired = await call("production_get_source", { ...scope, cursor: oldFirst.source.nextCursor, ifRevision: saved.revision, ifChanged: "0".repeat(64) });
+    assert.equal(expired.isError, true);
+    const failure = JSON.parse((expired.content as any[])[0].text);
+    assert.equal(failure.error.code, "READ_CURSOR_EXPIRED");
+    assert.equal(failure.error.recoverable, true);
+    assert.equal(failure.error.retryPolicy, "after_input_change");
+    assert.deepEqual(failure.error.details, { currentRevision: saved.revision, discardPartial: true });
+    assert.equal(failure.suggestedAction.tool, "production_get_source");
+    assert.deepEqual(failure.suggestedAction.input, { ...scope, includeRefreshes: false });
+    assert.equal(failure.production, undefined);
+    const recovered: string[] = [];
+    let next = failure.suggestedAction.input;
+    do {
+        const page = value(await call(failure.suggestedAction.tool, next)).production;
+        assert.equal(page.revision, saved.revision);
+        recovered.push(...page.source.items.map((v: any) => v.id));
+        next = page.source.nextCursor && { ...scope, cursor: page.source.nextCursor };
+    } while (next);
+    assert.deepEqual(recovered, ["inserted", "shot", "shot-b"]);
+
     const invalid = await fetch(url + "/drama/episodes/e/production/versions/1?fields=%5B%22camera%22%5D");
     assert.equal(invalid.status, 400);
     const bytes = Buffer.byteLength(JSON.stringify(catalog));

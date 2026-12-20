@@ -1,3 +1,4 @@
+import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
 import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
@@ -117,6 +118,17 @@ function authoredClipBody(project: Record<string, unknown>, clip: Record<string,
     const body = newline < 0 ? "" : text.slice(newline + 1);
     const refs = compileReferenceSubmission(project, { ...clip, prompt: "" }).references;
     return (ensurePictureTagsForBindings(body, refs) === text ? body : text).trim();
+}
+
+/** A change elsewhere in the prompt cannot authorize a changed ordinal in retained prose.
+ * A genuinely revised citation, or an explicit stable picture tag, is validated on the final Clip. */
+function retainedPictureOrdinals(previous: string, next: string) {
+    const clauses = (text: string) => noDialogue(text).split(/[\r\n。！？!?；;]+|\.(?=\s|$)/u)
+        .map(clause => clause.replace(/<Picture\s+(\d+)\s*>/giu, (_tag, ordinal) => `<Picture ${Number(ordinal)}>`)
+            .replace(/\s+/gu, " ").trim());
+    const remaining = new Set(clauses(next));
+    return new Set(clauses(previous).filter(clause => remaining.has(clause))
+        .flatMap(clause => [...clause.matchAll(/<Picture (\d+)>/gu)].map(match => Number(match[1]))));
 }
 
 function isLocalClipSourcePatch(op: ProductionOperation, shotIds: ReadonlySet<string>) {
@@ -331,6 +343,17 @@ export class EpisodeProductionService {
 
     private get ownerKind(): keyof typeof PRODUCTION_TABLES { return this.projectScope ? "canvas" : "episode"; }
     private get ownerKey() { return PRODUCTION_TABLES[this.ownerKind].key; }
+
+    private writeTargetIdentity(ownerId: string, ops?: ProductionOperation[]) {
+        if (this.ownerKind === "canvas") return { kind: "canvas" as const, id: ownerId };
+        const row = this.db.db.prepare(`SELECT e.id AS episodeId, e.drama_id AS dramaId, e.episode_number AS episodeNumber,
+            e.title AS episodeTitle, f.name AS dramaName FROM drama_episodes e LEFT JOIN canvas_folders f ON f.id=e.drama_id WHERE e.id=?`)
+            .get(ownerId) as { episodeId: string; dramaId: string; episodeNumber: number; episodeTitle: string; dramaName: string | null } | undefined;
+        if (!row) throw new Error("找不到目标分集");
+        const mismatch = ops && shotEpisodeMismatch(ops, row.episodeNumber);
+        if (mismatch) throw new ProductionValidationError([mismatch]);
+        return { kind: "episode" as const, id: ownerId, ...row };
+    }
 
     isSharedAssetCanvas(id: string) {
         return this.projectScope && productionCanvasContext(this.db, id).role === "shared-assets";
@@ -1349,7 +1372,7 @@ export class EpisodeProductionService {
         const linked = this.linked(id); if (linked) return linked.service.operationReceipt(linked.id, operationId, intentHash);
         const row = this.prepare("SELECT receipt_json FROM episode_production_operations WHERE episode_id=? AND operation_id=?").get(id, operationId) as { receipt_json: StoredReceipt } | undefined;
         if (!row) {
-            if (intentHash && this.db.db.prepare("SELECT 1 FROM production_operation_keys WHERE owner_kind=? AND owner_id=? AND operation_id=?").get(this.ownerKind, id, operationId)) {
+            if (this.db.db.prepare("SELECT 1 FROM production_operation_keys WHERE owner_kind=? AND owner_id=? AND operation_id=?").get(this.ownerKind, id, operationId)) {
                 throw Object.assign(new Error("操作已提交但原回执已清理，请核对现有制作稿，不要重放"), { code: "OPERATION_RECEIPT_UNAVAILABLE", committed: true });
             }
             return undefined;
@@ -3521,6 +3544,7 @@ export class EpisodeProductionService {
         const canvasCommits: CanvasCommit[] = [];
         this.db.db.exec("BEGIN IMMEDIATE");
         try {
+            this.writeTargetIdentity(episodeId, input.ops);
             const current = this.get(episodeId);
             if (current.archivedAt) throw new ProductionArchivedError(episodeId);
             if (input.expectedRevision != null && (input.expectedRevision > current.revision
@@ -3795,11 +3819,14 @@ export class EpisodeProductionService {
                         rejectClipEditScope("最终提示词的正式画布落点在编辑期间发生了变化");
                     const oldBody = authoredClipBody(priorClip!.project, priorClip!.clip, String(priorClip!.clip.prompt || ""));
                     const newBody = authoredClipBody(priorClip!.project, priorClip!.clip, operation.prompt!);
-                    if (oldBody && oldBody.replace(/\s+/g, " ") === newBody.replace(/\s+/g, " ")) {
+                    const sameBody = Boolean(oldBody) && oldBody.replace(/\s+/gu, " ") === newBody.replace(/\s+/gu, " ");
+                    const ordinals = sameBody
+                        ? new Set([...noDialogue(oldBody).matchAll(/<Picture\s+(\d+)\s*>/giu)].map(match => Number(match[1])))
+                        : retainedPictureOrdinals(oldBody, newBody);
+                    if (ordinals.size) {
                         const oldMap = compileReferenceSubmission(priorClip!.project, { ...priorClip!.clip, prompt: "" });
                         const newMap = compileReferenceSubmission(project!, { ...live.clip, prompt: "" });
-                        for (const [, index] of noDialogue(oldBody).matchAll(/<Picture\s+(\d+)\s*>/giu)) {
-                            const ordinal = Number(index);
+                        for (const ordinal of ordinals) {
                             const oldBinding = oldMap.references.find(ref => ref.mediaType === "image" && ref.ordinal === ordinal);
                             const newBinding = newMap.references.find(ref => ref.mediaType === "image" && ref.ordinal === ordinal);
                             const oldOwner = oldMap.subjectMap.find(row => row.pictures.includes(ordinal));
@@ -3808,6 +3835,8 @@ export class EpisodeProductionService {
                                 throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: <Picture ${ordinal}>（原主体 ${oldOwner?.id || "无"}）的绑定已变化，请修改最终正文中的引用`),
                                     { code: "CLIP_PICTURE_CONFLICT" });
                         }
+                    }
+                    if (sameBody) {
                         const rebased = remapEditedClipPictureTags(project!, { ...priorClip!.clip, prompt: oldBody }, live.clip);
                         if (rebased !== oldBody) throw Object.assign(new Error("CLIP_PICTURE_CONFLICT: 图片编号或主体已变化，请在最终正文中确认正确的引用"), { code: "CLIP_PICTURE_CONFLICT" });
                     }
@@ -4154,6 +4183,7 @@ export class EpisodeProductionService {
             return { ...record, revision: record.revision + 1, draft, published, updatedAt: new Date().toISOString() };
         };
         const commitOptions: Parameters<EpisodeProductionService["commitCore"]>[5] = {
+            shotAddressOps: input.ops,
             beforeMutation: canvasPreparation ? (record, commits) => {
                 if (canvasPreparation) {
                     const ownerCanvasId = this.episodeInfo(episodeId).canvasId;
@@ -4511,6 +4541,7 @@ export class EpisodeProductionService {
     }
 
     private commitCore(episodeId: string, operationId: string, expectedRevision: number | null, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: {
+        shotAddressOps?: ProductionOperation[];
         beforeMutation?: (record: ProductionRecord, canvasCommits: CanvasCommit[]) => void;
         beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void;
         onStage?: (name: string, durationMs: number) => void;
@@ -4539,12 +4570,15 @@ export class EpisodeProductionService {
             ...publicProductionRecord(record),
             ...(options.orchestrationIntentHash ? { orchestrationIntentHash: options.orchestrationIntentHash } : {}),
         }));
+        let result: ProductionRecord & { impact?: ProductionImpact; replayed: boolean };
+        let changed = false;
         measure("transaction_begin", () => this.db.db.exec("BEGIN IMMEDIATE"));
         try {
-            const { replayed, current } = measure("revision_read", () => {
+            const { replayed, current, owner } = measure("revision_read", () => {
                 const replayed = this.replayOperationReceipt(episodeId, operationId, requestHash);
                 if (replayed) return { replayed, current: null as ProductionRecord | null };
-                return { replayed: null, current: this.get(episodeId, Boolean(options.maintenanceLegacyRead)) };
+                const owner = this.writeTargetIdentity(episodeId, options.shotAddressOps);
+                return { replayed: null, current: this.get(episodeId, Boolean(options.maintenanceLegacyRead)), owner };
             });
             if (replayed) {
                 this.db.db.exec("COMMIT");
@@ -4559,6 +4593,8 @@ export class EpisodeProductionService {
             // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
             measure("pre_mutation_hook", () => options.beforeMutation?.(current, scriptCommits));
             const finishMutation = (next: ProductionRecord & { impact?: ProductionImpact }) => {
+            // Freeze the confirmed owner alongside the original revision. Renaming or renumbering later must not rewrite a replay.
+            Object.assign(next, { targetIdentity: { ...owner, revision: next === current ? current.revision : current.revision + 1 } });
             // 一次没有改变正式内容的写入：记录回执与 operation key，但不推进 revision、不重投影画布。
             // 工作台的自动准备 effect 以 revision/sourceHash 作为重发依据；无实质变化的版本号会让它
             // 立刻重发同一请求，形成每轮往返一次的自我驱动写循环（并在此期间把页面锁在忙碌态）。
@@ -4725,12 +4761,21 @@ export class EpisodeProductionService {
             });
             measure("pre_commit_hook", () => options.beforeCommit?.(next, current));
             measure("sqlite_commit", () => this.db.db.exec("COMMIT"));
-            this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: next.revision, publishedVersion: next.publishedVersion } });
-            scriptCommits.forEach(commit => this.db.notifyCanvasCommit(commit));
             return { ...next, replayed: false };
             };
-            return finishMutation(measure("source_validation_and_mutation", () => mutate(current)));
-        } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
+            const next = measure("source_validation_and_mutation", () => mutate(current));
+            result = finishMutation(next);
+            changed = next !== current;
+        } catch (error) {
+            // SQLite may already have rolled back (e.g. an I/O error).
+            if (this.db.db.isTransaction) this.db.db.exec("ROLLBACK");
+            throw error;
+        }
+        if (changed) {
+            this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: result.revision, publishedVersion: result.publishedVersion } });
+            scriptCommits.forEach(commit => this.db.notifyCanvasCommit(commit));
+        }
+        return result;
     }
 
     private commit(episodeId: string, operationId: string, expectedRevision: number | null, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: Parameters<EpisodeProductionService["commitCore"]>[5] = {}) {

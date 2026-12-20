@@ -487,7 +487,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         const code = typeof structured?.code === "string" ? structured.code : undefined;
         const details = structured?.details && typeof structured.details === "object" && !Array.isArray(structured.details) ? structured.details : undefined;
         const nextActions = Array.isArray(structured?.nextActions) ? structured.nextActions : undefined;
-        return res.status(["FINAL_COMPOSE_CHANGED", "CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
+        return res.status(["FINAL_COMPOSE_CHANGED", "CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE", "READ_CURSOR_EXPIRED"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
             .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}), ...(structured.committed === true ? { committed: true } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {
@@ -936,7 +936,15 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const serviceStartedAt = performance.now();
             const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
             // A replay restores the committed outcome without scheduling new work.
-            if (!production.replayed) reopenWork?.(req.params.episodeId);
+            if (!production.replayed && reopenWork) {
+                try {
+                    const owner = service.ownerIdentity(req.params.episodeId);
+                    if (owner.kind === "episode" && owner.id === production.episodeId) reopenWork(owner.id);
+                } catch (error) {
+                    // The content transaction and its durable receipt have already committed.
+                    logger.warn("Saved production but could not wake its pipeline", { ownerId: production.episodeId, reason: error instanceof Error ? error.message : String(error) });
+                }
+            }
             serviceMs = Math.round(performance.now() - serviceStartedAt);
             res.json({ ok: true, production: publicProductionRecord(production) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));

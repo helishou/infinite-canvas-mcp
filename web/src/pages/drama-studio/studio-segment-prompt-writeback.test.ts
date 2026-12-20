@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    selectCondensedSegmentPrompt,
     buildSegmentPromptPatch,
     SegmentPromptWritebackError,
     isSegmentPromptWritebackError,
@@ -102,4 +103,14 @@ test("assertManualSaveSixSectionPrompt：当前正文是六段式时手动摘要
     assert.equal(assertManualSaveSixSectionPrompt(complete, complete.replace("甲撑伞", "甲慢步撑伞")), complete.replace("甲撑伞", "甲慢步撑伞"), "六段完整新正文放行");
     assert.equal(assertManualSaveSixSectionPrompt("草稿自由文本", summary309), summary309, "草稿自由段不受六段闸影响");
     assert.equal(assertManualSaveSixSectionPrompt("", summary309), summary309, "当前无正文的段不受影响");
+});
+
+test("automatic shortening preserves explicit visual citations without adding absent slot numbers to manual drafts", () => {
+    const short = ["subject_definitions:\nThe boat.", "summary:\nIt turns.", "retention_analysis:\nKeep <Picture 4>.",
+        "detailed_description:\n[Shot 1] It drifts.", "overall_soundscape:\nWaves.", "non_diegetic_music:\nN/A"].join("\n");
+    const original = short.replace("It turns.", "It turns. " + "The sun shines. ".repeat(10));
+    const omitted = short.replace("<Picture 4>", "the hull");
+    assert.equal(selectCondensedSegmentPrompt(original, omitted), original);
+    assert.equal(selectCondensedSegmentPrompt(original, short), short);
+    assert.equal(assertManualSaveSixSectionPrompt(original, omitted), omitted);
 });

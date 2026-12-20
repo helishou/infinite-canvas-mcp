@@ -931,7 +931,7 @@ export default {
             receiptUnknown: "The previous submission has no receipt yet; its original request is preserved", commandRejected: "The previous submission was rejected; your edit is preserved",
             commandRejectedEditable: "This submission was not saved. Your edits are preserved; correct them and submit again directly.",
             commandUnsupported: "This environment does not support this action. Your edits are preserved; continue in an environment that supports it.",
-            recoverReceipt: "Recover original receipt", receiptRecovered: "Original receipt recovered; your current edit is preserved", receiptNotFound: "The server has no record of this submission. Editing is unblocked and your local changes are preserved.",
+            recoverReceipt: "Recover original receipt", receiptRecovered: "Original receipt recovered; your current edit is preserved", receiptPruned: "Your original edit was saved. Its detailed receipt has expired; your current edits are preserved.", receiptNotFound: "The server has no record of this submission. Editing is unblocked and your local changes are preserved.",
             receiptMalformed: "The server response has no production receipt; the original request is preserved",
             resolveWithServer: "Review server revision and keep edits", resolveTitle: "Use the current server revision?", resolveDescription: "Keep your current editor text, close the rejected command, and load the server draft. Review and change the content before submitting a new command.",
         },

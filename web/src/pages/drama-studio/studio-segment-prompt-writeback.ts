@@ -1,4 +1,4 @@
-import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { validateH3SixSectionPrompt, validH3Condensation } from "@basketikun/canvas-agent/drama/segment-writer";
 
 /**
  * 段提示词写回画布的 patch 构造与阶段错误（手动保存与 LLM 撰写共用同一条链）。
@@ -44,7 +44,7 @@ export type SegmentPromptWrite = { promptWriteTaskId: string; sourceHash: string
 
 /** A failed, incomplete or longer optional condensation does not replace the validated draft. */
 export function selectCondensedSegmentPrompt(original: string, candidate: string): string {
-    return Array.from(candidate).length < Array.from(original).length && validateH3SixSectionPrompt(candidate).ok
+    return Array.from(candidate).length < Array.from(original).length && validH3Condensation(original, candidate)
         ? candidate : original;
 }
 

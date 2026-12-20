@@ -60,6 +60,7 @@ import {
     writerDialogueWarnings,
     buildSegmentCondensePrompt,
     buildH3SixSectionCondensePrompt,
+    validH3Condensation,
     cleanWrittenPrompt,
     validateH3SixSectionPrompt,
     type SegmentWriterInput,
@@ -4272,6 +4273,7 @@ export class DramaPipeline {
                 break; // 精简任务提交/执行失败：保留上一版，不无限重试
             }
             if (!next || Array.from(next).length >= Array.from(current).length) break;
+            if (isH3Prompt(current) && !validH3Condensation(current, next)) break;
             current = next;
             count += 1;
             check = checkPromptLength(current, maxChars);

@@ -7,6 +7,8 @@
  * 模型回包由调用方写回画布 H3 clip.prompt（视频生成真正读取的字段）。
  */
 
+import { noDialogue } from "../canvas/h3-subject-map.js";
+import { readH3PromptSection } from "../plugins/minimax-h3/prompt-sections.js";
 import { writerDialogueCues, type WriterDialogue } from "./writer-dialogue.js";
 export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
 export { formalClipScheduleIssue } from "./formal-clip-schedule.js";
@@ -171,6 +173,17 @@ export function validateH3SixSectionPrompt(text: string): H3SixSectionValidation
         };
     }
     return { ok: true };
+}
+
+/** The optional H3 shortening pass promises to keep each authored Picture occurrence.
+ * Compare actual direction in each section, never the number of attached images.
+ * Dialogue is literal text; a number spoken by a character cannot replace a visual citation. */
+export function validH3Condensation(original: string, candidate: string): boolean {
+    if (!validateH3SixSectionPrompt(candidate).ok) return false;
+    const before = noDialogue(original), after = noDialogue(candidate);
+    const citations = (body: string) => [...body.matchAll(/<Picture\s+(\d+)>/giu)].map(m => m[1]).sort().join(",");
+    return H3_SIX_SECTION_NAMES.every(section =>
+        citations(readH3PromptSection(before, section)) === citations(readH3PromptSection(after, section)));
 }
 
 /** 去掉模型偶尔包裹的代码块、前后空白与「第一行：」前缀，并归一参考图引用。 */

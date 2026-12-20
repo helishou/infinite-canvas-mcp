@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Shorten an over-limit six-section H3 prompt in Studio and in the pipeline. If the shorter response omits a Picture citation from its section (including moving it into dialogue), keep the original draft. A shorter valid response is accepted; a bound image never cited in the draft does not prevent shortening.
 - Switch model during a Director turn. The current turn keeps its model; queued prompts keep the model chosen at enqueue. Reopen a saved Hermes session and verify a new model is applied before the next prompt.
 - Remove an unbound Clip first-frame reference from its tile and from the anchor detail. Reload and confirm the shots, remaining references and shared media are unchanged.
 - Reorder references in the H3 prompt editor. Check that numeric labels and tooltips follow the current order and descriptive character and outfit names remain intact.
@@ -319,6 +320,7 @@ description: Implemented changes that still need manual verification
 
 - Repeated blocked compilations: when a compiler reports only precisely located source-context blockers and exits without artifacts, verify that a new operation ID for the same inputs reuses the original blocked receipt while retaining the no-output diagnostic. Unknown or compiler-origin failures must still run independently. No media generation is needed.
 
+- In a test episode, insert a Shot ahead of a partially read, filtered source page. The old cursor should return READ_CURSOR_EXPIRED and a restart call for the same scope without cache conditions. Discard old pages, follow the fresh cursor and check IDs and order against the current snapshot.
 - Source field reads: compare `production_get_source`/historical source reads with and without fields, including scene tools. Verify selected top-level fields plus stable IDs, explicit partial/missing markers, false/zero/null preservation, and no canvas/runtime context reads. Reordered field sets must preserve cursor scope; changed field sets/revisions must reject old cursors, and UTF-8 chunks must reconstruct the projected object/hash. Agent compatibility calls to old Backends must fail with SOURCE_FIELDS_UNSUPPORTED instead of leaking full bodies. No production edit or media generation is required.
 
 - Default compact edit: compare an ordinary connection with an explicit `schema=full` connection. Check that nested inputs reach the unchanged complete validator without losing fields, invalid nested values do not reach a write, and error recovery points to the exact operation contract. Replaying the original operation across full/compact sessions must not advance revision again. Default catalogs use compact edit disclosure; explicit full catalogs retain the original schema. Compare initial contract-discovery calls with reused-contract calls separately; no real production edit or paid generation is needed.

@@ -934,7 +934,7 @@ export default {
             receiptUnknown: "上一条提交尚未取得回执，原请求已保留", commandRejected: "上一条提交被拒绝，编辑草稿已保留",
             commandRejectedEditable: "本次提交未保存，编辑已保留。修正后可直接再次提交。",
             commandUnsupported: "当前环境不支持这项操作，编辑已保留。请在支持此操作的环境继续。",
-            recoverReceipt: "用原请求取回执", receiptRecovered: "原请求回执已恢复，当前编辑仍保留", receiptNotFound: "服务器没有记录这次提交，已解除阻塞；本地编辑已保留",
+            recoverReceipt: "用原请求取回执", receiptRecovered: "原请求回执已恢复，当前编辑仍保留", receiptPruned: "原请求已保存，详细回执已清理；当前编辑仍保留", receiptNotFound: "服务器没有记录这次提交，已解除阻塞；本地编辑已保留",
             receiptMalformed: "服务器响应缺少制作稿回执，原请求已保留",
             resolveWithServer: "核对服务器修订并保留编辑", resolveTitle: "采用服务器当前修订？", resolveDescription: "保留当前编辑文字，结束被拒绝的旧命令，并读取服务器当前稿。核对后可修改内容再提交新命令。",
         },

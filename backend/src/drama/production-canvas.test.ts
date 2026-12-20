@@ -3752,9 +3752,35 @@ test("atomically saves a Shot patch, addressed H3 references and final authored 
     ] }), /画布版本/);
     assertRolledBack("atomic-canvas-stale");
 
-    const result = await f.episode.edit("ep", request);
+    // The real MCP adapter and HTTP production endpoint must commit the same
+    // batch in one request. Keep historical compilation support out of this path.
+    const app = express(), productionRequests: string[] = [];
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        if (req.path.startsWith("/drama/episodes/ep/production")) productionRequests.push(`${req.method} ${req.path}`);
+        next();
+    });
+    app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, plugins: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    registerDramaProductionRoutes(app, f.episode, runner, undefined, f.events);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as any).port}`;
+    const routes = registerBackendMcpHttpRoutes(app, { url, token: "fixture", port: 0, origins: [] });
+    const client = new Client({ name: "atomic-clip-save", version: "1" });
+    t.after(async () => { await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp?profile=full")));
+    const call = async () => {
+        const reply = await client.callTool({ name: "production_edit", arguments: { kind: "episode", id: "ep", ...request } });
+        const entry = (reply.content as Array<{ type: string; text?: string }>).find(item => item.type === "text");
+        assert.notEqual(reply.isError, true, entry?.text);
+        return JSON.parse(entry?.text || "{}");
+    };
+    const legacyJobs = () => f.db.db.prepare("SELECT count(*) AS total FROM production_compilation_jobs").get();
+    const oldJobCount = legacyJobs();
+    const result = await call();
     const saved = f.episode.get("ep"), clip = live();
-    assert.equal(result.revision, base.revision + 1);
+    assert.equal(result.production.revision, base.revision + 1);
+    assert.deepEqual(productionRequests, ["POST /drama/episodes/ep/production/ops"]);
     assert.equal((saved.draft.director!.source.shots as any[])[0].visual, first.patch.visual);
     assert.deepEqual((saved.draft.director!.source.segments as any[])[0].referenceOverrides.disabled, ["a"]);
     assert.match(clip.prompt, /replacement shown in <Picture 1>/);
@@ -3768,7 +3794,10 @@ test("atomically saves a Shot patch, addressed H3 references and final authored 
     assert.equal((state().find((row: any) => row.segment_id === "seg1") as any).prompt_status, "ready");
     assert.equal(f.stores.tasks.list().length, 0);
     const committed = canvas(), revisions = [...events];
-    assert.equal((await f.episode.edit("ep", request)).replayed, true);
+    assert.equal((await call()).production.replayed, true);
     assert.deepEqual(canvas(), committed);
     assert.deepEqual(events, revisions);
+    assert.deepEqual(productionRequests, Array(2).fill("POST /drama/episodes/ep/production/ops"));
+    assert.deepEqual(legacyJobs(), oldJobCount);
+    assert.deepEqual(f.episode.clipRefreshStore("ep").byEditAll(request.operationId), []);
 });
