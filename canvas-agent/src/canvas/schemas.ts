@@ -874,7 +874,7 @@ export const toolInputSchemas = {
   ...productionToolSchemas,
   director_subagent: directorSubagentSchema,
   production_get_clip_refresh: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), operationId: z.string().min(1), view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.number().int().nonnegative().default(0), pageSize: z.number().int().positive().max(50).default(20) }).strict(),
-  production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
+  production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene", "drama"]), id: z.string().min(1), segmentId: z.string().min(1).optional().describe("只诊断指定活动 Clip（画布 Clip ID 或正式制作段 ID），省略则巡检当前制作对象的全部活动 Clip 和资产"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
   production_diagnose_clips: z.object({
     projectId: z.string().min(1),
     nodeId: z.string().min(1).optional(),
@@ -997,6 +997,6 @@ export const toolDescriptions: Record<ToolName, string> = {
   ...productionToolDescriptions,
   director_subagent: directorSubagentDescription,
   production_get_clip_refresh: "按 owner 和原 operationId 查询 Clip 定向刷新。传 production_edit 的 operationId 可汇总该编辑登记的全部目标。默认返回短状态。诊断和目标按 offset/pageSize 分页。queued/running 沿原 ID 查询，blocked/failed 不继续轮询终态。只读，不提交媒体。",
-  production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。资产和 integrity.issues 同步分页，各自总数不随页变化；默认每类 20 条、最多 50 条，按 nextRead 续读。超长单行按 chunk.offset 拼接 chunk.text 后解析 JSON。",
+  production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）、片段重复参考（DUPLICATE_REFERENCE_MEDIA）、正文主体/图片冲突与错误穿戴指令（prompt_subject_reference_conflict / shot_outfit_directive_conflict，附当前可编辑 subjectMap）。kind=drama 后按剧目 ID 跨集巡检，问题附 episodeId、canvasId。传 segmentId 只核对该 Clip；省略则检查范围内全部活动 Clip。资产和 integrity.issues 同步分页，各自总数不随页变化；默认每类 20 条、最多 50 条，按 nextRead 续读。超长单行按 chunk.offset 拼接 chunk.text 后解析 JSON。",
   production_diagnose_clips: "只读逐段核对当前 H3 成片、可用性和所选归档的实际宽高、时长、提交回执（有证据时）；正文历史基线与哈希只是比对线索，不决定成片是否有效。nodeIds 优先于 nodeId，支持 offset/pageSize 分页（total 为全范围；returnedCount 为本页，nextOffset 为下一页）。只存于活动 H3 节点、没有制作稿绑定的 Clip 也保留，不假定归属。",
 };

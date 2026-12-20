@@ -1,3 +1,4 @@
+import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { hasH3WorkflowOutputOverride } from "./h3-run-input.js";
 import { dramaVideoPixels, dramaVideoResolutionToH3, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
@@ -91,17 +92,19 @@ export function projectH3Pictures(imageRefs: H3Ref[], prompt: string, taskMode: 
     // semantic slots intentionally map to the same archive key.
     const ordinals = new Map(limited.map((ref, index) => [ref, index + 1]));
     const removed = new Set<number>();
-    const mapped = prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+    const mapped = mapH3PromptOutsideDialogue(prompt, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
         const ordinal = Number(number);
         const newOrdinal = ordinals.get(imageRefs[ordinal - 1]);
         if (newOrdinal === undefined) { removed.add(ordinal); return tag; }
         return newOrdinal === ordinal ? tag : `<Picture ${newOrdinal}>`;
-    });
+    }));
     if (removed.size) {
         const labels = [...removed].map(n => `<Picture ${n}>（${imageRefs[n - 1]?.label || imageRefs[n - 1]?.name || "无有效图"}）`);
         throw Object.assign(new Error(`参考图上限会移除正文所用的 ${labels.join("、")}；请提高本次上限，或先修改提示词并重新体检。`), { code: "H3_PICTURE_LIMIT_CONFLICT" });
     }
-    return { images: limited.map((ref, index) => ({ ...ref, ordinal: index + 1, token: `<Picture ${index + 1}>` })), prompt: mapped };
+    return { images: limited.map((ref, index) => ({ ...ref, ordinal: index + 1, token: `<Picture ${index + 1}>`,
+        label: ref.label?.replace(/<Picture\s+\d+>/giu, `<Picture ${index + 1}>`),
+        name: ref.name?.replace(/<Picture\s+\d+>/giu, `<Picture ${index + 1}>`) })), prompt: mapped };
 }
 
 export function continuationFields(

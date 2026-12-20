@@ -1055,3 +1055,38 @@ test("runner verdict: only the failed Clip receives the resource correction and 
     assert.equal(f.segment("s1").failureLayer, "validation");
     assert.notEqual(f.segment("s2").status, "error");
 });
+
+test("formal river scene preview and captured H3 dispatch share Subject identity while first frame only occupies a Picture", async t => {
+    const bindings = [
+        { id: "river", role: "scene", subjectId: "scene-river", label: "<Picture 3> 澜河河底" },
+        { id: "opening", role: "keyframe", subjectId: "not-an-owner", label: "开场画面", usage: "first_frame" },
+        { id: "lu", role: "character_identity", subjectId: "char-lu", label: "陆沉" },
+        { id: "mu", role: "character_identity", subjectId: "char-mu", label: "<Picture 2> 慕璃" },
+    ].map(ref => ({ ...ref, assetId: ref.id, mediaType: "image", storageKey: `image:${ref.id}`, enabled: true }));
+    const prompt = "subject_definitions:\n<Subject 1> is 陆沉 in <Picture 3>.\n<Subject 2> is 慕璃 in <Picture 4>.\n<Subject 3> is the submerged riverbed.\nsummary:\n<Subject 1> greets <Subject 2> in <Subject 3> using <Picture 2>.";
+    const f = skipFixture(t, [{
+        id: "river-clip", mode: "ref2va", prompt, styleTemplateId: null, referenceBindings: bindings,
+        referenceOrder: bindings.map(ref => ref.id), productionClipProjection: { targetId: "formal-river" },
+    }]);
+    for (const { id, storageKey } of bindings) f.stores.media.store(Buffer.from(id), {
+        storageKey, mimeType: "image/png", category: "input", name: id + ".png",
+    });
+    f.stores.projects.getStoryboardTrackResolver = () => () => ({ "river-clip": {
+        duration: 8, storyboardModeEnabled: true, storyboardShots: [{ id: "shot-1", duration: 8 }], referenceBindings: bindings,
+    } });
+    const input = { projectId: "p", nodeId: "n", segmentId: "river-clip" };
+    const preview = new H3RunPlanner(f.stores).preview(input);
+    assert.deepEqual(preview.diagnostics, []);
+    assert.deepEqual(preview.clips[0].subjectMap?.map(row => [row.id, row.ordinal, row.pictures]), [
+        ["scene-river", 1, [1]], ["char-lu", 2, [3]], ["char-mu", 3, [4]],
+    ]);
+    assert.deepEqual(preview.clips[0].referenceMap.map(row => [row.id, row.token]), [
+        ["river", "<Picture 1>"], ["opening", "<Picture 2>"], ["lu", "<Picture 3>"], ["mu", "<Picture 4>"],
+    ]);
+    const task = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "formal-river");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded", done.error || "");
+    const child = f.stores.tasks.list({ kind: "canvas-video" }).find(task => task.params.parentTaskId === done.id)!;
+    assert.match(String(child.input.prompt), /<Subject 2> greets <Subject 3> in <Subject 1> using <Picture 2>/);
+    assert.equal(f.segment("river-clip").prompt, prompt);
+});

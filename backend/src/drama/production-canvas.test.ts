@@ -3590,3 +3590,34 @@ test("cutpoint decisions bind to the currently selected adjacent takes without t
     await write("cutpoint-new-take", { ...op, right: replacement, decision: "revise" });
     assert.deepEqual(f.episode.get("ep").draft.director!.workflow.finalCutpointReviews, [{ left, right: replacement, decision: "revise" }]);
 });
+
+test("formal MCP prompt save rejects verified wearer/picture conflicts atomically and stores corrected editable prose", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; });
+    save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1"], "prepare-ref-guard");
+    const { nodeId, segmentId } = prepared.draft.clipGroups.find(g => g.id === "seg1")!;
+    const ref = (id: string, label: string, role: string, subjectId: string, usage = "reference") => ({
+        id, assetId: id, enabled: true, label, role, subjectId, usage, mediaType: "image", storageKey: "image:" + id,
+    });
+    const refs = [ref("sc", "澜河河底", "scene", "ENV"), ref("kf", "首帧", "keyframe", "ANCHOR", "first_frame"), ref("mu", "慕璃", "character_identity", "MU")];
+    const prompt = directPromptForMerge("<Subject 2> enters <Subject 1> from <Picture 2>.").replace("<Subject 1> 夜雨长街。", "<Subject 1> is the submerged riverbed from <Picture 1>.\n<Subject 2> is 慕璃 from <Picture 3>.");
+    const bad = prompt.replace("慕璃 from <Picture 3>", "慕璃 from <Picture 2>");
+    f.db.applyCanvasProjectOperations(projectId, undefined, [{ type: "update_h3_segment", nodeId: nodeId!, segmentId: segmentId!,
+        patch: { taskMode: "ref2va", referenceBindings: refs, referenceOrder: refs.map(r => r.id), prompt: bad } }], { runtimeWrite: true });
+    const before = f.db.getCanvasProject(projectId)!, revision = f.episode.get("ep").revision;
+    const op = { type: "set_director_clip_prompt", nodeId, segmentId, confirmed: true, allowDirectClipEdit: true, reason: "核对画布主体及首帧后提交本段正式提示词" };
+    await assert.rejects(async () => f.episode.edit("ep", { operationId: "bad-ref-write", ops: [{ ...op, prompt: bad }] }), (e: any) => {
+        assert.equal(e.diagnostics?.[0]?.code, "prompt_subject_reference_conflict", e.message);
+        assert.deepEqual(e.diagnostics[0].suggestedAction.input, { projectId, nodeId, segmentId }); return true;
+    });
+    assert.deepEqual(f.db.getCanvasProject(projectId), before);
+    assert.equal(f.episode.get("ep").revision, revision);
+    assert.ok(f.episode.diagnoseBindings("ep", "seg1").integrity.issues.some(i => i.code === "prompt_subject_reference_conflict" && i.nodeId === nodeId));
+    await f.episode.edit("ep", { operationId: "good-ref-write", ops: [{ ...op, replacements: [{ oldText: "慕璃 from <Picture 2>", newText: "慕璃 from <Picture 3>" }] }] });
+    const actual = (f.db.getCanvasProject(projectId)!.nodes as any[]).find(n => n.id === nodeId).metadata.segments.find((s: any) => s.id === segmentId);
+    assert.equal(actual.prompt, prompt);
+    assert.ok(!f.episode.diagnoseBindings("ep", "seg1").integrity.issues.some(i => i.code === "prompt_subject_reference_conflict"));
+});

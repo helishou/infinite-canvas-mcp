@@ -54,7 +54,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
-import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
+import { authoredReferenceIssues, compileReferenceSubmission, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
 import { captureCanvasClipVideos, captureCanvasClipSummary, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
@@ -1464,15 +1464,14 @@ export class EpisodeProductionService {
      *  3. 同一段 Clip 里同一张图不占两个 Picture 槽位（`DUPLICATE_REFERENCE_MEDIA`）。
      * 只读：不改任何数据，仅报告。
      */
-    bindingIntegrityIssues(draft: DirectorProduction | undefined, nodes: Array<Record<string, any>>) {
-        const issues: Array<{ code: string; severity: "error" | "warning"; message: string; subjectId?: string; bindingIds?: string[]; segmentId?: string; nodeId?: string; assetId?: string }> = [];
-        if (!draft) return issues;
+    bindingIntegrityIssues(draft: DirectorProduction | undefined, nodes: Array<Record<string, any>>, project: Record<string, unknown> = { nodes }, onlySegmentId?: string) {
+        const issues: Array<{ code: string; severity: "error" | "warning"; message: string; subjectId?: string; bindingIds?: string[]; segmentId?: string; targetId?: string; nodeId?: string; assetId?: string; subjectMap?: ReferenceCompilation["subjectMap"]; path?: string }> = [];
         const imageKeysOf = (node: Record<string, any>) => new Set(resolveCanvasImageReferenceNode(node).map(item => String(item.storageKey || "")).filter(Boolean));
         // 1) 共享资产被复制成本地节点：带 sharedAssetReference 的节点才是合法载体。
-        const carriers = nodes.filter(node => Object.keys(record(record(node.metadata).sharedAssetReference)).length)
+        const carriers = (onlySegmentId ? [] : nodes).filter(node => Object.keys(record(record(node.metadata).sharedAssetReference)).length)
             .map(node => ({ nodeId: String(node.id || ""), assetId: String(record(record(node.metadata).sharedAssetReference).assetId || ""), keys: imageKeysOf(node) }))
             .filter(carrier => carrier.keys.size);
-        for (const node of nodes) {
+        for (const node of carriers.length ? nodes : []) {
             const metadata = record(node.metadata);
             if (metadata.sharedAssetReference || metadata.sharedAssetOrigin) continue;
             // 共享资产可能就是从本集画布生成出去的：那个 config 节点/产物节点持有同一张图是正常的。
@@ -1486,7 +1485,7 @@ export class EpisodeProductionService {
             }
         }
         // 2) 同一 Subject 两条绑定解析到同一张图且用途重叠。
-        const subjects = (Array.isArray(draft.source.subject_registry) ? draft.source.subject_registry : []).map(record);
+        const subjects = (!onlySegmentId && Array.isArray(draft?.source.subject_registry) ? draft.source.subject_registry : []).map(record);
         const nodesById = new Map(nodes.map(node => [String(node.id || ""), node]));
         for (const subject of subjects) {
             const subjectId = String(subject.id || "");
@@ -1498,7 +1497,7 @@ export class EpisodeProductionService {
                 const direct = String(binding.storageKey || "");
                 if (direct) keys.add(direct);
                 const assetId = String(binding.assetId || "");
-                const assetKey = String(draft.assets?.[assetId]?.storageKey || "");
+                const assetKey = String(draft?.assets?.[assetId]?.storageKey || "");
                 if (assetKey) keys.add(assetKey);
                 const sourceNodeId = String(record(binding.sourceNode).nodeId || "");
                 const sourceNode = sourceNodeId ? nodesById.get(sourceNodeId) : undefined;
@@ -1514,11 +1513,23 @@ export class EpisodeProductionService {
                 }
             }
         }
-        // 3) 同一段 Clip 里同一张图占了两个 Picture 槽位。
+        // 3) Inspect saved, active Clips. Prompt authoring evidence is resolved from
+        // the full project, including source nodes and the reference catalog.
+        let matched = false;
         for (const node of nodes) {
+            if (record(node.metadata).productionArchiveLabel) continue;
             const segments = Array.isArray(record(node.metadata).segments) ? record(node.metadata).segments as Array<Record<string, any>> : [];
             for (const segment of segments) {
                 const segmentId = String(segment.id || "");
+                const targetId = String(record(segment.productionClipProjection).targetId || "");
+                if (onlySegmentId && segmentId !== onlySegmentId && targetId !== onlySegmentId) continue;
+                matched = true;
+                if (typeof segment.prompt === "string" && segment.prompt.trim() && String(segment.taskMode || segment.mode || "").toLowerCase() !== "t2v") {
+                    const compiled = compileReferenceSubmission(project, segment, { strictAuthoredReferences: true });
+                    for (const issue of authoredReferenceIssues(compiled)) {
+                        issues.push({ ...issue, nodeId: String(node.id || ""), segmentId, ...(targetId ? { targetId } : {}), subjectMap: compiled.subjectMap });
+                    }
+                }
                 const claimed = new Map<string, { bindingIds: string[]; subjectIds: Set<string> }>();
                 for (const binding of (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(record)) {
                     if (binding.enabled === false || String(binding.mediaType || "image") !== "image") continue;
@@ -1537,18 +1548,19 @@ export class EpisodeProductionService {
                 }
             }
         }
+        if (onlySegmentId && !matched) throw Object.assign(new Error(`未找到指定的活动 Clip：${onlySegmentId}`), { code: "H3_CLIP_NOT_FOUND" });
         return issues;
     }
 
-    diagnoseBindings(id: string) {
+    diagnoseBindings(id: string, onlySegmentId?: string) {
         const current = this.get(id), draft = current.draft.director, published = current.published?.director;
         const canvasId = this.episodeInfo(id).canvasId;
-        const rawNodes = canvasId ? this.db.getCanvasProject(canvasId)?.nodes : undefined;
-        const nodes = (Array.isArray(rawNodes) ? rawNodes : []) as Array<Record<string, any>>;
+        const project = canvasId ? this.db.getCanvasProject(canvasId) : undefined;
+        const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Array<Record<string, any>>;
         const plans = Array.isArray(draft?.source.asset_plan) ? draft.source.asset_plan as Array<Record<string, any>> : [];
-        const assetIds = [...new Set([...plans.map(p => String(p.id || p.asset_id)), ...Object.keys(draft?.assets || {}), ...Object.keys(published?.assets || {})])];
-        const integrity = this.bindingIntegrityIssues(draft, nodes);
-        return { revision: current.revision, publishedVersion: current.publishedVersion, canvasId, sourceHash: draft?.sourceHash, currentWork: draft?.workflow.currentWork,
+        const assetIds = onlySegmentId ? [] : [...new Set([...plans.map(p => String(p.id || p.asset_id)), ...Object.keys(draft?.assets || {}), ...Object.keys(published?.assets || {})])];
+        const integrity = this.bindingIntegrityIssues(draft, nodes, project || { nodes }, onlySegmentId);
+        return { revision: current.revision, publishedVersion: current.publishedVersion, canvasId, sourceHash: draft?.sourceHash, currentWork: draft?.workflow.currentWork, ...(onlySegmentId ? { segmentId: onlySegmentId } : {}),
             integrity: { issues: integrity, errorCount: integrity.filter(item => item.severity === "error").length, warningCount: integrity.filter(item => item.severity === "warning").length },
             assets: assetIds.map(assetId => {
                 const plan = plans.find(p => (p.id || p.asset_id) === assetId), active = draft?.assets[assetId], old = published?.assets[assetId];
@@ -1565,6 +1577,25 @@ export class EpisodeProductionService {
                 return { assetId, sourceVersion: plan?.version, sourceStatus: plan?.status, draftBinding: active, publishedBinding: old, nodeTitle: node?.title, activeStorageKeys: activeMedia, actualSha256: actualHash, issues,
                     consumers: draft?.artifacts.filter(a => a.references.some(r => r.nodeId === active?.nodeId || r.nodeId === old?.nodeId)).map(a => ({ targetId: a.targetId, references: a.references.filter(r => r.nodeId === active?.nodeId || r.nodeId === old?.nodeId) })) || [] };
             }) };
+    }
+
+    diagnoseDramaBindings(dramaId: string, onlySegmentId?: string) {
+        if (!this.db.isDramaProject(dramaId)) throw Object.assign(new Error("剧目不存在"), { code: "DRAMA_NOT_FOUND" });
+        const episodes = this.db.listDramaEpisodes(dramaId);
+        const reports = episodes.flatMap(episode => {
+            try { return [{ episodeId: episode.id, report: this.diagnoseBindings(episode.id, onlySegmentId) }]; }
+            catch (error) {
+                if (onlySegmentId && (error as { code?: string }).code === "H3_CLIP_NOT_FOUND") return [];
+                throw error;
+            }
+        });
+        if (onlySegmentId && !reports.length) throw Object.assign(new Error(`本剧目未找到活动 Clip：${onlySegmentId}`), { code: "H3_CLIP_NOT_FOUND" });
+        // A logical Clip or asset ID may repeat across episodes. Preserve its exact
+        // episode/canvas so the next read and the repair always address the right owner.
+        const issues = reports.flatMap(({ episodeId, report }) => report.integrity.issues.map(issue => ({ ...issue, episodeId, canvasId: report.canvasId })));
+        const assets = reports.flatMap(({ episodeId, report }) => report.assets.map(asset => ({ ...asset, episodeId, canvasId: report.canvasId })));
+        return { dramaId, episodeCount: episodes.length, ...(onlySegmentId ? { segmentId: onlySegmentId } : {}), assets,
+            integrity: { issues, errorCount: issues.filter(issue => issue.severity === "error").length, warningCount: issues.filter(issue => issue.severity === "warning").length } };
     }
 
     validateExecution(episodeId: string, version: number, targetIds?: string[]): void {
@@ -3464,7 +3495,10 @@ export class EpisodeProductionService {
                 : `第 ${index} 个操作（${type}）失败：${error instanceof Error ? error.message : String(error)}`;
         const sourceCode = (error as { code?: unknown } | undefined)?.code;
         const suggestedAction = (error as { suggestedAction?: unknown } | undefined)?.suggestedAction;
-        return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
+        const referenceRecovery = (sourceCode === "prompt_subject_reference_conflict" || sourceCode === "shot_outfit_directive_conflict")
+            && suggestedAction && typeof suggestedAction === "object" ? record(suggestedAction) : null;
+        return { ...(referenceRecovery ? { nextAction: { action: "correct_source" as const, tool: String(referenceRecovery.tool), input: record(referenceRecovery.input), message: String(referenceRecovery.message) } } : {}),
+            message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
     }
 
     // Only a delayed ledger edit needs a previous snapshot. The receipt proves

@@ -4,7 +4,7 @@ import { H3_PARAM_KEYS } from "./runtime-params.js";
 import type { AgentCanvasNode, McpToolHandler, PluginMcpContext, PluginMcpModule, PluginMcpToolWire } from "../../server/plugin-mcp.js";
 import { H3_PLUGIN_VERSION } from "./version.js";
 import { normalizeH3GenerationSettings, normalizePlannedSegment, validateVideoPlan, type H3PlannedSegment } from "./video-plan.js";
-import { REFERENCE_ROLES, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
+import { REFERENCE_ROLES, authoredPromptForWrite, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
 import { validateH3CharacterGroups } from "../../canvas/character-reference-contract.js";
 import { buildCharacterGroupFromExistingNode, buildLookReplacementRefs } from "./character-groups.js";
 import { mergeStoryboardInput, writeStoryboardPrompt } from "./storyboard-write.js";
@@ -65,7 +65,12 @@ function expectedFieldsForSegment(segment: H3Segment) {
 
 function assertH3ClipPatch(project: Record<string, unknown>, target: H3Segment, patch: H3Segment, compileAll = false) {
     if (Object.hasOwn(patch, "h3CharacterGroups") || Object.hasOwn(patch, "characterGroups")) throw new Error("角色组必须通过 h3_bind_existing_character_groups 写入");
-    if (compileAll || Object.hasOwn(patch, "referenceBindings")) assertReferenceCompilation(compileReferenceSubmission(project, { ...target, ...patch }));
+    if (compileAll || Object.hasOwn(patch, "referenceBindings")) {
+        const writesPrompt = typeof patch.prompt === "string";
+        const compiled = compileReferenceSubmission(project, { ...target, ...patch }, { strictAuthoredReferences: writesPrompt });
+        if (writesPrompt) patch.prompt = authoredPromptForWrite(compiled);
+        assertReferenceCompilation(compiled);
+    }
 }
 
 /** Prepare every target first; the caller persists the operation array exactly once. */
@@ -614,6 +619,7 @@ function buildH3ClipSnapshot(segment: H3Segment, compilation: ReturnType<typeof 
         referenceCount: compilation.references.length,
         ...(compilation.labelMapHash ? { labelMapHash: compilation.labelMapHash } : {}),
         characterGroups: groups,
+        subjectMap: compilation.subjectMap,
         issues: compilation.issues,
     };
 }
@@ -632,12 +638,12 @@ function h3NodeHasSegment(node: AgentCanvasNode | undefined, segmentId: string):
     return Boolean(node) && segmentsOf(node as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId));
 }
 
-async function readH3Clip(context: PluginMcpContext, input: Record<string, unknown>, signal?: AbortSignal, compile = true, projectSnapshot?: Record<string, unknown>) {
+async function readH3Clip(context: PluginMcpContext, input: Record<string, unknown>, signal?: AbortSignal, compile = true, projectSnapshot?: Record<string, unknown>, needsDependencies = compile) {
     const projectId = String(input.projectId || "");
     const segmentId = String(input.segmentId || "");
     const readStarted = Date.now();
     const scopedRead = (targetNodeId: string) => context.getCanvasH3Context
-        ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, compile ? undefined : { savedOnly: true })
+        ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, needsDependencies ? undefined : { savedOnly: true })
         : context.getCanvasProject(projectId);
     let nodeId = String(input.nodeId || "");
     let project: Record<string, unknown> | null = projectSnapshot ?? (nodeId ? await scopedRead(nodeId) : null);
@@ -670,12 +676,12 @@ async function readH3Clip(context: PluginMcpContext, input: Record<string, unkno
     const revision = Number(project.revision || 0);
     if (input.ifRevision !== undefined && Number(input.ifRevision) === revision
         && !(Array.isArray(input.include) && input.include.includes("result"))) {
-        return { projectId, nodeId, segmentId, segment, revision, unchanged: true, timings: { projectReadMs }, snapshot: undefined };
+        return { project, projectId, nodeId, segmentId, segment, revision, unchanged: true, timings: { projectReadMs }, snapshot: undefined };
     }
-    if (!compile) return { projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs }, snapshot: undefined };
+    if (!compile) return { project, projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs }, snapshot: undefined };
     const compileStarted = Date.now();
     const compilation = compileReferenceSubmission(project, segment);
-    return { projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs, compileMs: Date.now() - compileStarted }, snapshot: buildH3ClipSnapshot(segment, compilation) };
+    return { project, projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs, compileMs: Date.now() - compileStarted }, snapshot: buildH3ClipSnapshot(segment, compilation) };
 }
 
 function runtimeValuesOf(segment: H3Segment) {
@@ -1363,7 +1369,9 @@ export const pluginMcp: PluginMcpModule = {
                 }
                 if (Object.hasOwn(preparedPatch, "duration") && (typeof preparedPatch.duration !== "number" || !Number.isFinite(preparedPatch.duration) || preparedPatch.duration <= 0)) throw Object.assign(new Error("patch.duration 必须为正数"), { code: "INVALID_INPUT" });
                 if (Object.hasOwn(preparedPatch, "prompt") && typeof preparedPatch.prompt !== "string") throw Object.assign(new Error("patch.prompt 必须为字符串"), { code: "INVALID_INPUT" });
-                const compilation = compileReferenceSubmission(project, candidate);
+                const writesPrompt = typeof preparedPatch.prompt === "string";
+                const compilation = compileReferenceSubmission(project, candidate, { strictAuthoredReferences: writesPrompt });
+                if (writesPrompt) candidate.prompt = preparedPatch.prompt = authoredPromptForWrite(compilation);
                 assertReferenceCompilation(compilation);
                 if (input.dryRun === true) return { ok: true, applied: false, projectId, nodeId, segmentId, revision: expectedRevision, snapshot: buildH3ClipSnapshot(candidate, compilation, { ...(source?.id ? { sourceSegmentId: String(source.id) } : {}), changedSettings: diffH3Settings(inherited, candidate) }) };
                 const operations: Record<string, unknown>[] = [{
@@ -1543,7 +1551,7 @@ export const pluginMcp: PluginMcpModule = {
                         timings,
                         ...projected,
                         ...(include.has("prompt") && snapshot ? { prompt: snapshot.prompt } : {}),
-                        ...(include.has("references") && snapshot ? { references: snapshot.references, characterGroups: snapshot.characterGroups } : {}),
+                        ...(include.has("references") && snapshot ? { references: snapshot.references, subjectMap: snapshot.subjectMap, characterGroups: snapshot.characterGroups } : {}),
                         ...(include.has("runtime") && !unchanged ? { runtime } : {}),
                         ...(result ? { result } : {}),
                     };
@@ -1619,7 +1627,7 @@ export const pluginMcp: PluginMcpModule = {
             },
             h3_get_clip_references: async (input) => {
                 const { projectId, nodeId, segmentId, revision, timings, snapshot } = await readH3Clip(context, input);
-                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, bindings: snapshot!.bindings, bindingCount: snapshot!.bindingCount, enabledCount: snapshot!.enabledCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, issues: snapshot!.issues, timings };
+                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, bindings: snapshot!.bindings, bindingCount: snapshot!.bindingCount, enabledCount: snapshot!.enabledCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, subjectMap: snapshot!.subjectMap, issues: snapshot!.issues, timings };
             },
             h3_get_clip_runtime: async (input) => {
                 const { projectId, nodeId, segmentId, segment, revision, timings } = await readH3Clip(context, input, undefined, false);
@@ -1740,7 +1748,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (!["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"].includes(field)) throw Object.assign(new Error(`field 只支持标量文本字段，当前:${field}`), { code: "INVALID_INPUT" });
                 const replacements = Array.isArray(input.replacements) ? input.replacements : [];
                 if (!replacements.length) throw Object.assign(new Error("replacements 必须为非空数组"), { code: "INVALID_INPUT" });
-                const read = await readH3Clip(context, input, request?.signal, false);
+                const read = await readH3Clip(context, input, request?.signal, false, undefined, field === "prompt");
                 const segment = read.segment, revision = read.revision;
                 const nodeId = String(read.nodeId || input.nodeId || "");
                 if (input.expectedRevision !== undefined && (!Number.isInteger(Number(input.expectedRevision)) || Number(input.expectedRevision) !== revision)) {
@@ -1786,6 +1794,10 @@ export const pluginMcp: PluginMcpModule = {
                 if (formal) {
                     // 正式 Clip 正文只能经授权回写：以 readH3Clip 读到的 revision 做 CAS 基线，Backend 侧再校验归属。
                     patch.promptCustom = true;
+                }
+                if (field === "prompt") {
+                    nextText = authoredPromptForWrite(compileReferenceSubmission(read.project, { ...segment, prompt: nextText }, { strictAuthoredReferences: true }), { projectId, nodeId, segmentId });
+                    patch.prompt = nextText;
                 }
                 const operations = [{ type: "update_h3_segment", nodeId, segmentId, patch, expectedFields: { [field]: String(segment[field]) } }];
                 const result = await context.backend.applyCanvasOperations(projectId, operations, revision, operationId, true, identity, request?.signal);

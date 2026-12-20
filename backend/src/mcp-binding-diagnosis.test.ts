@@ -27,7 +27,7 @@ test("HTTP MCP can recover every binding issue once at pageSize 1 even when inte
     db.createCanvasProject({ id: "canvas", title: "Canvas", nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }], connections: [] });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Sample", synopsis: "场景：房间。", fullPlot: "一人走入房间。", canvasId: "canvas" });
     const service = new EpisodeProductionService(db, undefined, root, false, () => {});
-    await service.edit("ep", { operationId: "seed", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    await service.edit("ep", { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_settings", patch: { backgroundMusicEnabled: false } }] });
     const app = express(); app.use(express.json());
     app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
     app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
@@ -102,4 +102,50 @@ test("one asset with oversized nested consumer references stays losslessly reada
     const page = JSON.parse(parts.join(""));
     assert.deepEqual(page.assets, [asset]);
     assert.equal(page.integrity.totalIssues, 0); assert.equal(page.nextRead, null);
+});
+
+test("HTTP MCP diagnoses an exact Clip or every episode of one drama without rewriting saved prompts", async t => {
+    const root = mkdtempSync(join(tmpdir(), "binding-scope-"));
+    const db = new BackendDatabase(":memory:");
+    t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+    for (const drama of ["series", "other"]) db.upsertCanvasFolder({ id: drama, name: drama, isDrama: true, createdAt: "2026-01-01" });
+    const ref = (id: string, label: string, role: string) => ({ id, label, assetId: id, subjectId: id, usage: "reference", role, mediaType: "image", storageKey: "image:" + id, enabled: true });
+    const saved = "subject_definitions:\n<Subject 1> is 慕璃 from <Picture 1>.\nsummary:\n<Subject 1> enters the riverbed.";
+    for (const [ep, drama, idx] of [["ep1", "series", 1], ["ep2", "series", 2], ["foreign", "other", 1]] as const) {
+        db.createCanvasProject({ id: ep + "-canvas", title: ep, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: [
+            { id: "clip", prompt: saved, taskMode: "ref2va", productionClipProjection: { targetId: "SEG" }, referenceOrder: ["river", "mu"], referenceBindings: [ref("river", "澜河河底", "scene"), ref("mu", "慕璃", "character_identity")] },
+        ] } }], connections: [] });
+        db.upsertDramaEpisode({ id: ep, dramaId: drama, episodeNumber: idx, title: ep, synopsis: "fixture", canvasId: ep + "-canvas" });
+    }
+    const service = new EpisodeProductionService(db, undefined, root, false, () => {});
+    const app = express(); app.use(express.json());
+    app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.status(201).json({ ok: true }));
+    registerDramaProductionRoutes(app, service);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    const url = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+    const routes = registerBackendMcpHttpRoutes(app, { url, token: "fixture", port: 1, origins: [] });
+    const client = new Client({ name: "reference-authoring", version: "1" });
+    t.after(async () => { await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
+    const before = ["ep1","ep2","foreign"].map(ep => db.getCanvasProject(ep+"-canvas"));
+    const read = async (args: Record<string, unknown>) => {
+        const response = await client.callTool({ name: "production_diagnose_bindings", arguments: args });
+        assert.notEqual(response.isError, true, JSON.stringify(response.content));
+        return JSON.parse((response.content as Array<{text: string}>)[0].text).bindings;
+    };
+    const all: any[] = [];
+    let args: any = { kind: "drama", id: "series", pageSize: 1 };
+    while (args) {
+        const row = await read(args); assert.equal(row.episodeCount, 2);
+        all.push(...row.integrity.issues); args = row.nextRead?.input;
+    }
+    assert.deepEqual([...new Set(all.map(issue => issue.episodeId))], ["ep1", "ep2"]);
+    assert.ok(all.every(issue => issue.code === "prompt_subject_reference_conflict" && issue.targetId === "SEG" && issue.nodeId === "h3"));
+    const one = await read({ kind: "episode", id: "ep2", segmentId: "SEG" });
+    assert.equal(one.segmentId, "SEG"); assert.deepEqual(one.assets, []);
+    assert.deepEqual(one.integrity.issues[0].subjectMap.map((r: any) => [r.id, r.ordinal, r.pictures]), [["river", 1, [1]], ["mu", 2, [2]]]);
+    const missing = await client.callTool({ name: "production_diagnose_bindings", arguments: { kind: "episode", id: "ep1", segmentId: "unknown" } });
+    assert.equal(missing.isError, true);
+    assert.deepEqual(["ep1","ep2","foreign"].map(ep => db.getCanvasProject(ep+"-canvas")), before);
 });

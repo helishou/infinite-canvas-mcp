@@ -1,4 +1,4 @@
-import { compileReferenceSubmission, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
+import { authoredPromptForWrite, compileReferenceSubmission, noDialogue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
 import { segmentExecutionIndex } from "../segment-execution.js";
@@ -24,22 +24,23 @@ export function ensurePictureTagsForBindings(prompt: string, references: Compile
     const images = references.filter(reference => reference.mediaType === "image")
         .sort((a, b) => a.ordinal - b.ordinal);
     if (!images.length) return text;
-    const missing = images.filter(reference => !new RegExp(`<Picture\\s+${reference.ordinal}\\s*>`, "i").test(text));
+    const outsideDialogue = noDialogue(text);
+    const missing = images.filter(reference => !new RegExp(`<Picture\\s+${reference.ordinal}\\s*>`, "i").test(outsideDialogue));
     if (!missing.length) return text;
     const legend = missing.map(reference => `<Picture ${reference.ordinal}> ${String(reference.label || "").replace(/^\s*<Picture\s+\d+>\s*/, "").trim() || "参考图"}`).join("；");
     const header = `参考图对应：${legend}。`;
     return text.trim() ? `${header}\n${text}` : header;
 }
 
-export function withPictureTagsForSegment(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string): string {
+export function withPictureTagsForSegment(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string, nodeId?: string): string {
     const taskMode = String(segment.taskMode || segment.mode || "").toLowerCase();
     if (taskMode === "t2v") return prompt;
-    try {
-        const compiled = compileReferenceSubmission(project, { ...segment, prompt });
-        return ensurePictureTagsForBindings(prompt, compiled.references);
-    } catch {
-        return prompt;
-    }
+    const compiled = compileReferenceSubmission(project, { ...segment, prompt }, { strictAuthoredReferences: true });
+    const authored = authoredPromptForWrite(compiled, nodeId ? { projectId: String(project.id), nodeId, segmentId: String(segment.id) } : undefined);
+    // Prepend only references genuinely missing from the accepted editable text.
+    // Never append an old slot legend to an unresolved/mismatched definition, or
+    // persist the runtime compiler's generated costume and storyboard prose.
+    return ensurePictureTagsForBindings(authored, compiled.references);
 }
 
 type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory">;
@@ -158,7 +159,7 @@ function planClipPromptWrite(
     }
     // 已绑定参考图但手写正文无对应 <Picture N> 标签时，在权威写入边界按编译序补齐标签，
     // 使正式提交提示词真实包含标签且与绑定顺序一致；已含标签则原样（重复写入幂等）。
-    resolvedPrompt = withPictureTagsForSegment(project as Record<string, unknown>, segment as Record<string, unknown>, resolvedPrompt);
+    resolvedPrompt = withPictureTagsForSegment(project as Record<string, unknown>, { ...segment, productionClipProjection: { ...record(segment.productionClipProjection), targetId } }, resolvedPrompt, nodeId);
     // 六段完整性闸（写回点，与直写 ops 同判据 validateH3SixSectionPrompt）：
     // 本路径是正式 Clip 人工回写（写入方非编译应用——编译应用走 clip-inputs 投影，不经此点），
     // resolvedPrompt（含 replacements 原子补丁的结果）必须六段完整；失败拒写并透传 code，

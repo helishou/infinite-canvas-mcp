@@ -10,7 +10,7 @@ import { z } from "zod";
 export type H3ExecutionPreview = {
     ready: boolean; readyTargets?: Array<{ nodeId: string; segmentId: string }>; blockedTargets?: Array<{ nodeId: string; segmentId: string; code: string; message: string }>; warnings?: Array<{ code: string; message: string }>; revision: number; planHash: string;
     clips: Array<{ nodeId: string; segmentId: string; savedRuntime: Record<string, unknown>; effectiveRuntime: Record<string, unknown>; parameterSources: Record<string, string>; policy: string;
-        expectedDimensions: { firstPass: { width: number; height: number } | null; final: { width: number; height: number } | null }; promptHash: string; referenceMap: Array<Record<string, unknown>> }>;
+        expectedDimensions: { firstPass: { width: number; height: number } | null; final: { width: number; height: number } | null }; promptHash: string; subjectMap?: Array<{ id: string; name: string; ordinal: number; pictures: number[]; aliases: string[] }>; referenceMap: Array<Record<string, unknown>> }>;
     diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }>;
 };
 

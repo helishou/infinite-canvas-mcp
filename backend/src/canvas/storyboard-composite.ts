@@ -5,7 +5,7 @@ import { mediaStorageKey } from "./h3-run-input.js";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { inferReferenceMediaType, referenceBindingsOf, type ReferenceBinding } from "@basketikun/canvas-agent/reference-contract";
+import { inferReferenceMediaType, mapH3PromptOutsideDialogue, referenceBindingsOf, type ReferenceBinding } from "@basketikun/canvas-agent/reference-contract";
 
 export type StoryboardCompositePanel = { bindingId: string; index: number; row: number; column: number; shotNumbers: number[] };
 export type StoryboardCompositePlan = { representativeBindingId: string; sourceBindingIds: string[]; panels: StoryboardCompositePanel[]; rows: number; columns: number; fingerprint: string; bindings: ReferenceBinding[]; mappedPrompt: string };
@@ -139,6 +139,6 @@ export function remapCompositePrompt(prompt: string, plan: Pick<StoryboardCompos
         const ordinal = finalOrdinalById.get(id);
         if (ordinal) pictureOrdinals.set(reference.ordinal, ordinal);
     }
-    const next = prompt.replace(/<Picture\s+(\d+)>(?![\d])/giu, (marker, ordinal: string) => `<Picture ${pictureOrdinals.get(Number(ordinal)) || Number(ordinal)}>`);
+    const next = mapH3PromptOutsideDialogue(prompt, part => part.replace(/<Picture\s+(\d+)>(?![\d])/giu, (marker, ordinal: string) => `<Picture ${pictureOrdinals.get(Number(ordinal)) || Number(ordinal)}>`));
     return next;
 }

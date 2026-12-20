@@ -568,3 +568,82 @@ test("missing selected group media remains blocked instead of quietly switching 
     assert.throws(() => assertReferenceCompilation(result), /image:a.*h3CharacterGroups/);
     assert.ok(!result.references.some(ref => ref.storageKey === "image:other-copy"));
 });
+
+const formalSlot = (id: string, label: string, role: string, subjectId?: string, usage = "reference") => ({
+    id, assetId: id, label, role, subjectId, usage, mediaType: "image", enabled: true,
+    storageKey: `image:${id}`,
+});
+const riverSlots = [
+    formalSlot("sc", "<Picture 3> 澜河河底", "scene", "scene-river"),
+    formalSlot("kf", "跨骑首帧", "keyframe", "not-a-subject", "first_frame"),
+    formalSlot("lu", "陆沉", "character_identity", "char-lu"),
+    formalSlot("mu", "<Picture 2> 慕璃", "character_identity", "char-mu"),
+];
+const riverPrompt = [
+    "subject_definitions:",
+    "<Subject 1> is 陆沉, represented by <Picture 3>.",
+    "<Subject 2> is 慕璃, represented by <Picture 4>.",
+    "<Subject 3> is the submerged riverbed.",
+    "summary:",
+    "<Subject 1> turns toward <Subject 2> within <Subject 3>; start from <Picture 2>.",
+].join("\n");
+const riverSegment = (prompt = riverPrompt) => ({
+    prompt, taskMode: "ref2va", referenceBindings: riverSlots, referenceOrder: riverSlots.map(ref => ref.id),
+    productionClipProjection: { targetId: "SEG-1" },
+});
+
+test("formal Clip canonicalizes body and definition together, separately from first-frame Picture slot", () => {
+    const segment = riverSegment();
+    const result = compileReferenceSubmission({}, segment);
+    assert.deepEqual(result.subjectMap.map(row => [row.id, row.ordinal, row.pictures]), [
+        ["scene-river", 1, [1]], ["char-lu", 2, [3]], ["char-mu", 3, [4]],
+    ]);
+    assert.equal(result.references[0].label, "<Picture 1> 澜河河底");
+    assert.equal(result.references[3].label, "<Picture 4> 慕璃");
+    assert.equal(result.semanticPrompt, riverPrompt);
+    assert.match(result.compiledPrompt, /<Subject 1> is the submerged riverbed \(<Picture 1>\)/);
+    assert.match(result.compiledPrompt, /<Subject 2> turns toward <Subject 3> within <Subject 1>; start from <Picture 2>/);
+    assert.doesNotThrow(() => assertReferenceCompilation(result));
+    const strict = compileReferenceSubmission({}, segment, { strictAuthoredReferences: true });
+    assert.ok(strict.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("陆沉")));
+});
+
+test("formal role declarations repair rotated Picture numbers despite stale labels and unchanged raw order", () => {
+    const authored = [
+        "subject_definitions:",
+        "<Subject 1> is 慕璃 represented by <Picture 1>.",
+        "<Subject 2> is 陆沉 represented by <Picture 2>.",
+        "<Subject 3> is 澜河河底 represented by <Picture 3>.",
+        "summary:",
+        "Follow <Subject 1> (<Picture 1>), then <Subject 2> (<Picture 2>) by <Picture 3>.",
+    ].join("\n");
+    const [scene, , lu, mu] = riverSlots;
+    const segment = { ...riverSegment(authored), referenceBindings: [scene, lu, mu], referenceOrder: [scene.id, lu.id, mu.id] };
+    const repaired = compileReferenceSubmission({}, segment);
+    assert.match(repaired.compiledPrompt, /Follow <Subject 3> \(<Picture 3>\), then <Subject 2> \(<Picture 2>\) by <Picture 1>/);
+    assert.deepEqual(repaired.issues.filter(issue => issue.severity === "error"), []);
+    assert.equal(compileReferenceSubmission({}, { ...segment, prompt: repaired.authoredReferencePrompt }).compiledPrompt, repaired.compiledPrompt);
+    const strict = compileReferenceSubmission({}, segment, { strictAuthoredReferences: true });
+    assert.ok(strict.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("慕璃")));
+});
+
+test("formal ambiguous outfit pictures preserve authored prompt and stop before submission", () => {
+    const segment = riverSegment();
+    const alt = formalSlot("mu-alt", "慕璃 · 白衣", "character_turnaround", "char-mu");
+    const result = compileReferenceSubmission({}, { ...segment, prompt: riverPrompt.replace("慕璃, represented by <Picture 4>", "慕璃, represented by <Picture 8>"),
+        referenceBindings: [...riverSlots, alt], referenceOrder: [...segment.referenceOrder, alt.id] });
+    assert.equal(result.authoredReferencePrompt, undefined);
+    assert.equal(result.compiledPrompt, result.semanticPrompt);
+    assert.throws(() => assertReferenceCompilation(result), /慕璃.*Picture 8/);
+});
+
+test("formal writing can use stable IDs; dialogue is never interpreted as an ID or numbering declaration", () => {
+    const prompt = "subject_definitions:\n{{subject:scene-river}} is 澜河河底 in {{picture:sc}}.\n{{subject:char-mu}} is 慕璃 in {{picture:mu}}.\nsummary:\n{{subject:char-mu}} looks down. <d>[Chinese]念出 {{picture:unknown}} 和 <Subject 13></d>";
+    const result = compileReferenceSubmission({}, riverSegment(prompt), { strictAuthoredReferences: true });
+    assert.doesNotThrow(() => assertReferenceCompilation(result));
+    assert.match(result.authoredReferencePrompt || "", /<Subject 3> is 慕璃 in <Picture 4>/);
+    assert.match(result.compiledPrompt, /<d>\[Chinese\]念出 \{\{picture:unknown\}\} 和 <Subject 13><\/d>/);
+    const missing = compileReferenceSubmission({}, riverSegment(prompt.replace("{{picture:mu}}", "{{picture:absent}}")),
+        { strictAuthoredReferences: true });
+    assert.ok(missing.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("absent")));
+});

@@ -23,14 +23,16 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     const editableReferences = original.sceneReferenceAliases ? compileReferenceSubmission(project, source).references : original.references;
     if (!composite) return { compilation: original, composite: null, editableReferences };
     const effectiveSegment = { ...cleaned, taskMode, referenceBindings: composite.bindings };
-    const mappedPrompt = legacyCompositeSlots
-        ? remapCompositePrompt(String(cleaned.prompt || ""), composite, original.references, compileReferenceSubmission(project, effectiveSegment).references)
+    const mappedPrompt = legacyCompositeSlots || original.authoredReferencePrompt !== undefined
+        ? remapCompositePrompt(original.authoredReferencePrompt ?? String(cleaned.prompt || ""), composite, original.references, compileReferenceSubmission(project, effectiveSegment).references)
         : composite.mappedPrompt;
     const prompt = mappedPrompt.includes("A single submitted image is a composite storyboard sheet")
         ? mappedPrompt
         : appendToSection(mappedPrompt, "detailed_description", storyboardCompositeDirective(composite));
     const compilation = compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions);
-    if (stale && !compilation.issues.some(issue => issue.code === stale.code)) compilation.issues.push(stale);
+    for (const issue of original.issues.filter(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_prompt_stale" || issue.code === "shot_outfit_directive_conflict")) {
+        if (!compilation.issues.some(found => found.code === issue.code && found.message === issue.message)) compilation.issues.push(issue);
+    }
     return { compilation, composite, editableReferences: original.references };
 }
 

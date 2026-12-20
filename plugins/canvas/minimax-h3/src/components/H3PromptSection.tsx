@@ -27,6 +27,7 @@ import type { StoryboardPromptReference } from "../services/storyboard-prompt";
 import { createH3Id } from "../services/h3-id";
 import { assembleH3Prompt, readH3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import { formatShotTimestamp, isReferenceNameEcho, normalizeRef2vaSummary, stripDuplicateTransition, validatePromptReferences, validateShotTimeline, validateStoryboardShotDescriptions, visualReferenceTags } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-rules";
+import { compileReferenceSubmission } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { orderStoryboardImageReferences, orderStoryboardReferencesFirst, remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 import type { H3PromptSection, H3PromptSectionValues } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import baseReference from "../storyboard-assets/references/base-en.txt?raw";
@@ -226,9 +227,32 @@ function pictureBindingIdsInDescription(description: string, imageRefs: H3Ref[])
   ].filter((id): id is string => Boolean(id)))];
 }
 
+/** The editable document keeps its authored Picture slots. Server-only sheet/digest projection
+ * is shown separately; never write its compressed Picture numbers back into the draft. */
+function clipEditorMapping(ctx: CanvasNodeContext, segment: H3Segment, referenceCatalog: CanvasReferenceAsset[]) {
+  const compilation = compileReferenceSubmission({ nodes: ctx.getNodes(), referenceCatalog }, segment);
+  const authored = refsForSegment(segment);
+  const refs: H3Ref[] = compilation.references.map(({ id, label, mediaType, sourceNodeId, ...row }) => {
+    // Current group media can have a new derived binding ID. Carry descriptive metadata only
+    // from the same media in that exact slot; the compiler owns ID, order, media, and role.
+    const source = authored.find(ref => ref.type === mediaType && (ref.bindingId === id ||
+      row.groupId && ref.groupId === row.groupId && ref.outfitId === row.outfitId) &&
+      (row.storageKey ? row.storageKey === ref.storageKey : row.url === ref.url));
+    return { ...row, bindingId: id, name: label, type: mediaType, nodeId: sourceNodeId,
+      description: source?.description, analysis: source?.analysis,
+      url: row.storageKey && ctx.mediaUrl ? ctx.mediaUrl(row.storageKey) : row.url || "" };
+  });
+  return { refs, subjectMap: compilation.subjectMap };
+}
+
+function isSubjectFrame(ref: H3Ref) {
+  return ref.usage === "first_frame" || ref.usage === "last_frame" || ref.role === "storyboard" || ref.role === "keyframe";
+}
+
 function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment, fields: { openingDescription: string; summary: string; soundscape: string; music: string }, shots: StoryboardShot[], referenceCatalog: CanvasReferenceAsset[], retentionLevels: Record<string, H3ReferenceRetention> = {}, options: { subjectOverrides?: H3SubjectDefinition[] | null; validateReferences?: boolean } = {}) {
   // Prompt Picture ordinals must use the exact order H3 submits, including storyboard-first ordering.
-  const originalRefs = refsForSubmission(segment).map((ref) => ref.bindingId && retentionLevels[ref.bindingId] ? { ...ref, retentionLevel: retentionLevels[ref.bindingId] } : ref);
+  const { refs: authoredRefs, subjectMap } = clipEditorMapping(ctx, segment, referenceCatalog);
+  const originalRefs = authoredRefs.map((ref) => ref.bindingId && retentionLevels[ref.bindingId] ? { ...ref, retentionLevel: retentionLevels[ref.bindingId] } : ref);
   const composite = storyboardCompositeLayout(segment.storyboardCompositeEnabled === true, shots, originalRefs);
   const compositeSourceIds = new Set(composite?.panels.map((panel) => panel.bindingId) || []);
   const representativeBindingId = composite?.panels[0]?.bindingId;
@@ -250,15 +274,8 @@ function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment,
     role === "storyboard" || role === "blocking" || (role === "keyframe" && Boolean(ref.bindingId && shotReferenceIds.has(ref.bindingId)))
   );
   const subjects = new Map<string, { id: string; name: string; englishName?: string; aliases: Set<string>; shotMarkers: Set<string>; profile: string; outfits: Set<string>; pictures: string[]; role?: string }>();
-  const subjectKeyByName = new Map<string, string>();
-  const canonicalSubjectId = (name: string, subjectId: string) => {
-    const key = name.trim().toLocaleLowerCase();
-    if (!key) return subjectId;
-    const existing = subjectKeyByName.get(key);
-    if (existing) return existing;
-    subjectKeyByName.set(key, subjectId);
-    return subjectId;
-  };
+  const sourceSubjects = new Map(subjectMap.flatMap(subject => subject.pictures.map(picture => [imageReferences[picture - 1]?.bindingId, subject] as const)));
+  const mappedSubject = (id: string) => subjectMap.find(subject => subject.id === id || subject.aliases.includes(id));
   const referenceManifest = refs.map((ref): StoryboardPromptReference => {
     const ordinal = ++counters[ref.type];
     const tag = ref.type === "image" ? `<Picture ${ordinal}>` : ref.type === "video" ? `<Video ${ordinal}>` : `<Audio ${ordinal}>`;
@@ -273,19 +290,24 @@ function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment,
       ? storyboardPictureDescription(ref, referenceCatalog)
       : ref.type === "image" ? ""
       : String(asset?.analysis?.summary || ref.analysis?.summary || sourceGroup?.voice?.description || sourceMetadata.characterVoiceDescription || "").trim();
-    const audioSubjectId = sourceGroup?.subjectId || sourceGroup?.characterNodeId || declaredSubjectId || sourceCharacterId || undefined;
+    const voiceOwner = sourceGroup?.subjectId || sourceGroup?.characterNodeId || declaredSubjectId || sourceCharacterId;
+    const audioSubjectId = voiceOwner ? mappedSubject(voiceOwner)?.id || voiceOwner : undefined;
     const audioSubjectName = sourceGroup?.characterName || String(sourceMetadata.characterName || sourceNode?.title || "");
-    const mappedIds = ref.type === "image" ? [...new Set([declaredSubjectId, ref.groupId, ...(ref.storyboardSubjectIds || [])].filter((id): id is string => Boolean(id)))] : [];
-    const ids = mappedIds.length ? mappedIds : ref.type === "image" && sourceCharacterId ? [sourceCharacterId] : ref.type === "image" && !isPictureAnchor(ref, role) && ref.bindingId ? [ref.bindingId] : [];
-    const subjectIds = new Set<string>();
+    const owner = ref.type === "image" && ref.bindingId ? sourceSubjects.get(ref.bindingId) : undefined;
+    // Frames may mention a subject for blocking/shot appearance; a frame never creates
+    // an identity or provides its wardrobe just because it has a cast list or subjectId.
+    const cast = isPictureAnchor(ref, role) ? [...new Set([declaredSubjectId, ...(ref.storyboardSubjectIds || [])])]
+      .flatMap(id => { const subject = mappedSubject(id); return subject ? [subject.id] : []; }) : [];
+    const ids = owner ? [owner.id] : [];
+    const subjectIds = new Set<string>(cast);
     for (const id of ids) {
       const group = groupFor(id) || Object.values(groups).find((item) => item.subjectId === id || item.characterNodeId === id);
       const characterNode = group?.characterNodeId ? ctx.getNode(group.characterNodeId) : id === sourceCharacterId ? sourceNode : ctx.getNode(id);
       const metadata = (characterNode?.metadata || {}) as Record<string, unknown>;
       const isCharacter = Boolean(group || characterNode?.type === "character" || role === "character_identity" || role === "character_turnaround");
       const roleFallbackName: Record<string, string> = { scene: "Scene", prop: "Prop", style: "Style", palette: "Palette", blocking: "Blocking", storyboard: "Storyboard" };
-      const name = group?.characterName || String(metadata.characterName || characterNode?.title || (isCharacter ? ref.name : roleFallbackName[role] || "Reference"));
-      const subjectId = canonicalSubjectId(name, group?.subjectId || group?.characterNodeId || id);
+      const name = group?.characterName || owner?.name || String(metadata.characterName || characterNode?.title || (isCharacter ? ref.name : roleFallbackName[role] || "Reference"));
+      const subjectId = id;
       const englishName = typeof metadata.characterEnglishName === "string" ? metadata.characterEnglishName.trim() : "";
       // 角色节点描述不自动带入分镜；主体资料只取本次参考，手动实体定义仍由 overrides 保留。
       const profile = role === "storyboard" && isPictureAnchor(ref, role) ? "" : referenceDescription;
@@ -332,7 +354,7 @@ function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment,
   const voiceReferences = referenceManifest.filter((reference) => reference.type === "audio" && reference.role === "character_voice" && reference.subjectId);
   // 服装关闭但声线开启的角色仍必须成为主体，否则人物在下拉名册和实体定义里整体消失。
   for (const reference of voiceReferences) {
-    const subjectId = canonicalSubjectId(reference.subjectName || reference.subjectId!, reference.subjectId!);
+    const subjectId = mappedSubject(reference.subjectId!)?.id || reference.subjectId!;
     if (subjects.has(subjectId)) continue;
     const group = groupFor(reference.subjectId!) || Object.values(groups).find((item) => item.subjectId === reference.subjectId || item.characterNodeId === reference.subjectId);
     const characterNode = group?.characterNodeId ? ctx.getNode(group.characterNodeId) : ctx.getNode(reference.subjectId!);
@@ -349,7 +371,7 @@ function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment,
   const explicitSpeakerId = (subjectId: string) => {
     const subject = subjects.get(subjectId);
     if (!subject) return "";
-    const subjectOrdinal = [...subjects.keys()].indexOf(subjectId) + 1;
+    const subjectOrdinal = mappedSubject(subjectId)?.ordinal || [...subjects.keys()].indexOf(subjectId) + 1;
     const aliases = [`<Subject ${subjectOrdinal}>`, subject.name, subject.englishName || "", ...subject.aliases].filter(Boolean);
     const text = shots.map((shot) => shot.description).join("\n");
     for (const alias of aliases) {
@@ -396,7 +418,23 @@ function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment,
     pictures: subject.pictures,
     role: subject.role,
   })), groups);
-  const subjectManifest = mergeSubjectDefinitions(ruleSubjects, options.subjectOverrides);
+  const overrides = options.subjectOverrides;
+  const anchorOnlyIds = new Set(originalRefs.filter(isSubjectFrame).flatMap(ref =>
+    [ref.bindingId, ref.assetId, ref.subjectId, ref.groupId].filter(Boolean)));
+  // A manually saved list may predate the current order. Keep its editable fields, but
+  // reserve every mapped ordinal, and append nonvisual/author-defined subjects afterwards.
+  const alignedOverrides = overrides?.length ? [
+    ...subjectMap.map(subject => {
+      const saved = overrides.find(item => item.id === subject.id || subject.aliases.includes(item.id));
+      const base = ruleSubjects.find(item => item.id === subject.id);
+      const available = base?.pictures || [];
+      const stillBound = saved?.pictures?.filter(tag => available.includes(tag));
+      const pictures = saved?.pictures?.length === 0 ? [] : stillBound?.length ? stillBound : available;
+      return { ...saved, id: subject.id, name: saved?.name ?? base?.name ?? subject.name, pictures };
+    }),
+    ...overrides.filter(item => !mappedSubject(item.id) && !anchorOnlyIds.has(item.id)),
+  ] : undefined;
+  const subjectManifest = mergeSubjectDefinitions(ruleSubjects, alignedOverrides);
   if (options.validateReferences !== false) validatePromptReferences([fields.summary, fields.openingDescription, ...shots.map((shot) => shot.description), fields.soundscape, fields.music].join("\n"), originalRefs, subjectManifest.length);
   const normalizedShots = shots.map((shot) => ({
     description: normalizeLegacyReferenceTokens(shot.description.trim(), originalRefs),
@@ -601,7 +639,7 @@ function subjectDefinitionEditorReference(ctx: CanvasNodeContext, segment: H3Seg
   const primaryImage = images[primaryIndex] || images[0];
   const fallbackOutfit = group?.outfits.find((outfit) => outfit.enabled) || group?.outfits[0];
   const name = definition.name?.trim() || group?.characterName || node?.title || fallbackRef?.name || definition.id;
-  const previewUrl = typeof primaryImage?.url === "string" ? primaryImage.url : fallbackOutfit?.url || (fallbackRef?.type === "image" ? fallbackRef.url : undefined);
+  const previewUrl = (fallbackRef?.type === "image" && fallbackRef.url) || (typeof primaryImage?.url === "string" ? primaryImage.url : fallbackOutfit?.url);
   const isCharacter = Boolean(group) || node?.type === "character" || definition.role === "character_identity" || definition.role === "character_turnaround";
   const kindLabel = isCharacter ? "人物" : definition.role === "prop" ? "道具" : definition.role === "scene" ? "场景" : "实体";
   // kind: "character" 让说话人名册只收角色；非角色实体用 image/其他 kind，仍可正常解析 <Subject N>。
@@ -616,34 +654,93 @@ function subjectDefinitionEditorReference(ctx: CanvasNodeContext, segment: H3Seg
   };
 }
 
-function characterEditorReference(ctx: CanvasNodeContext, segment: H3Segment | undefined, subjectId: string, subjectOrdinal: number, fallbackRef?: H3Ref): CanvasTextReference {
-  const groups = segment?.h3CharacterGroups || {};
-  const group = groups[subjectId] || Object.values(groups).find((item) => item.characterNodeId === subjectId || item.subjectId === subjectId);
-  const node = ctx.getNode(group?.characterNodeId || subjectId);
-  const metadata = node?.metadata || {};
-  const images = Array.isArray(metadata.characterImages) ? metadata.characterImages as Array<{ url?: unknown }> : [];
-  const primaryIndex = Number(metadata.characterPrimaryIndex || 0);
-  const primaryImage = images[primaryIndex] || images[0];
-  const fallbackOutfit = group?.outfits.find((outfit) => outfit.enabled) || group?.outfits[0];
-  const name = group?.characterName || node?.title || fallbackRef?.name || subjectId;
-  const previewUrl = typeof primaryImage?.url === "string" ? primaryImage.url : fallbackOutfit?.url || (fallbackRef?.type === "image" ? fallbackRef.url : undefined);
-  return {
-    label: `人物 · ${name}`,
-    displayLabel: `人物 · ${name}`,
-    title: `人物节点 · ${name}`,
-    kind: "character",
-    previewUrl,
-    insert: `<Subject ${subjectOrdinal}>`,
-    tokens: [`<Subject ${subjectOrdinal}>`],
-  };
+function editorReferenceOptions(ctx: CanvasNodeContext, segment: H3Segment | undefined,
+  mapping: ReturnType<typeof clipEditorMapping>, mentionItems: MentionItem[], definitions: H3SubjectDefinition[],
+  literals: ReturnType<typeof literalPromptSubjects>) {
+  const refs: CanvasTextReference[] = [];
+  const images = mentionItems.filter(item => item.ref.type === "image");
+  const mapped = new Set(mapping.subjectMap.map(subject => subject.ordinal));
+  for (const subject of mapping.subjectMap) {
+    const source = images.find(item => subject.pictures.includes(item.ordinal))?.ref;
+    const definition = definitions.find(item => item.id === subject.id || subject.aliases.includes(item.id));
+    refs.push(subjectDefinitionEditorReference(ctx, segment, {
+      ...definition, id: subject.id, name: subject.name, role: source?.role ?? definition?.role,
+    }, subject.ordinal, source));
+  }
+  const literalDefinitions = bindLiteralSubjectsToReferences(literals, {
+    referenceName: subject => images.find(item => item.ordinal === subject.pictureOrdinal)?.ref.name,
+  });
+  for (const [index, literal] of literals.entries()) {
+    if (mapped.has(literal.ordinal)) continue;
+    const source = images.find(item => item.ordinal === literal.pictureOrdinal)?.ref;
+    refs.push(subjectDefinitionEditorReference(ctx, segment, literalDefinitions[index], literal.ordinal, source));
+    mapped.add(literal.ordinal);
+  }
+  // Nonvisual user-defined / voice-only subjects have no submitted Picture. Do not
+  // revive stale image-backed records or let a draft definition steal a mapped ordinal.
+  for (const [index, definition] of definitions.entries()) {
+    const ordinal = index + 1;
+    if (mapped.has(ordinal) || definition.pictures?.length || mapping.subjectMap.some(subject => subject.id === definition.id || subject.aliases.includes(definition.id))) continue;
+    refs.push(subjectDefinitionEditorReference(ctx, segment, definition, ordinal));
+  }
+  for (const { ref, ordinal } of mentionItems) {
+    const group = ref.groupId ? segment?.h3CharacterGroups?.[ref.groupId] : undefined;
+    const isOutfit = Boolean(group && ref.outfitId);
+    const label = isOutfit ? `服装 · ${ref.name}` : ref.type === "image" ? `图片${ordinal}` : ref.type === "video" ? `视频${ordinal}` : `音频${ordinal}`;
+    const owner = ref.type === "image" ? mapping.subjectMap.find(subject => subject.pictures.includes(ordinal)) : undefined;
+    const token = `<${ref.type === "image" ? "Picture" : ref.type === "video" ? "Video" : "Audio"} ${ordinal}>`;
+    refs.push({ label, displayLabel: isOutfit ? label : ref.name || label,
+      title: isOutfit ? `${group?.characterName || "角色"} · 服装参考` : ref.name,
+      kind: ref.type, previewUrl: ref.url,
+      insert: owner ? `<Subject ${owner.ordinal}> is the visual content referenced from ${token}` : token,
+      tokens: ref.bindingId ? [token, `{{ref:${ref.bindingId}}}`] : [token] });
+  }
+  return refs;
+}
+
+function H3SubmittedReferences({ ctx, clip, prompt }: { ctx: CanvasNodeContext; clip: H3Segment; prompt: string }) {
+  const [result, setResult] = useState<{ lines?: string[]; error?: string; busy?: boolean }>();
+  const requestId = useRef(0);
+  useEffect(() => { setResult(undefined); return () => { requestId.current++; }; }, [clip, prompt, ctx.projectId, ctx.node.id]);
+  async function inspect() {
+    const request = ++requestId.current;
+    const done = (next: NonNullable<typeof result>) => { if (request === requestId.current) setResult(next); };
+    setResult({ busy: true });
+    try {
+      // Flush the editor explicitly on this read action, just as a real generation would.
+      const document = ctx.textDocument({ nodeId: ctx.node.id, segmentId: clip.id, field: "prompt" });
+      await document.flush();
+      if (document.getSnapshot().blocked) throw new Error("当前提示词尚未同步，无法核对提交编号");
+      await ctx.flush?.();
+      if (request !== requestId.current) return;
+      const preview = await ctx.ai.previewH3Generation({ projectId: ctx.projectId, nodeId: ctx.node.id,
+        segmentId: clip.id, mode: "video", operation: "h3-run", skipCompleted: false });
+      const row = preview.clips.find(item => item.nodeId === ctx.node.id && item.segmentId === clip.id);
+      const error = preview.blockedTargets?.find(item => item.nodeId === ctx.node.id && item.segmentId === clip.id);
+      if (!row || !row.subjectMap || error) throw new Error(error?.message || "当前后端没有返回本段提交编号");
+      const subjects = row.subjectMap;
+      done({ lines: row.referenceMap.map(ref => {
+        const owner = subjects.find(subject => subject.pictures.some(picture => ref.token === `<Picture ${picture}>`));
+        const source = owner ? `<Subject ${owner.ordinal}> · ${owner.name}` : ref.usage === "first_frame" ? "首帧" :
+          ref.usage === "last_frame" ? "尾帧" : ref.role === "storyboard" || ref.role === "keyframe" ? "分镜 / 关键帧" : "";
+        return [String(ref.token), ref.label, source].filter(Boolean).join(" · ");
+      }) });
+    } catch (error) { done({ error: error instanceof Error ? error.message : String(error) }); }
+  }
+  return <div className="minimax-prompt-help-panel">
+    <button type="button" disabled={result?.busy} onClick={() => void inspect()}>{result?.busy ? "核对中…" : "核对实际提交编号"}</button>
+    {result?.error ? <span role="alert">{result.error}</span> : null}
+    {result?.lines ? <div role="status" aria-label="实际提交引用编号">{result.lines.length
+      ? result.lines.map((line, i) => <div key={i}>{line}</div>) : "本段没有提交参考"}</div> : null}
+  </div>;
 }
 
 export function H3PromptSection({
   ctx,
   selected,
-  imageRefs,
-  videoRefs,
-  audioRefs,
+  imageRefs: fallbackImages,
+  videoRefs: fallbackVideos,
+  audioRefs: fallbackAudios,
   patchSelected,
   onOpenStoryboard,
 }: Props) {
@@ -768,6 +865,15 @@ export function H3PromptSection({
     }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [ctx.references, ctx.projectId, selected?.referenceBindings]);
+  const editorMapping = useMemo(() => selected ? clipEditorMapping(ctx, selected, referenceCatalog) :
+    { refs: [], subjectMap: [] }, [ctx, selected, referenceCatalog, fallbackImages]);
+  const { imageRefs, videoRefs, audioRefs } = useMemo(() => {
+    if (!selected) return { imageRefs: fallbackImages, videoRefs: fallbackVideos, audioRefs: fallbackAudios };
+    const images = editorMapping.refs.filter(ref => ref.type === "image");
+    return { imageRefs: promptMode === "t2v" ? [] : promptMode === "i2v" ? images.slice(0, 1) : promptMode === "fl2v" ? images.slice(0, 2) : images,
+      videoRefs: promptMode === "ref2va" ? editorMapping.refs.filter(ref => ref.type === "video") : [],
+      audioRefs: promptMode === "ref2va" ? editorMapping.refs.filter(ref => ref.type === "audio") : [] };
+  }, [editorMapping, selected, promptMode, fallbackImages, fallbackVideos, fallbackAudios]);
   const enhancement = selected ? promptJobs(ctx)[selected.id] : undefined;
   const enhancing = enhancement?.status === "running";
   useEffect(() => {
@@ -1100,7 +1206,7 @@ export function H3PromptSection({
   // 实体定义的视觉来源池：当前 Clip 的非分镜图片引用（道具/场景/角色等）。
   // 分镜图只用于逐镜「绑定分镜图」，不再作为实体视觉身份候选，避免污染 Subject 定义。
   // 值用 `<Picture N>` 与本字段的存储格式一致；缩略图即图片本身，不显示编号。
-  const subjectPicturePool = imageRefs.flatMap((ref, index) => (ref.url || ref.storageKey) && !isStoryboardPictureRef(ref)
+  const subjectPicturePool = imageRefs.flatMap((ref, index) => (ref.url || ref.storageKey) && !isSubjectFrame(ref)
     ? [{
       ref,
       value: `<Picture ${index + 1}>`,
@@ -1207,7 +1313,7 @@ export function H3PromptSection({
     if (!selected) return;
     const savedDefinitions = selected.subjectDefinitions;
     setSubjectDefinitions(ensureCharacterGroupSubjectDefinitions(
-        savedDefinitions?.length ? savedDefinitions : defaultSubjectDefinitions(),
+        defaultSubjectDefinitions(savedDefinitions),
         selected.h3CharacterGroups,
     ));
   }, [selected?.id, selected?.subjectDefinitions, imageRefs, referenceCatalog, ctx.node.id]);
@@ -1243,13 +1349,13 @@ export function H3PromptSection({
     // 实体定义：优先用 Clip 上已保存的用户版本；没有则按当前 Clip 引用规则生成一份默认值。
     const savedDefinitions = selected?.subjectDefinitions;
     setSubjectDefinitions(ensureCharacterGroupSubjectDefinitions(
-        savedDefinitions?.length ? savedDefinitions : defaultSubjectDefinitions(),
+        defaultSubjectDefinitions(savedDefinitions),
         selected?.h3CharacterGroups,
     ));
     setStoryboardMode(true);
   };
   /** 按当前 Clip 引用规则生成一份默认实体定义（打开表单时的初值 / 「重置为规则生成」）。 */
-  const defaultSubjectDefinitions = (): H3SubjectDefinition[] => {
+  const defaultSubjectDefinitions = (subjectOverrides?: H3SubjectDefinition[]): H3SubjectDefinition[] => {
     const segment = selected;
     if (!segment) return [];
     // 初始化和重置表单只需当前素材定义；旧提示词的失效编号留给编辑表单提示和「完成」校验。
@@ -1258,7 +1364,7 @@ export function H3PromptSection({
       summary: storyboardSummaryRef.current,
       soundscape: storyboardSoundscapeRef.current,
       music: storyboardMusicRef.current,
-    }, storyboardShotsRef.current, referenceCatalog, storyboardRetentionLevelsRef.current, { validateReferences: false });
+    }, storyboardShotsRef.current, referenceCatalog, storyboardRetentionLevelsRef.current, { subjectOverrides, validateReferences: false });
     return toSubjectDefinitions(generation.subjects);
   };
   const cancelStoryboard = () => {
@@ -1358,7 +1464,7 @@ export function H3PromptSection({
       );
       const targetMode = String(target.taskMode || target.mode || "ref2va");
       const normalizedMode = targetMode === "t2v" ? "t2va" : targetMode === "i2v" ? "i2va" : targetMode === "fl2v" ? "fl2va" : "ref2va";
-       const references = refsForSubmission(target);
+      const { refs: references, subjectMap } = clipEditorMapping(ctx, target, referenceCatalog);
       const missingAddress = references.filter((ref) => !ref.url && !ref.storageKey);
       if (missingAddress.length) {
         const names = missingAddress.map((ref) => ref.name || "未命名参考").join("、");
@@ -1366,18 +1472,10 @@ export function H3PromptSection({
         return;
       }
       const ordinals = { image: 0, video: 0, audio: 0 };
-      const characterGroups = target?.h3CharacterGroups || {};
-      const subjectOrdinals = new Map<string, number>();
-      let nextSubjectOrdinal = 1;
       const manifest = references.map((ref) => {
         const ordinal = ++ordinals[ref.type];
-        const group = ref.groupId ? characterGroups[ref.groupId] : Object.values(characterGroups).find((item) => item.subjectId === ref.subjectId || item.characterNodeId === ref.subjectId);
-        const subjectKey = group ? `character:${group.subjectId || group.characterNodeId || group.id}` : ref.subjectId ? `subject:${ref.subjectId}` : "";
-        let subjectSource = "";
-        if (ref.type === "image" && ref.role !== "storyboard" && subjectKey && (group || ref.role?.startsWith("character_"))) {
-          if (!subjectOrdinals.has(subjectKey)) subjectOrdinals.set(subjectKey, nextSubjectOrdinal++);
-          subjectSource = `; maps to <Subject ${subjectOrdinals.get(subjectKey)}> (cite this Picture in that definition)`;
-        }
+        const owner = ref.type === "image" ? subjectMap.find(subject => subject.pictures.includes(ordinal)) : undefined;
+        const subjectSource = owner ? `; maps to <Subject ${owner.ordinal}> (${owner.name}; cite this Picture in that definition)` : "";
         const subjects = (ref.storyboardSubjectIds || []).map((id) => {
           const node = ctx.getNode(id);
           return node?.type === "character" ? String(node.metadata?.characterName || node.title || id) : "";
@@ -1424,7 +1522,7 @@ export function H3PromptSection({
       const systemParts = [
         "You are the official MiniMax H3 video prompt writer.",
         "Follow the embedded official H3 prompt-writing reference exactly; it is the format authority.",
-        "Subject numbers are independent of Picture numbers. Character mappings in the reference manifest are authoritative: use each mapped <Subject N> exactly and cite its source <Picture N> in subject_definitions. Never number a Subject by counting preceding Pictures.",
+        "Subject numbers are independent of Picture numbers. Subject mappings in the reference manifest (including scenes and props) are authoritative: use each mapped <Subject N> exactly and cite its source <Picture N> in subject_definitions. Never number a Subject by counting preceding Pictures.",
         officialReference,
         `The selected mode is ${normalizedMode.toUpperCase()} and the selected clip duration is ${Number(target.duration || 5).toFixed(2)} seconds.`,
         structure,
@@ -1602,122 +1700,9 @@ export function H3PromptSection({
   };
 
 
-  const editorReferences = useMemo(() => {
-    if (promptMode === "t2v") return [];
-    const references: CanvasTextReference[] = [];
-    const groups = Object.entries(selected?.h3CharacterGroups || {});
-    const assetForRef = (ref: H3Ref) => referenceCatalog.find((asset) => asset.id === ref.assetId || Boolean(ref.storageKey && asset.storageKey === ref.storageKey) || Boolean(ref.url && asset.url === ref.url));
-    const subjectIdForRef = (ref: H3Ref) => ref.subjectId || assetForRef(ref)?.subjectId;
-    const subjects = new Map<string, Set<string>>();
-    const addSubject = (id?: string) => {
-      if (!id) return;
-      const group = groups.find(([groupId, item]) => groupId === id || item.characterNodeId === id || item.subjectId === id);
-      const canonicalId = group?.[0] || id;
-      const aliases = subjects.get(canonicalId) || new Set([canonicalId]);
-      aliases.add(id);
-      if (group?.[1].characterNodeId) aliases.add(group[1].characterNodeId);
-      if (group?.[1].subjectId) aliases.add(group[1].subjectId);
-      subjects.set(canonicalId, aliases);
-    };
-    // 正文自带 subject_definitions 时，`<Subject N>` 的含义由正文定义。若 Clip 上保存的
-    // 实体清单整份都来自已被替换的参考（仍按旧序号贴 沈砚/红绡 这类名字），引用块改按正文
-    // 渲染；清单仍有当前参考/角色组认领时保持原语义（说话人名册、@ 插入形态不变）。
-    const promptOwnedSubjects = literalSubjects.length
-      ? bindLiteralSubjectsToReferences(literalSubjects, {
-        // 正文只写了“图片里的人物”这类描述时，引用块显示被引用素材自己的名字。
-        referenceName: (subject) => subject.pictureOrdinal ? imageRefs[subject.pictureOrdinal - 1]?.name : undefined,
-      })
-      : undefined;
-    const liveSubjectIds = new Set<string>();
-    mentionItems.forEach(({ ref }) => {
-      [ref.bindingId, ref.subjectId, ref.groupId, ...(ref.storyboardSubjectIds || [])]
-        .forEach((id) => { if (id) liveSubjectIds.add(id); });
-    });
-    Object.entries(selected?.h3CharacterGroups || {}).forEach(([groupId, group]) => {
-      [groupId, group.id, group.subjectId, group.characterNodeId].forEach((id) => { if (id) liveSubjectIds.add(id); });
-    });
-    const savedDefinitionsBacked = subjectDefinitions.some((definition) => liveSubjectIds.has(definition.id));
-    const definedSubjects = promptOwnedSubjects?.length && subjectDefinitions.length && !savedDefinitionsBacked
-      ? promptOwnedSubjects
-      : subjectDefinitions.length ? subjectDefinitions : null;
-    mentionItems.filter(({ ref }) => ref.type === "image").forEach(({ ref }) => {
-      addSubject(subjectIdForRef(ref));
-      addSubject(ref.groupId);
-      ref.storyboardSubjectIds?.forEach(addSubject);
-    });
-    const subjectOrdinalById = new Map<string, number>();
-    if (definedSubjects) {
-      // 实体定义是权威编号：<Subject N> 的 N 即定义顺序。
-      definedSubjects.forEach((definition, index) => {
-        subjectOrdinalById.set(definition.id, index + 1);
-        subjects.get(definition.id)?.forEach((id) => subjectOrdinalById.set(id, index + 1));
-      });
-    }
-    [...subjects].forEach(([subjectId, aliases], index) => {
-      if (subjectOrdinalById.has(subjectId)) return;
-      aliases.forEach((id) => { if (!subjectOrdinalById.has(id)) subjectOrdinalById.set(id, index + 1); });
-      subjectOrdinalById.set(subjectId, index + 1);
-    });
-    if (definedSubjects) {
-      const pictureRefFor = (definition: H3SubjectDefinition) => {
-        const tags = definition.pictures || [];
-        return mentionItems.find(({ ref }) => ref.type === "image" && (
-          ref.subjectId === definition.id || ref.groupId === definition.id ||
-          (ref.storyboardSubjectIds || []).includes(definition.id) ||
-          tags.some((tag) => {
-            const match = /^<Picture\s+(\d+)>$/iu.exec(tag);
-            return match ? mentionItems.filter((item) => item.ref.type === "image")[Number(match[1]) - 1]?.ref === ref : false;
-          })
-        ))?.ref;
-      };
-      definedSubjects.forEach((definition, index) => {
-        references.push(subjectDefinitionEditorReference(ctx, selected, definition, index + 1, pictureRefFor(definition)));
-      });
-    } else {
-      subjects.forEach((aliases, subjectId) => {
-        const fallbackRef = mentionItems.find(({ ref }) => ref.type === "image" && (aliases.has(ref.groupId || "") || aliases.has(subjectIdForRef(ref) || "") || ref.storyboardSubjectIds?.some((id) => aliases.has(id))))?.ref;
-        const subjectOrdinal = subjectOrdinalById.get(subjectId) || 1;
-        references.push(characterEditorReference(ctx, selected, subjectId, subjectOrdinal, fallbackRef));
-      });
-    }
-    mentionItems.forEach((item) => {
-      const group = item.ref.groupId ? selected?.h3CharacterGroups?.[item.ref.groupId] : undefined;
-      const isOutfit = Boolean(group && item.ref.outfitId);
-      const label = isOutfit ? `服装 · ${item.ref.name}` : item.ref.type === "image" ? `图片${item.ordinal}` : item.ref.type === "video" ? `视频${item.ordinal}` : `音频${item.ordinal}`;
-      const subjectId = item.ref.groupId || item.ref.subjectId || assetForRef(item.ref)?.subjectId;
-      const subjectOrdinal = subjectId ? subjectOrdinalById.get(subjectId) : undefined;
-      const referenceTag = item.ref.type === "image" ? `<Picture ${item.ordinal}>` : item.ref.type === "video" ? `<Video ${item.ordinal}>` : `<Audio ${item.ordinal}>`;
-      const subjectTag = item.ref.type === "image" && subjectOrdinal ? `<Subject ${subjectOrdinal}>` : undefined;
-      const legacyReferenceTag = item.ref.bindingId ? `{{ref:${item.ref.bindingId}}}` : "";
-      references.push({
-        label,
-        displayLabel: isOutfit ? label : item.ref.name || label,
-        title: isOutfit ? `${group?.characterName || "角色"} · 服装参考` : item.ref.name,
-        kind: item.ref.type,
-        previewUrl: item.ref.url,
-        insert: subjectTag ? `${subjectTag} is the visual content referenced from ${referenceTag}` : referenceTag,
-        tokens: [referenceTag, legacyReferenceTag].filter(Boolean),
-      });
-    });
-    // 粘贴的官方 Ref2VA 提示词可以在正文中定义道具、场景等 Subject，
-    // 它们不一定存在于 Clip 的角色组或结构化实体清单中。
-    const knownSubjects = new Set(references.flatMap((reference) => reference.tokens || []).filter((token) => /^<Subject\s+\d+>$/iu.test(token)).map((token) => token.toLocaleLowerCase()));
-    for (const definition of literalSubjects) {
-      const token = `<Subject ${definition.ordinal}>`;
-      if (knownSubjects.has(token.toLocaleLowerCase())) continue;
-      const pictureRef = definition.pictureOrdinal ? imageRefs[definition.pictureOrdinal - 1] : undefined;
-      references.push({
-        label: `主体 · Subject ${definition.ordinal}`,
-        displayLabel: `主体 · Subject ${definition.ordinal}`,
-        title: definition.description,
-        kind: "image",
-        previewUrl: pictureRef?.url,
-        insert: token,
-        tokens: [token],
-      });
-    }
-    return references;
-  }, [ctx, imageRefs, literalSubjects, mentionItems, promptMode, referenceCatalog, selected, subjectDefinitions]);
+  const editorReferences = useMemo(() => promptMode === "t2v" ? [] :
+    editorReferenceOptions(ctx, selected, editorMapping, mentionItems, subjectDefinitions, literalSubjects),
+    [ctx, selected, editorMapping, mentionItems, subjectDefinitions, literalSubjects, promptMode]);
   const unresolvedReferenceMarkers = useMemo(() => {
     if (!textStatus.ready) return [];
     const knownTokens = new Set(editorReferences.flatMap((reference) => reference.tokens || []).map((token) => token.toLocaleLowerCase()));
@@ -1730,9 +1715,9 @@ export function H3PromptSection({
     const subjectToSpeaker = parseSubjectSpeakerMap(prompt);
     const used = new Set(subjectToSpeaker.values());
     let next = 1;
-    const roster: StoryboardSpeakerOption[] = characterReferences.map((reference, index) => {
+    const roster: StoryboardSpeakerOption[] = characterReferences.map((reference) => {
       const name = (reference.displayLabel || reference.label || "").replace(/^人物\s*·\s*/, "") || undefined;
-      const ordinal = String(index + 1);
+      const ordinal = /^<Subject (\d+)>$/iu.exec(reference.insert || "")?.[1] || "";
       let id = subjectToSpeaker.get(ordinal);
       if (!id) {
         while (used.has(`S${next}`)) next += 1;
@@ -1941,6 +1926,7 @@ export function H3PromptSection({
               : "输入 @ 选择图片引用；插入后显示为缩略图块"}
         </span>
       </div> : null}
+      {!storyboardMode && selected && promptMode !== "t2v" ? <H3SubmittedReferences key={selected.id} ctx={ctx} clip={selected} prompt={prompt} /> : null}
       {unresolvedReferenceMarkers.length ? <div className="minimax-prompt-reference-error" role="alert">
         发现 {unresolvedReferenceMarkers.length} 处未匹配的主体或素材引用（见红色标记）。点击红色标记可从当前 Clip 引用中重新选择，也可以删除。
       </div> : null}

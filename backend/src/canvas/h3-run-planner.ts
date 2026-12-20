@@ -146,7 +146,12 @@ export class H3RunPlanner {
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
                 for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }
-            catch (error) { issue((error as { code?: string }).code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message); }
+            catch (error) {
+                const detail = error as { code?: string; issues?: Array<{ code: string; message: string }> };
+                const identity = detail.issues?.filter(row => ["prompt_subject_reference_conflict", "shot_outfit_directive_conflict", "shot_outfit_prompt_stale"].includes(row.code)) || [];
+                if (identity.length) identity.forEach(row => issue(row.code, row.message));
+                else issue(detail.code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message);
+            }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;
             const media = projection?.selected;
@@ -161,7 +166,7 @@ export class H3RunPlanner {
             }
             const clip = { submissionVideo, nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
                 expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
-                promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
+                promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), subjectMap: projection?.subjectMap ?? [], referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, label: ref.label, usage: ref.usage, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
                 ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
                     result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }

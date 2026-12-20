@@ -65,6 +65,15 @@ export function projectH3Submission(
         throw new Error("追加尾帧参考后图片超过 MiniMax H3 的 9 张上限，请减少下一段的其他图片参考");
     }
     const selected = { ...modelSelection, imageRefs: pictures.images };
+    const imageSlots = new Map(selected.imageRefs.map((ref, index) => [ref.id, index + 1]));
+    const subjectMap = compilation.subjectMap.flatMap(row => {
+        const actualPictures = row.pictures.flatMap(slot => {
+            const source = submittedCompilationReferences.find(ref => ref.mediaType === "image" && ref.ordinal === slot);
+            const effective = source ? imageSlots.get(source.id) : undefined;
+            return effective === undefined ? [] : [effective];
+        });
+        return actualPictures.length ? [{ ...row, pictures: actualPictures }] : [];
+    });
     const promptFor = (segmentIndex: number, tailImageOrdinal?: number) => {
         const withTail = tailImageOrdinal === undefined ? pictures.prompt : appendTailFramePrompt(pictures.prompt, `Clip ${segmentIndex}`, tailImageOrdinal);
         return applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
@@ -76,7 +85,7 @@ export function projectH3Submission(
         references: selected.audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
         driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
     });
-    return { taskMode, compilation, composite, editableReferences, selected, promptFor, useTailFrame, audioSelectionHash };
+    return { taskMode, compilation, composite, editableReferences, selected, subjectMap, promptFor, useTailFrame, audioSelectionHash };
 }
 
 function h3SeamNeedsPrevious(params: Record<string, unknown>) {
@@ -109,7 +118,7 @@ export class H3ChildSubmission {
             }
             params = h3ConfirmationPhaseParams(segment, params, confirmingSecondPass);
             const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId, clip.segments[plan.segmentIndex - 1]);
-            const { taskMode, compilation, composite, editableReferences, selected, promptFor, audioSelectionHash } =
+            const { taskMode, compilation, composite, editableReferences, selected, subjectMap, promptFor, audioSelectionHash } =
                 projectH3Submission(clip, params, this.stores.settings.get("ai.config"), dependency.previous);
             if (plan.audioSelectionHash !== undefined && plan.audioSelectionHash !== audioSelectionHash) {
                 throw new Error("参考音频验证失败：所选模型实际可提交的音频或驱动与排队时不一致，请重新预检后生成此 Clip");
@@ -155,6 +164,7 @@ export class H3ChildSubmission {
                 editableReferences,
                 semanticPrompt: compilation.semanticPrompt,
                 compiledPrompt: prompt,
+                subjectMap,
                 bindingMap: [...imageRefs, ...videoRefs, ...audioRefs].map((reference) => ({ id: reference.id, assetId: reference.assetId, label: reference.label, role: reference.role, mediaType: reference.mediaType, ordinal: reference.ordinal, token: reference.token, usage: reference.usage, ...("runtime" in reference && reference.runtime ? { runtime: true } : {}) })),
                 actualReferences,
                 ...(composite ? { storyboardComposite: { rows: composite.rows, columns: composite.columns, sourceBindingIds: composite.sourceBindingIds, panels: composite.panels } } : {}),

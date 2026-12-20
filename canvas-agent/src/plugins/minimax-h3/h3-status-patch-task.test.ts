@@ -218,3 +218,27 @@ test("h3_cancel_clip_task 无任务时返回结构化 TASK_NOT_FOUND", async () 
         },
     );
 });
+
+test("MCP authoring context distinguishes scene, character and first-frame; a contradictory edit writes nothing", async () => {
+    const ref = (id: string, label: string, role: string, subjectId: string, usage = "reference") => ({
+        id, assetId: id, enabled: true, label, role, subjectId, usage, mediaType: "image", storageKey: "image:" + id,
+    });
+    const prompt = "subject_definitions:\n<Subject 1> is the scene from <Picture 1>.\n<Subject 2> is 慕璃 from <Picture 3>.\nsummary:\n<Subject 2> enters <Subject 1>.";
+    const { calls, handlers, segment } = fixture({ segment: {
+        prompt, productionClipProjection: { targetId: "SEG1" },
+        referenceBindings: [ref("sc", "河底场景", "scene", "ENV"), ref("kf", "首帧", "keyframe", "anchor", "first_frame"), ref("mu", "慕璃", "character_identity", "MU")],
+        referenceOrder: ["sc", "kf", "mu"],
+    } });
+    const input = { projectId: "project-1", nodeId: "h3-1", segmentId: "s1" };
+    const result: any = await handlers.h3_get_clip_references(input);
+    assert.deepEqual(result.subjectMap.map((r: any) => [r.id, r.name, r.ordinal, r.pictures]), [["ENV", "河底场景", 1, [1]], ["MU", "慕璃", 2, [3]]]);
+    const expanded: any = await handlers.h3_get_clip({ ...input, include: ["references"] });
+    assert.deepEqual(expanded.subjectMap, result.subjectMap);
+    await assert.rejects(async () => handlers.h3_patch_clip_text({ ...input, allowDirectClipEdit: true, reason: "检查正式画布提示词提交前编号", replacements: [{ oldText: "<Picture 3>", newText: "<Picture 2>" }] }), (error: any) => {
+        assert.equal(error.code, "prompt_subject_reference_conflict");
+        assert.deepEqual(error.details.subjectMap, result.subjectMap);
+        return true;
+    });
+    assert.equal(calls.length, 0);
+    assert.equal(segment.prompt, prompt);
+});

@@ -16,7 +16,7 @@ import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character
 import { characterGroupBindings, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
-import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { assertReferenceCompilation, compileReferenceSubmission, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "../canvas/h3-run-input.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
@@ -164,13 +164,19 @@ function referenceBindingMatch(left: Record<string, any>, right: Record<string, 
  */
 export function remapEditedClipPictureTags(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
     const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
-    if (!/<Picture\s+\d+>/iu.test(prompt)) return prompt;
-    // Always compare editor slots. Dispatch-only scene aliases, panel sheets,
-    // generated outfit guidance and normalized prose must never be persisted.
-    const pictures = (clip: Record<string, unknown>) => compileReferenceSubmission(project, clip)
-        .references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
-    const before = pictures(previous), after = pictures(next);
-    if (before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
+    if (!/<(?:Picture|Subject)\s+\d+>/iu.test(prompt)) return prompt;
+    // Use editable ordinals only. Derived scene sheets and injected outfit text
+    // belong in the dispatched request, never in the user's stored draft.
+    const beforeMap = compileReferenceSubmission(project, previous);
+    const afterMap = compileReferenceSubmission(project, { ...next, prompt: "" });
+    const pictures = (resolution: typeof beforeMap) => resolution.references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
+    const before = pictures(beforeMap), after = pictures(afterMap);
+    const formal = Boolean(object(previous.productionClipProjection).targetId);
+    const changedSubjects = formal && JSON.stringify(beforeMap.subjectMap.map(row => row.id)) !== JSON.stringify(afterMap.subjectMap.map(row => row.id));
+    if (!changedSubjects && before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
+    const clash = beforeMap.issues.find(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_directive_conflict");
+    if (formal && clash) throw Object.assign(new Error(clash.message), { code: "CLIP_PICTURE_CONFLICT" });
+    const authored = beforeMap.authoredReferencePrompt ?? prompt;
     const duplicate = new Set<string>();
     const indexSlots = (ids: string[]) => {
         const byId = new Map<string, number>();
@@ -182,7 +188,10 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     };
     indexSlots(before);
     const targets = indexSlots(after);
-    return prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+    const subjectByOld = new Map(beforeMap.subjectMap.map(row => [row.ordinal, row.id]));
+    const subjectById = new Map(afterMap.subjectMap.map(row => [row.id, row.ordinal]));
+    const reservedSubjects = new Set(afterMap.subjectMap.map(row => row.ordinal));
+    const rebased = mapH3PromptOutsideDialogue(authored, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
         const index = Number(number) - 1, id = before[index];
         if (!id && !after[index]) return tag; // unrelated, already unresolved
         const target = targets.get(id);
@@ -191,7 +200,17 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
                 { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: Number(number) });
         }
         return target === index ? tag : tag.replace(number, String(target + 1));
-    });
+    }));
+    if (!changedSubjects || beforeMap.authoredReferencePrompt === undefined) return rebased;
+    const defined = new Set([...noDialogue(rebased).matchAll(/^[ \t]*<Subject\s+(\d+)>/gmiu)].map(match => Number(match[1])));
+    return mapH3PromptOutsideDialogue(rebased, part => part.replace(/<Subject\s+(\d+)>/giu, (tag, number: string) => {
+        const n = Number(number), subject = subjectByOld.get(n), target = subject && subjectById.get(subject);
+        if (!subject && !reservedSubjects.has(n)) return tag;
+        if (!target || (target !== n && defined.has(target) && !subjectByOld.has(target))) {
+            throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 对应的主体不能安全保留，请先核对原稿主体定义`), { code: "CLIP_PICTURE_CONFLICT" });
+        }
+        return target === n ? tag : `<Subject ${target}>`;
+    }));
 }
 
 /** Apply the policy to a matching prompt/binding pair, never the stored compiler receipt. */

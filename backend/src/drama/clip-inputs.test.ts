@@ -876,3 +876,20 @@ test("direct Clip projection ignores stale duration on both the source segment a
     assert.deepEqual(direct.storyboardShots, [{ id: "SH-A", duration: 5 }]);
     assert.equal(direct.prompt, existing.prompt);
 });
+
+test("formal reorder rebases both stable Subject mentions and Picture mentions, while removing an unused middle anchor consumes no Subject", () => {
+    const refs = [
+        { id: "river", label: "澜河河底", role: "scene", subjectId: "scene-river" },
+        { id: "anchor", label: "开场", role: "keyframe", usage: "first_frame" },
+        { id: "mu", label: "慕璃", role: "character_identity", subjectId: "char-mu" },
+        { id: "lu", label: "陆沉", role: "character_identity", subjectId: "char-lu" },
+    ].map(ref => ({ ...ref, assetId: ref.id, enabled: true, storageKey: `image:${ref.id}`, mediaType: "image" }));
+    const prompt = "subject_definitions:\n<Subject 1> is 澜河河底 in <Picture 1>.\n<Subject 2> is 慕璃 in <Picture 3>.\n<Subject 3> is 陆沉 in <Picture 4>.\nsummary:\n<Subject 2> greets <Subject 3>.";
+    const old = { prompt, referenceBindings: refs, referenceOrder: refs.map(ref => ref.id), productionClipProjection: { targetId: "formal" } };
+    const next = { ...old, referenceBindings: refs.filter(ref => ref.id !== "anchor"), referenceOrder: ["river", "lu", "mu"] };
+    const rebased = remapEditedClipPictureTags({}, old, next);
+    assert.match(rebased, /<Subject 3> is 慕璃 in <Picture 3>/);
+    assert.match(rebased, /<Subject 2> is 陆沉 in <Picture 2>/);
+    assert.match(rebased, /<Subject 3> greets <Subject 2>/);
+    assert.throws(() => remapEditedClipPictureTags({}, { ...old, prompt: prompt + " <Picture 2>" }, next), /CLIP_PICTURE_CONFLICT/);
+});

@@ -2025,6 +2025,7 @@ function registerBackendCanvasTools(
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas[name].parse(rawInput);
       const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production`
+        : input.kind === "drama" ? `/drama/projects/${encodeURIComponent(input.id)}/production`
         : input.kind === "scene" ? `/drama/scenes/${encodeURIComponent(input.id)}/production`
         : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
       if (name === "production_get_clip_refresh") {
@@ -2034,7 +2035,7 @@ function registerBackendCanvasTools(
       }
       {
         const query = toolInputSchemas.production_diagnose_bindings.parse(rawInput);
-        const params = new URLSearchParams({ pageSize: String(query.pageSize), ...(query.cursor ? { cursor: query.cursor } : {}) });
+        const params = new URLSearchParams({ pageSize: String(query.pageSize), ...(query.segmentId ? { segmentId: query.segmentId } : {}), ...(query.cursor ? { cursor: query.cursor } : {}) });
         return textResult(await backendApi.get(`${base}/bindings?${params}`));
       }
     });

@@ -589,14 +589,24 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             res.json({ ok: true, compilation: compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
         } catch (error) { handle(res, error); }
     });
+    if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/bindings", (req, res) => {
+        try {
+            const segmentId = z.string().min(1).optional().parse(req.query.segmentId);
+            const pageSize = z.coerce.number().int().positive().max(50).default(20).parse(req.query.pageSize);
+            const cursor = z.string().optional().parse(req.query.cursor);
+            const report = service.diagnoseDramaBindings(req.params.dramaId, segmentId);
+            res.json({ ok: true, bindings: bindingDiagnosisPage(report, { kind: "drama", id: req.params.dramaId, ...(segmentId ? { segmentId } : {}) }, pageSize, cursor) });
+        } catch (error) { handle(res, error); }
+    });
     router.get<Record<string, string>>(`${base}/bindings`, (req, res) => {
         try {
-            const bindings = service.diagnoseBindings(req.params.episodeId);
+            const segmentId = z.string().min(1).optional().parse(req.query.segmentId);
+            const bindings = service.diagnoseBindings(req.params.episodeId, segmentId);
             if (req.query.pageSize === undefined) return void res.json({ ok: true, bindings });
             const pageSize = z.coerce.number().int().positive().max(50).default(20).parse(req.query.pageSize);
             const kind = base.startsWith("/canvas") ? "canvas" : base.startsWith("/drama/scenes") ? "scene" : "episode";
             const cursor = z.string().optional().parse(req.query.cursor);
-            res.json({ ok: true, bindings: bindingDiagnosisPage(bindings, { kind, id: req.params.episodeId }, pageSize, cursor) });
+            res.json({ ok: true, bindings: bindingDiagnosisPage(bindings, { kind, id: req.params.episodeId, ...(segmentId ? { segmentId } : {}) }, pageSize, cursor) });
         }
         catch (error) { handle(res, error); }
     });

@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { MAX_TOOL_OUTPUT_BYTES } from "../mcp-payload-limit.js";
 import type { EpisodeProductionService } from "./production.js";
 
-type Report = ReturnType<EpisodeProductionService["diagnoseBindings"]>;
-type Owner = { kind: "episode" | "scene" | "canvas"; id: string };
+type Report = ReturnType<EpisodeProductionService["diagnoseBindings"] | EpisodeProductionService["diagnoseDramaBindings"]>;
+type Owner = { kind: "episode" | "scene" | "canvas" | "drama"; id: string; segmentId?: string };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const fail = (code: string): never => { throw Object.assign(new Error(code), { code }); };
 
