@@ -220,7 +220,7 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_preview_impact": return get(`${base}/impact?stage=${input.stage}`);
         case "production_audit_lines":
         case "production_patch_lines":
-            throw new Error(`${name} 由 executeProductionTool 本地编排执行（读源稿+读画布→纯计划→写源稿/编译），不直连后端路由`);
+            throw new Error(`${name} 由 executeProductionTool 本地编排执行（读源稿与画布，按需原子写入源稿），不直连后端路由`);
         case "production_edit": return post(base + "/ops", input);
         case "production_patch_shot_inputs": {
             const { kind: _kind, id: _id, operationId, expectedRevision, patch } = input as { kind: string; id: string; operationId: string; expectedRevision?: number; patch: Record<string, Record<string, unknown>> };
@@ -416,6 +416,21 @@ async function buildLinesAudit(api: LinesApi, input: { kind: string; id: string;
     return { source, revision, projectId, segments, consistent: segments.length > 0 && segments.every((s: any) => s.consistent) };
 }
 
+/** A continuation cannot be combined with another snapshot. Keep the caller's exact selector
+ * (including a historical version), but drop reuse hints that could hide the new first page. */
+export class ProductionReadRestartError extends Error {
+    readonly code = "READ_CURSOR_EXPIRED";
+    readonly nextActions;
+    readonly details;
+    constructor(tool: ProductionToolName, raw: unknown, cause: Error & { details?: Record<string, unknown> }) {
+        const { cursor, ifRevision, ifChanged, ...input } = productionToolSchemas[tool].parse(raw) as Record<string, unknown>;
+        const message = "丢弃此前该范围的页或分块；用原筛选从第一页重新读取，只拼接新游标返回的数据。";
+        super(`READ_CURSOR_EXPIRED: ${message}`, { cause });
+        this.nextActions = [{ action: "refresh", message, tool, input }];
+        this.details = { ...(typeof cause.details?.currentRevision === "number" ? { currentRevision: cause.details.currentRevision } : {}), discardPartial: true };
+    }
+}
+
 export async function executeProductionTool(api: LinesApi, name: ProductionToolName, raw: unknown) {
     if (name === "production_audit_lines") {
         const input = productionToolSchemas.production_audit_lines.parse(raw);
@@ -558,7 +573,12 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
         }
     };
     const result = request.method === "GET"
-        ? assertProductionSourceFields(await callWithRetry(() => api.get(request.path)), raw as Record<string, unknown>)
+        ? assertProductionSourceFields(await callWithRetry(() => api.get(request.path)).catch(error => {
+            if (error instanceof Error && (error as { code?: string }).code === "READ_CURSOR_EXPIRED" && (raw as Record<string, unknown>)?.cursor) {
+                throw new ProductionReadRestartError(name, raw, error);
+            }
+            throw error;
+        }), raw as Record<string, unknown>)
         : await callWithRetry(() => api.post(request.path, storyboardIntentHash
             ? { ...(request.body as Record<string, unknown>), orchestrationIntentHash: storyboardIntentHash }
             : request.body));

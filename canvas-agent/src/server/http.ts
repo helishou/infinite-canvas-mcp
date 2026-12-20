@@ -1,5 +1,5 @@
 import { executeDirectorSubagentTool } from "../agent/delegation.js";
-import { isProductionTool, executeProductionTool } from "../drama/production-tools.js";
+import { isProductionTool, executeProductionTool, ProductionReadRestartError } from "../drama/production-tools.js";
 export { CanvasSession } from "../canvas/session.js";
 import { ZodError } from "zod";
 import { toolInputSchemas } from "../canvas/schemas.js";
@@ -1767,6 +1767,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       return void res
         .status(error.statusCode)
         .json({ ok: false, error: error.message });
+    if (error instanceof ProductionReadRestartError) return void res.status(409).json({ ok: false, code: error.code, error: error.message, details: error.details, nextActions: error.nextActions });
     if (error instanceof ZodError) return void res.status(400).json({ ok: false, code: "INVALID_SCHEMA", diagnostics: error.issues.map(issue => ({ code: "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" })), nextAction: "按字段路径修正请求；无需读取完整 Schema" });
     res.status(500).json({ ok: false, error: error.message });
   });

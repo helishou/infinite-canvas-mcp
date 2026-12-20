@@ -511,3 +511,19 @@ test("Studio boundary and Clip saves never request the retired compile refresh",
     assert.doesNotMatch(source, /request_director_(clip|shot)_refresh/);
     assert.match(source, /type: "set_director_boundary", boundary/);
 });
+
+test("a durable commit with an expired receipt refreshes current data without resubmitting or discarding later edits", async () => {
+    const { context, calls, failures } = harness();
+    context.pendingCommandRef.current = { kind: "edit", operationId: "original", status: "unknown" };
+    context.sourceDrafts["shot:s1"] = "newer local input";
+    context.fetchProductionOperationReceipt = async () => { throw new TestBackendApiError("receipt pruned", 409, { code: "OPERATION_RECEIPT_UNAVAILABLE", committed: true }); };
+    let refreshes = 0; context.refreshRemote = async () => { refreshes++; };
+    const notices: string[] = []; context.message.info = (key: string) => notices.push(key);
+    await context.recoverPending();
+    assert.deepEqual(failures, []);
+    assert.equal(calls.length, 0);
+    assert.equal(refreshes, 1);
+    assert.equal(context.pendingCommandRef.current, null);
+    assert.equal(context.sourceDrafts["shot:s1"], "newer local input");
+    assert.deepEqual(notices, ["drama.production.receiptPruned"]);
+});

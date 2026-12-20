@@ -93,3 +93,22 @@ test("checkPromptLength 真值：超限给出 maxChars，未登记上限直通",
     if (!over.ok) { assert.equal(over.maxChars, 100); assert.equal(over.chars, 180); }
     assert.equal(checkPromptLength(longText, undefined).ok, true);
 });
+
+test("H3 condensation cannot discard an authored Picture or satisfy it with dialogue", () => withPipeline(async p => {
+    const draft = [
+        "subject_definitions:\nBoat.",
+        "summary:\nThe boat lands. " + "Rain continues. ".repeat(20),
+        "retention_analysis:\nKeep the hull shape in <Picture 2>.",
+        "detailed_description:\n[Shot 1] It turns.",
+        "overall_soundscape:\nRain.",
+        "non_diegetic_music:\nN/A",
+    ].join("\n");
+    const intact = draft.replace("Rain continues. ".repeat(20), "");
+    const invalid = intact.replace("in <Picture 2>", "(she says <d>[Chinese] <Picture 2></d>)");
+    let calls = 0;
+    const refused = await p.condensePromptToLimit(draft, intact.length + 40, async () => { calls++; return invalid; });
+    assert.equal(refused.text, draft);
+    assert.equal(refused.check.ok, false);
+    assert.equal(calls, 1, "do not pay for an extra condensation");
+    assert.equal((await p.condensePromptToLimit(draft, intact.length + 40, async () => intact)).text, intact);
+}));

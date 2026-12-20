@@ -216,3 +216,20 @@ test("production preflight returns oversized diagnostics through the same tool i
     }
     assert.equal(JSON.parse(assembled).message, "敏感正文".repeat(25000));
 });
+
+test("expired production GET chunks restart the exact tool, scope and historical version; writes never enter read recovery", async () => {
+    const error = Object.assign(new Error("READ_CURSOR_EXPIRED"), { code: "READ_CURSOR_EXPIRED" });
+    const calls: string[] = [];
+    const api = { get: async (url: string) => { calls.push(url); throw error; }, post: async (url: string) => { calls.push(url); throw error; } };
+    const scope = { kind: "episode", id: "ep", targetId: "clip-1", version: 4, snapshot: "published", chunkBytes: 1024 };
+    await assert.rejects(executeProductionTool(api, "production_get_version_artifact", { ...scope, cursor: "outdated" }), (err: any) => {
+        assert.equal(err.code, "READ_CURSOR_EXPIRED");
+        assert.equal(err.nextActions[0].tool, "production_get_version_artifact");
+        assert.deepEqual(err.nextActions[0].input, scope);
+        assert.deepEqual(err.details, { discardPartial: true });
+        return true;
+    });
+    assert.equal(calls.length, 1);
+    await assert.rejects(executeProductionTool(api, "production_edit", { kind: "episode", id: "ep", operationId: "o", expectedRevision: 3, ops: [{ type: "set_settings", patch: { parallelScenes: false } }] }), err => err === error);
+    assert.equal(calls.length, 2);
+});

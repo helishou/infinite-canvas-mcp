@@ -172,6 +172,7 @@ export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
 export function segmentPillToneClass(tone: string): string {
     if (tone === "ready") return "bg-emerald-500/10 text-emerald-500";
     if (tone === "failed") return "bg-rose-500/10 text-rose-500";
+    if (tone === "review") return "bg-violet-500/15 text-violet-700 dark:text-violet-300";
     if (tone === "busy") return "bg-sky-500/10 text-sky-500";
     if (tone === "blocked" || tone === "stale") return "bg-amber-500/10 text-amber-500";
     return "bg-muted text-muted-foreground";

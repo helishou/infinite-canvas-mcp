@@ -217,7 +217,7 @@ function episodeStatusText(ep: StudioEpisode): string {
             return `提示词 ${truth.promptReady}/${ep.segmentCount}`;
         // 分子分母都要有真值才显示 N/M，缺任一字段沿用旧文案。
         if (typeof truth.videoReady === "number" && Number.isFinite(truth.videoReady) && truth.videoReady >= 0)
-            return `视频 ${truth.videoReady}/${ep.segmentCount}${ep.videoReview ? ` · ${ep.videoReview} 段待核对` : ""}`;
+            return `视频 ${truth.videoReady}/${ep.segmentCount}${ep.videoReview ? ` · ${ep.videoReview} 段视频未核实` : ""}`;
         return `视频 ${ep.segmentCount} 段 · ${ep.status === "制作中" ? "制作中" : "待生成"}`;
     }
     if (ep.shotCount > 0) return `分镜 ${ep.shotCount} 镜`;
@@ -455,7 +455,7 @@ function headStageLabel(ep: StudioEpisode, hint?: { reviewing?: boolean; renderi
         return "撰写段提示词";
     if (hint?.reviewing) return "等待审阅";
     if (hint?.rendering) return "合成成片";
-    if (ep.videoReview) return "核对已选视频";
+    if (ep.videoReview) return "有视频未核实";
     // 已拆镜未发布 = 影策 awaitingMedia：0 段视频时是「待生成画面」，已有视频产出并继续推进的是「生成视频」。
     if (ep.status === "待生成" && ep.shotCount > 0) return (ep.videoReady ?? 0) > 0 ? "生成视频" : "待生成画面";
     if (ep.status === "已完成") return "已完成";
@@ -3585,8 +3585,7 @@ function DramaStudioInner() {
                                             reasoningEffort: studioSettings.textThinking.prompt,
                                         });
                                     })()}
-                                    onSaveSegmentPrompt={(segmentId, text, write) => data.saveSegmentPrompt(current.id, segmentId, text, !write, write)}
-                                    onRestoreSegmentPrompt={(segmentId) => data.restoreSegmentPrompt(current.id, segmentId)}
+                                    onSaveSegmentPrompt={(segmentId, text, write, baseline) => data.saveSegmentPrompt(current.id, segmentId, text, !write, write, baseline)}
                                     legacyClipHistory={data.legacyClipHistory}
                                     onListSegmentVersions={(segmentId) => data.listSegmentVideoVersions(current.id, segmentId)}
                                     onSetSegmentCurrentVideo={(segmentId, version) => data.setSegmentCurrentVideo(current.id, segmentId, version)}
