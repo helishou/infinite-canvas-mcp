@@ -15,7 +15,7 @@ import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { readStoredProjectRows, writeStoredProjectDelta } from "../stores/canvas-project-storage.js";
 import { BackendEventBus } from "../events.js";
-import { EpisodeProductionService, legacySharedBindingIds } from "./production.js";
+import { EpisodeProductionService, ProductionConflictError, legacySharedBindingIds } from "./production.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import { ProductionCompilationService } from "./compilation.js";
 import { ensureProductionCanvas, productionCanvasContext } from "./production-canvas.js";
@@ -1560,8 +1560,14 @@ test("deleting a Clip removes its owned Shots as a unit but keeps the scene H3 n
     const beforeProject = f.db.getCanvasProject(project.id)!;
     const morningNode = (beforeProject.nodes as any[]).find(node => node.metadata?.productionSceneId === "morning");
     const current = f.episode.get("ep");
+    const deleteOp = { type: "delete_director_clip" as const, segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true as const };
+    await assert.rejects(async () => f.episode.edit("ep", {
+        operationId: "reject-stale-clip-deletion", expectedRevision: current.revision - 1, ops: [deleteOp],
+    }), ProductionConflictError);
+    assert.deepEqual(f.episode.get("ep").draft.clipGroups.map(group => group.id), ["seg1", "seg2"]);
+    assert.equal(f.db.getCanvasProject(project.id)!.revision, beforeProject.revision);
     const result = await f.episode.edit("ep", { operationId: "delete-last-shot-by-clip", expectedRevision: current.revision,
-        ops: [{ type: "delete_director_clip", segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true }] });
+        ops: [deleteOp] });
     assert.deepEqual((result.draft.director!.source.shots as any[]).map(shot => shot.id), ["s2"]);
     assert.deepEqual(result.draft.clipGroups.map(group => group.id), ["seg2"]);
     const afterNode = (f.db.getCanvasProject(project.id)!.nodes as any[]).find(node => node.id === morningNode.id);

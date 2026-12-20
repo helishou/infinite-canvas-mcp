@@ -3431,6 +3431,10 @@ function DramaStudioInner() {
                                     tab={detailTab}
                                     inboxSegmentFocus={inboxSegmentFocus}
                                     onInboxSegmentFocusHandled={() => setInboxSegmentFocus(null)}
+                                    onLocateSegment={(segmentId) => {
+                                        setInboxSegmentFocus({ episodeId: current.id, segmentId, step: "video" });
+                                        openEpisodeWorkspace(current.id, "shots");
+                                    }}
                                     episode={current}
                                     production={production}
                                     assetNames={detailAssetNames}

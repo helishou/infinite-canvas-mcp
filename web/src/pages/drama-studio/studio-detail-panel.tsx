@@ -1006,6 +1006,45 @@ export function buildSegmentSubmissionHeader(refs: StudioSubmissionImage[]): str
     return lines.length ? `【本段参考图 · 按提交顺序】\n${lines.join("\n")}` : "";
 }
 
+// A confirmed single-shot deletion must not delete shots added while the dialog was open.
+async function deleteStudioSingleShotClip(ep: StudioEpisode, clipId: string, shotId: string) {
+    const { production } = await fetchEpisodeProduction(ep.id);
+    const segment = rows(sourceOf(production).segments).find(item => str(item.id) === clipId);
+    if (!segment || !Array.isArray(segment.shot_ids) || segment.shot_ids.length !== 1 || str(segment.shot_ids[0]) !== shotId) {
+        throw new Error("该段分镜已变化，请刷新并确认后再删除");
+    }
+    const canvasRevision = ep.canvasId ? Number((await fetchBackendProject(ep.canvasId, true)).project?.revision ?? NaN) : 0;
+    if (!Number.isSafeInteger(canvasRevision) || canvasRevision < 0) throw new Error("无法核对画布版本，请刷新后重试");
+    await editEpisodeProduction(ep.id, production.revision, [
+        { type: "delete_director_clip", segmentId: clipId, expectedCanvasRevision: canvasRevision, confirmed: true },
+    ]);
+}
+
+function singleShotClipByShot(source: Source) {
+    const owners = new Map<string, Array<{ id: string; count: number }>>();
+    for (const segment of rows(source.segments)) {
+        if (!Array.isArray(segment.shot_ids)) continue;
+        for (const shotId of new Set(segment.shot_ids.map(str) as string[])) {
+            const membership = owners.get(shotId) ?? [];
+            membership.push({ id: str(segment.id), count: segment.shot_ids.length });
+            owners.set(shotId, membership);
+        }
+    }
+    return new Map([...owners].flatMap(([shotId, membership]) =>
+        membership.length === 1 && membership[0].id && membership[0].count === 1 ? [[shotId, membership[0].id] as const] : []));
+}
+
+function confirmDeleteStudioSingleShotClip(
+    modal: ReturnType<typeof App.useApp>["modal"], t: ReturnType<typeof useTranslation>["t"], onConfirm: () => Promise<void>,
+) {
+    modal.confirm({
+        title: t("studioLayout.deleteSingleShotTitle"),
+        content: t("studioLayout.deleteSingleShotBody"),
+        okText: t("studioLayout.deleteSingleShotConfirm"), cancelText: t("studioLayout.deleteSingleShotCancel"), autoFocusButton: "cancel", okButtonProps: { danger: true },
+        onOk: onConfirm,
+    });
+}
+
 /** 生产稿 op 提交：读最新 revision 作基线；409 REVISION_CONFLICT / 400 SOURCE_CHANGED_DURING_VALIDATION 都回读重试（连续失焦多字段不丢写）。 */
 async function commitProductionOps(episodeId: string, ops: ProductionOperation[]): Promise<void> {
     let lastError: unknown;
@@ -1711,15 +1750,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
     };
 
     const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1) || 24;
-    // 对齐影策 segmentSizes：按 source.segments[].shot_ids 统计每个镜头所属剧情段的镜头数；段内仅 1 镜时禁止删除。
-    const segmentSizes = useMemo(() => {
-        const sizes = new Map<string, number>();
-        for (const seg of rows(source.segments)) {
-            const ids = Array.isArray(seg.shot_ids) ? seg.shot_ids.map((id: unknown) => String(id)) : [];
-            for (const id of ids) sizes.set(id, ids.length);
-        }
-        return sizes;
-    }, [source]);
+    const singleShotClips = useMemo(() => singleShotClipByShot(source), [source]);
 
     /** 写回单镜头：commitProductionOps 读最新 revision 并做 409 回读重试，连续失焦多字段不丢写；camera 由后端深合并。 */
     const patchShot = async (shotId: string, patch: Record<string, unknown>) => {
@@ -1754,6 +1785,18 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
     const insertShot = (shotId: string, position: "before" | "after") =>
         void submitShotOp([{ type: "insert_shot", id: shotId, position }], position === "before" ? "已在前面插入镜头" : "已在后面插入镜头");
     const deleteShot = (shotId: string) => {
+        const clipId = singleShotClips.get(shotId);
+        if (clipId) return confirmDeleteStudioSingleShotClip(modal, t, async () => {
+            setSavingShot(true);
+            try {
+                await deleteStudioSingleShotClip(ep, clipId, shotId);
+                setSelectedShot(null);
+                message.success(t("studioLayout.deleteSingleShotSuccess"));
+                onChanged?.();
+            } catch (error) {
+                message.error(t("studioLayout.deleteSingleShotError", { error: error instanceof Error ? error.message : String(error) }));
+            } finally { setSavingShot(false); }
+        });
         const shot = (source?.shots as Array<Record<string, unknown>> | undefined)?.find(s => String(s.id) === shotId);
         const title = String(shot?.title || "该镜头").slice(0, 24);
         const lineCount = shot ? utterancesOfShot(source, shot).length : 0;
@@ -1892,15 +1935,11 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                                                             <MessageCircle className="size-3" /> 跟导演讨论
                                                         </button>
                                                     ) : null}
-                                                    <Tooltip title={(segmentSizes.get(shot.id) || 0) <= 1 ? "这是本剧情段唯一的镜头，删除会改变分段；可以改写内容或重新改编本集" : ""}>
-                                                        <span>
-                                                            <button type="button" disabled={savingShot || (segmentSizes.get(shot.id) || 0) <= 1} onClick={() => deleteShot(shot.id)}
-                                                                className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
-                                                                data-studio-shot-delete>
-                                                                <Trash2 className="size-3" /> 删除镜头
-                                                            </button>
-                                                        </span>
-                                                    </Tooltip>
+                                                    <button type="button" disabled={savingShot} onClick={() => deleteShot(shot.id)}
+                                                        className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
+                                                        data-studio-shot-delete>
+                                                        <Trash2 className="size-3" /> {singleShotClips.has(shot.id) ? t("studioLayout.deleteSingleShotAction") : "删除镜头"}
+                                                    </button>
                                                 </div>
                                             </div>
                                         ) : null}
@@ -3684,6 +3723,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         } finally { setSavingShot(false); }
     };
     const insertShot = (shotId: string) => void submitShotOp([{ type: "insert_shot", id: shotId, position: "after" }], "已在后面插入镜头");
+    const deleteSingleShotClip = (clipId: string, shotId: string) => confirmDeleteStudioSingleShotClip(modal, t, async () => {
+        setSavingShot(true);
+        try {
+            await deleteStudioSingleShotClip(ep, clipId, shotId);
+            message.success(t("studioLayout.deleteSingleShotSuccess"));
+            onChanged?.();
+        } catch (error) {
+            message.error(t("studioLayout.deleteSingleShotError", { error: error instanceof Error ? error.message : String(error) }));
+        } finally { setSavingShot(false); }
+    });
     const deleteShot = (shotId: string) => void submitShotOp([{ type: "delete_shot", id: shotId }], "镜头已删除，本段提示词与视频已标记为过期");
 
     const markWriting = (segmentId: string, phase: PromptWritePhase | null) => {
@@ -4581,12 +4630,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                             + 镜
                                                         </button>
                                                     ) : null}
-                                                    {shotId ? (
+                                                    {shotId && c.shots.length === 1 ? (
+                                                        <button type="button" disabled={savingShot} onClick={() => deleteSingleShotClip(c.id, shotId)}
+                                                            className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10" data-studio-shot-delete>
+                                                            <Trash2 className="size-3" /> {t("studioLayout.deleteSingleShotAction")}
+                                                        </button>
+                                                    ) : shotId ? (
                                                         <Popconfirm title="删除这个镜头？" description="删除后本段提示词与视频需要重新生成；此操作写入制作稿。"
-                                                            okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={savingShot || c.shots.length <= 1}
+                                                            okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={savingShot}
                                                             onConfirm={() => deleteShot(shotId)}>
-                                                            <button type="button" disabled={savingShot || c.shots.length <= 1}
-                                                                title={c.shots.length <= 1 ? "这是本段唯一的镜头，删除会改变分段；可以改写内容或重新改编本集" : "删除这个镜头（写入制作稿）"}
+                                                            <button type="button" disabled={savingShot} title="删除这个镜头（写入制作稿）"
                                                                 className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10" data-studio-shot-delete>
                                                                 <Trash2 className="size-3" /> 删除
                                                             </button>
@@ -5405,9 +5458,9 @@ const FinalShotRow = memo(function FinalShotRow({
     );
 });
 
-function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, onOpenCanvas, composing, dramaId, onChanged }: {
+function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, onLocateSegment, composing, dramaId, onChanged }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[];
-    onCompose: (clips: StudioClipMedia[]) => void; onExportJianying: () => void; onOpenCanvas: () => void; composing?: boolean;
+    onCompose: (clips: StudioClipMedia[]) => void; onExportJianying: () => void; onLocateSegment?: (segmentId: string) => void; composing?: boolean;
     dramaId?: string | null; onChanged?: () => void;
     // 本集失败横幅已移到 index 集标题行中间空位行内渲染，FinalPanel 不再接收/渲染 failure，避免同页双条。
 }) {
@@ -5515,15 +5568,22 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const previewDrivenScrollTopRef = useRef<number | null>(null);
     const previewScrollRafRef = useRef<number | null>(null);
     const readiness = useMemo(() => {
+        const blockers: Array<{ index: number; id: string; reason: "unverified" | "outdated" | "archive_missing" | "missing" }> = [];
         const counts = { ready: 0, unverified: 0, outdated: 0, missing: 0 };
-        for (const clip of slots) {
-            if (clip?.outputState === "current") counts.ready++;
-            else if (clip?.outputState === "outdated") counts.outdated++;
-            else if (clip && (!clip.outputState || clip.outputState === "unverified")) counts.unverified++;
-            else counts.missing++; // No selected Clip, history only, or its archived file is missing.
-        }
-        return counts;
-    }, [slots]);
+        segments.forEach((segment, index) => {
+            const clip = slots[index];
+            if (clip?.outputState === "current") {
+                counts.ready++;
+                return;
+            }
+            const reason = clip?.outputState === "outdated" ? "outdated"
+                : clip && (!clip.outputState || clip.outputState === "unverified") ? "unverified"
+                : clip?.outputState === "archive_missing" ? "archive_missing" : "missing";
+            counts[reason === "archive_missing" ? "missing" : reason]++;
+            blockers.push({ index, id: str(segment.id), reason });
+        });
+        return { ...counts, blockers };
+    }, [segments, slots]);
     const composeReady = segments.length > 0 && readiness.ready === segments.length;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
     const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);
@@ -5671,6 +5731,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             setSubmittingNotes(false);
         }
     };
+    // Preview only archived media; the next playable segment may be beyond a missing one.
+    const nextPlayableClip = !previewFinal && clipPreview
+        ? slots.findIndex((clip, index) => index > activeClip && clip && clip.outputState !== "archive_missing") : -1;
+    const nextPlayableShot = nextPlayableClip >= 0
+        ? previewTimeline.shots.find(shot => shot.segmentIndex === nextPlayableClip && Boolean(shot.clipKey)) : undefined;
     const seekPreviewShot = useCallback((shot: FinalPreviewShot) => {
         const targetClip = slots[shot.segmentIndex];
         if (!previewFinal && (!shot.clipKey || !targetClip)) return;
@@ -5784,7 +5849,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             {/* 逐帧拉片式 HUD：分镜号与时长按播放进度实时切换，时间码取 video.currentTime。 */}
                             {previewTimeline.shots.length ? (
                                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/55 to-transparent px-3 pb-4 pt-2 text-[11px] text-white/90" data-studio-preview-hud>
-                                    <span className="truncate">第 {ep.no} 集 · 成片预览</span>
+                                    <span className="truncate" data-studio-preview-label>{previewFinal
+                                        ? t("studioLayout.finalEpisodePreview", { episode: ep.no })
+                                        : clipPreview ? t("studioLayout.finalClipPreview", { segment: activeClip + 1 })
+                                        : t("studioLayout.finalNoPreview")}</span>
                                     <span className="shrink-0" data-studio-preview-shot>分镜 {activeShot?.no ?? "—"} · {fmtDur(activeShot?.sec || 0)}</span>
                                     <span className="shrink-0 tabular-nums" data-studio-preview-timecode>时间码: {formatPreviewTimecode(previewTime)}</span>
                                 </div>
@@ -5815,6 +5883,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     className="size-full object-contain"
                                     {...playerEvents}
                                     {...previewVideoEvents}
+                                    data-studio-video="clip"
                                 />
                             ) : (
                                 <div className="text-center text-white/40">
@@ -5901,7 +5970,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <div className="text-sm font-semibold">第 {ep.no} 集 · {ep.title}</div>
                         <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground" data-studio-final-status>
                             {finalResource?.storageKey
-                                ? `成片已合成 · ${finalResource.at ? new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false }) : ""}`
+                                ? [t(finalStale ? "studioLayout.finalPreviousAvailable" : "studioLayout.finalComposed"), finalResource.at && new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false })].filter(Boolean).join(" · ")
                                 : composeReady
                                     ? t("studioLayout.finalReadyToCompose")
                                     : t("studioLayout.finalWaitingToCompose")}
@@ -5920,6 +5989,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         ].filter(Boolean).join(" · ")}</div>}
                         
                         {previewTimeline.shots.length ? <div className="mt-1 text-muted-foreground" data-studio-preview-count>{t(previewFinal ? "studioLayout.finalComposedShots" : "studioLayout.finalPlannedShots", { count: previewTimeline.shots.length })}</div> : null}
+                        {nextPlayableShot && (
+                            <button type="button" onClick={() => seekPreviewShot(nextPlayableShot)} data-studio-next-preview-clip
+                                className="mt-2 inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
+                                {t("studioLayout.finalPreviewSegment", { segment: nextPlayableClip + 1 })} <ChevronRight className="size-3" aria-hidden />
+                            </button>
+                        )}
                         <div className="mt-1 text-muted-foreground">对白与音效来自视频模型</div>
                     </div>
                     <StudioCutpointReview projectId={ep.canvasId} source={source} slots={slots} shots={cutpointShots} revision={production?.revision}
@@ -5950,6 +6025,23 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             <Scissors className="size-3.5" /> 导出剪映草稿
                         </button>
                     </div>
+                    {readiness.blockers.length > 0 && (
+                        <details data-studio-final-blockers className="rounded-lg border border-border bg-card/50 text-xs">
+                            <summary className="cursor-pointer px-3 py-2 font-medium">{t("studioLayout.finalBlockerCount", { count: readiness.blockers.length })}</summary>
+                            <ul className="divide-y divide-border border-t border-border px-3">
+                                {readiness.blockers.map(({ id, index, reason }) => (
+                                    <li key={index} data-studio-final-blocker={index + 1} className="flex flex-wrap items-center justify-between gap-1.5 py-2">
+                                        <span>{t("studioLayout.finalSegmentNumber", { segment: index + 1 })}<span className="ml-2 text-muted-foreground">{t(`studioLayout.finalBlockerReason.${reason}`)}</span></span>
+                                        {id && onLocateSegment && (
+                                            <button type="button" onClick={() => onLocateSegment(id)} className="rounded px-1 py-0.5 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+                                                {t("studioLayout.queueClip")}
+                                            </button>
+                                        )}
+                                    </li>
+                                ))}
+                            </ul>
+                        </details>
+                    )}
                 </div>
             </div>
         </div>
@@ -5960,7 +6052,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity }: {
+export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
     tab: DetailTab;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
@@ -6003,10 +6095,11 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     scriptProcessJob?: { id: string; label: string } | null;
     /** 打开该 script 作业的详情（复用队列详情弹窗）。 */
     onOpenScriptProcess?: (jobId: string) => void;
+    onLocateSegment?: (segmentId: string) => void;
     onOpenShotContinuity?: (shotId: string) => void;
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} failure={failure} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
     if (tab === "shots") return <ShotsPanel ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
-    return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onOpenCanvas={onOpenCanvas} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
+    return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

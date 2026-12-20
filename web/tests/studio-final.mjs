@@ -22,7 +22,7 @@ export async function checkStudioFinal(page, origin, theme) {
     const workflow = {};
     let revision = 1, sourceHash = "draft-A", receiptHash;
     const auditRequests = [], cutpointReads = [], cutpointSaves = [];
-    const concat = [];
+    const concat = [], deletes = [];
     let confirmFinal;
     const finalConfirmed = new Promise(resolve => { confirmFinal = resolve; });
     const source = {
@@ -55,6 +55,9 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === "/drama/episodes/ep0") return route.fulfill({ json: {
             ok: true, canvas: { id: "canvas0", revision: canvasRevision, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
         } });
+        if (path === "/canvas/projects/canvas0") return route.fulfill({ json: {
+            ok: true, project: { id: "canvas0", revision: canvasRevision, nodes: [] },
+        } });
         if (path === "/generation-logs") return route.fulfill({ json: { ok: true, logs: [{
             id: "log-first-v2", status: "success", projectId: "canvas0", nodeId: "h3", segmentId: "clip-A",
             outputs: [{ storageKey: "video:first-v2" }], startedAt: "2025-02-03T10:02:00Z", finishedAt: "2025-02-03T10:03:00Z",
@@ -74,7 +77,15 @@ export async function checkStudioFinal(page, origin, theme) {
             } });
         }
         if (path === production + "/ops" && request.method() === "POST") {
-            const [op] = request.postDataJSON().ops;
+            const { ops: [op], expectedRevision } = request.postDataJSON();
+            if (op.type === "delete_director_clip") {
+                deletes.push({ op, expectedRevision });
+                source.segments = source.segments.filter(s => s.id !== "B");
+                source.shots = source.shots.filter(s => s.id !== "S3");
+                segments.splice(segments.findIndex(s => s.id === "clip-B"), 1);
+                revision++;
+                return route.fulfill({ json: { ok: true } });
+            }
             if (op.type === "set_final_cutpoint_review") {
                 cutpointSaves.push(op);
                 const { left, right, decision } = op;
@@ -151,6 +162,19 @@ export async function checkStudioFinal(page, origin, theme) {
     });
     await rows.first().waitFor();
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);
+    await expectShot(1, "video:first", 0);
+    const label = panel.locator("[data-studio-preview-label]");
+    assert.equal(await label.textContent(), "片段预览 · 第 1 段");
+    const blockers = panel.locator("[data-studio-final-blockers]");
+    await blockers.locator("summary").click();
+    assert.deepEqual(await blockers.locator("[data-studio-final-blocker] > span").allTextContents(), [
+        "第 1 段有视频，缺少与当前输入匹配的回执", "第 2 段没有选用的视频", "第 3 段有视频，缺少与当前输入匹配的回执",
+    ]);
+    await blockers.locator("summary").click();
+    await panel.getByRole("button", { name: "预览第 3 段" }).click();
+    await expectShot(4, "video:third", 0);
+    assert.equal(await label.textContent(), "片段预览 · 第 3 段");
+    await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-partial.png" });
     assert.equal(await readiness.innerText(), "可合成 0/3 段 · 待核对 2 段 · 缺片 1 段");
@@ -274,6 +298,8 @@ export async function checkStudioFinal(page, origin, theme) {
     } finally { confirmFinal(); }
     assert.deepEqual(concat.map(c => [c.videos, c.durations]), [[["video:first", "video:second", "video:third"], [2, 2, 4]]]);
     await page.waitForFunction(() => document.querySelector('video[data-studio-video="final"]')?.readyState >= 2);
+    assert.equal(await label.textContent(), "第 1 集 · 整集成片");
+    assert.equal(await blockers.count(), 0);
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);
     assert.equal(await note.inputValue(), "保留回头动作");
     assert.equal(await missingNote.inputValue(), "预留这个动作");
@@ -388,5 +414,25 @@ export async function checkStudioFinal(page, origin, theme) {
     await expectShot(1, "video:first-v2", 0);
     assert.equal(concat.length, concatsBefore);
     assert.equal(auditRequests.length, auditsBefore);
+    await page.locator('[data-studio-workspace="story"]').click();
+    const shot = id => page.locator(`[data-studio-script-shot="${id}"]`);
+    await shot("S3").click();
+    const deleteShot = page.locator("[data-studio-shot-delete]");
+    assert.equal((await deleteShot.textContent()).trim(), "删除镜头及所在段");
+    await deleteShot.click();
+    const deletion = page.locator(".ant-modal-confirm").filter({ hasText: "删除这个镜头及所在剧情段？" });
+    await deletion.getByRole("button", { name: /取\s*消/ }).click({ timeout: 10_000 }).catch(async error => {
+        throw new Error("Deletion dialogs: " + JSON.stringify(await page.locator(".ant-modal").allTextContents()), { cause: error });
+    });
+    await deletion.waitFor({ state: "hidden" });
+    assert.deepEqual(deletes, []);
+    await deleteShot.click();
+    const expectedRevision = revision;
+    await deletion.getByRole("button", { name: "删除剧情段" }).click();
+    await shot("S3").waitFor({ state: "detached" });
+    assert.deepEqual(deletes, [{ expectedRevision,
+        op: { type: "delete_director_clip", segmentId: "B", expectedCanvasRevision: canvasRevision, confirmed: true } }]);
+    assert.equal(await shot("S2").count(), 1);
+    assert.equal(await shot("S4").count(), 1);
     console.log(theme, "passed: full shot list, missing video, cross-Clip seek/navigation/download, stable review notes, ordered composition and final seek");
 }

@@ -3856,7 +3856,9 @@ export class EpisodeProductionService {
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let validatedDirectorFingerprint: string | null | undefined;
         const mutate = (record: ProductionRecord) => {
-            if ((canvasClipEdit || input.orchestrationIntentHash) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
+            // An explicit delete baseline protects the confirmed shot membership, even before canvas materialization.
+            const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip");
+            if ((canvasClipEdit || input.orchestrationIntentHash || guardedClipDelete) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
             if (input.adoptions) {

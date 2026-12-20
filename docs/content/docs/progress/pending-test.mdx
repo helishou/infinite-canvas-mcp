@@ -4,6 +4,8 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Delete a one-shot segment from the script or storyboard. Cancel must leave it intact; confirmation removes the segment from production and the canvas while preserving archived media. A concurrent edit must reject a stale confirmation.
+- Open the final-cut page for an episode with only some segment videos. Check that preview identifies the segment, that the next playable segment can be selected, and that each blocker links to its storyboard card. After verification and composition, the player should show the full cut; a stale cut remains separately downloadable.
 - In Project Assets → Characters → Voice sample, bind an audio asset or an existing preset, save the bound sample as a preset, and reload. Editing or removing a preset must not change an existing character binding. The Settings page no longer contains a voice library.
 
 - In the storyboard, cards with archived video dimensions show the resolution without requesting the original video. Older cards probe the video only after the poster loads; if it fails, the same video shows a paused preview.
