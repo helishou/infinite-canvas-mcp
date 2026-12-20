@@ -54,7 +54,9 @@ try {
     await video.evaluate(el => {
         el.addEventListener("seeked", () => { el.dataset.firstSeek = String(el.currentTime); }, { once: true });
     });
-    await dialog.getByRole("button", { name: "复听", exact: true }).click();
+    const listen = dialog.getByRole("button", { name: "复听", exact: true });
+    assert.equal(await listen.isEnabled(), true, "an offline plan with a shot window must offer accessible playback");
+    await listen.click();
     await page.waitForFunction(() => document.querySelector("video")?.dataset.firstSeek);
     const firstSeek = Number(await video.getAttribute("data-first-seek"));
     assert.ok(Math.abs(firstSeek - 1.75) < 0.12, "the second shot begins with context; no fallback to zero");

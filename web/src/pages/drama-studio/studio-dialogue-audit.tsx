@@ -275,7 +275,8 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash,
                                                     {line.heardText && line.status !== "matched" ? <p className="break-words text-xs text-muted-foreground">识别：{line.heardText}</p> : null}
                                                     {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
                                                 </div>
-                                                <Button size="small" disabled={!window} onClick={() => window && listen(window)}>{t("dialogueAudit.listen")}</Button>
+                                                <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
+                                                    disabled={!window} onClick={() => window && listen(window)}>{t("dialogueAudit.listen")}</Button>
                                                 {line.reviewCues?.map(cue => (
                                                     <div key={`${cue.kind}:${cue.start}:${cue.end}`} className="col-span-2 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
                                                         <p className="text-muted-foreground">{t("dialogueAudit.intraLineGap", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}</p>
