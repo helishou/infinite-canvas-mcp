@@ -11,6 +11,7 @@ test("sorting and toggling do not turn a derived image into an authored addition
     const prior = { additions: [manual], disabled: [outfit.id] };
     assert.deepEqual(sourceReferenceListEdit(clip, prior, [manual, { ...scene, enabled: false }]), { disabled: [outfit.id, scene.id] });
     assert.deepEqual(prior.additions, [manual]);
+    assert.deepEqual(sourceReferenceListEdit(clip, {}, [scene, manual, { ...manual, id: "group-snapshot", groupId: "g" }]), { disabled: [] });
 });
 
 test("additions, replacement and removal retain only the intended manual override and scoped tombstone", () => {

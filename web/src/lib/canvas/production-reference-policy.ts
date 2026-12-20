@@ -1,12 +1,14 @@
 import { referenceEditContentKey, referencePolicyMediaKey } from "@basketikun/canvas-agent/reference-contract";
 
 type Row = Record<string, any>;
+type PolicyListEdit = { disabled: string[]; additionsMode?: "replace"; additions?: Row[]; excluded?: Row[] };
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
 const frameReference = (r: Row) => r.role === "storyboard" || r.role === "keyframe";
 
 /** The SDK supplies the edited ordinary list; the production source owns only explicit
  * additions and exclusions. Never freeze all displayed/derived bindings into that policy. */
-export function sourceReferenceListEdit(clip: Row, sourcePolicy: Row, desired: Row[], removed: Row[] = []) {
+export function sourceReferenceListEdit(clip: Row, sourcePolicy: Row, editableRows: Row[], removed: Row[] = []): PolicyListEdit {
+    const desired = editableRows.filter(r => !frameReference(r) && !r.groupId);
     const before = new Map(rows(clip.referenceBindings).map(r => [String(r.id), r]));
     const explicit = new Map(rows(sourcePolicy.additions).map(r => [String(r.id), r]));
     const desiredIds = new Set(desired.map(r => String(r.id)));

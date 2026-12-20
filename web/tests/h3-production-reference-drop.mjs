@@ -166,7 +166,7 @@ try {
             assert.deepEqual(row(right).referenceBindings.map(ref => [ref.storageKey, ref.role]), [["image:mountain", "scene"], ["image:prop", "prop"], ["image:blocking", "blocking"]]);
             const newId = row(right).referenceBindings[2].id;
             assert.notEqual(newId, a.id);
-            if (start === 1) assert.deepEqual(writes.at(-1).request.ops[0].additions.map(ref => ref.id), [newId],
+            assert.deepEqual(writes.at(-1).request.ops[0].additions.map(ref => ref.id), [newId],
                 "dragging one new image must not turn the two existing projected references into source additions");
             assert.deepEqual(row(right).storyboardShots, targetShotsBefore, "copying a reference does not touch formal Shot timing");
             // Reload to prove that the drag did not just mutate a temporary grid.
@@ -354,6 +354,15 @@ try {
             await anchorNode.click({ position: { x: 35, y: 15 } });
             assert.equal(await identityGrid.locator(".minimax-ref-clip.has-ref").count(), 2);
             console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
+            if (theme === "light") {
+                // Both theme runs use the same database, but they are independent edits.
+                // Clearing only the projected canvas does not undo the first run's authored overrides.
+                await service.edit(productionOwner, {
+                    operationId: "reset-reference-policy-between-themes", expectedRevision: service.get(productionOwner).revision,
+                    ops: ["a", "b"].map(segmentId => ({ type: "set_segment_reference_policy", segmentId,
+                        mode: "auto", additionsMode: "replace", additions: [] })),
+                });
+            }
         }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {
                 if (!loaded.has(theme)) { loaded.add(theme); reset(); }
