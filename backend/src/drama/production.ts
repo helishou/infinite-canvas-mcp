@@ -11,7 +11,7 @@ import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-a
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
-import { sourceClipTiming } from "./clip-timing.js";
+import { matchesSourceClipTiming, sourceClipTiming } from "./clip-timing.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
@@ -3536,8 +3536,7 @@ export class EpisodeProductionService {
         if (row) {
             group.nodeId = row.nodeId;
             group.segmentId = row.segmentId;
-            if (row.clip.sourceShotId === group.shotIds.join("~")
-                && Number(row.clip.duration) === timing.duration) return;
+            if (matchesSourceClipTiming(row.clip, timing)) return;
         } else {
             // Do not write through a physical address inherited from a different
             // source target. Give this target its own execution identity.
@@ -3564,7 +3563,7 @@ export class EpisodeProductionService {
             source: { kind: "system", clientId: "production:align-clip-prompt-target", label: "对齐正式 Clip 镜头分组" },
         }).project : canvas;
         const repaired = segmentExecutionTargets(projected.nodes, owner, { targetIds: targets }).get(group.id);
-        if (!repaired || repaired.clip.sourceShotId !== group.shotIds.join("~") || Number(repaired.clip.duration) !== timing.duration) throw new Error(`无法对齐正式 Clip ${group.id} 的画布落点`);
+        if (!repaired || !matchesSourceClipTiming(repaired.clip, timing)) throw new Error(`无法对齐正式 Clip ${group.id} 的画布落点`);
         group.nodeId = repaired.nodeId;
         group.segmentId = repaired.segmentId;
     }

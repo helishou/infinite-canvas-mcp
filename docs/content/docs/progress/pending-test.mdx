@@ -4,6 +4,14 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Open Director in light and dark themes and at narrow widths. Expand the tool activity and check long tool names, the progress badge, usage and stop controls.
+- Move a borrowed outfit before the identity photo, then try moving a cited outfit to a different Subject. Verify the wearer keeps their name and conflicting changes leave the original prompt and references intact.
+- Export a Jianying draft with WebM or MOV clips whose archive keys have no suffix. Verify the ZIP materials and draft references use the registered format, and an unknown container is flagged in preflight. Change the draft folder while an export is pending: the first download should arrive and the new options should still need their own check.
+- Restart after engine acceptance but before the parent saves its child pointer. Recovery should reconnect to the original job without another submit; cancellation should only contact the original engine.
+- Prepare a new Clip that has no prior canvas row, then repair an existing Clip whose cut points shifted without changing total duration. Verify formal Shot order, cut points, and retained output history.
+- Export archived WebM and MOV entries with opaque storage keys as a Jianying draft. Verify ZIP filenames and draft references agree.
+- Return missing-node and invalid-choice errors through a mock ComfyUI 400. Verify task diagnostics show the failing node and choices without credentials or another submission.
+- Enable storyboard composition in a test Clip and identify two shot images by binding ID, with a scene reference and a spoken “[Shot 9] &lt;Picture 3&gt;”. Verify only the two intended panels appear in shot order and the spoken text stays unchanged.
 - In a test episode, open the queue while a video runs directly from H3. Check that the same task appears once, and a batch that has not dispatched a child or an executor awaiting confirmation is shown as waiting. Rebuild a parked pipeline with a terminal prompt task receipt; the old queue row should settle without resubmission.
 - Delete a one-shot segment from the script or storyboard. Cancel must leave it intact; confirmation removes the segment from production and the canvas while preserving archived media. A concurrent edit must reject a stale confirmation.
 - Open the final-cut page for an episode with only some segment videos. Check that preview identifies the segment, that the next playable segment can be selected, and that each blocker links to its storyboard card. After verification and composition, the player should show the full cut; a stale cut remains separately downloadable.

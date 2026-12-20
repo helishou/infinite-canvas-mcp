@@ -474,3 +474,24 @@ test("completed output includes second-pass settings, while its existing first p
     assert.deepEqual(runner.preview(input).clips.map(clip => clip.segmentId), ["clip-1"]);
     assert.equal(submitted.length, 2);
 });
+
+test("replaying a discarded confirmation does not replace a newer owner or selected take", async t => {
+    const { db, stores, runner, segment, settle, submitted } = fixture(t, 1, true);
+    const first = runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1" }, "discarded");
+    await settle(first.id, "awaiting_confirmation");
+    const cancelled = runner.resolveConfirmation(first.id, decision(db, first.id, "discard"));
+    assert.equal(segment().resultStorageKey, "old:key");
+    const second = runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1", forceRegenerate: true }, "replacement");
+    await settle(second.id, "awaiting_confirmation");
+    const before = structuredClone(segment());
+    await runner.reconcileTerminal(cancelled);
+    assert.deepEqual(segment(), before);
+    runner.resolveConfirmation(second.id, decision(db, second.id, "keep_first_pass"));
+    await settle(second.id, "succeeded");
+    const kept = structuredClone(segment());
+    const revision = stores.projects.get("p")!.revision;
+    await runner.reconcileTerminal(cancelled);
+    assert.deepEqual(segment(), kept);
+    assert.equal(stores.projects.get("p")!.revision, revision);
+    assert.equal(submitted.length, 2);
+});

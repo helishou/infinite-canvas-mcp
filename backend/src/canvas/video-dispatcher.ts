@@ -314,11 +314,23 @@ export class CanvasVideoDispatcher {
     cancel(id: string) {
         const task = this.stores.tasks.get(id);
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
+        let sentEngineCancel = false;
         for (const child of this.children.get(id) || []) {
             const engineTask = this.engineTasks.get(child);
-            if (engineTask) void new CanvasEngineClient(engineTask.target.baseUrl, engineTask.target.token).cancel(engineTask.taskId);
+            if (engineTask) {
+                sentEngineCancel = true;
+                void new CanvasEngineClient(engineTask.target.baseUrl, engineTask.target.token).cancel(engineTask.taskId);
+            }
             try { this.concat.cancel(child); } catch {}
             try { this.directVideo?.cancel(child); } catch {}
+        }
+        if (!sentEngineCancel) {
+            // After a restart only the accepted receipt survives. Engine IDs are
+            // scoped to their original channel; a moved or incomplete target stays local.
+            try {
+                const receipt = this.recoveryTarget(task);
+                if (receipt && !receipt.incomplete) void new CanvasEngineClient(receipt.target.baseUrl, receipt.target.token).cancel(receipt.engineTaskId);
+            } catch { /* Original channel no longer configured; never guess a replacement. */ }
         }
         const cancelled = this.stores.tasks.cancel(id);
         const input = task.input as CanvasVideoGenerationInput;

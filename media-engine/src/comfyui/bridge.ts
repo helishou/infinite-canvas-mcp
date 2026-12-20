@@ -1,3 +1,5 @@
+import { ComfyPromptResponseError, readComfyPromptResponse, type ComfyPromptSubmission } from "./prompt-response.js";
+export { formatComfyNodeErrors, formatComfyPromptErrorDetails, type ComfyPromptSubmission } from "./prompt-response.js";
 import { comfyWorkflowSwitch } from "./workflow-switch.js";
 import { ComfyExecutionClock, comfyTimeoutMessage, readComfyQueueState, resolveComfyTimeoutMs } from "./execution-clock.js";
 import path from "node:path";
@@ -83,62 +85,6 @@ export function extractComfyErrorMessage(status: any): string {
     }
     if (typeof status.status_str === "string") return `ComfyUI 执行失败（${status.status_str}）`;
     try { return `ComfyUI 执行失败：${JSON.stringify(status).slice(0, 1500)}`; } catch { return "ComfyUI 执行失败"; }
-}
-
-/**
- * 把 ComfyUI /prompt 回执里的 node_errors 排成可读的多行文本。
- * 保留 "Prompt outputs failed validation" 头部（上层 failureLayer 分类依赖 validation 关键字）；
- * 缺 class_type / errors、非对象、循环引用一律容错，最后回落成截断的原始 JSON。
- */
-export function formatComfyNodeErrors(nodeErrors: unknown): string {
-    const header = "Prompt outputs failed validation";
-    const fallback = () => {
-        try { return `${header}: ${JSON.stringify(nodeErrors).slice(0, 1500)}`; }
-        catch { return `${header}: [node_errors 无法序列化]`; }
-    };
-    if (!nodeErrors || typeof nodeErrors !== "object" || Array.isArray(nodeErrors)) return fallback();
-    try {
-        const lines = Object.entries(nodeErrors as Record<string, unknown>).map(([id, raw]) => {
-            const node = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-            const classType = node.class_type == null || node.class_type === "" ? "?" : String(node.class_type);
-            const errors = Array.isArray(node.errors) ? node.errors : [];
-            const detail = errors.map((entry) => {
-                if (entry && typeof entry === "object") {
-                    const item = entry as Record<string, unknown>;
-                    return String(item.message || item.details || item.type || "");
-                }
-                return String(entry ?? "");
-            }).filter(Boolean).join("; ");
-            let extra = detail;
-            if (!extra) {
-                try { extra = JSON.stringify(raw).slice(0, 300); } catch { extra = "无错误详情"; }
-            }
-            return `${id}(${classType}): ${extra}`;
-        });
-        return lines.length ? `${header}:\n${lines.join("\n")}` : fallback();
-    } catch {
-        return fallback();
-    }
-}
-
-/**
- * HTTP 非 200 的 details 文本：先试着按 JSON 解析，命中 node_errors 走排版；
- * 只有 error.message 时保留其校验头；解析失败回落原文。
- */
-export function formatComfyPromptErrorDetails(details: string): string {
-    if (!details) return "";
-    try {
-        const parsed = JSON.parse(details) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            if (parsed.node_errors !== undefined) return formatComfyNodeErrors(parsed.node_errors);
-            const error = parsed.error;
-            if (error && typeof error === "object") {
-                const message = String((error as Record<string, unknown>).message ?? "");
-                if (message) return message;
-            }
-        }
-    } catch { /* 非 JSON 原文，照原样回传 */ }
-    return details;
 }
 
 export type H3ActualSubmission = {
@@ -1060,7 +1006,8 @@ export class ComfyUiBackend {
         const outcome = readSubmission(current, events)?.record.outcome;
         // 提交窗口内的失败不能简单置 failed：/prompt 可能已入队，只能回查不能重提。
         if (outcome === "unknown") {
-            if (isDefiniteRejection(error)) {
+            // Diagnostic text may contain node 429 or an option named ECONNREFUSED. Classify the HTTP status alone.
+            if (isDefiniteRejection(error instanceof ComfyPromptResponseError ? `HTTP ${error.status}` : error)) {
                 writeSubmission(this.deps.tasks, id, { outcome: "not_submitted", retryClass: "correct_input", provider: "local", force: true });
             } else if (holdUnknownSubmission(this.deps.tasks, id, message)) {
                 return;
@@ -2442,8 +2389,6 @@ function comfyUnavailableMessage(promptId: string, code: string) {
 
 export type ComfyHistoryRead = { kind: "history"; history: Record<string, any> } | { kind: "missing" } | { kind: "retry" } | { kind: "unavailable"; code: string };
 
-export type ComfyPromptSubmission = { prompt_id: string; node_errors?: unknown };
-
 /**
  * POST /prompt：只在「可证明请求没有到达 ComfyUI」时重试。
  *
@@ -2466,19 +2411,19 @@ export async function submitComfyPrompt(options: {
     const delayMs = Math.max(0, options.delayMs ?? 2500);
     for (let attempt = 1; ; attempt += 1) {
         options.signal.throwIfAborted();
+        let response: Response;
         try {
-            const response = await fetch(`${options.comfyUrl}/prompt`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt: options.workflow, client_id: options.clientId }), signal: options.signal });
-            if (!response.ok) { const raw = (await response.text()).trim().replace(/\s+/g, " ").slice(0, 4000); const details = formatComfyPromptErrorDetails(raw); throw new Error(`ComfyUI /prompt failed: HTTP ${response.status}${details ? `: ${details}` : ""}`); }
-            const body = await response.json() as { prompt_id?: string; node_errors?: unknown };
-            if (!body.prompt_id) throw new Error(body.node_errors ? formatComfyNodeErrors(body.node_errors) : "ComfyUI did not return prompt_id");
-            return { prompt_id: body.prompt_id, ...(body.node_errors === undefined ? {} : { node_errors: body.node_errors }) };
+            response = await fetch(`${options.comfyUrl}/prompt`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt: options.workflow, client_id: options.clientId }), signal: options.signal });
         } catch (error) {
             const code = notSentCode(error);
             if (!code) throw error;
             options.onNotSent?.(error, attempt);
             if (attempt >= attempts) throw Object.assign(new Error(notSentDiagnostic(code)), { code, cause: error });
             await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
         }
+        // Received a response: a connection code echoed in its body is not a transport failure.
+        return readComfyPromptResponse(response);
     }
 }
 

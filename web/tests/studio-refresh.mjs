@@ -8,7 +8,7 @@ import { createServer } from "vite";
 const server = await createServer({
     root: path.resolve(import.meta.dirname, ".."),
     server: { port: 0, host: "127.0.0.1", hmr: false },
-    optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html", "tests/studio-version-ownership.html"] },
+    optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: [...(process.argv.includes("--final-entry") ? ["index.html"] : []), "tests/studio-refresh.html", "tests/studio-version-ownership.html"] },
 });
 const checkProfile = process.argv.includes("--profile");
 const checkInbox = process.argv.includes("--inbox");

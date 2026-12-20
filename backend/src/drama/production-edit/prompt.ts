@@ -1,6 +1,7 @@
 import { authoredPromptForWrite, compileReferenceSubmission, noDialogue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
+import { matchesSourceClipTiming, sourceClipTiming } from "../clip-timing.js";
 import { segmentExecutionIndex } from "../segment-execution.js";
 import { clipShots, rows as clipRows } from "../clip-storyboard.js";
 import { completeAuthorizedPromptWrite } from "../../segment-prompt-events.js";
@@ -111,8 +112,16 @@ function planClipPromptWrite(
     if (!target || !nodeId || !segmentId) missingClip(ctx, targetId);
     if (target.nodeId !== nodeId || target.segmentId !== segmentId) throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
     const segment = target.clip;
-    // prepare_targets may materialize an empty shell without sourceShotId.
-    // A populated, contradictory membership is different: never silently use it.
+    // Writes by physical address and atomic replacements cannot rebind a Clip as a side effect.
+    // A valid prompt must not mark the wrong Shot schedule ready; preparing aligns the existing target first.
+    if (draft.director && isSubjectPromptAssembly(draft.director.source)
+        && !matchesSourceClipTiming(segment, sourceClipTiming(draft.director.source, group))) {
+        const message = `Clip ${targetId} 的画布镜头或逐镜时长与源稿不一致；请先用 production_prepare_targets 对齐该 Clip 后再写入。`;
+        throw Object.assign(new Error(message), { code: "CLIP_SHOT_BINDING_MISMATCH", suggestedAction: {
+            tool: "production_prepare_targets", input: { ...ctx.owner, expectedRevision: ctx.productionRevision,
+                targets: [`segment:${targetId}`], operationId: crypto.randomUUID() }, message,
+        } });
+    }
     if (segment.sourceShotId && segment.sourceShotId !== group.shotIds.join("~") && op.allowDirectClipEdit !== true)
         throw Object.assign(new Error(`Clip ${targetId} 的画布镜头分组与源稿不一致；请先核对该 Clip 的分组`), { code: "CLIP_SHOT_BINDING_MISMATCH" });
     // Projection membership establishes identity, not publication. Only the first

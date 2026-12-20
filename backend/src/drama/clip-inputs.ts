@@ -1,6 +1,6 @@
 import { segmentLookBaselines, shotOutfits } from "./shot-outfits.js";
 import { referencePolicyMediaKey } from "./reference-policy-media.js";
-import { sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
+import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
@@ -173,6 +173,23 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     const before = pictures(beforeMap), after = pictures(afterMap);
     const formal = Boolean(object(previous.productionClipProjection).targetId);
     const changedSubjects = formal && JSON.stringify(beforeMap.subjectMap.map(row => row.id)) !== JSON.stringify(afterMap.subjectMap.map(row => row.id));
+    // A replacement can keep every binding ID and ordinal while transferring
+    // a cited picture to a different Subject. Compare owners, not image bytes:
+    // changing the donor image is valid if its wearer remains the same.
+    if (formal && beforeMap.authoredReferencePrompt !== undefined) {
+        const cited = new Set([...noDialogue(beforeMap.authoredReferencePrompt).matchAll(/<Picture\s+(\d+)>/giu)].map(match => Number(match[1])));
+        const nextSlots = new Map(after.map((id, index) => [id, index + 1]));
+        for (const ordinal of cited) {
+            const id = before[ordinal - 1], nextSlot = nextSlots.get(id);
+            if (!nextSlot) continue; // The removal check below reports a disappeared binding.
+            const owner = beforeMap.subjectMap.find(row => row.pictures.includes(ordinal));
+            const nextOwner = afterMap.subjectMap.find(row => row.pictures.includes(nextSlot));
+            if (owner && owner.id !== nextOwner?.id) {
+                throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${owner.name} 的 <Picture ${ordinal}>（${id}）在替换后${nextOwner ? "属于" + nextOwner.name : "不再绑定该主体"}；请先修正正文中的该引用`),
+                    { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: ordinal, subjectId: owner.id });
+            }
+        }
+    }
     if (!changedSubjects && before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
     const clash = beforeMap.issues.find(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_directive_conflict");
     if (formal && clash) throw Object.assign(new Error(clash.message), { code: "CLIP_PICTURE_CONFLICT" });
@@ -2040,8 +2057,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const structural = structure?.targets.has(group.id);
         const formalTiming = structural && data.director ? sourceClipTiming(data.director.source, group) : undefined;
         if (existing?.productionClipProjection?.targetId && data.director && (
-            structural && (projectedShotIds(existing).join("~") !== group.shotIds.join("~")
-                || Number(existing.duration) !== formalTiming?.duration)
+            structural && !matchesSourceClipTiming(existing, formalTiming)
             || forceBoundaryTargets?.has(group.id) && existing.productionClipProjection.targetId !== group.id
         )) {
             if (hasActiveH3SegmentTask(existing)) throw new Error("Clip 正在执行任务，请在任务结束后调整边界");

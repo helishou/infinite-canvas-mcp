@@ -3082,6 +3082,78 @@ test("prepare_targets repairs imported regroup drift, reports physical Clip rows
     assert.equal(f.stores.tasks.list().length, 0);
 });
 
+test("prepare_targets reconstructs a missing Clip row from the current Shot partition even without an orphan row", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, shotIds } = threeShotMergeSource();
+    const before = await save(f.episode, "ep", d), [neighbor, missing] = before.draft.clipGroups;
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const row = (g: typeof missing) => (read().nodes as any[]).find(n => n.id === g.nodeId)?.metadata.segments.find((s: any) => s.id === g.segmentId);
+    const originalNeighbor = row(neighbor);
+    f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "delete_h3_segment", nodeId: missing.nodeId!, segmentId: missing.segmentId! },
+    ], { runtimeWrite: true });
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const receipt = await runner.prepareTargets("ep", before.revision, ["segment:old-seg"], "recover-deleted-only");
+    assert.equal(receipt.layoutReceipt?.clips?.[0]?.state, "created");
+    assert.equal(row(missing)?.sourceShotId, shotIds.slice(1).join("~"));
+    assert.deepEqual(row(missing).storyboardShots.map((s: any) => [s.id, s.duration]), [[shotIds[1], 5], [shotIds[2], 5]]);
+    assert.equal(row(missing).duration, 10);
+    assert.equal(row(missing).prompt, "");
+    assert.deepEqual(row(neighbor), originalNeighbor);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("prepare and prompt authoring both repair stale Shot timing even when the segment total still matches", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, source, shotIds } = threeShotMergeSource();
+    source.segments[0].shot_ids = shotIds;
+    source.segments.splice(1, 1);
+    const before = await save(f.episode, "ep", d), [group] = before.draft.clipGroups;
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const row = () => (read().nodes as any[]).find(n => n.id === group.nodeId)?.metadata.segments.find((s: any) => s.id === group.segmentId);
+    const drift = (storageKey: string) => f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: {
+            duration: 14, storyboardShots: shotIds.map((id, i) => ({ id, duration: [5, 4, 5][i] })),
+            status: "success", resultStorageKey: storageKey, tailFrameAnchor: { storageKey: "image:old-tail" },
+        } },
+    ], { runtimeWrite: true });
+    const expectFixed = (storageKey: string) => {
+        const active = row();
+        assert.equal(active.sourceShotId, shotIds.join("~"));
+        assert.deepEqual(active.storyboardShots.map((slot: any) => [slot.id, slot.duration]), shotIds.map((id, i) => [id, [4, 5, 5][i]]));
+        assert.equal(active.duration, 14);
+        assert.equal(active.resultStorageKey, undefined);
+        assert.equal(active.tailFrameAnchor, undefined);
+        assert.ok(active.results.some((take: any) => take.storageKey === storageKey));
+    };
+    drift("video:old-prepare");
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    await runner.prepareTargets("ep", before.revision, ["segment:seg12"], "repair-slot-timing");
+    expectFixed("video:old-prepare");
+    drift("video:old-author");
+    // A physical address must keep its original target/version. It may not mark stale timing ready.
+    const snapshot = read(), current = f.episode.get("ep");
+    const byAddress = { ...writeMergedPrompt(shotIds[0]), shotId: undefined, nodeId: group.nodeId, segmentId: group.segmentId };
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId: "write-to-stale-timeline", ops: [byAddress] }), /production_prepare_targets/);
+    assert.equal(f.episode.get("ep").revision, current.revision);
+    assert.deepEqual(read(), snapshot);
+    await f.episode.edit("ep", { operationId: "write-despite-wrong-cut", ops: [writeMergedPrompt(shotIds[0])] });
+    expectFixed("video:old-author");
+    assert.equal(row().prompt, writeMergedPrompt(shotIds[0]).prompt);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("regrouping cannot silently drop a Shot owned by the retained target", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, shotIds } = threeShotMergeSource();
+    const before = await save(f.episode, "ep", d), snapshot = f.db.getCanvasProject(projectId);
+    const op = { type: "set_director_segment_group", segmentId: "old-seg", shotIds: [shotIds[1]], removeSegmentIds: [] };
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId: "drop-owned-shot", ops: [op] }), /每个输出 Shot 必须且只能归属一个 Clip/);
+    assert.equal(f.episode.get("ep").revision, before.revision);
+    assert.deepEqual(f.db.getCanvasProject(projectId), snapshot);
+    assert.equal(f.episode.operationReceipt("ep", "drop-owned-shot"), undefined);
+});
+
 test("a Clip with the right Shot IDs but stale duration repairs before the prompt is marked ready", async t => {
     const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     const { d, source, shotIds } = threeShotMergeSource();

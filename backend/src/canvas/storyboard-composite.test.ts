@@ -71,3 +71,13 @@ test("composite output preserves aspect ratio and does not upscale the short edg
     assert.deepEqual(pixelAt(50, 50), [255, 0, 0, 255]);
     assert.deepEqual(pixelAt(150, 50), [0, 0, 255, 255]);
 });
+
+test("dialogue cannot introduce a storyboard panel or change its assigned shot", () => {
+    const plan = storyboardCompositePlan({
+        mode: "ref2va", storyboardCompositeEnabled: true,
+        referenceBindings: ["a", "b", "not-a-panel"].map(storyboardBinding),
+        prompt: "[Shot 1] <Picture 1> <d>say [Shot 9] and <Picture 3></d>\n[Shot 2] <Picture 2>",
+    });
+    assert.deepEqual(plan?.sourceBindingIds, ["a", "b"]);
+    assert.deepEqual(plan?.panels.map(panel => panel.shotNumbers), [[1], [2]]);
+});

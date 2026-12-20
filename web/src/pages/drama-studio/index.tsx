@@ -1711,12 +1711,13 @@ function DramaStudioInner() {
         if (!jianyingReady) return void message.warning("没有可导出的视频段，请先生成或修复素材");
         if (jianyingMissing && !jianyingSkipMissing) return void message.warning(`还有 ${jianyingMissing} 段不可导出，请勾选跳过后再继续`);
         if (jianyingStale && !jianyingSkipStale) return void message.warning(`还有 ${jianyingStale} 段为旧版本，请勾选确认使用旧版本`);
+        const requestId = jianyingRequestId.current;
         const ok = await exportJianying("jianying", {
             root: jianyingRoot.trim(), captions: jianyingCaptions,
             revision: jianyingPreview?.revision,
             allowIncomplete: jianyingSkipMissing, allowStale: jianyingSkipStale,
         });
-        if (ok) {
+        if (ok && jianyingRequestId.current === requestId) {
             setJianyingRequested(true);
             try { localStorage.setItem("drama-studio:jianying-root", jianyingRoot.trim()); } catch { /* 隐私模式忽略 */ }
         }
@@ -3860,7 +3861,7 @@ function DramaStudioInner() {
                                 <button type="button" disabled={jianyingLoading || busy === "export" || !jianyingReady || (jianyingMissing > 0 && !jianyingSkipMissing) || (jianyingStale > 0 && !jianyingSkipStale) || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianying()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{busy === "export" ? "导出中…" : "下载剪映草稿 ZIP"}</button>
                             </>
                         ) : (
-                            <button type="button" disabled={jianyingLoading || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void runJianyingPrecheck()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{jianyingLoading ? "检查中…" : "检查导出内容"}</button>
+                            <button type="button" disabled={jianyingLoading || busy === "export" || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void runJianyingPrecheck()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{jianyingLoading ? "检查中…" : "检查导出内容"}</button>
                         )}
                     </div>
                 }

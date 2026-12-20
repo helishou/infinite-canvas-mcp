@@ -62,11 +62,29 @@ export function mediaReadable(filePath: string, expectedBytes: number): boolean 
     }
 }
 
-/** 无 kind 字段时，用 mime 或 storageKey 扩展名确认这是视频，不用“有 URL”冒充视频。 */
-export function isVideoMedia(media: Pick<MediaFile, "mimeType" | "storageKey">): boolean {
-    if (String(media.mimeType || "").toLowerCase().startsWith("video/")) return true;
-    const generic = !media.mimeType || /^(application\/octet-stream|binary\/octet-stream)$/i.test(media.mimeType);
-    return generic && /\.(mp4|m4v|mov|webm|mkv|avi|mpeg|mpg)$/i.test(String(media.storageKey || "").split(/[?#]/, 1)[0]);
+type VideoFileInfo = { storageKey: string; filePath?: string; mimeType?: string | null };
+
+const videoSuffixes: Record<string, string[]> = {
+    "video/mp4": ["mp4", "m4v", "mov"], "video/x-m4v": ["m4v"], "video/quicktime": ["mov"],
+    "video/webm": ["webm"], "video/x-matroska": ["mkv"], "video/x-msvideo": ["avi"], "video/avi": ["avi"],
+    "video/mpeg": ["mpeg", "mpg"], "video/mp2t": ["ts", "mts", "m2ts"], "video/ogg": ["ogv"],
+    "video/x-ms-wmv": ["wmv"], "video/x-flv": ["flv"], "video/3gpp": ["3gp"], "video/3gpp2": ["3g2"],
+};
+const knownVideoSuffixes = new Set(Object.values(videoSuffixes).flat());
+const videoMime = (media: VideoFileInfo) => (media.mimeType || "").split(";", 1)[0].trim().toLowerCase();
+
+/** MediaStore keys are normally opaque. A known MIME takes precedence over a conflicting filename. */
+export function jianyingVideoSuffix(media: VideoFileInfo): string {
+    const suffixes = [media.filePath, media.storageKey].map(value =>
+        /\.([a-z0-9]+)$/i.exec(String(value || "").split(/[?#]/, 1)[0])?.[1].toLowerCase() || "");
+    const expected = videoSuffixes[videoMime(media)];
+    return expected ? suffixes.find(ext => expected.includes(ext)) || expected[0]
+        : suffixes.find(ext => knownVideoSuffixes.has(ext)) || "";
+}
+
+export function isVideoMedia(media: VideoFileInfo): boolean {
+    const mime = videoMime(media);
+    return mime.startsWith("video/") || ((!mime || mime === "application/octet-stream" || mime === "binary/octet-stream") && Boolean(jianyingVideoSuffix(media)));
 }
 
 /** 复刻前端 productionSubtitleTracks 的 cue 计数口径，只统计被纳入段的镜头。 */
@@ -171,6 +189,8 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
         } else {
             if (!media || !isVideoMedia(media) || !(media.bytes > 0)) {
                 reason = "视频资源不可用";
+            } else if (!jianyingVideoSuffix(media)) {
+                reason = "无法确认视频封装格式，请核对归档素材的文件类型";
             } else {
                 const measured = Number(media.durationMs || 0);
                 if (measured > 0) {
@@ -207,7 +227,7 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
         for (const shotId of seg.shotIds) includedShotIds.add(String(shotId));
         preview.segments.push(item);
         fingerprints.push({ item, id: seg.id, resultStorageKey: seg.resultStorageKey,
-            sha256: media?.sha256 || "", bytes: media?.bytes || 0, title: item.title });
+            sha256: media?.sha256 || "", bytes: media?.bytes || 0, title: item.title, suffix: media && jianyingVideoSuffix(media) });
     }
 
     if (input.captions) preview.captionCount = countSubtitleCues(input.source, includedShotIds);

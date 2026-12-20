@@ -19,11 +19,19 @@ const owner = (ref: CompiledReference) => ref.subjectId || ref.groupId || ref.so
 export function createH3SubjectMap(references: CompiledReference[], names: ReadonlyMap<string, string> = new Map()): H3SubmissionSubject[] {
     const included = references.filter(ref => subjectRef(ref)
         && (ref.subjectId || ref.groupId || ["scene", "prop", "character_identity", "character_turnaround"].includes(ref.role)));
+    // Picture order sets ordinal numbers, never a character's name. A
+    // wardrobe image may be labelled after its donor and precede the face.
+    const identityNames = new Map(names);
+    const displayName = (ref: CompiledReference) => stripPicture(ref.label).split(" · ")[0];
+    for (const ref of included) {
+        if (ref.role !== "character_identity" || identityNames.has(owner(ref))) continue;
+        const name = displayName(ref);
+        if (name) identityNames.set(owner(ref), name);
+    }
     const byId = new Map<string, H3SubmissionSubject>();
     for (const ref of included) {
         const id = owner(ref);
-        const display = stripPicture(ref.label).split(" · ")[0];
-        const row = byId.get(id) || { id, name: names.get(id) || display || id, ordinal: byId.size + 1, pictures: [], aliases: [] };
+        const row = byId.get(id) || { id, name: identityNames.get(id) || displayName(ref) || id, ordinal: byId.size + 1, pictures: [], aliases: [] };
         row.pictures.push(ref.ordinal);
         // A borrowed outfit's asset/node IDs identify the donor, not the wearer.
         for (const value of [ref.subjectId, ref.groupId, ref.id, ref.pictureBindingId]) {

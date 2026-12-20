@@ -25,11 +25,11 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     db.upsertCanvasFolder({ id: "drama", name: "fixture", createdAt: new Date().toISOString(), isDrama: true });
     const service = new EpisodeProductionService(db, undefined, root);
 
-    const videoPath = path.join(root, "clip.mp4");
+    const videoPath = path.join(root, "clip.webm");
     const video = Buffer.from("real-video-bytes");
     fs.writeFileSync(videoPath, video);
-    const storageKey = "media/real-clip.mp4";
-    db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/mp4", bytes: video.length,
+    const storageKey = "video:11111111-0000-4000-8000-000000000001";
+    db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/webm", bytes: video.length,
         width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
 
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{
@@ -138,6 +138,7 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     assert.match(srt, /00:00:00,000 --> 00:00:02,000/);
     assert.equal(new TextDecoder().decode(entries["subtitles/main.srt"]), srt);
     const exportedFile = content.materials.videos[0].path.split("\\").at(-1);
+    assert.match(exportedFile, /\.webm$/, "opaque archive keys must preserve the registered video container");
     const mediaName = draftDir + "materials/" + exportedFile;
     assert.ok(names.includes(mediaName), "草稿里的素材路径与归档里的文件相对应");
     assert.deepEqual(entries[mediaName], Uint8Array.from(video));
@@ -152,6 +153,17 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
         allowIncomplete: "true", allowStale: "true" }).toString(), true);
     assert.equal(formRes.status, 200);
     assert.match(formRes.headers.get("content-type") || "", /application\/zip/);
+
+    // No recognized container in the archive metadata or path; never dispatch or name this an MP4.
+    const unknownPath = path.join(root, "archive.bin");
+    fs.copyFileSync(videoPath, unknownPath);
+    db.upsertMediaFile({ ...db.getMediaFile(storageKey)!, filePath: unknownPath, mimeType: "video/x-unknown" });
+    const unknown = service.previewJianyingDraft("ep", { draftRoot: "C:/Jianying", captions: true });
+    assert.equal(unknown.availableSegments, 0);
+    assert.match(unknown.segments[0].reason || "", /封装格式/);
+    const refused = await post({ draftRoot: "C:/Jianying", captions: true, revision: unknown.revision, allowIncomplete: true, allowStale: true });
+    assert.equal(refused.status, 400);
+    assert.equal((await refused.json() as { code: string }).code, "JIANYING_NO_SEGMENTS");
 });
 
 

@@ -5,7 +5,7 @@ import { mediaStorageKey } from "./h3-run-input.js";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { inferReferenceMediaType, mapH3PromptOutsideDialogue, referenceBindingsOf, type ReferenceBinding } from "@basketikun/canvas-agent/reference-contract";
+import { inferReferenceMediaType, mapH3PromptOutsideDialogue, noDialogue, referenceBindingsOf, type ReferenceBinding } from "@basketikun/canvas-agent/reference-contract";
 
 export type StoryboardCompositePanel = { bindingId: string; index: number; row: number; column: number; shotNumbers: number[] };
 export type StoryboardCompositePlan = { representativeBindingId: string; sourceBindingIds: string[]; panels: StoryboardCompositePanel[]; rows: number; columns: number; fingerprint: string; bindings: ReferenceBinding[]; mappedPrompt: string };
@@ -16,19 +16,21 @@ const LAYOUTS: Record<number, { rows: number; columns: number }> = {
     8: { rows: 2, columns: 4 }, 9: { rows: 3, columns: 3 },
 };
 
-export function storyboardCompositePlan(segment: Record<string, unknown>): StoryboardCompositePlan | null {
+export function storyboardCompositePlan(segment: Record<string, unknown>,
+    authored?: { prompt: string; references: Array<{ id: string; mediaType: string; ordinal: number }> }): StoryboardCompositePlan | null {
     if (segment.storyboardCompositeEnabled !== true || String(segment.taskMode || segment.mode || "ref2va").toLowerCase() !== "ref2va") return null;
     const bindings = referenceBindingsOf(segment).bindings;
     const available = new Map(bindings.filter((binding) => binding.enabled && (binding.mediaType || inferReferenceMediaType(binding)) === "image" && binding.role === "storyboard" && (binding.storageKey || binding.url)).map((binding) => [binding.id, binding]));
     const pictures = (items: ReferenceBinding[]) => items.filter((binding) => binding.enabled
         && (binding.mediaType || inferReferenceMediaType(binding)) === "image" && (binding.storageKey || binding.url));
     const pictureBindings = pictures(bindings);
+    const authoredSlots = authored && new Map(authored.references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref.id]));
     const uses = new Map<string, number[]>();
-    const prompt = String(segment.prompt || "");
-    const shotMatches = [...prompt.matchAll(/\[Shot\s+(\d+)\]([\s\S]*?)(?=\[Shot\s+\d+\]|$)/giu)];
+    const prompt = authored?.prompt ?? String(segment.prompt || "");
+    const shotMatches = [...noDialogue(prompt).matchAll(/\[Shot\s+(\d+)\]([\s\S]*?)(?=\[Shot\s+\d+\]|$)/giu)];
     for (const match of shotMatches) {
         const shot = Number(match[1]);
-        const ids = [...String(match[2]).matchAll(/<Picture\s+(\d+)>/giu)].map((item) => pictureBindings[Number(item[1]) - 1]?.id).filter((id): id is string => Boolean(id));
+        const ids = [...String(match[2]).matchAll(/<Picture\s+(\d+)>/giu)].map((item) => authoredSlots ? authoredSlots.get(Number(item[1])) : pictureBindings[Number(item[1]) - 1]?.id).filter((id): id is string => Boolean(id));
         for (const id of ids) if (available.has(id)) uses.set(id, [...(uses.get(id) || []), shot]);
     }
     const sourceBindingIds = [...uses.keys()];
@@ -64,7 +66,7 @@ export function storyboardCompositePlan(segment: Record<string, unknown>): Story
     // Shot markers above were read in authored order. Map in that same space;
     // the reference compiler will put the sheet first exactly once afterwards.
     const ordinals = (items: ReferenceBinding[]) => items.map(({ id }, index) => ({ id, ordinal: index + 1, mediaType: "image" }));
-    const mappedPrompt = remapCompositePrompt(prompt, { representativeBindingId, sourceBindingIds },
+    const mappedPrompt = authored ? prompt : remapCompositePrompt(prompt, { representativeBindingId, sourceBindingIds },
         ordinals(pictureBindings), ordinals(pictures(nextBindings)));
     return { representativeBindingId, sourceBindingIds, panels, ...layout, fingerprint, bindings: nextBindings, mappedPrompt };
 }

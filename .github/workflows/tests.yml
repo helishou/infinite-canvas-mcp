@@ -67,6 +67,7 @@ jobs:
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
           node tests/director-studio-navigation.mjs
+          node tests/agent-panel-activity.mjs
           node tests/agent-skill-demand-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
           node tests/continuity-workbench-check.mjs

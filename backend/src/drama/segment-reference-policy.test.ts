@@ -564,3 +564,35 @@ test("writing a fixed H3 replacement clears the former live source without chang
     await f.prepare("reproject-fixed-image");
     assertPinned();
 });
+
+test("a Clip reference replacement cannot silently transfer an authored outfit to the other actor", async t => {
+    const prompt = "subject_definitions:\n<Subject 1> is Alice, face <Picture 1>, outfit <Picture 3>.\n<Subject 2> is Bob in <Picture 2>.\nsummary:\n<Subject 1> turns.";
+    const f = await boundClip(t, prompt);
+    const refs = [
+        { ...slot("alice", "image", "character_identity"), subjectId: "wearer-a", label: "Alice" },
+        { ...slot("bob", "image", "character_identity"), subjectId: "wearer-b", label: "Bob" },
+        { ...slot("look", "image", "character_turnaround"), subjectId: "wearer-a", label: "Borrowed coat" },
+    ];
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{
+        type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+        patch: { referenceBindings: refs, referenceOrder: refs.map(r => r.id) },
+    }], { operationId: "two-actors", runtimeWrite: true });
+    const replace = (op: string, add: typeof refs[number], order = refs.map(r => r.id)) => f.request(op, {
+        canvasEdit: f.address(), order, disabled: [], additionsMode: "replace", additions: [refs[0], refs[1], add],
+    });
+    const before = f.project(), revision = f.revision(), beforeDraft = f.service.get("episode").draft;
+    for (const order of [["alice", "bob", "look"], ["alice", "look", "bob"]]) {
+        await assert.rejects(async () => f.service.edit("episode", replace("reassign-" + order[1], { ...refs[2], subjectId: "wearer-b" }, order)),
+            /CLIP_PICTURE_CONFLICT.*Alice.*Picture/);
+        assert.equal(f.revision(), revision);
+        assert.deepEqual(f.service.get("episode").draft, beforeDraft);
+        assert.deepEqual(f.project(), before);
+    }
+    t.mock.method(f.db, "getMediaFile", (key: string) => key === "image:replacement" ? { storageKey: key } : undefined);
+    await f.service.edit("episode", replace("replace-media", { ...refs[2], assetId: "borrowed-from-bob", storageKey: "image:replacement" }));
+    assert.equal(f.clip().prompt, prompt);
+    assert.equal(f.clip().referenceBindings.find((ref: any) => ref.id === "look").storageKey, "image:replacement");
+    const compiled = compileReferenceSubmission(f.project(), f.clip(), { strictAuthoredReferences: true });
+    assert.deepEqual(compiled.subjectMap.map(row => [row.id, row.pictures]), [["wearer-a", [1, 3]], ["wearer-b", [2]]]);
+    assert.ok(!compiled.issues.some(issue => issue.code === "prompt_subject_reference_conflict"));
+});

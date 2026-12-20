@@ -335,7 +335,7 @@ export class CanvasH3Runner {
         if (!updated) throw new Error("H3 决议已被其他请求处理，请刷新任务");
         this.publish(updated, "task.updated");
         if (request.action === "discard") {
-            this.restorePrevious(input.projectId, pending, true);
+            this.restoreDiscardedOutput(updated, pending);
             this.finishParentNode(updated, "cancelled");
         } else {
             void this.runWithSlot(updated).catch((error) => this.fail(id, error));
@@ -343,21 +343,76 @@ export class CanvasH3Runner {
         return this.stores.tasks.get(id)!;
     }
 
-    private restorePrevious(projectId: string, pending: PendingH3, discard: boolean) {
+    private restoreDiscardedOutput(task: RuntimeTask, pending: PendingH3) {
+        const projectId = String(task.input.projectId);
+        const project = this.stores.projects.get(projectId);
+        const node = (project?.nodes as Array<Record<string, unknown>> | undefined)?.find(n => n.id === pending.nodeId);
+        const rows = recordOf(node?.metadata).segments;
+        const clip = Array.isArray(rows) ? rows.map(recordOf).find(c => c.id === pending.segmentId) : undefined;
+        // A terminal decision may replay long after another generation took over.
+        // A released Clip also belongs to the current selection, not the old decision.
+        if (!project || clip?.runtimeTaskId !== task.id || (clip.parentTaskId && clip.parentTaskId !== task.id)
+            || clip.firstPassFingerprint !== pending.firstPassFingerprint || clip.firstPassResult !== pending.firstPassResult) return;
         const previous = pending.previousOutput;
-        this.patchSegment(projectId, pending.nodeId, pending.segmentId, {
-            result: previous.result || "", resultStorageKey: previous.resultStorageKey || "", cacheFingerprint: previous.cacheFingerprint || "",
-            firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "", runtimeTaskId: "", parentTaskId: "", status: discard ? "cancelled" : "awaiting_confirmation",
-        });
+        this.stores.projects.applyOperations(projectId, Number(project.revision || 0), [{
+            type: "update_h3_segment", nodeId: pending.nodeId, segmentId: pending.segmentId,
+            expectedFields: { runtimeTaskId: task.id, parentTaskId: clip.parentTaskId, firstPassFingerprint: pending.firstPassFingerprint, firstPassResult: pending.firstPassResult },
+            patch: {
+                result: previous.result || "", resultStorageKey: previous.resultStorageKey || "", cacheFingerprint: previous.cacheFingerprint || "",
+                firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "", runtimeTaskId: "", parentTaskId: "", status: "cancelled",
+            },
+        }], { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "H3 放弃一采" } });
+    }
+
+    /** Recover only children whose persisted parent, project and frozen Clip all agree. */
+    private ownedChild(task: RuntimeTask, id: unknown, intent?: Record<string, unknown>) {
+        const child = id ? this.stores.tasks.get(String(id)) : null;
+        if (!child || (child.kind !== "canvas-video" && !child.kind.startsWith("comfyui:"))) return null;
+        const projectId = task.input.projectId;
+        const binding = recordOf(child.params.canvasBinding);
+        const plans = (task.input as H3RunInput).runPlan?.plans ?? task.result?.plans;
+        if (!Array.isArray(plans) || (child.params.parentTaskId && child.params.parentTaskId !== task.id)
+            || (child.input.parentTaskId && child.input.parentTaskId !== task.id)) return null;
+        if (child.params.parentTaskId && binding.projectId === projectId && binding.nodeId && binding.segmentId) {
+            return plans.some(p => p.nodeId === binding.nodeId && p.segmentId === binding.segmentId)
+                && (!intent || (intent.nodeId === binding.nodeId && intent.segmentId === binding.segmentId)) ? child : null;
+        }
+        // Older children recorded the owner in input only. With no canvasBinding,
+        // require independent agreement from the exact live Clip; never infer from its name.
+        if (intent || Object.keys(binding).length || child.input.parentTaskId !== task.id || child.input.projectId !== projectId) return null;
+        const project = this.stores.projects.get(String(projectId));
+        const node = (project?.nodes as Array<Record<string, unknown>> | undefined)?.find(n => n.id === child.input.nodeId);
+        const clips = recordOf(node?.metadata).segments;
+        return Array.isArray(clips) && clips.some(c => c.runtimeTaskId === child.id && c.parentTaskId === task.id
+            && plans.some(p => p.nodeId === node?.id && p.segmentId === c.id)) ? child : null;
+    }
+
+    private lastIntendedChild(task: RuntimeTask) {
+        const intent = this.stores.tasks.events(task.id).findLast(event => event.type === "child_intent")?.payload;
+        return intent ? this.ownedChild(task, intent.childTaskId, intent) : null;
     }
 
     /** Reconcile a lost execution loop using the persisted child only; never resume a batch here. */
     async reconcileOrphanedRunning(selected: RuntimeTask) {
         if (selected.kind !== "canvas-h3-run" || selected.status !== "running" || this.executing.has(selected.id)) return false;
-        const task = this.stores.tasks.get(selected.id);
-        if (task?.status !== "running" || !task.result?.currentChildTaskId) return false;
-        const child = this.stores.tasks.get(String(task.result.currentChildTaskId));
-        if (!child || !["failed", "cancelled", "succeeded"].includes(child.status)) return false;
+        let task = this.stores.tasks.get(selected.id);
+        if (task?.status !== "running") return false;
+        const pointer = task.result?.currentChildTaskId;
+        let child = this.ownedChild(task, pointer);
+        if (child && !["failed", "cancelled", "succeeded"].includes(child.status)) return false;
+        // child_intent and child creation precede the parent pointer. If the process
+        // died in that gap, reconnect the exact job; never submit the request again.
+        const intended = this.lastIntendedChild(task);
+        if (intended && intended.id !== child?.id) {
+            child = intended;
+            task = this.update(task.id, { result: { ...task.result, currentChildTaskId: child.id, currentChildKind: child.kind } });
+            if (!["failed", "cancelled", "succeeded"].includes(child.status)) return true;
+        }
+        if (!child) {
+            if (!pointer) return false;
+            this.fail(task.id, "ENGINE_VIDEO_STATUS_UNVERIFIED: 无法核实原子任务或其归属，未重新提交，请按原任务核对");
+            return true;
+        }
         if (child.status !== "succeeded") {
             const binding = recordOf(child.params?.canvasBinding);
             if (child.kind === "canvas-video" && child.status === "failed" && child.params?.parentTaskId === task.id
@@ -402,17 +457,6 @@ export class CanvasH3Runner {
         const events = this.stores.tasks.events(task.id);
         const receipts = events.filter(e => e.type === "clip_completed" || e.type === "clip_reused");
         const done = new Set(receipts.map(e => target(e.payload)));
-        // The old current pointer may still name a completed Clip while a later
-        // child is genuinely active. Its terminal receipt belongs to that child.
-        const newerIntent = [...events].reverse().find(e => e.type === "child_intent");
-        if (newerIntent && newerIntent.payload.childTaskId !== child.id) {
-            const next = this.stores.tasks.get(String(newerIntent.payload.childTaskId || ""));
-            if (next?.params.parentTaskId === task.id && recordOf(next.params.canvasBinding).projectId === input.projectId &&
-                target(recordOf(next.params.canvasBinding)) === target(newerIntent.payload)) {
-                this.update(task.id, { result: { ...task.result, currentChildTaskId: next.id, currentChildKind: next.kind } });
-                return;
-            }
-        }
         const prior = receipts.find(event => target(event.payload) === target(plan));
         if (prior && (prior.payload.childTaskId !== child.id || recordOf(prior.payload.output).storageKey !== key))
             throw new Error("当前子任务与已记录的 Clip 完成回执不一致");
@@ -503,8 +547,7 @@ export class CanvasH3Runner {
             try {
                 for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", status: "running", limit: 200 })) {
                     if (task.status === "running") {
-                        await this.reconcileOrphanedRunning(task);
-                        this.reconcileNoChildStale(task);
+                        if (!await this.reconcileOrphanedRunning(task)) this.reconcileNoChildStale(task);
                     }
                 }
             } catch { /* 巡检失败不影响下一次 */ }
@@ -524,7 +567,7 @@ export class CanvasH3Runner {
         const projectId = String((task.input as H3RunInput)?.projectId || "");
         if (!projectId) return;
         const abandoned = task.status === "cancelled" && this.stores.tasks.events(task.id).some((event) => event.type === "h3_decision" && event.payload.action === "discard") ? confirmationOf(task).pending[0] : null;
-        if (abandoned) this.restorePrevious(projectId, abandoned, true);
+        if (abandoned) this.restoreDiscardedOutput(task, abandoned);
         const completed = this.stores.tasks.events(task.id).filter((event) => event.type === "clip_completed");
         for (const event of completed) {
             const childId = String(event.payload.childTaskId || "");
@@ -551,11 +594,12 @@ export class CanvasH3Runner {
         if (!current || !["queued", "running"].includes(current.status)) throw new Error(`任务状态 ${current?.status || "missing"} 不可取消`);
         const task = this.stores.tasks.cancel(id);
         this.cancelled.add(id);
-        const childId = this.currentChildren.get(id);
+        const childId = this.currentChildren.get(id) ?? (this.lastIntendedChild(current)
+            ?? this.ownedChild(current, current.result?.currentChildTaskId))?.id;
         if (childId) {
             this.cancelChild(childId);
             const child = this.stores.tasks.get(childId);
-            if (child) void writeBackH3Task(this.stores, this.events, child);
+            if (child?.status === "cancelled") void writeBackH3Task(this.stores, this.events, child);
         }
         this.finishParentNode(task, "cancelled", "任务已取消");
         return task;

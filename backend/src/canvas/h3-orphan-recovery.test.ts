@@ -241,3 +241,62 @@ test("sweep catches an archived video that completed after startup without engin
         assert.deepEqual(f.calls, []);
     } finally { stop(); }
 });
+
+test("startup recovers an archived child after child creation but before its parent pointer was saved", async t => {
+    const f = archivedOrphan(t);
+    const parent = () => f.stores.tasks.get(f.parent.id)!;
+    f.stores.tasks.addEvent(f.parent.id, "child_intent", { nodeId: "n", segmentId: "clip-a", childTaskId: f.child.id });
+    f.stores.tasks.update(f.parent.id, { result: { ...parent().result, currentChildTaskId: "" } });
+    f.stores.tasks.update(f.child.id, { status: "running" });
+    const runner = f.runner();
+    const selected = f.db.listStartupRecoveryTasks([], 100).find(x => x.id === f.parent.id)!;
+    if (!await runner.reconcileOrphanedRunning(selected)) runner.reconcileOrphanedOnStartup(selected);
+    assert.equal(parent().status, "running");
+    assert.equal(parent().result?.currentChildTaskId, f.child.id);
+    f.stores.tasks.update(f.child.id, { status: "succeeded" });
+    assert.equal(await runner.reconcileOrphanedRunning(parent()), true);
+    assert.equal(parent().status, "succeeded");
+    assert.equal(f.clips()[0].resultStorageKey, f.storageKey);
+    assert.deepEqual(f.calls, []);
+});
+
+test("a missing or foreign parent pointer cannot keep the queue running or import someone else's failure", async t => {
+    for (const problem of ["missing", "other-parent", "other-project", "other-clip", "foreign-failure"]) {
+        const f = archivedOrphan(t);
+        const read = () => f.stores.tasks.get(f.parent.id)!;
+        const id = "unrelated";
+        if (problem !== "missing") {
+            f.stores.tasks.create(id, "canvas-video", {}, { parentTaskId: problem === "other-parent" || problem === "foreign-failure" ? "another" : f.parent.id,
+                canvasBinding: { projectId: problem === "other-project" ? "another" : "p", nodeId: "n", segmentId: problem === "other-clip" ? "clip-b" : "clip-a" } });
+            f.stores.tasks.update(id, { status: problem === "foreign-failure" ? "failed" : "running", error: "must not be copied" });
+        }
+        f.stores.tasks.update(f.parent.id, { result: { ...read().result, currentChildTaskId: id } });
+        const before = f.stores.tasks.get(id);
+        assert.equal(await f.runner().reconcileOrphanedRunning(read()), true, problem);
+        assert.equal(read().status, "failed", problem);
+        assert.match(read().error!, /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+        assert.doesNotMatch(read().error!, /must not be copied/);
+        assert.deepEqual(f.stores.tasks.get(id), before);
+        assert.deepEqual(f.calls, []);
+    }
+});
+
+test("a newer intended child wins over an unrelated active pointer; a genuine legacy Comfy child stays active", async t => {
+    const f = archivedOrphan(t);
+    const read = () => f.stores.tasks.get(f.parent.id)!;
+    const other = f.stores.tasks.create("other", "canvas-video", {}, { parentTaskId: "foreign" });
+    f.stores.tasks.update(other.id, { status: "running" });
+    f.stores.tasks.update(f.parent.id, { result: { ...read().result, currentChildTaskId: other.id } });
+    f.stores.tasks.addEvent(f.parent.id, "child_intent", { nodeId: "n", segmentId: "clip-a", childTaskId: f.child.id });
+    assert.equal(await f.runner().reconcileOrphanedRunning(read()), true);
+    assert.equal(read().status, "succeeded");
+    assert.equal(f.stores.tasks.get(other.id)?.status, "running");
+    const legacy = f.stores.tasks.create("legacy", "canvas-h3-run", { projectId: "p", nodeId: "n" }, {});
+    const old = f.stores.tasks.create("legacy-child", "comfyui:minimax-h3", {},
+        { parentTaskId: legacy.id, canvasBinding: { projectId: "p", nodeId: "n", segmentId: "clip-b" } });
+    f.stores.tasks.update(old.id, { status: "running" });
+    f.stores.tasks.update(legacy.id, { status: "running", result: { plans: [{ nodeId: "n", segmentId: "clip-b" }], currentChildTaskId: old.id } });
+    assert.equal(await f.runner().reconcileOrphanedRunning(f.stores.tasks.get(legacy.id)!), false);
+    assert.equal(f.stores.tasks.get(legacy.id)?.status, "running");
+    assert.deepEqual(f.calls, []);
+});

@@ -24,6 +24,15 @@ export function sourceClipTiming(source: Row, group: { id?: string; shotIds: rea
     return { duration: total * denominator / numerator, shots };
 }
 
+/** A matching total does not prove the right cut: both the ordered Shot IDs and their individual windows must match. */
+export function matchesSourceClipTiming(clip: Row | undefined, timing: ReturnType<typeof sourceClipTiming>) {
+    if (!clip || !timing || Number(clip.duration) !== timing.duration
+        || clip.sourceShotId !== timing.shots.map(shot => shot.id).join("~")) return false;
+    const slots = rows(clip.storyboardShots);
+    return slots.length === timing.shots.length && timing.shots.every((shot, i) =>
+        slots[i]?.id === shot.id && Number(slots[i]?.duration) === shot.duration);
+}
+
 /** Keep a slot's reference only on the same Shot; timing and order come from source. */
 export function timedStoryboardSlots(timing: NonNullable<ReturnType<typeof sourceClipTiming>>, previous: unknown) {
     const byId = new Map(rows(previous).map(slot => [String(slot.id), slot]));

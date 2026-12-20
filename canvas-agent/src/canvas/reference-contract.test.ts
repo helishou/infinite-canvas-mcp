@@ -647,3 +647,21 @@ test("formal writing can use stable IDs; dialogue is never interpreted as an ID 
         { strictAuthoredReferences: true });
     assert.ok(missing.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("absent")));
 });
+
+test("a borrowed wardrobe Picture ordered before the face cannot rename its wearer", () => {
+    const props = [
+        { ...formalSlot("coat", "Bob · winter coat", "character_turnaround", "wearer-a"), picturePurpose: ["clothing"] },
+        formalSlot("bob", "Bob", "character_identity", "wearer-b"),
+        formalSlot("alice", "Alice", "character_identity", "wearer-a"),
+    ];
+    const segment = { ...riverSegment("subject_definitions:\n<Subject 1> is Alice in <Picture 3>.\n<Subject 2> is Bob in <Picture 2>.\nsummary:\n<Subject 1> enters in the coat from <Picture 1>."),
+        referenceBindings: props, referenceOrder: props.map(ref => ref.id) };
+    const result = compileReferenceSubmission({}, segment, { strictAuthoredReferences: true });
+    assert.deepEqual(result.subjectMap.map(row => [row.id, row.name, row.ordinal, row.pictures]), [
+        ["wearer-a", "Alice", 1, [1, 3]], ["wearer-b", "Bob", 2, [2]],
+    ]);
+    assert.deepEqual(result.issues.filter(issue => issue.severity === "error"), []);
+    const wrong = compileReferenceSubmission({}, { ...segment, prompt: segment.prompt.replace("Alice in <Picture 3>", "Alice in <Picture 2>") },
+        { strictAuthoredReferences: true });
+    assert.ok(wrong.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("Alice")));
+});

@@ -245,7 +245,7 @@ export function AgentPanel() {
                 {recoveryPending ? t("productionCanvas.recovery") : <>{label ? `${label} · ` : ""}{t(`productionCanvas.progress.${current!.status}`)}</>}
             </button>
         </div>}
-        <div className="flex min-h-0 flex-1 flex-col pb-[60px]">
+        <div className="flex min-h-0 flex-1 flex-col">
             <AgentCreativeWelcome active={welcomeOpen} onShowChat={() => setCreativeEntryOpen(false)} onClose={closePanel} headerAction={headerControls} />
             <LocalAgentPanel embedded compact visible={chatOpen && !welcomeOpen} headless={!panelMounted || welcomeOpen} autoConnect headerAction={headerControls} />
         </div>

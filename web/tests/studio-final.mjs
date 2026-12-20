@@ -132,6 +132,21 @@ export async function checkStudioFinal(page, origin, theme) {
         }
         return route.fallback();
     });
+    // A slow download belongs to the options that were checked, even if the user edits the open form.
+    let finishExport;
+    const waitingExport = new Promise(resolve => { finishExport = resolve; });
+    const requestedExports = [];
+    await page.route("**/jianying/preflight*", route => {
+        const { draftRoot } = route.request().postDataJSON();
+        return route.fulfill({ json: { ok: true, preview: { draftRoot, revision: "checked-options", totalSegments: 1,
+            availableSegments: 1, missingSegments: 0, staleSegments: 0, durationMs: 2000, mediaBytes: 8, captionCount: 0,
+            warnings: [], segments: [{ index: 0, title: "推门", included: true, stale: false, durationMs: 2000 }] } } });
+    });
+    await page.route("**/jianying/export*", async route => {
+        requestedExports.push(route.request().postDataJSON());
+        await waitingExport;
+        return route.fulfill({ contentType: "application/zip", body: Buffer.from([80, 75, 5, 6, ...Array(18).fill(0)]) });
+    });
     await page.setViewportSize({ width: 1366, height: 768 });
     const route = process.argv.includes("--final-entry") ? "/drama-studio" : "/tests/studio-refresh.html";
     await page.goto(origin + route + "?dramaId=demo&episodeId=ep0&theme=" + theme);
@@ -161,6 +176,26 @@ export async function checkStudioFinal(page, origin, theme) {
         throw new Error(`Expected shot ${no} on ${key} at ${seconds}s; got ${JSON.stringify(state)} (HUD ${await panel.locator("[data-studio-preview-shot]").textContent()})`, { cause: error });
     });
     await rows.first().waitFor();
+    await panel.getByRole("button", { name: "导出剪映草稿", exact: true }).click();
+    const draftDialog = page.getByRole("dialog");
+    const pathInput = draftDialog.getByRole("textbox", { name: "本机剪映草稿目录" });
+    await pathInput.fill("C:/Drafts-A");
+    await draftDialog.getByRole("button", { name: "检查导出内容" }).click();
+    const downloadStarted = page.waitForRequest(r => new URL(r.url()).pathname.endsWith("/jianying/export"));
+    const downloaded = page.waitForEvent("download");
+    await draftDialog.getByRole("button", { name: "下载剪映草稿 ZIP" }).click();
+    await downloadStarted;
+    try { await pathInput.fill("C:/Drafts-B"); } finally { finishExport(); }
+    assert.match((await downloaded).suggestedFilename(), /剪映草稿.*\.zip$/);
+    assert.deepEqual(requestedExports.map(r => r.draftRoot), ["C:/Drafts-A"]);
+    await page.getByText("剪映草稿 ZIP 已交给浏览器下载", { exact: true }).waitFor();
+    assert.equal(await draftDialog.getByRole("button", { name: "检查导出内容" }).count(), 1, "edited options still need their own check");
+    await draftDialog.getByRole("button", { name: "检查导出内容", exact: true }).waitFor();
+    assert.equal(await draftDialog.getByText(/已提交下载请求/).count(), 0, "the old download must not mark the new options as submitted");
+    await draftDialog.getByRole("button", { name: "检查导出内容", exact: true }).click();
+    await draftDialog.getByRole("button", { name: "下载剪映草稿 ZIP" }).waitFor();
+    await page.keyboard.press("Escape");
+    await draftDialog.waitFor({ state: "hidden" });
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);
     await expectShot(1, "video:first", 0);
     const label = panel.locator("[data-studio-preview-label]");

@@ -6,12 +6,15 @@ import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string,
     sceneDigest?: (key: string) => string | undefined, legacyCompositeSlots = false) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
-    const composite = storyboardCompositePlan({ ...cleaned, taskMode });
     const source = { ...cleaned, taskMode };
     // Remap the sheet from the full authored Picture space first. Only the final
     // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
     const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest };
-    const original = compileReferenceSubmission(project, source, composite ? {} : sceneOptions);
+    const couldCompose = source.storyboardCompositeEnabled === true && String(taskMode || cleaned.mode || "ref2va").toLowerCase() === "ref2va";
+    const authored = compileReferenceSubmission(project, source, couldCompose ? {} : sceneOptions);
+    const composite = couldCompose ? storyboardCompositePlan(source, authored.authoredReferencePrompt === undefined ? undefined
+        : { prompt: authored.authoredReferencePrompt, references: authored.references }) : null;
+    const original = couldCompose && !composite && sceneOptions.collapseSceneSlots ? compileReferenceSubmission(project, source, sceneOptions) : authored;
     // The conflict digest identifies the editable text, before even the legacy collage
     // cleanup. A sheet/scene projection may derive new text but cannot authorize the old draft.
     const conflict = recordOf(segment.productionClipProjection).outfitPromptConflict;

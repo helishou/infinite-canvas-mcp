@@ -16,7 +16,7 @@ import { Zip, ZipPassThrough } from "fflate";
 
 import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
-import type { DramaJianyingDraftPreview } from "./jianying-preflight.js";
+import { jianyingVideoSuffix, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
 
 // ---------------------------------------------------------------------------
 // 错误类型（路由层据此返回 409 / 400）
@@ -602,7 +602,7 @@ export type JianyingExportPlan = {
 /** 把一集的可导出媒体读成占位符已替换的草稿 + 字幕计划；不写 ZIP、不访问用户本机草稿目录。 */
 export function makeJianyingExportPlan(input: {
     preview: DramaJianyingDraftPreview;
-    segments: Array<{ shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; width?: number | null; height?: number | null } | null }>;
+    segments: Array<{ shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; mimeType?: string | null; width?: number | null; height?: number | null } | null }>;
     source: unknown;
     sourceHash: string;
     title: string;
@@ -628,10 +628,13 @@ export function makeJianyingExportPlan(input: {
         const segInput = segments[index];
         const durationUs = Math.max(1, Math.round(Number(seg.durationMs) * 1000));
         const storageKey = String(segInput?.resultStorageKey || "");
-        const extension = /\.([a-z0-9]{1,8})$/i.exec(storageKey.split(/[?#]/, 1)[0])?.[1]?.toLowerCase() || "mp4";
+        const m = segInput?.media || null;
+        if (!m?.filePath || !(m.bytes > 0) || !fs.existsSync(m.filePath))
+            throw new JianyingExportBlockedError(`段「${seg.title}」的视频已不可读取，请重新检查后导出`, "JIANYING_MEDIA_CHANGED");
+        const extension = jianyingVideoSuffix(m);
+        if (!extension) throw new JianyingExportBlockedError(`段「${seg.title}」的视频封装格式未知，请核对归档素材后导出`, "JIANYING_MEDIA_CHANGED");
         const base = safeDraftName(String(seg.title || `segment-${index + 1}`).slice(0, 60), "clip", 60);
         const fileName = `${String(index + 1).padStart(indexDigits, "0")}-${base}.${extension}`;
-        const m = segInput?.media || null;
         clips.push({
             fileName,
             name: String(seg.title || base),
@@ -649,12 +652,8 @@ export function makeJianyingExportPlan(input: {
             const endUs = Math.min(durationUs, Math.round(offsetFrames / fps * 1_000_000));
             if (endUs > startUs) spans.set(shotId, { startUs: cursorUs + startUs, durationUs: endUs - startUs });
         }
-        if (m?.filePath && m.bytes > 0 && fs.existsSync(m.filePath)) {
-            media.push({ path: `jianying/${name}/${JIANYING_MATERIALS_DIR}/${fileName}`, filePath: m.filePath, bytes: m.bytes,
-                fileName, sha256: String(m.sha256 || ""), storageKey });
-        } else {
-            throw new JianyingExportBlockedError(`段「${seg.title}」的视频已不可读取，请重新检查后导出`, "JIANYING_MEDIA_CHANGED");
-        }
+        media.push({ path: `jianying/${name}/${JIANYING_MATERIALS_DIR}/${fileName}`, filePath: m.filePath, bytes: m.bytes,
+            fileName, sha256: String(m.sha256 || ""), storageKey });
         cursorUs += durationUs;
     });
 

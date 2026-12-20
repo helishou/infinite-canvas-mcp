@@ -4,6 +4,8 @@ import test, { type TestContext } from "node:test";
 import { readSubmission, writeSubmission } from "../engine-contract/submission-outcome.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
+import { BackendEventBus } from "../events.js";
+import { CanvasH3Runner } from "./h3-runner.js";
 import { CanvasVideoDispatcher } from "./video-dispatcher.js";
 
 function fixture() {
@@ -263,4 +265,31 @@ test("重启按最新回执接回原视频并归档，影像只写回原绑定�
     assert.equal(node.metadata.storageKey, task.outputs[0].storageKey);
     assert.equal(stores.media.meta(node.metadata.storageKey)?.mimeType, "video/mp4");
     assert.equal(db.readCanvasChanges("p", 0).commits.filter(commit => commit.operationId === `video-task-result:${id}`).length, 1);
+});
+
+test("cancel after restart follows the exact persisted H3 child and its original engine receipt", async t => {
+    const { db, stores, dispatcher } = fixture();
+    t.after(() => db.close());
+    stores.settings.set("ai.config", configured);
+    const requests = mockEngine(t);
+    const make = (parentId: string, boundParentId: string, originalUrl = baseUrl) => {
+        const id = parentId + "-child";
+        const plan = { nodeId: "n", segmentId: "s" };
+        const task = stores.tasks.create(parentId, "canvas-h3-run", { projectId: "p", nodeId: "n" }, {});
+        stores.tasks.update(task.id, { status: "running", result: { plans: [plan], currentChildTaskId: id } });
+        stores.tasks.create(id, "canvas-video", { model }, { parentTaskId: boundParentId, canvasBinding: { projectId: "p", ...plan } });
+        stores.tasks.update(id, { status: "running" });
+        stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "original-" + parentId, model, baseUrl: originalUrl });
+        return id;
+    };
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), dispatcher);
+    const ours = make("ours", "ours");
+    const foreign = make("foreign", "other-parent");
+    const moved = make("moved", "moved", "https://old-engine.invalid/team");
+    for (const id of ["ours", "foreign", "moved"]) assert.equal(runner.cancel(id).status, "cancelled");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stores.tasks.get(ours)!.status, "cancelled");
+    assert.equal(stores.tasks.get(foreign)!.status, "running");
+    assert.equal(stores.tasks.get(moved)!.status, "cancelled");
+    assert.deepEqual(requests, [`POST ${baseUrl}/v1/tasks/original-ours/cancel`]);
 });

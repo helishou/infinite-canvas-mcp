@@ -2,7 +2,7 @@ import type { EpisodeProductionData, ProductionLayoutPlan, ProductionLayoutRecei
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { applyCanvasProjectOperations, type CanvasOperation } from "../canvas/project-ops.js";
 import { clipInputOperations } from "./clip-inputs.js";
-import { sourceClipTiming } from "./clip-timing.js";
+import { matchesSourceClipTiming, sourceClipTiming } from "./clip-timing.js";
 import { segmentExecutionIndex } from "./segment-execution.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
 
@@ -59,8 +59,7 @@ export function prepareClipStructure(project: Project, data: EpisodeProductionDa
         addresses.set(group.id, address);
         clips.push({ state: row ? "reused" : "created", ...address });
         const timing = sourceClipTiming(data.director.source, group);
-        if (group.shotIds.some(id => orphanShots.has(id)) || row && timing && (
-            row.clip.sourceShotId !== group.shotIds.join("~") || Number(row.clip.duration) !== timing?.duration)) {
+        if (group.shotIds.some(id => orphanShots.has(id)) || timing && !matchesSourceClipTiming(row?.clip, timing)) {
             if (!timing || group.shotIds.some(id => data.clipGroups.filter(other => other.shotIds.includes(id)).length !== 1))
                 conflict(group.id, "镜头归属或时长不唯一");
             structural.add(group.id);
@@ -84,7 +83,7 @@ export function prepareClipStructure(project: Project, data: EpisodeProductionDa
     const after = segmentExecutionIndex(aligned.nodes, { kind: owner.kind, id: owner.id });
     for (const group of groups.filter(item => structural.has(item.id))) {
         const row = after.byTarget.get(group.id);
-        if (!row || row.clip.sourceShotId !== group.shotIds.join("~") || Number(row.clip.duration) !== sourceClipTiming(data.director.source, group)?.duration)
+        if (!matchesSourceClipTiming(row?.clip, sourceClipTiming(data.director.source, group)))
             conflict(group.id, "修复后无法核实画布上的镜头分组");
     }
     for (const old of retired) {
