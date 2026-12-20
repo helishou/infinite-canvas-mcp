@@ -92,7 +92,8 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.ok(secondCatalog.tools.some(entry => entry.name === "mcp_get_command_receipt"));
   const tool = (name: string) => catalog.tools.find(entry => entry.name === name)!;
   assert.ok(tool("mcp_get_command_receipt"));
-  assert.match(tool("production_get_clip_refresh").description, /production_edit 的 operationId/);
+  assert.equal(tool("production_get_clip_refresh"), undefined, "旧刷新查询已从目录摘除");
+  assert.equal(tool("production_diagnose_clips"), undefined, "旧编译诊断已从目录摘除");
   assert.ok(tool("assets_get"));
   const modelPageResult = await client.callTool({ name: "models_list", arguments: { capability: "text", page: 2, pageSize: 1 } });
   const modelPage = JSON.parse(textOf(modelPageResult));
@@ -109,12 +110,7 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   const episodePageResult = await client.callTool({ name: "drama_list_episodes", arguments: { dramaId: "drama-large", page: 3, pageSize: 2 } });
   assert.equal(requestedEpisodePage, "3:2:summary");
   assert.equal(JSON.parse(textOf(episodePageResult)).total, 45);
-  const combinedStatusResult = await client.callTool({ name: "production_get_clip_refresh", arguments: { kind: "episode", id: "multi", operationId: "parent-edit" } });
-  const combinedStatus = JSON.parse(textOf(combinedStatusResult));
-  assert.equal(requestedCompilationId, "parent-edit");
-  assert.equal(combinedStatus.refresh.targetCount, 2);
-  assert.equal(combinedStatus.refresh.mediaSubmitted, false);
-  assert.ok(Buffer.byteLength(textOf(combinedStatusResult), "utf8") < 1500, "one aggregate status read stays compact for the two-target task");
+  assert.equal(requestedCompilationId, "", "旧刷新查询已删除，不触达只读历史接口");
   const materialsResult = await client.callTool({ name: "h3_get_node_materials", arguments: { projectId: "material-project", nodeId: "material-node" } });
   assert.equal(requestedMaterialsLimit, "50");
   assert.deepEqual(JSON.parse(textOf(materialsResult)).materials, []);
@@ -124,7 +120,7 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(comfySummaryValue.task.status, "running");
   assert.equal("input" in comfySummaryValue.task, false);
   assert.equal("events" in comfySummaryValue, false);
-  for (const name of ["production_get_clip_refresh", "production_diagnose_bindings"]) assert.ok(tool(name));
+  for (const name of ["production_diagnose_bindings"]) assert.ok(tool(name));
   const productionCalls = [
     { name: "production_start_run", arguments: { kind: "episode", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },
     { name: "production_start_run", arguments: { kind: "canvas", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },

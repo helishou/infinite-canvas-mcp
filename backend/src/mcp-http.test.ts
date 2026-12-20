@@ -38,7 +38,8 @@ test("historical HTTP compilation receipts retain diagnostics and are not advert
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
   const tools = (await client.listTools()).tools;
   assert.ok(!tools.some(tool => tool.name === "production_get_compilation"));
-  assert.ok(tools.some(tool => tool.name === "production_get_clip_refresh"));
+  assert.ok(!tools.some(tool => tool.name === "production_get_clip_refresh"));
+  assert.ok(!tools.some(tool => tool.name === "production_diagnose_clips"));
   const enqueue = async (operationId: string) => {
     const response = await fetch(`http://127.0.0.1:${address.port}/drama/episodes/episode/production/compile`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId, expectedRevision: 1 }),

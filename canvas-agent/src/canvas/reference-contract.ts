@@ -150,6 +150,45 @@ export function stableReferenceId(prefix: "asset" | "binding", value: string, in
     return `${prefix}-${(hash >>> 0).toString(36)}`;
 }
 
+/**
+ * 正式 Subject 图片绑定的 entity 基础身份：去掉角色组造型 / 选图等派生限定后缀，回到
+ * `picture:<subjectId>:<enc(projectId)>:<enc(entityNodeId)>`。
+ *
+ * 正式 id 由 backend/shared-subject-picture、production-edit/segments、entity-nodes、
+ * subjects 与 web 同一套规则生成：基础段固定 4 段，之后可接派生限定后缀——
+ *   `:outfit:<enc(outfitKey)>` 角色组造型展开（shared-subject-picture）；
+ *   `:look:<enc(imageKey)>`     指定选图（production-edit/segments）；
+ *   旧版裸 `:<enc(storageKey)>` 单图绑定（web director-panel）。
+ * project/node 与限定值都经 encodeURIComponent（冒号变 %3A，不含字面 `:`），subjectId
+ * 为无冒号的 SUB slug，因此前 4 段就是基础身份，其后的限定段整体剥离（含可能的叠加后缀）。
+ * 无法解析为正式 picture id 时返回 undefined，调用方退回严格相等，不做猜测性合并。
+ */
+export function formalPictureBindingBase(pictureBindingId: unknown): string | undefined {
+    const id = String(pictureBindingId || "").trim();
+    if (!id.startsWith("picture:")) return undefined;
+    const parts = id.split(":");
+    if (parts.length < 4 || !parts[1] || !parts[2] || !parts[3]) return undefined;
+    return parts.slice(0, 4).join(":");
+}
+
+/**
+ * 两个 pictureBindingId 是否指向同一个正式 owner（同 subject/project/entity 基础前缀），
+ * 允许一方是 entity 基础 id、另一方仅多了 `:outfit:`/`:look:` 等派生限定后缀。
+ *
+ * 保守边界：任一 id 为空/无法解析、或基础前缀不同（不同 subject、project 或 entityNodeId
+ * ——即不同正式 owner 合法共用同一媒体文件 / 多人合影）时返回 false；调用方原有的严格相等
+ * 短路与 subjectId 闸门继续生效，避免把合法共用同一 storageKey 的多条正式图片误并成一条。
+ */
+export function sameFormalPictureBindingId(a: unknown, b: unknown): boolean {
+    const idA = String(a || "").trim();
+    const idB = String(b || "").trim();
+    if (!idA || !idB) return false;
+    if (idA === idB) return true;
+    const baseA = formalPictureBindingBase(idA);
+    const baseB = formalPictureBindingBase(idB);
+    return Boolean(baseA && baseB && baseA === baseB);
+}
+
 export function referenceCatalogOf(project: Record<string, unknown>): ProjectReferenceAsset[] {
     return Array.isArray(project.referenceCatalog) ? project.referenceCatalog.map(normalizeAsset).filter(Boolean) as ProjectReferenceAsset[] : [];
 }
@@ -263,7 +302,7 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
             const slot = referenceSlotKey(binding);
             if (slot) {
                 const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot
-                    && (!item.pictureBindingId || !binding.pictureBindingId || item.pictureBindingId === binding.pictureBindingId)
+                    && (!item.pictureBindingId || !binding.pictureBindingId || sameFormalPictureBindingId(item.pictureBindingId, binding.pictureBindingId))
                     && (!binding.pictureBindingId || !binding.subjectId || item.subjectId === binding.subjectId));
                 if (twin) {
                     used.add(twin.id);

@@ -53,8 +53,8 @@ export const productionWorkspaceToolNames = Object.keys(productionWorkspaceSchem
 const productionWorkspaceDescriptionsAll = {
     production_hash_source: "仅在首次或明确整稿替换、准备提交新的完整 source 对象时计算 canonical sourceHash；同一候选对象复用已算哈希。读取已保存源稿使用返回的 sourceHash；局部修改用 production_edit 的源字段与对应版本台账条目操作，新合同用 edit_director_continuity，由 Backend 重算，不回读整稿逐次哈希。只读，不保存、发布或生成。",
     production_start_shared_review: "启动当前就绪共同资产或完整共同基础的自动审核；沿用生产代理池，不提交图片或视频，不自动重生成。",
-    production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理、编译或生成。",
-    production_start_scene_work: "先用 production_list_scenes 读取场次目录，sceneIds 必须使用其返回的场次实例 id；environmentId/scene_registry id 不是 sceneId。启动选定正式场次的隔离代理制作；generateMedia 显式授权这些场次的媒体生成，false 只制作源稿。默认三代理与三编译任务并行。",
+    production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理或生成。",
+    production_start_scene_work: "先用 production_list_scenes 读取场次目录，sceneIds 必须使用其返回的场次实例 id；environmentId/scene_registry id 不是 sceneId。启动选定正式场次的隔离代理制作；generateMedia 显式授权这些场次的媒体生成，false 只制作源稿。默认三代理并行；旧编译阶段已归档，不再派发编译任务。",
     production_resume_scene_work: "核对原工作版本后恢复场次制作；不会重复提交已有媒体任务或自动重做失败目标。",
     production_pause_scene_work: "在当前工作边界暂停场次制作；先用 production_get_scene_work 核对 workId 和状态。暂停不取消已经提交的媒体任务。",
     production_review_scene_work: "审核共同基础或指定场次；inputHash 绑定实际输入，证据与真实媒体由 Backend 核对后保存。",

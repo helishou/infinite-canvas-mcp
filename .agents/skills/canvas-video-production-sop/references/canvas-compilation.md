@@ -35,7 +35,7 @@ source 原样保存 Acheng production 数据。sourceHash 是递归键排序、�
 3. 核对已确认台词与实际参考编号，用 `production_edit` 的 `set_director_clip_prompt` 直写本段完整正文；用已核实的 shotId 或一对 nodeId/segmentId 定位，传 confirmed:true、allowDirectClipEdit:true、有意义的 reason（至少 8 字）及外层稳定 operationId。分组未变时可同批保存目标 Shot 的局部修订。在线不另编译、应用或翻译。
 4. 用同一 Clip 工作包的运行上下文（按 cursor 读完）核对实际 H3 正文、逐字对白及有序参考，而不是拿导演基线或历史回执当成写回。核对后再按就绪状态和独立的生成授权推进；准备或写词都不提交媒体任务。
 
-已登记的 Clip 参考刷新用原 `operationId` 和 `production_get_clip_refresh` 查询。刷新直接同步画布参考，不会重写提示词或提交媒体。历史编译回执仍可通过原 HTTP 只读接口查询；旧版场次自动任务与离线交付仍走原流程。部分成功时按目标判断，不能将整批标为可生成。
+旧编译刷新查询工具 `production_get_clip_refresh` 已下线；历史未结刷新回执仍可通过原 HTTP 只读接口 `GET <owner>/production/clip-refreshes/:operationId` 查询。新版制作编辑不再产生编译刷新回执，直接写画布参考/正文即可；历史编译回执仍可通过原 HTTP 只读接口查询。旧版场次自动任务与离线交付保留历史只读。部分成功时按目标判断，不能将整批标为可生成。
 
 ## 在线写入与可选离线产物
 

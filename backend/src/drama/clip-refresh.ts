@@ -209,7 +209,7 @@ export class ClipRefreshCoordinator {
                 application: targets.every(item => item.referenceSync.some((sync: any) => sync.status === "ready")) ? "ready" : "pending",
                     mediaSubmitted: false },
                 mediaSubmitted: false, targets: listed,
-                nextAction: status === "running" ? { action: "wait", tool: "production_get_clip_refresh", input: { id, kind: this.owner.startsWith("/canvas/") ? "canvas" : this.owner.startsWith("/drama/scenes/") ? "scene" : "episode", operationId } }
+                nextAction: status === "running" ? { action: "wait" }
                     : status === "succeeded" ? { action: "done" } : { action: "review_targets", message: "先处理阻塞目标的诊断；已就绪目标无需重复刷新。" } };
             if (view === "status") return summary;
             if (!pageSize) throw new Error("查询刷新列表必须指定 pageSize");

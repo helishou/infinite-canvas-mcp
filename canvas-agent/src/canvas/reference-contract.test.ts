@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { assertReferenceCompilation, characterGroupBindings, compileReferenceSubmission, normalizeReferenceRole } from "./reference-contract.js";
+import { assertReferenceCompilation, characterGroupBindings, compileReferenceSubmission, formalPictureBindingBase, normalizeReferenceRole, resolveCharacterGroupBindings, sameFormalPictureBindingId } from "./reference-contract.js";
 
 test("legacy director identity references normalize to H3 character_identity, not other", () => {
     assert.equal(normalizeReferenceRole("identity"), "character_identity");
@@ -664,4 +664,131 @@ test("a borrowed wardrobe Picture ordered before the face cannot rename its wear
     const wrong = compileReferenceSubmission({}, { ...segment, prompt: segment.prompt.replace("Alice in <Picture 3>", "Alice in <Picture 2>") },
         { strictAuthoredReferences: true });
     assert.ok(wrong.issues.some(issue => issue.code === "prompt_subject_reference_conflict" && issue.message.includes("Alice")));
+});
+
+// 回放 kC7FyrFtCFWmSLFQx_ZzG / production-h3-scene-b3ac359aa7a59ce95a6630ce：
+// 旧共享手工行的 pictureBindingId 是 entity 基础 id（无派生后缀），角色组造型派生行是
+// 同一基础 id + `:outfit:` + encodeURIComponent(造型名)。两者媒体槽与 subjectId 相同，
+// 编译期必须合并为一个 Picture 槽，而不是旧行 + 派生行各占一条并报 duplicate_reference_media。
+test("旧 entity 手工行与角色组 :outfit: 派生行同图同主体时编译期合并为一个 Picture 槽", () => {
+    const media = "image:af8d0af9-f17a-4fe1-b722-c3e3a6f41c2b";
+    const base = "picture:SUB-JILE-MASK-GUARD:kC7FyrFtCFWmSLFQx_ZzG:production-entity-b31750fdba15b1f7ea004d51";
+    const outfitName = "黑袍灰铜面具";
+    const derived = `${base}:outfit:${encodeURIComponent(outfitName)}`;
+    const groupId = "character-group-asset-1kdpn2i";
+    const outfitId = "outfit-binding-1asy0hq";
+    const characterNode = {
+        id: "character-guard",
+        type: "character",
+        metadata: {
+            characterAssetId: "asset-xmbxzh",
+            characterName: "无五官面具护卫",
+            characterImages: [{ url: `/media/${encodeURIComponent(media)}`, storageKey: media, outfit: outfitName, role: "character_turnaround" }],
+        },
+    };
+    const segment = {
+        taskMode: "ref2va",
+        prompt: "<Picture 1>",
+        h3CharacterGroups: {
+            [groupId]: {
+                id: groupId, characterName: "无五官面具护卫", characterAssetId: "asset-xmbxzh",
+                characterNodeId: "character-guard", subjectId: "SUB-JILE-MASK-GUARD",
+                outfitEnabled: true, voiceEnabled: false,
+                outfits: [{ id: outfitId, url: `/media/${encodeURIComponent(media)}`, storageKey: media, name: outfitName, role: "character_turnaround", enabled: true, pictureBindingId: derived }],
+            },
+        },
+        referenceBindings: [
+            { id: "binding-clxnla", assetId: "shared-f85717791ef3aa5bb0f397c3", label: "无五官面具护卫", role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: media, subjectId: "SUB-JILE-MASK-GUARD", pictureBindingId: base },
+        ],
+    };
+    const result = compileReferenceSubmission({ nodes: [characterNode] }, segment);
+    const guardRefs = result.references.filter(ref => ref.subjectId === "SUB-JILE-MASK-GUARD" || ref.groupId === groupId);
+    assert.equal(guardRefs.length, 1,
+        `护卫应只占一个 Picture 槽，实际 ${guardRefs.length}: ${JSON.stringify(result.references.map(r => [r.id, r.pictureBindingId]))}`);
+    assert.equal(result.issues.some(issue => issue.code === "duplicate_reference_media"), false,
+        `不应有同主体重复媒体警告: ${JSON.stringify(result.issues.filter(i => i.code === "duplicate_reference_media"))}`);
+    const kept = guardRefs[0];
+    assert.equal(kept.groupId, groupId, "保留行应带角色组 groupId（派生权威身份）");
+    assert.equal(kept.outfitId, outfitId);
+    assert.equal(kept.storageKey, media);
+    // 既有合并契约：身份归角色组，展示字段（label/pictureBindingId/order）沿用制作稿旧手工行那份。
+    assert.equal(kept.label, "无五官面具护卫");
+    assert.equal(kept.pictureBindingId, base);
+});
+
+test("formalPictureBindingBase 剥离 :outfit:/:look:/旧裸后缀，sameFormalPictureBindingId 守住 owner 边界", () => {
+    const base = "picture:SUB-GUARD:proj:entity-1";
+    assert.equal(formalPictureBindingBase(base), base);
+    assert.equal(formalPictureBindingBase(`${base}:outfit:${encodeURIComponent("黑袍灰铜面具")}`), base);
+    assert.equal(formalPictureBindingBase(`${base}:look:${encodeURIComponent("image:x")}`), base);
+    // 旧版 web director-panel 单图绑定：基础 4 段后多一个裸 encodeURIComponent(storageKey) 段。
+    assert.equal(formalPictureBindingBase(`${base}:${encodeURIComponent("image:bare")}`), base);
+    assert.equal(formalPictureBindingBase("borrowed"), undefined);
+    assert.equal(formalPictureBindingBase(""), undefined);
+
+    assert.equal(sameFormalPictureBindingId(base, `${base}:outfit:${encodeURIComponent("袍")}`), true);
+    assert.equal(sameFormalPictureBindingId(`${base}:look:image%3Ax`, base), true);
+    assert.equal(sameFormalPictureBindingId(base, base), true);
+    // 不同 subject / project / entityNodeId = 不同正式 owner，不得判为同一绑定。
+    assert.equal(sameFormalPictureBindingId(base, "picture:SUB-OTHER:proj:entity-1:outfit:x"), false);
+    assert.equal(sameFormalPictureBindingId(base, "picture:SUB-GUARD:other-proj:entity-1"), false);
+    assert.equal(sameFormalPictureBindingId(base, "picture:SUB-GUARD:proj:entity-2:outfit:x"), false);
+    // 非 picture id / 空值不做猜测性归一；调用方短路与严格相等仍在。
+    assert.equal(sameFormalPictureBindingId("borrowed", "lender-own"), false);
+    assert.equal(sameFormalPictureBindingId("", base), false);
+});
+
+test("角色组槽位归一：同 owner 后缀差异合并，跨主体/跨 entity/不同图不误并", () => {
+    const mediaA = "image:outfit-a";
+    const mediaB = "image:outfit-b";
+    const base = "picture:SUB-G:proj:entity-G";
+    const independent = (id: string, storageKey: string, pictureBindingId: string, subjectId = "SUB-G") => ({
+        id, assetId: `asset-${id}`, label: id, role: "character_identity", tags: [], enabled: true, usage: "reference",
+        mediaType: "image", storageKey, subjectId, pictureBindingId,
+    });
+    const run = (oldRow: unknown, group: unknown) =>
+        resolveCharacterGroupBindings([oldRow] as any, { taskMode: "ref2va", h3CharacterGroups: { [(group as any).id]: group } } as any);
+
+    // 1) 旧 entity 行与同媒体的 :outfit: 派生行合并；同角色另一套造型是不同图，保留为第二条。
+    const twoOutfitGroup = {
+        id: "grp-g", characterNodeId: "node-g", subjectId: "SUB-G", characterName: "护卫",
+        outfitEnabled: true, voiceEnabled: false,
+        outfits: [
+            { id: "outfit-a", storageKey: mediaA, url: `/media/${mediaA}`, name: "甲", role: "character_turnaround", enabled: true, pictureBindingId: `${base}:outfit:${encodeURIComponent("甲")}` },
+            { id: "outfit-b", storageKey: mediaB, url: `/media/${mediaB}`, name: "乙", role: "character_turnaround", enabled: true, pictureBindingId: `${base}:outfit:${encodeURIComponent("乙")}` },
+        ],
+    };
+    const merged = run(independent("old-a", mediaA, base), twoOutfitGroup);
+    assert.equal(merged.length, 2, "旧行并入 outfit-a 后，outfit-b 是另一张图，应保留两条");
+    assert.deepEqual(merged.map((r: any) => r.outfitId).sort(), ["outfit-a", "outfit-b"]);
+    const aRow = merged.find((r: any) => r.outfitId === "outfit-a") as any;
+    assert.equal(aRow.groupId, "grp-g", "保留的是带 groupId/outfitId 的派生权威行");
+    assert.equal(aRow.pictureBindingId, base, "合并后展示用 pictureBindingId 沿用旧手工行基础 id");
+
+    // 2) 古魅娜形态：派生 pictureBindingId 与旧行完全相等（无 :outfit: 后缀）仍合并为一条。
+    const gmBase = "picture:SUB-GUMEINA:proj:entity-GM";
+    const gmGroup = {
+        id: "grp-gm", characterNodeId: "node-gm", subjectId: "SUB-GUMEINA", characterName: "古魅娜",
+        outfitEnabled: true, voiceEnabled: false,
+        outfits: [{ id: "outfit-gm", storageKey: mediaA, url: `/media/${mediaA}`, name: "默认", role: "character_turnaround", enabled: true, pictureBindingId: gmBase }],
+    };
+    assert.equal(run(independent("old-gm", mediaA, gmBase, "SUB-GUMEINA"), gmGroup).length, 1);
+
+    // 3) 不同 subjectId 共用同一 storageKey（合法多 formal 图片 / 合影）：不合并。
+    const diffSubjGroup = {
+        id: "grp-b", characterNodeId: "node-b", subjectId: "SUB-B", characterName: "乙",
+        outfitEnabled: true, voiceEnabled: false,
+        outfits: [{ id: "outfit-b", storageKey: mediaA, url: `/media/${mediaA}`, name: "乙", role: "character_turnaround", enabled: true, pictureBindingId: "picture:SUB-B:proj:entity-B:outfit:x" }],
+    };
+    const diffSubj = run(independent("old-a2", mediaA, "picture:SUB-A:proj:entity-A", "SUB-A"), diffSubjGroup);
+    assert.equal(diffSubj.length, 2, `不同主体共用媒体不得合并: ${diffSubj.map((r: any) => r.id).join(",")}`);
+
+    // 4) 同 subject 但不同 entityNodeId（不同正式 owner）共用同一 storageKey：不合并。
+    const diffEntityGroup = {
+        id: "grp-y", characterNodeId: "node-y", subjectId: "SUB-G", characterName: "Y",
+        outfitEnabled: true, voiceEnabled: false,
+        outfits: [{ id: "outfit-y", storageKey: mediaA, url: `/media/${mediaA}`, name: "Y", role: "character_turnaround", enabled: true, pictureBindingId: "picture:SUB-G:proj:entity-Y:outfit:x" }],
+    };
+    const diffEntity = run(independent("old-x", mediaA, "picture:SUB-G:proj:entity-X"), diffEntityGroup);
+    assert.equal(diffEntity.length, 2, `不同 entityNodeId 共用媒体不得合并: ${diffEntity.map((r: any) => r.id).join(",")}`);
 });

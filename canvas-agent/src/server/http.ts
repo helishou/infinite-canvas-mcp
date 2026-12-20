@@ -816,12 +816,6 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             String(input.episodeId || ""),
           ),
         });
-      if (name === "production_diagnose_clips") {
-        const params = new URLSearchParams({ offset: String(input.offset ?? 0), pageSize: String(input.pageSize ?? 200) });
-        if (input.nodeId) params.set("nodeId", String(input.nodeId));
-        if (Array.isArray(input.nodeIds) && input.nodeIds.length) params.set("nodeIds", JSON.stringify(input.nodeIds));
-        return void res.json({ ok: true, result: await backend.get(`/canvas/projects/${encodeURIComponent(String(input.projectId))}/h3-diagnose?${params}`) });
-      }
       if (name === "production_get_contract") {
         const query = new URLSearchParams();
         if (input.runtimeId) query.set("runtimeId", String(input.runtimeId));
@@ -832,11 +826,9 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         if (input.includeSourceContract) query.set("includeSourceContract", "true");
         return void res.json({ ok: true, result: await backend.get(`/production/contract?${query}`) });
       }
-      if (["production_get_clip_refresh", "production_diagnose_bindings"].includes(name)) {
+      if (name === "production_diagnose_bindings") {
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/${input.kind === "drama" ? "projects" : input.kind === "scene" ? "scenes" : "episodes"}/${encodeURIComponent(String(input.id))}/production`;
-        const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
-        const result = name === "production_get_clip_refresh" ? await backend.get(`${base}/clip-refreshes/${encodeURIComponent(String(input.operationId))}?${params}`)
-          : await backend.get(`${base}/bindings?${new URLSearchParams({ pageSize: String(input.pageSize ?? 20), ...(typeof input.segmentId === "string" ? { segmentId: input.segmentId } : {}), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) })}`);
+        const result = await backend.get(`${base}/bindings?${new URLSearchParams({ pageSize: String(input.pageSize ?? 20), ...(typeof input.segmentId === "string" ? { segmentId: input.segmentId } : {}), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) })}`);
         return void res.json({ ok: true, result });
       }
       return void res.json({

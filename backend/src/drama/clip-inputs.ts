@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { characterGroupBindings, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, formalPictureBindingBase, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
@@ -550,15 +550,23 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
  * 因为它带 groupId/outfitId，换装与音色要靠它）。
  * 保留者若缺展示字段（label/pictureBindingId/order），用被丢弃的那条补齐。
  */
-function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
+export function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
     const kept = new Map<string, Record<string, any>>();
     const passthrough: Record<string, any>[] = [];
     const formalByMedia = new Map<string, Map<string, string>>();
+    // 正式 owner 身份键：pictureBindingId 先经 formalPictureBindingBase 归一掉 :outfit:/:look:
+    // 等派生限定后缀，旧 entity 基础行与角色组造型派生行才算同一 owner/slot；非 picture id
+    // （历史自由串如 borrowed/lender-own）归一为 undefined，退回原值严格区分，不做猜测性合并。
+    const identityKey = (row: Record<string, any>): string => {
+        const raw = String(row.pictureBindingId || "");
+        const base = formalPictureBindingBase(raw) ?? raw;
+        return JSON.stringify([row.subjectId || "", base]);
+    };
     for (const row of rows) {
         const media = referenceSlotKey(row);
         if (!media || !row.pictureBindingId) continue;
         const choices = formalByMedia.get(media) || new Map<string, string>();
-        choices.set(JSON.stringify([row.subjectId || "", row.pictureBindingId]), String(row.subjectId || ""));
+        choices.set(identityKey(row), String(row.subjectId || ""));
         formalByMedia.set(media, choices);
     }
     for (const row of rows) {
@@ -569,7 +577,7 @@ function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record
         const choices = formalByMedia.get(media);
         const candidates = row.pictureBindingId || !choices ? [] : [...choices.entries()]
             .filter(([, subjectId]) => !row.subjectId || !subjectId || row.subjectId === subjectId);
-        const identity = row.pictureBindingId ? JSON.stringify([row.subjectId || "", row.pictureBindingId])
+        const identity = row.pictureBindingId ? identityKey(row)
             : candidates.length === 1 ? candidates[0][0] : null;
         const slot = JSON.stringify([media, identity]);
         const prior = kept.get(slot);

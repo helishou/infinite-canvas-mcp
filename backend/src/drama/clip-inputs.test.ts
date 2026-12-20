@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { compileReferenceSubmission, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
-import { applySegmentReferenceOverrides, claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sharedAssetClipInputOperations, sourceDirectSegment } from "./clip-inputs.js";
+import { applySegmentReferenceOverrides, claimableProductionClipNodes, clipInputOperations, dedupeReferenceSlotRows, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sharedAssetClipInputOperations, sourceDirectSegment } from "./clip-inputs.js";
 import { refsForSegment, refsForSubmission } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
@@ -892,4 +892,59 @@ test("formal reorder rebases both stable Subject mentions and Picture mentions, 
     assert.match(rebased, /<Subject 2> is 陆沉 in <Picture 2>/);
     assert.match(rebased, /<Subject 3> greets <Subject 2>/);
     assert.throws(() => remapEditedClipPictureTags({}, { ...old, prompt: prompt + " <Picture 2>" }, next), /CLIP_PICTURE_CONFLICT/);
+});
+
+// 回放 kC7FyrFtCFWmSLFQx_ZzG 寝殿护卫：旧共享手工行是 entity 基础 pictureBindingId，
+// 角色组造型派生行是同一基础 id + `:outfit:` + encodeURIComponent(造型名)，同 storageKey/subject。
+// 写回去重 dedupeReferenceSlotRows 必须把两者归并为同一槽，派生 groupId/outfitId 行优先。
+test("dedupeReferenceSlotRows 归并旧 entity 行与 :outfit: 派生行为同一槽，派生组身份优先", () => {
+    const media = "image:af8d0af9-f17a-4fe1-b722-c3e3a6f41c2b";
+    const base = "picture:SUB-JILE-MASK-GUARD:kC7FyrFtCFWmSLFQx_ZzG:production-entity-b31750fdba15b1f7ea004d51";
+    const derived = `${base}:outfit:${encodeURIComponent("黑袍灰铜面具")}`;
+    const oldRow = {
+        id: "binding-clxnla", assetId: "shared-f85717791ef3aa5bb0f397c3", label: "无五官面具护卫",
+        role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image",
+        storageKey: media, subjectId: "SUB-JILE-MASK-GUARD", pictureBindingId: base,
+    };
+    const groupRow = {
+        id: "binding-1344yvg", assetId: "asset-xmbxzh", label: "无五官面具护卫 · 黑袍灰铜面具",
+        role: "character_identity", tags: ["character-group"], enabled: true, usage: "reference", mediaType: "image",
+        storageKey: media, subjectId: "SUB-JILE-MASK-GUARD", groupId: "character-group-asset-1kdpn2i",
+        outfitId: "outfit-binding-1asy0hq", pictureBindingId: derived,
+    };
+    const out = dedupeReferenceSlotRows([oldRow, groupRow] as any);
+    assert.equal(out.length, 1, `应归并为一条，实际 ${out.length}: ${out.map((r: any) => r.id).join(",")}`);
+    const kept = out[0] as any;
+    assert.equal(kept.groupId, "character-group-asset-1kdpn2i", "保留的是带 groupId 的派生权威行");
+    assert.equal(kept.outfitId, "outfit-binding-1asy0hq");
+    assert.equal(kept.subjectId, "SUB-JILE-MASK-GUARD");
+    // winner（派生行）已有 label/pictureBindingId，不用旧行回填；保留派生 :outfit: 正式 id 与标签。
+    assert.equal(kept.pictureBindingId, derived);
+    assert.equal(kept.label, "无五官面具护卫 · 黑袍灰铜面具");
+});
+
+test("dedupeReferenceSlotRows 保留不同正式 owner，并让无 pictureBindingId 旧行并入唯一候选", () => {
+    const media = "image:shared-formal";
+    // 不同 subject + 不同 entity 正式 id 共用同一媒体（合法多 formal 图片 / 合影）：不合并。
+    const a = { id: "a", assetId: "a", role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: media, subjectId: "SUB-A", pictureBindingId: "picture:SUB-A:proj:entity-A" };
+    const b = { id: "b", assetId: "b", role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: media, subjectId: "SUB-B", pictureBindingId: "picture:SUB-B:proj:entity-B" };
+    assert.equal(dedupeReferenceSlotRows([a, b] as any).length, 2);
+
+    // 同 subject 但不同 entityNodeId（不同正式 owner）共用同一 storageKey：归一后基础前缀仍不同，不合并。
+    const x = { ...a, id: "x", subjectId: "SUB-G", pictureBindingId: "picture:SUB-G:proj:entity-X" };
+    const y = { ...b, id: "y", subjectId: "SUB-G", pictureBindingId: "picture:SUB-G:proj:entity-Y:outfit:z" };
+    assert.equal(dedupeReferenceSlotRows([x, y] as any).length, 2);
+
+    // 无 pictureBindingId 的旧快照行，同媒体同主体只有唯一 formal 候选时并入该 formal 槽（保留兜底）。
+    const formal = {
+        id: "formal", assetId: "f", role: "character_identity", tags: [], enabled: true, usage: "reference",
+        mediaType: "image", storageKey: media, subjectId: "SUB-G", groupId: "g1", outfitId: "o1",
+        label: "派生造型", pictureBindingId: `picture:SUB-G:proj:entity-G:outfit:${encodeURIComponent("袍")}`,
+    };
+    const legacy = { id: "legacy", assetId: "l", role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: media, subjectId: "SUB-G" };
+    const merged = dedupeReferenceSlotRows([formal, legacy] as any);
+    assert.equal(merged.length, 1);
+    assert.equal((merged[0] as any).id, "formal", "角色组派生行作为 winner 保留");
+    assert.equal((merged[0] as any).groupId, "g1");
+    assert.equal((merged[0] as any).pictureBindingId, formal.pictureBindingId);
 });
