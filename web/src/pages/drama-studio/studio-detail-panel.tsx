@@ -2172,18 +2172,26 @@ function formatRelativeTime(value: string | undefined, now: number = Date.now())
     return new Date(ts).toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
 }
 
-/** Keep the card artwork a still; the separate size probe only requests metadata. */
+/** Prefer the small backend still. If it fails, reuse the card's metadata
+ * probe to decode a paused first frame without starting playback. */
 function SegmentCoverImage({ url, index }: { url: string; index: number }) {
     const [target, visible] = useNearStudioList<HTMLImageElement>(index < 3);
-    const [state, setState] = useState<"loading" | "ready" | "missing">("loading");
+    const [state, setState] = useState<"loading" | "ready" | "fallback" | "missing">("loading");
+    const [fallbackReady, setFallbackReady] = useState(false);
+    const showFrame = useCallback(() => setFallbackReady(true), []);
+    const showMissing = useCallback(() => setState("missing"), []);
     return (
         <>
-            <img ref={target} src={visible ? `${url}&poster=1` : undefined} alt="" loading={index < 3 ? "eager" : "lazy"} decoding="async"
-                className="pointer-events-none size-full object-cover"
-                onLoad={() => setState("ready")}
-                onError={() => setState("missing")}
-                data-studio-segment-poster />
-            {state === "loading" ? (
+            {state === "loading" || state === "ready" ? (
+                <img ref={target} src={visible ? `${url}&poster=1` : undefined} alt="" loading={index < 3 ? "eager" : "lazy"} decoding="async"
+                    className="pointer-events-none size-full object-cover"
+                    onLoad={() => setState("ready")}
+                    onError={() => setState("fallback")}
+                    data-studio-segment-poster />
+            ) : null}
+            <SegmentResolutionBadge url={url} index={index} fallback={state === "fallback"}
+                fallbackReady={fallbackReady} onFrame={showFrame} onFrameError={showMissing} />
+            {state === "loading" || (state === "fallback" && !fallbackReady) ? (
                 <span className="pointer-events-none absolute inset-0 animate-pulse bg-gradient-to-r from-muted/20 via-muted/50 to-muted/20" aria-hidden data-studio-cover-shimmer />
             ) : state === "missing" ? (
                 <span className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 bg-muted/40 text-[10px] text-muted-foreground" data-studio-cover-error>
@@ -2194,26 +2202,35 @@ function SegmentCoverImage({ url, index }: { url: string; index: number }) {
     );
 }
 
-/**
- * 段卡出片分辨率徽标：用 DOM 内 <video preload="metadata"> 读成片真实宽高
- * （浏览器只拉 moov 元数据、几 KB，不下载视频正文），onLoadedMetadata 取 videoWidth/videoHeight。
- * 与封面 poster 同走 useNearStudioList 懒加载——只在近视口才探，不给整列表一次性拉元数据。
- * 探针视频 1px 透明纯读取、不参与视觉；封面视觉仍是 SegmentCoverImage 的后端静态帧（&poster=1）。
- * 读不到（未加载/失效）就不显示徽标，不猜尺寸；调用方按当前 result URL 设 key，替换成片不继承旧尺寸。
- */
-export function SegmentResolutionBadge({ url, index }: { url: string; index: number }) {
+/** The same near-viewport video supplies dimensions and, only after a poster
+ * failure, a paused preview. A keyed cover remounts when the selected URL changes. */
+export function SegmentResolutionBadge({ url, index, fallback = false, fallbackReady = false, onFrame, onFrameError }: {
+    url: string; index: number; fallback?: boolean; fallbackReady?: boolean;
+    onFrame?: () => void; onFrameError?: () => void;
+}) {
     const [target, visible] = useNearStudioList<HTMLSpanElement>(index < 3);
+    const probe = useRef<HTMLVideoElement>(null);
     const [size, setSize] = useState<string | null>(null);
+    useEffect(() => {
+        const video = probe.current;
+        if (!fallback || !video) return;
+        if (video.error) onFrameError?.();
+        else if (video.readyState >= 2) onFrame?.();
+    }, [fallback, onFrame, onFrameError]);
     return (
         <>
+            {(visible || fallback) && <video ref={probe} src={url} preload={fallback ? "auto" : "metadata"} muted playsInline aria-hidden tabIndex={-1}
+                className={fallback && fallbackReady
+                    ? "pointer-events-none absolute inset-0 size-full object-cover"
+                    : "pointer-events-none absolute left-0 top-0 size-px opacity-0"}
+                data-studio-segment-resolution-probe data-studio-cover-fallback={fallback && fallbackReady ? "" : undefined}
+                onLoadedMetadata={({ currentTarget: { videoWidth, videoHeight } }) =>
+                    setSize(videoWidth > 0 && videoHeight > 0 ? `${videoWidth} × ${videoHeight}` : null)}
+                onLoadedData={() => { if (fallback) onFrame?.(); }}
+                onError={() => { setSize(null); if (fallback) onFrameError?.(); }} />}
             <span ref={target} data-studio-segment-resolution
                 className={cn("pointer-events-none absolute left-1 top-1 rounded px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white",
                     size ? "bg-black/60" : "bg-transparent")}>{size}</span>
-            {visible && <video src={url} preload="metadata" muted playsInline aria-hidden tabIndex={-1}
-                className="pointer-events-none absolute left-0 top-0 size-px opacity-0" data-studio-segment-resolution-probe
-                onLoadedMetadata={({ currentTarget: { videoWidth, videoHeight } }) =>
-                    setSize(videoWidth > 0 && videoHeight > 0 ? `${videoWidth} × ${videoHeight}` : null)}
-                onError={() => setSize(null)} />}
         </>
     );
 }
@@ -4129,7 +4146,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             {c.videoUrl && (c.state.tone === "ready" || c.state.tone === "stale") ? (
                                 <>
                                     <SegmentCoverImage key={c.videoUrl} url={c.videoUrl} index={c.index} />
-                                    <SegmentResolutionBadge key={`resolution:${c.videoUrl}`} url={c.videoUrl} index={c.index} />
                                     <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white">{formatClipSec(c.videoDuration)}</span>
                                     <span className="pointer-events-none absolute bottom-1 left-1 flex size-7 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/40"><Play className="size-2.5" aria-hidden /></span>
                                 </>

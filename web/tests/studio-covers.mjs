@@ -56,8 +56,9 @@ export async function checkStudioCovers(page, origin, theme) {
             const key = decodeURIComponent(url.pathname.slice(7));
             const poster = url.searchParams.get("poster") === "1";
             requests.push({ key, poster });
-            if (poster) return key === "video:clip2" ? route.fulfill({ status: 404 })
+            if (poster) return ["video:clip2", "video:clip3"].includes(key) ? route.fulfill({ status: 404 })
                 : route.fulfill({ contentType: "image/webp", body: image });
+            if (key === "video:clip3") return route.fulfill({ status: 404 });
             if (key === "video:clip1") await firstMetadata.promise;
             if (key === "video:clip1-new") await replacementMetadata.promise;
             return route.fulfill({ contentType: "video/webm", body: key === "video:clip1-new" ? replacementMedia : media });
@@ -72,7 +73,12 @@ export async function checkStudioCovers(page, origin, theme) {
     const card = n => page.getByRole("button", { name: "打开第 " + n + " 段" });
     await card(1).waitFor();
     await page.waitForFunction(() => document.querySelector("[data-studio-segment-poster]")?.naturalWidth > 0);
-    await card(2).getByText("暂无封面").waitFor();
+    const fallback = card(2).locator("video[data-studio-cover-fallback]");
+    await fallback.waitFor({ state: "visible" });
+    assert.equal(await fallback.evaluate(el => el.paused && el.readyState >= 2), true);
+    assert.equal(await card(2).locator("video").count(), 1, "reuse the resolution probe");
+    assert.equal(await card(2).getByText("暂无封面").count(), 0);
+    await card(3).getByText("暂无封面").waitFor();
     assert.equal(await card(1).locator("img").getAttribute("loading"), "eager");
     assert.equal(await card(4).locator("img").getAttribute("loading"), "lazy");
     const badge = card(1).locator("[data-studio-segment-resolution]");
