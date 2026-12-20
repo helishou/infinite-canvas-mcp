@@ -198,7 +198,7 @@ test("applySingleSourceStorage 只精简当前草稿/发布稿，不重写历史
 
     const report = f.episode.inspectSingleSourceStorage("ep");
     assert.equal(report.status, "ready");
-    const applied = f.episode.applySingleSourceStorage("ep", revisionBefore, "dedupe-keep-history");
+    const applied = f.episode.applySingleSourceStorage("ep", revisionBefore, "dedupe-keep-history", { expectedCanvasRevision: f.db.getCanvasProjectRevision(f.db.getDramaEpisode("ep")!.canvasId!) });
     assert.equal(applied.revision, revisionBefore + 1);
     assert.equal(applied.storageFormat, "v2-single-source");
 
@@ -207,5 +207,23 @@ test("applySingleSourceStorage 只精简当前草稿/发布稿，不重写历史
     const current = f.db.db.prepare("SELECT draft_json, published_json FROM episode_productions WHERE episode_id='ep'").get() as any;
     for (const raw of [current.draft_json, current.published_json]) for (const field of ["scenes", "shots", "clipGroups"]) {
         assert.equal(Object.hasOwn(JSON.parse(raw), field), false);
+    }
+});
+
+test("非空但损坏的发布稿不会被误当成没有发布稿", t => {
+    const f = fixture(t);
+    ensureProductionCanvas(f.db, "episode", "ep");
+    save(f.episode, "ep", director());
+    for (const draft of [null, f.episode.get("ep").draft]) {
+        if (draft) f.db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(mirrored(draft)));
+        f.db.db.prepare("UPDATE episode_productions SET published_json=? WHERE episode_id='ep'").run("{broken");
+        const before = storedRows(f);
+        const report = buildDirectorSourceStorageReport(f.file);
+        const owner = report.owners.find(item => item.id === "ep");
+        assert.equal(owner?.disposition, "blocked");
+        assert.equal(owner?.migratable, false);
+        assert.match(owner?.blockers.join(";") || "", /PUBLISHED_SNAPSHOT_UNREADABLE/);
+        assert.equal(report.summary.unreadable, 1);
+        assert.equal(storedRows(f), before);
     }
 });

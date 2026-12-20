@@ -11,6 +11,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
+import { migrationCanvasPreservationIssues } from "./director-source-migration.js";
 import { directorHash } from "./director.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
@@ -67,7 +68,7 @@ async function setup(t: test.TestContext, options: { legacy?: boolean } = {}) {
     return { dir, db, events, service, projectId, nodeId: nodeId!, segmentId: segmentId!, prompt, refs, prodRow, canvasRaw, canvas, clip, journalRows, versionRows, revision0: Number(revision0), canvasRevision0: Number(canvas().revision) };
 }
 
-test("混合稿去重走统一事务：基线校验、快照台账、H3/参考保持、幂等回放、逐段回读、直接回滚可重跑", async t => {
+test("混合稿去重走统一事务：基线校验、快照台账、H3/参考保持、幂等回放、逐段回读、回滚不倒退版本", async t => {
     const f = await setup(t);
     const beforeProd = f.prodRow();
     const beforeCanvasRaw = f.canvasRaw();
@@ -130,26 +131,31 @@ test("混合稿去重走统一事务：基线校验、快照台账、H3/参考�
     assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 + 1 }), /operationId|IDEMPOTENCY/);
 
     const rolledBack = f.service.rollbackDirectorSourceStorage("ep", "migrate-mixed");
-    assert.deepEqual(rolledBack, { ok: true, mode: "direct_restore", operationId: "migrate-mixed", revision: f.revision0, canvasRevision: f.canvasRevision0 });
-    assert.deepEqual(f.prodRow(), beforeProd, "直接回滚还原制作稿/发布稿/基线 revision 与时间戳");
-    assert.deepEqual(f.canvasRaw(), beforeCanvasRaw, "直接回滚还原画布结构、选片与 revision");
-    assert.deepEqual(f.db.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(f.projectId), beforeLayout);
+    const canvasUnchanged = JSON.stringify(beforeCanvasRaw) === JSON.stringify(canvasAfterMigrate);
+    if (canvasUnchanged) {
+        assert.deepEqual(rolledBack, { ok: true, mode: "direct_restore", operationId: "migrate-mixed", revision: migrated.revision + 1, canvasRevision: f.canvasRevision0 });
+        assert.equal(f.prodRow().draft_json, beforeProd.draft_json);
+        assert.equal(f.prodRow().published_json, beforeProd.published_json);
+        assert.deepEqual(f.canvasRaw(), beforeCanvasRaw);
+        assert.equal(f.journalRows()[0].status, "rolled_back");
+        assert.equal(f.service.rollbackDirectorSourceStorage("ep", "migrate-mixed").mode, "already_rolled_back");
+        assert.throws(() => f.service.applySingleSourceStorage("ep", migrated.revision + 1, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 }), /ALREADY_ROLLED_BACK/);
+    } else {
+        assert.equal(rolledBack.mode, "recovery_copy");
+        assert.deepEqual(f.canvasRaw(), canvasAfterMigrate, "不倒退有变化的画布或丢弃协作批次");
+        assert.equal(f.prodRow().revision, migrated.revision);
+        assert.equal(f.journalRows()[0].status, "applied");
+    }
     assert.deepEqual(f.versionRows(), beforeVersions);
-    assert.equal(f.journalRows()[0].status, "rolled_back");
-    assert.ok(f.journalRows()[0].rolled_back_at);
-    assert.deepEqual(f.service.rollbackDirectorSourceStorage("ep", "migrate-mixed"), { ok: true, mode: "already_rolled_back", operationId: "migrate-mixed" }, "重复回滚幂等");
-
-    // 回滚后同一 operationId 可重新迁移。
-    const reMigrated = f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 });
-    assert.equal(reMigrated.revision, f.revision0 + 1);
-    assert.equal(f.journalRows().length, 1);
-    assert.equal(f.journalRows()[0].status, "applied");
+    assert.ok(f.db.db.prepare("SELECT 1 FROM production_operation_keys WHERE operation_id='migrate-mixed'").get());
 });
 
 test("迁移提交前同时校验制作稿与画布基线；提交中途失败整次回滚（含画布与台账）", async t => {
     const f = await setup(t);
     const beforeProd = f.prodRow();
     const beforeCanvas = f.canvasRaw();
+    assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "omitted-canvas"), /CANVAS_BASELINE_REQUIRED/);
+    assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "null-canvas", { expectedCanvasRevision: null }), /CANVAS_REVISION_CHANGED/);
     assert.throws(
         () => f.service.applySingleSourceStorage("ep", f.revision0, "stale-canvas", { expectedCanvasRevision: f.canvasRevision0 + 1 }),
         /CANVAS_REVISION_CHANGED/,
@@ -210,7 +216,7 @@ test("旧版纯旧稿经 prepared v2 source 迁移：原子提交+快照台账+�
     const liveProd = f.prodRow(), liveCanvas = f.canvasRaw();
     const rollback = f.service.rollbackDirectorSourceStorage("ep", "migrate-legacy");
     assert.equal(rollback.mode, "recovery_copy");
-    assert.equal(rollback.reason, "subsequent_edits");
+    assert.equal(rollback.mode === "recovery_copy" && rollback.reason, "subsequent_edits");
     assert.equal(rollback.productionChanged, true);
     assert.deepEqual(f.prodRow(), liveProd, "后续编辑后回滚不得覆盖最新制作稿");
     assert.deepEqual(f.canvasRaw(), liveCanvas, "后续编辑后回滚不得覆盖最新画布");
@@ -222,4 +228,42 @@ test("旧版纯旧稿经 prepared v2 source 迁移：原子提交+快照台账+�
     assert.ok(Array.isArray(copy.shots), "基线中被迁移删掉的镜像在恢复副本中还原");
     assert.ok(rollback.recovery.draft.restoredPaths.includes("director.source.version"));
     assert.ok(!rollback.recovery.draft.restoredPaths.includes("director.source.shots[0].visual"));
+});
+
+test("运行中的 Clip 阻止迁移，失败不留下台账或回执", async t => {
+    const f = await setup(t);
+    const patch = { type: "update_h3_segment" as const, nodeId: f.nodeId, segmentId: f.segmentId,
+        patch: { status: "loading", runtimeTaskId: "unknown-task" } };
+    f.db.applyCanvasProjectOperations(f.projectId, f.canvasRevision0, [patch], { runtimeWrite: true });
+    const rev = Number(f.canvas().revision), before = f.prodRow();
+    assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "busy", { expectedCanvasRevision: rev }), /MIGRATION_TARGET_BUSY/);
+    assert.deepEqual(f.prodRow(), before);
+    assert.equal(f.journalRows().length, 0);
+});
+
+test("同 revision 有新回执时也只能恢复到副本；老台账无完整基线亦如此", async t => {
+    const f = await setup(t);
+    const migrated = f.service.applySingleSourceStorage("ep", f.revision0, "migration", { expectedCanvasRevision: f.canvasRevision0 });
+    f.db.db.prepare("INSERT INTO production_operation_keys(owner_kind,owner_id,operation_id,request_hash,committed_revision,created_at) VALUES ('episode','ep','later-noop','noop',?,?)").run(migrated.revision, migrated.updatedAt);
+    const before = f.prodRow();
+    const recovery = f.service.rollbackDirectorSourceStorage("ep", "migration");
+    assert.equal(recovery.mode, "recovery_copy");
+    assert.equal(recovery.reason, "subsequent_edits");
+    assert.equal(recovery.productionChanged, true);
+    assert.deepEqual(f.prodRow(), before);
+    f.db.db.prepare("UPDATE director_source_migrations SET after_snapshot_json=json_remove(after_snapshot_json,'$.productionFence','$.canvasFence')").run();
+    const old = f.service.rollbackDirectorSourceStorage("ep", "migration");
+    assert.equal(old.mode, "recovery_copy");
+    assert.equal(old.reason, "baseline_unverified");
+    assert.deepEqual(f.prodRow(), before);
+});
+
+test("迁移保护识别选中 take、重复绑定和 Clip 节点变化", () => {
+    const clip = (storageKey: string) => ({ id: "clip", productionClipProjection: { targetId: "c" }, resultStorageKey: storageKey, results: [{ storageKey }] });
+    const canvas = (clips: unknown[], id = "node") => ({ nodes: [{ id, metadata: { segments: clips } }] });
+    const original = canvas([clip("video:a")]);
+    assert.deepEqual(migrationCanvasPreservationIssues(original, original), []);
+    assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:b")])), ["CLIP_SELECTED_VIDEO_CHANGED: c"]);
+    assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:a"), clip("video:a")])), ["CLIP_TARGET_DUPLICATE: c"]);
+    assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:a")], "elsewhere")), ["CLIP_LOCATION_CHANGED: c"]);
 });

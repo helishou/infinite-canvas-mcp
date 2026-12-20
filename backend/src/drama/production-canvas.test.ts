@@ -191,12 +191,12 @@ test("Acheng v2 storage keeps source as the only authored storyboard and explici
     assert.deepEqual(report, { episodeId: "ep", revision: before.revision, status: "ready", blockers: [] });
     assert.equal(afterInspect.draft_json, before.draft_json, "inspection must not write");
     const sourceHash = f.episode.get("ep").draft.director!.sourceHash;
-    const applied = f.episode.applySingleSourceStorage("ep", before.revision, "dedupe-v2-source");
+    const applied = f.episode.applySingleSourceStorage("ep", before.revision, "dedupe-v2-source", { expectedCanvasRevision: f.db.getCanvasProjectRevision(f.db.getDramaEpisode("ep")!.canvasId!) });
     assert.equal(applied.revision, before.revision + 1);
     assert.equal(applied.draft.director!.sourceHash, sourceHash);
     const canonical = f.db.db.prepare("SELECT draft_json, published_json FROM episode_productions WHERE episode_id='ep'").get() as any;
     for (const raw of [canonical.draft_json, canonical.published_json]) for (const field of ["scenes", "shots", "clipGroups"]) assert.equal(Object.hasOwn(JSON.parse(raw), field), false);
-    assert.throws(() => f.episode.applySingleSourceStorage("ep", before.revision, "stale-v2-source"), /revision|版本/i);
+    assert.throws(() => f.episode.applySingleSourceStorage("ep", before.revision, "stale-v2-source", { expectedCanvasRevision: f.db.getCanvasProjectRevision(f.db.getDramaEpisode("ep")!.canvasId!) }), /revision|版本/i);
 });
 
 test("v2 mirror migration judges information loss, not byte equality: key order and newly derived fields never block, real conflicts do", async t => {
@@ -273,9 +273,9 @@ test("ordinary reads reject a legacy Director format while explicit prepared-v2 
     f.db.db.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?, 7, ?, ?, 3, ?)")
         .run("ep", JSON.stringify(draft), JSON.stringify(draft), new Date().toISOString());
     assert.throws(() => f.episode.get("ep"), /UNSUPPORTED_PRODUCTION_FORMAT|旧版 Acheng/);
-    const migrated = await f.episode.migrateSubjectPromptV2("ep", 7, "prepared-v2-source", director().source as Record<string, unknown>);
+    const migrated = await f.episode.migrateSubjectPromptV2("ep", 7, "prepared-v2-source", director().source as Record<string, unknown>, { expectedCanvasRevision: null });
     assert.equal(migrated.revision, 8);
-    const replayed = await f.episode.migrateSubjectPromptV2("ep", 7, "prepared-v2-source", director().source as Record<string, unknown>);
+    const replayed = await f.episode.migrateSubjectPromptV2("ep", 7, "prepared-v2-source", director().source as Record<string, unknown>, { expectedCanvasRevision: null });
     assert.equal(replayed.replayed, true);
     assert.equal(replayed.revision, 8);
     const current = f.episode.get("ep");

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { readRawProject } from "../stores/canvas-project-storage.js";
 import { rows as clipRows } from "../drama/clip-storyboard.js";
+import { buildDirectorSourceCandidate } from "../drama/director-source-candidate.js";
 import { record } from "../drama/production-edit/contract.js";
 import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
 import {
@@ -24,6 +25,7 @@ export type DirectorSourceStorageOwnerReport = {
     id: string;
     revision: number;
     canvasId: string | null;
+    canvasRevision: number | null;
     format: DirectorStorageFormat;
     action: DirectorStorageAction;
     disposition: DirectorStorageDisposition;
@@ -31,6 +33,7 @@ export type DirectorSourceStorageOwnerReport = {
     blockers: string[];
     draftMirrorFields: string[];
     publishedMirrorFields: string[];
+    candidate?: { available: boolean; blockers: string[] };
     draftSourceFailures?: DirectorSourceV2Failure[];
     publishedFormatStatus?: "legacy-maintenance-required";
     segmentAssociations?: SegmentAssociation[];
@@ -102,6 +105,17 @@ function generationLogLookup(db: DatabaseSync, logId: string): Record<string, an
  * so "ready / blocked / needs prepared source" cannot drift from the real write gate.
  * Never writes: only SELECT statements on a readOnly SQLite connection.
  */
+export function readDirectorSourceCandidate(file: string, kind: "episode" | "canvas", id: string) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+        const statement = kind === "episode" ? "SELECT draft_json FROM episode_productions WHERE episode_id=?"
+            : "SELECT draft_json FROM canvas_productions WHERE project_id=?";
+        const stored = db.prepare(statement).get(id);
+        if (!stored) throw new Error("制作稿不存在");
+        return buildDirectorSourceCandidate(record(record(JSON.parse(String(stored.draft_json))).director).source);
+    } finally { db.close(); }
+}
+
 export function buildDirectorSourceStorageReport(file: string): DirectorSourceStorageReport {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
@@ -122,13 +136,20 @@ export function buildDirectorSourceStorageReport(file: string): DirectorSourceSt
                 let draftRaw: unknown, publishedRaw: unknown;
                 try { draftRaw = JSON.parse(row.draft_json || "{}"); } catch { unreadable++; continue; }
                 if (!record(draftRaw).director) { noDirector++; continue; }
-                try { publishedRaw = row.published_json ? JSON.parse(row.published_json) : null; } catch { publishedRaw = null; }
+                let badPublished = false;
+                try {
+                    publishedRaw = row.published_json == null ? null : JSON.parse(row.published_json);
+                    badPublished = row.published_json != null && (!publishedRaw || typeof publishedRaw !== "object"
+                        || Array.isArray(publishedRaw) || Boolean(parseStoredSnapshot(publishedRaw).error));
+                } catch { publishedRaw = null; badPublished = true; }
+                if (badPublished) unreadable++;
                 const classification = classifyDirectorStorageRow(draftRaw, publishedRaw);
                 const ownerId = String(row.id), canvasId = row.canvas_id ? String(row.canvas_id) : null;
                 const blockers: string[] = [];
                 const differences: MirrorDifference[] = [];
                 const project = projectOf(canvasId);
                 const draftSource = record(record(draftRaw).director).source;
+                const candidate = classification.format === "legacy" ? buildDirectorSourceCandidate(draftSource) : null;
                 const sourceSegments = record(draftSource).segments;
                 const segmentAssociations = classification.format === "unified" || classification.format === "mixed"
                     ? (Array.isArray(sourceSegments) ? sourceSegments : []).map((segment: any) => resolveAssociation(kind, ownerId, project, String(segment?.id || "")))
@@ -149,11 +170,15 @@ export function buildDirectorSourceStorageReport(file: string): DirectorSourceSt
                     disposition = blockers.length ? "blocked" : "ready_to_dedupe";
                 }
 
+                if (badPublished) blockers.push("PUBLISHED_SNAPSHOT_UNREADABLE: 发布稿存在但无法读取，保留原始内容");
+                if (canvasId && !project) blockers.push("DIRECTOR_MIGRATION_CANVAS_MISSING: 关联画布不存在");
+                if (badPublished || (canvasId && !project)) disposition = "blocked";
                 owners.push({
-                    kind, id: ownerId, revision: Number(row.revision), canvasId,
+                    kind, id: ownerId, revision: Number(row.revision), canvasId, canvasRevision: project ? Number(project.revision) : null,
                     format: classification.format, action: classification.action, disposition,
                     migratable: disposition === "ready_to_dedupe",
                     blockers,
+                    ...(candidate ? { candidate: { available: Boolean(candidate.source) && disposition !== "blocked", blockers: candidate.blockers } } : {}),
                     draftMirrorFields: classification.draftMirrorFields,
                     publishedMirrorFields: classification.publishedMirrorFields,
                     ...(classification.draftSourceFailures.length ? { draftSourceFailures: classification.draftSourceFailures } : {}),
@@ -172,7 +197,7 @@ export function buildDirectorSourceStorageReport(file: string): DirectorSourceSt
         const count = (predicate: (owner: DirectorSourceStorageOwnerReport) => boolean) => owners.filter(predicate).length;
         const summary = {
             owners: owners.length,
-            unified: count(owner => owner.format === "unified"),
+            unified: count(owner => owner.disposition === "already_unified"),
             mixedReady: count(owner => owner.disposition === "ready_to_dedupe"),
             mixedBlocked: count(owner => owner.format === "mixed" && owner.disposition === "blocked"),
             legacy: count(owner => owner.format === "legacy"),

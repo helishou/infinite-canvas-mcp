@@ -10,6 +10,8 @@ import { rows as clipRows } from "./clip-storyboard.js";
 
 /** Stored raw production row + related canvas state, captured inside a migration transaction. */
 export type DirectorStorageSnapshot = {
+    productionFence?: string;
+    canvasFence?: string | null;
     production: {
         revision: number;
         draftJson: string;
@@ -196,6 +198,11 @@ function canvasClipIndex(canvas: Record<string, unknown> | null | undefined) {
     return { byTarget, duplicates };
 }
 
+function selectedVideoKey(clip: Record<string, any> | undefined): string | null {
+    const key = clip?.resultStorageKey || selectedH3Take(clip)?.storageKey;
+    return key ? String(key) : null;
+}
+
 /**
  * Per-segment readback after a migration: source segment → projected Clip group →
  * canvas H3 Clip. Reports missing/duplicate bindings instead of assuming success.
@@ -238,8 +245,7 @@ export function buildDirectorStorageReadback(input: {
         }
         const prompt = typeof clip?.prompt === "string" ? clip.prompt : "";
         const bindings = clipRows(clip?.referenceBindings);
-        const take = selectedH3Take(clip);
-        const selectedVideoStorageKey = clip?.resultStorageKey ? String(clip.resultStorageKey) : take?.storageKey ? String(take.storageKey) : null;
+        const selectedVideoStorageKey = selectedVideoKey(clip);
         issues.push(...segmentIssues);
         return {
             segmentId, shotIds, durationSeconds: durationFrames / fps,
@@ -269,19 +275,20 @@ export function buildDirectorStorageReadback(input: {
  * migration transaction before COMMIT; any issue rolls the whole migration back.
  */
 export function migrationCanvasPreservationIssues(beforeCanvas: Record<string, unknown> | null, afterCanvas: Record<string, unknown> | null): string[] {
-    if (!beforeCanvas) return [];
-    const issues: string[] = [];
-    const before = canvasClipIndex(beforeCanvas).byTarget;
-    const after = canvasClipIndex(afterCanvas).byTarget;
+    const beforeIndex = canvasClipIndex(beforeCanvas), afterIndex = canvasClipIndex(afterCanvas);
+    const issues = [...new Set([...beforeIndex.duplicates, ...afterIndex.duplicates])]
+        .map(targetId => `CLIP_TARGET_DUPLICATE: ${targetId}`);
+    const before = beforeIndex.byTarget, after = afterIndex.byTarget;
     for (const [targetId, prior] of before) {
         const next = after.get(targetId);
         if (!next) { issues.push(`CLIP_LOST: ${targetId}`); continue; }
         const beforePrompt = typeof prior.clip.prompt === "string" ? prior.clip.prompt : "";
         const afterPrompt = typeof next.clip.prompt === "string" ? next.clip.prompt : "";
         if (beforePrompt !== afterPrompt) issues.push(`CLIP_PROMPT_CHANGED: ${targetId}`);
-        const beforeVideo = prior.clip.resultStorageKey ? String(prior.clip.resultStorageKey) : "";
-        const afterVideo = next.clip.resultStorageKey ? String(next.clip.resultStorageKey) : "";
-        if (beforeVideo !== afterVideo) issues.push(`CLIP_SELECTED_VIDEO_CHANGED: ${targetId}`);
+        if (prior.nodeId !== next.nodeId || prior.segmentId !== next.segmentId) issues.push(`CLIP_LOCATION_CHANGED: ${targetId}`);
+        if (selectedVideoKey(prior.clip) !== selectedVideoKey(next.clip)
+            || (prior.clip.generationLogId ?? null) !== (next.clip.generationLogId ?? null)
+            || (selectedH3Take(prior.clip)?.generationLogId ?? null) !== (selectedH3Take(next.clip)?.generationLogId ?? null)) issues.push(`CLIP_SELECTED_VIDEO_CHANGED: ${targetId}`);
         const identity = (clip: Record<string, any>) => ({
             order: Array.isArray(clip.referenceOrder) ? clip.referenceOrder.map(String) : null,
             bindings: clipRows(clip.referenceBindings).map(binding => ({
