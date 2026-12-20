@@ -211,6 +211,18 @@ test("两个格子共用同一个绑定时，格内清图只解除所选格，�
     assert.equal(refsForSegment(last).some(ref => ref.bindingId === target.bindingId), false);
 });
 
+test("格子通过绑定继承分镜时长时，清图也保留时间分配", () => {
+    const base = storyboardSegment();
+    const target = refsForSegment(base)[0];
+    const segment = { ...base, storyboardShots: [
+        { id: "first", referenceBindingId: target.bindingId },
+        { id: "second" },
+    ] };
+    assert.deepEqual(boardsOf(segment).map(item => item.duration), [3, 5]);
+    const updated = removeStoryboardImageReference(segment, target, "first");
+    assert.deepEqual(boardsOf(updated).map(item => item.duration), [3, 5]);
+});
+
 test("旧分镜轨清图也保留原来的格子、时长和顺序", () => {
     const { storyboardShots: _shots, ...legacy } = storyboardSegment();
     const [target] = refsForSegment(legacy);

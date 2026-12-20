@@ -156,7 +156,7 @@ export function removeStoryboardImageReference(segment: H3Segment, reference: H3
     const shots = segment.storyboardShots ?? shotsFromItems(storyboardTrackItems(segment));
     if (shotId && !shots.some(shot => shot.id === shotId && shot.referenceBindingId === target.bindingId)) return segment;
     const storyboardShots = shots.map(shot => (!shotId || shot.id === shotId) && shot.referenceBindingId === target.bindingId
-        ? { id: shot.id, duration: shot.duration }
+        ? { id: shot.id, duration: shot.duration ?? segment.storyboardDurations?.[target.bindingId!] }
         : shot);
     // When opened from a Shot, another slot may still own the very same binding.
     if (storyboardShots.some(shot => shot.referenceBindingId === target.bindingId))
