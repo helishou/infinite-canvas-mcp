@@ -127,6 +127,17 @@ test("readSegmentStateRuntime 从画布与生成日志派生 custom/videoReproce
     assert.equal(bare?.reprocessableSegments, undefined);
 });
 
+test("selected video exposes actual archived resolution only when available", (t) => {
+    const { service, db, media2 } = fixture(t);
+    const read = () => readSegmentStateRuntime(service, "ep")?.clipStates?.["E01-SEG02"]?.selectedVideo;
+    assert.equal(read()?.storageKey, media2.storageKey);
+    assert.equal(read()?.dimensions, undefined);
+    db.upsertMediaFile({ ...media2, width: 1600, height: 896 });
+    assert.deepEqual(read()?.dimensions, { width: 1600, height: 896 });
+    db.upsertMediaFile({ ...media2, width: 1600, height: null });
+    assert.equal(read()?.dimensions, undefined);
+});
+
 test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDetails/绑定 storageKey/label/ordinal）", (t) => {
     const { service } = fixture(t);
     const runtime = readSegmentStateRuntime(service, "ep") as any;

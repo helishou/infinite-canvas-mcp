@@ -68,12 +68,16 @@ test("two rows sharing a physical address cannot be navigated even when their fo
 
 test("selected-output proof is scoped to the same revision, carrier and media; history cannot promote itself", () => {
     const canvas = { nodes: [live], revision: 8 };
-    const selected = { canvasRevision: 8, nodeId: "live", segmentId: "clip", storageKey: "video:live", state: "current" };
+    const selected = { canvasRevision: 8, nodeId: "live", segmentId: "clip", storageKey: "video:live", state: "current", dimensions: { width: 1600, height: 896 } };
     const withProof = (proof: object) => ({ director: { source: { segments: [{ id: "s", state: { selectedVideo: proof } }] } } });
     const read = (proof: object) => selectStudioClipMedia(canvas, "ep", withProof(proof)).clips[0];
     assert.equal(read(selected).outputState, "current");
-    for (const change of [{ canvasRevision: 7 }, { nodeId: "copy" }, { segmentId: "other" }, { storageKey: "video:older" }])
-        assert.equal(read({ ...selected, ...change }).outputState, "unverified");
+    assert.deepEqual(read(selected).videoDimensions, { width: 1600, height: 896 });
+    for (const change of [{ canvasRevision: 7 }, { nodeId: "copy" }, { segmentId: "other" }, { storageKey: "video:older" }]) {
+        const row = read({ ...selected, ...change });
+        assert.equal(row.outputState, "unverified");
+        assert.equal(row.videoDimensions, undefined);
+    }
     const historical = structuredClone(canvas);
     historical.nodes[0].metadata.segments[0].resultStorageKey = "";
     const row = selectStudioClipMedia(historical, "ep", withProof(selected)).clips[0];

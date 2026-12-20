@@ -28,6 +28,7 @@ export async function checkStudioCovers(page, origin, theme) {
     let modelResponse = "complete", revision = 1, tailEnabled = false;
     const tailWrites = [];
     let replacementKey = "";
+    const firstPoster = Promise.withResolvers();
     const firstMetadata = Promise.withResolvers();
     const replacementMetadata = Promise.withResolvers();
     await page.route("**/*", async route => {
@@ -50,14 +51,19 @@ export async function checkStudioCovers(page, origin, theme) {
                 segments: clips.map((clip, i) => ({ ...clip, ...(i === 0 && replacementKey ? { resultStorageKey: replacementKey } : {}), tailFrameContinuation: i === 0 && tailEnabled })) } }] },
         } });
         if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision, draft: { director: { source, boundaries: tailWrites.at(-1)?.map(op => op.boundary) ?? [] } },
+            episodeId: "ep0", revision, draft: { director: { source: { ...source, segments: source.segments.map(segment =>
+                segment.id === "A4" ? { ...segment, state: { selectedVideo: { canvasRevision: 0, nodeId: "h3", segmentId: "clip4",
+                    storageKey: "video:clip4", state: "current", dimensions: { width: 1600, height: 896 } } } } : segment) }, boundaries: tailWrites.at(-1)?.map(op => op.boundary) ?? [] } },
         } } });
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.slice(7));
             const poster = url.searchParams.get("poster") === "1";
             requests.push({ key, poster });
-            if (poster) return ["video:clip2", "video:clip3"].includes(key) ? route.fulfill({ status: 404 })
-                : route.fulfill({ contentType: "image/webp", body: image });
+            if (poster) {
+                if (key === "video:clip1") await firstPoster.promise;
+                return ["video:clip2", "video:clip3"].includes(key) ? route.fulfill({ status: 404 })
+                    : route.fulfill({ contentType: "image/webp", body: image });
+            }
             if (key === "video:clip3") return route.fulfill({ status: 404 });
             if (key === "video:clip1") await firstMetadata.promise;
             if (key === "video:clip1-new") await replacementMetadata.promise;
@@ -72,11 +78,17 @@ export async function checkStudioCovers(page, origin, theme) {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const card = n => page.getByRole("button", { name: "打开第 " + n + " 段" });
     await card(1).waitFor();
-    await page.waitForFunction(() => document.querySelector("[data-studio-segment-poster]")?.naturalWidth > 0);
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 4 段"] img')?.naturalWidth > 0);
+    assert.equal(await card(4).locator("[data-studio-segment-resolution]").textContent(), "1600 × 896");
+    assert.equal(await card(4).locator("video").count(), 0);
+    assert.ok(!requests.some(x => !x.poster && x.key === "video:clip4"), "known dimensions do not request the video");
+    assert.ok(!requests.some(x => !x.poster && x.key === "video:clip1"), "slow poster gets the connection before the legacy probe");
+    firstPoster.resolve();
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 1 段"] img')?.naturalWidth > 0);
     const fallback = card(2).locator("video[data-studio-cover-fallback]");
     await fallback.waitFor({ state: "visible" });
     assert.equal(await fallback.evaluate(el => el.paused && el.readyState >= 2), true);
-    assert.equal(await card(2).locator("video").count(), 1, "reuse the resolution probe");
+    assert.equal(await card(2).locator("video").count(), 1, "share one video for dimensions and fallback");
     assert.equal(await card(2).getByText("暂无封面").count(), 0);
     await card(3).getByText("暂无封面").waitFor();
     assert.equal(await card(1).locator("img").getAttribute("loading"), "eager");
@@ -90,7 +102,9 @@ export async function checkStudioCovers(page, origin, theme) {
         text => document.querySelector('[aria-label="打开第 1 段"] [data-studio-segment-resolution]')?.textContent === text, size,
     );
     assert.equal(await badge.count(), 1);
-    assert.equal(await card(1).locator("[data-studio-segment-resolution-probe]").getAttribute("preload"), "metadata");
+    const probe = card(1).locator("[data-studio-segment-resolution-probe]");
+    await probe.waitFor({ state: "attached" });
+    assert.equal(await probe.getAttribute("preload"), "metadata");
     assert.equal(await card(30).locator("[data-studio-segment-resolution-probe]").count(), 0, "off-screen cards do not probe");
     assert.ok(!requests.some(x => !x.poster && x.key === "video:clip30"));
     await expectTransparent();

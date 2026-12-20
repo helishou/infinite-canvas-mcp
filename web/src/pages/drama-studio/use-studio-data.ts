@@ -170,8 +170,11 @@ export type StudioAsset = {
     images?: string[];
 };
 
+export type StudioVideoDimensions = { width: number; height: number };
+
 /** 成片页真实片段产物（来自分集画布 H3 视频节点 resultStorageKey）。 */
 export type StudioClipMedia = {
+    videoDimensions?: StudioVideoDimensions;
     selectedStorageKey?: string;
     outputState?: SelectedClipOutputState;
     id: string;
@@ -239,7 +242,7 @@ export type StudioSegmentState = {
     videoReprocessable?: boolean;
     /** 后端派生的视频阶段（对齐影策 videoStatus：queued/loading/running/ready/stale/failed）。无真值缺省。 */
     videoStatus?: string;
-    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState };
+    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; dimensions?: StudioVideoDimensions };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -714,9 +717,9 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
         const results = Array.isArray(s.results) ? s.results : [];
         // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
         const evidence = evidenceByTarget.get(targetId);
-        const outputState = evidence && evidence.canvasRevision === Number(canvas?.revision || 0)
-            && evidence.nodeId === nodeId && evidence.segmentId === segmentId && evidence.storageKey === key
-            ? evidence.state : key ? (s.inputOutdated ? "outdated" : "unverified") : results.length ? "history_only" : "none";
+        const matchingEvidence = evidence && evidence.canvasRevision === Number(canvas?.revision || 0)
+            && evidence.nodeId === nodeId && evidence.segmentId === segmentId && evidence.storageKey === key ? evidence : undefined;
+        const outputState = matchingEvidence?.state ?? (key ? (s.inputOutdated ? "outdated" : "unverified") : results.length ? "history_only" : "none");
         const chosen = key ? selectedH3Take(s) : undefined;
         const r = (chosen || {}) as Record<string, unknown>;
         // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
@@ -726,6 +729,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             title: String(s.title || node.title || "剧情段"),
             selectedStorageKey: key,
             storageKey: key, outputState,
+            videoDimensions: key ? matchingEvidence?.dimensions : undefined,
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
             inputOutdated: Boolean(s.inputOutdated),

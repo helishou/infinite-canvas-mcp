@@ -205,12 +205,22 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             };
             const evidence = [...targets.values()].some(({ clip }) => clip.resultStorageKey || (Array.isArray(clip.results) && clip.results.length))
                 ? new Map(new H3RunPlanner(createStores(backend)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r.state])) : undefined;
+            const videoDimensions = new Map<string, { width: number; height: number } | undefined>();
             for (const [targetId, { clip: segment, nodeId, segmentId }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
-                state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey: String(segment.resultStorageKey || ""),
-                    state: evidence?.get(JSON.stringify([nodeId, segmentId])) ?? "none" };
+                const storageKey = String(segment.resultStorageKey || "");
+                if (storageKey && !videoDimensions.has(storageKey)) {
+                    const media = backend.getMediaFile(storageKey);
+                    const width = media?.width, height = media?.height;
+                    videoDimensions.set(storageKey, media?.mimeType.startsWith("video/") && width && height
+                        && width > 0 && height > 0 && Number.isInteger(width) && Number.isInteger(height)
+                        ? { width, height } : undefined);
+                }
+                const dimensions = videoDimensions.get(storageKey);
+                state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey,
+                    state: evidence?.get(JSON.stringify([nodeId, segmentId])) ?? "none", ...(dimensions ? { dimensions } : {}) };
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true
