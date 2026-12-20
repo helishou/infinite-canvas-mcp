@@ -12,8 +12,7 @@ const block = { id: "block-1", kind: "action", text: "The door opens." };
 const sceneStoryboard = { sceneId: "SC1", shots: [{ id: "SH1", source_scene_id: "SC1", duration_frames: 120, timeline_id: "main", story_order: 0 }], segments: [{ id: "SEG1", shot_ids: ["SH1"] }], shotInputs: { SH1: { keyframePolicy: "none", assetIds: [] } } };
 // A missing example breaks discovery of *all* operations. Require one per
 // discriminant at build time; parse the actual examples with the public schema below.
-type RetiredRefresh = "request_director_clip_refresh" | "request_director_shot_refresh";
-const examples: Record<Exclude<z.infer<typeof activeProductionOperationSchema>["type"], RetiredRefresh>, object> = {
+const examples: Record<z.infer<typeof activeProductionOperationSchema>["type"], object> = {
     initialize_director_from_demand: {},
     repair_director_subject_bindings: {},
     merge_director_scenes: { sceneIds: ["SCENE1", "SCENE2"], targetSceneId: "SCENE1" },

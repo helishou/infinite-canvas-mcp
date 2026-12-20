@@ -178,13 +178,14 @@ test("independent Shot saves invalidate exactly one prompt and replay the saved 
     assert.equal(database.db.prepare("SELECT count(*) AS n FROM drama_pipeline_jobs WHERE episode_id='ep'").get()!.n, 0);
 });
 
-test("locked Clip saves do not enqueue doomed automatic or explicit refresh jobs", t => {
+test("locked Clip saves do not enqueue automatic or legacy refresh jobs", t => {
     const service = fixture(t), director = directorV2();
     (director.source.segments as any[])[0].locked = true;
     const initial = service.edit("ep", { operationId: "locked-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
+    // 旧返修 op 已从合同移除；提交旧形状在 schema 解析阶段即被拒绝，不推进 revision。
     assert.throws(() => service.edit("ep", { operationId: "locked-refresh", expectedRevision: initial.revision,
-        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线/);
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] } as any));
     assert.equal(service.get("ep").revision, initial.revision);
     const saved = service.edit("ep", { operationId: "locked-save", expectedRevision: initial.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "A new camera composition." } },
@@ -199,7 +200,7 @@ test("explicit Clip repair uses a complete direct prompt; retired refresh cannot
     const initial = service.edit("ep", { operationId: "refresh-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
     assert.throws(() => service.edit("ep", { operationId: "legacy-refresh", expectedRevision: initial.revision,
-        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线.*set_director_clip_prompt/);
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] } as any));
     assert.equal(service.get("ep").revision, initial.revision);
     const write = promptWrite("S1", "The visitor waits outside.");
     const saved = service.edit("ep", { operationId: "refresh-missing", expectedRevision: initial.revision, ops: [write] });

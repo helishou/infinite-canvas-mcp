@@ -85,11 +85,8 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_settings": return projection.setSettings(draft, op);
         case "review_keyframe": return projection.reviewKeyframe(draft, op, ctx);
 
-        // Archive is committed on the record; retired refresh requests are rejected
-        // at the service boundary. Neither mutates the candidate during preview.
+        // Archive is committed on the record; it does not mutate the candidate during preview.
         case "set_archived":
-        case "request_director_clip_refresh":
-        case "request_director_shot_refresh":
         // Legacy wire shape: no implicit rebinding. Actual changes use upsert_director_subject.
         case "rebind_director_subject":
             return;

@@ -4277,20 +4277,6 @@ export class EpisodeProductionService {
             }
             return ids.size || hasSubjectBindingEdit ? ids : undefined;
         })();
-        const legacyRefresh = input.ops.find(op => op.type === "request_director_clip_refresh" || op.type === "request_director_shot_refresh");
-        // 编译链路已下线：新版制作台不再走 Acheng 编译器，提示词只认人工/Agent 直接写入 segment.prompt。
-        // 旧返修 op 会把人送进只认旧字段（performance / speaker_name）的 Python 编译器，直接给可执行的拒绝说明。
-        if (legacyRefresh) {
-            const scope = legacyRefresh.type === "request_director_shot_refresh"
-                ? `Shot ${legacyRefresh.shotIds.join(", ")}`
-                : `Clip ${legacyRefresh.segmentId}`;
-            throw new ProductionValidationError([{
-                code: "LEGACY_COMPILE_RETIRED",
-                path: "request.ops",
-                message: `${scope} 的返修编译已下线：新版制作台不再调用 Acheng 编译器。请直接用 set_director_clip_prompt 把新提示词写入该 Clip（production_edit + set_director_clip_prompt，传 shotId 即可，服务端按 clipGroups 解析所在 nodeId/segmentId；已出片会就地标 inputOutdated），画布 H3 段会立即使用；不要再调用 request_director_shot_refresh / request_director_clip_refresh。`,
-                severity: "error",
-            }]);
-        }
         const canvasClipEdit = input.ops.find(isAddressedClipEdit);
         if (canvasClipEdit && canvasPreparation) rejectClipEditScope("H3 Clip 编辑不能与画布布局准备混批");
         const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" && !op.canvasEdit ? [op.segmentId] : []);

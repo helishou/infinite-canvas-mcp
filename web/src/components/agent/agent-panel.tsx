@@ -1,5 +1,5 @@
 import { useMobileBack } from "@/hooks/use-mobile-back";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Badge, Button, Drawer, Tooltip } from "antd";
 import { Bell, BellOff, LoaderCircle, LocateFixed, MessageSquare, X } from "lucide-react";
@@ -15,8 +15,6 @@ import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useCanvasSidePanelStore } from "@/stores/use-canvas-side-panel-store";
 import { useWorkbenchCanvasOverlayTarget } from "@/lib/canvas/canvas-host";
 
-const ProductionEditor = lazy(() => import("@/pages/drama/production").then(module => ({ default: module.ProductionEditor })));
-
 export function AgentPanel() {
     const { t } = useTranslation();
     const { pathname, search } = useLocation();
@@ -31,6 +29,7 @@ export function AgentPanel() {
     const production = useProductionWorkspaceStore(state => state.production);
     const readiness = useProductionWorkspaceStore(state => state.readiness);
     const panelTab = useProductionWorkspaceStore(state => state.panelTab);
+    const selectedObject = useProductionWorkspaceStore(state => state.selectedObject);
     const recoveryPending = useProductionWorkspaceStore(state => state.recoveryPending);
     const followTarget = useProductionFollowStore(state => state.target);
     const following = useProductionFollowStore(state => state.following);
@@ -250,16 +249,25 @@ export function AgentPanel() {
             <LocalAgentPanel embedded compact visible={chatOpen && !welcomeOpen} headless={!panelMounted || welcomeOpen} autoConnect headerAction={headerControls} />
         </div>
     </section>;
-    // 抽屉里是整页制作台：锁定元素引用，生产进度、跟随目标、面板开合等父级更新都不再连带重渲染整棵制作台。
-    // 制作数据仍由各 Store/Backend 事件驱动，制作对象或画布身份变化时才换 key 重建。
-    const productionEditor = useMemo(() => owner ? <div data-canvas-shortcuts-ignore data-canvas-no-zoom>
-        <Suspense fallback={null}><ProductionEditor key={`${owner.kind}:${owner.id}`} owner={owner} dialog /></Suspense>
-    </div> : null, [owner?.kind, owner?.id]);
+    // 旧制作台对象抽屉已移除：画布页选中对象后跳到新版制作台对应视图继续编辑。
+    const objectStudioPath = (() => {
+        if (!owner) return "";
+        const episodeId = owner.kind === "episode" ? owner.id : context?.episodeId || "";
+        const dramaId = context?.dramaId || "";
+        if (!episodeId || !dramaId) return "";
+        const params = new URLSearchParams({ dramaId, episodeId, workspace: "shots" });
+        if (selectedObject?.targetKind && selectedObject.targetId) params.set("target", `${selectedObject.targetKind}:${selectedObject.targetId}`);
+        return `/drama-studio?${params.toString()}`;
+    })();
     return <>
         {workbenchCanvasOverlay ? createPortal(launcher, workbenchCanvasOverlay) : launcher}
         {workbenchCanvasOverlay ? createPortal(chatDialog, workbenchCanvasOverlay) : chatDialog}
         {owner && <Drawer rootClassName="canvas-blocking-overlay" open={objectOpen} forceRender title={objectAgentSwitch} onClose={closePanel} placement="right" size="min(1120px, calc(100vw - 24px))" styles={{ body: { overflow: "auto", padding: 16 } }}>
-            {productionEditor}
+            <div data-production-object-redirect className="flex min-h-[280px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-8 text-center">
+                <p className="text-sm font-medium text-foreground">{label || t("productionCanvas.object")}</p>
+                <p className="max-w-md text-xs leading-5 text-muted-foreground">{t("productionCanvas.objectLegacyRemoved")}</p>
+                {objectStudioPath && <Button type="primary" onClick={() => { closePanel(); navigate(objectStudioPath); }}>{t("productionCanvas.openInStudio")}</Button>}
+            </div>
         </Drawer>}
     </>;
 }

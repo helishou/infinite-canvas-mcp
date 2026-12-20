@@ -245,7 +245,7 @@ test("production transaction replays structural edits once, keeps other episodes
     assert.deepEqual(service.get("other"), other);
     assert.throws(() => service.edit("ep", { ...request, operationId: "future", expectedRevision: saved.revision + 1, ops: [{ type: "edit_director_shot", action: "duplicate", shotId: "S1", newShotId: "COPY" }] }), /版本|REVISION/);
     const receipts = service.clipRefreshStore("ep").byEditAll("split-once");
-    assert.equal(receipts.length, 0, "结构镜头编辑不隐式登记 Clip 刷新；需要刷新时在同批 ops 显式登记 request_director_clip_refresh");
+    assert.equal(receipts.length, 0, "结构镜头编辑不隐式登记 Clip 刷新；提示词改动直接用 set_director_clip_prompt 写入");
     let current = saved;
     for (const shotId of ["S1", "N", "S2"]) {
         const deleting = { operationId: `delete-${shotId}`, expectedRevision: current.revision, ops: [{ type: "edit_director_shot" as const, action: "delete" as const, shotId }] };

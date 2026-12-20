@@ -295,8 +295,7 @@ export function assertClipEdit(before: DirectorProduction, after: DirectorProduc
     const left = clipShots(before, segmentId), right = clipShots(after, segmentId);
     const allowed = new Set([...left.shots, ...right.shots].map(s => s.id));
     for (const op of input.ops) {
-        const valid = op.type === "request_director_clip_refresh" && op.segmentId === segmentId
-            || op.type === "replace_director_clip_storyboard" && op.segmentId === segmentId
+        const valid = op.type === "replace_director_clip_storyboard" && op.segmentId === segmentId
             || op.type === "patch_director_source" && (op.entity === "shot" && allowed.has(op.id) || op.entity === "segment" && op.id === segmentId)
             || op.type === "edit_director_continuity";
         if (!valid) reject("CLIP_EDIT_SCOPE", "request.ops", "自动刷新仅接受当前 Clip 的镜头、Segment 和关联连续性修改");

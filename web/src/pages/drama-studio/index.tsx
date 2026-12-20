@@ -83,7 +83,8 @@ import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
 import { useStudioFlowStore } from "@/stores/use-studio-flow-store";
 import type { ProductionStageValue } from "@/pages/drama/production-progress";
 import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
-import type { DirectorWorkspace } from "@/pages/drama/director-panel";
+/** 新版制作台工作区标识；连续性页签由 StudioContinuityPanel 原生实现。 */
+type DirectorWorkspace = "series" | "overview" | "story" | "assets" | "shots" | "continuity" | "clips" | "production" | "advanced";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
@@ -102,7 +103,7 @@ import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAdd
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
 const StudioPlanning = lazy(() => import("@/pages/drama/manage-panel").then((m) => ({ default: m.DramaManagePanel })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
-const StudioContinuityEditor = lazy(() => import("@/pages/drama/production").then((m) => ({ default: m.ProductionEditor })));
+const StudioContinuityPanel = lazy(() => import("./studio-continuity-panel").then((m) => ({ default: m.StudioContinuityPanel })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
 const AdaptStoryboardPanel = lazy(() => import("@/pages/drama/adapt-storyboard-panel").then((m) => ({ default: m.AdaptStoryboardPanel })));
 const StudioChapterPickerModal = lazy(() => import("./studio-chapter-picker").then((m) => ({ default: m.StudioChapterPickerModal })));
@@ -3438,9 +3439,17 @@ function DramaStudioInner() {
                                 )
                             ) : workspace === "continuity" ? (
                                 <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
-                                    <Suspense fallback={<TabChunkFallback />}>
-                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} studioContinuity />
-                                    </Suspense>
+                                    {production ? <Suspense fallback={<TabChunkFallback />}><StudioContinuityPanel
+                                        key={current.id}
+                                        episode={{ id: current.id, dramaId: dramaId || undefined, no: current.no, title: current.title }}
+                                        dramaName={currentFolder?.name}
+                                        production={production}
+                                        onChanged={() => refreshAll()}
+                                        onLocate={(kind, id) => {
+                                            if (kind === "shot") openWorkspace("shots", { kind: "shot", id });
+                                            else openWorkspace(kind === "segment" ? "clips" : "shots");
+                                        }}
+                                    /></Suspense> : <div className="p-6 text-sm text-muted-foreground">加载制作稿…</div>}
                                 </div>
                             ) : (
                                 <StudioDetailPanel

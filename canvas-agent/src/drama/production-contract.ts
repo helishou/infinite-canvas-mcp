@@ -926,8 +926,6 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("reverse_sync_director_prompt"), segmentId: id, artifactId: id, sourceHash: hash, basePromptHash: hash, prompt: z.string(), canvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("edit_director_continuity"), changes: z.array(z.object({ collection: z.enum(["facts", "timelines", "initial", "events", "requirements", "coverage"]), action: z.enum(["upsert", "delete"]), id, value: z.record(z.unknown()).optional() }).strict()).min(1) }).strict(),
     z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional(), canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
-    z.object({ type: z.literal("request_director_clip_refresh"), segmentId: id }).strict(),
-    z.object({ type: z.literal("request_director_shot_refresh"), shotIds: z.array(id).min(1).refine(values => new Set(values).size === values.length, "Shot ID 不能重复") }).strict(),
     /**
      * 镜头输入（shotInputs）定点补丁：只改指定镜头的输入字段（如 sceneAssetId、keyframePolicy、keyframeAssetId），
      * 不触碰 source、不触发 Clip 分镜校验。值为 null 表示删除该字段。用于场景重映射等只需改输入、
@@ -1025,10 +1023,9 @@ function validateProductionOperationInput(operation: z.infer<typeof productionOp
 const productionOperationInputSchema = productionOperationSchema.superRefine(validateProductionOperationInput);
 
 export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
-// Public write contracts exclude retired refresh operations. The Backend still
-// recognizes old request shapes so it can return the specific retirement error.
+// Public write contracts exclude the retired final-cutpoint review operation.
 const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
-    option.shape.type.value !== "set_final_cutpoint_review" && option.shape.type.value !== "request_director_clip_refresh" && option.shape.type.value !== "request_director_shot_refresh");
+    option.shape.type.value !== "set_final_cutpoint_review");
 // Use the wider static type at the shared validation boundary. The runtime
 // discriminants (including JSON Schema export) remain the filtered set.
 export const activeProductionOperationSchema = z.discriminatedUnion("type", [activeProductionOperationOptions[0], ...activeProductionOperationOptions.slice(1)]) as unknown as typeof productionOperationSchema;
