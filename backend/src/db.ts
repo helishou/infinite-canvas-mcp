@@ -232,6 +232,7 @@ export class BackendDatabase {
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
         this.db.exec(H3_TAIL_FRAME_DDL);
         this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
+        this.ensureDirectorSourceMigrationsPrimaryKey();
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
         this.ensureGenerationLogSourceColumn();
@@ -241,6 +242,45 @@ export class BackendDatabase {
     }
 
     /** clip_video_versions 的 take 列补建（老库幂等 ALTER，不升 schema version）。 */
+    /** 迁移台账早期版本以 operation_id 单列作主键；旧库已建表时 IF NOT EXISTS 不会更新约束，按现定义重建并保留全部回执行。 */
+    private ensureDirectorSourceMigrationsPrimaryKey() {
+        const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='director_source_migrations'").get();
+        if (!table) return;
+        const pk = (this.db.prepare("PRAGMA table_info(director_source_migrations)").all() as Array<{ name: string; pk: number }>)
+            .filter(column => Number(column.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map(column => column.name);
+        if (pk.join(",") === "owner_kind,owner_id,operation_id") return;
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            this.db.exec(`CREATE TABLE director_source_migrations_next (
+                operation_id TEXT NOT NULL,
+                owner_kind TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                source_revision INTEGER NOT NULL,
+                result_revision INTEGER NOT NULL,
+                canvas_id TEXT,
+                canvas_revision INTEGER,
+                result_canvas_revision INTEGER,
+                before_snapshot_json TEXT NOT NULL,
+                after_snapshot_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'applied',
+                created_at TEXT NOT NULL,
+                rolled_back_at TEXT,
+                PRIMARY KEY (owner_kind, owner_id, operation_id)
+            )`);
+            this.db.exec(`INSERT OR REPLACE INTO director_source_migrations_next
+                (operation_id, owner_kind, owner_id, mode, source_revision, result_revision, canvas_id, canvas_revision, result_canvas_revision, before_snapshot_json, after_snapshot_json, status, created_at, rolled_back_at)
+                SELECT operation_id, owner_kind, owner_id, mode, source_revision, result_revision, canvas_id, canvas_revision, result_canvas_revision, before_snapshot_json, after_snapshot_json, status, created_at, rolled_back_at FROM director_source_migrations`);
+            this.db.exec("DROP TABLE director_source_migrations");
+            this.db.exec("ALTER TABLE director_source_migrations_next RENAME TO director_source_migrations");
+            this.db.exec("CREATE INDEX IF NOT EXISTS idx_director_source_migrations_owner ON director_source_migrations(owner_kind, owner_id, created_at)");
+            this.db.exec("COMMIT");
+        } catch (error) {
+            if (this.db.isTransaction) this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     private ensureClipVideoTakeColumns() {
         const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clip_video_versions'").get();
         if (!exists) return;

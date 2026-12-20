@@ -1763,7 +1763,9 @@ test("a completed old task binds only its original publication after a shared-in
     const second = await publish(f.episode, "ep");
     const frozen = structuredClone(second.published);
     const lateKey = makeMedia("late-old-task");
+    const revisionBeforeLate = f.episode.get("ep").revision;
     f.episode.bindRuntime("ep", first.publishedVersion, { shotId: "s1", nodeId: frameId, storageKey: lateKey });
+    assert.equal(f.episode.get("ep").revision, revisionBeforeLate + 1, "晚到历史回写必须推进 revision，迁移/回滚才能识别为基线已变化");
     assert.deepEqual(withoutDirectorProjection(f.episode.get("ep").published), withoutDirectorProjection(frozen));
     assert.equal(f.episode.version("ep", first.publishedVersion).snapshot.keyframes.s1.storageKey, lateKey);
     assert.equal(f.episode.get("ep").publishedVersion, second.publishedVersion);

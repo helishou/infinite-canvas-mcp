@@ -1746,8 +1746,9 @@ export class EpisodeProductionService {
                 snapshot.director!.assets[assetId] = { ...asset, storageKey, sha256: promptHashBytes(media.filePath), status: "generated", inputOutdated: false };
                 this.prepare("UPDATE episode_production_versions SET snapshot_json=? WHERE episode_id=? AND version=?").run(JSON.stringify(withoutDirectorProjection(snapshot)), episodeId, version);
                 this.projectEquivalentHistoricalResult(episodeId, current, baseline, snapshot, version, { assetId, nodeId: asset.nodeId!, storageKey });
+                const bumped = this.bumpHistoricalBindingRevision(episodeId, current);
                 this.db.db.exec("COMMIT");
-                this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { publishedVersion: current.publishedVersion, historyVersion: version } });
+                this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: bumped.revision, publishedVersion: current.publishedVersion, historyVersion: version } });
                 return;
             }
             const existing = current.published?.director?.assets[assetId];
@@ -1773,6 +1774,21 @@ export class EpisodeProductionService {
             this.db.db.exec("COMMIT");
             this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: current.revision + 1, publishedVersion: version } });
         } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
+    }
+
+    /**
+     * Late asset/generation binding into a frozen historical version still mutates the owner:
+     * advance its revision so a concurrent migration or rollback sees a changed baseline
+     * instead of treating the production row as untouched (and never direct-restoring over it).
+     * `projectEquivalentHistoricalResult` may already have advanced the row; reuse that revision.
+     */
+    private bumpHistoricalBindingRevision(episodeId: string, current: ProductionRecord): { revision: number; updatedAt: string } {
+        const row = this.prepare("SELECT revision, updated_at FROM episode_productions WHERE episode_id=?").get(episodeId) as { revision?: number; updated_at?: string } | undefined;
+        const stored = Number(row?.revision ?? current.revision);
+        if (stored > current.revision) return { revision: stored, updatedAt: String(row?.updated_at || current.updatedAt) };
+        const revision = current.revision + 1, updatedAt = new Date().toISOString();
+        this.prepare("UPDATE episode_productions SET revision=?, updated_at=? WHERE episode_id=?").run(revision, updatedAt, episodeId);
+        return { revision, updatedAt };
     }
 
     /** Opt-in parallel runs may project an unchanged target; origin version and task history remain intact. */
@@ -4631,9 +4647,10 @@ export class EpisodeProductionService {
             if (historical) {
                 this.prepare("UPDATE episode_production_versions SET snapshot_json=? WHERE episode_id=? AND version=?").run(JSON.stringify(withoutDirectorProjection(snapshot)), episodeId, version);
                 this.projectEquivalentHistoricalResult(episodeId, current, baseline, snapshot, version, input);
+                const bumped = this.bumpHistoricalBindingRevision(episodeId, current);
                 this.db.db.exec("COMMIT");
-                this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { publishedVersion: current.publishedVersion, historyVersion: version } });
-                return current;
+                this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: bumped.revision, publishedVersion: current.publishedVersion, historyVersion: version } });
+                return { ...current, ...bumped };
             }
             if (fingerprint(snapshot) === fingerprint(current.published) && fingerprint(draft) === fingerprint(current.draft)) { this.db.db.exec("COMMIT"); return current; }
             const revision = current.revision + 1;

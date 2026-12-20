@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { directorProductionSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { h3Prompt } from "../../tests/h3-prompt.js";
@@ -266,4 +267,41 @@ test("迁移保护识别选中 take、重复绑定和 Clip 节点变化", () => 
     assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:b")])), ["CLIP_SELECTED_VIDEO_CHANGED: c"]);
     assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:a"), clip("video:a")])), ["CLIP_TARGET_DUPLICATE: c"]);
     assert.deepEqual(migrationCanvasPreservationIssues(original, canvas([clip("video:a")], "elsewhere")), ["CLIP_LOCATION_CHANGED: c"]);
+});
+
+test("旧库迁移台账主键升级为 (owner_kind, owner_id, operation_id)，保留已有回执且落库不再报 ON CONFLICT", async t => {
+    const dir = mkdtempSync(join(tmpdir(), "director-migration-ledger-"));
+    const file = join(dir, "db.sqlite");
+    new BackendDatabase(file).close();
+    const raw = new DatabaseSync(file);
+    raw.exec("DROP TABLE director_source_migrations");
+    raw.exec(`CREATE TABLE director_source_migrations (
+        operation_id TEXT PRIMARY KEY,
+        owner_kind TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        source_revision INTEGER NOT NULL,
+        result_revision INTEGER NOT NULL,
+        canvas_id TEXT,
+        canvas_revision INTEGER,
+        result_canvas_revision INTEGER,
+        before_snapshot_json TEXT NOT NULL,
+        after_snapshot_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'applied',
+        created_at TEXT NOT NULL,
+        rolled_back_at TEXT
+    )`);
+    raw.prepare(`INSERT INTO director_source_migrations (operation_id, owner_kind, owner_id, mode, source_revision, result_revision, before_snapshot_json, after_snapshot_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+        .run("legacy-op", "episode", "ep", "dedupe_mirror", 1, 2, "{}", "{}", "applied", "2026-01-01T00:00:00.000Z");
+    raw.close();
+    const db = new BackendDatabase(file);
+    t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const pk = (db.db.prepare("PRAGMA table_info(director_source_migrations)").all() as Array<{ name: string; pk: number }>)
+        .filter(column => Number(column.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map(column => column.name);
+    assert.deepEqual(pk, ["owner_kind", "owner_id", "operation_id"]);
+    assert.equal((db.db.prepare("SELECT mode FROM director_source_migrations WHERE operation_id='legacy-op'").get() as any).mode, "dedupe_mirror", "旧回执保留");
+    db.db.prepare(`INSERT INTO director_source_migrations (operation_id, owner_kind, owner_id, mode, source_revision, result_revision, before_snapshot_json, after_snapshot_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(owner_kind, owner_id, operation_id) DO UPDATE SET mode=excluded.mode`)
+        .run("rehearsal-op", "episode", "ep", "dedupe_mirror", 1, 2, "{}", "{}", "applied", "2026-01-02T00:00:00.000Z");
+    assert.equal((db.db.prepare("SELECT COUNT(*) AS c FROM director_source_migrations").get() as any).c, 2);
 });
