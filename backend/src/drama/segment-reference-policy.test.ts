@@ -14,6 +14,7 @@ import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { applySegmentReferenceOverrides } from "./clip-inputs.js";
 import { sourceDirectSegment } from "./clip-inputs.js";
 import { compilationScopeInput } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -713,4 +714,77 @@ test("a Clip reference replacement cannot silently transfer an authored outfit t
     const compiled = compileReferenceSubmission(f.project(), f.clip(), { strictAuthoredReferences: true });
     assert.deepEqual(compiled.subjectMap.map(row => [row.id, row.pictures]), [["wearer-a", [1, 3]], ["wearer-b", [2]]]);
     assert.ok(!compiled.issues.some(issue => issue.code === "prompt_subject_reference_conflict"));
+});
+
+const wallPrompt = (description: string) => [
+    "subject_definitions:\n画面以镜墙与门框为主。",
+    "summary:\n镜头沿厅内平移。",
+    "retention_analysis:\n保持光向与空间关系。",
+    "detailed_description:\n[Shot 1] " + description,
+    "overall_soundscape:\n轻微脚步声。",
+    "non_diegetic_music:\nN/A",
+].join("\n\n");
+
+test("an authorized prose repair releases a stale picture citation without automatically recreating it", async t => {
+    const priorBody = wallPrompt("沿着 <Picture 1> 的镜墙平移。");
+    // Simulate an old generated catalog whose label no longer matches the current
+    // thumbnail, before the user removes that reference from the editable prose.
+    const f = await boundClip(t, "参考图对应：<Picture 1> 旧镜墙图。\n" + priorBody);
+    const previousResult = structuredClone(f.clip().results);
+    const removeWall = (operationId: string) => f.service.edit("episode", f.request(operationId, {
+        canvasEdit: f.address(), order: ["b", "voice", "off"], additionsMode: "replace", additions: [], excluded: [slot("a")],
+    }));
+    const blocked = structuredClone(f.project());
+    const revision = f.revision();
+    await assert.rejects(async () => removeWall("blocked-wall-removal"), /CLIP_PICTURE_CONFLICT.*Picture 1/);
+    assert.deepEqual(f.project(), blocked);
+    assert.equal(f.revision(), revision);
+
+    const body = wallPrompt("镜头沿墙边平移。");
+    await f.service.edit("episode", { operationId: "repair-body", expectedRevision: f.revision(), ops: [{
+        type: "set_director_clip_prompt", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+        expectedRevision: f.address().expectedCanvasRevision, confirmed: true, allowDirectClipEdit: true,
+        reason: "明确移除正文里的镜墙参考引用",
+        replacements: [
+            { oldText: "参考图对应：<Picture 1> 旧镜墙图。\n", newText: "" },
+            { oldText: "沿着 <Picture 1> 的镜墙平移。", newText: "镜头沿墙边平移。" },
+        ],
+    }] });
+    assert.equal(f.clip().prompt, body, "a missing Picture label is not an instruction to put it back");
+    await removeWall("remove-wall-after-repair");
+    await f.prepare("prepare-with-wall-detached");
+    const clip = f.clip();
+    const { compilation: compiled } = compileH3Submission(f.project(), clip, "ref2va");
+    assert.equal(clip.prompt, body);
+    assert.deepEqual(compiled.references.filter(r => r.mediaType === "image").map(r => [r.id, r.ordinal]), [["b", 1]]);
+    assert.doesNotMatch(compiled.compiledPrompt, /Picture|旧镜墙图/);
+    assert.deepEqual(clip.results, previousResult);
+});
+
+test("a handwritten first line is a real citation and never retargets when a different image takes its number", async t => {
+    const body = "参考图对应：沿 <Picture 1> 里手绘的边界移动，不能换成门框。\n" + wallPrompt("镜头慢慢前移。");
+    const f = await boundClip(t, "已保存的提示词。");
+    await f.service.edit("episode", { operationId: "write-handwritten-first-line", expectedRevision: f.revision(), ops: [{
+        type: "set_director_clip_prompt", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+        confirmed: true, allowDirectClipEdit: true, reason: "保留用户正文开头手写的构图说明", prompt: body,
+    }] });
+    assert.equal(f.clip().prompt, body);
+    const wrong = { ...slot("b"), id: "wrong-slot", storageKey: "image:alternate" };
+    t.mock.method(f.db, "getMediaFile", (key: string) => key === wrong.storageKey ? { storageKey: key } : undefined);
+    const snapshot = f.project(), production = f.service.get("episode");
+    await assert.rejects(async () => f.service.edit("episode", f.request("cannot-reuse-ordinal", {
+        canvasEdit: f.address(), order: ["wrong-slot", "b", "voice", "off"], additionsMode: "replace", additions: [wrong], excluded: [slot("a")],
+    })), /CLIP_PICTURE_CONFLICT.*Picture 1.*a/);
+    assert.deepEqual(f.project(), snapshot);
+    assert.deepEqual(f.service.get("episode"), production);
+
+    // The intentional replacement may preserve the same logical binding ID.
+    const requested = { ...slot("a"), assetId: "wall-fixed", storageKey: wrong.storageKey, mediaBinding: "fixed_archive" };
+    await f.service.edit("episode", f.request("explicit-same-slot-replacement", {
+        canvasEdit: f.address(), order: ["a", "b", "voice", "off"], additionsMode: "replace", additions: [requested], excluded: [slot("a")],
+    }));
+    assert.equal(f.clip().prompt, body);
+    const compiled = compileReferenceSubmission(f.project(), f.clip(), { strictAuthoredReferences: true });
+    assert.deepEqual(compiled.references.filter(r => r.mediaType === "image").map(r => [r.id, r.storageKey, r.ordinal]),
+        [["a", "image:alternate", 1], ["b", "image:b", 2]]);
 });

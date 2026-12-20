@@ -17,10 +17,8 @@ import { directorHash, projectDirector } from "../director.js";
 import type { CanvasOperation } from "../../canvas/project-ops.js";
 import { type EditContext, type Op, record, patchDirectorSource } from "./contract.js";
 
-/** 手写整段提示词写入前，按本段实际参考绑定把缺失的 <Picture N> 标签补进正文（权威编译边界）。
- *  只补确实绑定的图片槽位（顺序=referenceOrder→绑定数组序→编译 ordinal）；已存在的标签原样保留，
- *  重复写入不重复插入。无图片绑定或模式为 T2V 时不注入（T2V 本就不提交参考素材）。
- *  补不齐（编译引用缺媒体等）时返回原样，交由体检/编译校验明确报错，不伪造标签指向不存在的绑定。 */
+/** Reconstruct the historical generated catalog. Used to recognize old
+ * prompts exactly before remapping their authored text, never for new writes. */
 export function ensurePictureTagsForBindings(prompt: string, references: CompiledReference[]): string {
     const text = String(prompt || "");
     const images = references.filter(reference => reference.mediaType === "image")
@@ -53,15 +51,14 @@ export function remapPromptAfterReferenceEdit(
     return remapEditedClipPictureTags(project, previous, next);
 }
 
-export function withPictureTagsForSegment(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string, nodeId?: string): string {
+function validateEditablePromptReferences(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string, nodeId: string): string {
     const taskMode = String(segment.taskMode || segment.mode || "").toLowerCase();
     if (taskMode === "t2v") return prompt;
     const compiled = compileReferenceSubmission(project, { ...segment, prompt }, { strictAuthoredReferences: true });
-    const authored = authoredPromptForWrite(compiled, nodeId ? { projectId: String(project.id), nodeId, segmentId: String(segment.id) } : undefined);
-    // Prepend only references genuinely missing from the accepted editable text.
-    // Never append an old slot legend to an unresolved/mismatched definition, or
-    // persist the runtime compiler's generated costume and storyboard prose.
-    return ensurePictureTagsForBindings(authored, compiled.references);
+    // A saved media slot and a citation in the editable prompt have different
+    // meanings. Keep the bound images for dispatch, but don't recreate citations
+    // the author explicitly removed. Otherwise a subsequent unlink can be blocked.
+    return authoredPromptForWrite(compiled, { projectId: String(project.id), nodeId, segmentId: String(segment.id) });
 }
 
 type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory">;
@@ -186,13 +183,11 @@ function planClipPromptWrite(
         resolvedPrompt = nextText;
         // 事务内 CAS：expectedFields 锁正文基线，revision 已在上方比对（同事务内一致）。
     }
-    // 已绑定参考图但手写正文无对应 <Picture N> 标签时，在权威写入边界按编译序补齐标签，
-    // 使正式提交提示词真实包含标签且与绑定顺序一致；已含标签则原样（重复写入幂等）。
-    resolvedPrompt = withPictureTagsForSegment(project as Record<string, unknown>, { ...segment, productionClipProjection: { ...record(segment.productionClipProjection), targetId } }, resolvedPrompt, nodeId);
+    resolvedPrompt = validateEditablePromptReferences(project, { ...segment, productionClipProjection: { ...record(segment.productionClipProjection), targetId } }, resolvedPrompt, nodeId);
     // 六段完整性闸（写回点，与直写 ops 同判据 validateH3SixSectionPrompt）：
     // 本路径是正式 Clip 人工回写（写入方非编译应用——编译应用走 clip-inputs 投影，不经此点），
     // resolvedPrompt（含 replacements 原子补丁的结果）必须六段完整；失败拒写并透传 code，
-    // 段上正文保持不变。注：withPictureTagsForSegment 只在正文前补参考图图例行，不影响六段段名校验。
+    // 段上正文保持不变。
     {
         const sixSection = validateH3SixSectionPrompt(resolvedPrompt);
         if (!sixSection.ok) {
