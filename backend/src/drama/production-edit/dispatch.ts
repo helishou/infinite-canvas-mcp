@@ -9,9 +9,9 @@ import * as prompt from "./prompt.js";
 import * as segments from "./segments.js";
 import * as projection from "./projection.js";
 
-// These three operations are validated against media and publication history by
+// These operations are validated against live canvas media or publication history by
 // the enclosing transaction. Never let them reach a draft-only reducer.
-type DraftOperation = Exclude<ProductionOperation, Op<"restore_archived_scene_results" | "select_director_result" | "review_director_asset">>;
+type DraftOperation = Exclude<ProductionOperation, Op<"restore_archived_scene_results" | "select_director_result" | "review_director_asset" | "set_final_cutpoint_review">>;
 
 /** Consecutive source-only changes can share one projection. The next consumer must see it. */
 export function defersProjection(op: ProductionOperation) {

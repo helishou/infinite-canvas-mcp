@@ -137,11 +137,12 @@ test("JianyingZipWriter 流式写入的 ZIP 含草稿/SRT/媒体/manifest 且字
         assert.ok(names.includes(draftDir + required), `ZIP 缺少 ${draftDir + required}`);
     }
     assert.ok(names.includes("subtitles/main.srt"));
-    assert.ok(names.includes("outputs/video/" + plan.media[0].fileName));
+    assert.ok(names.includes(draftDir + "materials/" + plan.media[0].fileName));
     assert.ok(names.includes("manifest.json"));
     const srt = new TextDecoder().decode(entries[draftDir + "台词字幕.srt"]);
     assert.match(srt, /你好世界台词/);
-    assert.deepEqual(entries["outputs/video/" + plan.media[0].fileName], Uint8Array.from(video));
+    assert.equal(srt, new TextDecoder().decode(entries["subtitles/main.srt"]));
+    assert.deepEqual(entries[draftDir + "materials/" + plan.media[0].fileName], Uint8Array.from(video));
     const manifest = JSON.parse(new TextDecoder().decode(entries["manifest.json"]));
     assert.equal(manifest.contract, "jianying-export-v1");
     assert.equal(manifest.revision, preview.revision);
@@ -149,7 +150,11 @@ test("JianyingZipWriter 流式写入的 ZIP 含草稿/SRT/媒体/manifest 且字
     fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("captions=false 时不写入字幕轨与字幕文件（真实开关）", () => {
+test("captions=false 时不写入字幕轨与字幕文件（真实开关）", t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "jianying-no-srt-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const filePath = path.join(root, "clip.mp4");
+    fs.writeFileSync(filePath, "clip");
     const preview = {
         draftRoot: "", revision: "b".repeat(64), totalSegments: 1, availableSegments: 1,
         missingSegments: 0, staleSegments: 0, durationMs: 500, mediaBytes: 4, captionCount: 0,
@@ -158,13 +163,53 @@ test("captions=false 时不写入字幕轨与字幕文件（真实开关）", ()
     };
     const plan = makeJianyingExportPlan({
         preview, captions: false,
-        segments: [{ shotIds: ["s1"], resultStorageKey: "media/one.mp4", title: "第一段", media: null }],
+        segments: [{ shotIds: ["s1"], resultStorageKey: "media/one.mp4", title: "第一段", media: { filePath, bytes: 4, storageKey: "media/one.mp4" } }],
         source, sourceHash: "src-hash", title: "测试",
     });
     assert.equal(plan.captionCount, 0);
     assert.equal(plan.draft.stats.captions, 0);
     assert.deepEqual(plan.subtitleFiles, {});
-    assert.equal(plan.draft.files["台词字幕.srt"], "");
+    assert.equal(plan.draft.files["台词字幕.srt"], undefined);
+});
+
+test("同段双镜保留各自偏移，跳过缺片后草稿与备用 SRT 不留原时间轴空洞", t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "jianying-multi-shot-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const filePath = path.join(root, "clip.mp4");
+    fs.writeFileSync(filePath, "clip");
+    const media = { filePath, bytes: 4, storageKey: "media/one.mp4", width: 1080, height: 1920 };
+    const seg = (index: number, included: boolean, durationMs: number) => ({
+        index, title: "同名", included, durationMs, stale: false, durationEstimated: false,
+    });
+    const sourceWithGap = { ...source, shots: [
+        ...source.shots.map(shot => ({ ...shot, duration_frames: 48 })),
+        { ...source.shots[0], id: "s3", story_order: 2, duration_frames: 48 },
+        { ...source.shots[1], id: "s4", story_order: 3, duration_frames: 48 },
+    ] };
+    const plan = makeJianyingExportPlan({
+        preview: {
+            draftRoot: "C:/Jianying", revision: "c".repeat(64),
+            totalSegments: 3, availableSegments: 2, missingSegments: 1, staleSegments: 0,
+            durationMs: 6000, mediaBytes: 8, captionCount: 3, warnings: [],
+            canvas: { width: 1080, height: 1920 },
+            segments: [seg(0, true, 4000), seg(1, false, 0), seg(2, true, 2000)],
+        },
+        segments: [
+            { shotIds: ["s1", "s2"], resultStorageKey: media.storageKey, title: "同名", media },
+            { shotIds: ["s3"], resultStorageKey: "", title: "同名", media: null },
+            { shotIds: ["s4"], resultStorageKey: media.storageKey, title: "同名", media },
+        ],
+        source: sourceWithGap, sourceHash: "src-hash", title: "竖屏", draftRoot: "C:/Jianying",
+    });
+    const draft = JSON.parse(plan.draft.files["draft_content.json"]);
+    const textTrack = draft.tracks.find((track: { type: string }) => track.type === "text");
+    assert.deepEqual(textTrack.segments.map((seg: { target_timerange: { start: number } }) => seg.target_timerange.start),
+        [0, 2_000_000, 4_000_000]);
+    assert.deepEqual(draft.canvas_config, { width: 1080, height: 1920, ratio: "original" });
+    assert.deepEqual(plan.media.map(m => m.fileName.slice(0, 4)), ["001-", "003-"]);
+    assert.equal(plan.subtitleFiles["subtitles/main.srt"], plan.draft.srt);
+    assert.match(plan.draft.srt, /00:00:04,000 --> 00:00:06,000/);
+    assert.equal(plan.draft.stats.captions, 3);
 });
 
 test("JianyingRevisionConflictError 携带预检与当前 revision，供路由返回 409", () => {

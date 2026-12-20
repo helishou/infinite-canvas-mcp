@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Open dialogue review with no local Whisper checkpoint. Verify planned lines can still be replayed over their authored window without playing into the next line. Switch to a different selected take and verify that the previous review closes or becomes invalid.
+- Open a cut from the shot list while the main preview plays. Verify the main preview pauses, record a verdict, refresh, and then switch either selected take: the old verdict should no longer apply.
+
 - In the Studio Final tab, replace a selected Clip after composing. When the archived final is marked out of date, verify that playback and review notes use the same current Clip and that the previous final is still downloadable. Compose again to verify that episode-level playback resumes.
 
 - In the Studio Final tab, open an episode with playable selections that lack verification receipts. They should remain playable and be shown as awaiting verification, without counting toward composition. Supply matching receipts, then verify that composition stays disabled until every formal Clip has a current selection.
@@ -3340,3 +3343,5 @@ The Chinese version contains the complete item-by-item acceptance checklist.
 - The director panel no longer stays on "Initializing session": after opening the panel and creating or resuming a conversation, the composer placeholder should switch to the normal prompt within seconds and the history list should contain that new conversation. Clicking "New conversation" repeatedly must create a new thread each time instead of reusing the same stale one.
 - The panel's six-stage "Overall flow" now reads the backend `/drama/:dramaId/stage` route: an existing `productionStage` cursor wins; episodes without a cursor get a stage derived by the backend from production data (shots, segments, rendered canvas clips, keyframes, asset bindings, final resource), so the panel and the agent's `drama_stage_status` report the same stage. Episodes with no production evidence fall back to the writing plan instead of pretending to be mid-stage. Each episode entry carries `stageSource` (cursor / derived).
 - Director-panel "Overall flow" vocabulary: with the director chat open in the production studio the six rows must be 1. Topic 2. Outline 3. Script 4. Assets 5. Storyboard 6. Final cut, with completion and the next step taken from the backend `/drama/:dramaId/stage`; the older per-episode stages (script/assets/spatial/shots/keyframes/clips) now only appear when the panel is opened from the canvas workbench alone.
+
+- Export a vertical Jianying draft where one Clip has two shots and another Clip is missing. Move the exported draft folder with its materials directory into the configured Jianying draft location; no script or media relinking should be needed. Check the canvas size and compare the draft subtitles with the included SRT after skipping the missing Clip.

@@ -4,7 +4,7 @@ import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-
 import { commandFingerprint } from "../canvas/collaboration.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { createStores } from "../stores/index.js";
-import { clipAddress, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
+import { clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
 import type { EpisodeProductionService } from "./production.js";
 
 const id = z.string().min(1);
@@ -31,7 +31,7 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
     const current = service.get(episodeId);
     const prior = current.draft.director?.workflow.finalResource as { storageKey?: string; key?: string; at?: string } | undefined;
     if ((prior?.storageKey || "") !== input.previousFinal.storageKey || (prior?.at || "") !== input.previousFinal.at) changed();
-    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, ...(input.taskId ? { taskId: input.taskId } : {}) };
+    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(input.clips), ...(input.taskId ? { taskId: input.taskId } : {}) };
     await service.edit(episodeId, {
         operationId, orchestrationIntentHash: intent, expectedRevision: current.revision,
         ops: [{ type: "set_director_workflow", patch: { finalResource } }],

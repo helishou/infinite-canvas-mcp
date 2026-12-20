@@ -56,6 +56,7 @@ const examples: Record<Exclude<z.infer<typeof activeProductionOperationSchema>["
     delete_director_clip: { segmentId: "SEG1", expectedCanvasRevision: 1, confirmed: true },
     adopt_director_fields: { targetId: "SEG001", nodeId: "h3-1", segmentId: "clip-1", canvasRevision: 1, fields: ["prompt"] },
     adopt_director_clip_style: { targetId: "segment-1", nodeId: "h3-node", segmentId: "clip-1", canvasRevision: 1, styleTemplateId: "soft-light" },
+    set_final_cutpoint_review: { left: { targetId: "first", nodeId: "h3", segmentId: "c1", storageKey: "video:a", generationLogId: "log-a" }, right: { targetId: "second", nodeId: "h3", segmentId: "c2", storageKey: "video:b", generationLogId: "log-b" }, decision: "usable" },
     set_director_workflow: { patch: { mediaProductionMode: "per_item" } },
     bind_director_asset: { assetId: "character-1", nodeId: "image-1" },
     bind_director_segment: { targetId: "SEG001", nodeId: "h3-1", segmentId: "clip-1" },

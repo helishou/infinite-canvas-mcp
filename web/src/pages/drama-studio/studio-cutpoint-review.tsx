@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { Modal } from "antd";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
-import { Scissors } from "lucide-react";
+import { ChevronLeft, ChevronRight, Scissors } from "lucide-react";
 import { backendMediaUrl, backendVideoPosterUrl } from "@/services/backend-api";
 import { readStudioCutReceipt } from "@/services/studio-cutpoint-api";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { cutPlan, cutReceipt, selectedCutVideo, type CutVideo } from "./studio-cutpoint";
+import { CUTPOINT_DECISIONS, cutPlan, cutReceipt, cutpointTakeIdentity, recordedCutpointDecision, selectedCutVideo, type CutpointDecision, type CutpointReview, type CutVideo } from "./studio-cutpoint";
 import { studioRows, type StudioSource } from "./studio-utterance";
 
 const box = "relative grid aspect-video w-full place-items-center overflow-hidden rounded-md bg-black text-center text-xs text-white/80";
@@ -92,18 +92,56 @@ function CutPreview({ left, right }: { left: string; right: string }) {
     </div>;
 }
 
-type Props = { projectId: string | null; source: StudioSource; boundaries: unknown; slots: readonly ((CutVideo & { selectedStorageKey?: string }) | undefined)[]; revision?: number };
+export type CutpointSelection = readonly [string, string];
 
-function CutPair({ projectId, source, boundaries, slots, revision, index }: Props & { index: number }) {
+type Slot = CutVideo & { selectedStorageKey?: string; title?: string; generatedAt?: string };
+type BoundaryShots = { first: number; last: number };
+type Props = {
+    projectId: string | null; source: StudioSource; boundaries: unknown; slots: readonly (Slot | undefined)[];
+    shots: readonly (BoundaryShots | undefined)[]; revision?: number;
+    reviews: unknown; onSaveReview: (review: CutpointReview) => Promise<void>;
+};
+
+function CutTakeLabel({ clip, segment, shot }: { clip?: Slot; segment: number; shot?: number }) {
+    const { t, i18n } = useTranslation();
+    const versionKey = clip?.generationLogId || clip?.storageKey;
+    const at = clip?.generatedAt ? Date.parse(clip.generatedAt) : NaN;
+    const generated = Number.isFinite(at) ? new Intl.DateTimeFormat(i18n.resolvedLanguage, { dateStyle: "short", timeStyle: "short" }).format(at) : "";
+    return <div className="min-w-0 rounded-md border border-border px-2.5 py-2">
+        <div className="truncate text-xs font-medium" title={clip?.title}>{t("cutpoint.clipNumber", { value: segment + 1 })}{shot ? " · " + t("cutpoint.shotNumber", { value: shot }) : ""}{clip?.title ? " · " + clip.title : ""}</div>
+        {versionKey
+            ? <div className="text-xs text-muted-foreground" title={versionKey} data-cut-version>{t("cutpoint.adoptedVersion", { value: versionKey.replace(/^video:/, "").slice(-12) })}{generated ? " · " + generated : ""}</div>
+            : <div className="text-xs text-muted-foreground">{t("cutpoint.noVideo")}</div>}
+    </div>;
+}
+
+function CutPair({ projectId, source, boundaries, slots, shots, revision, index, reviews, onSaveReview }: Props & { index: number }) {
     const { t } = useTranslation();
     const left = selectedCutVideo(slots[index]), right = selectedCutVideo(slots[index + 1]);
     const plan = cutPlan(source, boundaries, index);
-    const targetId = String(studioRows(source.segments)[index + 1]?.id || "");
+    const segments = studioRows(source.segments);
+    const targetId = String(segments[index + 1]?.id || "");
+    const leftTake = cutpointTakeIdentity(String(segments[index]?.id || ""), left);
+    const rightTake = cutpointTakeIdentity(targetId, right);
+    const saved = recordedCutpointDecision(reviews, leftTake, rightTake);
+    const [save, setSave] = useState<{ pending?: boolean; decision?: CutpointDecision; revision?: number; error?: boolean }>({});
+    const decision = save.decision && save.revision === revision ? save.decision : saved;
+    async function saveDecision(value: CutpointDecision) {
+        if (!leftTake || !rightTake || save.pending || value === decision) return;
+        setSave(previous => ({ ...previous, pending: true, error: false }));
+        try {
+            await onSaveReview({ left: leftTake, right: rightTake, decision: value });
+            setSave({ decision: value, revision });
+        } catch {
+            setSave(previous => ({ ...previous, pending: false, error: true }));
+        }
+    }
     const [preview, setPreview] = useState(false);
+    const [evidenceOpen, setEvidenceOpen] = useState(false);
     const url = useBackendStore(state => state.url);
     const receipt = useQuery({
-        queryKey: ["studio-cut-receipt", url, projectId, right?.nodeId, right?.id, right?.storageKey, right?.generationLogId, left?.storageKey, revision],
-        enabled: Boolean(projectId && right?.nodeId && right.id && right.storageKey),
+        queryKey: ["studio-cut-receipt", url, projectId, right?.nodeId, right?.id, right?.storageKey, right?.generationLogId, left?.nodeId, left?.id, left?.storageKey, left?.generationLogId, revision],
+        enabled: Boolean(evidenceOpen && projectId && right?.nodeId && right.id && right.storageKey),
         queryFn: ({ signal }) => readStudioCutReceipt(projectId!, right!.nodeId!, right!.id, signal),
         retry: false,
     });
@@ -111,47 +149,74 @@ function CutPair({ projectId, source, boundaries, slots, revision, index }: Prop
     const empty = !right ? t("cutpoint.noVideo") : receipt.isFetching && !receipt.data ? t("cutpoint.loading")
         : t(state === "not_submitted" ? "cutpoint.noRef" : "cutpoint.noReceipt");
     return <div className="space-y-3" data-cut-pair>
+        <div className="grid grid-cols-2 gap-2" data-cut-takes>
+            <CutTakeLabel clip={left} segment={index} shot={shots[index]?.last} />
+            <CutTakeLabel clip={right} segment={index + 1} shot={shots[index + 1]?.first} />
+        </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="rounded bg-muted px-2 py-1">{t(`cutpoint.${plan.mode}`)}</span>
             {plan.crossScene && <span className="rounded bg-muted px-2 py-1">{t("cutpoint.cross")}</span>}
             {plan.transition && <span className="rounded bg-muted px-2 py-1">{plan.transition === "cut" ? t("cutpoint.hard") : t("cutpoint.transition", { value: plan.transition })}</span>}
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <CutStill video={left?.storageKey} last label={t("cutpoint.last")} empty={t("cutpoint.noVideo")} />
-            <div>{frames.length ? frames.map((frame, i) => <CutStill key={frame} frame={frame} label={t("cutpoint.reference") + (frames.length > 1 ? ` (${i + 1})` : "")} empty={empty} />)
-                : <CutStill label={t("cutpoint.reference")} empty={empty} />}</div>
-            <CutStill video={right?.storageKey} label={t("cutpoint.first")} empty={t("cutpoint.noVideo")} />
-        </div>
-        <p className="text-xs text-muted-foreground" aria-live="polite">
-            {receipt.isError ? <>{t("cutpoint.readError")} <button className="underline" onClick={() => void receipt.refetch()}>{t("cutpoint.retry")}</button></>
-                : receipt.isFetching && !receipt.data ? t("cutpoint.loading") : t(`cutpoint.${state}`)}
-            {plan.mode === "soft" && <> {t("cutpoint.softHint")}</>}
-        </p>
-        <button className={button} disabled={!left?.storageKey || !right?.storageKey} aria-expanded={preview}
+        <button type="button" className={button + " border-primary/40 text-primary"} disabled={!left || !right} aria-expanded={preview}
             onClick={() => setPreview(value => !value)}>{t(preview ? "cutpoint.stop" : "cutpoint.play")}</button>
+        {(!left || !right) && <p className="text-xs text-muted-foreground">{t("cutpoint.needTwoVideos")}</p>}
         {preview && left && right && <CutPreview left={left.storageKey} right={right.storageKey} />}
+        {leftTake && rightTake && <div className="flex flex-wrap items-center gap-1.5 text-xs" aria-label={t("cutpoint.humanDecision")} role="group">
+            <span className="mr-1 font-medium">{t("cutpoint.humanDecision")}</span>
+            {CUTPOINT_DECISIONS.map(value => <button key={value} type="button" className={button + (decision === value ? " border-primary/60 bg-primary/10 text-primary" : "")}
+                disabled={save.pending} aria-pressed={decision === value} onClick={() => void saveDecision(value)}>
+                {t("cutpoint.decision." + value)}
+            </button>)}
+            <span className="text-xs text-muted-foreground" role="status">{t(save.pending ? "cutpoint.savingDecision" : save.error ? "cutpoint.saveDecisionFailed" : decision ? "cutpoint.savedDecision" : "cutpoint.noDecision")}</span>
+        </div>}
+        <details className="rounded-md border border-border px-2.5 py-2" onToggle={e => setEvidenceOpen(e.currentTarget.open)}>
+            <summary className="cursor-pointer text-xs font-medium">{t("cutpoint.evidence")}</summary>
+            {evidenceOpen && <div className="mt-2 space-y-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <CutStill video={left?.storageKey} last label={t("cutpoint.last")} empty={t("cutpoint.noVideo")} />
+                    <div>{frames.length ? frames.map((frame, i) => <CutStill key={frame} frame={frame} label={t("cutpoint.reference") + (frames.length > 1 ? " (" + (i + 1) + ")" : "")} empty={empty} />)
+                        : <CutStill label={t("cutpoint.reference")} empty={empty} />}</div>
+                    <CutStill video={right?.storageKey} label={t("cutpoint.first")} empty={t("cutpoint.noVideo")} />
+                </div>
+                <p className="text-xs text-muted-foreground" aria-live="polite">
+                    {receipt.isError ? <>{t("cutpoint.readError")} <button type="button" className="underline" onClick={() => void receipt.refetch()}>{t("cutpoint.retry")}</button></>
+                        : receipt.isFetching && !receipt.data ? t("cutpoint.loading") : t("cutpoint." + state)}
+                    {plan.mode === "soft" && <> {t("cutpoint.softHint")}</>}
+                </p>
+            </div>}
+        </details>
     </div>;
 }
 
-export function StudioCutpointReview(props: Props) {
+export function StudioCutpointReview({ selected, currentSegment, onSelect, onClose, ...props }: Props & {
+    selected: CutpointSelection | null; currentSegment: number; onSelect: (index: number) => void; onClose: () => void;
+}) {
     const { t } = useTranslation();
-    const [open, setOpen] = useState(false), [pick, setPick] = useState(0);
     const segments = studioRows(props.source.segments), count = segments.length - 1;
     if (count < 1) return null;
-    const index = Math.min(pick, count - 1), left = selectedCutVideo(props.slots[index]), right = selectedCutVideo(props.slots[index + 1]);
+    const index = selected ? segments.findIndex((segment, i) => segment.id === selected[0] && segments[i + 1]?.id === selected[1]) : -1;
+    const left = selectedCutVideo(props.slots[index]), right = selectedCutVideo(props.slots[index + 1]);
     return <>
-        <button className={button + " flex items-center justify-center gap-1"} type="button" onClick={() => setOpen(true)} data-studio-cut-review>
+        <button className={button + " flex items-center justify-center gap-1"} type="button" onClick={() => onSelect(Math.min(Math.max(0, currentSegment), count - 1))} data-studio-cut-review>
             <Scissors className="size-3.5" aria-hidden /> {t("cutpoint.title")}
         </button>
-        <Modal open={open} title={t("cutpoint.title")} footer={null} width={850} onCancel={() => setOpen(false)}>
-            {open && <>
+        <Modal open={selected !== null} title={t("cutpoint.title")} footer={null} width={850} onCancel={onClose}>
+            {selected && <>
+                <div className="mb-3 flex flex-wrap items-end gap-2">
+                    <label className="grid min-w-0 flex-1 gap-1 text-xs">{t("cutpoint.pair")}
+                        <select className="min-w-0 rounded border border-border bg-background px-2 py-1.5" value={index} onChange={e => onSelect(Number(e.target.value))}>
+                            {index < 0 && <option value={-1} disabled>{t("cutpoint.boundaryChanged")}</option>}
+                            {segments.slice(1).map((seg, i) => <option key={seg.id} value={i}>{t("cutpoint.pairLabel", { left: i + 1, right: i + 2 })}
+                                {props.shots[i] && props.shots[i + 1] ? " · " + t("cutpoint.shotPairLabel", { left: props.shots[i]!.last, right: props.shots[i + 1]!.first }) : ""}
+                            </option>)}
+                        </select>
+                    </label>
+                    <button type="button" className={button} disabled={index <= 0} onClick={() => onSelect(index - 1)} aria-label={t("cutpoint.previous")} title={t("cutpoint.previous")}><ChevronLeft className="size-4" aria-hidden /></button>
+                    <button type="button" className={button} disabled={index < 0 || index >= count - 1} onClick={() => onSelect(index + 1)} aria-label={t("cutpoint.next")} title={t("cutpoint.next")}><ChevronRight className="size-4" aria-hidden /></button>
+                </div>
                 <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("cutpoint.scope")}</p>
-                <label className="mb-3 flex items-center gap-2 text-xs">{t("cutpoint.pair")}
-                    <select className="rounded border border-border bg-background px-2 py-1" value={index} onChange={e => setPick(Number(e.target.value))}>
-                        {segments.slice(1).map((seg, i) => <option key={seg.id} value={i}>Clip {i + 1} → Clip {i + 2}</option>)}
-                    </select>
-                </label>
-                <CutPair key={JSON.stringify([segments[index]?.id, segments[index + 1]?.id, left?.nodeId, left?.id, left?.storageKey, left?.generationLogId, right?.nodeId, right?.id, right?.storageKey, right?.generationLogId])} {...props} index={index} />
+                {index >= 0 && <CutPair key={JSON.stringify([selected, left?.nodeId, left?.id, left?.storageKey, left?.generationLogId, right?.nodeId, right?.id, right?.storageKey, right?.generationLogId])} {...props} index={index} />}
             </>}
         </Modal>
     </>;

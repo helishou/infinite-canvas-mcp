@@ -13,10 +13,10 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase, CanvasProject } from "../db.js";
-import { clipAddress, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
+import { clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
 import type { RuntimeTask, TaskStore } from "../engine-contract/contracts.js";
 
-export type FinalResource = { storageKey?: string; key?: string; at?: string; stale?: boolean; durationSec?: number };
+export type FinalResource = { storageKey?: string; key?: string; at?: string; stale?: boolean; durationSec?: number; clipManifest?: ReturnType<typeof finalClipManifest> };
 
 /** 段视频产物事实（与 web deriveFinalStale 同口径）。 */
 export type SegmentVideoArtifact = {
@@ -293,7 +293,9 @@ export class FinalComposer {
         if (!final?.storageKey && !final?.key && !episode.finalResource) return { status: "skipped", episodeId, reason: "no-final" };
         const canvas = db.getCanvasProject(canvasId);
         const manifest = automaticRenderManifest(production);
-        if (!opts?.force && !isFinalStale({ ...final, storageKey: final?.storageKey || final?.key || episode.finalResource }, segmentArtifacts(canvas, db, manifest))) {
+        const manifestChanged = final?.clipManifest?.version === 1
+            && commandFingerprint(final.clipManifest) !== commandFingerprint(finalClipManifest(selectedRenderClips(canvas, manifest)));
+        if (!opts?.force && !manifestChanged && !isFinalStale({ ...final, storageKey: final?.storageKey || final?.key || episode.finalResource }, segmentArtifacts(canvas, db, manifest))) {
             return { status: "skipped", episodeId, reason: "not-stale" };
         }
         const { clips, reason } = resolveCurrentFinalSelection(episodeId, production, canvas, planner);
@@ -315,7 +317,7 @@ export class FinalComposer {
             const operationId = `final-recompose-${episodeId}-${commandFingerprint([task.id, production.revision, final?.at, final?.storageKey, at]).slice(0, 24)}`;
             await service.edit(episodeId, {
                 operationId, expectedRevision: production.revision,
-                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false } } }],
+                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, clipManifest: finalClipManifest(clips) } } }],
             }, undefined, false, (_next, previous) => {
                 const liveFinal = productionFinal(previous.draft);
                 const current = resolveCurrentFinalSelection(episodeId, previous, db.getCanvasProject(canvasId), planner);

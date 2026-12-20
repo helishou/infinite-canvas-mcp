@@ -165,7 +165,9 @@ test("段视频在成片后重新生成 → 自动重合成并写真实 finalRes
     assert.deepEqual(f.state.runCalls[0].videos, ["video:seg-new"]);
     assert.match(String(f.state.runCalls[0].clientTaskId), /^final-recompose-ep-/);
     assert.equal(f.state.edits.length, 1);
-    assert.deepEqual(f.state.edits[0].ops[0].patch.finalResource, { storageKey: "video:new-final", taskId: "concat-1", at: NOW, stale: false });
+    assert.deepEqual(f.state.edits[0].ops[0].patch.finalResource, { storageKey: "video:new-final", taskId: "concat-1", at: NOW, stale: false, clipManifest: { version: 1, clips: [
+        { targetId: "", nodeId: "h3", segmentId: "seg1", storageKey: "video:seg-new", duration: 0, generationLogId: "log1" },
+    ] } });
     assert.equal(f.state.final?.storageKey, "video:new-final");
     assert.equal(f.state.events[0]?.type, "final-recomposed");
     // 幂等：合成后 at 刷新，再触发不再过期。

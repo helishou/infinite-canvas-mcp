@@ -67,6 +67,7 @@ import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
 import { planningPrompt } from "@/pages/drama/planning-director-prompt";
 import { fetchBackendDramaEpisodes, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionReadiness, previewJianyingDraft, exportJianyingDraft, editEpisodeProduction, fetchBackendGenerationLogs, fetchDramaPlanningState, episodeConfirmRequired, startCanvasGeneration, type BackendGenerationLog, type DramaJianyingDraftPreview, type DramaSourceFormat } from "@/services/backend-api";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
+import { normalizeDraftRoot } from "@/lib/jianying-draft";
 import { buildPackFromProduction, importDirectorPackIntoEpisode } from "@/pages/drama/director-pack-bar";
 import { packToZip, zipToPack } from "@/lib/director-pack-io";
 import type { DirectorPack } from "@/lib/director-pack";
@@ -423,11 +424,12 @@ function jobStatusText(status?: string): string {
 const JIANYING_ROOT_WIN = "C:\\Users\\你的用户名\\AppData\\Local\\JianyingPro\\User Data\\Projects\\com.lveditor.draft";
 const JIANYING_ROOT_MAC = "/Users/你的用户名/Movies/JianyingPro/User Data/Projects/com.lveditor.draft";
 function jianyingRootProblem(value: string): string {
-    const root = value.trim();
-    if (!root) return "请填写剪映草稿目录";
-    if (root.includes("你的用户名")) return "请把路径里的「你的用户名」换成电脑上的实际用户名";
-    if (!/^[A-Za-z]:[\\/]|^\/\//.test(root) && !root.startsWith("/")) return "需要绝对路径，例如 C:\\Users\\… 或 /Users/…";
-    return "";
+    try {
+        normalizeDraftRoot(value);
+        return "";
+    } catch (error) {
+        return (error as Error).message;
+    }
 }
 
 /** 影策 4 段阶段进度：剧本 / 段提示词 / 视频 / 成片，每段按真实产物填充 0..1。 */
@@ -936,6 +938,7 @@ function DramaStudioInner() {
     const [jianyingCaptions, setJianyingCaptions] = useState(true);
     const [jianyingPreview, setJianyingPreview] = useState<DramaJianyingDraftPreview | null>(null);
     const [jianyingLoading, setJianyingLoading] = useState(false);
+    const jianyingRequestId = useRef(0);
     // 影策 asset-transfer.tsx:446：预检失败内联持久错误（role=alert），关掉 toast 也不丢。
     const [jianyingError, setJianyingError] = useState("");
     const [jianyingRequested, setJianyingRequested] = useState(false);
@@ -1640,7 +1643,7 @@ function DramaStudioInner() {
             window.setTimeout(() => URL.revokeObjectURL(url), 1500);
             message.success(variant === "delivery"
                 ? "交付包已导出（成片 + SRT 字幕 + 段提示词 + 媒体）"
-                : "剪映草稿交付包已导出（含草稿目录与字幕 SRT）");
+                : "剪映草稿 ZIP 已交给浏览器下载");
             return true;
         } catch (error) {
             message.error(`导出失败：${(error as Error).message}`);
@@ -1652,13 +1655,24 @@ function DramaStudioInner() {
 
     /** 影策 asset-transfer.tsx:327-335：目录/字幕一变就作废上次预检与提交态。 */
     const invalidateJianying = () => {
+        jianyingRequestId.current++;
+        setJianyingLoading(false);
         setJianyingPreview(null);
         setJianyingRequested(false);
         setJianyingError("");
         setJianyingSkipMissing(false);
         setJianyingSkipStale(false);
     };
-    /** #2 打开剪映弹窗只重置状态，不再一打开就自动预检（影策三步式 footer）。 */
+    const changeJianyingRoot = (value: string) => {
+        if (value === jianyingRoot) return;
+        setJianyingRoot(value);
+        invalidateJianying();
+    };
+    const closeJianyingModal = () => {
+        invalidateJianying();
+        setJianyingOpen(false);
+    };
+    /** 打开后先确认本机草稿目录，再检查本集实际素材。 */
     const openJianyingModal = () => {
         if (!current) return void message.warning("请先选一集");
         if (!production) return void message.warning("本集制作稿尚未就绪，无法导出");
@@ -1667,28 +1681,28 @@ function DramaStudioInner() {
     };
     /** 显式预检：调真预检 API，拿逐段 included/reason/stale 与内容 revision。 */
     const runJianyingPrecheck = async () => {
-        if (!current || jianyingLoading) return;
-        setJianyingPreview(null);
-        setJianyingRequested(false);
-        setJianyingError("");
+        if (!current || jianyingRootProblem(jianyingRoot) || jianyingLoading || busy === "export") return;
+        invalidateJianying();
+        const requestId = jianyingRequestId.current;
         setJianyingLoading(true);
         try {
             const { preview } = await previewJianyingDraft(current.id as never, {
                 draftRoot: jianyingRoot.trim(), captions: jianyingCaptions,
             });
-            setJianyingPreview(preview);
+            if (jianyingRequestId.current === requestId) setJianyingPreview(preview);
         } catch (error) {
+            if (jianyingRequestId.current !== requestId) return;
             const text = `预检失败：${(error as Error).message}`;
             setJianyingError(text);
             message.error(text);
         } finally {
-            setJianyingLoading(false);
+            if (jianyingRequestId.current === requestId) setJianyingLoading(false);
         }
     };
     const confirmJianying = async () => {
         const problem = jianyingRootProblem(jianyingRoot);
         if (problem) return void message.warning(problem);
-        if (!jianyingPreview) return void message.warning("预检尚未完成，请稍候");
+        if (!jianyingPreview || busy === "export") return;
         if (!jianyingReady) return void message.warning("没有可导出的视频段，请先生成或修复素材");
         if (jianyingMissing && !jianyingSkipMissing) return void message.warning(`还有 ${jianyingMissing} 段不可导出，请勾选跳过后再继续`);
         if (jianyingStale && !jianyingSkipStale) return void message.warning(`还有 ${jianyingStale} 段为旧版本，请勾选确认使用旧版本`);
@@ -3806,19 +3820,19 @@ function DramaStudioInner() {
             <Modal
                 title={current ? `导出剪映草稿 · ${current.title}` : "导出剪映草稿"}
                 open={jianyingOpen}
-                onCancel={() => setJianyingOpen(false)}
+                onCancel={closeJianyingModal}
                 width={720}
                 destroyOnClose
                 footer={
                     <div className="flex items-center gap-2">
                         <span className="flex-1" />
-                        <button type="button" onClick={() => setJianyingOpen(false)} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">{jianyingRequested ? "关闭" : "取消"}</button>
+                        <button type="button" onClick={closeJianyingModal} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">{jianyingRequested ? "关闭" : "取消"}</button>
                         {jianyingRequested ? (
                             <button type="button" onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">未收到下载，重新检查</button>
                         ) : jianyingPreview ? (
                             <>
-                                <button type="button" disabled={jianyingLoading} onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-50">重新检查</button>
-                                <button type="button" disabled={jianyingLoading || busy === "export" || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianying()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{busy === "export" ? "导出中…" : "确认并请求下载"}</button>
+                                <button type="button" disabled={jianyingLoading || busy === "export"} onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-50">重新检查</button>
+                                <button type="button" disabled={jianyingLoading || busy === "export" || !jianyingReady || (jianyingMissing > 0 && !jianyingSkipMissing) || (jianyingStale > 0 && !jianyingSkipStale) || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianying()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{busy === "export" ? "导出中…" : "下载剪映草稿 ZIP"}</button>
                             </>
                         ) : (
                             <button type="button" disabled={jianyingLoading || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void runJianyingPrecheck()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{jianyingLoading ? "检查中…" : "检查导出内容"}</button>
@@ -3831,26 +3845,23 @@ function DramaStudioInner() {
                     {jianyingError ? <p className="text-[11px] text-rose-500" role="alert" data-studio-jianying-error>{jianyingError}</p> : null}
                     <label className="block space-y-1">
                         <span className="font-medium">本机剪映草稿目录</span>
-                        <Input value={jianyingRoot} spellCheck={false} aria-label="本机剪映草稿目录" status={jianyingRootProblem(jianyingRoot) ? "warning" : undefined} onChange={(e) => {
-                            setJianyingRoot(e.target.value);
-                            invalidateJianying();
-                            try { localStorage.setItem("drama-studio:jianying-root", e.target.value); } catch { /* 隐私模式忽略 */ }
-                        }} />
-                        <span className="text-[11px] text-muted-foreground">{jianyingRootProblem(jianyingRoot) || "此路径会写进导出的草稿配置；本地导出不会访问你的电脑。"}</span>
+                        <Input value={jianyingRoot} spellCheck={false} aria-label="本机剪映草稿目录" status={jianyingRootProblem(jianyingRoot) ? "warning" : undefined} onChange={(e) => changeJianyingRoot(e.target.value)} />
+                        <span className="text-[11px] text-muted-foreground">{jianyingRootProblem(jianyingRoot) || "请输入剪映设置中显示的草稿保存位置。仅写入 ZIP，不会修改电脑文件。"}</span>
                     </label>
                     <div className="flex flex-wrap gap-2">
-                        <button type="button" onClick={() => setJianyingRoot(JIANYING_ROOT_WIN)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">Windows 路径示例</button>
-                        <button type="button" onClick={() => setJianyingRoot(JIANYING_ROOT_MAC)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">macOS 路径示例</button>
-                        <button type="button" aria-label="清空草稿目录" onClick={() => setJianyingRoot("")} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"><X className="size-3" /></button>
+                        <button type="button" onClick={() => changeJianyingRoot(JIANYING_ROOT_WIN)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">Windows 路径示例</button>
+                        <button type="button" onClick={() => changeJianyingRoot(JIANYING_ROOT_MAC)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">macOS 路径示例</button>
+                        <button type="button" aria-label="清空草稿目录" onClick={() => changeJianyingRoot("")} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"><X className="size-3" /></button>
                     </div>
-                    <Checkbox checked={jianyingCaptions} onChange={(e) => { setJianyingCaptions(e.target.checked); invalidateJianying(); }}>附带台词字幕轨及 SRT（分镜估时，导入后需核对；取消勾选将从包内移除 subtitles/）</Checkbox>
+                    <Checkbox checked={jianyingCaptions} onChange={(e) => { setJianyingCaptions(e.target.checked); invalidateJianying(); }}>附带台词字幕轨及 SRT（按分镜时间生成，导入后请核对实际对白）</Checkbox>
                     {jianyingRequested ? <p className="text-[11px] text-emerald-600" role="status">已提交下载请求。请在浏览器下载列表确认进度与最终结果；页面无法确认文件已下载完成，可关闭此窗口。</p> : null}
                     {jianyingLoading ? <p className="text-[11px] text-muted-foreground">正在逐段核对结果文件与媒体元数据…</p> : null}
                     {jianyingPreview ? (
                         <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2" data-studio-jianying-readiness>
                             <strong>可用 {jianyingReady} / {jianyingPreview.totalSegments} 段 · 缺失 {jianyingMissing} · 旧版本 {jianyingStale}（含在可用内）</strong>
                             <div className="text-[11px] text-muted-foreground">
-                                预计时长 {Math.round(jianyingPreview.durationMs / 1000)} 秒 · 媒体 {(jianyingPreview.mediaBytes / 1024 / 1024).toFixed(1)} MB · 字幕 {jianyingPreview.captionCount} 条
+                                预计时长 {Math.round(jianyingPreview.durationMs / 1000)} 秒 · 媒体 {(jianyingPreview.mediaBytes / 1024 / 1024).toFixed(1)} MB · 预计字幕 {jianyingPreview.captionCount} 条
+                                {jianyingPreview.canvas ? <> · 草稿画幅 {jianyingPreview.canvas.width}×{jianyingPreview.canvas.height}</> : null}
                             </div>
                             {!jianyingReady ? <p className="text-rose-500">没有可导出的视频，请先生成或修复素材后重新检查。</p> : null}
                             {jianyingPreview.warnings.length ? (
@@ -3877,9 +3888,9 @@ function DramaStudioInner() {
                         </div>
                     ) : null}
                     <ol className="list-decimal space-y-0.5 pl-5 text-[11px] text-muted-foreground">
-                        <li>下载完成后关闭剪映，将 ZIP 解压到填写的目录；草稿文件夹直接放在该目录下，不要改名或多套一层。</li>
+                        <li>关闭剪映，解压 ZIP 到任意位置。打开解压后的 jianying，把里面含 materials 的整个草稿文件夹移到上面填写的剪映草稿目录，不要改名或多套一层。</li>
                         <li>重新打开剪映，尝试从草稿列表打开同名草稿；不同客户端版本可能不识别外部草稿。</li>
-                        <li>若提示素材丢失，重新链接草稿内 materials 文件夹；若草稿无法识别，仍可按文件名顺序导入视频及台词字幕.srt。</li>
+                        <li>若提示素材丢失，重新链接草稿内的 materials 文件夹；若草稿无法识别，按文件名前缀顺序手动导入这些视频，再导入草稿文件夹里的台词字幕.srt（如有）。</li>
                     </ol>
                 </div>
             </Modal>

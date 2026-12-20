@@ -4,7 +4,8 @@ import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
 import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
-import { resolveCurrentFinalSelection } from "../final-composer.js";
+import { finalClipManifest } from "../final-compose-guards.js";
+import { resolveCurrentFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import type { EpisodeProductionService } from "../production.js";
@@ -103,7 +104,7 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         const videos = verify(current);
         const source = current.draft.director?.source || current.published?.director?.source || {};
         const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
-        const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt };
+        const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt, clipManifest: finalClipManifest(input.clips as SelectedRenderClip[]) };
         await production.edit(episodeId, {
             operationId, expectedRevision: current.revision,
             ops: [{ type: "set_director_workflow", patch: { finalResource } }],

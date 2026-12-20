@@ -101,3 +101,18 @@ test("uncertain, partial, skipped and overlapping timing evidence cannot create 
         tr(w("啊", 0, 3.7), w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)), // outside this line but covers the gap
     ]) assert.deepEqual(compareClipDialogue(s, transcript).lines[0].reviewCues, []);
 });
+
+test("reliable unaligned text prompts review without turning a matched line into an accusation", () => {
+    const planned = script(u("1", "先别走"));
+    const result = compareClipDialogue(planned, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1)));
+    assert.equal(result.status, "review");
+    assert.equal(result.lines[0].status, "matched");
+    assert.deepEqual(result.unmatchedSpeech, [{ start: 2.5, end: 3.1, text: "去哪里" }]);
+    assert.deepEqual(compareClipDialogue(planned, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1, 0.5))).unmatchedSpeech, []);
+    assert.deepEqual(compareClipDialogue(planned, tr(w("先别走去哪里", 0.1, 0.8))).unmatchedSpeech, [],
+        "never invent a separate playback interval for characters from the same recognized word");
+    const cross = [...planned, { ...planned[0], id: "cross", crossBoundary: true }];
+    assert.deepEqual(compareClipDialogue(cross, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1))).unmatchedSpeech, [],
+        "the extra-looking text may be continuation from another Clip");
+    assert.equal(compareClipDialogue([], tr(w("去哪里", 2.5, 3.1))).status, "no_dialogue");
+});

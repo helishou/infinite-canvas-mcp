@@ -70,6 +70,7 @@ export type JianyingDraftOptions = {
     now?: Date;
     uuid?: () => string;
     hasCover?: boolean;
+    includeSubtitleFile?: boolean;
 };
 
 export type JianyingDraft = {
@@ -232,7 +233,7 @@ export function buildJianyingDraft(options: JianyingDraftOptions): JianyingDraft
     else if (!Number.isInteger(fps)) warnings.push(`制作稿 fps 为 ${fps}（非整数），剪映可能按最接近的整数帧率导入，请核对音画同步`);
 
     const root = options.root?.trim() ? normalizeDraftRoot(options.root) : DRAFT_ROOT_PLACEHOLDER;
-    if (root === DRAFT_ROOT_PLACEHOLDER) warnings.push("草稿目录未填写：素材路径使用占位符，解压后运行包内 jianying/apply-draft-root.mjs 替换为本机绝对路径");
+    if (root === DRAFT_ROOT_PLACEHOLDER) warnings.push("草稿目录未填写：先运行草稿文件夹内的 apply-draft-root.mjs 填入本机路径，再移入剪映草稿目录");
     const now = options.now ?? new Date();
     const uuid = () => newUUID(options.uuid ?? defaultUUID);
     const draftId = uuid();
@@ -339,18 +340,19 @@ export function buildJianyingDraft(options: JianyingDraftOptions): JianyingDraft
         // macOS 版剪映读 draft_info.json，内容与 draft_content.json 相同。
         "draft_info.json": contentJson,
         "draft_meta_info.json": metaJson,
-        "台词字幕.srt": srt,
+        ...(options.includeSubtitleFile === false ? {} : { "台词字幕.srt": srt }),
         "导入说明.txt": [
             `${name}`,
             `视频片段 ${options.clips.length} 段 · 字幕 ${usedCaptions.length} 条 · 总时长 ${(cursor / 1_000_000).toFixed(3)}s · ${fps}fps`,
             "",
-            `1. 在本包根目录运行：node jianying/${name}/apply-draft-root.mjs "<剪映草稿目录的绝对路径>"`,
-            "   脚本会把占位路径改成真实路径，并把 outputs/video 里同名素材拷进 materials。",
-            "2. 把整个草稿文件夹复制到剪映的草稿目录，重启剪映后在草稿列表打开。",
-            "3. 字幕来自制作稿台词的帧精确时间窗，不是语音识别；若配音时长与帧窗不符，",
-            "   可在剪映里删掉字幕轨再用「识别字幕」重新生成，或用 subtitles/*.srt 导入。",
-            "4. 草稿为硬切、speed=1、无转场/关键帧；剪映私有格式仅实测 5.9.0，其他版本需自行验收。",
-            "5. 素材文件名与 outputs/video 一致。若导出时未勾选包含生成媒体，请手动把视频放进 materials。",
+            "1. 关闭剪映，解压 ZIP 到任意临时目录。",
+            ...(root === DRAFT_ROOT_PLACEHOLDER ? [
+                `2. 若未填写草稿目录，先运行：node "jianying/${name}/apply-draft-root.mjs" "<剪映草稿目录的绝对路径>"`,
+            ] : []),
+            "把含有 materials 文件夹的整个草稿文件夹直接复制到剪映草稿目录，不要改名或多套一层。",
+            "3. 重新打开剪映，在本地草稿列表打开同名草稿。若版本不识别，可按文件名前缀顺序导入 materials 的视频。",
+            ...(options.includeSubtitleFile === false ? [] : ["台词字幕按分镜时间生成，请与实际对白核对；手动导入时使用草稿文件夹里的台词字幕.srt。"]),
+            "草稿为硬切、speed=1、无转场/关键帧；其他剪映版本需要在本机核对。",
             "",
             ...warnings.map(item => `注意：${item}`),
             "",
@@ -399,7 +401,6 @@ import { fileURLToPath } from "node:url";
 
 const PLACEHOLDER = "__CANVAS_DRAFT_ROOT__";
 const here = path.dirname(fileURLToPath(import.meta.url));
-const packageRoot = path.resolve(here, "..", "..");
 const rawRoot = process.argv[2];
 if (!rawRoot) { console.error("缺少剪映草稿目录参数"); process.exit(1); }
 const isWindows = /^[A-Za-z]:[\\\\/]/.test(rawRoot) || rawRoot.startsWith("\\\\\\\\");
@@ -426,20 +427,7 @@ for (const file of ["draft_content.json", "draft_info.json", "draft_meta_info.js
   const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
   fs.writeFileSync(target, JSON.stringify(replace(parsed), null, 2) + "\\n", "utf8");
 }
-const content = JSON.parse(fs.readFileSync(path.join(here, "draft_content.json"), "utf8"));
-const materialsDir = path.join(here, "materials");
-fs.mkdirSync(materialsDir, { recursive: true });
-let copied = 0, missing = 0;
-for (const video of content.materials?.videos || []) {
-  const fileName = path.basename(String(video.path || ""));
-  if (!fileName) continue;
-  const source = path.join(packageRoot, "outputs", "video", fileName);
-  if (fs.existsSync(source)) { fs.copyFileSync(source, path.join(materialsDir, fileName)); copied += 1; }
-  else { missing += 1; console.warn("缺少素材（请手动放入 materials）：" + fileName); }
-}
 console.log("草稿目录：" + root);
-console.log("素材已复制 " + copied + " 个，缺失 " + missing + " 个");
-if (missing) console.warn("缺失素材时剪映会提示「素材丢失」；导出交付包时请勾选包含生成媒体。");
 console.log("下一步：把 " + here + " 整个文件夹复制到剪映草稿目录，重启剪映后打开。");
 `;
 }
@@ -614,7 +602,7 @@ export type JianyingExportPlan = {
 /** 把一集的可导出媒体读成占位符已替换的草稿 + 字幕计划；不写 ZIP、不访问用户本机草稿目录。 */
 export function makeJianyingExportPlan(input: {
     preview: DramaJianyingDraftPreview;
-    segments: Array<{ shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; width?: number; height?: number } | null }>;
+    segments: Array<{ shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; width?: number | null; height?: number | null } | null }>;
     source: unknown;
     sourceHash: string;
     title: string;
@@ -629,9 +617,10 @@ export function makeJianyingExportPlan(input: {
     const warnings: string[] = [];
     const fps = productionSourceFps(source);
     const clips: JianyingClip[] = [];
+    const windows = subjectShotWindows(source && typeof source === "object" ? source as Row : {});
     const spans = new Map<string, ShotClipSpan>();
     const media: JianyingExportMedia[] = [];
-    const usedNames = new Set<string>();
+    const indexDigits = Math.max(3, String(preview.segments.length).length);
     let cursorUs = 0;
 
     preview.segments.forEach((seg, index) => {
@@ -641,9 +630,7 @@ export function makeJianyingExportPlan(input: {
         const storageKey = String(segInput?.resultStorageKey || "");
         const extension = /\.([a-z0-9]{1,8})$/i.exec(storageKey.split(/[?#]/, 1)[0])?.[1]?.toLowerCase() || "mp4";
         const base = safeDraftName(String(seg.title || `segment-${index + 1}`).slice(0, 60), "clip", 60);
-        let fileName = `${base}.${extension}`;
-        if (usedNames.has(fileName.toLowerCase())) fileName = `${base}-${index + 1}.${extension}`;
-        usedNames.add(fileName.toLowerCase());
+        const fileName = `${String(index + 1).padStart(indexDigits, "0")}-${base}.${extension}`;
         const m = segInput?.media || null;
         clips.push({
             fileName,
@@ -652,24 +639,37 @@ export function makeJianyingExportPlan(input: {
             ...(m?.width ? { width: m.width } : {}),
             ...(m?.height ? { height: m.height } : {}),
         });
-        for (const shotId of segInput?.shotIds || []) spans.set(String(shotId), { startUs: cursorUs, durationUs });
+        let offsetFrames = 0;
+        for (const id of segInput?.shotIds || []) {
+            const shotId = String(id), window = windows.get(shotId);
+            const frames = window ? window.endFrame - window.startFrame : 0;
+            if (!Number.isSafeInteger(frames) || frames <= 0) continue;
+            const startUs = Math.round(offsetFrames / fps * 1_000_000);
+            offsetFrames += frames;
+            const endUs = Math.min(durationUs, Math.round(offsetFrames / fps * 1_000_000));
+            if (endUs > startUs) spans.set(shotId, { startUs: cursorUs + startUs, durationUs: endUs - startUs });
+        }
         if (m?.filePath && m.bytes > 0 && fs.existsSync(m.filePath)) {
-            media.push({ path: `outputs/video/${fileName}`, filePath: m.filePath, bytes: m.bytes,
+            media.push({ path: `jianying/${name}/${JIANYING_MATERIALS_DIR}/${fileName}`, filePath: m.filePath, bytes: m.bytes,
                 fileName, sha256: String(m.sha256 || ""), storageKey });
-        } else if (m) {
-            warnings.push(`段「${seg.title}」的媒体文件当前不可读取（${m.filePath}），草稿已保留占位片段但包内不含该视频`);
+        } else {
+            throw new JianyingExportBlockedError(`段「${seg.title}」的视频已不可读取，请重新检查后导出`, "JIANYING_MEDIA_CHANGED");
         }
         cursorUs += durationUs;
     });
 
     if (!clips.length) throw new JianyingExportBlockedError("没有可导出的视频段，请先生成或修复素材", "JIANYING_NO_SEGMENTS");
 
-    const calibration = input.captions === false ? null : effectiveCalibration(input.calibration, input.sourceHash);
+    const availableCalibration = input.captions === false ? null : effectiveCalibration(input.calibration, input.sourceHash);
+    // 校准坐标来自未删段的成片；没有逐镜标识时不能用它给跳段后的草稿配字幕。
+    const calibration = preview.missingSegments ? null : availableCalibration;
+    if (availableCalibration && !calibration) warnings.push("草稿跳过了缺失片段，已按剪辑后的镜头顺序重新排台词时间");
     const captions = input.captions === false ? [] : buildJianyingCaptions(source, spans, calibration, cursorUs);
     const draft = buildJianyingDraft({
         name,
-        width: input.width && input.width > 0 ? input.width : 1920,
-        height: input.height && input.height > 0 ? input.height : 1080,
+        width: input.width && input.height ? input.width : preview.canvas?.width ?? 1920,
+        height: input.width && input.height ? input.height : preview.canvas?.height ?? 1080,
+        includeSubtitleFile: input.captions !== false,
         fps,
         clips,
         captions,
@@ -677,35 +677,9 @@ export function makeJianyingExportPlan(input: {
     });
     warnings.push(...draft.warnings);
 
-    const subtitleFiles: Record<string, string> = {};
-    const subtitleIndex: Array<Record<string, unknown>> = [];
-    for (const track of (input.captions === false ? [] : productionSubtitleTracks(source))) {
-        const path = `subtitles/${safeDraftName(track.timelineId, "timeline", 80)}.srt`;
-        subtitleFiles[path] = track.srt;
-        subtitleIndex.push({ timelineId: track.timelineId, path, cueCount: track.cues.length, fps: track.fps });
-    }
-    if (subtitleIndex.length) subtitleFiles["subtitles/index.json"] = `${JSON.stringify({ fps, tracks: subtitleIndex }, null, 2)}\n`;
-
-    let calibrationApplied = false;
-    if (calibration) {
-        const calibratedIndex: Array<Record<string, unknown>> = [];
-        for (const track of calibration.tracks || []) {
-            const path = `subtitles/calibrated/${safeDraftName(track.timelineId, "timeline", 80)}.srt`;
-            const cues = (track.cues || []).map((cue, index) => ({
-                index: index + 1, timelineId: track.timelineId, shotId: "", utteranceId: "", speaker: "",
-                text: String(cue.text || ""), startFrame: 0, endFrame: 0,
-                startSeconds: Number(cue.startSeconds) || 0, endSeconds: Number(cue.endSeconds) || 0,
-            }));
-            subtitleFiles[path] = cuesToSrt(cues);
-            calibratedIndex.push({ timelineId: track.timelineId, path, cueCount: cues.length });
-        }
-        if (calibratedIndex.length) {
-            subtitleFiles["subtitles/calibrated/index.json"] = `${JSON.stringify({ contract: "srt-calibrated-1", sourceHash: calibration.sourceHash,
-                ...Object.fromEntries(Object.entries(calibration).filter(([key]) => !["version", "tracks"].includes(key))),
-                tracks: calibratedIndex }, null, 2)}\n`;
-            calibrationApplied = true;
-        }
-    }
+    // 备用 SRT 和草稿字幕来自同一个剪辑时间轴，均排除被跳过的段。
+    const subtitleFiles: Record<string, string> = draft.srt ? { "subtitles/main.srt": draft.srt } : {};
+    const calibrationApplied = Boolean(calibration?.tracks?.length);
 
     const fileName = `${safeDraftName(input.title || "剪映草稿", "draft", 80)}-剪映草稿-r${preview.availableSegments}-${preview.revision.slice(0, 8)}.zip`;
     return { preview, name: draft.name, draft, subtitleFiles, media, captionCount: captions.length, calibrationApplied, warnings, fileName };
@@ -802,8 +776,10 @@ export async function writeJianyingExport(plan: JianyingExportPlan, writer: Jian
         `revision ${plan.preview.revision}`,
         `视频 ${plan.draft.stats.clips} 段 · 字幕 ${plan.draft.stats.captions} 条 · ${(plan.draft.durationUs / 1_000_000).toFixed(3)}s`,
         "",
-        "1. 运行 jianying/<草稿名>/apply-draft-root.mjs <本机剪映草稿目录> 替换占位路径并拷贝素材。",
-        "2. 把 jianying/<草稿名> 整个文件夹复制到剪映草稿目录，重启剪映打开。",
+        "1. 关闭剪映，解压 ZIP 到任意临时目录。",
+        ...(plan.draft.root === DRAFT_ROOT_PLACEHOLDER ? ["2. 未填写草稿目录时，先按草稿文件夹内的导入说明写入本机路径。"] : []),
+        `把 jianying/${plan.draft.name} 整个文件夹（含 materials）移入剪映草稿目录，不要改名或多套一层。`,
+        "重新打开剪映，从本地草稿列表进入。若版本不识别，按文件名前缀顺序导入 materials 的视频，再导入同目录的台词字幕（如有）。",
         ...plan.warnings.map(item => `注意：${item}`),
         "",
     ].join("\n"));

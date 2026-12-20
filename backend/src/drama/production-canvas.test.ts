@@ -3550,3 +3550,37 @@ test("MCP storyboard and dialogue retry retain the authored request and the orig
     assert.equal(f.episode.get("ep").revision, next + 1);
     assert.equal(f.stores.tasks.list().length, 0);
 });
+
+test("cutpoint decisions bind to the currently selected adjacent takes without touching the canvas", async t => {
+    const f = fixture(t);
+    const projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    d.artifacts = [];
+    await save(f.episode, "ep", d);
+    const preparation = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const ready = await preparation.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1", "segment:seg2"], "cutpoint-fixture");
+    const [left, right] = ["seg1", "seg2"].map(id => {
+        const clip = ready.draft.clipGroups.find(group => group.id === id)!;
+        assert.ok(clip.nodeId && clip.segmentId);
+        return { targetId: id, nodeId: clip.nodeId, segmentId: clip.segmentId, storageKey: `video:${id}`, generationLogId: `log-${id}` };
+    });
+    const seed = (sides: typeof left[]) => f.db.applyCanvasProjectOperations(projectId, f.db.getCanvasProjectRevision(projectId)!, sides.map(side => ({
+        type: "update_h3_segment", nodeId: side.nodeId, segmentId: side.segmentId,
+        patch: { status: "success", resultStorageKey: side.storageKey, generationLogId: side.generationLogId, results: [{ storageKey: side.storageKey, generationLogId: side.generationLogId }] },
+    })), { runtimeWrite: true });
+    seed([left, right]);
+    const canvasRevision = f.db.getCanvasProjectRevision(projectId);
+    const op = { type: "set_final_cutpoint_review", left, right, decision: "usable" };
+    const write = (operationId: string, operation: unknown) => Promise.resolve().then(() => f.episode.edit("ep", { operationId, ops: [operation] }));
+    const saved = await write("cutpoint-review", op);
+    assert.deepEqual(saved.draft.director!.workflow.finalCutpointReviews, [{ left, right, decision: "usable" }]);
+    assert.equal(f.db.getCanvasProjectRevision(projectId), canvasRevision);
+    assert.equal((await write("cutpoint-review", op)).revision, saved.revision);
+    const mismatch = (e: any) => e.diagnostics?.some((item: any) => item.code === "CUTPOINT_INPUT_CHANGED");
+    await assert.rejects(write("cutpoint-reversed", { ...op, left: right, right: left }), mismatch);
+    const replacement = { ...right, generationLogId: "new-log-same-key" };
+    seed([replacement]);
+    await assert.rejects(write("cutpoint-old-take", { ...op, decision: "revise" }), mismatch);
+    await write("cutpoint-new-take", { ...op, right: replacement, decision: "revise" });
+    assert.deepEqual(f.episode.get("ep").draft.director!.workflow.finalCutpointReviews, [{ left, right: replacement, decision: "revise" }]);
+});

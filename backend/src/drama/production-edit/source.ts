@@ -112,6 +112,7 @@ export function replaceProduction(
     const { overwriteCompiledPromptTargets } = ctx;
     if (Object.hasOwn(op.director.source, "_canvas_compilation_scope")) throw new Error("编译隔离标记不得写入正式源稿");
     const incoming = structuredClone(op.director);
+    delete incoming.workflow.finalCutpointReviews;
     const trustedManualIds = new Set(clipRows(draft.director?.source.asset_plan).filter(plan => plan.created_by === "manual").map(plan => String(plan.id || plan.asset_id || "")));
     incoming.source.asset_plan = clipRows(incoming.source.asset_plan).map(plan => {
         const normalized = { ...plan };
@@ -124,7 +125,7 @@ export function replaceProduction(
     const existing = draft.director;
     if (existing) {
         const workflow = existing.workflow;
-        const hasWorkflowRuntimeState = Boolean(workflow.currentWork || workflow.agentThreadId || workflow.sharedReview || workflow.sharedReviewContinuation)
+        const hasWorkflowRuntimeState = Boolean(workflow.currentWork || workflow.agentThreadId || workflow.sharedReview || workflow.sharedReviewContinuation || workflow.finalCutpointReviews?.length)
             || Object.keys(workflow.sceneWorks || {}).length > 0 || Object.keys(workflow.sharedReviewWorks || {}).length > 0
             || (workflow.pendingDecisions || []).some(item => item.status === "pending");
         const hasRuntimeState = existing.artifacts.length > 0 || Object.keys(existing.assets).length > 0
@@ -227,5 +228,6 @@ export function patchSourceEntity(
 
 export function setWorkflow(draft: EpisodeProductionData, op: Op<"set_director_workflow">) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (Object.hasOwn(op.patch, "finalCutpointReviews")) throw new Error("请通过切点复核操作保存结论");
     draft.director.workflow = { ...draft.director.workflow, ...op.patch };
 }

@@ -4,13 +4,13 @@ import { sourceClipTiming } from "./clip-timing.js";
 
 type Row = Record<string, any>;
 const rows = (v: unknown): Row[] => Array.isArray(v) ? v.filter(x => x && typeof x === "object") : [];
-type Expected = { id: string; shotId: string; text: string; expectedStart: number | null; expectedEnd: number | null;
+export type ClipDialoguePlanLine = { id: string; shotId: string; text: string; expectedStart: number | null; expectedEnd: number | null;
     shotStart: number; shotEnd: number; crossBoundary: boolean };
 type Status = "matched" | "suspected_omission" | "suspected_truncation" | "timing_mismatch" | "inconclusive";
-const note = "按当前正式镜头台词与所选成片的本地 ASR 转录核对。时间为 Clip 内秒数；同音字、繁简、口音、重叠语音和配乐会影响识别。不能据此确认说话人、口型或实际漏说，请按时间回听。";
+const note = "按当前正式镜头台词与所选成片的本地 ASR 转录核对。时间为 Clip 内秒数；同音字、繁简、口音、重叠语音和配乐会影响识别。不能据此确认说话人、口型、实际漏说或有无额外人声，请按时间回听。";
 
 /** Use the same source-owned lines/shot windows as the writer. Never compare captions or generated prompt prose. */
-export function clipAuditScript(source: Row, targetId: string): Expected[] | undefined {
+export function clipAuditScript(source: Row, targetId: string): ClipDialoguePlanLine[] | undefined {
     const group = rows(source.segments).find(s => s.id === targetId);
     if (!Array.isArray(group?.shot_ids)) return;
     const timing = sourceClipTiming(source, { id: targetId, shotIds: group.shot_ids });
@@ -20,7 +20,7 @@ export function clipAuditScript(source: Row, targetId: string): Expected[] | und
     const ids = new Set(timing.shots.map(s => s.id));
     const utterances = rows(source.utterances);
     const plans = projectWriterDialogue(source, shots, fps);
-    const result: Expected[] = [];
+    const result: ClipDialoguePlanLine[] = [];
     // A sentence can span an entire intermediate Clip. Only actual Shot refs/anchors establish that link.
     const incoming = utterances.filter(u => u.text && u.start?.shotId && !ids.has(u.start.shotId))
         .map(u => ({ u, i: timing.shots.findIndex(s => s.id === u.end?.shotId || rows(s.sourceShot.utterance_refs).some(r => r.utteranceId === u.id)) }))
@@ -66,7 +66,39 @@ function intraLineCues(slice: Atom[]): DialogueReviewCue[] {
 const within = (x: number, lo: number, hi: number) => Math.max(0, lo - x, x - hi);
 const reliable = (a: Atom[]) => a.length > 0 && a.every(x => x.confidence >= 0.35) && a.reduce((s, x) => s + x.confidence, 0) / a.length >= 0.6;
 
-export function compareClipDialogue(script: Expected[], transcript?: ClipTranscript) {
+/** Confident unmatched words are listening cues, never proof of an extra spoken line. */
+function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>) {
+    const claimedOrdinals = new Set([...claims].map(index => axis[index].ordinal));
+    const cues: { start: number; end: number; text: string }[] = [];
+    let run: Atom[] = [];
+    const flush = () => {
+        if (run.length) {
+            const first = run[0], end = Math.max(...run.map(w => w.end));
+            // Ignore weak single interjections / likely ASR fragments.
+            if (end - first.start >= 0.3 && (run.length > 1
+                || (first.confidence >= 0.85 && tokens(first.word).length >= 2))) {
+                cues.push({ start: first.start, end, text: run.map(w => w.word).join(" ").trim() });
+            }
+        }
+        run = [];
+    };
+    let previousOrdinal = -1;
+    for (const word of axis) {
+        if (word.ordinal === previousOrdinal) continue;
+        previousOrdinal = word.ordinal;
+        if (claimedOrdinals.has(word.ordinal) || word.confidence < 0.75) {
+            flush();
+            continue;
+        }
+        const last = run.at(-1);
+        if (last && (word.ordinal !== last.ordinal + 1 || word.start - last.end > 0.75)) flush();
+        run.push(word);
+    }
+    flush();
+    return cues;
+}
+
+export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?: ClipTranscript) {
     const words = transcript?.words ?? [];
     const duration = transcript?.durationSeconds ?? 0;
     // All tokens from a Whisper word share its observed span. Never interpolate character timestamps.
@@ -80,7 +112,7 @@ export function compareClipDialogue(script: Expected[], transcript?: ClipTranscr
     const uncertain = !axis.length || !(duration > 0) || (transcript?.noSpeechProbability ?? 1) > 0.5
         || axis.some((a, i) => i > 0 && a.start < axis[i - 1].start);
     const claims = new Set<number>();
-    const lines = script.map(l => ({ id: l.id, shotId: l.shotId, text: l.text, expectedStart: l.expectedStart, expectedEnd: l.expectedEnd,
+    const lines = script.map(l => ({ ...l,
         status: "inconclusive" as Status, heardStart: null as number | null, heardEnd: null as number | null, heardText: "", reviewCues: [] as DialogueReviewCue[], message: "" }));
     // Reserve complete occurrences first, nearest to their authored window. This stops an omitted
     // first occurrence or a partial sentence from stealing the one recording of a later repeated line.
@@ -135,7 +167,10 @@ export function compareClipDialogue(script: Expected[], transcript?: ClipTranscr
         }
         l.status = "matched"; l.message = "转录匹配整句";
     }
-    const status = !lines.length ? "no_dialogue" : lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
+    // An unmatched word could be part of an unresolved or cross-Clip line. Do not speculate in that case.
+    const unmatchedSpeech = script.length && !uncertain && lines.every(l => l.status === "matched" || l.status === "timing_mismatch")
+        ? unmatchedSpeechCues(axis, claims) : [];
+    const status = !lines.length ? "no_dialogue" : unmatchedSpeech.length || lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
         : lines.some(l => l.status === "inconclusive") ? "inconclusive" : "matched";
-    return { status, lines, note };
+    return { status, lines, note, unmatchedSpeech };
 }

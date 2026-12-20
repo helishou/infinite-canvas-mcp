@@ -33,3 +33,11 @@ export function writeArchivedFinal(db: Pick<BackendDatabase, "db" | "getMediaFil
     db.setEpisodeFinalResource(episodeId, { storageKey, stale: false });
     recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey, taskId });
 }
+
+/** Keep an ordered, versioned record of what was actually assembled, not what is currently selected. */
+export function finalClipManifest(clips: readonly (RenderClipInput & {
+    targetId: string; nodeId: string; segmentId: string; generationLogId: string;
+})[]) {
+    return { version: 1 as const, clips: clips.map(({ targetId, nodeId, segmentId, storageKey, duration, generationLogId }) =>
+        ({ targetId, nodeId, segmentId, storageKey, duration, generationLogId })) };
+}

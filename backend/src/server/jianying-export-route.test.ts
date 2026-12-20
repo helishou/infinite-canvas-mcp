@@ -30,7 +30,7 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     fs.writeFileSync(videoPath, video);
     const storageKey = "media/real-clip.mp4";
     db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/mp4", bytes: video.length,
-        width: 1280, height: 720, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
+        width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
 
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{
         id: "h3-node", type: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 300, height: 200,
@@ -130,14 +130,16 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     }
     const content = JSON.parse(new TextDecoder().decode(entries[draftDir + "draft_content.json"]));
     assert.equal(content.materials.videos.length, 1, "只导出可用的 seg1");
+    assert.deepEqual(content.canvas_config, { width: 1080, height: 1920, ratio: "original" });
     assert.match(content.materials.videos[0].path, /^C:\\Jianying\\/, "草稿目录路径替换为本机绝对路径");
     assert.equal(content.tracks.length, 2, "视频轨 + 台词字幕轨");
     const srt = new TextDecoder().decode(entries[draftDir + "台词字幕.srt"]);
     assert.match(srt, /你好世界台词/);
     assert.match(srt, /00:00:00,000 --> 00:00:02,000/);
-    assert.ok(names.includes("subtitles/main.srt"), "字幕轨 SRT 真实入包");
-    assert.ok(names.some(name => name.startsWith("outputs/video/")), "可用媒体真实入包");
-    const mediaName = names.find(name => name.startsWith("outputs/video/"))!;
+    assert.equal(new TextDecoder().decode(entries["subtitles/main.srt"]), srt);
+    const exportedFile = content.materials.videos[0].path.split("\\").at(-1);
+    const mediaName = draftDir + "materials/" + exportedFile;
+    assert.ok(names.includes(mediaName), "草稿里的素材路径与归档里的文件相对应");
     assert.deepEqual(entries[mediaName], Uint8Array.from(video));
     const manifest = JSON.parse(new TextDecoder().decode(entries["manifest.json"]));
     assert.equal(manifest.contract, "jianying-export-v1");

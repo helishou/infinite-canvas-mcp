@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import path from "node:path";
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { readOrderedNodes } from "../stores/canvas-project-storage.js";
 import type { Request, Response, Router } from "express";
 import type { EpisodeProductionService } from "../drama/production.js";
@@ -19,7 +20,6 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
         const episodeId = String(req.params.episodeId), targetId = String(req.params.targetId);
         const start = req.method === "POST", input = start ? req.body : req.query;
         const key = input?.storageKey;
-        const unavailable = (message: string) => res.json({ ok: true, state: "unavailable", message });
         const stale = () => res.status(409).json({ ok: false, error: "所选成片、Clip 归属或核对版本已变化，请刷新后重新核对" });
         if (typeof key !== "string" || !key || (!start && typeof input?.taskId !== "string"))
             return res.status(400).json({ ok: false, error: "需要当前采用成片的 storageKey；查询还需 taskId" });
@@ -30,11 +30,15 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const nodes = episode.canvasId ? readOrderedNodes(db.db, episode.canvasId) : undefined;
             const target = segmentExecutionTargets(nodes, { kind: "episode", id: episodeId }, { targetIds: new Set([targetId]) }).get(targetId);
             if (target?.clip.resultStorageKey !== key) return stale();
+            const generationLogId = String(selectedH3Take(target.clip)?.generationLogId || target.clip.generationLogId || "");
+            if (input.generationLogId !== undefined && input.generationLogId !== generationLogId) return stale();
             // Stored source only, without building a production projection or materialising a draft on a poll.
             const row = db.db.prepare(`SELECT revision, json_extract(draft_json,'$.director.source') AS source,
                 json_extract(draft_json,'$.director.sourceHash') AS sourceHash FROM episode_productions WHERE episode_id=?`)
                 .get(episodeId) as { revision: number; source?: string; sourceHash?: string | null } | undefined;
             const script = row?.source ? clipAuditScript(JSON.parse(row.source), targetId) : undefined;
+            const context = { sourceHash: row?.sourceHash, revision: row?.revision, storageKey: key, generationLogId, plan: script };
+            const unavailable = (message: string) => res.json({ ok: true, state: "unavailable", message, ...context });
             if (!script) return unavailable("无可核对的正式镜头分组或时长");
             const media = db.getMediaFile(key);
             if (!media || !media.mimeType?.startsWith("video/") || !media.sha256) return unavailable("成片未归档为可识别的视频，无法核对");
@@ -43,7 +47,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const ready = (transcript?: ClipTranscript) => {
                 const report = compareClipDialogue(script, transcript);
                 if (target.clip.inputOutdated === true) report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
-                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", sourceHash: row?.sourceHash, revision: row?.revision, storageKey: key, report });
+                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", ...context, report });
             };
             if (!script.length || script.every(line => line.crossBoundary)) return ready();
             // Previous results used track-relative audio, which could lose the opening delay.
@@ -76,7 +80,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             }
             if (task.status === "queued" || task.status === "running") {
                 if (!transcriber.isExecuting(task.id)) return unavailable("本地转录已中断，请点击核对以恢复同一任务");
-                return res.status(202).json({ ok: true, state: "pending", message: "正在本地转录成片原声", taskId: task.id });
+                return res.status(202).json({ ok: true, state: "pending", message: "正在本地转录成片原声", taskId: task.id, ...context });
             }
             return unavailable(task.error || "本地转录已停止，未得到核对结果");
         } catch (error) {

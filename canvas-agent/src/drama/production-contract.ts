@@ -138,7 +138,14 @@ export const segmentReferenceOverridesSchema = z.object({
     excluded: z.array(z.record(z.unknown())).optional(),
 }).strict();
 export type SegmentReferenceOverrides = z.infer<typeof segmentReferenceOverridesSchema>;
+const finalCutpointSideSchema = z.object({ targetId: id, nodeId: id, segmentId: id, storageKey: id, generationLogId: z.string() }).strict();
+const finalCutpointReviewSchema = z.object({
+    left: finalCutpointSideSchema,
+    right: finalCutpointSideSchema,
+    decision: z.enum(["usable", "revise", "undecided"]),
+}).strict();
 export const directorWorkflowSchema = z.object({
+    finalCutpointReviews: z.array(finalCutpointReviewSchema).optional(),
     contentDeliveryMode: z.enum(["auto_file_batch", "interactive_segment"]).optional(),
     mediaProductionMode: z.enum(["prompt_only", "per_item", "automatic"]).optional(),
     agentThreadId: id.optional(),
@@ -937,6 +944,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("reorder_director_scenes"), ids: z.array(id).min(1) }).strict(),
     z.object({ type: z.literal("adopt_director_fields"), targetId: id, nodeId: id, segmentId: id.optional(), canvasRevision: z.number().int().nonnegative(), fields: z.array(id).min(1) }).strict(),
     z.object({ type: z.literal("adopt_director_clip_style"), targetId: id, nodeId: id, segmentId: id, canvasRevision: z.number().int().nonnegative(), styleTemplateId: z.string().nullable() }).strict(),
+    finalCutpointReviewSchema.extend({ type: z.literal("set_final_cutpoint_review") }),
     z.object({ type: z.literal("set_director_workflow"), patch: directorWorkflowSchema.partial() }).strict(),
     /**
      * 段级参考图顺序/启停真值。写入 director.source.segments[].referenceOverrides，
@@ -1015,7 +1023,7 @@ export const productionEditSchema = z.object({ operationId: id, orchestrationInt
 // Public write contracts exclude retired refresh operations. The Backend still
 // recognizes old request shapes so it can return the specific retirement error.
 const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
-    option.shape.type.value !== "request_director_clip_refresh" && option.shape.type.value !== "request_director_shot_refresh");
+    option.shape.type.value !== "set_final_cutpoint_review" && option.shape.type.value !== "request_director_clip_refresh" && option.shape.type.value !== "request_director_shot_refresh");
 // Use the wider static type at the shared validation boundary. The runtime
 // discriminants (including JSON Schema export) remain the filtered set.
 export const activeProductionOperationSchema = z.discriminatedUnion("type", [activeProductionOperationOptions[0], ...activeProductionOperationOptions.slice(1)]) as unknown as typeof productionOperationSchema;

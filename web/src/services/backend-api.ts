@@ -1017,6 +1017,7 @@ export type DramaJianyingDraftPreview = {
     draftRoot: string; revision: string;
     totalSegments: number; availableSegments: number; missingSegments: number; staleSegments: number;
     durationMs: number; mediaBytes: number; captionCount: number;
+    canvas?: { width: number; height: number };
     segments: DramaJianyingSegmentPreview[]; warnings: string[];
 };
 export function previewJianyingDraft(target: ProductionTarget, input: { draftRoot?: string; captions?: boolean } = {}) {

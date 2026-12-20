@@ -21,7 +21,7 @@ export async function checkStudioFinal(page, origin, theme) {
     const production = "/drama/episodes/ep0/production";
     const workflow = {};
     let revision = 1, sourceHash = "draft-A", receiptHash;
-    const auditRequests = [];
+    const auditRequests = [], cutpointReads = [], cutpointSaves = [];
     const concat = [];
     let confirmFinal;
     const finalConfirmed = new Promise(resolve => { confirmFinal = resolve; });
@@ -75,6 +75,12 @@ export async function checkStudioFinal(page, origin, theme) {
         }
         if (path === production + "/ops" && request.method() === "POST") {
             const [op] = request.postDataJSON().ops;
+            if (op.type === "set_final_cutpoint_review") {
+                cutpointSaves.push(op);
+                const { left, right, decision } = op;
+                workflow.finalCutpointReviews = [{ left, right, decision }];
+                return route.fulfill({ json: { ok: true } });
+            }
             assert.equal(op.type, "set_director_workflow");
             assert.ok(!("finalResource" in op.patch), "final video must use the checked compose endpoint");
             Object.assign(workflow, op.patch);
@@ -95,6 +101,7 @@ export async function checkStudioFinal(page, origin, theme) {
         } });
         if (path === "/canvas/projects/canvas0/h3-diagnose") {
             assert.equal(request.method(), "GET");
+            cutpointReads.push(request.url());
             return route.fulfill({ json: { rows: [{ nodeId:"h3", segmentId:"clip-B", targetId:"B",
                 video:{actual:{storageKey:"video:second"},submitted:{generationLogId:"log-B",references:[
                     {usage:"continuity_reference",storageKey:"image:submitted-B"}]}},
@@ -196,8 +203,32 @@ export async function checkStudioFinal(page, origin, theme) {
     await page.reload();
     await panel.getByText("可合成 3/3 段", { exact: true }).waitFor();
     assert.equal(await compose.isEnabled(), true);
+    await row(3).locator("[data-studio-preview-action]").click();
+    await expectShot(3, "video:second", 0);
+    const mainVideo = panel.locator("[data-studio-player] video");
+    await mainVideo.evaluate(video => video.play());
     await panel.locator("[data-studio-cut-review]").click();
     const review = page.getByRole("dialog");
+    assert.equal(await review.getByRole("combobox").inputValue(), "1", "global review follows the active Clip");
+    assert.equal(await mainVideo.evaluate(video => video.paused), true, "opening review pauses the main player");
+    await page.keyboard.press("Escape");
+    await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
+    assert.equal(await review.getByRole("combobox").inputValue(), "0", "timeline opens its exact boundary");
+    assert.deepEqual(await review.locator("[data-cut-version]").allTextContents(), ["采用版本 · first", "采用版本 · second"]);
+    assert.equal(cutpointReads.length, 0, "opening playback review does not fetch diagnostics");
+    await review.getByRole("button", {name:"可用", exact:true}).click();
+    await review.getByRole("button", {name:"可用", exact:true, pressed:true}).waitFor();
+    assert.deepEqual(cutpointSaves.at(-1), {
+        type:"set_final_cutpoint_review", decision:"usable",
+        left:{targetId:"A",nodeId:"h3",segmentId:"clip-A",storageKey:"video:first",generationLogId:""},
+        right:{targetId:"B",nodeId:"h3",segmentId:"clip-B",storageKey:"video:second",generationLogId:""},
+    });
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await panel.getByText("可合成 3/3 段", { exact: true }).waitFor();
+    await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
+    await review.getByRole("button", {name:"可用", exact:true, pressed:true}).waitFor();
+    await review.getByText("三帧对照与生成回执", { exact:true }).click();
     await review.getByText("当前设置：尾帧软参考", { exact:true }).waitFor();
     await review.getByText("剪辑：硬切", { exact:true }).waitFor();
     await review.getByText("跨场景", { exact:true }).waitFor();
@@ -216,10 +247,14 @@ export async function checkStudioFinal(page, origin, theme) {
     const times = await review.locator("[data-cut-preview-phase] video").evaluateAll(els => els.map(e => e.currentTime));
     assert.ok(times[0] > 4.99 && Math.abs(times[1] - 0.5) < 0.15);
     await review.getByRole("button",{name:"重播"}).click();
-    await review.getByRole("combobox").selectOption("1");
+    await review.getByRole("button", {name:"下一个切点"}).click();
+    assert.equal(await review.getByRole("combobox").inputValue(), "1");
+    assert.equal(await review.getByRole("button", {name:"可用", exact:true}).getAttribute("aria-pressed"), "false");
+    await review.getByText("三帧对照与生成回执", { exact:true }).click();
     assert.equal(await review.locator("[data-cut-preview-phase]").count(),0);
     await review.getByText(/无法核实所选视频/).waitFor();
     await page.keyboard.press("Escape");
+    assert.deepEqual(concat, [], "cut-point review never starts a media task");
     const posted = page.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === production + "/final-compose");
     await compose.click();
     try {

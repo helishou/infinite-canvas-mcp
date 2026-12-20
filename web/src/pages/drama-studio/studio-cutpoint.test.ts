@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cutPlan, cutReceipt, selectedCutVideo, type CutEvidenceRow } from "./studio-cutpoint";
+import { cutPlan, cutReceipt, cutpointTakeIdentity, recordedCutpointDecision, selectedCutVideo, type CutEvidenceRow } from "./studio-cutpoint";
 const left = { nodeId: "one", id: "1", storageKey: "video:A" };
 const right = { nodeId: "two", id: "1", storageKey: "video:B", generationLogId: "logB" };
 const make = (): CutEvidenceRow => ({ nodeId: "two", segmentId: "1", targetId: "B",
@@ -56,4 +56,17 @@ test("history or an unbound preview cannot occupy a selected frame", () => {
     assert.equal(selectedCutVideo({ ...right, selectedStorageKey: "" }), undefined);
     assert.equal(selectedCutVideo({ ...right, selectedStorageKey: "video:old" }), undefined);
     assert.equal(selectedCutVideo({ ...right, selectedStorageKey: right.storageKey })?.id, right.id);
+});
+
+test("a human decision applies only to the exact ordered pair of adopted takes", () => {
+    const a = cutpointTakeIdentity("A", left)!;
+    const b = cutpointTakeIdentity("B", right)!;
+    const reviews = [{ left: a, right: b, decision: "revise" }];
+    assert.equal(recordedCutpointDecision(reviews, a, b), "revise");
+    assert.equal(recordedCutpointDecision(reviews, b, a), undefined);
+    assert.equal(recordedCutpointDecision(reviews, {...a, targetId:"X"}, b), undefined);
+    assert.equal(recordedCutpointDecision(reviews, {...a, storageKey:"video:older-A"}, b), undefined);
+    assert.equal(recordedCutpointDecision(reviews, a, {...b, generationLogId:"another-log"}), undefined);
+    assert.equal(recordedCutpointDecision(reviews, a, undefined), undefined);
+    assert.equal(recordedCutpointDecision([{ ...reviews[0], decision:"typo" }], a, b), undefined);
 });

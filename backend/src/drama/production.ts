@@ -12,7 +12,7 @@ import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { sourceClipTiming } from "./clip-timing.js";
-import { segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
+import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
 import { currentCompilationArtifact, compilationScopeInput, preserveCompilationProvenance, preserveH3ArtifactsAfterShotDurationOnlyEdit, scopedCompilerInput } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -3620,6 +3620,29 @@ export class EpisodeProductionService {
                         this.restoreArchivedSceneResults(episodeId, record, draft, published, operation, input.operationId, canvasCommits);
                     } else if (operation.type === "select_director_result") {
                         this.selectDirectorResult(episodeId, draft, operation, input.operationId, canvasCommits);
+                    } else if (operation.type === "set_final_cutpoint_review") {
+                        const director = draft.director;
+                        const canvasId = this.episodeInfo(episodeId).canvasId;
+                        const project = canvasId ? this.db.getCanvasProject(canvasId) : null;
+                        if (!director || !project) throw new Error("切点复核需要当前制作稿和画布");
+                        const ordered = clipRows(director.source.segments).map(row => row.id);
+                        const leftIndex = ordered.indexOf(operation.left.targetId);
+                        const targets = segmentExecutionTargets(project.nodes, context.owner);
+                        if (leftIndex < 0 || ordered[leftIndex + 1] !== operation.right.targetId ||
+                            [operation.left, operation.right].some(side => {
+                                const live = targets.get(side.targetId);
+                                return !live || live.nodeId !== side.nodeId || live.segmentId !== side.segmentId
+                                    || live.clip.resultStorageKey !== side.storageKey
+                                    || (selectedH3Take(live.clip)?.generationLogId || live.clip.generationLogId || "") !== side.generationLogId;
+                            })) throw new ProductionValidationError([{
+                                code: "CUTPOINT_INPUT_CHANGED", severity: "error", path: `request.ops.${index}`,
+                                message: "切点顺序或视频版本已变更，请刷新后复核当前版本",
+                            }]);
+                        const { left, right, decision } = operation;
+                        director.workflow.finalCutpointReviews = [
+                            ...(director.workflow.finalCutpointReviews ?? []).filter(row => row.left.targetId !== left.targetId || row.right.targetId !== right.targetId),
+                            { left, right, decision },
+                        ];
                     } else if (operation.type === "review_director_asset") {
                         const asset = draft.director?.assets[operation.assetId];
                         if (operation.version === 0 && asset?.generationTaskId) {
@@ -3974,7 +3997,7 @@ export class EpisodeProductionService {
             // Final selection and review notes do not edit H3 inputs. Re-projecting here can
             // change those very inputs (e.g. implicit → explicit continuation defaults) at adoption.
             skipCanvasProjection: Boolean(archiveOp || canvasClipEdit || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
-                op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
+                op.type === "set_final_cutpoint_review" || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };
         const commitPrepared = () => {
             const commitStartedAt = performance.now();
@@ -5149,6 +5172,7 @@ export class EpisodeProductionService {
         const draft = current.draft;
         const director = draft.director;
         const source = director ? record(director.source) : {};
+        const hasSourceSegments = Array.isArray(source.segments);
         const sourceSegments = clipRows(source.segments);
         const sourceShots = clipRows(source.shots);
         const shotById = new Map(sourceShots.map(shot => [String(shot.id), shot]));
@@ -5157,14 +5181,18 @@ export class EpisodeProductionService {
 
         const groups = draft.clipGroups || [];
         const groupById = new Map(groups.map(group => [String(group.id), group]));
-        // 段全集 = 源稿 Segment ∪ Clip 组。影策的「shots 索引 ∪ segments 索引」在本项目里由
-        // Segment.shot_ids 表达镜头归属；不属于任何 Segment 的孤立 Shot 无法定位段，故不列出（见报告残留风险）。
+        // 与成片使用同一个正式分段清单；已删除段的旧投影不能混回剪映草稿。
+        // 没有正式分段的旧稿才沿用 Clip 组，保留原有兼容。
         const orderedIds: string[] = [];
         const seen = new Set<string>();
-        for (const seg of [...sourceSegments, ...groups]) {
+        for (const seg of hasSourceSegments ? sourceSegments : groups) {
             const segId = String(seg?.id || "");
             if (segId && !seen.has(segId)) { seen.add(segId); orderedIds.push(segId); }
         }
+        const owner = { kind: this.ownerKind, id };
+        const runtime = segmentExecutionIndex(nodes, owner, {
+            targetIds: new Set(orderedIds), allowUnprojected: !hasSourceSegments,
+        });
         const fpsNumerator = Number(source.fps_num || 0), fpsDenominator = Number(source.fps_den || 1);
         const fps = fpsNumerator > 0 && fpsDenominator > 0 ? fpsNumerator / fpsDenominator : 24;
 
@@ -5175,22 +5203,16 @@ export class EpisodeProductionService {
                 .map(shot => String(typeof shot === "string" ? shot : shot?.id || ""))
                 .filter(Boolean);
             const shots = shotIds.map(shotId => shotById.get(shotId)).filter(Boolean) as Array<Record<string, any>>;
-            // 存镜（group.nodeId/segmentId）优先；缺失时用后端现成的画布关联解析，与前端
-            // productionSegmentRuntimeMatches 走同一套身份判定。多义匹配不猜测，按未就绪处理。
-            let nodeId = String(group?.nodeId || "");
-            let runtimeSegmentId = String(group?.segmentId || "");
-            let ambiguousResult = false;
-            if (!nodeId || !runtimeSegmentId) {
-                const association = this.resolveDirectorSegmentRuntime(id, segId);
-                if (association.status === "resolved") {
-                    nodeId = association.matches[0].nodeId;
-                    runtimeSegmentId = association.matches[0].segmentId;
-                } else if (association.status === "ambiguous") ambiguousResult = true;
-            }
-            const node = nodes.find(item => String(item.id) === nodeId);
-            const runtimeSegments = clipRows(record(node?.metadata).segments);
-            const clip = runtimeSegments.find(seg => String(seg.id) === runtimeSegmentId)
-                || runtimeSegments.find(seg => String(record(seg.productionClipProjection).targetId) === segId);
+            const target = runtime.byTarget.get(segId);
+            // 兼容没有正式分段投影的旧稿，但不得取用历史归档或别集节点。
+            const legacyNode = !hasSourceSegments && group?.nodeId
+                ? nodes.find(item => String(item.id) === group.nodeId
+                    && isOwnedH3ExecutionNode(item, owner)) : undefined;
+            const legacyClips = clipRows(record(legacyNode?.metadata).segments)
+                .filter(seg => String(seg.id) === group?.segmentId
+                    && !record(seg.productionClipProjection).targetId);
+            const ambiguousResult = runtime.ambiguous.has(segId) || (!target && legacyClips.length > 1);
+            const clip = ambiguousResult ? undefined : target?.clip ?? (legacyClips.length === 1 ? legacyClips[0] : undefined);
             const resultStorageKey = String(clip?.resultStorageKey || "");
             // 结构化 stale：H3 段与 Clip 组任一标记 inputOutdated 即为旧版本，不用 notice 正则。
             const stale = clip?.inputOutdated === true || group?.inputOutdated === true;
@@ -5202,7 +5224,7 @@ export class EpisodeProductionService {
             return {
                 id: segId, title, shotIds, estimatedDurationMs, resultStorageKey, stale, ambiguousResult,
                 media: media ? { storageKey: media.storageKey, filePath: media.filePath, mimeType: media.mimeType,
-                    bytes: media.bytes, durationMs: media.durationMs, sha256: media.sha256 } : null,
+                    bytes: media.bytes, durationMs: media.durationMs, sha256: media.sha256, width: media.width, height: media.height } : null,
                 readable: Boolean(media && mediaReadable(media.filePath, media.bytes)),
             };
         });
@@ -5215,6 +5237,7 @@ export class EpisodeProductionService {
             captions: input.captions,
             segments,
             source: director ? director.source : undefined,
+            aspectRatio: draft.settings?.videoAspectRatio,
         });
         return { preview, segments, draft, source, director };
     }

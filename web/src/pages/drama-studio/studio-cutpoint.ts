@@ -5,6 +5,31 @@ export type CutVideo = PreviewClip & { id: string; storageKey: string };
 export function selectedCutVideo<T extends CutVideo & { selectedStorageKey?: string }>(clip: T | undefined) {
     return clip?.selectedStorageKey && clip.selectedStorageKey === clip.storageKey ? clip : undefined;
 }
+export const CUTPOINT_DECISIONS = ["usable", "revise", "undecided"] as const;
+export type CutpointDecision = typeof CUTPOINT_DECISIONS[number];
+export type CutpointTakeIdentity = {
+    targetId: string; nodeId: string; segmentId: string; storageKey: string; generationLogId: string;
+};
+export type CutpointReview = { left: CutpointTakeIdentity; right: CutpointTakeIdentity; decision: CutpointDecision };
+
+export function cutpointTakeIdentity(targetId: string, video: CutVideo | undefined): CutpointTakeIdentity | undefined {
+    if (!targetId || !video?.nodeId || !video.id || !video.storageKey) return undefined;
+    return { targetId, nodeId: video.nodeId, segmentId: video.id, storageKey: video.storageKey, generationLogId: video.generationLogId || "" };
+}
+
+const reviewFields = ["targetId", "nodeId", "segmentId", "storageKey", "generationLogId"] as const;
+function matchesCutpointTake(value: unknown, take: CutpointTakeIdentity) {
+    if (!value || typeof value !== "object") return false;
+    const fields = value as Record<string, unknown>;
+    return reviewFields.every(key => fields[key] === take[key]);
+}
+
+export function recordedCutpointDecision(reviews: unknown, left?: CutpointTakeIdentity, right?: CutpointTakeIdentity) {
+    if (!left || !right || !Array.isArray(reviews)) return undefined;
+    return reviews.findLast(row => row && CUTPOINT_DECISIONS.includes(row.decision) &&
+        matchesCutpointTake(row.left, left) && matchesCutpointTake(row.right, right))?.decision as CutpointDecision | undefined;
+}
+
 export type TailState = "matching_archive" | "different_source" | "different_frame" | "not_submitted" | "unverified";
 export type CutEvidenceRow = {
     nodeId: string; segmentId: string; targetId?: string | null;

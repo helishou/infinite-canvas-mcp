@@ -259,10 +259,26 @@ export type StudioSegmentState = {
  * 影策 final_stale 是显式落库字段：重新改编/回退阶段时写 true，只有成片重新合成才写回 false。
  * 本地现在也由 runScript 写 finalResource.stale=true；旧稿没有该字段时仍走 inputOutdated/时间兜底。
  */
-export function deriveFinalStale(production: EpisodeProduction | undefined, clipMedia: ReadonlyArray<{ inputOutdated?: boolean; generatedAt?: string }>): boolean {
-    const final = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.finalResource as { storageKey?: string; at?: string; stale?: boolean } | undefined;
+export function deriveFinalStale(production: EpisodeProduction | undefined, clipMedia: ReadonlyArray<{ inputOutdated?: boolean; generatedAt?: string; targetId?: string; nodeId?: string; id?: string; storageKey?: string; duration?: number; generationLogId?: string; selectedStorageKey?: string }>, exactSelection = true): boolean {
+    const final = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.finalResource as { storageKey?: string; at?: string; stale?: boolean; clipManifest?: { version?: number; clips?: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }> } } | undefined;
     if (!final?.storageKey) return false;
     if (final.stale === true) return true;
+    // Exact manifest beats timestamps: the currently adopted take may actually be older.
+    const ordered = production?.draft.director?.source?.segments;
+    if (exactSelection && Array.isArray(ordered) && final.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips)) {
+        const archived = final.clipManifest.clips;
+        const byTarget = new Map<string, (typeof clipMedia)[number] | null>();
+        for (const clip of clipMedia) if (clip.targetId && clip.selectedStorageKey === clip.storageKey) {
+            byTarget.set(clip.targetId, byTarget.has(clip.targetId) ? null : clip);
+        }
+        return ordered.length !== archived.length || ordered.some((row, index) => {
+            const targetId = String(row?.id || "");
+            const live = byTarget.get(targetId), old = archived[index];
+            return !live || !old || targetId !== old.targetId || live.nodeId !== old.nodeId || live.id !== old.segmentId
+                || live.storageKey !== old.storageKey || (Number(live.duration) || 0) !== old.duration
+                || (live.generationLogId || "") !== old.generationLogId;
+        });
+    }
     // inputOutdated 是段级标记（段提示词/引用改过、段视频取自旧输入），不是集合级过期：
     // 它在合成落库后不清、且会先于段视频重新生成置真，只凭它判过期会把刚合成的成片误标过期。
     // 成片是否过期改由时间对账定：当前段视频的日志时间晚于成片合成时间（下方）即未进成片。
@@ -1136,7 +1152,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 promptReady: promptReadyByEpisodeId.get(ep.id),
             };
             // 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 集卡显示「已修改 · 待重新合成」。
-            const stale = deriveFinalStale(production, truth.clips ?? []);
+            const stale = deriveFinalStale(production, truth.clips ?? [], ep.id === episodeId && Boolean(clipMediaQuery.data));
             const derived = deriveEpisode(ep, stageByNo.get(ep.episodeNumber), stat, derive, truth, stale);
             // 段卡已显示失败但该集日志尚未到达时，集卡也不能继续显示「制作中」。
             const hasSegmentFailure = (segmentFailureStates.get(ep.id) || []).length > 0;
