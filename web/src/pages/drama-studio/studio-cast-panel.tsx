@@ -46,6 +46,8 @@ import { artStyleOptions } from "@/pages/drama/planning-topic-logic";
 import { uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { saveLibraryAsset, libraryErrorText, useAssetStore, type Asset, type AudioAsset, type CharacterImage, type SceneImage } from "@/stores/use-asset-store";
+import { StudioVoiceLibrary } from "./studio-voice-library";
+import type { StudioVoiceProfile } from "./studio-settings-store";
 import { StudioLooksPanel } from "./studio-looks-panel";
 import { cn } from "@/lib/utils";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
@@ -300,7 +302,7 @@ const draftOf = (e: Entry): CastDraft => ({
 /** 换音色录音上限（秒）：与影策一致，到点由真实计时器自动停止并走完成上传绑定。 */
 const VOICE_RECORD_LIMIT_SEC = 30;
 
-export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onAutoResume, onChanged, voiceProfiles, initialKind, focusAsset }: {
+export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onAutoResume, onChanged, voiceProfiles = [], onVoiceProfilesChange, initialKind, focusAsset }: {
     /** 当前剧目 ID：saveLibraryAsset 写共享画布必须的 dramaId。 */
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
@@ -314,8 +316,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     /** 影策 requestDramaWork：重做参考图是产出类动作，暂停时先恢复流水线。 */
     onAutoResume?: () => Promise<void>;
     onChanged: () => void;
-    /** 制作设置「音色库」登记的音色档案（sampleRef=storageKey），可在角色声音选择里直接绑定。 */
-    voiceProfiles?: Array<{ id: string; name: string; description: string; sampleRef: string }>;
+    voiceProfiles?: StudioVoiceProfile[];
+    onVoiceProfilesChange?: (update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[]) => void;
     initialKind?: CastKind;
     /** 按集核查「打开资产设定」：切到资产库后按真值 ID/名称选中对应条目。 */
     focusAsset?: AssetsFocus | null;
@@ -327,7 +329,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     // 音色库里登记了有效 sampleRef 的档案，作为声音选项合并进素材库音频（真实写 character.voice）。
     // 带上 description：选中档案后同时作为该角色 voice_description（声线）写回，不只是塞一个 storageKey。
     const profileAudioOptions = useMemo(
-        () => (voiceProfiles || []).filter(p => p.sampleRef.trim()).map(p => ({ id: `voiceprofile:${p.id}`, title: `${p.name || p.id}（音色库）`, description: p.description.trim(), storageKey: p.sampleRef.trim(), url: "" })),
+        () => (voiceProfiles || []).filter(p => p.sampleRef.trim()).map(p => ({ id: `voiceprofile:${p.id}`, title: p.name || p.id, description: p.description.trim(), storageKey: p.sampleRef.trim(), url: "" })),
         [voiceProfiles],
     );
     // 顶层 sources 无加载态：父级 castSources 由 Promise.all 异步填值，首帧恒为 []。
@@ -1571,6 +1573,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         const isProfile = assetId.startsWith("voiceprofile:");
         const profile = isProfile ? profileAudioOptions.find((p) => p.id === assetId) : undefined;
         const picked = isProfile ? undefined : audioAssets.find((a) => a.id === assetId);
+        if (assetId && !profile && !picked) return;
         const voiceRecord = profile
             ? { assetId, storageKey: profile.storageKey, url: "", name: profile.title }
             : picked
@@ -2270,28 +2273,43 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                                     placeholder="少年音，坚毅，语速偏快"
                                                     className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none disabled:opacity-60" />
                                             </label>
-                                            <label className="block">
-                                                <div className="mb-2 flex items-baseline justify-between gap-2">
-                                                    <span className="shrink-0 text-xs font-semibold text-foreground">声音样本</span>
-                                                    <span className="min-w-0 truncate text-[11px] text-muted-foreground">支持参考音频的视频模型会在该角色开口的剧情段带上这段声音</span>
-                                                </div>
+                                            <div>
+                                                <label htmlFor="studio-cast-voice" className="mb-1.5 block text-xs font-semibold text-foreground">
+                                                    {t("studioVoice.sample")}
+                                                </label>
                                                 <select
-                                                    value={current.voiceAssetId || current.voiceStorageKey || ""}
-                                                    disabled={saving || voiceBusy}
+                                                    id="studio-cast-voice"
+                                                    value={current.voiceAssetId || current.voiceStorageKey || current.voiceUrl || ""}
+                                                    disabled={saving || voiceBusy || recording}
                                                     onChange={(e) => void handleVoiceChange(e.target.value)}
                                                     data-studio-cast-voice-select
                                                     className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none"
                                                 >
-                                                    <option value="">不绑定样本</option>
-                                                    {profileAudioOptions.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-                                                    {audioAssets.map((a) => <option key={a.id} value={a.id}>{a.title}</option>)}
+                                                    <option value="">{t("studioVoice.unbound")}</option>
+                                                    {(current.voiceAssetId || current.voiceStorageKey || current.voiceUrl)
+                                                        && !profileAudioOptions.some(p => p.id === current.voiceAssetId)
+                                                        && !audioAssets.some(a => a.id === current.voiceAssetId) ? (
+                                                        <option value={current.voiceAssetId || current.voiceStorageKey || current.voiceUrl} disabled>{t("studioVoice.existing")}</option>
+                                                    ) : null}
+                                                    {profileAudioOptions.length ? <optgroup label={t("studioVoice.profiles")}>
+                                                        {profileAudioOptions.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                                                    </optgroup> : null}
+                                                    {audioAssets.length ? <optgroup label={t("studioVoice.audio")}>
+                                                        {audioAssets.map((a) => <option key={a.id} value={a.id}>{a.title}</option>)}
+                                                    </optgroup> : null}
                                                 </select>
-                                                {!audioAssets.length ? <span className="mt-1 block text-[11px] text-muted-foreground">素材库还没有音频资产；可在下方上传，或到「资源库」添加。</span> : null}
-                                                <button type="button" onClick={previewVoice} disabled={!current.voiceStorageKey && !current.voiceUrl}
-                                                    className="mt-1.5 flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-cast-voice-preview>
-                                                    {voicePlaying ? <Volume2 className="size-3" /> : <Play className="size-3" />} {voicePlaying ? "播放中…" : "试听样本"}
-                                                </button>
-                                            </label>
+                                                <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                                                    <button type="button" onClick={previewVoice} disabled={!current.voiceStorageKey && !current.voiceUrl}
+                                                        className="flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-cast-voice-preview>
+                                                        {voicePlaying ? <Volume2 className="size-3" /> : <Play className="size-3" />} {voicePlaying ? "播放中…" : "试听样本"}
+                                                    </button>
+                                                    {dramaId && onVoiceProfilesChange ? (
+                                                        <StudioVoiceLibrary key={current.key} profiles={voiceProfiles} audioAssets={audioAssets}
+                                                            onChange={onVoiceProfilesChange} disabled={saving || voiceBusy || recording}
+                                                            currentSample={current.voiceStorageKey} currentName={current.name} currentDescription={current.voice} />
+                                                    ) : null}
+                                                </div>
+                                            </div>
                                             <div className="flex flex-col gap-1.5" data-studio-cast-voice-actions>
                                                 <div className="flex gap-1.5">
                                                     <button type="button" disabled={saving || voiceBusy || recording} onClick={() => audioFileRef.current?.click()}

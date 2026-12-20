@@ -2,6 +2,31 @@ import { generationGroupsEnUS } from "../generation-groups";
 import { workspaceNavigationEnUS } from "../workspace-navigation";
 
 export default {
+    studioVoice: {
+        sample: "Voice sample",
+        unbound: "No sample",
+        existing: "Current bound sample",
+        profiles: "Saved presets",
+        audio: "Library audio",
+        currentAudio: "Current character sample",
+        saveAs: "Save as preset",
+        manage: "Manage voice presets",
+        saved: "Voice presets saved",
+        saveFailed: "Could not save voice presets. Try again.",
+        presetHint: "Editing or removing a preset does not change voices already assigned to characters.",
+        untitled: "Untitled preset",
+        edit: "Edit",
+        remove: "Remove",
+        removeTitle: "Remove “{{name}}”?",
+        cancel: "Cancel",
+        empty: "No saved presets yet",
+        name: "Preset name",
+        description: "Voice description",
+        pick: "Choose audio",
+        save: "Save preset",
+        add: "Add preset",
+        noAudio: "Upload or record a voice sample before saving a preset.",
+    },
     routeError: {
         title: "This page failed to render",
         hint: "This usually happens after a dev hot update left stale component state. Reload the page with the button below; local drafts and backend data are preserved.",

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Music2, Sparkles, Wand2, Rows3, Gauge, Save, Plus, Trash2, Mic2, Film, Eye, Play, Image as ImageIcon, BookOpen, RotateCcw, Check } from "lucide-react";
+import { Sparkles, Wand2, Rows3, Gauge, Save, Film, Eye, Play, Image as ImageIcon, BookOpen, RotateCcw, Check } from "lucide-react";
 
 import {
     modelOptionLabel,
@@ -1391,29 +1391,6 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" /></Field>
                                         <Field label="结尾悬念"><input value={settings.cliffhanger} onChange={(e) => patch("cliffhanger", e.target.value)} placeholder="本集结尾留什么悬念"
                                             className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" /></Field>
-                                    </Section>
-
-                    <Section marker="voice-library" icon={<Music2 className="size-4" />} title="音色库" desc="影策 voice-profiles：登记音色档案与声音样本 storageKey。这里登记后，在「项目资产 → 角色 → 声音样本」的下拉里即可选中该档案；选中立即真写进对应角色的 character.voice（含 storageKey），随角色开口段发送，不是只存本地的下拉装饰。">
-                                        <p className="text-[10px] leading-relaxed text-muted-foreground">样本需是素材库中真实存在的音频；音色描述会写回该角色的 voice_description。</p>
-                                        <div className="space-y-2">
-                                            {settings.voiceProfiles.map((vp, index) => (
-                                                <div key={vp.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-border bg-background/40 p-2 @xl:flex @max-xl:[&>input]:h-9">
-                                                    <Mic2 className="size-3.5 shrink-0 text-muted-foreground" />
-                                                    <input value={vp.name} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, name: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色名称" className="h-7 min-w-0 @xl:w-32 rounded border border-border bg-background px-2 text-xs outline-none" />
-                                                    <input value={vp.description} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, description: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色描述" className="col-span-full h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none" />
-                                                    <input value={vp.sampleRef} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, sampleRef: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="样本 storageKey" className="col-span-full h-7 min-w-0 @xl:w-40 rounded border border-border bg-background px-2 text-[11px] outline-none" />
-                                                    <button type="button" onClick={() => patch("voiceProfiles", settings.voiceProfiles.filter((_, i) => i !== index))}
-                                                        aria-label="移除音色" className="col-start-3 row-start-1 grid place-items-center text-muted-foreground hover:text-rose-500 @max-xl:size-9"><Trash2 className="size-3.5" /></button>
-                                                </div>
-                                            ))}
-                                            <button type="button" onClick={() => patch("voiceProfiles", [...settings.voiceProfiles, { id: `vp-${Date.now()}`, name: "", description: "", sampleRef: "" }])}
-                                                className="flex items-center gap-1.5 rounded-md border border-dashed border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
-                                                <Plus className="size-3.5" /> 添加音色
-                                            </button>
-                                        </div>
                                     </Section>
 
                     <Section marker="review-policy" icon={<Eye className="size-4" />} title="审阅策略（导演审阅闸门 · reviewPolicy）" desc="production-contract 的 directorReviewPolicySchema：控制导演产物里「共享资产」与「场次」两个审核点是自动通过还是需人工审阅。选择后真写进当前集制作稿 settings.reviewPolicy（set_settings op），不是只读 schema 展示。">

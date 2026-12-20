@@ -2,6 +2,31 @@ import { generationGroupsZhCN } from "../generation-groups";
 import { workspaceNavigationZhCN } from "../workspace-navigation";
 
 export default {
+    studioVoice: {
+        sample: "声音样本",
+        unbound: "不绑定样本",
+        existing: "当前已绑定样本",
+        profiles: "已有音色",
+        audio: "素材库音频",
+        currentAudio: "当前角色的样本",
+        saveAs: "保存为音色",
+        manage: "管理音色",
+        saved: "音色档案已保存",
+        saveFailed: "音色档案未保存，请重试",
+        presetHint: "编辑或移除音色档案，不会改变已绑定角色的声音。",
+        untitled: "未命名音色",
+        edit: "编辑",
+        remove: "移除",
+        removeTitle: "移除「{{name}}」？",
+        cancel: "取消",
+        empty: "还没有可复用的音色",
+        name: "音色名称",
+        description: "音色描述",
+        pick: "选择音频",
+        save: "保存音色",
+        add: "添加音色",
+        noAudio: "先上传或录制声音样本，就可以保存为音色。",
+    },
     routeError: {
         title: "页面渲染出错",
         hint: "常见于开发热更新后组件状态未刷新。点击下方按钮重新加载页面；本机草稿与后台数据不会丢失。",

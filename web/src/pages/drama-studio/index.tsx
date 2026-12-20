@@ -60,7 +60,7 @@ import { Dropdown, Modal, Tooltip, type MenuProps } from "antd";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
-import { loadStudioSettings, type StudioProductionSettings } from "./studio-settings-store";
+import { loadStudioSettings, saveStudioVoiceProfiles, type StudioVoiceProfile, type StudioProductionSettings } from "./studio-settings-store";
 import { skillInstruction } from "./studio-skill-picker";
 import { fetchSkillDetail } from "@/services/api/skill-market";
 import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
@@ -1045,6 +1045,11 @@ function DramaStudioInner() {
     const jianyingMissing = jianyingPreview?.missingSegments ?? 0;
     const jianyingStale = jianyingPreview?.staleSegments ?? 0;
     const [studioSettings, setStudioSettings] = useState<StudioProductionSettings>(() => loadStudioSettings(dramaId));
+    const updateVoiceProfiles = (update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[]) => {
+        if (!dramaId) throw new Error("Missing drama");
+        const voiceProfiles = saveStudioVoiceProfiles(dramaId, update);
+        setStudioSettings(previous => ({ ...previous, voiceProfiles }));
+    };
     const globalVideoModel = useConfigStore((state) => state.config.videoModel);
     const [savingSettings, setSavingSettings] = useState(false);
     const [busy, setBusy] = useState<string | null>(null);
@@ -1269,7 +1274,7 @@ function DramaStudioInner() {
                 // 视频模型等运行选项热更新到 Backend：不必等下一次「开始制作」，
                 // 同时把视频模型写进各分集 H3 Clip，避免段卡「重新生成」仍索引到旧模型。
                 await updateDramaPipelineOptions(dramaId, pipelineOpts.options as Record<string, unknown>);
-                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify(studioSettings));
+                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify({ ...studioSettings, voiceProfiles: loadStudioSettings(dramaId).voiceProfiles }));
                 // 参考图模型真实落点：写进当前集制作稿的 settings.imageModelsByKind。
                 // backend/drama/canvas-inputs.ts:143 生成参考图时按 character/scene/prop 读该字段，真实生效。
                 const imageModelsByKind: Record<string, string> = {};
@@ -3594,6 +3599,7 @@ function DramaStudioInner() {
                             onAutoResume={resumeIfPaused}
                             onChanged={() => void refreshAll()}
                             voiceProfiles={studioSettings.voiceProfiles}
+                            onVoiceProfilesChange={updateVoiceProfiles}
                             onExtractAssets={(episodeId) => (async () => {
                                 // 与后端规划门槛一致：补完选题前不先消耗文本模型。
                                 const topic = currentFolder?.productionPlan?.topic;

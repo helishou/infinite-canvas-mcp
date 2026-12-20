@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- In Project Assets → Characters → Voice sample, bind an audio asset or an existing preset, save the bound sample as a preset, and reload. Editing or removing a preset must not change an existing character binding. The Settings page no longer contains a voice library.
 
 - In the storyboard, cards with archived video dimensions show the resolution without requesting the original video. Older cards probe the video only after the poster loads; if it fails, the same video shows a paused preview.
 - Open the storyboard with a playable Clip and an FFmpeg build without the WebP encoder. Verify the card shows a still image, the Final tab shows frames from their individual shot times, and opening the Clip still plays the original.

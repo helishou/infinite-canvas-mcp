@@ -131,9 +131,8 @@ async function checkTouchSettings(page, theme) {
         assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
         await modal.locator("[data-studio-skill-use]").tap();
         await modal.waitFor({ state: "hidden" });
-        await pane.getByRole("button", { name: "添加音色" }).tap();
-        const voice = pane.getByPlaceholder("音色描述").last();
-        assert.ok((await voice.boundingBox()).width > width / 2, tag + " voice");
+        assert.equal(await pane.locator('[data-studio-settings-section="voice-library"]').count(), 0, tag + " voice library moved out of settings");
+        assert.equal(await pane.getByRole("button", { name: "添加音色", exact: true }).count(), 0);
         await pane.locator("[data-studio-redo-toggle]").tap();
         assert.deepEqual(await checkWidth(), [], tag + " expanded");
         const hook = pane.getByPlaceholder("前3秒如何抓住观众");

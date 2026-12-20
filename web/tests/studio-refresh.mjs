@@ -12,6 +12,7 @@ const server = await createServer({
 });
 const checkProfile = process.argv.includes("--profile");
 const checkInbox = process.argv.includes("--inbox");
+const checkVoice = process.argv.includes("--voice");
 const checkSettings = process.argv.includes("--settings");
 const checkScript = process.argv.includes("--script-perf");
 const checkMedia = process.argv.includes("--media-perf");
@@ -30,14 +31,14 @@ const episodes = Array.from({ length: 24 }, (_, i) => ({
 const errors = [], writes = [], reads = [];
 const production = id => "/drama/episodes/" + id + "/production";
 const actor = id => "Actor-" + id;
-let browser, fail, hold, busy, saved;
+let browser, fail, hold, busy, saved, savedVoice;
 try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout || checkSettings, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels && !checkBatchGeneration) await page.clock.install();
+    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkVoice && !checkInbox && !checkProfile && !checkSegmentModels && !checkBatchGeneration) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -61,10 +62,17 @@ try {
         if (layout && url.pathname.endsWith("/production/versions")) json.versions = [2, 1].map(version => ({
             version, stage: "director", impact: { shots: ["S1"] }, createdAt: "2026-01-01",
         }));
+        if (checkVoice && url.pathname === "/canvas/assets") json.assets = [
+            { id: "library-audio", kind: "audio", title: "素材音频", tags: [], data: { storageKey: "audio:library-sample" } },
+        ];
         if (url.pathname === "/drama/projects/demo/episodes") json.episodes = episodes;
         if (!["GET", "HEAD", "OPTIONS"].includes(request.method()) && !url.pathname.startsWith("/canvas/draft-sessions/")) {
             writes.push(url.pathname);
-            if (url.pathname === production("ep0") + "/ops") saved = request.postDataJSON().ops[0].patch.name + "-confirmed";
+            if (url.pathname === production("ep0") + "/ops") {
+                const patch = request.postDataJSON().ops[0].patch;
+                if (checkVoice) savedVoice = patch;
+                else saved = patch.name + "-confirmed";
+            }
         }
         const ep = /^\/drama\/episodes\/(ep\d+)(\/production)?$/.exec(url.pathname);
         if (ep) {
@@ -72,7 +80,7 @@ try {
             const id = ep[1], name = id === "ep0" && saved || actor(id);
             const source = layout ? layout.productionSource(id) : {
                 asset_plan: [{ id, kind: "character", asset_name: name }],
-                character_registry: [{ id, name, description: "Studio fixture" }], shots: [], segments: [],
+                character_registry: [{ id, name, description: "Studio fixture", ...(checkVoice ? savedVoice : {}) }], shots: [], segments: [],
             };
             if (ep[2]) {
                 if (id === fail) return route.fulfill({ status: 500, json: { error: "unavailable" } });
@@ -83,7 +91,11 @@ try {
         }
         return route.fulfill({ json });
     });
-    if (checkScript) {
+    if (checkVoice) {
+        await checkVoiceLibrary(page, origin);
+        assert.deepEqual(writes, [production("ep0") + "/ops", production("ep0") + "/ops"]);
+        assert.deepEqual(errors, []);
+    } else if (checkScript) {
         const { checkScriptEditing } = await import("./studio-script-perf.mjs");
         await checkScriptEditing(page, origin, theme);
         assert.deepEqual(writes, []);
@@ -238,4 +250,63 @@ async function checkRefresh(page, cast, button) {
     assert.equal(reads.filter(p => p === production("ep0")).length, 1);
     assert.deepEqual(errors, []);
     console.log("passed: seed 0x5a71, switch, late response, retry, view-specific polling and post-edit reload");
+}
+
+
+// Exercise the real role page, with synthetic audio and a pre-existing settings record.
+async function checkVoiceLibrary(page, origin) {
+    const key = "drama-studio:settings:demo";
+    await page.addInitScript(key => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({
+            hook: "保留这个设置",
+            voiceProfiles: [{ id: "vp-old", name: "已有音色一", description: "温和", sampleRef: "audio:old" }],
+        }));
+    }, key);
+    await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
+    const nav = page.getByRole("navigation", { name: "制作台视图" });
+    await nav.getByRole("button", { name: "设置", exact: true }).click();
+    await page.locator("[data-studio-settings]").waitFor();
+    assert.equal(await page.getByRole("button", { name: "添加音色", exact: true }).count(), 0);
+    await nav.getByRole("button", { name: "项目资产", exact: true }).click();
+    const picker = page.locator("[data-studio-cast-voice-select]");
+    await picker.locator('option[value="voiceprofile:vp-old"]').waitFor({ state: "attached" });
+    await picker.selectOption("voiceprofile:vp-old");
+    await page.getByText(/已为.*绑定声音样本/).waitFor();
+    assert.equal(savedVoice.voice.storageKey, "audio:old");
+    assert.equal(savedVoice.voice_description, "温和");
+
+    // The real app shell hydrates the shared audio store; the lightweight fixture calls the same store method.
+    await page.evaluate(async () => {
+        const { hydrateAssets } = await import("/src/stores/use-asset-store.ts");
+        await hydrateAssets();
+    });
+    await picker.locator('option[value="library-audio"]').waitFor({ state: "attached" });
+    await picker.selectOption("library-audio");
+    await page.waitForFunction(() => document.querySelector("[data-studio-cast-voice-select]")?.value === "library-audio");
+    assert.equal(savedVoice.voice.storageKey, "audio:library-sample");
+    await page.getByRole("button", { name: "保存为音色", exact: true }).click();
+    const modal = page.getByRole("dialog", { name: "管理音色" });
+    await modal.getByLabel("音色名称").fill("新音色");
+    await modal.getByRole("button", { name: "保存音色", exact: true }).click();
+    await modal.getByText("新音色", { exact: true }).waitFor();
+    let record = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+    assert.equal(record.hook, "保留这个设置");
+    assert.equal(record.voiceProfiles[1].sampleRef, "audio:library-sample");
+    assert.equal(record.voiceProfiles[0].id, "vp-old");
+
+    await modal.getByText("新音色", { exact: true }).locator("xpath=ancestor::li").getByRole("button", { name: "编辑" }).click();
+    await modal.getByLabel("音色名称").fill("改名音色");
+    await modal.getByRole("button", { name: "保存音色", exact: true }).click();
+    await modal.getByText("改名音色", { exact: true }).waitFor();
+    await page.reload();
+    await nav.getByRole("button", { name: "项目资产", exact: true }).click();
+    await picker.getByText("改名音色", { exact: true }).waitFor({ state: "attached" });
+    await page.getByRole("button", { name: "管理音色", exact: true }).click();
+    await modal.getByText("改名音色", { exact: true }).locator("xpath=ancestor::li").getByRole("button", { name: "移除" }).click();
+    await page.locator(".ant-modal-confirm").filter({ hasText: "移除「改名音色」？" }).getByRole("button", { name: /移\s*除/ }).click();
+    await modal.getByText("改名音色", { exact: true }).waitFor({ state: "hidden" });
+    record = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+    assert.deepEqual(record.voiceProfiles.map(p => p.id), ["vp-old"]);
+    assert.equal(savedVoice.voice.storageKey, "audio:library-sample");
+    console.log(theme, "role voice: existing preset, library audio, save, edit, reload, remove without rebinding");
 }

@@ -58,6 +58,8 @@ jobs:
           node tests/studio-dialogue-playback.mjs
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
+          node tests/studio-refresh.mjs --voice
+          node tests/studio-refresh.mjs --voice --dark
           node tests/studio-refresh.mjs --script-perf
           node tests/canvas-minimap-performance.mjs
           CANVAS_TEST_VITE_CACHE="$RUNNER_TEMP/canvas-workbench-back-vite" node tests/workbench-back.mjs

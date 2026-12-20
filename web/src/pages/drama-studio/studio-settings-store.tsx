@@ -72,6 +72,8 @@ export function resolutionTierMatches(registered: string, tier: string) {
     return shortSide !== null && shortSide === dramaVideoResolutionShortSide(tier);
 }
 
+export type StudioVoiceProfile = { id: string; name: string; description: string; sampleRef: string };
+
 export type StudioProductionSettings = {
     // 文字步骤模型（#29）
     assetExtractModel: string;
@@ -105,7 +107,7 @@ export type StudioProductionSettings = {
     hook: string;
     cliffhanger: string;
     // 音色库（#43）
-    voiceProfiles: Array<{ id: string; name: string; description: string; sampleRef: string }>;
+    voiceProfiles: StudioVoiceProfile[];
     // 审阅方式（影策 reviewMode：sample|every|auto）：启动流水线时真实下发服务端闸门
     reviewMode: "sample" | "every" | "auto";
     // 导演审阅策略（production-contract directorReviewPolicySchema）：与 reviewMode 两套独立闸门，
@@ -334,6 +336,20 @@ export function loadStudioSettings(dramaId: string | null): StudioProductionSett
 /** 写入某剧目的制作设置（设置页「保存设置」与新建页「创建」共用同一落点）。 */
 export function saveStudioSettings(dramaId: string, settings: StudioProductionSettings) {
     localStorage.setItem(studioSettingsStorageKey(dramaId), JSON.stringify(settings));
+}
+
+/** Update only the library, leaving saved settings and unrelated drafts alone. */
+export function saveStudioVoiceProfiles(
+    dramaId: string,
+    update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[],
+): StudioVoiceProfile[] {
+    const key = studioSettingsStorageKey(dramaId);
+    const raw = localStorage.getItem(key);
+    const saved = raw ? JSON.parse(raw) as Partial<StudioProductionSettings> : {};
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid studio settings");
+    const profiles = update(Array.isArray(saved.voiceProfiles) ? saved.voiceProfiles : []);
+    localStorage.setItem(key, JSON.stringify({ ...saved, voiceProfiles: profiles }));
+    return profiles;
 }
 
 /** 一组并列选项按钮（分段控件），用于智能/固定、对白密度、转场等分段选项。 */
