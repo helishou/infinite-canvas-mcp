@@ -460,7 +460,14 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         }
         if (!structureChanged && !changedShots.size && !unboundOnlyEdit) return { sourceSaved: true };
         let operation;
-        if (structureChanged || unboundOnlyEdit) {
+        if (unboundOnlyEdit) {
+            const keptIds = new Set((JSON.parse(next.unbound) as string[][]).map(([id]) => id));
+            const removedStoryboardBindingIds = (JSON.parse(baseline.unbound) as string[][])
+                .map(([id]) => id).filter(id => id && !keptIds.has(id));
+            if (!removedStoryboardBindingIds.length) throw conflict();
+            operation = { type: "replace_director_clip_storyboard" as const, segmentId: projection.targetId,
+                patch: true, shots: [], removedStoryboardBindingIds };
+        } else if (structureChanged) {
             operation = buildDirectorClipStoryboardOperation(director, projection.targetId, { ...input, segment: edited }, current, projectId);
         } else {
             // Patch only the targeted Shot IDs. Other slots may have been

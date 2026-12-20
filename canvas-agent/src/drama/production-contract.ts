@@ -925,7 +925,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("repartition_director_clips"), shotIds: z.array(id).min(1), segments: z.array(z.record(z.unknown())).min(1) }).strict(),
     z.object({ type: z.literal("reverse_sync_director_prompt"), segmentId: id, artifactId: id, sourceHash: hash, basePromptHash: hash, prompt: z.string(), canvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("edit_director_continuity"), changes: z.array(z.object({ collection: z.enum(["facts", "timelines", "initial", "events", "requirements", "coverage"]), action: z.enum(["upsert", "delete"]), id, value: z.record(z.unknown()).optional() }).strict()).min(1) }).strict(),
-    z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional(), canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
+    z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional(), canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
     z.object({ type: z.literal("request_director_clip_refresh"), segmentId: id }).strict(),
     z.object({ type: z.literal("request_director_shot_refresh"), shotIds: z.array(id).min(1).refine(values => new Set(values).size === values.length, "Shot ID 不能重复") }).strict(),
     /**
@@ -995,6 +995,11 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
 ]);
 
 function validateProductionOperationInput(operation: z.infer<typeof productionOperationSchema>, context: z.RefinementCtx) {
+    if (operation.type === "replace_director_clip_storyboard" && operation.shots.length === 0
+        && !(operation.patch && operation.canvasEdit && operation.removedStoryboardBindingIds?.length
+            && !operation.segment && !operation.shotInputs && !operation.keyframeBindings)) context.addIssue({
+        code: z.ZodIssueCode.custom, path: ["shots"], message: "空镜头列表仅用于通过画布版本校验的段级关键帧解除关联",
+    });
     if (operation.type === "set_segment_subject_look" && (Boolean(operation.storageKey) === Boolean(operation.shotLooks)
         || operation.shotLooks && operation.fromStorageKey)) context.addIssue({
         code: z.ZodIssueCode.custom, message: "使用 storageKey 或逐镜 shotLooks，不可混用",

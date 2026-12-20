@@ -13,6 +13,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
+import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
 import { applySegmentReferenceOverrides } from "./clip-inputs.js";
 import { sourceDirectSegment } from "./clip-inputs.js";
 import { compilationScopeInput } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -330,6 +331,46 @@ async function boundClip(t: test.TestContext, prompt: string, director = seededD
     });
     return { service, db, revision, project, clip, address, prepare, request };
 }
+
+test("detaching an unbound Clip first frame only removes its binding and regenerates the automatic legend", async t => {
+    const f = await boundClip(t, "Original.");
+    const anchor = { ...slot("first", "image", "keyframe"), usage: "first_frame" };
+    const retained = [slot("a"), slot("b")];
+    const refs = { referenceBindings: [retained[0], anchor, retained[1]], referenceOrder: ["a", "first", "b"] };
+    const set = (operationId: string, patch: Record<string, unknown>) => {
+        const addr = f.address();
+        f.db.applyCanvasProjectOperations(addr.projectId, addr.expectedCanvasRevision, [
+            { type: "update_h3_segment", nodeId: addr.nodeId, segmentId: addr.segmentId, patch },
+        ], { operationId, runtimeWrite: true });
+    };
+    const remove = async (operationId: string, id: string) => f.service.edit("episode", {
+        operationId, expectedRevision: f.revision(), ops: [{ type: "replace_director_clip_storyboard",
+            segmentId: "seg-1", canvasEdit: f.address(), patch: true, shots: [], removedStoryboardBindingIds: [id] }],
+    });
+    const body = "Keep the composition.";
+    const candidate = { ...f.clip(), ...refs, prompt: "" };
+    const oldSlots = compileReferenceSubmission(f.project(), candidate).references;
+    const ordinal = oldSlots.find(ref => ref.id === anchor.id)!.ordinal;
+    set("cited-anchor", { ...refs, prompt: `Match <Picture ${ordinal}> exactly.` });
+    const cited = structuredClone(f.clip());
+    await assert.rejects(() => remove("reject-cited-frame", anchor.id), /CLIP_PICTURE_CONFLICT/);
+    assert.deepEqual(f.clip(), cited);
+    set("implicit-anchor", { prompt: ensurePictureTagsForBindings(body, oldSlots) });
+    const sourceBefore = structuredClone(f.service.get("episode").draft.director!.source);
+    const canvasBefore = structuredClone(f.clip());
+    await assert.rejects(() => remove("reject-non-frame", "a"), /CLIP_FRAME_REMOVE_CONFLICT/);
+    await remove("remove-first-frame", anchor.id);
+    const clip = f.clip();
+    assert.deepEqual(clip.referenceBindings, retained);
+    assert.deepEqual(clip.referenceOrder, ["a", "b"]);
+    assert.deepEqual(clip.storyboardShots, canvasBefore.storyboardShots);
+    assert.deepEqual(f.service.get("episode").draft.director!.source, sourceBefore);
+    assert.deepEqual(clip.results, canvasBefore.results);
+    assert.equal(clip.inputOutdated, true);
+    const remaining = compileReferenceSubmission(f.project(), clip).references;
+    assert.deepEqual(remaining.map(ref => ref.id), ["a", "b"]);
+    assert.equal(clip.prompt, ensurePictureTagsForBindings(body, remaining));
+});
 
 test("HTTP: removing a storyboard thumbnail keeps other reference IDs and never writes projected Clip state", async t => {
     const assetId = "SHARED_production-shared-assets-dramaf_key_library-AST-CHAR-MULI";

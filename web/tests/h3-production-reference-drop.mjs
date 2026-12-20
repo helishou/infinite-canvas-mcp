@@ -21,6 +21,7 @@ const { directorHash } = await import("../../backend/src/drama/director.ts");
 const { registerDramaProductionRoutes } = await import("../../backend/src/server/drama-production-routes.ts");
 const { registerCanvasProjectHttpRoutes } = await import("../../backend/src/server/canvas-project-http-routes.ts");
 const { createLogger } = await import("../../backend/src/logger.ts");
+const { ensurePictureTagsForBindings } = await import("../../backend/src/drama/production-edit/prompt.ts");
 const { compileReferenceSubmission } = await import("@basketikun/canvas-agent/reference-contract");
 const db = new BackendDatabase(path.join(directory, "fixture.sqlite"));
 const stores = createStores(db), events = new BackendEventBus();
@@ -118,15 +119,15 @@ try {
             const errors = [];
             await page.exposeFunction("recordH3EditError", message => errors.push(message));
             await page.evaluate(() => window.addEventListener("minimax-h3:production-edit-error", e => window.recordH3EditError(e.detail?.message)));
-            const waitForWrite = async (count, source = "production:clip-references") => {
+            const waitForWrite = async (count, source = "production:clip-references", destination = right) => {
                 for (let i = 0; i < 70 && writes.length < count; i++) await new Promise(resolve => setTimeout(resolve, 100));
                 assert.deepEqual(errors, [], "reference drag reported an error");
-                assert.equal(writes.length, count, "reference drag must submit exactly one owner write");
+                assert.equal(writes.length, count, "expected one owner write; notices: " + (await page.locator(".ant-message-notice").allTextContents()).join("; "));
                 assert.equal(writes.at(-1).status, 200, JSON.stringify(writes.at(-1)?.body));
                 const notice = canvasNotices.findLast(commit => commit.source.clientId === source);
                 assert.equal(notice.projectId, canvasId);
                 assert.equal(notice.revision, project().revision);
-                assert.ok(notice.operations.length > 0 && notice.operations.every(op => op.nodeId === right.nodeId && op.segmentId === right.segmentId));
+                assert.ok(notice.operations.length > 0 && notice.operations.every(op => op.nodeId === destination.nodeId && op.segmentId === destination.segmentId));
                 const sourceNotice = sourceNotices.at(-1);
                 assert.equal(sourceNotice.entityId, productionOwner);
                 assert.equal(sourceNotice.payload.revision, writes.at(-1).body.production.revision);
@@ -234,7 +235,12 @@ try {
             await fresh.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]').locator(".minimax-ref-clip.has-ref").nth(3).waitFor();
             assert.equal(writes.length, start + 5, "reload must not write references again");
             const freshGrid = fresh.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
-            await freshGrid.locator(".minimax-ref-clip.has-ref").nth(3).dblclick();
+            const fourthRef = freshGrid.locator(".minimax-ref-clip.has-ref").nth(3);
+            if (await fourthRef.evaluate(el => {
+                const rect = el.getBoundingClientRect(), surface = el.closest("[data-canvas-project-id]").getBoundingClientRect();
+                return rect.right > surface.right || rect.bottom > surface.bottom;
+            })) await dock.getByRole("button", { name: /总览全部节点|Fit all nodes/ }).click();
+            await fourthRef.dblclick();
             const editor = page.getByRole("dialog", { name: "参考素材职责" });
             const remove = editor.getByRole("button", { name: "去除素材" });
             const beforeRemoval = structuredClone(editorial(row(right)));
@@ -264,8 +270,11 @@ try {
             assert.deepEqual(editorial(row(left)), sourceClipBefore);
             // A Clip-level keyframe can be part of the actual prompt submission without owning any Shot.
             // It should be visible on the upper track, without creating or filling a Shot or renumbering references.
-            const clipFrame = ref("extra", "keyframe");
+            const clipFrame = { ...ref("extra", "keyframe"), usage: "first_frame" };
             const anchorInput = { referenceBindings: [a, clipFrame], referenceOrder: [a.id, clipFrame.id] };
+            const authored = "同轴接续，保留原镜头。";
+            anchorInput.prompt = ensurePictureTagsForBindings(authored,
+                compileReferenceSubmission(project(), { ...row(left), ...anchorInput, prompt: "" }).references);
             db.applyCanvasProjectOperations(canvasId, undefined, [
                 { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: anchorInput },
             ], { operationId: "clip-frame-" + theme, runtimeWrite: true, source: { kind: "system" } });
@@ -277,7 +286,7 @@ try {
             const header = anchorNode.locator('.minimax-storyboard-controls[data-segment-id="' + left.segmentId + '"]');
             const badge = header.locator('button.minimax-clip-frame-anchor[data-reference-binding-id="' + clipFrame.id + '"]');
             await badge.waitFor();
-            assert.match(await badge.innerText(), /Clip 关键帧.*未绑定分镜/);
+            assert.match(await badge.innerText(), /Clip 首帧.*未绑定分镜/);
             const slotLane = anchorNode.locator('.minimax-storyboard-lane[data-segment-id="' + left.segmentId + '"]');
             assert.equal(await slotLane.locator('.minimax-storyboard-card.is-empty').count(), beforeInspect.storyboardShots.length);
             await badge.click();
@@ -285,6 +294,31 @@ try {
             assert.equal(writes.length, start + 7, "opening a Clip keyframe from the track is read-only");
             assert.deepEqual(editorial(row(left)), beforeInspect);
             assert.deepEqual(compileReferenceSubmission(project(), row(left)).references.map(({ id, ordinal }) => [id, ordinal]), referencesBeforeInspect);
+            const sourceBeforeDetach = structuredClone(service.get(productionOwner).draft.director.source.shots);
+            if (theme === "dark") {
+                await remove.click();
+                await editor.waitFor({ state: "hidden" });
+            } else {
+                await page.keyboard.press("Escape");
+                await editor.waitFor({ state: "hidden" });
+                const grid = anchorNode.locator('.minimax-ref-grid[data-segment-id="' + left.segmentId + '"]');
+                await grid.locator(".minimax-ref-clip.has-ref").filter({ hasText: "extra" }).getByTitle("移除参考").click();
+            }
+            await waitForWrite(start + 8, "production:clip-storyboard", left);
+            const [detach] = writes.at(-1).request.ops;
+            assert.deepEqual(detach.removedStoryboardBindingIds, [clipFrame.id]);
+            assert.deepEqual(detach.shots, []);
+            assert.deepEqual(service.get(productionOwner).draft.director.source.shots, sourceBeforeDetach);
+            assert.deepEqual(row(left).storyboardShots, beforeInspect.storyboardShots);
+            assert.deepEqual(row(left).referenceOrder, [a.id]);
+            const remaining = compileReferenceSubmission(project(), row(left)).references;
+            assert.deepEqual(remaining.map(({ id }) => id), [a.id]);
+            assert.equal(row(left).prompt, ensurePictureTagsForBindings(authored, remaining));
+            assert.ok(stores.media.meta(clipFrame.storageKey), "detach does not delete shared media");
+            await reopen();
+            await anchorNode.click({ position: { x: 35, y: 15 } });
+            assert.equal(await badge.count(), 0);
+            assert.equal(await anchorNode.locator('.minimax-ref-grid[data-segment-id="' + left.segmentId + '"] .minimax-ref-clip.has-ref').count(), 1);
             console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
         }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {

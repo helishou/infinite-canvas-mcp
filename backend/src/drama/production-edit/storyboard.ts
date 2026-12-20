@@ -11,6 +11,8 @@ import { projectDirector } from "../director.js";
 import { formalStoryboardTrack, remapEditedClipPictureTags } from "../clip-inputs.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
+import { ensurePictureTagsForBindings } from "./prompt.js";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 
 export function archiveScene(
     draft: EpisodeProductionData,
@@ -72,12 +74,66 @@ export function canvasForClipEdit(draft: EpisodeProductionData, targetId: string
     return { project, existing, group };
 }
 
+/** Remove optional Clip anchors without rebuilding or modifying formal Shots. */
+function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director_clip_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId" | "canvasCommits">) {
+    if (!op.patch || !op.canvasEdit || !op.removedStoryboardBindingIds?.length || op.segment || op.shotInputs || op.keyframeBindings) {
+        throw new Error("CLIP_FRAME_REMOVE_INVALID: 缺少有效的 Clip 关键帧解除关联操作");
+    }
+    const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
+    const ids = new Set(op.removedStoryboardBindingIds);
+    const before = clipRows(existing.referenceBindings);
+    const formalTrack = formalStoryboardTrack(draft, group, existing,
+        Array.isArray(project.referenceCatalog) ? project.referenceCatalog : []);
+    const used = new Set([...clipRows(existing.storyboardShots), ...(formalTrack?.storyboardShots || [])]
+        .map(slot => String(slot.referenceBindingId || "")));
+    const detached = new Set<string>();
+    const referenceBindings = before.filter(ref => {
+        const id = String(ref.id || "");
+        if (!ids.has(id) || used.has(id) || !["storyboard", "keyframe"].includes(ref.role)
+            || (ref.mediaType || "image") !== "image") return true;
+        detached.add(id);
+        return false;
+    });
+    if (detached.size !== ids.size) {
+        throw new Error("CLIP_FRAME_REMOVE_CONFLICT: 图片不存在或已关联镜头，请刷新后在对应镜头解除分镜图");
+    }
+    const patch: Record<string, unknown> = { referenceBindings };
+    if (Array.isArray(existing.referenceOrder)) patch.referenceOrder = existing.referenceOrder.filter((id: string) => !ids.has(id));
+    if (typeof existing.prompt === "string") {
+        let authored = existing.prompt;
+        let rebuildLegend = false;
+        // Only strip the exact generated header. Never delete authored references
+        // or let an old ordinal silently point at a different image.
+        const newline = authored.indexOf("\n");
+        if (authored.startsWith("参考图对应：") && newline >= 0) {
+            const body = authored.slice(newline + 1);
+            const currentSlots = compileReferenceSubmission(project, { ...existing, prompt: "" }).references;
+            if (ensurePictureTagsForBindings(body, currentSlots) === authored) {
+                authored = body;
+                rebuildLegend = true;
+            }
+        }
+        const next = { ...existing, ...patch };
+        const prompt = remapEditedClipPictureTags(project, { ...existing, prompt: authored }, next);
+        patch.prompt = rebuildLegend ? ensurePictureTagsForBindings(prompt,
+            compileReferenceSubmission(project, { ...next, prompt: "" }).references) : prompt;
+    }
+    if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
+    ctx.db.applyCanvasProjectOperations(op.canvasEdit.projectId, op.canvasEdit.expectedCanvasRevision,
+        [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch }], {
+            operationId: `${crypto.randomUUID()}:clip-frame-detach`, runtimeWrite: true, withinTransaction: true,
+            deferredCommits: ctx.canvasCommits, source: { kind: "system", clientId: "production:clip-storyboard", label: "解除 Clip 关键帧关联" },
+        });
+}
+
 export function writeClipStoryboard(
     draft: EpisodeProductionData,
     op: Op<"replace_director_clip_storyboard">,
     ctx: Pick<EditContext, "db" | "mediaHash" | "owner" | "canvasId" | "canvasCommits">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (!op.shots.length) return detachClipFrames(draft, op, ctx);
     if (op.canvasEdit) canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
     replaceDirectorClipStoryboard(draft.director, op);
     for (const binding of op.keyframeBindings || []) {
