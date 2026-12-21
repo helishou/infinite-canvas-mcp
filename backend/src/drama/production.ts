@@ -5299,6 +5299,34 @@ export class EpisodeProductionService {
                 }
             }
         }
+        // A successful log produced by the exact physical Clip is also a durable
+        // ownership record. Older runs can lack a production binding altogether;
+        // a submitted native binding can also outlive its completed render.
+        // Never use this fallback to override a binding for a different owner/target.
+        if (op.targetKind === "segment" && (!binding || binding.status === "submitted")) {
+            const group = draft.clipGroups.find(group => group.id === op.targetId);
+            const meta = record(node.metadata);
+            const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(clip => clip.id === log.segmentId) : [];
+            const saved = record(record(log.params).submission);
+            const frozenTargets = [record(saved.shotSnapshot).targetId, record(saved.numbering).segmentId]
+                .filter(target => target != null);
+            const taskBinding = record(record(task.params).canvasBinding);
+            const exactTaskBinding = taskBinding.projectId === canvasId && taskBinding.nodeId === op.nodeId
+                && taskBinding.segmentId === log.segmentId && taskBinding.generationLogId === log.id;
+            const targets = binding ? clipRows(JSON.parse(String(binding.targets_json || "[]"))) : [];
+            const consistentBinding = !binding || (binding.project_id === canvasId && binding.node_id === op.nodeId
+                && binding.target_kind === "segment"
+                && targets.some(target => target.targetId === op.targetId && target.segmentId === log.segmentId));
+            if (consistentBinding && group?.nodeId === op.nodeId && group.segmentId && group.segmentId === log.segmentId
+                && clips.length === 1 && meta.productionOwnerKind === this.ownerKind && meta.productionOwnerId === episodeId
+                && record(clips[0].productionClipProjection).targetId === op.targetId
+                && frozenTargets.every(target => target === op.targetId)
+                && (binding || (task.kind === "canvas-video" && exactTaskBinding && frozenTargets.length > 0))) {
+                binding = { version: 0, source_hash: String(saved.shotSnapshotSourceHash || saved.sourceHash || ""),
+                    ...binding, project_id: canvasId, node_id: op.nodeId, target_kind: "segment", target_id: op.targetId,
+                    status: "bound", targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]) };
+            }
+        }
         if (!binding || binding.project_id !== canvasId || binding.node_id !== op.nodeId || binding.target_kind !== op.targetKind || binding.status === "submitted") throw new Error("历史任务不属于当前正式制作对象，或尚未完成结果绑定");
         const outputs = [...task.outputs, ...(Array.isArray(record(task.result).media) ? record(task.result).media as Record<string, any>[] : [])];
         const output = outputs.find(output => output.storageKey === op.storageKey);

@@ -1156,7 +1156,8 @@ test("H3 batch history requires the exact frozen owner, Clip and successful chil
             output: { storageKey: variant === "wrong-output" ? "video:wrong" : op.storageKey },
         });
         f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id=?").run(JSON.stringify({ parentTaskId: parent.id }), childId);
-        const request = { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, ops: [op] };
+        const request = { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision,
+            ops: [{ ...op, canvasRevision: Number(f.db.getCanvasProject(f.projectId)!.revision) }] };
         if (variant !== "valid" && variant !== "completed") {
             await assert.rejects(async () => await f.episode.edit("ep", request), /历史任务不属于/);
             continue;
@@ -1177,6 +1178,45 @@ test("batch history rejects wrong owner, task, target, node, Clip and kind witho
     }
     f.db.db.prepare("UPDATE episode_production_batches SET episode_id='ep2', submitted_json=? WHERE run_id='history-batch'").run(JSON.stringify([f.entry]));
     await assert.rejects(async () => await f.episode.edit("ep", { operationId: "wrong-batch-owner", expectedRevision: before.revision, ops: [f.op] }), /历史任务不属于/);
+});
+
+test("history selection restores exact dispatcher takes without a production binding, and completed native takes with a lingering submitted binding", async t => {
+    const f = await historyFixture(t);
+    const before = f.episode.get("ep"), group = before.draft.clipGroups[1];
+    const a = f.result("segment", "seg2", "video:history-a", "legacy-dispatch");
+    const b = f.result("segment", "seg2", "video:history-b", "lagging-native");
+    const prompt = "The archived authored H3 prompt.";
+    const snapshot = { version: 1, targetId: "seg2", fpsNum: 24, fpsDen: 1, shots: [
+        { id: "s2", frames: 144, content: { title: "Take A", visual: "Original arrangement", camera: "pan" } },
+    ] };
+    const taskBinding = { projectId: f.projectId, nodeId: a.nodeId, segmentId: group.segmentId, generationLogId: a.generationLogId };
+    f.db.db.prepare("UPDATE tasks SET kind='canvas-video', params_json=? WHERE id='legacy-dispatch'").run(JSON.stringify({ canvasBinding: taskBinding }));
+    f.db.db.prepare("DELETE FROM production_task_bindings WHERE task_id='legacy-dispatch'").run();
+    f.db.db.prepare("UPDATE production_task_bindings SET status='submitted' WHERE task_id='lagging-native'").run();
+    const setSubmission = (snap: object, numbering: string) => f.db.updateGenerationLog(a.generationLogId, { params: { submission: {
+        authoredPrompt: prompt, shotSnapshot: snap, numbering: { segmentId: numbering },
+    } } });
+    const select = (op: typeof a) => f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision,
+        ops: [{ ...op, canvasRevision: Number(f.db.getCanvasProject(f.projectId)!.revision) }] });
+    setSubmission(snapshot, "seg1");
+    await assert.rejects(async () => await select(a), /历史任务不属于/);
+    setSubmission(snapshot, "seg2");
+    f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id='legacy-dispatch'").run(JSON.stringify({
+        canvasBinding: { ...taskBinding, generationLogId: b.generationLogId },
+    }));
+    await assert.rejects(async () => await select(a), /历史任务不属于/);
+    f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id='legacy-dispatch'").run(JSON.stringify({ canvasBinding: taskBinding }));
+    assert.equal((await select(b)).draft.clipGroups[1].selectedResult?.generationLogId, b.generationLogId);
+    const selected = await select(a);
+    const physical = (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === a.nodeId).metadata.segments
+        .find((item: any) => item.id === group.segmentId);
+    assert.equal(physical.resultStorageKey, a.storageKey);
+    assert.equal(physical.prompt, prompt);
+    const shot = (selected.draft.director!.source.shots as any[]).find(item => item.id === "s2");
+    assert.equal(shot.visual, "Original arrangement");
+    assert.equal(shot.camera, "pan");
+    assert.equal(shot.duration_frames, 144);
+    assert.equal(f.db.db.prepare("SELECT status FROM production_task_bindings WHERE task_id='lagging-native'").get()?.status, "submitted");
 });
 
 test("batch history resolves a shared parent by exact Clip and rolls back a mixed-operation failure", async t => {
