@@ -30,6 +30,7 @@ import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
+import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { matchingSubmissionPlan, studioClipReferences } from "./studio-clip-references";
@@ -2815,7 +2816,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
     const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
     const activeVersionRead = versionRead?.owner === versionOwner ? versionRead : undefined;
-    const segmentVersions = activeVersionRead?.rows ?? [];
+    const segmentVersions = listPlayableSegmentVersions(activeVersionRead?.rows ?? []);
     const versionsError = activeVersionRead?.error ?? "";
     const versionsLoading = Boolean(editingSegmentId && !activeVersionRead);
     useEffect(() => {
@@ -5300,9 +5301,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                     // 影策 take-list.tsx:83-84、114：预览态徽标只标真正被预览的那条。
                                                     // 本地真值=previewVersion（独立预览弹窗正展示的版本），不切换当前版本，徽标如实表示「此版本正在预览」，不伪造行内切换。
                                                     const previewing = previewVersion?.id === v.id;
-                                                    // 影策 take-list 单行元信息：当前/失败/取消才在第二行补一句，success 不占第二行。
                                                     // 只在画布 Clip results[] 里留存的版本没有生成日志，如实标「画布留存」。
-                                                    const metaNote = [v.canvasKept ? "画布留存" : "", v.current ? "当前" : "", v.status && v.status !== "success" ? (v.status === "failed" ? "失败" : v.status === "cancelled" ? "已取消" : "未完成") : "", v.error ? "有错误" : ""].filter(Boolean).join(" · ");
+                                                    const metaNote = [v.canvasKept ? "画布留存" : "", v.current ? "当前" : ""].filter(Boolean).join(" · ");
                                                     return (
                                                         <div
                                                             key={v.id}
@@ -5361,7 +5361,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                 })}
                                             </div>
                                         ) : (
-                                            <p className="py-2 text-[11px] text-muted-foreground">本段还没有生成记录</p>
+                                            <p className="py-2 text-[11px] text-muted-foreground">本段暂无可预览的视频版本</p>
                                         )}
                                         {/* 影策 take-list.tsx:132：超出上限的版本用计数文案提示，不再全塞进滚动区。 */}
                                         {segmentVersions.length > SEGMENT_VERSION_LIMIT ? (
