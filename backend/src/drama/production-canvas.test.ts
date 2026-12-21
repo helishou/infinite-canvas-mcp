@@ -1102,13 +1102,30 @@ test("batch history selects exact successful child media without a native bindin
     }
 });
 
-test("cancelled H3 batch history requires the exact frozen owner, Clip and successful child", async t => {
+test("formal video history accepts bare target IDs in both batch and versioned run receipts", async t => {
+    for (const storage of ["batch", "run"]) {
+        const f = await batchHistoryFixture(t, "segment"), before = f.episode.get("ep");
+        const submitted = JSON.stringify([{ ...f.entry, id: f.op.targetId }]);
+        if (storage === "batch") {
+            f.db.db.prepare("UPDATE episode_production_batches SET submitted_json=? WHERE run_id='history-batch'").run(submitted);
+        } else {
+            f.db.db.prepare("DELETE FROM episode_production_batches WHERE run_id='history-batch'").run();
+            f.db.db.prepare(`INSERT OR REPLACE INTO episode_production_runs
+                (episode_id,version,status,plan_json,submitted_json,updated_at) VALUES ('ep',?,'succeeded','{}',?,?)`)
+                .run(before.publishedVersion, submitted, before.updatedAt);
+        }
+        const selected = await f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: before.revision, ops: [f.op] });
+        assert.equal(selected.draft.clipGroups[1].selectedResult?.generationLogId, f.op.generationLogId);
+        assert.equal(selected.draft.clipGroups[1].selectedResult?.sourceHash, before.draft.director!.sourceHash);
+    }
+});
+
+test("H3 batch history requires the exact frozen owner, Clip and successful child", async t => {
     const f = await historyFixture(t);
     const op = f.result("segment", "seg2", "video:orphan");
     const childId = "history:seg2", segmentId = f.db.getTask(childId)!.segmentId!;
-    const before = f.episode.get("ep");
     f.db.db.prepare("DELETE FROM production_task_bindings WHERE task_id=?").run(childId);
-    for (const variant of ["owner", "clip", "child", "valid"]) {
+    for (const variant of ["owner", "clip", "child", "wrong-output", "wrong-event-child", "valid", "completed"]) {
         const parent = f.db.createTask("parent-" + variant, "canvas-h3-run", {
             projectId: f.projectId, runPlan: { version: 1,
                 plans: [{ nodeId: op.nodeId, segmentId, numbering: { segmentId: op.targetId } }],
@@ -1119,10 +1136,15 @@ test("cancelled H3 batch history requires the exact frozen owner, Clip and succe
                 } }] },
             },
         }, {});
-        f.db.updateTask(parent.id, { status: "cancelled", result: { currentChildTaskId: variant === "child" ? "other" : childId } });
+        const hasReceipt = variant === "completed" || variant.startsWith("wrong-");
+        f.db.updateTask(parent.id, { status: hasReceipt ? "succeeded" : "cancelled", result: { currentChildTaskId: variant === "valid" || variant === "owner" || variant === "clip" ? childId : "other" } });
+        if (hasReceipt) f.db.addTaskEvent(parent.id, "clip_completed", {
+            nodeId: op.nodeId, segmentId, childTaskId: variant === "wrong-event-child" ? "other" : childId,
+            output: { storageKey: variant === "wrong-output" ? "video:wrong" : op.storageKey },
+        });
         f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id=?").run(JSON.stringify({ parentTaskId: parent.id }), childId);
-        const request = { operationId: crypto.randomUUID(), expectedRevision: before.revision, ops: [op] };
-        if (variant !== "valid") {
+        const request = { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, ops: [op] };
+        if (variant !== "valid" && variant !== "completed") {
             await assert.rejects(async () => await f.episode.edit("ep", request), /历史任务不属于/);
             continue;
         }

@@ -5224,25 +5224,40 @@ export class EpisodeProductionService {
             // Production batches persist their exact task/target mapping in submitted_json,
             // independently of native node controls' production_task_bindings.
             const targetId = `${op.targetKind === "keyframe" ? "frame" : op.targetKind}:${op.targetId}`;
-            const receipt = this.prepare(`SELECT b.version,
-                COALESCE(json_extract(b.execution_snapshot_json, '$.sourceHash'), json_extract(v.snapshot_json, '$.director.sourceHash')) AS source_hash
-                FROM episode_production_batches b
+            // Earlier runners wrote bare target IDs, including in versioned runs.
+            const receipt = this.prepare(`WITH run_receipts AS (
+                SELECT b.episode_id, b.version, b.submitted_json, b.created_at AS recorded_at,
+                    json_extract(b.execution_snapshot_json, '$.sourceHash') AS frozen_hash
+                FROM episode_production_batches b WHERE b.episode_id=?
+                UNION ALL
+                SELECT r.episode_id, r.version, r.submitted_json, r.updated_at, NULL
+                FROM episode_production_runs r WHERE r.episode_id=?
+            ), owned_receipts AS (
+                SELECT b.version, b.recorded_at,
+                    COALESCE(NULLIF(b.frozen_hash, ''), json_extract(v.snapshot_json, '$.director.sourceHash')) AS source_hash
+                FROM run_receipts b
                 LEFT JOIN episode_production_versions v ON v.episode_id=b.episode_id AND v.version=b.version,
                 json_each(b.submitted_json) submitted
-                WHERE b.episode_id=? AND json_extract(submitted.value, '$.taskId')=?
-                AND json_extract(submitted.value, '$.id')=? AND json_extract(submitted.value, '$.kind')=?
+                WHERE json_extract(submitted.value, '$.taskId')=?
+                AND json_extract(submitted.value, '$.id') IN (?,?) AND json_extract(submitted.value, '$.kind')=?
                 AND json_extract(submitted.value, '$.projectId')=? AND json_extract(submitted.value, '$.nodeId')=?
                 AND json_extract(submitted.value, '$.segmentId') IS ?
-                ORDER BY b.created_at DESC LIMIT 1`).get(episodeId, taskId, targetId, op.targetKind === "segment" ? "h3" : "image", canvasId!, op.nodeId, log.segmentId || null);
+            )
+            SELECT version, source_hash FROM owned_receipts WHERE source_hash <> ''
+            ORDER BY recorded_at DESC LIMIT 1`).get(episodeId, episodeId, taskId, targetId, op.targetId,
+                op.targetKind === "segment" ? "h3" : "image", canvasId!, op.nodeId, log.segmentId || null);
             if (receipt?.source_hash) binding = { ...receipt, project_id: canvasId, node_id: op.nodeId, target_kind: op.targetKind, target_id: op.targetId,
                 targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]), status: "bound" };
         }
-        // A cancelled multi-node run can outlive its execution loop. Only its exact
-        // completed child and frozen formal Clip can attest an unrecorded selection.
+        // A sealed Clip receipt remains valid after the parent moves on to another Clip.
+        // For cancelled legacy runs without a receipt, keep the exact child-pointer check.
         if (!binding && op.targetKind === "segment" && log.segmentId && task.parentTaskId === taskId) {
             const parent = this.db.getTask(taskId);
-            if (parent?.kind === "canvas-h3-run" && parent.status === "cancelled" && parent.projectId === canvasId
-                && parent.result?.currentChildTaskId === task.id) {
+            if (parent?.kind === "canvas-h3-run" && parent.projectId === canvasId
+                && ((parent.status === "cancelled" && parent.result?.currentChildTaskId === task.id)
+                    || this.db.listTaskEvents(parent.id).some(({ type, payload }) => type === "clip_completed"
+                        && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
+                        && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey))) {
                 const run = record(record(parent.input).runPlan);
                 const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
                 const nodes = record(run.project).nodes;
