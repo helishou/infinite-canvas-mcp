@@ -13,7 +13,6 @@
         "./agent/codex-text": "./dist/agent/codex-text.js",
         "./agent/image-input": "./dist/agent/image-input.js",
         "./agent/vision-capability": "./dist/agent/vision-capability.js",
-        "./drama/compilation-worker": "./dist/drama/compilation-worker.js",
         "./drama/compilation-scope": "./dist/drama/compilation-scope.js",
         "./drama/asset-card-contract": "./dist/drama/asset-card-contract.js",
         "./drama/segment-execution-targets": "./dist/drama/segment-execution-targets.js",

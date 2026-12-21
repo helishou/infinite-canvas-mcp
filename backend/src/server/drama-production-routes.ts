@@ -21,7 +21,6 @@ import { entityStorageMap } from "../drama/reference-storage.js";
 import type { CanvasProject } from "../db.js";
 import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment-execution.js";
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
-import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
@@ -483,8 +482,6 @@ function productionIdentity(backend: ReturnType<EpisodeProductionService["storag
 }
 
 export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
-    const compilations = new ProductionCompilationService(service, service.compilationRoot());
-    compilations.recover(base);
     const refreshes = new ClipRefreshCoordinator(service, runner, base);
     const scenes = new SceneWorkCoordinator(service, runner, base, agents);
     sceneCoordinators.set(`${service.compilationRoot()}:${base}`, scenes);
@@ -625,12 +622,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const refresh = refreshes.inspect(req.params.episodeId, req.params.operationId, query.view, query.offset, query.pageSize);
             if (!refresh) return void res.status(404).json({ ok: false, code: "CLIP_REFRESH_NOT_FOUND", error: "未找到指定的 Clip 刷新回执" });
             res.json({ ok: true, refresh });
-        } catch (error) { handle(res, error); }
-    });
-    router.get<Record<string, string>>(`${base}/compilations/:operationId`, (req, res) => {
-        try {
-            const query = z.object({ view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.coerce.number().int().nonnegative().default(0), pageSize: z.coerce.number().int().positive().optional() }).strict().parse(queryWithoutToken(req.query));
-            res.json({ ok: true, compilation: compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
         } catch (error) { handle(res, error); }
     });
     if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/bindings", (req, res) => {

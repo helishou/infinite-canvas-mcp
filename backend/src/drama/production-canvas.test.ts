@@ -17,7 +17,6 @@ import { readStoredProjectRows, writeStoredProjectDelta } from "../stores/canvas
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService, ProductionConflictError, legacySharedBindingIds } from "./production.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
-import { ProductionCompilationService } from "./compilation.js";
 import { ensureProductionCanvas, productionCanvasContext } from "./production-canvas.js";
 import { listApprovedSharedAssets, registerSharedAssetVersion } from "./shared-assets.js";
 import { entityNodeId } from "./entity-nodes.js";
@@ -2748,73 +2747,6 @@ test("shared-canvas updates stop syncing into an archived episode and resume aft
     await f.episode.edit("ep", { operationId: "unarchive-shared-episode", expectedRevision: f.episode.get("ep").revision, ops: [{ type: "set_archived", archived: false }] });
     f.db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "update_node", id: "shared-character", metadata: { characterImages: [{ id: "new-image", storageKey: "image:new", url: "/media/new.png", name: "新版身份图" }], characterPrimaryIndex: 0 } }]);
     assert.equal(segment().referenceBindings[0].storageKey, "image:new", "unarchiving resumes shared-canvas synchronization");
-});
-
-test("applying a scoped H3 compilation keeps an unchanged out-of-scope Clip ready", async t => {
-    const f = referenceClipFixture(t);
-    const seeded = f.episode.get("ep").draft.director!;
-    seeded.source.scene_registry = [{ id: "room-1", name: "Room one" }, { id: "room-2", name: "Room two" }];
-    (seeded.source.script_scenes as any[])[0].scene_id = "room-1";
-    (seeded.source.script_scenes as any[])[1].scene_id = "room-2";
-    (seeded.source.shots as any[])[0].scene_id = "room-1";
-    (seeded.source.shots as any[])[1].scene_id = "room-2";
-    (seeded.source.shots as any[])[0].timeline_id = "timeline-1";
-    (seeded.source.shots as any[])[1].timeline_id = "timeline-2";
-    (seeded.source.ledger as any).timelines = [{ id: "timeline-1", start_frame: 0 }, { id: "timeline-2", start_frame: 0 }];
-    seeded.sourceHash = directorHash(seeded.source);
-    for (const artifact of seeded.artifacts) { artifact.sourceHash = seeded.sourceHash; artifact.receipt.sourceHash = seeded.sourceHash; }
-    save(f.episode, "ep", seeded);
-    const compiler = (input: DirectorProduction) => {
-        const targets = new Set(((input.source.segments || []) as Array<Record<string, any>>).map(segment => String(segment.id || "")));
-        const artifacts = input.artifacts.filter(artifact => artifact.kind === "h3" && targets.has(artifact.targetId)).map(artifact => {
-            const shotText = ((input.source.shots || []) as Array<Record<string, any>>).map(shot => String(shot.visual || "")).join(" ");
-            const prompt = `${artifact.prompt}\nAuthored shot input: ${shotText}`;
-            const sha256 = promptHash(prompt);
-            return { ...artifact, prompt, sha256, sourceHash: input.sourceHash, status: "ready" as const,
-                receipt: { ...artifact.receipt, sourceHash: input.sourceHash, promptHash: sha256, engineRuntimeId: input.engine.runtimeId, engine: input.engine, validator: "scoped-clip-projection-fixture" } };
-        });
-        return { director: { ...input, artifacts }, exitCode: 0, diagnostics: [], audit: {}, sourceAdjustments: [], acceptance: {} };
-    };
-    const compilations = new ProductionCompilationService(f.episode, path.join(f.directory, "scoped-clip-compile"), compiler);
-    const compileAndApply = async (operationId: string, targetIds: string[]) => {
-        const current = f.episode.get("ep");
-        const queued = compilations.enqueue("ep", "episode", operationId, current.revision, undefined, { targetIds });
-        let job: any = queued;
-        for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(job.status); attempt++) {
-            await new Promise<void>(resolve => setTimeout(resolve, 10));
-            job = compilations.getCompilation("ep", "episode", operationId);
-        }
-        assert.equal(job.status, "succeeded", `compilation did not succeed: ${JSON.stringify({ status: job.status, diagnostics: job.diagnostics || [], error: job.error || "" })}`);
-        return compilations.apply("ep", "episode", job.preparedId);
-    };
-
-    const baselineApply = await compileAndApply("scope-clip-initial", ["seg1", "seg2"]);
-    assert.equal(baselineApply.referenceSync.find(item => item.targetId === "seg2")?.status, "ready", JSON.stringify(baselineApply.referenceSync));
-    const before = f.episode.get("ep");
-    const untouchedScopeHash = compilationScopeInput(before.draft.director!, { targetIds: ["seg2"] }).inputHash;
-    const edit = await f.episode.edit("ep", { operationId: "scope-clip-change-shot-1", expectedRevision: before.revision,
-        ops: [{ type: "patch_director_source", entity: "shot", id: "s1", patch: { visual: "Revised entrance, isolated to Clip one." } }] });
-    const afterEdit = f.episode.get("ep").draft.director!;
-    const untouchedArtifact = afterEdit.artifacts.find(artifact => artifact.targetId === "seg2")!;
-    assert.equal(compilationScopeInput(afterEdit, { targetIds: ["seg2"] }).inputHash, untouchedScopeHash);
-    assert.equal(currentCompilationArtifact(afterEdit, untouchedArtifact), true, "scope freshness must not depend on an unrelated Shot edit");
-
-    for (const id of ["seg1", "seg2"]) {
-        f.db.db.prepare(`INSERT INTO episode_segment_prompt_states (episode_id,segment_id,prompt_status,prompt_error,updated_at)
-            VALUES ('ep',?,'failed','Previous write failed',?) ON CONFLICT (episode_id,segment_id)
-            DO UPDATE SET prompt_status='failed',prompt_error='Previous write failed'`).run(id, new Date().toISOString());
-    }
-    const partialApply = await compileAndApply("scope-clip-refresh-1", ["seg1"]);
-    const promptState = (id: string) => f.db.db.prepare(
-        "SELECT prompt_status,prompt_error FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?",
-    ).get(id) as { prompt_status: string; prompt_error: string | null };
-    assert.equal(partialApply.referenceSync.find(item => item.targetId === "seg1")?.status, "ready", JSON.stringify(partialApply.referenceSync));
-    assert.equal(promptState("seg1").prompt_status, "ready");
-    assert.equal(promptState("seg1").prompt_error, null);
-    assert.equal(promptState("seg2").prompt_status, "failed", "scoped apply must not hide another Clip's failure");
-    const untouchedReady = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg2");
-    assert.equal(untouchedReady?.status, "ready", JSON.stringify(untouchedReady));
-    assert.ok(edit.revision < partialApply.revision);
 });
 
 test("共享绑定会顶掉同实体的本地副本绑定，含没有 entity_id 的导入记录", () => {

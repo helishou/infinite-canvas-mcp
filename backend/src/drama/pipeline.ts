@@ -12,8 +12,7 @@ import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, hasH3WorkflowOutpu
  *     POST /drama/episodes/:eid/script-proposal         (drama-planning-routes.ts:79)
  *     PATCH /drama/episodes/:eid  {synopsis}            (server.ts:1277)
  *     GET/POST /drama/episodes/:eid/production[/ops]    (drama-production-routes.ts:240/359)
- *     POST .../production/{publish,compile,apply-compilation,prepare-targets,sync-clips}
- *     GET  .../production/compilations/:op              (drama-production-routes.ts:129)
+ *     POST .../production/{publish,prepare-targets,sync-clips}
  *     GET  .../production/readiness                     (drama-production-routes.ts:280)
  *     POST /canvas/generation  (canvasGenerationCommandSchema, generation-contract.ts:67)
  *     GET  /tasks/:id          (server.ts:2074, CANVAS_TASK_ROUTE)

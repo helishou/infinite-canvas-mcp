@@ -6,8 +6,6 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import test, { after } from "node:test";
 
-import { importEngineMedia } from "../canvas/engine-client.js";
-import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { MediaFile } from "../db.js";
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-media-store-"));
@@ -15,8 +13,6 @@ after(() => fs.rmSync(temp, { recursive: true, force: true }));
 process.env.INFINITE_CANVAS_MEDIA_DIR = temp;
 const { BackendDatabase } = await import("../db.js");
 const { createMediaStore, runtimeMediaUrl } = await import("./media-store.js");
-const { ProductionCompilationService } = await import("../drama/compilation.js");
-const { EpisodeProductionService } = await import("../drama/production.js");
 
 test("ComfyUI 落地媒体返回实际注册的 runtime 读取路由", () => {
     assert.equal(runtimeMediaUrl("片段 1.mp4"), "/runtime/media-file?name=%E7%89%87%E6%AE%B5%201.mp4");
@@ -51,18 +47,6 @@ test("buffered and streaming imports archive anonymous PNGs with a usable extens
             assert.deepEqual(await store.read(saved.storageKey), png);
         }
     }
-    const [engine] = await importEngineMedia(store, [{ url: "fixture://png" }],
-        async () => new Response(new Uint8Array(png), { headers: { "content-type": "application/octet-stream" } }));
-    assert.equal(engine.mimeType, "image/png");
-    const production = new EpisodeProductionService(db);
-    const compiler = new ProductionCompilationService(production, temp);
-    const indexed = production.mediaPathForStorageKey(engine.storageKey)!;
-    assert.equal(indexed, usablePath);
-    const input = { assets: { scene: { storageKey: engine.storageKey } }, source: {} } as unknown as DirectorProduction;
-    const boundFiles = { "scene\0asset": indexed };
-    const expected = compiler["captureReferenceDigests"](boundFiles, input);
-    const collected = await compiler["collectMaterial"](boundFiles, input, expected);
-    assert.deepEqual(compiler["resolveArchivedMaterial"](collected), boundFiles);
     assert.deepEqual(store.store(png, { storageKey: legacy.storageKey, preserveExisting: true }), db.getMediaFile(legacy.storageKey));
     assert.equal(db.getMediaFile(legacy.storageKey)?.filePath, legacyPath);
     assert.deepEqual(fs.readFileSync(legacyPath), png);
