@@ -358,7 +358,17 @@ try {
     assert.equal(response.status(), 409, body.error);
     assert.equal(body.code, "REVISION_CONFLICT");
     assert.equal(body.current.revision, 5);
-    await other.locator("[data-production-recovery-notice]").waitFor();
+    const recovery = other.locator("[data-production-recovery-notice]");
+    await recovery.waitFor();
+    await recovery.getByText("查看保留草稿", { exact: true }).click();
+    assert.deepEqual(JSON.parse(await recovery.locator("details").first().locator("pre").innerText()).events.map(row => row.after), ["released"]);
+    await recovery.getByText("查看当前源稿并核对差异", { exact: true }).click();
+    assert.deepEqual(JSON.parse(await recovery.locator("details").last().locator("pre").innerText()).events.map(row => row.after), ["holding"]);
+    await recovery.getByRole("button", { name: "放弃本地修改，使用当前源稿" }).click();
+    await recovery.waitFor({ state: "hidden" });
+    await visible(other);
+    assert.equal(await other.locator('[data-continuity-track="F_GRIP:SH03"] strong').innerText(), after);
+    assert.equal(await other.locator("[data-continuity-save-action]").count(), 0);
     assert.deepEqual(await verify(5), committed);
     assert.equal(service.operationReceipt(episode.id, otherCommand.operationId), undefined);
     assert.equal(committed.events.length, 1);

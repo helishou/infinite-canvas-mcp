@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, App, Select } from "antd";
+import { useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import { Alert, App, Button, Select } from "antd";
 import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
 import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
-import { checkProductionContinuity, editEpisodeProduction, fetchProductionContinuity, type EpisodeProduction, type ProductionContinuity } from "@/services/backend-api";
+import { BackendApiError, checkProductionContinuity, editEpisodeProduction, fetchProductionContinuity, type EpisodeProduction, type ProductionContinuity } from "@/services/backend-api";
 import { ContinuityPanel } from "@/pages/drama/continuity-panel";
 import { records } from "@/pages/drama/director-display";
 import { ProductionPageHeading } from "@/pages/drama/production-page-heading";
 import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
-import { continuityLedgerChanges } from "./studio-continuity-ledger";
+import { useBackendStore } from "@/stores/use-backend-store";
+import { studioProductionQuery } from "./studio-queries";
+import { continuityLedgerChanges, studioContinuityShot } from "./studio-continuity-ledger";
 
 type Row = Record<string, any>;
 type Props = {
@@ -28,6 +32,12 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
     const { t } = useTranslation();
     const { message } = App.useApp();
     const episodeId = episode.id;
+    const [query] = useSearchParams();
+    const queryClient = useQueryClient();
+    const backendUrl = useBackendStore(state => state.url);
+    const focusShotId = production.episodeId === episodeId ? studioContinuityShot(query, episodeId, episode.dramaId) : undefined;
+    const [conflict, setConflict] = useState<{ revision: number; attempted: Row }>();
+    const [editorEpoch, setEditorEpoch] = useState(0);
     const [report, setReport] = useState<ProductionContinuity>();
     const [snapshot, setSnapshot] = useState<"draft" | "published">("draft");
     const [snapshotLoading, setSnapshotLoading] = useState(false);
@@ -61,8 +71,8 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
 
     useEffect(() => () => { readSeq.current += 1; }, [episodeId]);
 
-    const edit = async (ops: any[]): Promise<boolean> => {
-        if (busy) return false;
+    const edit = async (ops: any[], attempted?: Row): Promise<boolean> => {
+        if (busy || conflict) return false;
         setBusy(true);
         try {
             await editEpisodeProduction(episodeId, revisionRef.current, ops, nanoid());
@@ -71,7 +81,16 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
             await onChanged?.();
             return true;
         } catch (error) {
-            fail(error);
+            const remote = error instanceof BackendApiError && error.status === 409 && error.details.code === "REVISION_CONFLICT"
+                ? error.details.current as EpisodeProduction | undefined : undefined;
+            if (attempted && remote?.episodeId === episodeId && remote.draft?.director && typeof remote.revision === "number") {
+                // A rejected write is not a new baseline. Preserve what was submitted; never retry it automatically.
+                setConflict({ revision: remote.revision, attempted });
+                // Refresh only the edited record using the authoritative 409 response. A broad Studio refresh
+                // temporarily remounts the workspace when another resource is pending and loses recovery state.
+                queryClient.setQueryData(studioProductionQuery([backendUrl, episode.dramaId ?? null], episodeId).queryKey,
+                    previous => previous && previous.revision > remote.revision ? previous : remote);
+            } else fail(error);
             return false;
         } finally {
             setBusy(false);
@@ -86,7 +105,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
             return false;
         }
         const changes = continuityLedgerChanges(currentLedger, ledger);
-        return changes.length ? edit([{ type: "edit_director_continuity", changes }]) : true;
+        return changes.length ? edit([{ type: "edit_director_continuity", changes }], ledger) : true;
     };
 
     const checkContinuity = async () => {
@@ -122,6 +141,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
     const editable = report?.snapshot !== "published" && !production.archivedAt;
     const snapshotSelect = <Select
         aria-label={t("director.workspace.continuity.snapshot")}
+        disabled={busy || Boolean(conflict)}
         value={report?.snapshot || snapshot}
         options={[{ value: "draft", label: t("director.workspace.continuity.snapshotDraft") }, { value: "published", label: t("director.workspace.continuity.snapshotPublished") }]}
         onChange={(value: "draft" | "published") => setSnapshot(value)}
@@ -141,9 +161,22 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
         <section className="space-y-4" data-director-panel="continuity">
             {production.publishedFormatStatus === "legacy-maintenance-required" && <Alert type="info" showIcon message={t("director.generation.publishedLegacyHidden")} />}
             {production.archivedAt && <Alert type="info" showIcon message={t("drama.production.archivedNotice")} />}
+            {conflict && <div data-production-recovery-notice><Alert type="warning" showIcon
+                title={t("director.workspace.continuity.sourceConflict")}
+                description={<>
+                    <details><summary>{t("director.atomic.reviewDraft")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(conflict.attempted, null, 2)}</pre></details>
+                    {production.revision >= conflict.revision ? <>
+                        <details><summary>{t("director.atomic.reviewCurrentSource")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(source?.ledger, null, 2)}</pre></details>
+                        <Button size="small" onClick={() => { setDraftValue(undefined); setEditorEpoch(value => value + 1); setConflict(undefined); }}>
+                            {t("director.atomic.discardConflictedDraft")}
+                        </Button>
+                    </> : <Button size="small" onClick={() => { void onChanged?.(); }}>{t("productionCanvas.directoryRetry")}</Button>}
+                </>}
+            /></div>}
             <ContinuityPanel
+                focusShotId={focusShotId}
                 titleAlreadyVisible
-                key={`${episodeId}:${report?.snapshot || "draft"}`}
+                key={`${episodeId}:${report?.snapshot || "draft"}:${editorEpoch}`}
                 locations={records(source?.scene_registry)}
                 ledger={source?.ledger as Record<string, unknown> | undefined}
                 sourceHash={String(continuitySource?.sourceHash || "")}
@@ -160,7 +193,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
                 characters={records(source?.character_registry)}
                 assets={records(source?.asset_plan)}
                 report={report}
-                busy={busy || snapshotLoading}
+                busy={busy || snapshotLoading || Boolean(conflict)}
                 snapshotLoading={snapshotLoading}
                 onSave={saveContinuity}
                 onCheck={checkContinuity}

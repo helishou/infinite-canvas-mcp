@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { continuityLedgerChanges } from "./studio-continuity-ledger";
+import { continuityLedgerChanges, studioContinuityShot } from "./studio-continuity-ledger";
 
 const ledger = (patch: Record<string, unknown> = {}) => ({
     contract_version: 2,
@@ -35,4 +35,14 @@ test("改值生成 upsert，删行生成 delete，只动变化的集合", () => 
 test("从空账本新增条目只生成 upsert；缺集合视为空", () => {
     const changes = continuityLedgerChanges(undefined, { contract_version: 2, facts: [{ id: "F1" }] });
     assert.deepEqual(changes, [{ collection: "facts", action: "upsert", id: "F1", value: { id: "F1" } }]);
+});
+
+test("镜头深链只定位当前剧集的唯一目标，保留镜头 ID 内的冒号", () => {
+    const base = "dramaId=d&episodeId=e&workspace=continuity&target=shot:SH:03";
+    const focus = (q: string, ep = "e", drama = "d") => studioContinuityShot(new URLSearchParams(q), ep, drama);
+    assert.equal(focus(base), "SH:03");
+    for (const q of [base + "&target=shot:SH01", base + "&episodeId=e", base.replace("continuity", "assets"),
+        base.replace("shot:", "segment:"), base.replace("SH:03", "%20"), base.replace("&target=shot:SH:03", "")]) assert.equal(focus(q), undefined);
+    assert.equal(focus(base, "other"), undefined);
+    assert.equal(focus(base, "e", "other"), undefined);
 });
