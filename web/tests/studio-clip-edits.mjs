@@ -9,10 +9,17 @@ export async function checkStudioClipEdits(page, origin) {
     const clip = { id, productionClipProjection: { targetId: target }, prompt: "现场原文", referenceBindings: [original], referenceOrder: [original.id] };
     const source = { shots: [{ id: "shot", visual: "布景", duration_frames: 96 }], segments: [{ id: target, shot_ids: ["shot"] }] };
     let revision = 4, canvasRevision = 10, failRemoval = true, posts = 0, promptWrites = 0;
+    let lookWrites = 0, lookPrepares = 0, pendingLook, serverLook = "shown";
+    const lookBinding = { id: "character-slot", assetId: "muli", role: "character", usage: "reference",
+        enabled: true, mediaType: "image", storageKey: "image:white", subjectId: "muli", sourceNodeId: "character" };
+    const lookRole = { id: "character", type: "character", metadata: { characterImages: [
+        { storageKey: "image:white", outfit: "白衣" }, { storageKey: "image:blue", outfit: "蓝衣" }, { storageKey: "image:black", outfit: "黑衣" },
+    ] } };
     const production = () => ({ episodeId: episode, revision, draft: { director: { source }, clipGroups: [{ id: target, nodeId: "h3", segmentId: id, shotIds: ["shot"] }] } });
     const project = () => ({ id: canvas, revision: canvasRevision, nodes: [
         { id: "h3", type: "minimax-h3:video", metadata: { segments: [clip] } },
         { id: "b", type: "image", metadata: { title: "替换镜头", storageKey: "image:b" } },
+        lookRole,
     ] });
     await page.route("**/*", async route => {
         const req = route.request(), path = new URL(req.url()).pathname;
@@ -21,7 +28,25 @@ export async function checkStudioClipEdits(page, origin) {
         if (path === "/drama/episodes/ep0") json = { canvas: project() };
         if (path === "/canvas/projects/canvas0") json = { project: project() };
         if (path === "/drama/episodes/ep0/production/ops") {
-            const { expectedRevision, ops: [op] } = req.postDataJSON(); posts++;
+            const { expectedRevision, ops: [op] } = req.postDataJSON();
+            if (op.type === "set_segment_subject_look") {
+                lookWrites++;
+                assert.equal(op.segmentId, target); assert.equal(op.subjectId, "muli");
+                if (op.lookBaseline.shots.shot !== serverLook) {
+                    assert.equal(lookWrites, 1);
+                    // Another author saved a look. Refresh shows that choice; only a new click may replace it.
+                    lookBinding.storageKey = "image:black";
+                    clip.productionClipProjection.lookBaselines.muli.shot = serverLook;
+                    revision++; canvasRevision++;
+                    return route.fulfill({ status: 409, json: { code: "SEGMENT_LOOK_CONFLICT", error: "lookBaseline: SEGMENT_LOOK_CONFLICT" } });
+                }
+                assert.equal(op.fromStorageKey, "image:black");
+                assert.equal(op.storageKey, "image:blue");
+                pendingLook = op.storageKey;
+                revision++;
+                return route.fulfill({ json: { ok: true, production: production() } });
+            }
+            posts++;
             assert.equal(op.canvasEdit.nodeId, "h3"); assert.equal(op.canvasEdit.segmentId, id);
             if (expectedRevision !== revision || op.canvasEdit.expectedCanvasRevision !== canvasRevision)
                 return route.fulfill({ status: 409, json: { code: "REVISION_CONFLICT", error: "制作稿已变化" } });
@@ -32,6 +57,15 @@ export async function checkStudioClipEdits(page, origin) {
             clip.referenceBindings = added ? [added] : []; clip.referenceOrder = op.order;
             source.segments[0].referenceOverrides = { mode: op.mode, order: op.order, additions: op.additions, excluded: op.excluded };
             revision++; canvasRevision++;
+            json = { production: production() };
+        }
+        if (path === "/drama/episodes/ep0/production/prepare-targets") {
+            lookPrepares++;
+            assert.deepEqual(req.postDataJSON().targets, ["segment:" + target]);
+            assert.equal(pendingLook, "image:blue");
+            lookBinding.storageKey = pendingLook;
+            clip.productionClipProjection.lookBaselines.muli.shot = "blue";
+            canvasRevision++;
             json = { production: production() };
         }
         if (path === "/canvas/projects/canvas0/ops") {
@@ -100,4 +134,23 @@ export async function checkStudioClipEdits(page, origin) {
     await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
     assert.equal(clip.prompt, rejectedText); assert.match(clip.prompt, /\[Shot 1\] 缓步/); assert.equal(promptWrites, 2);
     console.log("Studio: scoped replacement/removal; actionable Picture and revision errors; prompt draft retained across read/write races, saved only after review.");
+    source.subject_registry = [{ id: "muli", kind: "character", pictureBindings: [{ sourceNode: { nodeId: "character" } }] }];
+    clip.referenceBindings = [lookBinding]; clip.referenceOrder = [lookBinding.id];
+    clip.productionClipProjection.lookBaselines = { muli: { shot: "shown" } };
+    serverLook = "other-author"; revision++; canvasRevision++;
+    // Reload with an outdated projection, then verify the open editor recovers from a real 409 response.
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await policy.locator("summary").click();
+    const look = policy.locator("[data-studio-ref-look]");
+    await look.selectOption("same::muli::image:blue");
+    await page.getByText("本段造型有变动，已读取最新参考。请核对后再选一次。", { exact: true }).waitFor();
+    assert.equal(await look.inputValue(), "same::muli::image:black");
+    assert.equal(lookWrites, 1); assert.equal(lookPrepares, 0);
+    await look.selectOption("same::muli::image:blue");
+    await page.getByText("已更换本段造型", { exact: true }).waitFor();
+    assert.equal(await look.inputValue(), "same::muli::image:blue");
+    assert.equal(lookWrites, 2); assert.equal(lookPrepares, 1);
+    console.log("Studio: outfit 409 refreshes without overwrite; a new explicit choice succeeds with the refreshed look and baseline.");
 }

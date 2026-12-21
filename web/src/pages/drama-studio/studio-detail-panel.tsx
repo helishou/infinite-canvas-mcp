@@ -1,7 +1,7 @@
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import { refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
+import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
@@ -3368,8 +3368,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
      */
     const [lookBusy, setLookBusy] = useState<string | null>(null);
     const handleSetSegmentLook = async (binding: SegmentReferenceView, subjectId: string, storageKey: string) => {
-        if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
+        if (!refTruth || refTruth.targetId !== editingSegmentId || refLoading) return;
+        if (promptDirty || savingPrompt) return void message.warning(t("studioLayout.savePromptBeforeReferences"));
         if (!subjectId || !storageKey) return;
+        const refreshLook = () => refreshStudioClipInputs(studioClient, studioScope, ep.id, refTruth.canvasId);
         const { lookBaseline, subjectId: fromSubjectId, storageKey: fromStorageKey } = binding;
         if (!lookBaseline) return void message.warning("该参考的造型基线不可用；请刷新制作段后重新选择。");
         const swap = fromSubjectId !== subjectId;
@@ -3378,11 +3380,27 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             const ops: ProductionOperation[] = swap
                 ? [{ type: "set_segment_subject_replacement", segmentId: editingSegmentId, subjectId: String(fromSubjectId), replacementSubjectId: subjectId, storageKey, lookBaseline, ...(fromStorageKey ? { fromStorageKey } : {}) }]
                 : [{ type: "set_segment_subject_look", segmentId: editingSegmentId, subjectId, storageKey, lookBaseline, ...(fromStorageKey ? { fromStorageKey } : {}) }];
-            await commitProductionOps(ep.id as never, ops);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
-            message.success(swap ? "已把本段这个角色换成所选角色/造型，画布参考已同步；重新生成这一段即可生效" : "已换成本段该角色的所选造型，画布参考已同步；重新生成这一段即可生效");
+            try {
+                await commitProductionOps(ep.id as never, ops);
+            } catch (error) {
+                if (!(error instanceof BackendApiError) || error.details.code !== "SEGMENT_LOOK_CONFLICT") throw error;
+                // A fresh revision alone cannot authorize replacing a different look.
+                // Refresh both sides and keep the editor open for an explicit choice.
+                await refreshLook();
+                message.warning("本段造型有变动，已读取最新参考。请核对后再选一次。");
+                return;
+            }
+            try {
+                await prepareSegmentReference(ep.id as never, editingSegmentId);
+            } catch {
+                await refreshLook();
+                message.warning("造型已写入制作稿，但未确认画布同步。请核对本段参考。");
+                return;
+            }
+            await refreshLook();
+            message.success(swap ? "已更换本段角色和造型" : "已更换本段造型");
             onChanged?.();
-        } catch (error) { message.error(`换造型失败：${(error as Error).message}`); }
+        } catch (error) { message.error(`换造型失败：${studioEditFailure(error)}`); }
         finally { setLookBusy(null); }
     };
 
@@ -4985,7 +5003,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 const lookValue = looks.some(option => option.storageKey === b.storageKey) ? `same::${b.subjectId}::${b.storageKey}` : "";
                                                                 // 只要定位到主体与造型目录就显示入口；只有一套造型且无其他角色可换时给出说明，不让人误以为功能没做。
                                                                 const showLookRow = Boolean(b.subjectId) && (looks.length > 0 || otherCharacters.length > 0);
-                                                                const lookLocked = lookBusy !== null || (looks.length < 2 && !otherCharacters.length);
+                                                                const onlyOneLook = looks.length < 2 && !otherCharacters.length;
+                                                                const lookLocked = lookBusy !== null || refLoading || onlyOneLook;
                                                                 return (
                                                                 <div key={b.id} className="relative overflow-hidden rounded-[8px] border border-border bg-card p-2" data-studio-ref-policy={b.id} data-studio-ref-card={b.id}>
                                                                     <div className="relative">
@@ -5042,7 +5061,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                             <span className="shrink-0 text-[10px] text-muted-foreground">造型</span>
                                                                             <select value={lookValue} disabled={lookLocked}
                                                                                 aria-label={`为${refNameOf(b) || "该角色"}指定本段造型或换成其他角色`}
-                                                                                title={lookLocked ? "该角色只有 1 套造型；到「项目资产 · 造型」里添加后即可在这里按段切换" : "换本段这套造型，或把本段这个角色换成其他角色（带它的某套造型）：写制作稿 shot.subject_usages，再投影到画布 Clip"}
+                                                                                title={onlyOneLook ? "该角色只有 1 套造型，可在项目资产里添加" : "更换本段造型或角色"}
                                                                                 onChange={event => {
                                                                                     const [, subjectId, storageKey] = event.target.value.split("::");
                                                                                     if (!storageKey) return;
@@ -5062,7 +5081,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                                     </optgroup>
                                                                                 ) : null}
                                                                             </select>
-                                                                            {lookLocked ? <span className="shrink-0 text-[10px] text-muted-foreground/70">仅 1 套</span> : null}
+                                                                            {onlyOneLook ? <span className="shrink-0 text-[10px] text-muted-foreground/70">仅 1 套</span> : null}
                                                                         </div>
                                                                     ) : null}
                                                                     {showVoiceRow ? (
