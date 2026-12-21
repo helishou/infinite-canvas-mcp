@@ -47,7 +47,7 @@ import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-versi
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { waitForStudioPromptTask } from "./studio-prompt-task";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertStudioPromptBaseline, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
-import { buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
+import { BUSY_CLIP_STATUSES, buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
@@ -916,7 +916,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             // A local Clip id can repeat in other nodes. Older node-less rows are safe only for a unique Clip.
             const entry = findLatestClipTask(clipTaskIndex, clip.nodeId, clip.id, counts?.get(clip.id) === 1);
             const parent = clip.canvasTaskParentId && clipTaskIndex?.activeParents.find(task => task.taskId === clip.canvasTaskParentId);
-            const useParent = parent && (!entry || entry.parentTaskId !== parent.taskId || !BUSY.has(entry.status));
+            const useParent = parent && (!entry || entry.parentTaskId !== parent.taskId || !BUSY_CLIP_STATUSES.has(entry.status));
             const withTask = useParent
                 ? { ...clip, canvasTaskStatus: parent.status, canvasTaskId: parent.taskId, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true }
                 : entry
