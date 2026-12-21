@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In draft production readiness, take `identityPictureSuggestions` for the intended Clips from `production_get_readiness(view: targets)` and pass them unchanged as `suggestions` in one `production_edit` operation of type `apply_director_identity_picture_suggestions`. The verified identities should be added alongside the existing references without reordering them or replacing the Clip text. An ambiguous identity, competing coupled outfit, stale selection, or missing archive must not be auto-applied.
+
 - In Studio, stop a queued H3 Clip, one already sent to the engine, and one waiting for first-pass approval. Stop should clear the local task without waiting for the engine. The previous selected video remains available, and the batch does not submit any further Clips.
 - Switch an outfit on a formal Clip with an obsolete look baseline in Studio. The first conflict resynchronizes that Clip; a new explicit selection succeeds without overwriting concurrent edits, dispatching media, or touching its existing video.
 - Restore a formal Clip take whose prompt, shots, references and settings still match, then reload. It should be ready without another generation. Older previewable takes without enough evidence should be unverified. In two tabs, change the same outfit and confirm the other tab refreshes after the conflict without overwriting it.
@@ -14,6 +16,8 @@ Open the ledger from Shot 3 and reload: Shot 3 should remain selected. Edit the 
 Open the Studio queue and compare a running job with one waiting on capacity, an earlier Clip, user input, or an unverified receipt. Only the executing job should spin. While a completed result is being written back, the row should show restoration. Leave its details open and confirm they refresh on completion.
 
 ## Direct Tela H3 execution
+
+- Call `h3_status` on a Clip routed to Tela while both workers are offline. A verified, authorized cold launch reports `readiness.state: on_demand` and leaves ComfyUI disconnected. With auto-start off or the port occupied, the same Clip stays unready. Checking status does not launch or submit anything.
 
 - Select an older H3 take with no displayed Clip number. A matching frozen Clip and completed child receipt must restore the archived edit; a take with no linked task should remain preview-only.
 

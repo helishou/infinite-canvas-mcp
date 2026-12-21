@@ -23,6 +23,8 @@ export type BackendClientErrorKind =
   | "cancelled"
   | "invalid_response";
 
+export type H3StatusQuery = { h3: true; scope?: { projectId: string; nodeId: string; segmentId: string } };
+
 export class BackendClientError extends Error {
   readonly kind: BackendClientErrorKind;
   readonly method: string;
@@ -885,14 +887,15 @@ export class BackendClient {
 
   // ── ComfyUI Bridge（总后台权威 /comfy/*） ─────────────────────────────
 
-  async comfyStatus(): Promise<Record<string, unknown>> {
+  async comfyStatus(query?: H3StatusQuery): Promise<Record<string, unknown>> {
+    const search = query ? `?${new URLSearchParams({ h3: "1", ...query.scope })}` : "";
     const data = await this.get<{
       ok: boolean;
       connected?: boolean;
       url?: string;
       error?: string | null;
       [k: string]: unknown;
-    }>("/comfy/status");
+    }>(`/comfy/status${search}`);
     return data as Record<string, unknown>;
   }
 

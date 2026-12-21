@@ -22,7 +22,7 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "settleDirectPromptFailure">;
+        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     // null means the exact ID is absent from the authoritative local ledger;
@@ -79,6 +79,11 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
         if (observation.state === "succeeded" && standaloneVideoOutput(videoSubmission, observation.task).reused) {
             return { action: "fail", message: "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 固定工作流的生成没有执行计划，未采用旧结果", retry: false };
         }
+    }
+    if (job.kind === "segment_video" && observation.state === "failed"
+        && observation.task.kind === "canvas-h3-run" && observation.task.id === taskId
+        && (observation.task.result as Payload | undefined)?.phase === "submission_not_submitted") {
+        return { action: "fail", message: String(observation.task.error || "ENGINE_VIDEO_NOT_SUBMITTED: 原引擎确认未提交，可以手动重试"), retry: false };
     }
     if (observation.state === "succeeded") {
         if (payload.directWrite) {
@@ -216,9 +221,22 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
             if (committed) ports.afterCommit(job);
             continue;
         }
+        if (job.kind === "segment_video" && job.task_id === taskId && observation.state === "failed"
+            && observation.task.id === taskId && observation.task.kind === "canvas-h3-run"
+            && (observation.task.result as Payload | undefined)?.phase === "awaiting_submission_reconciliation") {
+            if (payload.submissionReviewForTaskId === taskId) continue;
+            if (submission && ports.matchVideo && !await ports.matchVideo(job, payload, observation.task)) continue;
+            const committed = store.commitCurrentJob(job, () => {
+                if (ports.locallyRunning(job.id) || !store.holdUnverifiedVideoReceipt(job, taskId)) return false;
+                store.log(dramaId, `原任务 ${taskId} 等待提交对账；释放画布调度位，保留原凭证，不重新派发`, "warn", job.episode_id, job.id);
+                return true;
+            });
+            if (committed) ports.afterCommit(job);
+            continue;
+        }
         // A receipt that reappears resumes the same attempt. Unknown/legacy
         // failures keep waiting for a real terminal result by that exact ID.
-        const restored = payload.receiptMissingForTaskId === taskId && "task" in observation;
+        const restored = (payload.receiptMissingForTaskId === taskId || payload.submissionReviewForTaskId === taskId) && "task" in observation;
         let plan: Recovery = taskId ? planRecovery(job, payload, taskId, observation)
             : { action: "fail", message: RENDER_SUBMISSION_UNKNOWN, retry: false };
         if (plan.action === "ignore" && !(restored && observation.state === "active")) continue;
@@ -274,7 +292,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                     renderRecoveryStorageKey: payload.renderRecoveryStorageKey || (typeof key === "string" ? key : undefined) });
             }
             if (restored) store.setJobRecovery(job.id, {
-                receiptMissingForTaskId: undefined, awaitingObservationForTaskId: undefined,
+                receiptMissingForTaskId: undefined, awaitingObservationForTaskId: undefined, submissionReviewForTaskId: undefined,
             });
             if (plan.action === "attach") {
                 if (pendingTaskId) store.markRunning(job.id, taskId);

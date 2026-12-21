@@ -235,7 +235,17 @@ async function startBackendHttpServer() {
       throw new Error(`任务类型 ${task.kind} 没有注册取消执行器`);
     },
     reclaimTask: async (task) => {
+      if (task.kind === "canvas-h3-run") return await canvasH3Runner.reclaim(task.id);
       if (task.kind !== "canvas-video") throw new Error(`任务类型 ${task.kind} 不支持引擎回捞`);
+      const parentId = task.params.parentTaskId;
+      const parent = typeof parentId === "string" ? runtime.stores.tasks.get(parentId) : null;
+      if (parent?.kind === "canvas-h3-run" && ["failed", "cancelled"].includes(parent.status)
+        && (parent.result?.submissionReviewChildTaskId || parent.result?.currentChildTaskId) === task.id) {
+        // The H3 parent owns exact Clip writeback; recovering its child alone
+        // would archive the file but leave the parent's projection stopped.
+        await canvasH3Runner.reclaim(parent.id);
+        return runtime.stores.tasks.get(task.id) ?? task;
+      }
       return await canvasVideoDispatcher.reclaim(task.id);
     },
     retryTask: async (task) => {

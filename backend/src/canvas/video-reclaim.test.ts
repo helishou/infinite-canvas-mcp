@@ -28,7 +28,7 @@ test("回捞拒绝没有引擎任务映射的旧失败任务", async () => {
     const { db, dispatcher, makeTask } = fixture();
     try {
         makeTask("old-failed", "failed");
-        await assert.rejects(async () => await dispatcher.reclaim("old-failed"), /没有记录引擎任务 id/);
+        await assert.rejects(async () => await dispatcher.reclaim("old-failed"), /没有记录可核实的引擎任务 id/);
     } finally { db.close(); }
 });
 
@@ -107,14 +107,13 @@ test("回执缺字段或身份不符时重启只保留核对提示，手动回�
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(requests, []);
     for (const task of stores.tasks.list({ kind: "canvas-video" })) {
-        assert.equal(task.status, "running");
+        assert.equal(task.status, "failed");
+        assert.equal(task.result?.engineSubmissionPending, true);
         assert.match(task.error || "", /引擎提交回执/);
         assert.equal(stores.tasks.events(task.id).filter(event => event.type === "submission_unknown").length, 1);
         assert.throws(() => dispatcher.retry(task), /原执行引擎/);
-        const cancelled = dispatcher.cancel(task.id);
-        assert.throws(() => dispatcher.retry(cancelled), /原执行引擎/);
         await assert.rejects(dispatcher.reclaim(task.id), /引擎提交回执/);
-        assert.equal(stores.tasks.get(task.id)?.status, "cancelled");
+        assert.equal(stores.tasks.get(task.id)?.status, "failed");
         assert.equal(stores.tasks.events(task.id).filter(event => event.type === "engine_submitted").length, 1);
     }
     assert.deepEqual(requests, []);
@@ -149,11 +148,9 @@ test("重启后只重放未提交的引擎任务，提交结果不明时严禁�
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(requests, []);
     for (const id of ["no-ack", "in-flight"]) {
-        assert.equal(stores.tasks.get(id)?.status, "running");
-        assert.match(stores.tasks.get(id)?.error || "", /原执行引擎/);
+        assert.equal(stores.tasks.get(id)?.status, "failed");
+        assert.equal(stores.tasks.get(id)?.result?.engineSubmissionPending, true);
         assert.throws(() => dispatcher.retry(stores.tasks.get(id)!), /原执行引擎/);
-        const cancelled = dispatcher.cancel(id);
-        assert.throws(() => dispatcher.retry(cancelled), /原执行引擎/);
     }
     assert.deepEqual(requests, []);
 });
@@ -224,6 +221,7 @@ test("未发出证据不能复用：重放在提交窗口再次中断也不重�
     let posts = 0;
     t.mock.method(globalThis, "fetch", async (url: string) => {
         if (url.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (url.includes("/v1/video-submissions/")) return Response.json({}, { status: 404 });
         posts++;
         return new Promise<Response>(() => {}); // 模拟旧进程在收到回执前退出
     });
@@ -234,7 +232,7 @@ test("未发出证据不能复用：重放在提交窗口再次中断也不重�
     restarted.resume(stores.tasks.get(id)!);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(posts, 1);
-    assert.match(stores.tasks.get(id)?.error || "", /原执行引擎/);
+    assert.equal(stores.tasks.get(id)?.result?.engineSubmissionPending, true);
 });
 
 test("重启按最新回执接回原视频并归档，影像只写回原绑定节点一次", async t => {
@@ -282,6 +280,9 @@ test("cancel after restart stops only the exact owned H3 child locally without c
         stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "original-" + parentId, model, baseUrl: originalUrl });
         return id;
     };
+    db.createCanvasProject({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { runtimeTaskId: "ours",
+        segments: [{ id: "s", status: "loading", runtimeTaskId: "ours-child", parentTaskId: "ours",
+            result: "/media/previous.mp4", resultStorageKey: "previous.mp4" }] } }], connections: [] });
     const runner = new CanvasH3Runner(stores, new BackendEventBus(), dispatcher);
     const ours = make("ours", "ours");
     const foreign = make("foreign", "other-parent");
@@ -289,7 +290,34 @@ test("cancel after restart stops only the exact owned H3 child locally without c
     for (const id of ["ours", "foreign", "moved"]) assert.equal((await runner.cancel(id)).status, "cancelled");
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(stores.tasks.get(ours)!.status, "cancelled");
+    assert.equal(stores.tasks.get(ours)?.result?.engineSubmissionPending, true);
+    const clip = (stores.projects.get("p")!.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments[0];
+    assert.equal(clip.status, "cancelled");
+    assert.equal(clip.runtimeTaskId, ours);
+    assert.equal(clip.resultStorageKey, "previous.mp4");
+    assert.throws(() => dispatcher.retry(stores.tasks.get(ours)!), /原执行引擎/);
     assert.equal(stores.tasks.get(foreign)!.status, "running");
     assert.equal(stores.tasks.get(moved)!.status, "cancelled");
     assert.deepEqual(requests, []);
+});
+
+test("an orphan H3 parent restarts original receipt observation without executing a new video", async t => {
+    const { db, stores, dispatcher } = fixture();
+    t.after(() => db.close());
+    stores.settings.set("ai.config", configured);
+    const calls = mockEngine(t);
+    const plan = { nodeId: "n", segmentId: "s" };
+    const parent = stores.tasks.create("orphan-parent", "canvas-h3-run", { projectId: "p", nodeId: "n" }, {});
+    const child = stores.tasks.create("orphan-child", "canvas-video", { model }, { executor: "engine",
+        parentTaskId: parent.id, canvasBinding: { projectId: "p", ...plan } });
+    stores.tasks.update(child.id, { status: "running" });
+    stores.tasks.addEvent(child.id, "engine_submitted", { engineTaskId: "same-job", baseUrl, model });
+    const running = stores.tasks.update(parent.id, { status: "running", result: { plans: [plan], currentChildTaskId: child.id } });
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), dispatcher);
+    await Promise.all([runner.reconcileOrphanedRunning(running), runner.reconcileOrphanedRunning(running)]);
+    for (let i = 0; i < 300 && stores.tasks.get(child.id)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(await runner.reconcileOrphanedRunning(running), true);
+    assert.deepEqual(calls, [`GET ${baseUrl}/v1/videos/same-job`]);
+    assert.equal(stores.tasks.get(parent.id)?.status, "failed");
+    assert.equal(stores.tasks.get(parent.id)?.error, "mock terminal result");
 });

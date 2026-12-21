@@ -269,6 +269,7 @@ export function isDefiniteRejection(error: unknown): boolean {
 /** 错误码 → 建议处置类别。只是错误语义分级，不臆断任务实际状态。 */
 export function retryClassForCode(code: string): RetryClass | undefined {
     switch (code) {
+        case "ENGINE_VIDEO_STATUS_UNVERIFIED":
         case "BACKEND_TIMEOUT":
         case "BACKEND_NETWORK_ERROR":
         case "BACKEND_INVALID_RESPONSE":

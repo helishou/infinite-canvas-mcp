@@ -94,7 +94,8 @@ export function retryVersion(job: JobRow, target = job) {
 
 // A committed job may be waiting to observe an original task that is absent
 // from the local task ledger. Its receipt stays intact; it is not in-flight work.
-const occupiesSql = `COALESCE(json_extract(payload_json, '$.receiptMissingForTaskId') = task_id, 0) = 0`;
+const occupiesSql = `COALESCE(json_extract(payload_json, '$.receiptMissingForTaskId') = task_id, 0) = 0
+    AND COALESCE(json_extract(payload_json, '$.submissionReviewForTaskId') = task_id, 0) = 0`;
 const activeTaskStatuses = "('queued','running')";
 const accountOccupancySql = `(
     (SELECT COUNT(*) FROM tasks WHERE status IN ${activeTaskStatuses}) +
@@ -578,6 +579,17 @@ export class PipelineStore {
             SET payload_json=json_set(payload_json,'$.receiptMissingForTaskId',?,'$.awaitingObservationForTaskId',?), updated_at=?
             WHERE id=? AND status='running' AND ${snapshotWhere}
             AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)`)
+            .run(taskId, taskId, new Date().toISOString(), job.id, ...snapshotValues(job), taskId).changes === 1;
+    }
+
+    /** A parked H3 parent is terminal locally but still fences its exact engine request. */
+    holdUnverifiedVideoReceipt(job: JobRow, taskId: string): boolean {
+        if (job.status !== "running" || job.kind !== "segment_video" || job.task_id !== taskId) return false;
+        return this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET payload_json=json_set(payload_json,'$.submissionReviewForTaskId',?,'$.awaitingObservationForTaskId',?), updated_at=?
+            WHERE id=? AND status='running' AND ${snapshotWhere} AND EXISTS (
+                SELECT 1 FROM tasks WHERE id=? AND kind='canvas-h3-run' AND status='failed'
+                AND json_extract(result_json, '$.phase')='awaiting_submission_reconciliation')`)
             .run(taskId, taskId, new Date().toISOString(), job.id, ...snapshotValues(job), taskId).changes === 1;
     }
 

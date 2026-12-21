@@ -7,6 +7,7 @@ import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runti
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
+import { videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
 import { h3VideoSettings } from "./h3-video-request.js";
@@ -340,6 +341,32 @@ export class H3RunPlanner {
                 });
                 return occupied.some((key) => requested.has(key));
             }) || null;
+    }
+
+    /** Local terminal status frees the UI and queue, but does not authorize a duplicate engine POST. */
+    findUnresolvedVideoSubmission(input: H3RunInput) {
+        const project = this.clips.getProject(input.projectId);
+        if (!project) return null;
+        const requested = this.selectPlans(project, input);
+        for (let start = 0; start < requested.length; start += 250) {
+            const group = requested.slice(start, start + 250);
+            const keys = new Set(group.map(plan => JSON.stringify([plan.nodeId, plan.segmentId])));
+            const nodeIds = [...new Set(group.map(plan => plan.nodeId))];
+            const segmentIds = [...new Set(group.map(plan => plan.segmentId))];
+            for (let offset = 0; ; offset += 500) {
+                const page = this.stores.tasks.list({ kind: "canvas-video", projectId: input.projectId, nodeIds, segmentIds, limit: 500, offset });
+                const found = page.find(child => {
+                    const binding = recordOf(child.params.canvasBinding);
+                    return binding.projectId === input.projectId && keys.has(JSON.stringify([binding.nodeId, binding.segmentId]))
+                        && child.status !== "succeeded" && videoSubmissionNeedsReconciliation(child, this.stores.tasks.events(child.id));
+                });
+                if (found || page.length < 500) {
+                    if (found) return found;
+                    break;
+                }
+            }
+        }
+        return null;
     }
 
     private targetKeys(project: Record<string, unknown>, input: H3RunInput) {

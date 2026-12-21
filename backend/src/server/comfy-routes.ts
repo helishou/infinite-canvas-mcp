@@ -7,6 +7,7 @@ import { engineTargets, probeEngineTarget, type EngineTarget } from "../engine-c
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
 import { resolveTaskLivePreview } from "../canvas/engine-preview.js";
+import { h3StatusTarget, probeH3VideoExecutor, type H3ExecutorStatus } from "./h3-executor-status.js";
 
 /**
  * ComfyUI 控制台已下线：本地 8188 直连取消，能力归执行引擎 `comfyui2api`。
@@ -42,14 +43,29 @@ export function registerComfyRoutes(
         }
     };
 
-    app.get(routePath("/comfy/status"), async (_req, res) => {
-        const target = await engine();
-        const report = (connected: boolean, url: string, failedStage: string | null, httpStatus?: number) =>
+    app.get(routePath("/comfy/status"), async (req, res) => {
+        const h3Requested = req.query.h3 === "1";
+        const keys = ["projectId", "nodeId", "segmentId"] as const;
+        const hasScope = keys.some(key => req.query[key] !== undefined);
+        const [projectId, nodeId, segmentId] = keys.map(key => req.query[key]);
+        const scope = typeof projectId === "string" && projectId && typeof nodeId === "string" && nodeId
+            && typeof segmentId === "string" && segmentId ? { projectId, nodeId, segmentId } : undefined;
+        if (h3Requested && hasScope && !scope) return void res.status(400).json({ ok: false, error: "projectId、nodeId、segmentId 须一起提供" });
+        const route = h3Requested ? h3StatusTarget(stores, scope) : undefined;
+        const target = route?.target ? await probeEngineTarget([route.target]) : await engine();
+        const h3Probe = route?.target && target ? probeH3VideoExecutor(target, route.model) : undefined;
+        const report = async (connected: boolean, url: string, failedStage: string | null, httpStatus?: number) => {
+            const h3: H3ExecutorStatus | undefined = !h3Requested ? undefined
+                : route?.failedStage || !target
+                    ? { ready: false, state: "unverified", model: route?.model, failedStage: route?.failedStage || "engine_health" }
+                    : await h3Probe ?? { ready: connected, state: connected ? "online" : "offline", driver: "comfyui", model: route?.model };
             res.json({ ok: true, connected, url, engine: target?.baseUrl ?? null, engineConnected: Boolean(target),
-                checkedAt: new Date().toISOString(), failedStage, ...(httpStatus === undefined ? {} : { httpStatus }) });
-        if (!target) return void report(false, "", "engine_health");
+                checkedAt: new Date().toISOString(), failedStage, ...(httpStatus === undefined ? {} : { httpStatus }), ...(h3 ? { h3 } : {}) });
+        };
+        if (!target) return void await report(false, "", "engine_health");
         const url = await comfyUrl(target);
-        if (!url) return void report(false, "", "executor_address");
+        if (!url) return void await report(false, "", "executor_address");
+        let connected = false, failedStage: string | null = "executor_probe", httpStatus: number | undefined;
         try {
             const executor = new URL(url);
             const engineHost = new URL(target.baseUrl).hostname;
@@ -58,18 +74,20 @@ export function registerComfyRoutes(
             // backend's own localhost for an executor on a remote machine.
             if (!["http:", "https:"].includes(executor.protocol) || executor.username || executor.password
                 || !(executor.hostname === engineHost || loopback(executor.hostname) && loopback(engineHost))) {
-                return void report(false, url, "executor_unverified");
+                failedStage = "executor_unverified";
+            } else {
+                const response = await fetch(new URL("system_stats", executor.href.replace(/\/+$/, "") + "/"), {
+                    signal: AbortSignal.timeout(1500), redirect: "error",
+                });
+                httpStatus = response.status;
+                if (response.ok) {
+                    const payload = await response.json();
+                    connected = Boolean(payload && typeof payload.system === "object" && payload.system !== null && Array.isArray(payload.devices));
+                    if (connected) failedStage = null;
+                }
             }
-            const response = await fetch(new URL("system_stats", executor.href.replace(/\/+$/, "") + "/"), {
-                signal: AbortSignal.timeout(1500), redirect: "error",
-            });
-            if (!response.ok) return void report(false, url, "executor_probe", response.status);
-            const payload = await response.json();
-            const verified = Boolean(payload && typeof payload.system === "object" && payload.system !== null && Array.isArray(payload.devices));
-            return void report(verified, url, verified ? null : "executor_probe", response.status);
-        } catch {
-            return void report(false, url, "executor_probe");
-        }
+        } catch { /* executor probe failed; preserve the separate route-specific H3 evidence */ }
+        await report(connected, url, failedStage, httpStatus);
     });
 
     // 模型清单由引擎管理（/v1/models + 引擎界面），画布不再枚举 ComfyUI 文件。

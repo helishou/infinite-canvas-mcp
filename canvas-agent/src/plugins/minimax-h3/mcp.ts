@@ -319,15 +319,15 @@ const TOOLS: PluginMcpToolWire[] = [
         id: "h3_reclaim_task",
         version: "1.0.0",
         name: "H3 回捞任务结果",
-        description: "任务被判失败但 ComfyUI 可能仍在跑时，按原引擎任务 id 接回同一次执行并归档产物；不重新提交，也不会再次加载模型。仅支持记录过引擎任务 id 的失败/取消任务。",
+        description: "用原画布 H3 父任务或视频子任务 ID 查回同一次执行，沿原引擎任务号或请求专属回执归档。没有回执、旧引擎不支持查询或队列为空，都不授权重新提交。回捞不会重新生成，也不会自动派发批次其余段。",
         inputJsonSchema: { type: "object", properties: { taskId: { type: "string", description: "画布任务 id" } }, required: ["taskId"] },
     },
     {
         id: "h3_status",
-        version: "1.0.0",
+        version: "1.1.0",
         annotations: { readOnlyHint: true },
         name: "H3 统一状态",
-        description: "轻量状态查询：一次返回 Backend(ok/protocolVersion/pid/url)、engine/ComfyUI 连接、任务队列(running/queued 计数与摘要)与当前运行任务。传 projectId+segmentId 时按 Clip 发现子任务与父任务；传 taskId 时查该任务并补父任务。任一子项不可用返回 errors.<项>.code=SERVICE_UNAVAILABLE（带 status/kind），不返回空数据冒充就绪。",
+        description: "轻量状态查询：返回 Backend、执行引擎、ComfyUI 直连、队列和当前任务。ready/readiness 按所选 Clip 或默认模型的执行路径判断；Tela 可按需启动时为 on_demand，不等同已在线。传 projectId+segmentId 查 Clip 的子任务和父任务；传 taskId 直查任务并补父任务。子项请求失败返回结构化 errors。",
         inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string", description: "与 projectId 一起按 Clip 发现任务链" }, taskId: { type: "string", description: "直查任务（与 segmentId 路径二选一）" } }, additionalProperties: false },
     },
     {
@@ -747,7 +747,8 @@ function unavailableError(cause: unknown, taskId?: string): Record<string, unkno
 
 function summarizeRuntimeTask(task: import("../../runtime/types.js").RuntimeTask) {
     const params = recordOf(task.params), result = recordOf(task.result);
-    const stage = String((task as unknown as Record<string, unknown>).stage || params.stage || result.stage || task.status || "");
+    const stage = String((task as unknown as Record<string, unknown>).stage || params.stage || result.stage
+        || (result.submissionReviewChildTaskId || result.engineSubmissionPending ? "awaiting_submission_reconciliation" : task.status) || "");
     const lastActivityAt = task.updatedAt || String(params.lastActivityAt || "");
     return {
         id: task.id,
@@ -1705,9 +1706,6 @@ export const pluginMcp: PluginMcpModule = {
                     try { backend = await healthApi.health(); }
                     catch (cause) { note("backend", cause); }
                 }
-                let comfy: Record<string, unknown> | undefined;
-                try { comfy = context.comfyUi?.status ? await context.comfyUi.status() : undefined; }
-                catch (cause) { note("comfyui", cause); }
                 let queue: Record<string, unknown> | undefined;
                 const listApi = context.backend as unknown as { listTasks?: (options?: Record<string, unknown>) => Promise<unknown[]> };
                 if (typeof listApi.listTasks === "function") {
@@ -1721,9 +1719,11 @@ export const pluginMcp: PluginMcpModule = {
                     } catch (cause) { note("queue", cause); }
                 }
                 const clipTask: Record<string, unknown> = {};
+                let scope: { projectId: string; nodeId: string; segmentId: string } | undefined;
                 if (input.projectId && input.segmentId) {
                     try {
-                        const { segment } = await readH3Clip(context, { ...input, segmentId: String(input.segmentId) }, undefined, false);
+                        const { projectId, nodeId, segment } = await readH3Clip(context, { ...input, segmentId: String(input.segmentId) }, undefined, false);
+                        scope = { projectId, nodeId, segmentId: String(segment.id) };
                         Object.assign(clipTask, await discoverClipTasks(context, segment));
                     } catch (cause) { note("clipTask", cause); }
                 } else if (input.taskId) {
@@ -1737,11 +1737,17 @@ export const pluginMcp: PluginMcpModule = {
                         clipTask.children = [clipTask.task];
                     } catch (cause) { note("task", cause); }
                 }
+                let comfy: Record<string, unknown> | undefined;
+                try { comfy = await context.comfyUi?.status?.(errors.clipTask && !scope ? undefined : { h3: true, scope }); }
+                catch (cause) { note("comfyui", cause); }
                 const backendReady = !("backend" in errors) && (backend ? backend.ok === true : comfy?.ok === true);
-                const ready = backendReady && comfy?.connected === true && comfy?.engineConnected === true;
+                const readiness = comfy?.h3;
+                const ready = backendReady && comfy?.engineConnected === true && !(errors.clipTask && !scope)
+                    && (readiness === undefined ? comfy.connected === true : recordOf(readiness).ready === true);
                 return {
                     ok: true,
                     ready,
+                    ...(readiness !== undefined ? { readiness } : {}),
                     backend: backend ? { ok: Boolean(backend.ok), protocolVersion: backend.protocolVersion, node: backend.node, pid: backend.pid, url: (context.backend as { backendUrl?: string }).backendUrl } : { url: (context.backend as { backendUrl?: string }).backendUrl },
                     engine: comfy ? { connected: comfy.engineConnected === true, url: String(comfy.engine || ""), engine: comfy.engine ?? null } : undefined,
                     executor: comfy ? { connected: comfy.connected === true, url: String(comfy.url || ""), checkedAt: comfy.checkedAt, failedStage: comfy.failedStage, httpStatus: comfy.httpStatus } : undefined,

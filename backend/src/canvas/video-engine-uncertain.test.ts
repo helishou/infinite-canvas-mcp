@@ -30,6 +30,7 @@ for (const c of [
             calls.push(`${init?.method || "GET"} ${path}`);
             if (path.startsWith("/v1/models/")) return Response.json({ id: "custom/pipe.json", ...((c.pin || c.autoPin) ? { workflow_revision: revision } : {}) });
             if (init?.method === "POST") return Response.json(c.body, { status: 503 });
+            if (path.startsWith("/v1/video-submissions/")) return Response.json({ error: "unavailable" }, { status: 404 });
             if (path === "/v1/videos/original") return Response.json({ status: "completed", media: [{ url: baseUrl + "/media/original.mp4", mime_type: "video/mp4" }] });
             assert.equal(path, "/media/original.mp4");
             return new Response(mp4, { headers: { "content-type": "video/mp4" } });
@@ -47,19 +48,16 @@ for (const c of [
             assert.equal(receipt?.baseUrl, baseUrl);
             assert.equal(stores.media.meta(task.outputs[0]?.storageKey)?.mimeType, "video/mp4");
         } else {
-            assert.equal(task.status, "running");
+            assert.equal(task.status, "failed");
+            assert.equal(task.result?.engineSubmissionPending, true);
             assert.match(task.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
             assert.equal(submissionDecision(task, stores.tasks.events(taskId)), "reconcile");
             if (c.incomplete) assert.equal(receipt?.engineTaskId, "original");
             else assert.equal(receipt, undefined);
-            const restarted = make();
-            restarted.resume(task);
-            assert.throws(() => restarted.retry(stores.tasks.get(taskId)!), /原执行引擎/);
-            restarted.cancel(taskId);
-            assert.throws(() => restarted.retry(stores.tasks.get(taskId)!), /原执行引擎/);
-            await new Promise(resolve => setImmediate(resolve));
+            assert.throws(() => make().retry(task), /原执行引擎/);
+            assert.equal(calls.some(call => call.startsWith("GET /v1/video-submissions/")), true);
         }
-        assert.deepEqual(calls, [
+        assert.deepEqual(calls.filter(call => !call.startsWith("GET /v1/video-submissions/")), [
             "GET /v1/models/custom%2Fpipe.json",
             "POST /v1/videos" + ((c.pin || c.autoPin) ? "/pinned" : ""),
             ...(c.recover ? ["GET /v1/videos/original", "GET /media/original.mp4"] : []),
@@ -137,12 +135,12 @@ test("a mismatched observation cannot attach another job's output; restart obser
     const { taskId } = dispatcher.start({ model, prompt: "test" });
     await new Promise(resolve => setImmediate(resolve));
     const pending = stores.tasks.get(taskId)!;
-    assert.equal(pending.status, "running");
+    assert.equal(pending.status, "failed");
     assert.match(pending.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
     assert.equal(pending.outputs.length, 0);
     assert.throws(() => dispatcher.retry(pending), /原执行引擎/);
     restored = true;
-    make().resume(pending);
+    await make().reclaim(pending.id);
     for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status === "running"; i++) await new Promise(resolve => setTimeout(resolve, 5));
     const finished = stores.tasks.get(taskId)!;
     assert.equal(finished.status, "succeeded");
@@ -158,6 +156,7 @@ test("a deterministic rejection can be corrected; a conflicting 409 task identit
     let posts = 0;
     t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
         if (new URL(url).pathname.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (new URL(url).pathname.includes("/v1/video-submissions/")) return Response.json({}, { status: 404 });
         assert.equal(init?.method, "POST");
         return ++posts === 1 ? Response.json({ error: "bad field" }, { status: 422 })
             : Response.json({ task_id: "other", error: { message: "colliding identity", task_id: "conflict" } }, { status: 409 });
@@ -170,7 +169,8 @@ test("a deterministic rejection can be corrected; a conflicting 409 task identit
     const next = dispatcher.retry(rejected);
     await new Promise(resolve => setImmediate(resolve));
     const conflict = stores.tasks.get(next.id)!;
-    assert.equal(conflict.status, "running");
+    assert.equal(conflict.status, "failed");
+    assert.equal(conflict.result?.engineSubmissionPending, true);
     assert.match(conflict.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
     assert.throws(() => dispatcher.retry(conflict), /原执行引擎/);
     assert.equal(posts, 2);
@@ -215,4 +215,74 @@ test("runner verdict: only a matching terminal engine receipt can identify a mis
     assert.equal((child.result?.submission as any)?.outcome, "accepted", "the engine accepted this task");
     assert.equal(stores.tasks.events(taskId).find(e => e.type === "engine_submitted")?.payload.engineTaskId, "original");
     assert.equal(creates, 1);
+});
+
+test("exact request receipt can restore a missing POST receipt after restart and rejects foreign evidence", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const make = () => new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let requestId = "", lookup = 0, posts = 0;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json", workflow_revision: revision });
+        if (init?.method === "POST") {
+            posts++;
+            requestId = new Headers(init.headers).get("x-canvas-video-request-id")!;
+            assert.match(requestId, /^[a-f0-9-]{36}$/);
+            return Response.json({ error: "generic proxy outage" }, { status: 503 });
+        }
+        if (url === baseUrl + "/v1/video-submissions/" + requestId) {
+            lookup++;
+            return Response.json({ object: "canvas.video_submission.v1", request_id: lookup === 1 ? "foreign" : requestId,
+                outcome: "accepted", model: "custom/pipe.json", workflow_revision: revision, task_id: "same-engine-job" });
+        }
+        if (url === baseUrl + "/v1/videos/same-engine-job") return Response.json({ id: "same-engine-job", status: "completed",
+            media: [{ url: baseUrl + "/media/original.mp4", mime_type: "video/mp4" }] });
+        assert.equal(url, baseUrl + "/media/original.mp4");
+        return new Response(mp4, { headers: { "content-type": "video/mp4" } });
+    });
+    const { taskId } = make().start({ model, prompt: "exact recovery", workflowRevisionPin: pin });
+    for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    const held = stores.tasks.get(taskId)!;
+    assert.equal(held.result?.engineSubmissionPending, true);
+    assert.equal(stores.tasks.events(taskId).find(e => e.type === "engine_video_request")?.payload.requestId, requestId);
+    assert.equal(stores.tasks.events(taskId).some(e => e.type === "engine_submitted"), false);
+    await make().reclaim(taskId);
+    for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status !== "succeeded"; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(stores.tasks.get(taskId)?.status, "succeeded");
+    assert.equal(stores.tasks.events(taskId).find(e => e.type === "engine_submitted")?.payload.engineTaskId, "same-engine-job");
+    assert.equal(posts, 1);
+    assert.equal(lookup, 2);
+});
+
+test("only exact explicit pre-submit rejection unlocks a prior generic 503", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let requestId = "", posts = 0, exactRejection = false;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (init?.method === "POST") {
+            posts++;
+            requestId = new Headers(init.headers).get("x-canvas-video-request-id")!;
+            return Response.json({ error: "generic 503" }, { status: 503 });
+        }
+        assert.equal(url, baseUrl + "/v1/video-submissions/" + requestId);
+        if (!exactRejection) return Response.json({ queue_running: [], queue_pending: [] });
+        return Response.json({ object: "canvas.video_submission.v1", request_id: requestId,
+            outcome: "not_submitted", model: "custom/pipe.json", workflow_revision: null });
+    });
+    const original = dispatcher.start({ model, prompt: "no false negative" });
+    for (let i = 0; i < 300 && stores.tasks.get(original.taskId)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    assert.throws(() => dispatcher.retry(stores.tasks.get(original.taskId)!), /原执行引擎/);
+    exactRejection = true;
+    const settled = await dispatcher.reclaim(original.taskId);
+    assert.equal(settled.id, original.taskId);
+    assert.equal(settled.result?.engineSubmissionPending, undefined);
+    assert.match(settled.error || "", /确认本次请求未提交/);
+    const newTask = dispatcher.retry(settled);
+    assert.notEqual(newTask.id, original.taskId);
+    for (let i = 0; i < 300 && stores.tasks.get(newTask.id)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(posts, 2);
 });

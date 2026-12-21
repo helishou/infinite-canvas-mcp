@@ -1783,10 +1783,11 @@ export class BackendDatabase {
             if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
             const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined },
-                metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
+                metadataDelete: task.result?.engineSubmissionPending === true ? (status === "cancelled" ? ["errorDetails"] : [])
+                    : status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
             operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
-                { runtimeWrite: true, operationId: `video-task-failed:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
+                { runtimeWrite: true, operationId: `video-task-${task.result?.engineSubmissionPending === true ? "held" : "failed"}:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
             return { project: result.project, operations: result.operations };
     }
 

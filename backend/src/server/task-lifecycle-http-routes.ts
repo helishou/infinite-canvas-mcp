@@ -210,7 +210,9 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       events.publish({ type: "task.updated", entityId: task.id, payload: task });
       res.json({ ok: true, task });
     } catch (error) {
-      res.status(409).json({ ok: false, error: (error as Error).message });
+      const failure = error as Error & { code?: string; taskId?: string };
+      res.status(409).json({ ok: false, error: failure.message, ...(failure.code ? { code: failure.code } : {}),
+        ...(failure.taskId ? { taskId: failure.taskId } : {}) });
     }
   });
   app.post(canvasTaskActionRoute("retry"), async (req, res) => {

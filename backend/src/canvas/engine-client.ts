@@ -87,6 +87,7 @@ export type EngineImageRequest = {
 export type EngineVideoRequest = {
     model: string;
     expectedWorkflowRevision?: string;
+    requestId?: string;
     prompt?: string;
     fields: Record<string, unknown>;
     images?: string[];
@@ -240,7 +241,8 @@ export class CanvasEngineClient {
         if (expected !== undefined && !/^v1:[a-f0-9]{64}$/.test(expected)) throw new EngineRequestError("无效的工作流版本", 400);
         // A separate path fails closed on old engines. Never retry a rejected pin as an ordinary POST.
         const body = await this.request<{ id?: string; workflow_revision?: string }>(expected ? "/v1/videos/pinned" : "/v1/videos", {
-            method: "POST",
+            method: "POST", redirect: "error",
+            ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId } } : {}),
             body: JSON.stringify({
                 model: request.model,
                 ...(expected ? { expected_workflow_revision: expected } : {}),
@@ -256,11 +258,25 @@ export class CanvasEngineClient {
                 ...(request.size ? { size: request.size } : {}),
             }),
         });
-        const taskId = engineJobId(body.id);
+        const taskId = engineJobId(body?.id);
         if (!taskId) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
         // Keep the real task ID even for an incomplete receipt. A missing or mismatched
         // revision is unknown, never evidence that the workflow matched or should be rerun.
         return { taskId, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
+    }
+
+    /** Only the exact, versioned engine receipt is evidence. A missing row/HTTP 404 is not rejection. */
+    async lookupVideoSubmission(requestId: string, model: string, expected?: string): Promise<
+        { outcome: "accepted"; taskId: string; workflowRevision?: string } | { outcome: "not_submitted" } | null> {
+        const body = await this.request<{
+            object?: string; request_id?: string; model?: string; workflow_revision?: string;
+            outcome?: string; task_id?: string;
+        }>(`/v1/video-submissions/${encodeURIComponent(requestId)}`, { cache: "no-store", redirect: "error" });
+        if (body?.object !== "canvas.video_submission.v1" || body.request_id !== requestId || body.model !== model
+            || (body.workflow_revision ?? undefined) !== expected) return null;
+        if (body.outcome === "not_submitted" && body.task_id == null) return { outcome: "not_submitted" };
+        const taskId = engineJobId(body.task_id);
+        return body.outcome === "accepted" && taskId ? { outcome: "accepted", taskId, ...(expected ? { workflowRevision: expected } : {}) } : null;
     }
 
     /** 轮询中可重试的瞬时错误：网络断线(status=0)、请求超时/冲突/过早/限流、5xx、任务暂不可见(404)。 */

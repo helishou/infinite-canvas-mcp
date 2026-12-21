@@ -1018,7 +1018,7 @@ test("workflow reuse follows formal cross-node continuation independent of canva
 });
 
 test("H3 stall after an ambiguous POST remains an observation of the same child, never a retryable pipeline failure", async t => {
-    const f = skipFixture(t, [pendingClip("s1")]);
+    const f = skipFixture(t, [pendingClip("s1"), pendingClip("s2")]);
     let posts = 0;
     const dispatcher = {
         generationSettings() { return {}; },
@@ -1027,19 +1027,42 @@ test("H3 stall after an ambiguous POST remains an observation of the same child,
             const id = String(request.clientTaskId);
             const child = f.stores.tasks.create(id, "canvas-video", { model: request.model }, request.params || {});
             bind?.(child);
+            if (request.params.canvasBinding.segmentId === "s2") { f.completeChild(id); return { taskId: id }; }
             f.stores.tasks.update(id, { status: "running", error: "等待原任务核验", result: { submission: {
                 version: 1, outcome: "unknown", retryClass: "reconcile_submission", provider: "local", intentAt: Date.now(),
             } } });
             f.db.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(new Date(Date.now() - 60 * 60_000).toISOString(), id);
             return { taskId: id };
         },
+        async reclaim(id: string) {
+            f.completeChild(id);
+            return f.stores.tasks.get(id)!;
+        },
     };
-    const parent = new CanvasH3Runner(f.stores, f.events, dispatcher as never).start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-unverified");
+    const runner = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const parent = runner.start({ projectId: "p", nodeId: "n", segmentId: "s1" }, "parent-unverified");
     const done = await f.settle(parent.id);
     assert.equal(posts, 1);
     assert.match(done.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
     const { jobRetryBlockReason } = await import("../drama/pipeline/execution.js");
     assert.ok(jobRetryBlockReason({ kind: "segment_video", error: done.error, task_id: done.id }));
+    assert.equal(done.result?.phase, "awaiting_submission_reconciliation");
+    assert.equal(f.segment("s1").status, "error");
+    assert.equal(f.segment("s1").runtimeTaskId, done.result?.currentChildTaskId);
+    assert.throws(() => runner.start({ projectId: "p", nodeId: "n", segmentId: "s1", forceRegenerate: true }, "do-not-repeat"), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    const sibling = runner.start({ projectId: "p", nodeId: "n", segmentId: "s2" }, "unrelated-sibling");
+    assert.equal((await f.settle(sibling.id)).status, "succeeded");
+    assert.equal(posts, 2);
+    const restarted = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    // Re-enact a killed parent driver: the child is still an unresolved local observer.
+    const zombie = f.stores.tasks.update(done.id, { status: "running" });
+    assert.equal(await restarted.reconcileOrphanedRunning(zombie), true);
+    assert.equal(f.stores.tasks.get(done.id)?.status, "failed");
+    const recovered = await restarted.reclaim(done.id);
+    assert.equal(recovered.id, done.id);
+    assert.equal(recovered.status, "succeeded");
+    assert.equal(f.segment("s1").resultStorageKey, done.result?.currentChildTaskId);
+    assert.equal(posts, 2, "recovering the exact child did not submit generation");
 });
 
 test("runner verdict: only the failed Clip receives the resource correction and UI error", async t => {

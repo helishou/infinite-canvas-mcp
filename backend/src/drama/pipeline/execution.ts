@@ -68,6 +68,9 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
 }
 
 export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payload: Record<string, unknown>) {
+    if (job.status === "running" && job.task_id && payload.submissionReviewForTaskId === job.task_id) {
+        return "原生成请求等待对账；不占调度位，不重新提交";
+    }
     if (job.status === "running" && job.task_id && payload.receiptMissingForTaskId === job.task_id) {
         return "原任务已不可查，保留原任务号等待核验，不自动重发";
     }

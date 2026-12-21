@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { pluginMcp } from "./mcp.js";
 
-function fixture(options: { segment?: Record<string, unknown>; tasks?: Record<string, unknown>; comfyError?: boolean; taskError?: boolean } = {}) {
+function fixture(options: { segment?: Record<string, unknown>; tasks?: Record<string, unknown>; comfyError?: boolean; taskError?: boolean; comfyStatus?: Record<string, unknown> } = {}) {
     const segment: Record<string, unknown> = {
         id: "s1", title: "第一段", duration: 8, taskMode: "ref2va", status: "loading", progress: 0.4,
         prompt: "雨夜长街，灯笼高悬。雨夜长街行人稀少。",
@@ -61,9 +61,10 @@ function fixture(options: { segment?: Record<string, unknown>; tasks?: Record<st
     const context: any = {
         backend,
         comfyUi: {
-            status: async () => {
+            status: async (query?: unknown) => {
+                calls.push({ statusQuery: query });
                 if (options.comfyError) throw Object.assign(new Error("Backend GET /comfy/status failed: HTTP 503"), { status: 503, kind: "http" });
-                return { ok: true, connected: true, url: "http://127.0.0.1:8188", engine: "engine-1", engineConnected: true };
+                return { ok: true, connected: true, url: "http://127.0.0.1:8188", engine: "engine-1", engineConnected: true, ...options.comfyStatus };
             },
         },
         getCanvasProject: async () => project,
@@ -115,6 +116,30 @@ test("h3_status 一次返回 backend、engine/ComfyUI、队列与当前任务", 
     assert.equal(status.currentTask.id, "child-1");
     assert.equal(status.parentTask.id, "parent-1");
     assert.equal(status.errors, undefined);
+});
+
+test("h3_status 用 Clip 的实际身份查询 Tela 就绪，ComfyUI 离线仍保留独立诊断", async () => {
+    const readiness = { ready: true, state: "on_demand", driver: "tela", model: "tela-preset" };
+    const { handlers, calls } = fixture({
+        segment: { productionClipProjection: { targetId: "formal-segment" } },
+        comfyStatus: { connected: false, failedStage: "executor_probe", h3: readiness },
+    });
+    const status: any = await handlers.h3_status!({ projectId: "project-1", segmentId: "formal-segment" });
+    assert.equal(status.ready, true);
+    assert.deepEqual(status.readiness, readiness);
+    assert.equal(status.executor.connected, false);
+    assert.equal(status.executor.failedStage, "executor_probe");
+    assert.deepEqual(calls[0].statusQuery, { h3: true, scope: { projectId: "project-1", nodeId: "h3-1", segmentId: "s1" } });
+});
+
+test("h3_status 不用在线 ComfyUI 或默认模型覆盖未就绪的实际目标", async () => {
+    const { handlers } = fixture({ comfyStatus: { h3: { ready: false, state: "offline", driver: "tela" } } });
+    const defaultStatus: any = await handlers.h3_status!({});
+    assert.equal(defaultStatus.executor.connected, true);
+    assert.equal(defaultStatus.ready, false);
+    const invalid: any = await handlers.h3_status!({ projectId: "project-1", segmentId: "missing" });
+    assert.equal(invalid.ready, false);
+    assert.equal(invalid.errors.clipTask.code, "SERVICE_UNAVAILABLE");
 });
 
 test("h3_status 子项 503 返回结构化错误码而非空数据", async () => {

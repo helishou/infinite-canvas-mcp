@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
@@ -401,6 +402,14 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
         assert.deepEqual(seen[0], { model: "tela-h3", prompt: "Start at the supplied opening frame; follow <Picture 1>.", fields: {},
             images: [picture], videos: [`data:video/mp4;base64,${MP4.toString("base64")}`], first_frame: picture,
             seed: 42, seconds: 7, size: "1280x704" });
+        const fingerprintEvent = stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_reference_fingerprints");
+        const png = Buffer.from(picture.split(",")[1], "base64");
+        const fingerprint = (slot: string, mimeType: string, bytes: Buffer) =>
+            ({ slot, mimeType, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+        assert.deepEqual(fingerprintEvent?.payload.references, [
+            fingerprint("images[0]", "image/png", png), fingerprint("videos[0]", "video/mp4", MP4),
+            fingerprint("first_frame", "image/png", png),
+        ]);
         assert.deepEqual(await stores.media.read(String(media.storageKey)), MP4);
         assert.equal(stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_submitted")?.payload.engineTaskId, "engine-video-1");
         assert.equal(dispatcher.cancel("canvas-video-parent").status, "cancelled");

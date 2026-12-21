@@ -1631,7 +1631,7 @@ export class DramaPipeline {
                         segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
                         manualForceRegenerate: true, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
                         recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
-                        awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
+                        awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
                     });
                     return this.store.requeueForRetry(cancelled.row.id);
                 })) {
@@ -1710,7 +1710,7 @@ export class DramaPipeline {
         const queue = this.queueIndex(this.store.listJobs(dramaId));
         const gates = queue.gates(approvals, released, Boolean(this.optionsOf(dramaId).sampleMode));
         const activeEpisodes = new Set(queue.jobs.filter(job => job.status === "running"
-            && (!job.task_id || queue.payload(job).receiptMissingForTaskId !== job.task_id))
+            && (!job.task_id || (queue.payload(job).receiptMissingForTaskId !== job.task_id && queue.payload(job).submissionReviewForTaskId !== job.task_id)))
             .map(job => episodeOf(job, queue.payload(job))).filter(Boolean));
         const episodeWindow = this.episodeWindowOf(dramaId);
         let claims = 0;
