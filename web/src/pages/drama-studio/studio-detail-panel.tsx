@@ -5527,9 +5527,9 @@ function fmtDur(sec: number): string {
 
 /** 更新时间码时复用整张表；切镜与打字也只需刷新高亮或批注实际变化的行。 */
 const FinalShotRow = memo(function FinalShotRow({
-    shot, i, active, playable, note, previewRowRefs, seekPreviewShot, updateNote, onNoteKeyDown,
+    shot, i, active, playable, note, noteDisabled, previewRowRefs, seekPreviewShot, updateNote, onNoteKeyDown,
 }: {
-    shot: FinalPreviewShot; i: number; active: boolean; playable: boolean; note: string;
+    shot: FinalPreviewShot; i: number; active: boolean; playable: boolean; note: string; noteDisabled?: boolean;
     previewRowRefs: React.RefObject<Array<HTMLDivElement | null>>;
     seekPreviewShot: (shot: FinalPreviewShot) => void;
     updateNote: (shotKey: string, text: string) => void;
@@ -5571,8 +5571,9 @@ const FinalShotRow = memo(function FinalShotRow({
                     onChange={(e) => updateNote(shot.key, e.target.value)}
                     onKeyDown={(e) => onNoteKeyDown(e, i)}
                     placeholder="填写修改意见…"
-                    title="空格播放/暂停，↑↓切换镜头，←→快退/快进3秒；失焦自动保存，点「提交给导演」汇总交回导演"
-                    className="w-full rounded border border-border bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
+                    disabled={noteDisabled}
+                    title={noteDisabled ? "旧版整集仅供回看；切到当前分段后再填写修改意见" : "空格播放/暂停，↑↓切换镜头，←→快退/快进3秒；失焦自动保存，点「提交给导演」汇总交回导演"}
+                    className="w-full rounded border border-border bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary disabled:cursor-not-allowed disabled:opacity-50"
                     data-studio-shot-note={shot.no}
                 />
             </span>
@@ -5598,6 +5599,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const slots = useMemo(() => finalClipSlots(source, clipMedia, clipGroups), [source, clipMedia, clipGroups]);
     const clips = useMemo(() => slots.filter((clip): clip is StudioClipMedia => Boolean(clip)), [slots]);
     const [selectedSegmentId, setSelectedSegmentId] = useState("");
+    const [previewCurrentSegments, setPreviewCurrentSegments] = useState(false);
     const [cutpointSelection, setCutpointSelection] = useState<CutpointSelection | null>(null);
     const segmentId = useCallback((i: number) => str(segments[i]?.id || slots[i]?.id), [segments, slots]);
     const pickedClip = slots.findIndex((clip, i) => clip && segmentId(i) === selectedSegmentId);
@@ -5605,7 +5607,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const clipPreview = slots[activeClip];
     // 影策 finalStale：只用真实产物对账（段输入 hash 变化 / 段视频晚于成片合成时间），不读只写不更新的 stale 字段。
     const finalStale = useMemo(() => deriveFinalStale(production, clips), [production, clips]);
-    const previewFinal = hasArchivedFinal && !finalStale;
+    // Keep the saved full cut playable after its inputs go stale. Segment review is a separate,
+    // explicit mode because comments must stay attached to the currently selected segment video.
+    const previewFinal = hasArchivedFinal && (!finalStale || !previewCurrentSegments);
+    const previewFinalIsStale = previewFinal && finalStale;
     const videoRef = useRef<HTMLVideoElement>(null);
     // 视频播放器的进度按片源隔离；跨段 seek 只在目标片源 metadata 到齐之后执行。
     const [previewPosition, setPreviewPosition] = useState({ key: "", time: 0, duration: 0 });
@@ -5743,11 +5748,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         onSeeked: onPreviewTime,
     };
     // 未合成也保留全部行；仅成片按成片实测时长做全局缩放，局部播放器使用段内坐标。
-    const finalDuration = previewFinal ? previewDuration : 0;
+    const finalDuration = previewFinal && !previewFinalIsStale ? previewDuration : 0;
     const previewTimeline = useMemo(() => finalDuration > 0
         ? finalPreviewTimeline(source, clipMedia, { clipGroups, videoDuration: finalDuration })
         : plannedTimeline, [source, clipMedia, clipGroups, finalDuration, plannedTimeline]);
-    const activeShotIndex = playerKey ? activePreviewShotIndex(previewTimeline.shots, previewTime,
+    const activeShotIndex = playerKey && !previewFinalIsStale ? activePreviewShotIndex(previewTimeline.shots, previewTime,
         previewFinal ? undefined : { segmentIndex: activeClip, duration: previewDuration }) : -1;
     const activeShot = previewTimeline.shots[activeShotIndex];
     const activeWindow = activeShot && previewShotWindow(activeShot, previewFinal ? undefined : previewDuration);
@@ -5758,15 +5763,16 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const dialogueTarget = str(segments[dialogueIndex]?.id);
     // 已删除镜头的残留批注不能让按钮亮起来。
     const hasReviewNotes = useMemo(
-        () => previewTimeline.shots.some((shot) => Boolean((noteDraft[shot.key] || "").trim())),
-        [previewTimeline.shots, noteDraft],
+        () => !previewFinalIsStale && previewTimeline.shots.some((shot) => Boolean((noteDraft[shot.key] || "").trim())),
+        [previewFinalIsStale, previewTimeline.shots, noteDraft],
     );
     const adjacentShotIndex = useCallback((from: number, delta: -1 | 1) => {
+        if (previewFinalIsStale) return -1;
         for (let i = from + delta; i >= 0 && i < previewTimeline.shots.length; i += delta) {
             if (previewFinal || previewTimeline.shots[i].clipKey) return i;
         }
         return -1;
-    }, [previewFinal, previewTimeline.shots]);
+    }, [previewFinal, previewFinalIsStale, previewTimeline.shots]);
     const previousShotIndex = adjacentShotIndex(activeShotIndex, -1);
     const nextShotIndex = adjacentShotIndex(activeShotIndex, 1);
     const updateNote = useCallback((shotKey: string, text: string) => {
@@ -5905,7 +5911,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     }, [previewTimeline.shots, adjacentShotIndex, seekPreviewShot, syncPreviewTime, playerKey]);
     const previewRows = useMemo(() => previewTimeline.shots.map((shot, i) => (
         <Fragment key={shot.key}>
-            <FinalShotRow shot={shot} i={i} active={i === activeShotIndex} playable={previewFinal || Boolean(shot.clipKey)} note={noteDraft[shot.key] ?? ""}
+            <FinalShotRow shot={shot} i={i} active={i === activeShotIndex} playable={!previewFinalIsStale && (previewFinal || Boolean(shot.clipKey))} note={noteDraft[shot.key] ?? ""} noteDisabled={previewFinalIsStale}
                 previewRowRefs={previewRowRefs} seekPreviewShot={seekPreviewShot} updateNote={updateNote}
                 onNoteKeyDown={onNoteKeyDown} />
             {shot.segmentIndex < segments.length - 1 && cutpointShots[shot.segmentIndex]?.last === shot.no && <div className="flex items-center gap-2 px-2 py-0.5">
@@ -5917,7 +5923,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                 <span className="h-px flex-1 bg-border" aria-hidden />
             </div>}
         </Fragment>
-    )), [previewTimeline.shots, activeShotIndex, previewFinal, noteDraft, seekPreviewShot, updateNote, onNoteKeyDown, cutpointShots, segments.length, openCutpoint, t]);
+    )), [previewTimeline.shots, activeShotIndex, previewFinal, previewFinalIsStale, noteDraft, seekPreviewShot, updateNote, onNoteKeyDown, cutpointShots, segments.length, openCutpoint, t]);
     // 跟随播放：高亮镜始终锁定在 sticky 表头正下方，切镜时平滑滚一行；镜内进度由进度条表达。
     // 早期按镜内进度插值滚动会让高亮行一路飘到表头上方被遮住，与画面错开，这里改为按镜锁定。
     const pausePreviewFollow = () => {
@@ -5972,10 +5978,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             {previewTimeline.shots.length ? (
                                 <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/55 to-transparent px-3 pb-4 pt-2 text-[11px] text-white/90" data-studio-preview-hud>
                                     <span className="truncate" data-studio-preview-label>{previewFinal
-                                        ? t("studioLayout.finalEpisodePreview", { episode: ep.no })
+                                        ? t(previewFinalIsStale ? "studioLayout.finalPreviousPreview" : "studioLayout.finalEpisodePreview", { episode: ep.no })
                                         : clipPreview ? t("studioLayout.finalClipPreview", { segment: activeClip + 1 })
                                         : t("studioLayout.finalNoPreview")}</span>
-                                    <span className="shrink-0" data-studio-preview-shot>分镜 {activeShot?.no ?? "—"} · {fmtDur(activeShot?.sec || 0)}</span>
+                                    {previewFinalIsStale
+                                        ? <span className="shrink-0" data-studio-preview-shot>旧版画面 · 不同步当前分镜</span>
+                                        : <span className="shrink-0" data-studio-preview-shot>分镜 {activeShot?.no ?? "—"} · {fmtDur(activeShot?.sec || 0)}</span>}
                                     <span className="shrink-0 tabular-nums" data-studio-preview-timecode>时间码: {formatPreviewTimecode(previewTime)}</span>
                                 </div>
                             ) : null}
@@ -6102,6 +6110,13 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {rendering ? "正在重新合成成片…" : t("studioLayout.finalReviewByClip")}
                             </p>
                         ) : null}
+                        {hasArchivedFinal && finalStale ? (
+                            <button type="button" data-studio-preview-source-toggle
+                                onClick={() => setPreviewCurrentSegments((current) => !current)}
+                                className="mt-2 inline-flex items-center rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
+                                {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
+                            </button>
+                        ) : null}
                         <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段</div>
                         {segments.length > 0 && <div className="mt-1 text-muted-foreground" data-studio-final-readiness>{[
                             t("studioLayout.finalReadyCount", { ready: readiness.ready, total: segments.length }),
@@ -6140,8 +6155,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Download className="size-3.5" /> 下载当前片段
                         </button>
-                        <StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}
-                            pausePreview={() => videoRef.current?.pause()} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} />
+                        {!previewFinalIsStale ? <StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}
+                            pausePreview={() => videoRef.current?.pause()} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} /> : null}
                         {/* 影策 final-view.tsx:110-111：无剧情段时禁用导出，title 说明检查内容。 */}
                         <button type="button" disabled={!segments.length} title="检查可用剧情段、缺段与旧版本后，导出剪映草稿" onClick={onExportJianying} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Scissors className="size-3.5" /> 导出剪映草稿
