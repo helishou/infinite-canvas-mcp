@@ -5302,7 +5302,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                     // 本地真值=previewVersion（独立预览弹窗正展示的版本），不切换当前版本，徽标如实表示「此版本正在预览」，不伪造行内切换。
                                                     const previewing = previewVersion?.id === v.id;
                                                     // 只在画布 Clip results[] 里留存的版本没有生成日志，如实标「画布留存」。
-                                                    const metaNote = [v.canvasKept ? "画布留存" : "", v.current ? "当前" : ""].filter(Boolean).join(" · ");
+                                                    const metaNote = [v.canvasKept ? "画布留存" : "", v.current ? "当前" : "", v.previewOnlyReason].filter(Boolean).join(" · ");
                                                     return (
                                                         <div
                                                             key={v.id}
@@ -5343,7 +5343,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
-                                                        {v.storageKey && (v.canvasKept ? !v.current : v.version !== null) ? (
+                                                        {!v.previewOnlyReason && v.storageKey && (v.canvasKept ? !v.current : v.version !== null) ? (
                                                             <Popconfirm
                                                                 title={`把 V${v.version ?? "?"} 设为本段当前视频？`}
                                                                 description={v.canvasKept ? "此版本只留存了视频，提示词和分镜保持不变。" : "恢复此版本保存的提示词和分镜。旧记录可能不完整，不会重新生成或删除其他版本。"}
