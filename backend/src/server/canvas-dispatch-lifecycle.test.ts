@@ -105,7 +105,8 @@ for (const [mode, model, bucket] of [
             assert.deepEqual(logs, [closed]);
             assert.deepEqual(logs.map((log: { status: string }) => log.status), ["cancelled"]);
             assert.equal(logs[0].waitReason, undefined);
-            assert.equal((await request(canvasTaskActionPath(id, "cancel"), {}, 409)).code, "TASK_TERMINAL");
+            if (mode === "video") assert.equal((await request(canvasTaskActionPath(id, "cancel"), {})).task.status, "cancelled");
+            else assert.equal((await request(canvasTaskActionPath(id, "cancel"), {}, 409)).code, "TASK_TERMINAL");
         } finally { release(); await flush(); }
     });
 }

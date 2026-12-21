@@ -42,24 +42,33 @@ export async function verifyStudioClipStopTarget(intent: StudioClipStopIntent, r
     const children = await readTasks(intent.childTaskId, true);
     if (children.length !== 1) return;
     const child = children[0];
-    if (child.id !== intent.childTaskId || child.kind !== "canvas-video" || !active(child)
-        || taskOwnerField(child, "projectId") !== intent.projectId
+    if (child.id !== intent.childTaskId || taskOwnerField(child, "projectId") !== intent.projectId) return;
+    if (child.kind === "canvas-h3-run") {
+        const exact = await readTasks(child.id, false);
+        return exact.length === 1 ? verifyParent(intent, exact[0], child.id, true) : undefined;
+    }
+    if (child.kind !== "canvas-video"
         || taskOwnerField(child, "nodeId") !== intent.nodeId || taskOwnerField(child, "segmentId") !== intent.segmentId) return;
 
     const parentId = taskOwnerField(child, "parentTaskId");
     if (!parentId) {
         // Contradictory parent claims must not silently turn a batch task into a single task.
         if (taskOwnerClaims(child, "parentTaskId").size) return;
-        return { taskId: child.id, batch: false };
+        if (active(child)) return { taskId: child.id, batch: false };
+        return;
     }
     const parents = await readTasks(parentId, false);
     if (parents.length !== 1) return;
-    const parent = parents[0];
+    return verifyParent(intent, parents[0], parentId);
+}
+
+function verifyParent(intent: StudioClipStopIntent, parent: BackendRuntimeTask, parentId: string, requirePlan = false): StudioClipStopTarget | undefined {
     if (parent.id !== parentId || parent.kind !== "canvas-h3-run" || !active(parent)
         || taskOwnerField(parent, "projectId") !== intent.projectId) return;
     const runPlan = parent.input?.runPlan as { plans?: unknown } | undefined;
     const result = parent.result as { plans?: unknown } | null | undefined;
     const plans = Array.isArray(runPlan?.plans) ? runPlan.plans : Array.isArray(result?.plans) ? result.plans : undefined;
+    if (requirePlan && !plans) return;
     if (plans && !plans.some(plan => plan?.nodeId === intent.nodeId && plan?.segmentId === intent.segmentId)) return;
     return { taskId: parent.id, batch: !plans || plans.length > 1, plannedClips: plans?.length };
 }

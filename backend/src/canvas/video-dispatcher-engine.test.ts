@@ -403,51 +403,36 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
             seed: 42, seconds: 7, size: "1280x704" });
         assert.deepEqual(await stores.media.read(String(media.storageKey)), MP4);
         assert.equal(stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_submitted")?.payload.engineTaskId, "engine-video-1");
-        await assert.rejects(() => dispatcher.cancel("canvas-video-parent"), /任务不存在|not found/);
-        assert.equal(stores.tasks.get("canvas-video-parent")?.status, "running");
+        assert.equal(dispatcher.cancel("canvas-video-parent").status, "cancelled");
     } finally {
         db.close();
         await fake.close();
     }
 });
 
-test("Tela cancellation reconciles only the matching original engine receipt", async () => {
-    const requests: Array<[string | undefined, string | undefined]> = [];
-    let reply = { id: "engine-video-1", status: "running" };
-    const server = http.createServer((req, res) => {
-        requests.push([req.method, req.url]);
-        assert.equal(req.headers.authorization, "Bearer t0ken");
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify(reply));
-    });
+test("local video cancellation never asks the remote engine for permission", async () => {
+    const requests: string[] = [];
+    const server = http.createServer((req, res) => { requests.push(req.url || ""); res.writeHead(503).end(); });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as {port: number}).port;
-    const base = "http://127.0.0.1:" + port;
+    const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
     const { db, stores, dispatcher } = makeDispatcher(base);
-    const id = "canvas-video-parent";
     try {
-        stores.tasks.addEvent(id, "tela_submission_started", {});
-        await assert.rejects(dispatcher.cancel(id), /尚无可核实/);
+        for (const mode of ["tela-no-receipt", "tela-with-receipt", "comfy"]) {
+            stores.tasks.create(mode, "canvas-video", { model: "ch1::tela-h3" }, {});
+            stores.tasks.update(mode, { status: "running" });
+            if (mode.startsWith("tela")) stores.tasks.addEvent(mode, "tela_submission_started", {});
+            if (mode !== "tela-no-receipt") stores.tasks.addEvent(mode, "engine_submitted", { engineTaskId: "engine-video-1", baseUrl: base, model: "ch1::tela-h3" });
+            assert.equal(dispatcher.cancel(mode).status, "cancelled");
+            assert.equal(dispatcher.cancel(mode).status, "cancelled");
+            assert.equal(stores.tasks.events(mode).filter(e => e.type === "engine_cancel_confirmed").length, 0);
+        }
+        await new Promise(resolve => setTimeout(resolve, 30));
         assert.deepEqual(requests, []);
-
-        stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "engine-video-1", baseUrl: base, model: "ch1::tela-h3" });
-        await assert.rejects(dispatcher.cancel(id), /未确认本段已取消/);
-        reply.status = "succeeded";
-        await assert.rejects(dispatcher.cancel(id), /未确认本段已取消/);
-        reply = { id: "wrong-task", status: "cancelled" };
-        await assert.rejects(dispatcher.cancel(id), /与原任务不符/);
-        assert.equal(stores.tasks.get(id)?.status, "running");
-
-        reply.id = "engine-video-1";
-        assert.equal((await dispatcher.cancel(id)).status, "cancelled");
-        assert.equal(stores.tasks.events(id).filter(e => e.type === "engine_cancel_confirmed").length, 1);
-        assert.deepEqual(requests, Array.from({ length: 4 }, () => ["GET", "/v1/tasks/engine-video-1"]));
     } finally {
         db.close();
         await new Promise<void>(resolve => server.close(() => resolve()));
     }
 });
-
 
 test("Tela video compatibility failure is reconciled against the original cancelled receipt", async () => {
     const seen: Array<Record<string, unknown>> = [];
@@ -468,4 +453,47 @@ test("Tela video compatibility failure is reconciled against the original cancel
         await assert.rejects(run, /generation ended/);
         assert.equal(seen.length, 2, "neither poll result may trigger a retry");
     } finally { db.close(); await fake.close(); }
+});
+
+test("cancelling during Tela POST preserves a late receipt without polling or importing media", async () => {
+    const requests: string[] = [];
+    let finishPost!: () => void;
+    let postStarted!: () => void;
+    const started = new Promise<void>(resolve => { postStarted = resolve; });
+    const server = http.createServer((req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+        res.setHeader("content-type", "application/json");
+        if (req.url?.startsWith("/v1/models/")) {
+            res.end(JSON.stringify({ id: "tela-h3", driver: "tela", fields: [], output_nodes: ["9"] }));
+        } else if (req.url === "/v1/videos" && req.method === "POST") {
+            finishPost = () => res.end(JSON.stringify({ id: "late-tela-id", status: "queued" }));
+            postStarted();
+        } else res.writeHead(503).end();
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+    const { db, stores, dispatcher } = makeDispatcher(base);
+    const id = "canvas-video-parent";
+    try {
+        const run = (dispatcher as unknown as {
+            dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<unknown>;
+        }).dispatchVideoViaEngine({
+            kind: "engine",
+            engine: { baseUrl: base, token: "t0ken", model: "tela-h3" },
+            input: { model: "ch1::tela-h3", prompt: "A still room.", seconds: "7", size: "1280x704" },
+        }, id);
+        const interrupted = assert.rejects(run, /任务已取消/);
+        await Promise.race([started, run]);
+        assert.equal(dispatcher.cancel(id).status, "cancelled");
+        finishPost();
+        await interrupted;
+        assert.equal(stores.tasks.get(id)?.status, "cancelled");
+        assert.equal(stores.tasks.events(id).find(e => e.type === "engine_submitted")?.payload.engineTaskId, "late-tela-id");
+        assert.equal(requests.filter(path => path === "POST /v1/videos").length, 1);
+        assert.ok(requests.every(path => path.startsWith("GET /v1/models/") || path === "POST /v1/videos"), requests.join(", "));
+    } finally {
+        db.close();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
 });

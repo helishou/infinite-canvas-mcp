@@ -737,6 +737,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
+            canvasTaskParentId: String(s.parentTaskId || "") || undefined,
             inputOutdated: Boolean(s.inputOutdated),
             generationLogId: String(r.generationLogId || s.generationLogId || "") || undefined,
             errorDetails: effectiveError || undefined,
@@ -914,7 +915,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             const generatedAt = log ? String(log.finishedAt || log.startedAt || "") : "";
             // A local Clip id can repeat in other nodes. Older node-less rows are safe only for a unique Clip.
             const entry = findLatestClipTask(clipTaskIndex, clip.nodeId, clip.id, counts?.get(clip.id) === 1);
-            const withTask = entry
+            const parent = clip.canvasTaskParentId && clipTaskIndex?.activeParents.find(task => task.taskId === clip.canvasTaskParentId);
+            const useParent = parent && (!entry || entry.parentTaskId !== parent.taskId || !BUSY.has(entry.status));
+            const withTask = useParent
+                ? { ...clip, canvasTaskStatus: parent.status, canvasTaskId: parent.taskId, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true }
+                : entry
                 ? { ...clip, canvasTaskStatus: entry.status, canvasTaskId: entry.taskId, canvasTaskParentId: entry.parentTaskId, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true }
                 : { ...clip, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true };
             return generatedAt ? { ...withTask, generatedAt } : withTask;

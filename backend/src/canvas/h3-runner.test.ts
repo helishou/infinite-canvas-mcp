@@ -225,8 +225,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>, o
         },
         generationSettings() { return {}; },
         resume() {},
-        isTelaSubmission() { return Boolean(options.deferVideo); },
-        async cancel() { throw new Error("Tela still running"); },
+        cancel(id: string) { return stores.tasks.cancel(id); },
     };
     const events = new BackendEventBus();
     const runner = new CanvasH3Runner(stores, events, dispatcher as never);
@@ -1098,7 +1097,7 @@ test("formal river scene preview and captured H3 dispatch share Subject identity
     assert.equal(f.segment("river-clip").prompt, prompt);
 });
 
-test("H3 stops dispatching a Tela batch while preserving the in-flight Clip output", async t => {
+test("H3 cancels Tela locally and never dispatches the next Clip", async t => {
     const f = skipFixture(t, [
         { id: "first", mode: "t2va", prompt: "First scene." },
         { id: "second", mode: "t2va", prompt: "Second scene." },
@@ -1111,17 +1110,19 @@ test("H3 stops dispatching a Tela batch while preserving the in-flight Clip outp
     }
     assert.ok(childId, "expected first Clip to start");
     const stopping = await f.runner.cancel(task.id);
-    assert.equal(stopping.status, "running");
-    assert.equal(stopping.result?.stopAfterCurrent, true);
-    assert.equal(f.stores.tasks.get(childId)?.status, "running");
+    assert.equal(stopping.status, "cancelled");
+    assert.equal((await f.runner.cancel(task.id)).status, "cancelled");
+    assert.equal(f.stores.tasks.get(childId)?.status, "cancelled");
     assert.deepEqual(f.submitted, ["first"]);
 
-    f.completeChild(childId);
+    await f.runner.reconcileTerminal(stopping);
+    // Let the existing parent wait loop observe the terminal state before closing its database.
+    await new Promise(resolve => setTimeout(resolve, 550));
     const done = await f.settle(task.id);
     assert.equal(done.status, "cancelled");
-    assert.equal(f.segment("first").status, "success");
-    assert.equal(f.segment("first").resultStorageKey, childId);
+    assert.equal(f.segment("first").status, "cancelled");
+    assert.equal(f.segment("first").resultStorageKey || "", "");
     assert.equal(f.segment("second").runtimeTaskId || "", "");
     assert.deepEqual(f.submitted, ["first"]);
-    assert.equal(f.stores.tasks.events(task.id).filter(e => e.type === "clip_completed").length, 1);
+    assert.equal(f.stores.tasks.events(task.id).filter(e => e.type === "clip_completed").length, 0);
 });

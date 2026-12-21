@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
 import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import type { WorkflowConfig, WorkflowField } from "../db.js";
@@ -135,7 +136,7 @@ export class CanvasEngineClient {
         try {
             const response = await fetch(`${this.baseUrl}${path}`, {
                 ...init,
-                signal: controller.signal,
+                signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
                 headers: {
                     ...(init.body ? { "content-type": "application/json" } : {}),
                     ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
@@ -159,6 +160,7 @@ export class CanvasEngineClient {
             }
             return (text ? JSON.parse(text) : {}) as T;
         } catch (error) {
+            init.signal?.throwIfAborted();
             if (error instanceof EngineRequestError) throw error;
             const reason = error instanceof Error ? error.message : String(error);
             throw new EngineRequestError(`执行引擎不可用：${reason}`, 0);
@@ -269,16 +271,17 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
         const deadline = Date.now() + timeoutMs;
+        const { signal } = options;
         let transientFailures = 0;
         while (Date.now() < deadline) {
             let body: { id?: string; status?: string; media?: EngineMedia[]; error?: unknown };
             try {
-                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`);
+                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`, { signal });
             } catch (error) {
                 // 断线/限流等瞬时错误：重试查询原任务，绝不抛出让上层重新提交（否则同一段重复出片）。
                 if (!CanvasEngineClient.isTransientPollError(error)) throw error;
@@ -286,7 +289,7 @@ export class CanvasEngineClient {
                 if (transientFailures > maxTransient) throw error;
                 // 退避：pollMs → 最多 8×pollMs，和影策指数退避同思路。
                 const backoff = Math.min(pollMs * Math.pow(2, transientFailures - 1), 8 * pollMs);
-                await new Promise((resolve) => setTimeout(resolve, backoff));
+                await delay(backoff, undefined, { signal });
                 continue;
             }
             transientFailures = 0;   // 查询成功即清零，允许后续再次断线重连
@@ -302,7 +305,7 @@ export class CanvasEngineClient {
                 return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error),
                     ...(missingNode ? { errorCode: MISSING_RUNNER_NODE } : {}) };
             }
-            await new Promise((resolve) => setTimeout(resolve, pollMs));
+            await delay(pollMs, undefined, { signal });
         }
         throw new EngineRequestError("等待视频任务超时；任务仍在运行，可用 task_id 轮询", 504, taskId);
     }
@@ -327,8 +330,8 @@ export class CanvasEngineClient {
         };
     }
 
-    async exactTaskStatus(taskId: string): Promise<string> {
-        const body = await this.request<{ id?: string; status?: string }>(`/v1/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
+    async exactTaskStatus(taskId: string, signal?: AbortSignal): Promise<string> {
+        const body = await this.request<{ id?: string; status?: string }>(`/v1/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error", signal });
         if (body.id !== taskId || typeof body.status !== "string") {
             throw new EngineRequestError("引擎状态回执与原任务不符", 502, taskId);
         }

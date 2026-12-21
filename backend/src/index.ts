@@ -858,7 +858,7 @@ async function startBackendHttpServer() {
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-video"
     )
-      canvasVideoDispatcher.resume(task);
+      canvasVideoDispatcher.resume(stores.tasks.get(task.id) ?? task);
     if (
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-audio"

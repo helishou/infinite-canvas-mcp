@@ -170,7 +170,6 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
         nodeId: String((task.input as Record<string, unknown> | undefined)?.nodeId || ""),
         segmentId: String((task.input as Record<string, unknown> | undefined)?.segmentId || ""),
         updatedAt: task.updatedAt,
-        ...(task.status === "running" && task.result?.stopAfterCurrent === true ? { stopAfterCurrent: true } : {}),
       } : null;
       events.publish({
         type: "task.updated",

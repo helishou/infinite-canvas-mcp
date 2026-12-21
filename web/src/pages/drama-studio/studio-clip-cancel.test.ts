@@ -31,3 +31,13 @@ test("exact child or its proven batch can be stopped; a terminal or other node c
     const wrongScope = { ...parent, input: { projectId: "C", runPlan: { plans: [{ nodeId: "N2", segmentId: "same" }] } } };
     assert.equal(await verifyStudioClipStopTarget(selected, async (id) => id === child.id ? [batch] : [wrongScope]), undefined);
 });
+
+test("a queued parent can be stopped before a child exists, but must own the selected Clip", async () => {
+    const queued = { ...parent, status: "queued" };
+    const intent = { ...selected, childTaskId: queued.id };
+    assert.deepEqual(await verifyStudioClipStopTarget(intent, async () => [queued]), { taskId: queued.id, batch: true, plannedClips: 2 });
+    assert.equal(await verifyStudioClipStopTarget({ ...intent, nodeId: "wrong" }, async () => [queued]), undefined);
+    assert.equal(await verifyStudioClipStopTarget(intent, async () => [{ ...queued, input: { projectId: "C" } }]), undefined);
+    const succeededChild = { ...child, status: "succeeded", params: { parentTaskId: parent.id } };
+    assert.deepEqual(await verifyStudioClipStopTarget(selected, async id => id === child.id ? [succeededChild] : [parent]), { taskId: parent.id, batch: true, plannedClips: 2 });
+});

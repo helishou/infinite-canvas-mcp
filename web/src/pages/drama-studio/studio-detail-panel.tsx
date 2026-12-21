@@ -3156,8 +3156,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             modal.confirm({
                 title: target.batch ? `停止第 ${ep.no} 集中第 ${card.index + 1} 段所属的整批生成？` : `停止第 ${ep.no} 集第 ${card.index + 1} 段的生成？`,
                 content: target.batch
-                    ? `${target.plannedClips ? `本批计划 ${target.plannedClips} 段。` : ""}未开始的段不会再提交。如果引擎不能安全中断，本段会跑完并保留结果。`
-                    : "如果引擎不能安全中断，本段会跑完并保留结果。",
+                    ? `${target.plannedClips ? `本批计划 ${target.plannedClips} 段。` : ""}未开始的段不会再提交。已发送的引擎任务可能继续，但不会自动回写。`
+                    : "画布立即停止。已发送的引擎任务可能继续，但不会自动回写。",
                 okText: target.batch ? "停止整批" : "停止生成",
                 okButtonProps: { danger: true },
                 cancelText: "继续生成",
@@ -3171,8 +3171,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         if (task?.id !== target.taskId) throw new Error("后端未返回原任务的停止确认");
                         if (task.status === "cancelled") {
                             toastOnce("cancel-success", "success", target.batch ? "已停止本批生成" : "已停止本段生成");
-                        } else if (task.status === "running" && task.stopAfterCurrent === true) {
-                            toastOnce("cancel-after-current", "warning", target.batch ? "不再派发后续段；当前段结束后停止" : "引擎未确认取消；本段结束后收口");
                         } else {
                             throw new Error("后端未返回已停止确认");
                         }

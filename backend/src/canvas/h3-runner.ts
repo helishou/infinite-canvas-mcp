@@ -396,7 +396,8 @@ export class CanvasH3Runner {
     async reconcileOrphanedRunning(selected: RuntimeTask) {
         if (selected.kind !== "canvas-h3-run" || selected.status !== "running" || this.executing.has(selected.id)) return false;
         let task = this.stores.tasks.get(selected.id);
-        if (task?.status !== "running" || this.stoppingTela.has(task.id)) return false;
+        if (task?.status !== "running") return false;
+        if (task.result?.stopAfterCurrent === true) { await this.cancel(task.id); return true; }
         const pointer = task.result?.currentChildTaskId;
         let child = this.ownedChild(task, pointer);
         if (child && !["failed", "cancelled", "succeeded"].includes(child.status)) return false;
@@ -414,11 +415,6 @@ export class CanvasH3Runner {
             return true;
         }
         if (child.status !== "succeeded") {
-            if (task.result?.stopAfterCurrent === true) {
-                if (child.status === "cancelled") await writeBackH3Task(this.stores, this.events, child);
-                this.finishStoppedBatch(this.stores.tasks.get(task.id) ?? task);
-                return true;
-            }
             const binding = recordOf(child.params?.canvasBinding);
             if (child.kind === "canvas-video" && child.status === "failed" && child.params?.parentTaskId === task.id
                 && child.result?.engineFailureCode === MISSING_RUNNER_NODE && binding.projectId === task.input.projectId && binding.nodeId && binding.segmentId) {
@@ -499,10 +495,6 @@ export class CanvasH3Runner {
             if (settled.status === "awaiting_confirmation") return;
             task = settled;
         }
-        if (task.result?.stopAfterCurrent === true) {
-            this.finishStoppedBatch(task);
-            return;
-        }
         done.add(target(plan));
         const remainingClips = plans.filter(p => !done.has(target(p))).map(p => ({ nodeId: p.nodeId, segmentId: p.segmentId, clipNumber: p.numbering?.clipNumber }));
         if (remainingClips.length) {
@@ -577,6 +569,7 @@ export class CanvasH3Runner {
         if (!projectId) return;
         const abandoned = task.status === "cancelled" && this.stores.tasks.events(task.id).some((event) => event.type === "h3_decision" && event.payload.action === "discard") ? confirmationOf(task).pending[0] : null;
         if (abandoned) this.restoreDiscardedOutput(task, abandoned);
+        else if (task.status === "cancelled") await this.cancelOwnedVideoChild(task);
         const completed = this.stores.tasks.events(task.id).filter((event) => event.type === "clip_completed");
         for (const event of completed) {
             const childId = String(event.payload.childTaskId || "");
@@ -598,63 +591,27 @@ export class CanvasH3Runner {
         this.finishParentNode(task, task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error", task.error || "");
     }
 
-    private readonly stoppingTela = new Set<string>();
-
     async cancel(id: string): Promise<RuntimeTask> {
         const current = this.stores.tasks.get(id);
+        if (current?.status === "cancelled") return current;
         if (!current || !["queued", "running"].includes(current.status)) throw new Error(`任务状态 ${current?.status || "missing"} 不可取消`);
-        const child = this.ownedChild(current, this.currentChildren.get(id))
-            ?? this.lastIntendedChild(current) ?? this.ownedChild(current, current.result?.currentChildTaskId);
-        if (current.result?.stopAfterCurrent === true) {
-            if (this.stoppingTela.has(id) || !child || !["queued", "running"].includes(child.status)) return current;
-            return this.confirmTelaStop(current, child);
-        }
-
-        if (child?.kind === "canvas-video" && this.videoDispatcher?.isTelaSubmission(child.id)
-            && ["queued", "running", "succeeded"].includes(child.status)) {
-            // Persist before awaiting the gateway. A fast completion or restart must never
-            // start another Clip after this stop request, or discard a successful take.
-            const stopping = this.update(id, { result: { ...current.result, stopAfterCurrent: true } });
-            if (child.status === "succeeded") {
-                await this.reconcileOrphanedRunning(stopping);
-                return this.stores.tasks.get(id) ?? stopping;
-            }
-            return this.confirmTelaStop(stopping, child);
-        }
-
-        // Stop the parent before asynchronous work can dispatch a prepared child.
+        // Commit the local decision before the execution loop can dispatch another Clip.
         const task = this.stores.tasks.cancel(id);
         try {
-            if (child?.kind === "canvas-video" && ["queued", "running"].includes(child.status) && this.videoDispatcher) {
-                const stopped = await this.videoDispatcher.cancel(child.id);
-                if (stopped?.status === "cancelled") await writeBackH3Task(this.stores, this.events, stopped);
-            }
-        } finally { this.finishParentNode(task, "cancelled", "任务已停止"); }
+            await this.cancelOwnedVideoChild(current);
+        } finally {
+            this.finishParentNode(task, "cancelled", "任务已停止");
+            this.publish(task, "task.updated");
+        }
         return task;
     }
 
-    private async confirmTelaStop(parent: RuntimeTask, child: RuntimeTask) {
-        this.stoppingTela.add(parent.id);
-        try {
-            const stopped = await this.videoDispatcher!.cancel(child.id);
-            if (stopped.status === "cancelled") {
-                await writeBackH3Task(this.stores, this.events, stopped);
-                return this.finishStoppedBatch(this.stores.tasks.get(parent.id) ?? parent);
-            }
-        } catch (error) {
-            this.stores.tasks.addEvent(parent.id, "h3_stop_waiting_for_engine", {
-                childTaskId: child.id, reason: error instanceof Error ? error.message : String(error),
-            });
-        } finally { this.stoppingTela.delete(parent.id); }
-        return this.stores.tasks.get(parent.id) ?? parent;
-    }
-
-    private finishStoppedBatch(current: RuntimeTask) {
-        if (!["queued", "running"].includes(current.status)) return current;
-        const task = this.stores.tasks.cancel(current.id);
-        this.finishParentNode(task, "cancelled", "任务已停止");
-        this.publish(task, "task.updated");
-        return task;
+    private async cancelOwnedVideoChild(parent: RuntimeTask) {
+        const child = this.ownedChild(parent, this.currentChildren.get(parent.id))
+            ?? this.lastIntendedChild(parent) ?? this.ownedChild(parent, parent.result?.currentChildTaskId);
+        if (child?.kind !== "canvas-video" || !this.videoDispatcher) return;
+        const stopped = ["queued", "running"].includes(child.status) ? this.videoDispatcher.cancel(child.id) : child;
+        if (stopped.status === "cancelled") await writeBackH3Task(this.stores, this.events, stopped);
     }
 
     /**
@@ -674,6 +631,7 @@ export class CanvasH3Runner {
             const input = normalizeInput(initial.input as H3RunInput);
             let task = this.stores.tasks.get(initial.id)!;
             if (!task || !["queued", "running"].includes(task.status)) return;
+            if (task.result?.stopAfterCurrent === true) { await this.cancel(task.id); return; }
             if (task.status === "queued") task = this.update(task.id, { status: "running" });
             const plans = this.planner.plansForTask(task);
             // skipCompleted 全部完成时计划为空：这是成功空跑，交给下方终态收口
@@ -712,8 +670,6 @@ export class CanvasH3Runner {
                 // 连续多段不让出会把 Backend 单线程占满，健康检查与其他接口一起卡住。
                 if (planIndex > 0) await new Promise<void>((resolve) => setImmediate(resolve));
                 this.assertActive(task.id);
-                const latest = this.stores.tasks.get(task.id)!;
-                if (latest.result?.stopAfterCurrent === true) { this.finishStoppedBatch(latest); return; }
                 const plan = plans[planIndex];
                 const key = `${plan.nodeId}:${plan.segmentId}`;
                 const completed = completedByKey.get(key);
@@ -797,6 +753,7 @@ export class CanvasH3Runner {
                     else if (decision === "reconcile") holdUnknownSubmission(this.stores.tasks, child.id, "子任务提交状态未确认，请核对远端任务后按原身份恢复");
                     else this.videoDispatcher?.resume(child);
                 }
+                this.assertActive(task.id);
                 this.currentChildren.set(task.id, child.id);
                 task = this.update(task.id, { result: { ...recordOf(task.result), currentChildTaskId: child.id, currentChildKind: child.kind } });
                 // Equal Clip weights; only confirmation workflows split a Clip
@@ -813,11 +770,6 @@ export class CanvasH3Runner {
                 this.assertActive(task.id);
                 task = this.stores.tasks.get(task.id)!;
                 this.currentChildren.delete(task.id);
-                if (task.result?.stopAfterCurrent === true && child.status !== "succeeded") {
-                    await writeBackH3Task(this.stores, this.events, child);
-                    this.finishStoppedBatch(this.stores.tasks.get(task.id) ?? task);
-                    return;
-                }
                 if (secondPass && child.status !== "succeeded") {
                     const restored = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation", error: child.error || "二采失败，可以重试或保留一采", result: { ...recordOf(task.result), phase: "awaiting_confirmation", confirmation: { ...confirmation, inFlight: undefined, revision: confirmation.revision + 1 } } }, { type: "h3_second_pass_failed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, error: child.error || "" } });
                     if (!restored) throw new Error("H3 二采失败状态冲突");
@@ -870,7 +822,6 @@ export class CanvasH3Runner {
             }
             const finished = this.stores.tasks.get(initial.id)!;
             if (finished.status !== "running") return;
-            if (finished.result?.stopAfterCurrent === true) { this.finishStoppedBatch(finished); return; }
             if (confirmationOf(finished).pending.length) return;
             const result = recordOf(finished.result);
             // 一次任务覆盖多段时，单段失败不能让后面的段不再执行：失败逐段记录，跑完再统一收口。
@@ -951,7 +902,7 @@ export class CanvasH3Runner {
         // Cancellation can arrive while the captured media is being written back.
         task = this.stores.tasks.get(task.id) ?? task;
         if (task.status !== "running") return null;
-        if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass && task.result?.stopAfterCurrent !== true) {
+        if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass) {
             const snapshot = confirmation.prepared || {};
             const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, outputFingerprint: cache.outputFingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
             if (!replay && cache.params.autoAcceptConfirmation === true) {
