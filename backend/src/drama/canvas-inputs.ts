@@ -6,7 +6,7 @@ import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { compileH3Submission } from '../canvas/h3-clip-compilation.js';
 import { assertStoryboardPanelsAvailable } from '../canvas/storyboard-composite.js';
 import { canonicalProduction, productionImageModel, productionSceneEntries, type EpisodeProductionData } from '@basketikun/canvas-agent/drama/production-contract';
-import { assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
+import { assertReferenceCompilation, productionImageInput, REFERENCE_PROMPT_IDENTITY_ISSUE } from '@basketikun/canvas-agent/reference-contract';
 import { resolveH3Runtime, h3StoryboardIssues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
 import { resolveCanvasImageReferencesByIds } from '../canvas/image-references.js';
 import type { CanvasGenerationCommand } from '@basketikun/canvas-agent/generation-contract';
@@ -143,6 +143,13 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 }
                 const { compilation, composite, editableReferences } = compileH3Submission(
                     frozen, segment, String(runtime.params.taskMode), key => mediaFor(key)?.sha256 || undefined);
+                // A future asset may fill an empty dependency, but cannot repair an
+                // authored citation already reassigned to a different binding.
+                const changedCues = compilation.issues.filter(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE);
+                if (changedCues.length) {
+                    blockedTargets.push({ targetId: id, code: REFERENCE_PROMPT_IDENTITY_ISSUE, message: changedCues.map(issue => issue.message).join('；') });
+                    continue;
+                }
                 if (!dependencies.length) {
                     assertReferenceCompilation(compilation);
                     if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, { meta: key => mediaFor(key) ?? null });

@@ -2,11 +2,14 @@ import crypto from "node:crypto";
 import { isH3CanvasNode } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 export { isH3CanvasNode };
 import { compactH3SegmentStarts } from "@basketikun/canvas-agent/runtime-fields";
-import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
+import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, referencePromptCorrectionPatch, referencePromptEditPatch, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
 import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+
+const H3_REFERENCE_EDIT_FIELDS = ["referenceBindings", "referenceOrder", "h3CharacterGroups", "storyboardShots",
+    "refItems", "refs", "storyboardCompositeEnabled"] as const;
 
 export type CanvasOperation = Record<string, unknown> & { type: string };
 
@@ -83,7 +86,7 @@ function assertFullSegmentsReplacement(node: Record<string, unknown>, incomingSe
     }
 }
 
-export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean } = {}) {
+export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean } = {}) {
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
@@ -334,6 +337,27 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const nextSegment: Record<string, unknown> = { ...segments[index], ...patch };
             if (Array.isArray(operation.patchDelete)) {
                 for (const key of (operation.patchDelete as unknown[]).map(String)) delete nextSegment[key];
+            }
+            // Draft Clips bypass formal production edits. Record ambiguous Picture changes
+            // in the same durable operation, after validating the client's own fields.
+            const previousSegment = segments[index];
+            if (options.trackDraftReferenceEdits && !options.committedReplay && !recordOf(previousSegment.productionClipProjection).targetId) {
+                const refsChanged = H3_REFERENCE_EDIT_FIELDS.some(key => Object.hasOwn(patch, key)
+                    || (Array.isArray(operation.patchDelete) && operation.patchDelete.includes(key)));
+                const promptChanged = nextSegment.prompt !== previousSegment.prompt;
+                const deferred = refsChanged
+                    ? referencePromptEditPatch(project, previousSegment, { ...nextSegment, prompt: previousSegment.prompt })
+                    : {};
+                const changes = {
+                    ...deferred,
+                    ...(promptChanged ? referencePromptCorrectionPatch(project, { ...nextSegment, ...deferred, prompt: previousSegment.prompt },
+                        typeof nextSegment.prompt === "string" ? nextSegment.prompt : "") : {}),
+                };
+                if (promptChanged) delete changes.prompt;
+                if (Object.keys(changes).length) {
+                    Object.assign(nextSegment, changes);
+                    operation.patch = { ...patch, ...changes };
+                }
             }
             segments[index] = nextSegment;
             const metadata = recordOf(node.metadata);

@@ -1257,7 +1257,7 @@ export class BackendDatabase {
                 else if (isText) operations[index] = this.applyCanvasTextOperation(id, project, operation);
                 if (!context?.runtimeWrite && operation.type !== "restore_h3_output") prepareClientCanvasOperation(project, operations[index]);
                 const derivedOperations: CanvasOperation[] = [];
-                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate });
+                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, trackDraftReferenceEdits: !context?.runtimeWrite });
                 committedOperations.push(operations[index], ...derivedOperations);
                 committedOperations.push(...captureAssetEdits(this, project, operations[index], { ...context, operationId, deferredCommits: dependentCommits }, previousNodeSnapshot));
                 if (!isText) {

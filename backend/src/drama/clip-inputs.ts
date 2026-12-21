@@ -17,7 +17,7 @@ import { characterGroupBindings, findCharacterGroupTwin, inferReferenceRole, isC
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
-import { assertReferenceCompilation, compileReferenceSubmission, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
+import { assertReferenceCompilation, compileReferenceSubmission, referencePromptEditPatch, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "../canvas/h3-run-input.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
@@ -273,11 +273,14 @@ function projectReferencePolicy(project: Record<string, any>, segment: Record<st
     const segments = data.director?.source.segments;
     const schedule = object(segment.productionClipProjection).shotOutfits;
     const scheduled = Array.isArray(schedule) && schedule.length > 0;
-    if (!Array.isArray(segments) || !scheduled && !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
+    // Preparing an unchanged legacy Clip may repair a shadowing display group. Only
+    // authored reference policies, Shot look selections, and outstanding citations
+    // change the prompt/reference relationship here. Explicit canvas edits are paired
+    // at their own write boundary.
+    if (!Array.isArray(segments) || !scheduled && !object(previous.productionClipProjection).referencePromptBaseline
+        && !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
     const before = { ...previous };
-    // A new look occupies the same logical slot. Rebase only subsequent ordering changes.
     const source = data.director!.source;
-    applyClipLookSelection(before, source, targetId);
     applySegmentReferenceOverrides(segment, segments, targetId, segment.h3CharacterGroups ?? before.h3CharacterGroups);
     applyClipLookSelection(segment, source, targetId);
     if (scheduled) {
@@ -288,14 +291,7 @@ function projectReferencePolicy(project: Record<string, any>, segment: Record<st
             ...object(reconcileCharacterGroupOutfitSelection(scoped, segment.referenceBindings)) };
     }
     if (before.prompt && before.prompt === segment.prompt) {
-        try {
-            segment.prompt = remapEditedClipPictureTags(project, before, { ...before, ...segment });
-        } catch (error) {
-            if (!scheduled || (error as {code?: string}).code !== "CLIP_PICTURE_CONFLICT") throw error;
-            // We cannot map an authored tag when its slot disappeared. Retain the editable
-            // draft and reject this exact text at dispatch until a corrected prompt is saved.
-            segment.productionClipProjection.outfitPromptConflict = crypto.createHash("sha256").update(before.prompt).digest("hex");
-        }
+        Object.assign(segment, referencePromptEditPatch(project, before, { ...before, ...segment }));
     }
 }
 
@@ -1213,7 +1209,6 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     segment.referenceBindings = normalizedPreflight.bindings;
     segment.referenceOrder = normalizedPreflight.bindings.map(binding => String(binding.id || "")).filter(Boolean);
     // Tail frames belong to the source take and are appended by the H3 runtime only.
-    projectReferencePolicy(project, segment, published, group.id);
     const promptSourceMap = promptSourceMapSchema.safeParse((authored.receipt as Record<string, any>).sourceMap);
     segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(d.source, group.shotIds), sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
         promptAssemblyVersion: isSubjectPromptAssembly(d.source) ? 2 : 1, promptSourceMapAvailable: authored.status === "ready" && isSubjectPromptAssembly(d.source) && promptSourceMap.success && promptSourceMap.data.entries.length > 0,
@@ -1221,6 +1216,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     const schedule = shotOutfits(d.source, group.shotIds).schedule;
     if (schedule.length) segment.productionClipProjection.shotOutfits = schedule;
+    projectReferencePolicy(project, segment, published, group.id);
+    segment.productionClipProjection.fieldHashes = Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])]));
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;
 }
@@ -2119,6 +2116,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
                 targetId: group.id, lookBaselines: segmentLookBaselines(data.director.source, group.shotIds), sourceHash: data.director.sourceHash, fieldHashes: hashes,
                 ...(projection.styleTemplateDeclared ? { styleTemplateDeclared: true } : {}),
             };
+            Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
             patch.productionClipProjection.inputHash = clipInputHash({ ...existing, ...patch });
             // An old take remains available in version history, never as the new
             // cut's selected output or a source for downstream tail frames.

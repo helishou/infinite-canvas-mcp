@@ -328,14 +328,16 @@ export class EpisodeProductionRunner {
                         const inputChanged = clipInputHash(existing) !== clipInputHash(segment);
                         const prior = object(existing.productionClipProjection), next = object(segment.productionClipProjection);
                         const lookBaselineChanged = prior.sourceHash !== next.sourceHash
-                            || canonicalProduction(prior.lookBaselines ?? null) !== canonicalProduction(next.lookBaselines ?? null);
+                            || canonicalProduction(prior.lookBaselines ?? null) !== canonicalProduction(next.lookBaselines ?? null)
+                            || canonicalProduction(prior.referencePromptBaseline ?? null) !== canonicalProduction(next.referencePromptBaseline ?? null);
                         // A source edit can change only the conflict baseline. Persist it
                         // without rewriting identical generation inputs or result history.
                         if (inputChanged || !existing.productionClipProjection) {
                             canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId, patch: segment });
                         } else if (lookBaselineChanged) {
                             canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId,
-                                patch: { productionClipProjection: { ...prior, sourceHash: next.sourceHash, lookBaselines: next.lookBaselines } } });
+                                patch: { productionClipProjection: { ...prior, sourceHash: next.sourceHash, lookBaselines: next.lookBaselines,
+                                    referencePromptBaseline: next.referencePromptBaseline } } });
                         }
                     }
                 } else if (existingNode || plannedNodeIds.has(member.nodeId)) canvasOps.push({ type: "add_h3_segment", nodeId: member.nodeId, segment });

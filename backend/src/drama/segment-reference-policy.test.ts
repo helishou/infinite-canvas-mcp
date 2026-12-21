@@ -10,7 +10,7 @@ import { createStores } from "../stores/index.js";
 import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
-import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, clipReferencePolicyBaseline, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
@@ -354,9 +354,12 @@ for (const role of ["keyframe", "other"]) test(`detaching an unbound Clip first 
     const ordinal = oldSlots.find(ref => ref.id === anchor.id)!.ordinal;
     set("cited-anchor", { ...refs, prompt: `Match <Picture ${ordinal}> exactly.` });
     const cited = structuredClone(f.clip());
-    await assert.rejects(() => remove("reject-cited-frame", anchor.id), /CLIP_PICTURE_CONFLICT/);
-    assert.deepEqual(f.clip(), cited);
-    set("implicit-anchor", { prompt: ensurePictureTagsForBindings(body, oldSlots) });
+    await remove("remove-cited-frame", anchor.id);
+    assert.deepEqual(f.clip().referenceBindings, retained);
+    assert.equal(f.clip().prompt, cited.prompt);
+    assert.ok(compileReferenceSubmission(f.project(), f.clip()).issues.some(i => i.code === "prompt_reference_identity_changed"));
+    // Independently check an exact generated legend when removing the same kind of frame.
+    set("implicit-anchor", { ...refs, productionClipProjection: cited.productionClipProjection, prompt: ensurePictureTagsForBindings(body, oldSlots) });
     const sourceBefore = structuredClone(f.service.get("episode").draft.director!.source);
     const canvasBefore = structuredClone(f.clip());
     await assert.rejects(() => remove("reject-non-frame", "a"), /CLIP_FRAME_REMOVE_CONFLICT/);
@@ -501,7 +504,7 @@ test("removing an identity thumbnail drops its generated legend slot and preserv
     check();
 });
 
-test("removing a named Picture or losing either revision rolls back policy, prompt and history together", async t => {
+test("old clients still reject stale cursors; disabling a cited Picture saves and moves the error to generation", async t => {
     const f = await boundClip(t, "keep <Picture 1>");
     const before = f.project(), original = f.service.get("episode");
     const rejected = async (request: ReturnType<typeof f.request>, pattern: RegExp) => {
@@ -510,13 +513,22 @@ test("removing a named Picture or losing either revision rolls back policy, prom
         assert.deepEqual(f.service.get("episode").draft, original.draft);
         assert.equal(f.revision(), original.revision);
     };
-    await rejected(f.request("disable", { canvasEdit: f.address(), disabled: ["a", "off"] }), /CLIP_PICTURE_CONFLICT.*Picture 1.*a/);
-    await rejected(f.request("remove", { canvasEdit: f.address(), additionsMode: "replace", excluded: [slot("a")] }), /CLIP_PICTURE_CONFLICT/);
     await rejected(f.request("canvas-revision", { canvasEdit: { ...f.address(), expectedCanvasRevision: 0 } }), /画布版本/);
     await rejected({ ...f.request("draft-revision", { canvasEdit: f.address() }), expectedRevision: 0 }, /版本|revision/i);
-    await f.service.edit("episode", f.request("disable-other", { canvasEdit: f.address(), disabled: ["off", "b"] }));
-    assert.equal(f.clip().prompt, "keep <Picture 1>");
-    assert.deepEqual(compileReferenceSubmission(f.project(), f.clip()).references.map(r => r.id), ["voice", "a"]);
+    const token = "keep <Picture 1>", order = ["a", "voice", "off", "b"];
+    await f.service.edit("episode", f.request("disable-cited", { canvasEdit: f.address(), order, disabled: ["off", "a"] }));
+    assert.equal(f.clip().prompt, token);
+    const preflight = () => compileH3Submission(f.project(), f.clip(), "ref2va").compilation;
+    assert.deepEqual(preflight().references.filter(r => r.mediaType === "image").map(r => r.id), ["b"]);
+    assert.ok(preflight().issues.some(i => i.code === "prompt_reference_identity_changed"));
+    await f.prepare("cited-still-disabled");
+    assert.ok(preflight().issues.some(i => i.code === "prompt_reference_identity_changed"));
+    await f.service.edit("episode", f.request("restore-cited", { canvasEdit: f.address(), order, disabled: ["off"] }));
+    assert.equal(f.clip().prompt, token);
+    assert.deepEqual(preflight().references.filter(r => r.mediaType === "image").map(r => r.id), ["a", "b"]);
+    assert.ok(!preflight().issues.some(i => i.code === "prompt_reference_identity_changed"));
+    assert.deepEqual(createStores(f.db).tasks.list(), []);
+
 });
 
 test("Studio preserves alias slots until dispatch and never renumbers Picture for non-image moves", async t => {
@@ -699,13 +711,13 @@ test("a Clip reference replacement cannot silently transfer an authored outfit t
     const replace = (op: string, add: typeof refs[number], order = refs.map(r => r.id)) => f.request(op, {
         canvasEdit: f.address(), order, disabled: [], additionsMode: "replace", additions: [refs[0], refs[1], add],
     });
-    const before = f.project(), revision = f.revision(), beforeDraft = f.service.get("episode").draft;
+    const history = structuredClone(f.clip().results);
     for (const order of [["alice", "bob", "look"], ["alice", "look", "bob"]]) {
-        await assert.rejects(async () => f.service.edit("episode", replace("reassign-" + order[1], { ...refs[2], subjectId: "wearer-b" }, order)),
-            /CLIP_PICTURE_CONFLICT.*Alice.*Picture/);
-        assert.equal(f.revision(), revision);
-        assert.deepEqual(f.service.get("episode").draft, beforeDraft);
-        assert.deepEqual(f.project(), before);
+        await f.service.edit("episode", replace("reassign-" + order[1], { ...refs[2], subjectId: "wearer-b" }, order));
+        assert.equal(f.clip().referenceBindings.find((r: any) => r.id === "look").subjectId, "wearer-b");
+        assert.equal(f.clip().prompt, prompt);
+        assert.ok(compileReferenceSubmission(f.project(), f.clip()).issues.some(i => i.code === "prompt_reference_identity_changed"));
+        assert.deepEqual(f.clip().results, history);
     }
     t.mock.method(f.db, "getMediaFile", (key: string) => key === "image:replacement" ? { storageKey: key } : undefined);
     await f.service.edit("episode", replace("replace-media", { ...refs[2], assetId: "borrowed-from-bob", storageKey: "image:replacement" }));
@@ -734,11 +746,9 @@ test("an authorized prose repair releases a stale picture citation without autom
     const removeWall = (operationId: string) => f.service.edit("episode", f.request(operationId, {
         canvasEdit: f.address(), order: ["b", "voice", "off"], additionsMode: "replace", additions: [], excluded: [slot("a")],
     }));
-    const blocked = structuredClone(f.project());
-    const revision = f.revision();
-    await assert.rejects(async () => removeWall("blocked-wall-removal"), /CLIP_PICTURE_CONFLICT.*Picture 1/);
-    assert.deepEqual(f.project(), blocked);
-    assert.equal(f.revision(), revision);
+    await removeWall("unlink-cited-wall");
+    assert.ok(!f.clip().referenceBindings.some((ref: any) => ref.id === "a"));
+    assert.ok(compileReferenceSubmission(f.project(), f.clip()).issues.some(i => i.code === "prompt_reference_identity_changed"));
 
     const body = wallPrompt("镜头沿墙边平移。");
     await f.service.edit("episode", { operationId: "repair-body", expectedRevision: f.revision(), ops: [{
@@ -751,7 +761,7 @@ test("an authorized prose repair releases a stale picture citation without autom
         ],
     }] });
     assert.equal(f.clip().prompt, body, "a missing Picture label is not an instruction to put it back");
-    await removeWall("remove-wall-after-repair");
+    assert.ok(!compileReferenceSubmission(f.project(), f.clip()).issues.some(i => i.code === "prompt_reference_identity_changed"));
     await f.prepare("prepare-with-wall-detached");
     const clip = f.clip();
     const { compilation: compiled } = compileH3Submission(f.project(), clip, "ref2va");
@@ -771,12 +781,11 @@ test("a handwritten first line is a real citation and never retargets when a dif
     assert.equal(f.clip().prompt, body);
     const wrong = { ...slot("b"), id: "wrong-slot", storageKey: "image:alternate" };
     t.mock.method(f.db, "getMediaFile", (key: string) => key === wrong.storageKey ? { storageKey: key } : undefined);
-    const snapshot = f.project(), production = f.service.get("episode");
-    await assert.rejects(async () => f.service.edit("episode", f.request("cannot-reuse-ordinal", {
+    await f.service.edit("episode", f.request("different-identity-same-ordinal", {
         canvasEdit: f.address(), order: ["wrong-slot", "b", "voice", "off"], additionsMode: "replace", additions: [wrong], excluded: [slot("a")],
-    })), /CLIP_PICTURE_CONFLICT.*Picture 1.*a/);
-    assert.deepEqual(f.project(), snapshot);
-    assert.deepEqual(f.service.get("episode"), production);
+    }));
+    assert.equal(f.clip().prompt, body);
+    assert.ok(compileReferenceSubmission(f.project(), f.clip()).issues.some(i => i.code === "prompt_reference_identity_changed"));
 
     // The intentional replacement may preserve the same logical binding ID.
     const requested = { ...slot("a"), assetId: "wall-fixed", storageKey: wrong.storageKey, mediaBinding: "fixed_archive" };
@@ -787,4 +796,65 @@ test("a handwritten first line is a real citation and never retargets when a dif
     const compiled = compileReferenceSubmission(f.project(), f.clip(), { strictAuthoredReferences: true });
     assert.deepEqual(compiled.references.filter(r => r.mediaType === "image").map(r => [r.id, r.storageKey, r.ordinal]),
         [["a", "image:alternate", 1], ["b", "image:b", 2]]);
+});
+
+test("standalone reference CAS accepts unrelated canvas and production writes but rejects changed slots, hidden source policy and wrong address", async t => {
+    const f = await boundClip(t, "No citations.");
+    const src = () => (f.service.get("episode").draft.director!.source.segments as any[])[0];
+    const capture = (id: string) => f.request(id, { canvasEdit: f.address(), referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) });
+    const independentBaseline = clipReferencePolicyBaseline(f.clip(), src());
+    const independent = capture("reference-after-unrelated");
+    await f.service.edit("episode", { expectedRevision: f.revision(), operationId: "unrelated-production", ops: [{ type: "set_settings", patch: { imageQuota: 12 } }] });
+    const addr = f.address();
+    f.db.applyCanvasProjectOperations("canvas", addr.expectedCanvasRevision, [{ type: "update_h3_segment", nodeId: addr.nodeId, segmentId: addr.segmentId,
+        patch: { steps: 39 } }], { operationId: "independent-steps", runtimeWrite: true });
+    assert.equal(clipReferencePolicyBaseline(f.clip(), src()), independentBaseline);
+    await f.service.edit("episode", independent);
+    assert.equal(f.service.get("episode").draft.settings.imageQuota, 12);
+    assert.equal(f.clip().steps, 39);
+    assert.deepEqual(f.clip().referenceOrder, independent.ops[0].order);
+    const stale = capture("never-overwrite-changed-source");
+    await f.service.edit("episode", f.request("new-hidden-exclusion", { canvasEdit: f.address(), additionsMode: "replace", additions: [], excluded: [slot("not-currently-attached")] }));
+    const fail = async (request: unknown, reason: RegExp) => {
+        const before = structuredClone(f.project()), revision = f.revision();
+        await assert.rejects(async () => f.service.edit("episode", request), reason);
+        assert.deepEqual(f.project(), before); assert.equal(f.revision(), revision);
+    };
+    await fail(stale, /参考顺序、素材或来源策略已变化/);
+    const changed = capture("never-overwrite-changed-slot");
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{ type: "update_h3_segment", nodeId: addr.nodeId, segmentId: addr.segmentId,
+        patch: { referenceOrder: ["a", "off", "voice", "b"] } }], { operationId: "someone-else-reordered", runtimeWrite: true });
+    await fail(changed, /参考顺序、素材或来源策略已变化/);
+    await fail(f.request("future-canvas", { canvasEdit: { ...f.address(), expectedCanvasRevision: f.address().expectedCanvasRevision + 1 },
+        referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) }), /画布版本/);
+    await fail(f.request("other-target", { canvasEdit: { ...f.address(), nodeId: "foreign-node" },
+        referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) }), /归属不一致/);
+    await fail(f.request("missing-file", { canvasEdit: f.address(), additionsMode: "replace", additions: [slot("not-archived")],
+        referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) }), /CLIP_REFERENCE_MEDIA_MISSING/);
+});
+
+test("an addressed addition appends under the existing policy and restores automatic policy without losing the archived selection", async t => {
+    const f = await boundClip(t, "No citations.");
+    const src = () => (f.service.get("episode").draft.director!.source.segments as any[])[0];
+    const append = (id: string) => f.service.edit("episode", { operationId: "append-" + id, expectedRevision: f.revision(), ops: [{
+        type: "set_segment_reference_policy", segmentId: "seg-1", canvasEdit: f.address(), referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()),
+        additionsMode: "append", additions: [slot(id)],
+    }] });
+    t.mock.method(f.db, "getMediaFile", (key: string) => key.startsWith("image:new") ? { storageKey: key } : undefined);
+    await append("new-auto");
+    assert.equal(src().referenceOverrides.mode, "auto");
+    assert.ok(f.clip().referenceBindings.some((r: any) => r.id === "new-auto"));
+    await f.service.edit("episode", f.request("manual-order", { canvasEdit: f.address(), disabled: ["new-auto", "a"] }));
+    const { order, disabled } = structuredClone(src().referenceOverrides);
+    await append("new-manual");
+    assert.deepEqual(src().referenceOverrides.order, order); assert.deepEqual(src().referenceOverrides.disabled, disabled);
+    assert.ok(f.clip().referenceBindings.some((r: any) => r.id === "new-manual"));
+    await f.service.edit("episode", { operationId: "restore", expectedRevision: f.revision(), ops: [{
+        type: "set_segment_reference_policy", segmentId: "seg-1", canvasEdit: f.address(), referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()), mode: "auto",
+    }] });
+    assert.equal(src().referenceOverrides.mode, "auto");
+    assert.deepEqual(src().referenceOverrides.additions.map((r: any) => r.id), ["new-auto", "new-manual"]);
+    assert.ok(f.clip().referenceBindings.find((r: any) => r.id === "new-auto").enabled);
+    assert.ok(f.clip().referenceBindings.find((r: any) => r.id === "a").enabled);
+    assert.ok(f.clip().referenceBindings.some((r: any) => r.id === "new-manual"));
 });

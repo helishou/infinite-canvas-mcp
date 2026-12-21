@@ -34,11 +34,6 @@ export default {
         details: "Stack trace",
     },
     canvasRecovery: {
-        h3PictureRecoveryTitle: "Edit references and prompt",
-        h3PictureRecoveryHint: "The prompt still cites a picture being replaced or removed. Update the affected sentence or remove its citation, then save both changes together. Cancelling leaves both unchanged.",
-        h3PictureRecoveryPrompt: "Current Clip prompt",
-        h3PictureRecoverySave: "Save both changes",
-        h3PictureRecoveryCancel: "Discard changes",
         h3ReferenceConflict: "This Clip’s references changed elsewhere. Your edit didn’t overwrite them. Review the current references, then try again.",
         h3StoryboardConflict: "This Clip’s storyboard changed elsewhere. Your edit didn’t overwrite it. Review the latest shots and try again.",
         h3ProductionVersionMismatch: "The frontend and Backend versions do not match. This H3 change was not saved. Update both to the same version, rebuild and restart the Backend, then refresh the page and try again.",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { applyCanvasProjectOperations, type CanvasOperation } from "./project-ops.js";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 
 test("smart image reference selection preserves generation settings and rejects unarchived results", () => {
     const project = { nodes: [{ id: "IMG", type: "config", metadata: { smart: true, generationMode: "image", prompt: "Current prompt", model: "Current model", primaryImageId: "displayed",
@@ -36,6 +37,26 @@ function makeH3Node(overrides: Partial<{ id: string; segments: Array<Record<stri
 function makeProject(nodes: Array<Record<string, unknown>>): Project {
     return { revision: 1, nodes, connections: [] };
 }
+
+test("an unowned H3 Clip saves reference removal as a replayable edit and delays Picture validity until generation", () => {
+    const image = (id: string) => ({ id, assetId: id, mediaType: "image", storageKey: "image:" + id, url: "/media/image%3A" + id, role: "prop", usage: "reference", enabled: true });
+    const project = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "Show <Picture 1>.",
+        referenceBindings: [image("cup"), image("umbrella")], referenceOrder: ["cup", "umbrella"] }] })]);
+    const before = structuredClone(project);
+    const read = () => ((project.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments)[0];
+    const op: CanvasOperation = { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { referenceBindings: [image("umbrella")], referenceOrder: ["umbrella"] } };
+    applyCanvasProjectOperations(project, [op], { trackDraftReferenceEdits: true });
+    assert.equal(read().prompt, "Show <Picture 1>.");
+    assert.ok(read().referencePromptBaseline);
+    assert.ok(compileReferenceSubmission(project, read()).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+    const replayed = structuredClone(before);
+    applyCanvasProjectOperations(replayed, [op], { committedReplay: true });
+    assert.deepEqual(replayed, project);
+    applyCanvasProjectOperations(project, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { referenceBindings: [image("cup"), image("umbrella")], referenceOrder: ["cup", "umbrella"] } }], { trackDraftReferenceEdits: true });
+    assert.ok(!compileReferenceSubmission(project, read()).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+});
 
 test("inserting an unrelated Clip does not inherit the legacy node's Motion Context switch", () => {
     const node = makeH3Node();

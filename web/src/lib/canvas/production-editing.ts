@@ -1,10 +1,9 @@
 import i18n from "@/i18n";
-import { Modal, Input as AntInput } from "antd";
-import { createElement } from "react";
+import { Modal } from "antd";
 import { sourceReferenceListEdit } from "./production-reference-policy";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
-import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "@basketikun/canvas-agent/reference-contract";
+import { clipReferenceEditFingerprint, clipReferencePolicyBaseline, clipStoryboardEditState, removesLegacyClipAnchor } from "@basketikun/canvas-agent/reference-contract";
 import { isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
 import { BackendApiError, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, prepareProductionTargets, type ProductionTarget } from "@/services/backend-api";
@@ -315,43 +314,6 @@ async function editAtomicCanvasClip(owner: ProductionTarget, revision: number, o
     }
 }
 
-function pictureConflict(error: unknown): error is BackendApiError {
-    return error instanceof BackendApiError && error.status === 400 && error.details.code === "CLIP_PICTURE_CONFLICT";
-}
-
-function recoverReferenceEdit(prompt: string, error: BackendApiError, save: (prompt: string) => Promise<unknown>): Promise<boolean> {
-    return new Promise(resolve => {
-        let edited = prompt;
-        const contents = (feedback: string) => createElement("div", null,
-            createElement("p", null, i18n.t("canvasRecovery.h3PictureRecoveryHint")),
-            createElement("p", { role: "alert" }, feedback),
-            createElement(AntInput.TextArea, {
-                "aria-label": i18n.t("canvasRecovery.h3PictureRecoveryPrompt"), defaultValue: edited, autoSize: { minRows: 8, maxRows: 16 },
-                onChange: event => { edited = event.target.value; },
-            }));
-        const modal = Modal.confirm({
-            title: i18n.t("canvasRecovery.h3PictureRecoveryTitle"),
-            width: 780,
-            content: contents(error.message),
-            okText: i18n.t("canvasRecovery.h3PictureRecoverySave"),
-            cancelText: i18n.t("canvasRecovery.h3PictureRecoveryCancel"),
-            autoFocusButton: null,
-            onCancel: () => { resolve(false); },
-            afterClose: () => { resolve(false); },
-            onOk: async () => {
-                try {
-                    await save(edited);
-                    resolve(true);
-                } catch (failure) {
-                    modal.update({ content: contents(failure instanceof Error ? failure.message : String(failure)) });
-                    // Keep the prompt and pending reference edit together until validated or cancelled.
-                    throw failure;
-                }
-            },
-        });
-    });
-}
-
 export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>, receiveConfirmedProject?: (project: Awaited<ReturnType<typeof fetchBackendProject>>["project"]) => void): CanvasProductionEditing {
     const ownerForCanvas = async (): Promise<ProductionTarget> => {
         const { context } = await fetchProductionCanvasContext(projectId);
@@ -410,20 +372,12 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const operation: Extract<AtomicCanvasEdit, { type: "set_segment_reference_policy" }> = {
             type: "set_segment_reference_policy", segmentId: input.targetId,
             mode: "manual", order: input.order, ...policyEdit,
+            referenceBaseline: clipReferencePolicyBaseline(clip, source),
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
         };
-        try {
-            await editAtomicCanvasClip(owner, production.revision, operation);
-        } catch (error) {
-            if (!pictureConflict(error) || typeof clip.prompt !== "string" || !clip.prompt.trim()) throw error;
-            const saved = await recoverReferenceEdit(clip.prompt, error, prompt => editEpisodeProduction(owner, production.revision, [
-                operation,
-                { type: "set_director_clip_prompt", nodeId: input.nodeId, segmentId: input.segmentId,
-                    canvasRevision: Number(project.revision), confirmed: true, allowDirectClipEdit: true,
-                    reason: "在画布核对并同步保存参考图与提示词", prompt },
-            ]));
-            if (!saved) return { sourceSaved: false };
-        }
+        // Save only the requested references. Dangling Picture/Subject citations
+        // are generation-preflight diagnostics, never a request to edit the prompt.
+        await editAtomicCanvasClip(owner, production.revision, operation);
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         // Do not wait for a WebSocket broadcast to show the committed list in this window.
         if (receiveConfirmedProject) {
@@ -443,19 +397,39 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         }
         if (!input.lookBaseline) throw new Error("该参考的造型基线不可用；请刷新制作段后重新打开。");
         const { owner, production } = await readFormalOwner(input.targetId);
-        await editEpisodeProduction(owner, Number(production?.revision || 0), [{
-            type: "set_segment_subject_look",
-            segmentId: input.targetId,
-            subjectId: input.subjectId,
-            storageKey: input.storageKey,
-            lookBaseline: input.lookBaseline,
-            ...(input.fromStorageKey ? { fromStorageKey: input.fromStorageKey } : {}),
-        }]);
-        // 写完源稿立刻 prepare，把新造型绑定投影回画布 Clip 的 referenceBindings，单一真值。
-        const fresh = await fetchEpisodeProduction(owner);
-        await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-look-${nanoid()}`);
-        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
-        return { sourceSaved: true };
+        const refreshProjection = async () => {
+            // A new GET alone would still return the stale stored look baseline.
+            // Reproject only this Clip, then install the confirmed canvas snapshot.
+            const fresh = await fetchEpisodeProduction(owner);
+            const prepared = await prepareProductionTargets(owner, fresh.production.revision, [`segment:${input.targetId}`], `canvas-look-${nanoid()}`);
+            const sync = prepared.referenceSync?.find(item => item.targetId === input.targetId);
+            if (sync?.projected !== true) throw new Error(sync?.diagnostics[0]?.message || "未能确认本段画布参考已同步。");
+            const { project } = await fetchBackendProject(projectId);
+            const refreshed = rows(rows(project.nodes).find(item => item.id === input.nodeId)?.metadata?.segments)
+                .find(item => item.id === input.segmentId);
+            if (refreshed?.productionClipProjection?.targetId !== input.targetId) throw new Error("STORYBOARD_PROJECTION_MISMATCH");
+            receiveConfirmedProject?.(project);
+            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        };
+        try {
+            await editEpisodeProduction(owner, production.revision, [{
+                type: "set_segment_subject_look",
+                segmentId: input.targetId,
+                subjectId: input.subjectId,
+                storageKey: input.storageKey,
+                lookBaseline: input.lookBaseline,
+                ...(input.fromStorageKey ? { fromStorageKey: input.fromStorageKey } : {}),
+            }]);
+        } catch (error) {
+            if (!(error instanceof BackendApiError) || error.details.code !== "SEGMENT_LOOK_CONFLICT") throw error;
+            await refreshProjection();
+            // Never apply an old choice to the new source. The editor closes and
+            // a new selection captures the baseline actually displayed to the user.
+            return { sourceSaved: false };
+        }
+        try { await refreshProjection(); }
+        catch { return { sourceSaved: true, projectionSynced: false }; }
+        return { sourceSaved: true, projectionSynced: true };
     }, replaceStoryboardTrack: async (input: CanvasProductionStoryboardEditor) => {
         await flush();
         const { project } = await fetchBackendProject(projectId);

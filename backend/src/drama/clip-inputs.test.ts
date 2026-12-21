@@ -854,9 +854,9 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     assert.ok(disabled.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_reference_mismatch"));
     source.segments[0].referenceOverrides = { mode: "auto" };
     const stale = compile({ ...existing, prompt: "The old form is <Picture 1>." });
-    assert.ok(stale.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_prompt_stale"));
-    assert.ok(compile(stale.segment).issues.some(issue => issue.code === "shot_outfit_prompt_stale"));
-    assert.ok(!compile({ ...stale.segment, prompt: "A figure turns in the doorway." }).issues.some(issue => issue.code === "shot_outfit_prompt_stale"));
+    assert.ok(stale.issues.some(issue => issue.severity === "error" && issue.code === "prompt_reference_identity_changed"));
+    assert.ok(compile(stale.segment).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+    assert.ok(!compile({ ...stale.segment, prompt: "A figure turns in the doorway." }).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
     source.shots[0].subject_usages[0].pictureBindingIds=[];
     const changed = compile(first.segment);
     assert.deepEqual(changed.references.map(ref=>ref.storageKey),["image:blue"]);

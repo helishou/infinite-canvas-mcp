@@ -19,9 +19,9 @@ import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
-import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
+import { clipReferencePolicyBaseline, observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
-import { canEditStudioReference, confirmedStudioSlot, studioEditFailure, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
+import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioDialogueAudit } from "./studio-dialogue-audit";
@@ -990,13 +990,15 @@ async function projectSegmentReferenceTruth(
     // swap or toggle would move every live outfit to the end of the Clip.
     const order = bindings.map(b => b.id).filter(Boolean);
     // The source owns the policy; only show changes once actually projected into H3.
-    const policy = rows(sourceOf(production)?.segments).find(s => str(s.id) === segmentId)?.referenceOverrides;
+    const sourceSegment = rows(sourceOf(production)?.segments).find(s => str(s.id) === segmentId);
+    const policy = sourceSegment?.referenceOverrides;
     const mode = policy?.mode === "manual" ? "manual" : "auto";
     return {
         canvasId: target.canvasId, nodeId: target.nodeId, canvasSegmentId: target.canvasSegmentId,
         revision: target.revision, productionRevision: production.revision, targetId: segmentId,
         stored: rows(target.seg.referenceBindings), policy: policy ?? {},
-        bindings, mode, order, disabled: bindings.filter(b => b.id && !b.groupId && !b.enabled).map(b => b.id), looksByNode, characters,
+        referenceBaseline: sourceSegment ? clipReferencePolicyBaseline(target.seg, sourceSegment) : undefined,
+        bindings, mode, order, disabled: studioDisabledReferenceIds(policy, bindings), looksByNode, characters,
     };
 }
 
@@ -3315,16 +3317,21 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         return () => { cancelled = true; };
     }, [editingSegmentId, panelSnapshot, production, panelCanvas.error, studioClient, studioScope]);
 
-    // Commit the exact Clip and the production revision shown in this editor.
-    // Retrying the same stale order against freshly fetched revisions loses edits.
-    const saveReferenceOrder = async (truth: SegmentReferenceTruth, order: string[], disabled: string[]) => {
-        if (!production || !editingSegmentId || truth.targetId !== editingSegmentId) throw new Error("制作稿已变化，请刷新后重试");
-        if (promptDirty || savingPrompt) throw new Error("请先保存当前提示词，再调整参考图");
-        await editEpisodeProduction(ep.id as never, truth.productionRevision, [{
-            type: "set_segment_reference_policy", segmentId: truth.targetId, mode: "manual", order, disabled,
-            canvasEdit: { projectId: truth.canvasId, nodeId: truth.nodeId, segmentId: truth.canvasSegmentId, expectedCanvasRevision: truth.revision },
-        }]);
+    const saveReferencePolicy = async (truth: SegmentReferenceTruth, op: ReturnType<typeof studioReferencePolicyOp>) => {
+        if (!production || truth.targetId !== editingSegmentId || truth.canvasId !== ep.canvasId
+            || useBackendStore.getState().url !== backendUrl) throw new Error("该制作段已变化，请核对后再改");
+        const saved = await editEpisodeProduction(ep.id, truth.productionRevision, [op]);
+        if (!saved.ok) throw new Error(t("studioLayout.referenceUnconfirmed"));
+        return saved;
     };
+    const refreshReferences = (truth: SegmentReferenceTruth) =>
+        refreshStudioClipInputs(studioClient, studioScope, ep.id, truth.canvasId, true);
+    const finishReferenceRefresh = async (truth: SegmentReferenceTruth) => {
+        try { await refreshReferences(truth); }
+        catch { message.warning(t("studioLayout.referenceSavedRefresh")); }
+    };
+    const saveReferenceOrder = (truth: SegmentReferenceTruth, order: string[], disabled: string[]) =>
+        saveReferencePolicy(truth, studioReferencePolicyOp(truth, { mode: "manual", order, disabled }));
     /** 组内上移/下移：改 order（稳定 binding id 数组），保留当前 disabled，写 mode=manual。 */
     const handleReferenceMove = async (index: number, delta: number) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
@@ -3336,8 +3343,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         try {
             await saveReferenceOrder(refTruth, ids, refTruth.disabled);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
-            onChanged?.();
-        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshPanelSnapshot().catch(() => {}); }
+            await finishReferenceRefresh(refTruth);
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {}); }
         finally { setRefBusy(null); }
     };
     const handleReferenceToggle = async (bindingId: string, enabled: boolean) => {
@@ -3348,19 +3355,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         try {
             await saveReferenceOrder(refTruth, refTruth.order, disabled);
             message.success(enabled ? "参考图已启用，画布已同步" : "参考图已禁用，不随本段视频请求发送");
-            onChanged?.();
-        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshPanelSnapshot().catch(() => {}); }
+            await finishReferenceRefresh(refTruth);
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {}); }
         finally { setRefBusy(null); }
     };
     const handleReferenceRestoreAuto = async () => {
-        if (!editingSegmentId) return void message.warning("请先打开一个剧情段");
-        setRefBusy("restore");
+        if (!refTruth || !editingSegmentId) return void message.warning("请先打开一个剧情段");
+        setRefBusy("restore"); setRefEditIssue("");
         try {
-            await commitProductionOps(ep.id as never, [{ type: "set_segment_reference_policy", segmentId: editingSegmentId, mode: "auto" }]);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
+            await saveReferencePolicy(refTruth, studioReferencePolicyOp(refTruth, { mode: "auto" }));
             message.success("已恢复自动参考图：画布已按源稿重新投影");
-            onChanged?.();
-        } catch (error) { message.error(`恢复自动参考失败：${(error as Error).message}`); }
+            await finishReferenceRefresh(refTruth);
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {}); }
         finally { setRefBusy(null); }
     };
     /**
@@ -3371,7 +3377,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [lookBusy, setLookBusy] = useState<string | null>(null);
     const handleSetSegmentLook = async (binding: SegmentReferenceView, subjectId: string, storageKey: string) => {
         if (!refTruth || refTruth.targetId !== editingSegmentId || refLoading) return;
-        if (promptDirty || savingPrompt) return void message.warning(t("studioLayout.savePromptBeforeReferences"));
         if (!subjectId || !storageKey) return;
         const refreshLook = (requireFresh = false) => refreshStudioClipInputs(studioClient, studioScope, ep.id, refTruth.canvasId, requireFresh);
         const { lookBaseline, subjectId: fromSubjectId, storageKey: fromStorageKey } = binding;
@@ -3422,20 +3427,19 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         ? refTruth.bindings.find(row => row.id === replacement.id && canEditStudioReference(refTruth.stored.find(stored => stored.id === row.id)))
         : undefined;
     const commitReferenceSlot = async (truth: SegmentReferenceTruth, id: string, picture?: StudioArchivedPicture) => {
-        if (truth.targetId !== editingSegmentId || !ep.canvasId || truth.canvasId !== ep.canvasId || refBusy || savingPrompt) return false;
-        if (promptDirty) { message.warning(t("studioLayout.savePromptBeforeReferences")); return false; }
+        if (truth.targetId !== editingSegmentId || !ep.canvasId || truth.canvasId !== ep.canvasId || refBusy) return false;
         setRefBusy(id); setRefEditIssue("");
         try {
             const op = studioReferenceSlotOp(truth, id, picture);
-            const saved = await editEpisodeProduction(ep.id, truth.productionRevision, [op]);
-            if (!saved.ok || !confirmedStudioSlot(saved.production, truth, id, picture)) throw new Error(t("studioLayout.referenceUnconfirmed"));
+            const saved = await saveReferencePolicy(truth, op);
+            if (!confirmedStudioSlot(saved.production, truth, id, picture)) throw new Error(t("studioLayout.referenceUnconfirmed"));
+            await finishReferenceRefresh(truth);
         } catch (error) {
             setRefEditIssue(studioEditFailure(error));
-            void refreshPanelSnapshot().catch(() => {});
+            void refreshReferences(truth).catch(() => {});
             return false;
         } finally { setRefBusy(null); }
         message.success(t(picture ? "studioLayout.referenceReplaced" : "studioLayout.referenceRemoved"));
-        void refreshPanelSnapshot().catch(() => message.warning(t("studioLayout.referenceSavedRefresh")));
         return true;
     };
     const [refManageSource, setRefManageSource] = useState<"project" | "episode" | "upload">("project");
@@ -3570,34 +3574,32 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             return;
         }
         const boundKeys = new Set(refTruth.bindings.map(b => b.storageKey).filter(Boolean));
-        const chosen = Object.values(refManageSelected).filter(item => item.storageKey && !boundKeys.has(item.storageKey));
+        const selected = Object.values(refManageSelected);
+        if (selected.some(item => !item.storageKey)) return void message.warning(t("studioLayout.selectArchivedPicture"));
+        const chosen = selected.filter(item => !boundKeys.has(item.storageKey));
         if (!chosen.length) return void message.info("所选图片已在本段参考图中，无需重复加入");
         setRefManageBusy(true);
         try {
-            const additions = chosen.map(item => ({
-                id: `binding-${item.storageKey}`, assetId: `asset-${item.storageKey}`, label: item.label,
-                role: "other", tags: [], enabled: true, usage: "reference", mediaType: "image",
-                storageKey: item.storageKey, url: item.url,
-            }));
-            // 单一真值：additions 进源稿 referenceOverrides，登记资产后立刻 prepare 把参考直接投影进画布 Clip。
-            // 画布与段卡只读画布 referenceBindings，不再依赖读时派生/编译快照兜底。
-            await commitProductionOps(ep.id as never, [{
-                type: "set_segment_reference_policy", segmentId: editingSegmentId,
-                mode: refTruth.mode === "manual" ? "manual" : "auto",
-                ...(refTruth.mode === "manual" ? { order: refTruth.order, disabled: refTruth.disabled } : {}),
-                additions,
-            }]);
-            await upsertProjectReferenceAssets(refTruth.canvasId, chosen.map(item => ({
-                id: `asset-${item.storageKey}`, label: item.label, mediaType: "image", role: "other",
-                tags: [], storageKey: item.storageKey, url: item.url, mimeType: "image/*",
-            })));
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
-            message.success(`已加入 ${chosen.length} 张参考图并投影到画布，可继续排序 / 启停`);
+            // Append only what the user picked; do not replay a captured mode/order/disabled list.
+            const saved = await saveReferencePolicy(refTruth, studioAppendPicturesOp(refTruth, chosen));
+            const additions = rows(rows(sourceOf(saved.production).segments).find(s => str(s.id) === refTruth.targetId)?.referenceOverrides?.additions);
+            if (!chosen.every(item => additions.some(row => row.storageKey === item.storageKey)))
+                throw new Error(t("studioLayout.referenceUnconfirmed"));
+            try {
+                await upsertProjectReferenceAssets(refTruth.canvasId, chosen.map(item => ({
+                    id: `asset-${item.storageKey}`, label: item.label, mediaType: "image", role: "other",
+                    tags: [], storageKey: item.storageKey, url: item.url, mimeType: "image/*",
+                })));
+                message.success(`已加入 ${chosen.length} 张本段参考图`);
+            } catch {
+                message.warning("参考图已加入本段，但未确认项目参考素材目录同步；不用重复加入。");
+            }
             setRefManageOpen(false);
             setRefManageSelected({});
-            onChanged?.();
+            await finishReferenceRefresh(refTruth);
         } catch (error) {
-            message.error(`加入参考图失败：${(error as Error).message}`);
+            setRefEditIssue(studioEditFailure(error));
+            message.error(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {});
         } finally {
             setRefManageBusy(false);
         }
@@ -5197,7 +5199,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 {/* 旧的一排「@引用 <图N>」chip 已删（与富编辑器引用条重复）；插入引用统一走引用条与正文 pill。 */}
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
                                 <div onBlur={event => {
-                                    if (!event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission]")) autosavePrompt();
+                                    // Reference gestures save only their own operation. Keep a dirty prompt draft untouched.
+                                    if (!event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission], [data-studio-segment-reference-policy], [data-studio-seg-manage-refs], [data-studio-seg-upload-refs], [data-studio-ref-manage-modal]")) autosavePrompt();
                                 }} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void handleSavePrompt(); } }} data-studio-prompt-editor-wrap>
                                 <RichPromptEditor
                                     value={editPrompt}

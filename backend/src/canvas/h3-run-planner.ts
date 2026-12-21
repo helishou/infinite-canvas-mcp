@@ -1,3 +1,4 @@
+import { REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue } from "@basketikun/canvas-agent/generation-contract";
 import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, h3SourceMediaProblem, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
@@ -161,7 +162,7 @@ export class H3RunPlanner {
             }
             catch (error) {
                 const detail = error as { code?: string; issues?: Array<{ code: string; message: string }> };
-                const identity = detail.issues?.filter(row => ["prompt_subject_reference_conflict", "shot_outfit_directive_conflict", "shot_outfit_prompt_stale"].includes(row.code)) || [];
+                const identity = detail.issues?.filter(row => [REFERENCE_PROMPT_IDENTITY_ISSUE, "prompt_subject_reference_conflict", "shot_outfit_directive_conflict", "shot_outfit_prompt_stale"].includes(row.code)) || [];
                 if (identity.length) identity.forEach(row => issue(row.code, row.message));
                 else issue(detail.code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message);
             }

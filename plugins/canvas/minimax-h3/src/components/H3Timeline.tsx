@@ -31,7 +31,7 @@ const PICTURE_PURPOSE_LABELS: Record<string, string> = {
 import { defaultPrompt } from "../constants";
 import { compactSegmentStarts } from "../hooks/useH3Segments";
 import { applyH3GlobalSettings } from "../services/h3-global-settings";
-import { displayReferenceName, fixedManualArchiveImage, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { displayReferenceName, referenceLaneInput, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { addStoryboardShot, assignStoryboardShotRef, clipFrameAnchorLabel, unboundClipFrames, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { sameRef } from "../services/h3-compatibility";
 import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop, readH3ReferenceOrigin, writeH3ReferenceOrigin } from "../services/h3-refs";
@@ -602,8 +602,8 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         // shown in the source slot. Moving within the same Clip stays raw.
         const displayedSource = sourceSegment && sourceRef ? displayReference?.(sourceSegment, sourceRef) || sourceRef : undefined;
         const ref = sourceRef ? (sourceSegment!.id === target.id ? sourceRef
-            : fixedManualArchiveImage({ ...(displayedSource || sourceRef), bindingId: undefined }, !!sourceRef.nodeId && ctx.getNode(sourceRef.nodeId)?.type === "scene"))
-            : dropped && fixedManualArchiveImage(dropped, !!dropped.nodeId && ctx.getNode(dropped.nodeId)?.type === "scene");
+            : referenceLaneInput(target, { ...(displayedSource || sourceRef), bindingId: undefined }, !!sourceRef.nodeId && ctx.getNode(sourceRef.nodeId)?.type === "scene"))
+            : dropped && referenceLaneInput(target, dropped, !!dropped.nodeId && ctx.getNode(dropped.nodeId)?.type === "scene");
         if (!ref) return;
         if (mode !== "ref2va" && ref.type !== "image") return;
         // Resolve source/target by binding, then move in the order the user sees.

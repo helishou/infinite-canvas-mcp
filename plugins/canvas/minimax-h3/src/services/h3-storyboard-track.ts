@@ -3,7 +3,7 @@ import type { H3Ref, H3Segment, H3StoryboardShot } from "../types";
 import { readH3PromptSection, replaceH3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import type { H3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import { stripDuplicateTransition } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-rules";
-import { orderStoryboardReferencesFirst, remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
+import { orderStoryboardReferencesFirst } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 import { isClipStoryboardFrame } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { sameRef } from "./h3-compatibility";
 import { storyboardShotLabelMarkers } from "./h3-storyboard-markers";
@@ -525,40 +525,24 @@ function enqueueStoryboardPromptSync(ctx: CanvasNodeContext, segmentId: string, 
     return operation;
 }
 
-export function syncStoryboardPrompt(ctx: CanvasNodeContext, segment: H3Segment, previous?: H3Segment): Promise<boolean> {
-    if (!segment.id) return Promise.resolve(false);
+// Updating a reference is a data edit, never permission to rewrite the author's
+// text. Standalone canvas Clips use this path too; their prompt is a live text
+// document independent of the segment metadata. Keep timing-only Shot edits.
+export function syncStoryboardPrompt(ctx: CanvasNodeContext, segment: H3Segment, previous: H3Segment): Promise<boolean> {
+    if (!segment.id || segment.productionClipProjection || previous.productionClipProjection) return Promise.resolve(true);
+    const timing = (clip: H3Segment) => JSON.stringify([clip.duration, clip.taskMode || clip.mode,
+        isStoryboardModeEnabled(clip), storyboardTrackItems(clip).map(shot => [shot.id, shot.duration])]);
+    if (timing(previous) === timing(segment)) return Promise.resolve(true);
+    const uses = (clip: H3Segment) => JSON.stringify([
+        refsForSubmission(clip).map(ref => [ref.bindingId, ref.storageKey || ref.url, ref.assetId, ref.nodeId,
+            ref.role, ref.usage, ref.subjectId, ref.pictureBindingId, ref.groupId, ref.outfitId]),
+        (clip.storyboardShots || []).filter(shot => shot.referenceBindingId).map(shot => [shot.id, shot.referenceBindingId]),
+    ]);
+    if (uses(previous) !== uses(segment)) return Promise.resolve(true);
     return enqueueStoryboardPromptSync(ctx, segment.id, () => syncStoryboardPromptNow(ctx, segment, previous));
 }
 
-/** Remap prompt Picture ordinals when a formal storyboard edit changes submission order. */
-export function syncStoryboardPictureOrder(ctx: CanvasNodeContext, previous: H3Segment, updated: H3Segment): Promise<boolean> {
-    if (!updated.id) return Promise.resolve(false);
-    return enqueueStoryboardPromptSync(ctx, updated.id, async () => {
-        const previousPictures = refsForSubmission(previous).filter((ref) => ref.type === "image");
-        const updatedPictures = refsForSubmission(updated).filter((ref) => ref.type === "image");
-        if (previousPictures.length === updatedPictures.length
-            && previousPictures.every((ref, index) => ref.bindingId === updatedPictures[index]?.bindingId)) return true;
-        const target = { nodeId: ctx.node.id, segmentId: updated.id, field: "prompt" as const };
-        try {
-            const document = ctx.textDocument(target);
-            await document.flush();
-            const snapshot = document.getSnapshot();
-            if (!snapshot.ready || snapshot.blocked) return false;
-            const next = remapPictureTags(snapshot.text, previousPictures, updatedPictures,
-                (ref) => ref.bindingId, (ref) => ref.type === "image");
-            if (next === snapshot.text) return true;
-            return await ctx.replaceText(target, document.getDocumentId(), snapshot.text, next);
-        } catch (error) {
-            console.warn("H3 分镜图片顺序同步失败", error);
-            return false;
-        }
-    });
-}
-
-async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segment, previous?: H3Segment): Promise<boolean> {
-    if (!segment.id) return false;
-    // 无 before 的调用来自自动归一化；正式稿只在显式编辑后同步。
-    if (segment.productionClipProjection && !previous) return true;
+async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segment, previous: H3Segment): Promise<boolean> {
     const target = { nodeId: ctx.node.id, segmentId: segment.id, field: "prompt" as const };
     const document = ctx.textDocument(target);
     try {
@@ -566,10 +550,7 @@ async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segmen
         const snapshot = document.getSnapshot();
         if (!snapshot.ready || snapshot.blocked) return false;
         const currentRefs = refsForSubmission(segment);
-        const previousPrompt = previous ? removeLegacyTimelineSection(snapshot.text) : undefined;
-        const prompt = removeLegacyTimelineSection(previous
-            ? remapPictureTags(snapshot.text, refsForSubmission(previous), currentRefs, (ref) => ref.bindingId, (ref) => ref.type === "image")
-            : snapshot.text);
+        const prompt = removeLegacyTimelineSection(snapshot.text);
         const enabled = supportsStoryboardTrack(segment) && isStoryboardModeEnabled(segment) && storyboardTrackItems(segment).length > 0;
         const mode = String(segment.taskMode || segment.mode || "ref2va");
         const section = (mode === "ref2va" ? "detailed_description" : "integrated_multimodal_description") as H3PromptSection;
@@ -578,10 +559,10 @@ async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segmen
         const imageRefs = refs.filter((ref) => ref.type === "image");
         const normalizedSection = normalizeLegacyPictureTokens(sectionText, imageRefs);
         const activeItems = enabled ? storyboardTrackItems(segment) : [];
-        const previousSectionText = previousPrompt ? readH3PromptSection(previousPrompt, section) : normalizedSection;
-        const previousImageRefs = refsForSubmission(previous || segment).filter((ref) => ref.type === "image");
+        const previousSectionText = sectionText;
+        const previousImageRefs = refsForSubmission(previous).filter((ref) => ref.type === "image");
         const normalizedPreviousSection = normalizeLegacyPictureTokens(previousSectionText, previousImageRefs);
-        const syncedSection = syncPromptShots(normalizedSection, segment, activeItems, normalizedPreviousSection, previous || segment);
+        const syncedSection = syncPromptShots(normalizedSection, segment, activeItems, normalizedPreviousSection, previous);
         const next = replaceH3PromptSection(prompt, section, syncedSection, mode);
         if (next === snapshot.text) return true;
         return await ctx.replaceText(target, document.getDocumentId(), snapshot.text, next);

@@ -1,9 +1,7 @@
-import { authoredPromptForWrite, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
-import { ensurePictureTagsForBindings } from "../picture-legend.js";
+import { authoredPromptForWrite, compileReferenceSubmission, referencePromptCorrectionPatch } from "@basketikun/canvas-agent/reference-contract";
 export { ensurePictureTagsForBindings } from "../picture-legend.js";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
-import { remapEditedClipPictureTags } from "../clip-inputs.js";
 import { matchesSourceClipTiming, sourceClipTiming } from "../clip-timing.js";
 import { segmentExecutionIndex } from "../segment-execution.js";
 import { clipShots, rows as clipRows } from "../clip-storyboard.js";
@@ -19,25 +17,6 @@ import { directorHash, projectDirector } from "../director.js";
 import type { CanvasOperation } from "../../canvas/project-ops.js";
 import { type EditContext, type Op, record, patchDirectorSource } from "./contract.js";
 
-
-/** A generated slot legend is a catalog, not an authored instruction to keep every image. */
-export function remapPromptAfterReferenceEdit(
-    project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>,
-): string {
-    const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
-    if (prompt.startsWith("参考图对应：")) {
-        const newline = prompt.indexOf("\n");
-        const body = newline < 0 ? "" : prompt.slice(newline + 1);
-        const previousSlots = compileReferenceSubmission(project, { ...previous, prompt: "" }).references;
-        // Leave edited or handwritten headers subject to normal identity checks.
-        if (ensurePictureTagsForBindings(body, previousSlots) === prompt) {
-            const remapped = remapEditedClipPictureTags(project, { ...previous, prompt: body }, next);
-            const nextSlots = compileReferenceSubmission(project, { ...next, prompt: "" }).references;
-            return ensurePictureTagsForBindings(remapped, nextSlots);
-        }
-    }
-    return remapEditedClipPictureTags(project, previous, next);
-}
 
 function validateEditablePromptReferences(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string, nodeId: string): string {
     const taskMode = String(segment.taskMode || segment.mode || "").toLowerCase();
@@ -215,6 +194,7 @@ function planClipPromptWrite(
             type: "update_h3_segment", nodeId, segmentId,
             ...(op.replacements ? { expectedFields: { prompt: String(segment.prompt || "") } } : {}),
             patch: {
+                ...referencePromptCorrectionPatch(project, segment, resolvedPrompt),
                 prompt: resolvedPrompt,
                 ...(sourceHashAtWrite ? { promptSourceHash: sourceHashAtWrite } : {}),
                 promptCustom: true,

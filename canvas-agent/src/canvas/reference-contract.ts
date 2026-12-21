@@ -1,3 +1,6 @@
+import { savedReferencePromptIssues } from "./reference-prompt-edit.js";
+export { referencePromptEditPatch, referencePromptCorrectionPatch, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline } from "./reference-prompt-edit.js";
+export { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import { canonicalProduction } from "../drama/production-canonical.js";
@@ -89,6 +92,8 @@ export type ReferenceCompilation = {
     /** Editor binding IDs coalesced into a canonical submitted scene binding. */
     sceneReferenceAliases?: Readonly<Record<string, string>>;
     sceneAuthoredOrdinals?: Readonly<Record<string, number>>;
+    /** Present only for old unbound prose numbered against its raw pre-storyboard binding array. */
+    legacyPromptPictureOrdinals?: Readonly<Record<string, number>>;
 };
 
 export function normalizeReferenceRole(value: unknown, fallback: ReferenceRole = "other"): ReferenceRole {
@@ -477,8 +482,11 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     // witnessed identities instead take precedence over every numeric snapshot.
     // Formal editors already number the canonical manifest (including storyboard-first placement).
     // Only legacy unbound nodes can contain free text authored against raw binding-array positions.
-    const orderedPrompt = !recordOf(segment.productionClipProjection).targetId && !authored.recognized && !promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId)
-        && bindings.some((binding, index) => binding.id !== originalBindings[index]?.id)
+    const usesLegacyOrder = !recordOf(segment.productionClipProjection).targetId && !authored.recognized && !promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId)
+        && bindings.some((binding, index) => binding.id !== originalBindings[index]?.id);
+    const legacyPromptPictureOrdinals = usesLegacyOrder ? Object.fromEntries([...priorPictureSlots].map(([n, ref]) => [ref.id, n])) : undefined;
+    issues.push(...savedReferencePromptIssues(segment, { references, subjectMap, legacyPromptPictureOrdinals }));
+    const orderedPrompt = usesLegacyOrder
         ? mapH3PromptOutsideDialogue(semanticPrompt, part => remapPictureTags(part, originalBindings.filter((binding) => binding.enabled), bindings.filter((binding) => binding.enabled),
             (binding) => binding.id, (binding) => (binding.mediaType || inferReferenceMediaType(binding)) === "image"))
         : authored.prompt;
@@ -526,7 +534,7 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     const submissionLabelMap = buildLabelMap(finalReferences);
     issues.push(...validateReferenceIdentity(sceneProjection.prompt, submissionLabelMap));
     return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: finalReferences, issues, migratedLegacyRefs,
-        subjectMap: projectedSubjects, ...(authored.recognized && !authored.issues.length ? { authoredReferencePrompt: authored.prompt } : {}),
+        subjectMap: projectedSubjects, ...(legacyPromptPictureOrdinals ? { legacyPromptPictureOrdinals } : {}), ...(authored.recognized && !authored.issues.length ? { authoredReferencePrompt: authored.prompt } : {}),
         labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
         ...(Object.keys(sceneProjection.aliases).length ? { sceneReferenceAliases: sceneProjection.aliases,
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
@@ -610,6 +618,16 @@ export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
         return { ...binding, ...(!binding.storageKey && url ? { url } : {}) };
     });
     return canonicalProduction([[...new Set([...order, ...known])], normalized]);
+}
+
+/** A standalone reference policy write can replace the displayed ordinary slots and the
+ * authored overrides. Capture both: a canvas revision can advance for unrelated work,
+ * while a source exclusion can change without visibly changing today's thumbnail list. */
+export function clipReferencePolicyBaseline(clip: Record<string, unknown>, sourceSegment: Record<string, unknown>) {
+    return bytesToHex(sha256(new TextEncoder().encode(canonicalProduction([
+        sourceSegment.id, sourceSegment.shot_ids, sourceSegment.referenceOverrides ?? {},
+        clipReferenceEditFingerprint(clip),
+    ]))));
 }
 
 /** Scope a server-only digest/sheet plan to the authored Clip inputs which can alter it.

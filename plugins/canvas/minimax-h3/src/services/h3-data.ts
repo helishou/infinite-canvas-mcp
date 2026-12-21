@@ -169,6 +169,18 @@ export function fixedManualArchiveImage(ref: H3Ref, linkedScene = false): H3Ref 
     return { ...image, mediaBinding: "fixed_archive" };
 }
 
+/** In a production Clip, only the Shot track creates formal Shot anchors.
+ * An image named "分镜" picked or copied into the ordinary reference lane
+ * is still usable there, even when another Shot uses the same archived file. */
+export function referenceLaneInput(target: H3Segment, ref: H3Ref, linkedScene = false): H3Ref {
+    if (target.productionClipProjection?.targetId && ref.type === "image" && !ref.groupId
+        && ["storyboard", "keyframe"].includes(inferReferenceRole(ref))) {
+        const { bindingId: _oldSlot, storyboardSubjectIds: _frameSubjects, ...image } = ref;
+        return fixedManualArchiveImage({ ...image, role: linkedScene ? "scene" : "other", usage: "reference" }, linkedScene);
+    }
+    return fixedManualArchiveImage(ref, linkedScene);
+}
+
 /** An archived file can be used in separate roles or as a first/last frame. */
 export function sameReferenceUse(left: H3Ref, right: H3Ref) {
     return left.type === right.type && inferReferenceRole(left) === inferReferenceRole(right)

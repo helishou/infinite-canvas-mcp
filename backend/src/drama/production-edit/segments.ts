@@ -1,4 +1,4 @@
-import { remapPromptAfterReferenceEdit } from "./prompt.js";
+import { referencePromptEditPatch } from "@basketikun/canvas-agent/reference-contract";
 import { repartitionDirectorClips, rows as clipRows } from "../clip-storyboard.js";
 import { lookSubjectIndex, lookSubjectIds, segmentLookBaselines } from "../shot-outfits.js";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
@@ -7,7 +7,9 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { canonicalProduction, isClothingPictureBinding, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, referencePolicyMediaKey } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey } from "../clip-inputs.js";
+import { deriveSegmentReferenceBindings } from "../segment-reference-bindings.js";
+import { mergeAutoReferenceBindings } from "../auto-reference-bindings.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -105,7 +107,7 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     const withLooks = Array.isArray(current.lookOverrides) && current.lookOverrides.length ? { lookOverrides: current.lookOverrides } : {};
     if (op.mode === "auto") {
         // Restore automatic order and enablement, without clearing explicit references or character looks.
-        if (additions.length || withLooks.lookOverrides) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions, ...withLooks };
+        if (additions.length || withLooks.lookOverrides) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions, ...withLooks, ...(op.additionsMode === "append" ? withExcluded : {}) };
         else delete segments[index].referenceOverrides;
     } else {
         const order = op.order !== undefined ? op.order.map(String) : Array.isArray(current.order) ? current.order.map(String) : [];
@@ -357,14 +359,20 @@ function normalizeReferenceAdditions(existing: Record<string, any>, op: Op<"set_
             delete next.resultSelectionPolicy;
             delete next.pictureBindingId;
         } else if (ref.sourceNodeId) delete next.mediaBinding;
+        if (!referencePolicyMediaKey(next)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材缺少归档身份");
+        if (op.additionsMode === "append" && prior && referencePolicyMediaKey(prior) !== referencePolicyMediaKey(next))
+            throw new Error("CLIP_REFERENCE_SLOT_OCCUPIED: 新增参考的槽位已被另一素材占用");
         return next;
     });
 }
 
 export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (op.referenceBaseline && !op.canvasEdit) throw new Error("CLIP_REFERENCE_BASELINE_REQUIRES_ADDRESS");
     const replace = op.canvasEdit && op.additionsMode === "replace";
-    if (op.canvasEdit && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
+    const append = op.canvasEdit && op.additionsMode === "append" && !op.mode && !op.order && !op.disabled && !op.excluded && op.additions?.length;
+    const restore = op.mode === "auto" && !op.additionsMode && !op.order && !op.disabled && !op.additions && !op.excluded;
+    if (op.canvasEdit && !append && !restore && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
         throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
     }
     // Resolve old Studio requests against the current transaction too.
@@ -376,13 +384,16 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
             address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
         }
     }
-    const target = address ? canvasForClipEdit(draft, op.segmentId, address, ctx) : undefined;
-    const normalized = replace && target ? { ...op, additions: normalizeReferenceAdditions(target.existing, op, ctx) } : op;
+    const target = address ? canvasForClipEdit(draft, op.segmentId, address, ctx, op.referenceBaseline) : undefined;
     const beforePolicy = record(clipRows(draft.director.source.segments).find(row => row.id === op.segmentId)?.referenceOverrides);
+    const normalized = (replace || append) && target ? {
+        ...op, ...(append ? { mode: beforePolicy.mode === "manual" ? "manual" as const : "auto" as const } : {}),
+        additions: normalizeReferenceAdditions(target.existing, op, ctx),
+    } : op;
     setSegmentReferenceOverrides(draft.director, normalized);
     draft.director.sourceHash = directorHash(draft.director.source);
     projectDirector(draft);
-    if (!target || op.mode === "auto") return;
+    if (!target) return;
 
     const { project, existing, group } = target;
     // Omitted authored additions are removed before applying the new policy.
@@ -390,15 +401,28 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     const retained = new Set((normalized.additions || []).map(ref => String(ref.id)));
     const rowKey = (ref: Record<string, any>) => JSON.stringify([ref.id, referencePolicyMediaKey(ref)]);
     const retired = new Set(replace ? clipRows(beforePolicy.additions).filter(ref => !retained.has(String(ref.id))).map(rowKey) : []);
-    const baseline = clipRows(existing.referenceBindings).filter(ref => !retired.has(rowKey(ref)));
-    const { referenceOrder, referenceBindings } = applySegmentReferenceOverrides(
-        { referenceBindings: baseline }, draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
+    let baseline = clipRows(existing.referenceBindings).filter(ref => !retired.has(rowKey(ref)));
+    let requestedOrder = Array.isArray(existing.referenceOrder) ? existing.referenceOrder.map(String) : [];
+    if (restore) {
+        // Release only the old policy's disables. Keep independent disabled rows as they were,
+        // and recover eligible derived rows after discarding the old exclusions.
+        const source = draft.director.source;
+        const derived = deriveSegmentReferenceBindings(source, draft.director, op.segmentId, group.shotIds, clipRows(source.shots)).bindings.filter(ref => ref.storageKey);
+        const wasDisabled = new Set(Array.isArray(beforePolicy.disabled) ? beforePolicy.disabled : []);
+        baseline = mergeAutoReferenceBindings(baseline.map(ref => wasDisabled.has(ref.id) ? { ...ref, enabled: true } : ref), derived);
+        requestedOrder = [...derived.map(ref => ref.id), ...clipRows(beforePolicy.additions).map(ref => ref.id), ...requestedOrder];
+    }
+    const projected = applySegmentReferenceOverrides({ referenceBindings: baseline, referenceOrder: requestedOrder },
+        draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
+    const referenceBindings = projected.referenceBindings;
+    const referenceOrder = restore || append && normalized.mode === "auto"
+        ? clipReferenceOrder(requestedOrder, referenceBindings.map((r: Record<string, any>) => String(r.id)), existing.h3CharacterGroups)
+        : projected.referenceOrder;
     if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
         && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
     if (ctx.supersededClipPromptTarget !== op.segmentId) {
-        const prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
-        if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
+        Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
     }
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{

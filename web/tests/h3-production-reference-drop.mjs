@@ -21,6 +21,7 @@ const { directorHash } = await import("../../backend/src/drama/director.ts");
 const { registerDramaProductionRoutes } = await import("../../backend/src/server/drama-production-routes.ts");
 const { registerCanvasProjectHttpRoutes } = await import("../../backend/src/server/canvas-project-http-routes.ts");
 const { createLogger } = await import("../../backend/src/logger.ts");
+const { H3RunPlanner } = await import("../../backend/src/canvas/h3-run-planner.ts");
 const { ensurePictureTagsForBindings } = await import("../../backend/src/drama/production-edit/prompt.ts");
 const { characterGroupBindings, compileReferenceSubmission } = await import("@basketikun/canvas-agent/reference-contract");
 const db = new BackendDatabase(path.join(directory, "fixture.sqlite"));
@@ -209,6 +210,11 @@ try {
             await waitForWrite(start + 4);
             const replacement = row(right).referenceBindings.find(ref => ref.id === "prop");
             assert.deepEqual([replacement.storageKey, replacement.role], ["image:alternate", oldProp.role]);
+            assert.deepEqual(writes.at(-1).request.ops.map(op => op.type), ["set_segment_reference_policy"],
+                "replacing an image referenced in the prompt must not require a prompt edit");
+            assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/,
+                "reference changes do not silently rewrite authored instructions");
+            assert.equal(await page.getByRole("dialog", { name: "修改参考图与提示词" }).count(), 0);
             assert.deepEqual(row(right).referenceOrder, ["prop", "mountain", newId]);
             // Picking focuses the source node; reopen at the fixture viewport
             // before testing a different slot and verify the replacement was persisted.
@@ -224,7 +230,7 @@ try {
                 return rect.right > surface.right || rect.bottom > surface.bottom;
             });
             if (offscreen) await dock.getByRole("button", { name: /总览全部节点|Fit all nodes/ }).click();
-            await addSlot.click();
+            await addSlot.click({ position: { x: 14, y: 22 } });
             await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
             await pickNode("extra");
             await waitForWrite(start + 5);
@@ -353,6 +359,14 @@ try {
             await reopen();
             await anchorNode.click({ position: { x: 35, y: 15 } });
             assert.equal(await identityGrid.locator(".minimax-ref-clip.has-ref").count(), 2);
+            const required = identityGrid.locator(".minimax-ref-clip.has-ref").nth(1);
+            await required.getByTitle("移除参考").click();
+            await waitForWrite(start + 10, "production:clip-references", left);
+            assert.equal(await page.getByRole("dialog", { name: "修改参考图与提示词" }).count(), 0);
+            assert.match(row(left).prompt, /沿着 <Picture 2> 的构图拍摄/);
+            const preflight = new H3RunPlanner(stores).preview({ projectId: canvasId, nodeId: left.nodeId, segmentId: left.segmentId });
+            assert.equal(preflight.ready, false);
+            assert.ok(preflight.diagnostics.some(issue => issue.code === "prompt_reference_identity_changed"), JSON.stringify(preflight.diagnostics));
             console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
             if (theme === "light") {
                 // Both theme runs use the same database, but they are independent edits.
@@ -395,7 +409,7 @@ try {
     const projectBefore = structuredClone(project());
     const noticesBeforeFailure = [canvasNotices.length, sourceNotices.length];
     for (const type of ["set_segment_reference_policy", "replace_director_clip_storyboard"]) {
-        const [lastEdit] = writes.findLast(write => write.request.ops[0].type === type).request.ops;
+        const [{ referenceBaseline: _referenceBaseline, ...lastEdit }] = writes.findLast(write => write.request.ops[0].type === type).request.ops;
         const preconditions = [
             { id: "wrong-owner", expectedRevision: record.revision, address: { projectId: "wrong", expectedCanvasRevision: projectBefore.revision }, status: 400 },
             { id: "old-canvas", expectedRevision: record.revision, address: { expectedCanvasRevision: projectBefore.revision - 1 }, status: 409, code: "CLIP_CANVAS_REVISION_CHANGED" },

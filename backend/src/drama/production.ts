@@ -3839,7 +3839,11 @@ export class EpisodeProductionService {
         const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
         const owner = { kind: this.ownerKind, id: episodeId };
         if (addressed) {
-            if (record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
+            // Only a standalone ordinary reference edit carries a compare-and-swap value
+            // for both its source policy and the visible Clip. Other edits retain the full fence.
+            const scoped = !mixed && addressed.type === "set_segment_reference_policy" && !!addressed.referenceBaseline;
+            if (input.expectedRevision === undefined || record.revision < input.expectedRevision
+                || !scoped && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (input.adoptions) rejectClipEditScope("H3 Clip 编辑不能与采纳混批");
         }
         if (mixed) {
@@ -4243,7 +4247,7 @@ export class EpisodeProductionService {
         })();
         const canvasClipEdit = input.ops.find(isAddressedClipEdit);
         if (canvasClipEdit && canvasPreparation) rejectClipEditScope("H3 Clip 编辑不能与画布布局准备混批");
-        const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" && !op.canvasEdit ? [op.segmentId] : []);
+        const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" && (!op.canvasEdit || op.mode === "auto") ? [op.segmentId] : []);
         // commitOptions receives this reference before the edit candidate is built.
         const clipSync: ReturnType<typeof planClipSync> = { targets: undefined, pending: new Set() };
         if (input.ops.some(operation => operation.type === "restore_archived_scene_results") && input.ops.length !== 1) throw new Error("归档视频恢复必须单独提交，不能与其他制作编辑混批");
@@ -4269,7 +4273,7 @@ export class EpisodeProductionService {
         const mutate = (record: ProductionRecord) => {
             // An explicit delete baseline protects the confirmed shot membership, even before canvas materialization.
             const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip");
-            if ((canvasClipEdit || input.orchestrationIntentHash || guardedClipDelete) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
+            if ((input.orchestrationIntentHash || guardedClipDelete) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
             if (input.adoptions) {
@@ -4323,7 +4327,8 @@ export class EpisodeProductionService {
                 }));
                 // Look edits already carry the complete structured selection. Project it
                 // inside this transaction rather than waiting for a Prompt compiler.
-                for (const op of input.ops) if (op.type === "set_segment_subject_look") {
+                for (const op of input.ops) if (op.type === "set_segment_subject_look" || op.type === "set_segment_subject_replacement"
+                    || op.type === "set_segment_reference_policy" && op.mode === "auto" && op.canvasEdit) {
                     clipSync.targets?.add(op.segmentId);
                     clipSync.pending.delete(op.segmentId);
                 }
@@ -4423,7 +4428,7 @@ export class EpisodeProductionService {
             allowArchived: Boolean(archiveOp),
             // Segment history already writes its exact active Clip and source Shots atomically.
             // A second full projection can silently alter unrelated or newly verified inputs.
-            skipCanvasProjection: Boolean(archiveOp || canvasClipEdit || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
+            skipCanvasProjection: Boolean(archiveOp || canvasClipEdit && !(canvasClipEdit.type === "set_segment_reference_policy" && canvasClipEdit.mode === "auto") || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
                 op.type === "set_final_cutpoint_review" || op.type === "select_director_result" && op.targetKind === "segment"
                 || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };

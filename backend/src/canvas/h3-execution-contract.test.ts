@@ -1,5 +1,7 @@
 import { normalizeInput } from "./h3-run-input.js";
 import { h3VideoSettings } from "./h3-video-request.js";
+import { referencePromptEditPatch, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
+import { projectH3Submission } from "./h3-child-submission.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -454,5 +456,26 @@ test("batch preflight counts unique Clips, distinguishes mixed results and does 
     assert.equal(runner.preview({ ...input, segmentId: 'b' }).ready, true);
     const frozen = new H3RunPlanner(stores).prepare(normalizeInput({ ...input, expectedPlanHash: mixed.planHash }), () => {}).runPlan;
     assert.deepEqual(frozen.plans.map(plan => plan.segmentId), ['b']);
+    assert.equal(stores.tasks.list().length, 0);
+});
+
+test("unresolved saved citation blocks preview, fresh/frozen run and child submit before creating tasks", t => {
+    const rows = ["panel-a", "panel-b", "actor-a", "actor-b"].map(id => ({
+        id, assetId: id, storageKey: "image:" + id, label: id, mediaType: "image",
+        role: id.startsWith("panel") ? "storyboard" : "character_identity", enabled: true,
+    }));
+    const old = { id: "a", taskMode: "ref2va", storyboardCompositeEnabled: true,
+        prompt: "[Shot 1] <Picture 1>\n[Shot 2] <Picture 2>\nCamera follows <Picture 3>.",
+        referenceBindings: rows, referenceOrder: rows.map(row => row.id) };
+    const next = { ...old, referenceBindings: rows.filter(row => row.id !== "actor-a"), referenceOrder: ["panel-a", "panel-b", "actor-b"] };
+    const saved = { ...next, ...referencePromptEditPatch({}, old, next) };
+    const { stores, runner } = fixture(t, saved);
+    const project = stores.projects.get("p")!;
+    const input = { projectId: "p", nodeId: "n", segmentId: "a" };
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE));
+    assert.throws(() => runner.start(input), /<Picture 3>.*actor-a/);
+    assert.throws(() => runner.startFrozen(input, "frozen-cues", project, {}), /<Picture 3>.*actor-a/);
+    assert.throws(() => projectH3Submission({ project, segment: saved, defaults: {}, sceneDigest: () => undefined },
+        { taskMode: "ref2va" }, {}), (error: any) => error.issues?.some((issue: any) => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE));
     assert.equal(stores.tasks.list().length, 0);
 });

@@ -7,6 +7,7 @@ import {
     displayReferenceName,
     effectiveImageDisplay,
     fixedManualArchiveImage,
+    referenceLaneInput,
     newReferenceCandidates,
     promoteCharacterSourceReferences,
     refsForSegment,
@@ -474,4 +475,24 @@ test("an H3 ordinary add or replace never writes a stale projected Shot frame", 
         assert.equal(reopened.referenceBindings?.[0].storageKey, "image:new");
         assert.ok(reopened.referenceBindings?.some(ref => ["image:new-ordinary", "image:replaced"].includes(ref.storageKey || "")));
     }
+});
+
+test("formal reference-lane picks and drops accept storyboard filenames without editing any Shot", () => {
+    const formal: H3Segment = { id: "clip", productionClipProjection: { targetId: "C1" }, storyboardModeEnabled: true,
+        storyboardShots: [{ id: "shot", duration: 2 }], duration: 2, taskMode: "ref2va" };
+    const image: H3Ref = { url: "/board", name: "分镜01.png", type: "image", storageKey: "image:board", nodeId: "source" };
+    for (const candidate of [image, { ...image, role: "keyframe" as const, bindingId: "other-shot-slot" }]) {
+        const picked = referenceLaneInput(formal, candidate);
+        assert.equal(picked.role, "other");
+        assert.equal(picked.bindingId, undefined);
+        assert.equal(picked.mediaBinding, "fixed_archive");
+        const edited = withSegmentRefs(formal, [picked]);
+        assert.deepEqual(edited.storyboardShots, formal.storyboardShots);
+        assert.equal(storyboardEditChanged(formal, edited), false);
+        assert.equal(ordinaryReferenceEditChanged(formal, edited), true);
+        assert.equal(edited.referenceBindings![0].storageKey, image.storageKey);
+    }
+    const scene = referenceLaneInput(formal, image, true);
+    assert.equal(scene.role, "scene");
+    assert.equal(scene.nodeId, image.nodeId, "an actual scene node still follows its source");
 });

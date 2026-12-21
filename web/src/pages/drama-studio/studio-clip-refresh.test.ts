@@ -46,15 +46,15 @@ test("strict Studio conflict recovery reports a failed canvas reread instead of 
     const production = studioProductionQuery(scope, "ep").queryKey;
     const canvas = studioEpisodeCanvasQuery(scope, "ep", "canvas").queryKey;
     const failed = new Error("canvas read failed");
-    client.setQueryData(production, "old source");
-    client.setQueryData(canvas, "old inputs");
+    const cachedCanvas = { inputs: "old inputs" };
+    client.setQueryData(canvas, cachedCanvas);
     const cleanup = [
         new QueryObserver(client, { queryKey: production, queryFn: async () => "new source" }).subscribe(() => {}),
         new QueryObserver(client, { queryKey: canvas, queryFn: async () => { throw failed; } }).subscribe(() => {}),
     ];
     try {
         await assert.rejects(refreshStudioClipInputs(client, scope, "ep", "canvas", true), /canvas read failed/);
-        assert.equal(client.getQueryData(canvas), "old inputs");
+        assert.equal(client.getQueryData(canvas), cachedCanvas);
     } finally {
         cleanup.forEach(unsubscribe => unsubscribe());
         client.clear();

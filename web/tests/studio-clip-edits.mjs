@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { clipReferencePolicyBaseline } from "@basketikun/canvas-agent/reference-contract";
 
 // Actual Studio editor, intercepted HTTP. Deliberately change independent source and canvas revisions.
 export async function checkStudioClipEdits(page, origin) {
@@ -6,9 +7,9 @@ export async function checkStudioClipEdits(page, origin) {
     const target = "formal", id = "clip", canvas = "canvas0", episode = "ep0";
     const original = { id: "scene-slot", assetId: "asset-scene", label: "布景 A", role: "scene", usage: "reference",
         enabled: true, mediaType: "image", storageKey: "image:a", url: "/media/a" };
-    const clip = { id, productionClipProjection: { targetId: target }, prompt: "现场原文", referenceBindings: [original], referenceOrder: [original.id] };
+    const clip = { id, productionClipProjection: { targetId: target }, prompt: "现场原文 <Picture 1>", referenceBindings: [original], referenceOrder: [original.id] };
     const source = { shots: [{ id: "shot", visual: "布景", duration_frames: 96 }], segments: [{ id: target, shot_ids: ["shot"] }] };
-    let revision = 4, canvasRevision = 10, failRemoval = true, posts = 0, promptWrites = 0;
+    let revision = 4, canvasRevision = 10, posts = 0, promptWrites = 0;
     let lookWrites = 0, lookPrepares = 0, pendingLook, serverLook = "shown";
     const lookBinding = { id: "character-slot", assetId: "muli", role: "character", usage: "reference",
         enabled: true, mediaType: "image", storageKey: "image:white", subjectId: "muli", sourceNodeId: "character" };
@@ -19,6 +20,7 @@ export async function checkStudioClipEdits(page, origin) {
     const project = () => ({ id: canvas, revision: canvasRevision, nodes: [
         { id: "h3", type: "minimax-h3:video", metadata: { segments: [clip] } },
         { id: "b", type: "image", metadata: { title: "替换镜头", storageKey: "image:b" } },
+        { id: "c", type: "image", metadata: { title: "第二张候选", storageKey: "image:c" } },
         lookRole,
     ] });
     await page.route("**/*", async route => {
@@ -48,23 +50,38 @@ export async function checkStudioClipEdits(page, origin) {
             }
             posts++;
             assert.equal(op.canvasEdit.nodeId, "h3"); assert.equal(op.canvasEdit.segmentId, id);
-            if (expectedRevision !== revision || op.canvasEdit.expectedCanvasRevision !== canvasRevision)
-                return route.fulfill({ status: 409, json: { code: "REVISION_CONFLICT", error: "制作稿已变化" } });
-            const added = op.additions.find(r => r.id === original.id);
-            if (!added && failRemoval) return route.fulfill({ status: 400, json: { error: "校验失败",
-                diagnostics: [{ message: "CLIP_PICTURE_CONFLICT: <Picture 1> 仍被当前正文引用" }] } });
-            assert.deepEqual(op.excluded.map(r => r.id), [original.id]);
-            clip.referenceBindings = added ? [added] : []; clip.referenceOrder = op.order;
-            source.segments[0].referenceOverrides = { mode: op.mode, order: op.order, additions: op.additions, excluded: op.excluded };
+            assert.match(op.referenceBaseline, /^[0-9a-f]{64}$/);
+            if (op.referenceBaseline !== clipReferencePolicyBaseline(clip, source.segments[0]))
+                return route.fulfill({ status: 409, json: { code: "REVISION_CONFLICT", error: "本段参考已变化" } });
+            const before = source.segments[0].referenceOverrides || {};
+            if (op.additionsMode === "append") {
+                assert.equal(op.order, undefined); assert.equal(op.disabled, undefined); assert.equal(op.mode, undefined);
+                clip.referenceBindings.push(...op.additions); clip.referenceOrder = clip.referenceBindings.map(row => row.id);
+                source.segments[0].referenceOverrides = { ...before, additions: [...before.additions, ...op.additions] };
+            } else if (op.additionsMode === "replace") {
+                const added = op.additions.find(r => r.id === original.id);
+                assert.deepEqual(op.excluded.map(r => r.id), [original.id]);
+                clip.referenceBindings = added ? [added] : []; clip.referenceOrder = op.order;
+                source.segments[0].referenceOverrides = { mode: op.mode, order: op.order, additions: op.additions, excluded: op.excluded };
+            } else {
+                const auto = op.mode === "auto";
+                const order = auto ? clip.referenceBindings.map(row => row.id) : op.order;
+                const disabled = auto ? [] : op.disabled;
+                clip.referenceOrder = order;
+                clip.referenceBindings = order.map(id => ({ ...clip.referenceBindings.find(row => row.id === id), enabled: !disabled.includes(id) }));
+                source.segments[0].referenceOverrides = { ...before, mode: op.mode, order: auto ? [] : order, disabled };
+            }
             revision++; canvasRevision++;
             json = { production: production() };
         }
         if (path === "/drama/episodes/ep0/production/prepare-targets") {
             lookPrepares++;
             assert.deepEqual(req.postDataJSON().targets, ["segment:" + target]);
-            assert.equal(pendingLook, "image:blue");
-            lookBinding.storageKey = pendingLook;
-            clip.productionClipProjection.lookBaselines.muli.shot = "blue";
+            if (pendingLook) {
+                assert.equal(pendingLook, "image:blue");
+                lookBinding.storageKey = pendingLook;
+                clip.productionClipProjection.lookBaselines.muli.shot = "blue";
+            }
             canvasRevision++;
             json = { production: production() };
         }
@@ -90,25 +107,43 @@ export async function checkStudioClipEdits(page, origin) {
     const policy = page.locator("[data-studio-segment-reference-policy]");
     await policy.locator("summary").click();
     const remove = policy.locator("[data-studio-ref-remove]");
-    await remove.click();
-    await policy.getByRole("alert").filter({ hasText: /Picture 1/ }).waitFor();
-    assert.equal(clip.referenceBindings.length, 1);
+    const editor = page.locator("[data-studio-prompt-editor-wrap] [contenteditable=true]");
+    const draft = "保留未保存的分镜正文 <Picture 1>";
+    await editor.fill(draft);
     await policy.locator("[data-studio-ref-replace]").click();
     const picker = page.locator("[data-studio-ref-manage-modal]");
     await page.locator('[data-studio-ref-manage-item="image:b"]').click();
-    revision++; // Concurrent save after the picker opened.
+    clip.referenceBindings[0] = { ...original, label: "另一位作者修改的槽位" };
+    revision++; canvasRevision++; // Actual target change after the picker opened.
     await page.locator("[data-studio-ref-manage-apply]").click();
-    await picker.getByRole("alert").filter({ hasText: "制作稿已变化" }).waitFor();
+    await picker.getByRole("alert").filter({ hasText: "本段参考已变化" }).waitFor();
     assert.equal(clip.referenceBindings[0].storageKey, original.storageKey);
     await picker.getByRole("button", { name: /核对当前参考/ }).click();
+    revision++; canvasRevision++; // Another Clip changes. Our reviewed slot is still the same.
     await page.locator("[data-studio-ref-manage-apply]").click();
     await picker.waitFor({ state: "hidden" });
     assert.equal(clip.referenceBindings[0].storageKey, "image:b");
-    failRemoval = false;
     await remove.click();
     await remove.waitFor({ state: "hidden" });
     assert.equal(clip.referenceBindings.length, 0);
-    const editor = page.locator("[data-studio-prompt-editor-wrap] [contenteditable=true]");
+    assert.equal(await editor.innerText(), draft);
+    assert.equal(clip.prompt, "现场原文 <Picture 1>");
+    assert.equal(promptWrites, 0, "editing references must never save the dirty prompt");
+    await page.locator("[data-studio-seg-manage-refs]").click();
+    await picker.locator('[data-studio-ref-manage-item="image:b"]').click();
+    await picker.locator('[data-studio-ref-manage-item="image:c"]').click();
+    await picker.locator("[data-studio-ref-manage-apply]").click();
+    await picker.waitFor({ state: "hidden" });
+    const row = id => policy.locator('[data-studio-ref-card="binding-image:' + id + '"]');
+    await row("b").locator("[data-studio-ref-move-down]").click();
+    await page.waitForFunction(() => document.querySelector('[data-studio-ref-groups] [data-studio-ref-card]')?.getAttribute("data-studio-ref-card") === "binding-image:c");
+    await row("c").locator("[data-studio-ref-toggle]").click();
+    await row("c").locator('[data-studio-ref-toggle][aria-pressed="false"]').waitFor();
+    await policy.locator("[data-studio-refs-restore-auto]").click();
+    await row("c").locator('[data-studio-ref-toggle][aria-pressed="true"]').waitFor();
+    assert.equal(source.segments[0].referenceOverrides.mode, "auto");
+    assert.equal(clip.referenceBindings.length, 2); assert.equal(await editor.innerText(), draft);
+    assert.equal(promptWrites, 0);
     await editor.fill("保留我的编辑"); clip.prompt = "另一位作者的正文"; canvasRevision++;
     await editor.press("Control+Enter");
     const conflict = page.locator("[data-studio-prompt-conflict]");
@@ -116,7 +151,7 @@ export async function checkStudioClipEdits(page, origin) {
     assert.equal(await conflict.locator("pre").textContent(), clip.prompt);
     assert.equal(await editor.textContent(), "保留我的编辑");
     assert.equal(await page.locator("[data-studio-seg-restore]").count(), 0);
-    assert.equal(posts, 4); assert.equal(promptWrites, 0);
+    assert.equal(posts, 7); assert.equal(promptWrites, 0);
     // Review the conflict, keep local input. A writer wins again between the next GET and POST;
     // the observed revision prevents even this narrow race from changing the remote prompt.
     const complete = "subject_definitions:\n一人\n\nsummary:\n缓步\n\nretention_analysis:\nN/A\n\ndetailed_description:\n[Shot 1] 缓步\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A";
@@ -133,7 +168,7 @@ export async function checkStudioClipEdits(page, origin) {
     assert.equal(ack.status(), 200);
     await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
     assert.equal(clip.prompt, rejectedText); assert.match(clip.prompt, /\[Shot 1\] 缓步/); assert.equal(promptWrites, 2);
-    console.log("Studio: scoped replacement/removal; actionable Picture and revision errors; prompt draft retained across read/write races, saved only after review.");
+    console.log("Studio: direct replacement/removal with a stale citation; benign revisions permitted, real slot conflict preserved; prompt draft retained across read/write races, saved only after review.");
     source.subject_registry = [{ id: "muli", kind: "character", pictureBindings: [{ sourceNode: { nodeId: "character" } }] }];
     clip.referenceBindings = [lookBinding]; clip.referenceOrder = [lookBinding.id];
     clip.productionClipProjection.lookBaselines = { muli: { shot: "shown" } };
@@ -145,12 +180,12 @@ export async function checkStudioClipEdits(page, origin) {
     await policy.locator("summary").click();
     const look = policy.locator("[data-studio-ref-look]");
     await look.selectOption("same::muli::image:blue");
-    await page.getByText("本段造型有变动，已读取最新参考。请核对后再选一次。", { exact: true }).waitFor();
+    await page.getByText("本段参考已同步，请核对当前造型后再选一次。", { exact: true }).waitFor();
     assert.equal(await look.inputValue(), "same::muli::image:black");
-    assert.equal(lookWrites, 1); assert.equal(lookPrepares, 0);
+    assert.equal(lookWrites, 1); assert.equal(lookPrepares, 1);
     await look.selectOption("same::muli::image:blue");
     await page.getByText("已更换本段造型", { exact: true }).waitFor();
     assert.equal(await look.inputValue(), "same::muli::image:blue");
-    assert.equal(lookWrites, 2); assert.equal(lookPrepares, 1);
+    assert.equal(lookWrites, 2); assert.equal(lookPrepares, 2);
     console.log("Studio: outfit 409 refreshes without overwrite; a new explicit choice succeeds with the refreshed look and baseline.");
 }

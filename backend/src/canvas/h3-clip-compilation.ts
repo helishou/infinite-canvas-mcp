@@ -1,4 +1,4 @@
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { appendScenePalettePrompt, sceneNodesByIds } from "./scene-generation-context.js";
 import { remapCompositePrompt, storyboardCompositeDirective, storyboardCompositePlan } from "./storyboard-composite.js";
 import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
@@ -6,6 +6,19 @@ import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string,
     sceneDigest?: (key: string) => string | undefined, legacyCompositeSlots = false) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
+    // Validate the saved authoring-space witness once, before a legacy collage is
+    // removed or a sheet/scene projection renumbers Pictures. Never apply those old
+    // ordinals to derived slots, even after their original identities are restored.
+    const projection = recordOf(segment.productionClipProjection);
+    const pending = projection.referencePromptBaseline || segment.referencePromptBaseline;
+    const savedIssues = pending ? compileReferenceSubmission(project, segment).issues.filter(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE) : [];
+    if (pending) {
+        delete cleaned.referencePromptBaseline;
+        if (projection.referencePromptBaseline) {
+            const { referencePromptBaseline: _old, ...rest } = projection;
+            cleaned.productionClipProjection = rest;
+        }
+    }
     const source = { ...cleaned, taskMode };
     // Remap the sheet from the full authored Picture space first. Only the final
     // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
@@ -15,6 +28,7 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     const composite = couldCompose ? storyboardCompositePlan(source, authored.authoredReferencePrompt === undefined ? undefined
         : { prompt: authored.authoredReferencePrompt, references: authored.references }) : null;
     const original = couldCompose && !composite && sceneOptions.collapseSceneSlots ? compileReferenceSubmission(project, source, sceneOptions) : authored;
+    original.issues.push(...savedIssues);
     // The conflict digest identifies the editable text, before even the legacy collage
     // cleanup. A sheet/scene projection may derive new text but cannot authorize the old draft.
     const conflict = recordOf(segment.productionClipProjection).outfitPromptConflict;
@@ -33,7 +47,7 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
         ? mappedPrompt
         : appendToSection(mappedPrompt, "detailed_description", storyboardCompositeDirective(composite));
     const compilation = compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions);
-    for (const issue of original.issues.filter(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_prompt_stale" || issue.code === "shot_outfit_directive_conflict")) {
+    for (const issue of original.issues.filter(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE || issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_prompt_stale" || issue.code === "shot_outfit_directive_conflict")) {
         if (!compilation.issues.some(found => found.code === issue.code && found.message === issue.message)) compilation.issues.push(issue);
     }
     return { compilation, composite, editableReferences: original.references };

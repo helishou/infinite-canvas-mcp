@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { BASE_H3_NODE_METADATA } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
+import { referencePromptEditPatch, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { captureCanvasInputs } from "./canvas-inputs.js";
 
 const makeProject = (prompt: string) => ({
@@ -141,4 +142,18 @@ test("batch production keeps tight formal dialogue as a target-specific warning"
     assert.deepEqual(result.warnings.map(warning => [warning.targetId, warning.code]), [
         ["segment:CLIP", "DIALOGUE_WINDOW_TIGHT"], ["segment:CLIP", "DIALOGUE_CLIP_TAIL_TIGHT"],
     ]);
+});
+
+test("Studio batch preflight reports the old citation even when another asset is still a dependency", () => {
+    const project = makeProject("Use the red cup in <Picture 1>."), source = structuredClone(production);
+    source.director.assets = { PENDING: { nodeId: "IMAGE" } };
+    const rows = ["cup", "jar"].map(id => ({ id, assetId: id, role: "prop", mediaType: "image", storageKey: "image:" + id }));
+    const old = { ...project.nodes[0].metadata.segments[0], taskMode: "ref2va", productionClipProjection: { targetId: "CLIP" }, referenceBindings: rows };
+    const next = { ...old, referenceBindings: [rows[1], { id: "await", assetId: "PENDING", sourceNodeId: "IMAGE", mediaType: "image" }] };
+    Object.assign(project.nodes[0].metadata.segments[0], next, referencePromptEditPatch({}, old, next));
+    for (const targets of [["segment:CLIP"], ["segment:CLIP", "asset:PENDING"]]) {
+        const captured = captureCanvasInputs(project as any, source, targets, {}, () => null);
+        assert.ok(captured.blockedTargets.some(item => item.targetId === "segment:CLIP" && item.code === REFERENCE_PROMPT_IDENTITY_ISSUE && item.message.includes("cup")));
+        assert.ok(!captured.targets.some(item => item.id === "segment:CLIP"));
+    }
 });

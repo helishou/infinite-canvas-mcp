@@ -941,7 +941,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * order/disabled 都是 H3 Clip 上稳定的 binding ID（见 segment.referenceBindings[].id）。
      */
     z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional(), excluded: z.array(z.record(z.unknown())).optional(),
-        canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
+        referenceBaseline: z.string().regex(/^[0-9a-f]{64}$/).optional(), canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
     /**
      * 段级换造型：把本段所有镜头对该角色的参考切到指定造型图（storageKey 来自角色节点 characterImages）。
      * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；

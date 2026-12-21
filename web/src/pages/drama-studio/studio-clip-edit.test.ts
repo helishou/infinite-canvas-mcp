@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { confirmedStudioSlot, studioEditFailure, studioReferenceSlotOp, type StudioReferenceEditBase } from "./studio-clip-edit";
+import { confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioReferencePolicyOp, studioEditFailure, studioReferenceSlotOp, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { assertStudioPromptBaseline, StudioPromptConflict } from "./studio-segment-prompt-writeback";
 
 const scene = { id: "slot", role: "scene", mediaType: "image", usage: "reference", storageKey: "image:original",
@@ -66,4 +66,36 @@ test("an absent source row, a stale receipt, or a missing tombstone is not a con
     assert.equal(confirmedStudioSlot(receipt({ mode: "manual", order: [], additions: [] }), base, scene.id), false);
     assert.equal(confirmedStudioSlot(receipt({ mode: "manual", order: [], excluded: [scene] }), base, scene.id), true);
     assert.throws(() => studioReferenceSlotOp({ ...base, stored: [scene, { ...scene, id: "other-slot" }] }, scene.id), /多个槽位/);
+});
+
+
+test("Studio append/restore/reorder/toggle/replacement/removal send a single addressed reference edit, regardless of the prompt draft", () => {
+    const snapshot = { ...base, referenceBaseline: "a".repeat(64) };
+    const picture = { storageKey: "image:extra", url: "/extra", label: "候选" };
+    const append = studioAppendPicturesOp(snapshot, [picture]);
+    const restore = studioReferencePolicyOp(snapshot, { mode: "auto" });
+    const order = studioReferencePolicyOp(snapshot, { mode: "manual", order: [...base.order].reverse(), disabled: ["hidden"] });
+    for (const op of [append, restore, order, studioReferenceSlotOp(snapshot, scene.id), studioReferenceSlotOp(snapshot, scene.id, picture)]) {
+        assert.equal(op.type, "set_segment_reference_policy");
+        if (op.type !== "set_segment_reference_policy") throw new Error("unexpected op");
+        assert.equal(op.referenceBaseline, snapshot.referenceBaseline);
+        assert.equal(op.segmentId, snapshot.targetId);
+        assert.deepEqual(op.canvasEdit, { projectId: base.canvasId, nodeId: base.nodeId, segmentId: base.canvasSegmentId, expectedCanvasRevision: base.revision });
+        assert.equal("prompt" in op, false);
+    }
+    assert.equal(append.mode, undefined);
+    assert.equal(append.order, undefined);
+    assert.equal(append.disabled, undefined);
+    assert.equal(append.additionsMode, "append");
+    assert.deepEqual(append.additions?.map(item => item.storageKey), [picture.storageKey]);
+    assert.equal(restore.order, undefined);
+    assert.equal(restore.additions, undefined);
+    assert.throws(() => studioAppendPicturesOp(snapshot, [{ ...picture, storageKey: "" }]), /入库/);
+});
+
+
+test("moving or toggling one reference doesn't re-enable a temporarily unprojected subject", () => {
+    assert.deepEqual(studioDisabledReferenceIds({ disabled: ["hidden", "shown"] }, [
+        { id: "shown", enabled: false }, { id: "another", enabled: false }, { id: "outfit", groupId: "G", enabled: false },
+    ]), ["hidden", "shown", "another"]);
 });

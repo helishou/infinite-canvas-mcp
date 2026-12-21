@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Modal } from "antd";
 import test from "node:test";
-import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
+import { clipReferenceEditFingerprint, clipReferencePolicyBaseline } from "@basketikun/canvas-agent/reference-contract";
 import { buildDirectorClipStoryboardOperation, createProductionEditing, sourceSegmentForCanvasClip } from "./production-editing";
 import i18n from "@/i18n";
 import { BackendApiError } from "@/services/backend-api";
@@ -516,80 +516,84 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
         clipReferenceEditFingerprint(active), "generation settings and derived display fields do not change the editing baseline");
 });
 
-test("H3 sends the look snapshot captured at open, never substituting today's projection or a refetched revision", async t => {
+test("H3 refreshes a conflicted look on the exact Clip, without replaying a rejected choice", async t => {
     const orig = globalThis.fetch;
     t.after(() => { globalThis.fetch = orig; });
     const stale = { shots: { s1: "before", s2: "other" } };
-    const service = createProductionEditing("canvas", node, async () => {});
-    const writes: any[] = [];
+    const fresh = { shots: { s1: "someone-else", s2: "other" } };
+    const active = node(), updated = node();
+    Object.assign(updated.metadata!.segments![0].productionClipProjection!, { lookBaselines: { P: fresh.shots } });
+    const confirmed: unknown[] = [];
+    const service = createProductionEditing("canvas", () => active, async () => {}, project => confirmed.push(project.nodes));
+    const writes: any[] = [], prepares: any[] = [];
+    let shouldProject = true, ownerRevision = 4;
     globalThis.fetch = async (url, init) => {
         const path = new URL(String(url)).pathname;
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: 8, nodes: [updated] } });
         if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
-        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 4, draft: { director: formalDirector() } } });
+        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: ownerRevision, draft: { director: formalDirector() } } });
         if (path.endsWith("/ops")) {
-            writes.push(JSON.parse(String(init?.body)));
-            return Response.json({ ok: false, code: "SEGMENT_LOOK_CONFLICT", error: "SEGMENT_LOOK_CONFLICT: s1" }, { status: 409 });
+            const request = JSON.parse(String(init?.body));
+            writes.push(request);
+            ownerRevision++;
+            return JSON.stringify(request.ops[0].lookBaseline) === JSON.stringify(stale)
+                ? Response.json({ ok: false, code: "SEGMENT_LOOK_CONFLICT", error: "SEGMENT_LOOK_CONFLICT: s1" }, { status: 409 })
+                : Response.json({ ok: true, production: {} });
+        }
+        if (path.endsWith("/prepare-targets")) {
+            prepares.push(JSON.parse(String(init?.body)));
+            return Response.json({ ok: true, referenceSync: [{ targetId: "SOURCE_C4", projected: shouldProject, diagnostics: [] }], mediaSubmitted: false });
         }
         throw new Error("unexpected " + path);
     };
     const choose = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", subjectId: "P", storageKey: "look:c", fromStorageKey: "look:a" };
     await assert.rejects(service.setSegmentSubjectLook!({ ...choose, lookBaseline: undefined as never }), /基线不可用/);
     assert.equal(writes.length, 0);
-    await assert.rejects(service.setSegmentSubjectLook!({ ...choose, lookBaseline: stale }), /SEGMENT_LOOK_CONFLICT/);
-    assert.equal(writes.length, 1);
+    assert.deepEqual(await service.setSegmentSubjectLook!({ ...choose, lookBaseline: stale }), { sourceSaved: false });
+    assert.equal(writes.length, 1, "refresh does not retry the rejected write");
     assert.equal(writes[0].expectedRevision, 4);
     assert.deepEqual(writes[0].ops[0].lookBaseline, stale);
+    assert.equal(prepares[0].expectedRevision, 5);
+    assert.deepEqual(prepares[0].targets, ["segment:SOURCE_C4"]);
+    assert.deepEqual(confirmed, [[updated]], "reopening sees the refreshed look even without WebSocket");
+    assert.deepEqual(await service.setSegmentSubjectLook!({ ...choose, lookBaseline: fresh }), { sourceSaved: true, projectionSynced: true });
+    shouldProject = false;
+    assert.deepEqual(await service.setSegmentSubjectLook!({ ...choose, lookBaseline: fresh }), { sourceSaved: true, projectionSynced: false });
+    assert.equal(confirmed.length, 2, "no fake projection after the source writes but synchronization fails");
 });
 
-test("a picture conflict offers one atomic save with the original revisions; cancelling sends no write", async t => {
+test("reference edits do not ask to repair Picture citations or post a prompt edit", async t => {
     const originalFetch = globalThis.fetch, originalConfirm = Modal.confirm;
     t.after(() => { globalThis.fetch = originalFetch; Modal.confirm = originalConfirm; });
     const current = node(), clip = current.metadata!.segments![0];
     clip.prompt = "Use <Picture 4> in the opening.";
     const service = createProductionEditing("canvas", () => current, async () => {});
     const writes: any[] = [];
-    let open!: (value: Parameters<typeof Modal.confirm>[0]) => void;
-    Modal.confirm = args => {
-        open(args);
-        return { destroy() {}, update() {} };
-    };
+    let legacyBackend = false;
+    Modal.confirm = () => { throw new Error("reference edits must never open a prompt repair modal"); };
     globalThis.fetch = async (url, init) => {
         const path = new URL(String(url)).pathname;
         if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: 3, nodes: [current] } });
         if (path.endsWith("/production-context")) return Response.json({ context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
         if (path.endsWith("/production")) return Response.json({ production: { revision: 7, draft: { director: formalDirector() } } });
         if (path.endsWith("/ops")) {
-            const body = JSON.parse(String(init?.body));
-            writes.push(body);
-            return body.ops.length === 1
-                ? Response.json({ error: "Picture 4 conflict", code: "CLIP_PICTURE_CONFLICT" }, { status: 400 })
+            writes.push(JSON.parse(String(init?.body)));
+            return legacyBackend ? Response.json({ error: "Picture 4 conflict", code: "CLIP_PICTURE_CONFLICT" }, { status: 400 })
                 : Response.json({ ok: true, production: {} });
         }
         throw new Error("unexpected path " + path);
     };
     const request = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4",
         referenceBaseline: clipReferenceEditFingerprint(clip), order: [], additions: [] };
-    const run = () => {
-        const modal = new Promise<Parameters<typeof Modal.confirm>[0]>(resolve => { open = resolve; });
-        return { modal, save: service.setSegmentReferencePolicy!(request) };
-    };
-    const cancelled = run();
-    (await cancelled.modal).onCancel?.();
-    assert.deepEqual(await cancelled.save, { sourceSaved: false });
-    assert.equal(writes.length, 1);
-
-    const accepted = run();
-    const modal = await accepted.modal;
-    const editor = (modal.content as any).props.children[2];
-    assert.equal(editor.props.defaultValue, clip.prompt);
-    editor.props.onChange({ target: { value: "The opening uses no picture." } });
-    await modal.onOk?.();
-    assert.deepEqual(await accepted.save, { sourceSaved: true });
-    assert.equal(writes.length, 3);
-    assert.equal(writes[2].expectedRevision, 7);
-    assert.deepEqual(writes[2].ops[0], writes[1].ops[0]);
-    const final = writes[2].ops[1];
-    assert.equal(final.type, "set_director_clip_prompt");
-    assert.equal(final.canvasRevision, 3);
-    assert.equal(final.prompt, "The opening uses no picture.");
+    assert.deepEqual(await service.setSegmentReferencePolicy!(request), { sourceSaved: true });
+    legacyBackend = true;
+    await assert.rejects(service.setSegmentReferencePolicy!(request), (e: unknown) => e instanceof BackendApiError && e.details.code === "CLIP_PICTURE_CONFLICT");
+    assert.equal(writes.length, 2, "one reference write per edit even on a legacy server rejection");
+    for (const request of writes) {
+        assert.equal(request.expectedRevision, 7);
+        assert.deepEqual(request.ops.map((op: { type: string }) => op.type), ["set_segment_reference_policy"]);
+        assert.equal(request.ops[0].canvasEdit.expectedCanvasRevision, 3);
+        assert.equal(Object.hasOwn(request.ops[0], "prompt"), false);
+        assert.equal(request.ops[0].referenceBaseline, clipReferencePolicyBaseline(clip, (formalDirector().source.segments as Record<string, unknown>[])[0]));
+    }
 });

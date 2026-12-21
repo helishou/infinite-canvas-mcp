@@ -310,3 +310,19 @@ test("正式分镜按绑定身份读取关键帧；独立首尾帧、同图其�
     assert.equal(dropUnboundStoryboardReferences(clip).storyboardShots?.[1].referenceBindingId, "owned");
     assert.deepEqual(clip, original);
 });
+
+
+test("standalone reference edits leave the prompt text document untouched, including storyboard swaps and replacement", async () => {
+    const { syncStoryboardPrompt } = await import("./h3-storyboard-track");
+    const previous = storyboardSegment();
+    const refs = refsForSegment(previous);
+    const ctx = { node: { id: "H3" }, textDocument() { assert.fail("reference saves must not even flush/read the prompt document"); } };
+    const [first, second] = storyboardTrackItems(previous);
+    const changes = [
+        withSegmentRefs(previous, [...refs, { url: "/prop", storageKey: "image:prop", name: "道具", type: "image" }]),
+        withSegmentRefs(previous, refs.filter(ref => ref !== refs[0])),
+        withSegmentRefs(previous, refs.map((ref, n) => n ? ref : { ...ref, storageKey: "image:replaced", url: "/replaced" })),
+        reorderStoryboardShots(previous, first.id, second.id),
+    ];
+    for (const changed of changes) assert.equal(await syncStoryboardPrompt(ctx as never, changed, previous), true);
+});

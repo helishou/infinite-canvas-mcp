@@ -8,11 +8,11 @@ import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionDat
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 
 import { projectDirector } from "../director.js";
-import { formalStoryboardTrack, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { formalStoryboardTrack } from "../clip-inputs.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
-import { remapPromptAfterReferenceEdit } from "./prompt.js";
-import { isClipStoryboardFrame } from "@basketikun/canvas-agent/reference-contract";
+import { segmentExecutionIndex } from "../segment-execution.js";
+import { clipReferencePolicyBaseline, isClipStoryboardFrame, referencePromptEditPatch } from "@basketikun/canvas-agent/reference-contract";
 
 export function archiveScene(
     draft: EpisodeProductionData,
@@ -56,19 +56,25 @@ export function bindSegment(draft: EpisodeProductionData, op: Op<"bind_director_
 
 export function canvasForClipEdit(draft: EpisodeProductionData, targetId: string,
     address: { projectId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number },
-    ctx: Pick<EditContext, "owner" | "canvasId" | "db">) {
+    ctx: Pick<EditContext, "owner" | "canvasId" | "db">, referenceBaseline?: string) {
     const projectId = ctx.owner.kind === "canvas" ? ctx.owner.id : ctx.canvasId();
     const group = draft.clipGroups.find(item => item.id === targetId);
     if (projectId !== address.projectId || !group || group.nodeId !== address.nodeId || group.segmentId !== address.segmentId) {
         throw new Error("CLIP_STORYBOARD_CANVAS_BINDING_MISMATCH: H3 Clip 与制作稿的归属不一致");
     }
     const project = ctx.db.getCanvasProject(projectId);
-    const node = clipRows(project?.nodes).find(node => node.id === group.nodeId);
-    const existing = clipRows(node?.metadata?.segments).find(item => item.id === group.segmentId);
-    if (!project || !existing || existing.productionClipProjection?.targetId !== targetId) {
+    const anchor = project && segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set([targetId]) }).byTarget.get(targetId);
+    if (!project || !anchor || anchor.nodeId !== group.nodeId || anchor.segmentId !== group.segmentId) {
         throw new Error("CLIP_STORYBOARD_CANVAS_BINDING_MISMATCH: H3 Clip 与制作稿的归属不一致");
     }
-    if (Number(project.revision) !== address.expectedCanvasRevision) {
+    const existing = anchor.clip as Record<string, any>;
+    if (referenceBaseline) {
+        const source = clipRows(draft.director?.source.segments).find(row => row.id === targetId);
+        if (!source || referenceBaseline !== clipReferencePolicyBaseline(existing, source)) {
+            throw Object.assign(new Error("本段参考顺序、素材或来源策略已变化，请核对最新参考再保存"), { code: "CLIP_CANVAS_REVISION_CHANGED" });
+        }
+    }
+    if (address.expectedCanvasRevision > Number(project.revision) || !referenceBaseline && Number(project.revision) !== address.expectedCanvasRevision) {
         throw Object.assign(new Error("画布版本已变化，请刷新后重试"), { code: "CLIP_CANVAS_REVISION_CHANGED" });
     }
     return { project, existing, group };
@@ -100,7 +106,7 @@ function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director
     const patch: Record<string, unknown> = { referenceBindings };
     if (Array.isArray(existing.referenceOrder)) patch.referenceOrder = existing.referenceOrder.filter((id: string) => !ids.has(id));
     if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
-        patch.prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
+        Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
     }
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(op.canvasEdit.projectId, op.canvasEdit.expectedCanvasRevision,
@@ -162,14 +168,13 @@ export function writeClipStoryboard(
         ...(referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0) ? { referenceBindings } : {}),
         ...storyboard };
     if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
-        const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...storyboardPatch });
-        if (prompt !== existing.prompt) storyboardPatch.prompt = prompt;
+        Object.assign(storyboardPatch, referencePromptEditPatch(project, existing, { ...existing, ...storyboardPatch }));
     }
     if (canonicalProduction(existing.storyboardShots || []) !== canonicalProduction(storyboard.storyboardShots)
         || canonicalProduction(existing.referenceBindings || []) !== canonicalProduction(storyboardPatch.referenceBindings || existing.referenceBindings || [])
         || Number(existing.duration || 0) !== storyboard.duration || existing.storyboardModeEnabled !== true
         || referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0)
-        || storyboardPatch.prompt !== undefined) {
+        || storyboardPatch.prompt !== undefined || storyboardPatch.productionClipProjection !== undefined) {
         if (op.canvasEdit && (existing.resultStorageKey || existing.result)) storyboardPatch.inputOutdated = true;
         ctx.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{ type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId, patch: storyboardPatch }], {
             operationId: `${crypto.randomUUID()}:clip-storyboard-writeback`, runtimeWrite: true, withinTransaction: true, deferredCommits: ctx.canvasCommits,

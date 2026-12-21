@@ -10,7 +10,7 @@ import { segmentsFor } from "../hooks/useH3Segments";
 import { storyboardEditChanged, useH3LocalView, withoutStoryboardOverlay } from "../hooks/useH3LocalView";
 import { useDisplaySegments } from "../hooks/useDerivedStoryboardTracks";
 import { useH3ReferenceDisplay } from "../hooks/useH3ReferenceDisplay";
-import { applyCharacterGroupEdits, deriveProductionLookGroup, fixedManualArchiveImage, h3OutputName, inferReferenceRole, newReferenceCandidates, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, sameReferenceUse, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { applyCharacterGroupEdits, deriveProductionLookGroup, referenceLaneInput, h3OutputName, inferReferenceRole, newReferenceCandidates, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, sameReferenceUse, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { CharacterGroupParseError, isH3OutputVideoDrop, normalizeDroppedH3Ref, h3RefCandidates, orderedGroupStoryboardRefs, readCharacterGroupFromDrop, readCharacterGroupFromNode, readCharacterImagesFromDrop, readH3Refs, refreshSmartImageReference, storyboardSubjectIdsForNode } from "../services/h3-refs";
 import { sameRef } from "../services/h3-compatibility";
 import { patchSelectedSegment } from "../services/h3-segment-utils";
@@ -320,7 +320,6 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             if (!missingIds && normalized.storyboardModeEnabled === healed.storyboardModeEnabled
                 && JSON.stringify(normalized.storyboardDurations) === JSON.stringify(healed.storyboardDurations)) return healed;
             changed = true;
-            void syncStoryboardPrompt(ctx, normalized);
             return normalized;
         });
         if (changed) ctx.updateMetadata({ segments: next });
@@ -351,7 +350,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             const knownIds = new Set(storyboardRefsForSegment(editedFrom).map((ref) => ref.bindingId));
             const unboundAdded = storyboardRefsForSegment(updated).some((ref) => ref.bindingId && !knownIds.has(ref.bindingId) && !boundIds.has(ref.bindingId));
             if (unboundAdded && isStoryboardModeEnabled(updated)) {
-                message.warning("该 Clip 已开启分镜轨：分镜图请点击分镜轨上的空格子绑定（会写入制作稿关键帧）；普通参考请选用非分镜命名的素材。");
+                message.warning("该 Clip 已开启分镜轨：分镜图请点击分镜轨上的空格子绑定（会写入制作稿关键帧）。");
                 return false;
             }
             if (!ctx.production) { message.error("正式制作 Clip 的分镜需要制作台编辑器接收；当前工作台未连接"); return false; }
@@ -452,7 +451,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const segment = displaySegments.find((item) => item.id === segmentId);
         if (!segment || !refs.length) return false;
         const current = refsForSegment(segment);
-        const fresh = newReferenceCandidates(current, refs);
+        const fresh = newReferenceCandidates(current, refs.map(ref => referenceLaneInput(segment, ref, !!ref.nodeId && ctx.getNode(ref.nodeId)?.type === "scene")));
         if (!fresh.length) return false;
         const at = slotIndex >= 0 && slotIndex < current.length ? slotIndex : current.length;
         const next = [...current.slice(0, at), ...fresh, ...current.slice(at)];
@@ -579,7 +578,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         const pickedCandidates = h3RefCandidates([node], ctx.node.id, ctx.getNodes(), ctx.getConnections()).map((item) => item.ref).filter((ref) => pick.types.includes(ref.type));
         if (!pickedCandidates.length) { message.warning(`所选节点没有可用作 ${pick.types.join("／")} 的参考素材，未加入引用`); return; }
-        if (!addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates.map(ref => fixedManualArchiveImage(ref, node.type === "scene")))) {
+        if (!addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates)) {
             message.info("该素材已在当前 Clip 用作同一用途，未重复加入");
         }
     };
@@ -603,7 +602,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
                 if (!ctx.production?.setSegmentSubjectLook)
                     throw new Error("正式制作换造型需要制作台接收；当前工作台未连接。");
                 const subjectId = String(editingRef.ref.subjectId || editingRef.ref.nodeId || "");
-                await ctx.production.setSegmentSubjectLook({
+                const result = await ctx.production.setSegmentSubjectLook({
                     nodeId: ctx.node.id,
                     segmentId: editingRef.segmentId,
                     targetId: projectionTargetId,
@@ -612,6 +611,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
                     lookBaseline: editingRef.lookBaseline,
                     ...(change.fromStorageKey ? { fromStorageKey: change.fromStorageKey } : {}),
                 });
+                if (!result.sourceSaved) {
+                    message.warning("本段参考已更新，这次未覆盖造型；请核对后重新选择。");
+                    return;
+                }
+                if (result.projectionSynced === false) {
+                    message.warning("造型已写入制作稿，但未确认画布同步；请刷新本段参考。");
+                    return;
+                }
                 message.success("造型选择已写入制作稿并重新投影；重新生成本段即生效。");
                 return;
             }
@@ -620,7 +627,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         let updated = withSegmentRefs(segment, refsForSegment(segment).map((item) => (editingRef.ref.bindingId ? item.bindingId === editingRef.ref.bindingId : item.url === editingRef.ref.url) ? nextRef : item));
         if (editingRef.ref.groupId && characterPatch) updated = applyCharacterGroupEdits(updated, editingRef.ref.groupId, characterPatch);
-        commitSegmentChange(updated);
+        if (!await commitSegmentChange(updated)) throw new Error("当前参考未保存，请核对后再试。");
     };
     const deleteReferenceGroup = async () => {
         if (!editingRef?.ref.groupId || !editingRefSegment) return;
@@ -661,14 +668,15 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             commitSegmentChange(updated, true);
             return;
         }
-        const ref = normalizeDroppedH3Ref(event);
-        if (!ref) return;
+        const dropped = normalizeDroppedH3Ref(event);
+        if (!dropped) return;
+        const ref = referenceLaneInput(selected, dropped, !!dropped.nodeId && ctx.getNode(dropped.nodeId)?.type === "scene");
         if (mode === "t2v" || (mode !== "ref2va" && ref.type !== "image")) return;
         const refs = refsForSegment(selected);
         // ref2va 的图片槽位不设数量上限；i2v / fl2v 的图片槽位是固定语义（首帧 / 首尾帧）才受限。
         const max = ref.type === "image" ? (mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY) : 3;
         if (refs.filter((item) => item.type === ref.type).length >= max || refs.some((item) => sameReferenceUse(item, ref))) return;
-        commitSegmentChange(withSegmentRefs(selected, [...refs, fixedManualArchiveImage(ref, !!ref.nodeId && ctx.getNode(ref.nodeId)?.type === "scene")]), true);
+        commitSegmentChange(withSegmentRefs(selected, [...refs, ref]), true);
     };
     const addCanvasReference = (detail: Record<string, unknown>) => {
         const x = Number(detail.clientX);
@@ -735,9 +743,10 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const storyboardSubjectIds = storyboardSubjectIdsForNode(sourceNode, ctx.getNodes(), ctx.getConnections());
         const ref: H3Ref = { url, type: "image", name: String(detail.name || "图片"), storageKey: storageKey || undefined, ...(sourceNode ? { nodeId: sourceNode.id } : {}), mimeType: typeof detail.mimeType === "string" ? detail.mimeType : undefined, ...(role ? { role } : {}), ...(detail.subjectId ? { subjectId: String(detail.subjectId) } : {}), ...(storyboardSubjectIds.length ? { storyboardSubjectIds } : {}) };
         const max = targetMode === "i2v" ? 1 : targetMode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
+        const ordinary = referenceLaneInput(target, ref, sourceNode?.type === "scene");
         const targetRefs = refsForSegment(target);
-        if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => sameReferenceUse(item, ref))) return;
-        commitSegmentChange(withSegmentRefs(target, [...targetRefs, fixedManualArchiveImage(ref, sourceNode?.type === "scene")]), true);
+        if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => sameReferenceUse(item, ordinary))) return;
+        commitSegmentChange(withSegmentRefs(target, [...targetRefs, ordinary]), true);
     };
     useEffect(() => {
         const onStart = (event: Event) => { const detail = (event as CustomEvent<Record<string, unknown>>).detail || {}; if (detail.targetNodeId === ctx.node.id) setCanvasReferenceDragOver(true); };
