@@ -459,7 +459,9 @@ export class EpisodeProductionRunner {
         const syncReceipt = { updated: 0, skipped: 0, bound: 0, reordered: 0 };
         let groups = published.clipGroups.filter((group) => !groupIds || groupIds.includes(group.id));
         let readiness = this.service.workflowReadiness(episodeId, "published");
-        const blocked = groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`)).filter(item => !item || !["ready", "complete"].includes(item.status));
+        const blockedGroups = () => groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`))
+            .filter(item => !item || !["ready", "complete"].includes(item.status));
+        const blocked = blockedGroups();
         // script 阶段 promote 时资产图尚未生成，segment 必然因「依赖资产媒体未就绪」blocked。
         // 此时只同步 Clip 结构，资产就绪由后续 assets/video 阶段校验，不在此处拦截。
         if (blocked.length && !allowBlocked) throw new Error(blocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
@@ -485,7 +487,7 @@ export class EpisodeProductionRunner {
             published = production.published;
             groups = published.clipGroups.filter(group => !groupIds || groupIds.includes(group.id));
             readiness = this.service.workflowReadiness(episodeId, "published");
-            const nowBlocked = groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`)).filter(item => !item || item.status !== "ready");
+            const nowBlocked = blockedGroups();
             if (nowBlocked.length && !allowBlocked) throw new Error(nowBlocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
             this.service.validateExecution(episodeId, version, groups.map(group => group.id));
             project = this.stores.projects.get(episode.canvasId!);
@@ -535,38 +537,36 @@ export class EpisodeProductionRunner {
             }
         }
         const synced = this.service.get(episodeId);
-        // 重拆镜后旧投影段会留在画布 H3 节点：syncClips 只 update/add 当前 Clip，
-        // 没有删除逻辑，旧段 targetId 不在当前 published 时间线里就成了孤儿，
-        // 体检会报「绑定参考图但提示词无 Picture 标签」并挡住生成。
-        // 这里按全量 published clipGroups 判定孤儿并删掉。
-        // 旧实现只清「本次涉及的节点」(touchedNodeIds=当前 clipGroups 的 nodeId)，但重拆镜后
-        // 当前段常落到新建的 H3 节点，旧段留在不再被任何当前段占用的旧节点上——这些节点
-        // 永不被 touch，孤儿段永久存活。实测第一集源稿 16 段、画布却积压 57 段，41 个旧段
-        // 带 success 视频被一起 concat 进成片，串进「日式室内大妈/鸟群」等完全无关的旧画面。
-        // 因此改为扫描本画布「所有含 segments 的 H3 节点」。单集画布只服务本集，不会误删其它集；
-        // orphanClipSegmentIds 仍跳过在跑任务与手动编辑段。
-        // v2 单源格式没有 published 版本：当前时间线在 draft.source.segments / shots。
-        // 两种来源都支持，取其一即可；否则这条清理对新格式完全不生效。
-        const draftSource = (synced.draft as unknown as { director?: { source?: Record<string, any> } } | undefined)?.director?.source;
-        // v2 单源格式下 published 版本存在但 clipGroups 为空，当前时间线只在 draft.source.segments。
-        // 优先用 draft source；只有 draft 无段时才退回 published.clipGroups（老格式）。
-        const draftSegs = ((draftSource?.segments || []) as Array<Record<string, unknown>>);
-        const activeSegments: Array<{ id: string }> = draftSegs.length
-            ? draftSegs.map(seg => ({ id: String(seg.id || "") }))
-            : (synced.published?.clipGroups || []).map(group => ({ id: String(group.id) }));
-        const draftShots = ((draftSource?.shots || []) as Array<Record<string, unknown>>);
-        const activeShots: string[] = draftShots.length
-            ? draftShots.map(shot => String(shot.id))
-            : (synced.published?.shots || []).map(shot => String(shot.id));
-        if (activeSegments.length && episode.canvasId) {
-            const activeTargets = new Set(activeSegments.map(s => s.id).filter(Boolean));
-            const currentShotIds = new Set(activeShots);
+        // This method projects a specific published version, not the draft. A
+        // draft regroup can remove every published target before it is published.
+        // Keep both sets of bound targets: draft preparation also uses this canvas.
+        // Without a nonempty published timeline this path cannot prove anything orphaned.
+        const activePublished = synced.publishedVersion === version ? synced.published : null;
+        if (activePublished?.clipGroups.length && episode.canvasId) {
+            const activeGroups = [...activePublished.clipGroups, ...synced.draft.clipGroups];
+            const activeTargets = new Set([
+                ...activeGroups.map(group => group.id),
+                ...(synced.draft.director?.source.segments || []).map(segment => String(segment.id || "")),
+            ].filter(Boolean));
+            const boundClips = new Map<string, Set<string>>();
+            for (const group of activeGroups) {
+                if (!group.nodeId || !group.segmentId) continue;
+                const ids = boundClips.get(group.nodeId) || new Set<string>();
+                ids.add(group.segmentId);
+                boundClips.set(group.nodeId, ids);
+            }
+            const currentShotIds = new Set(activePublished.shots.map(shot => shot.id));
             const project = this.stores.projects.get(episode.canvasId);
             if (project) {
                 for (const node of nodesOf(project)) {
                     const nodeId = String(node.id || "");
-                    if (!nodeId) continue;
-                    const segments = object(node.metadata).segments as Array<Record<string, unknown>> || [];
+                    const metadata = object(node.metadata);
+                    if (!nodeId || !isH3NodeType(node.type) || metadata.productionArchiveLabel
+                        || (metadata.productionOwnerKind && metadata.productionOwnerKind !== "episode")
+                        || (metadata.productionOwnerId && metadata.productionOwnerId !== episodeId)) continue;
+                    const bound = boundClips.get(nodeId);
+                    const segments = Array.isArray(metadata.segments)
+                        ? (metadata.segments as Array<Record<string, unknown>>).filter(segment => !bound?.has(String(segment.id))) : [];
                     if (!segments.length) continue;
                     const orphans = orphanClipSegmentIds(segments, activeTargets, currentShotIds);
                     if (!orphans.length) continue;

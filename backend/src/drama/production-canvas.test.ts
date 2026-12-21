@@ -727,6 +727,37 @@ test("synchronization repairs shared-node Clip ordering once and then leaves rev
     assert.equal(f.stores.tasks.list().length, 0);
 });
 
+test("published Clip sync keeps published and draft regroup targets, while removing superseded projections", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; });
+    save(f.episode, "ep", d);
+    const published = await publish(f.episode, "ep");
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const first = await runner.syncClips("ep", published.publishedVersion);
+    const [a, b] = first.published!.clipGroups;
+    const node = () => (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === a.nodeId);
+    const original = node().metadata.segments.find((segment: any) => segment.id === a.segmentId);
+    const draft = structuredClone(first.draft);
+    draft.director!.source.segments = [{ id: "draft-regrouped", timeline_id: "main", shot_ids: ["s1", "s2"], mode: "T2VA" }];
+    draft.director!.sourceHash = directorHash(draft.director!.source);
+    // Seed a stored unpublished draft without side effects; only syncClips is under test.
+    f.db.db.prepare("UPDATE episode_productions SET draft_json = ? WHERE episode_id = ?")
+        .run(JSON.stringify(withoutDirectorProjection(draft)), "ep");
+    const projected = (id: string) => ({ ...original, id, productionClipProjection: { ...original.productionClipProjection, targetId: id } });
+    f.stores.projects.applyOperations(projectId, undefined, [
+        { type: "add_h3_segment", nodeId: a.nodeId!, segment: projected("draft-regrouped") },
+        { type: "add_h3_segment", nodeId: a.nodeId!, segment: projected("old-projection") },
+    ], { runtimeWrite: true });
+    // Sync only b so a's survival cannot be explained by this invocation recreating it.
+    await runner.syncClips("ep", published.publishedVersion, [b.id]);
+    const ids = node().metadata.segments.map((segment: any) => segment.id);
+    assert.ok(ids.includes(a.segmentId), "a draft-only regroup must not delete a published Clip");
+    assert.ok(ids.includes("draft-regrouped"), "syncing the published version must preserve draft-only Clips");
+    assert.ok(!ids.includes("old-projection"), "a projection absent from both timelines can be cleaned");
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
 test("complete draft preparation repairs Clip order without publishing or submitting media", async t => {
     const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     const d = director();
