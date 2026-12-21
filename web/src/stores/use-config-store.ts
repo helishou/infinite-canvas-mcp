@@ -77,6 +77,12 @@ export type ChannelModel = {
      * 旧的 workflows / workflowRouting 仍按本地文件解析，两者可共存。
      */
     workflowBindings?: ModelWorkflowBindings;
+    /**
+     * 引擎侧模型名覆盖：条目名保持不变（下拉显示、节点引用、生产稿引用不受影响），
+     * 派发时以该值作为引擎请求的模型名。常用于把老工作流模型路由到 Tela 预设
+     * （tela-h3-preset-…）这类引擎侧改名后的模型。
+     */
+    engineModel?: string;
 };
 
 /** 场景绑定的内部实现：comfyui 指本地工作流文件，runninghub 指云端工作流档案。 */
@@ -777,10 +783,11 @@ export function normalizeChannelModels(models: Array<string | ChannelModel> | un
         const workflowRouting = typeof item === "string" ? undefined : normalizeWorkflowRouting(item.workflowRouting, workflows);
         const workflowParams = typeof item === "string" ? undefined : normalizeModelWorkflowParams(item.workflowParams, workflows, workflowRouting);
         const workflowBindings = typeof item === "string" ? undefined : normalizeWorkflowBindings(item.workflowBindings);
+        const engineModel = typeof item === "string" ? undefined : item.engineModel?.trim() || undefined;
         const supportsImages = typeof item === "string" ? undefined : item.supportsImages;
         const maxAudios = typeof item === "string" ? undefined : normalizeMaxAudios(item.maxAudios);
         const videoCapabilities = typeof item === "string" ? {} : normalizeModelVideoCapabilities(item);
-        result.push({ name, capability, script, ...(supportsImages === undefined ? {} : { supportsImages }), ...(maxAudios === undefined ? {} : { maxAudios }), ...videoCapabilities, ...(workflows.length ? { workflows } : {}), ...(workflowRouting ? { workflowRouting } : {}), ...(workflowParams ? { workflowParams } : {}), ...(workflowBindings ? { workflowBindings } : {}) });
+        result.push({ name, capability, script, ...(supportsImages === undefined ? {} : { supportsImages }), ...(maxAudios === undefined ? {} : { maxAudios }), ...videoCapabilities, ...(workflows.length ? { workflows } : {}), ...(workflowRouting ? { workflowRouting } : {}), ...(workflowParams ? { workflowParams } : {}), ...(workflowBindings ? { workflowBindings } : {}), ...(engineModel ? { engineModel } : {}) });
     }
     return result;
 }

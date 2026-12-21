@@ -63,6 +63,19 @@ function modelNames(channel: RawChannel): string[] {
         : [];
 }
 
+/**
+ * engineModel：引擎侧模型名覆盖。条目名保持不变（下拉显示、节点引用、生产稿引用不受影响），
+ * 派发时改用该字段的值作为引擎请求的模型名——典型用途是把老工作流模型路由到
+ * Tela 预设（tela-h3-preset-…）这类引擎侧改名后的模型。缺省、空白或非字符串时回退条目名。
+ */
+function engineModelOf(channel: RawChannel | undefined, model: string): string {
+    if (!channel || !Array.isArray(channel.models)) return model;
+    const entry = (channel.models as Array<Record<string, unknown>>)
+        .find((item) => String(item?.name ?? "").trim() === model);
+    const override = entry && typeof entry.engineModel === "string" ? entry.engineModel.trim() : "";
+    return override || model;
+}
+
 /** 选中的模型是不是引擎渠道的模型；是则给出该渠道的 baseUrl / token。 */
 export function findEngineChannel(aiConfig: unknown, selectedModel: string): EngineChannelTarget | null {
     const raw = String(selectedModel || "").trim();
@@ -84,7 +97,7 @@ export function findEngineChannel(aiConfig: unknown, selectedModel: string): Eng
     const baseUrl = String(channel.baseUrl ?? "").trim().replace(/\/+$/, "");
     if (!baseUrl) return null;
     const token = String(channel.apiKey ?? "").trim();
-    return { channelId: String(channel.id ?? ""), baseUrl, model, ...(token ? { token } : {}) };
+    return { channelId: String(channel.id ?? ""), baseUrl, model: engineModelOf(channel, model), ...(token ? { token } : {}) };
 }
 
 /**
@@ -123,7 +136,7 @@ export function findComfyuiEngineTarget(aiConfig: unknown, selectedModel: string
     return {
         channelId: String(owner.id ?? ""),
         baseUrl: trimSlash(engineBaseUrl),
-        model,
+        model: engineModelOf(owner, model),
         ...(token ? { token } : {}),
     };
 }

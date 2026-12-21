@@ -87,3 +87,30 @@ test("findChannelConfig 带出 apiFormat 与 extraBody（渠道级自定义参�
     assert.equal(channel?.apiFormat, "openai");
     assert.deepEqual(channel?.extraBody, { params: { 加速: true } });
 });
+
+test("engineModel 覆盖：条目名不变、派发用引擎侧模型名（老模型路由到 Tela 预设）", () => {
+    const cfg = {
+        channels: [
+            {
+                id: "engine-local", kind: "local", apiFormat: "openai", baseUrl: "http://127.0.0.1:8300",
+                models: [
+                    { name: "H3 展开流", capability: "video", engineModel: "tela-h3-preset-766adb" },
+                    { name: "无覆盖", capability: "video" },
+                    { name: "空白覆盖", capability: "video", engineModel: "   " },
+                ],
+            },
+        ],
+    };
+    assert.equal(findEngineChannel(cfg, "engine-local::H3 展开流")?.model, "tela-h3-preset-766adb");
+    assert.equal(findEngineChannel(cfg, "H3 展开流")?.model, "tela-h3-preset-766adb", "无前缀按条目名定位后同样应用覆盖");
+    assert.equal(findEngineChannel(cfg, "无覆盖")?.model, "无覆盖");
+    assert.equal(findEngineChannel(cfg, "空白覆盖")?.model, "空白覆盖", "空白覆盖回退条目名");
+    // comfyui 渠道的模型经 findComfyuiEngineTarget 走引擎时同样应用覆盖
+    const comfyCfg = {
+        channels: [
+            { id: "comfy", kind: "comfyui", models: [{ name: "老模型", workflows: ["a.json"], engineModel: "new-model" }] },
+            { id: "engine", kind: "local", apiFormat: "openai", baseUrl: "http://127.0.0.1:8300", models: [{ name: "x", capability: "image" }] },
+        ],
+    };
+    assert.equal(findComfyuiEngineTarget(comfyCfg, "老模型")?.model, "new-model");
+});
