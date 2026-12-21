@@ -127,6 +127,27 @@ export function referencePromptEditPatch(project: Clip, previous: Clip, next: Cl
     return { ...(prior ? patchBaseline(next, null) : {}), ...(result === prompt ? {} : { prompt: result }) };
 }
 
+/** Match prose without letting formatting act like a new cue. Keep whole citation
+ * tags intact: punctuation and case inside a stable binding ID are significant. */
+function cueClauseKeys(prompt: string) {
+    const text = noDialogue(prompt);
+    const keys = [""];
+    const appendProse = (value: string) => {
+        const chunks = value.normalize("NFKC").toLowerCase().split(/[,;!?。…\n]|\.(?=\s|$)/u);
+        const words = chunks.map(chunk => chunk.replace(/[\p{P}\s]+/gu, ""));
+        keys[keys.length - 1] += words[0];
+        keys.push(...words.slice(1));
+    };
+    let start = 0;
+    for (const match of text.matchAll(tokens)) {
+        appendProse(text.slice(start, match.index));
+        keys[keys.length - 1] += canonical(match[0]);
+        start = match.index + match[0].length;
+    }
+    appendProse(text.slice(start));
+    return keys;
+}
+
 /** Only a real prompt edit can re-author a citation. Changing a title, another sentence,
  * whitespace or quoted dialogue can't silently accept the drift. Reference-only saves
  * never use this path. Ordinary strict authored checks still run on the updated body. */
@@ -135,10 +156,12 @@ export function referencePromptCorrectionPatch(project: Clip, previous: Clip, co
     if (!prior) return {};
     const manifest = compileReferenceSubmission(project, { ...previous, prompt: correctedPrompt });
     const previousPrompt = String(previous.prompt || "");
-    const clauses = (value: string) => noDialogue(withoutLegend(value, manifest.references, prior))
-        .split(/[\n。；;！？!?]|\.(?=\s|$)/u).map(s => s.normalize("NFKC").trim().replace(/\s+/gu, " ").replace(tokens, canonical));
-    const old = new Set(clauses(previousPrompt));
-    const retained = new Set(clauses(correctedPrompt).filter(s => old.has(s)).flatMap(cited));
+    const before = cueClauseKeys(withoutLegend(previousPrompt, manifest.references, prior));
+    const after = cueClauseKeys(withoutLegend(correctedPrompt, manifest.references, prior));
+    const old = new Set(before);
+    // An edit can move or remove a separator without re-authoring any reference.
+    // If the words are unchanged, retain every existing citation regardless of line breaks.
+    const retained = new Set((before.join("") === after.join("") ? after : after.filter(key => old.has(key))).flatMap(cited));
     const live = slots(manifest);
     const citations = Object.fromEntries(Object.entries(prior.citations).filter(([token, cue]) =>
         retained.has(token) && !agrees(cue, token, live)));
