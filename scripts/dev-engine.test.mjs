@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 
 import { startEngineWatch } from './dev-engine.mjs';
@@ -80,11 +82,71 @@ test('停止监听后忽略未返回的空闲检查', async (t) => {
     assert.deepEqual(watch.actions, ['start']);
 });
 
+// Feed the real HTTP probe deterministic responses without opening sockets.
+function mockTaskHttp(t, respond) {
+    t.mock.method(http, 'get', (options, onResponse) => {
+        const request = new EventEmitter();
+        Promise.resolve().then(() => respond(options)).then((response) => {
+            const stream = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
+            stream.statusCode = response.status;
+            onResponse(stream);
+        }).catch(error => request.emit('error', error));
+        return request;
+    });
+}
+
+for (const [label, primary, fallback, expected] of [
+    ['部署令牌优先', 'fixture-primary', 'fixture-legacy', 'Bearer fixture-primary'],
+    ['兼容旧环境变量', undefined, 'fixture-legacy', 'Bearer fixture-legacy'],
+    ['明确空令牌时不回退', '', 'fixture-legacy', null],
+    ['未设置令牌时保持兼容', undefined, undefined, null],
+]) {
+    test(`空闲检查仅将令牌作为本机请求头：${label}`, async (t) => {
+        for (const [key, value] of [['COMFYUI2API_TOKEN', primary], ['MEDIA_ENGINE_TOKEN', fallback]]) {
+            const previous = process.env[key];
+            const set = (next) => { if (next === undefined) delete process.env[key]; else process.env[key] = next; };
+            set(value);
+            t.after(() => set(previous));
+        }
+        const observations = [];
+        mockTaskHttp(t, (options) => {
+            const url = new URL(options.path, `http://${options.hostname}:${options.port}`);
+            observations.push({
+                origin: url.origin,
+                path: url.pathname,
+                limit: url.searchParams.get('limit'),
+                status: url.searchParams.get('status'),
+                queryKeys: [...url.searchParams.keys()],
+                authorization: new Headers(options.headers).get('authorization'),
+                direct: options.agent === false,
+                signal: options.signal instanceof AbortSignal,
+            });
+            return Response.json({ data: [] });
+        });
+        const watch = watchFixture(t);
+        watch.change();
+        await watch.tick(10);
+        assert.deepEqual(watch.actions, ['start', 'build', 'start']);
+        assert.deepEqual(observations.map((item) => item.status), ['running', 'queued', 'running', 'queued']);
+        for (const { status, ...request } of observations) {
+            assert.deepEqual(request, {
+                origin: `http://127.0.0.1:${Number(process.env.COMFYUI2API_PORT || 8300)}`,
+                path: '/api/tasks',
+                limit: '1',
+                queryKeys: ['status', 'limit'],
+                authorization: expected,
+                direct: true,
+                signal: true,
+            });
+        }
+    });
+}
+
 test('任务表不可读时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
     let response = () => new Response(null, { status: 503 });
     const observed = [];
-    t.mock.method(globalThis, 'fetch', async (raw) => {
-        const url = new URL(raw);
+    mockTaskHttp(t, ({ path }) => {
+        const url = new URL(path, 'http://127.0.0.1');
         assert.equal(url.pathname, '/api/tasks');
         assert.equal(url.searchParams.get('limit'), '1');
         const status = url.searchParams.get('status');
@@ -94,6 +156,17 @@ test('任务表不可读时保留引擎；构建期间接到的任务完成后�
     const watch = watchFixture(t);
     watch.change();
     await watch.tick(10);
+    for (const status of [401, 403, 302]) {
+        response = () => new Response(null, {
+            status,
+            ...(status === 302 ? { headers: { Location: 'https://redirect.invalid/' } } : {}),
+        });
+        await watch.tick(100);
+        assert.deepEqual(watch.actions, ['start']);
+    }
+    response = (state) => Response.json({ data: [], ignored: state === 'queued' ? 'x'.repeat(256 * 1024) : '' });
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start']);
     response = () => Response.json({ data: null });
     await watch.tick(100);
     response = () => Response.json({ data: [{}] });

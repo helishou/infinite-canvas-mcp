@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,25 +97,54 @@ async function ensureProxyEnv() {
 }
 
 const ACTIVE_ENGINE_TASK_STATES = ['running', 'queued'];
+// Each probe requests one task summary; oversized or invalid replies are not evidence of idleness.
+const MAX_TASK_PROBE_BYTES = 256 * 1024;
+
+function taskStateProbe(status, token) {
+    const query = new URLSearchParams({ status, limit: '1' });
+    return new Promise((resolve, reject) => {
+        // Do not let a configured HTTP proxy or a redirect receive the engine token.
+        // A one-off HTTP agent makes a direct connection, and http.get never follows redirects.
+        const request = http.get({
+            hostname: '127.0.0.1',
+            port,
+            path: `/api/tasks?${query}`,
+            agent: false,
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+            signal: AbortSignal.timeout(2000),
+        }, async (response) => {
+            if (!(response.statusCode >= 200 && response.statusCode < 300)) {
+                response.destroy();
+                resolve(null);
+                return;
+            }
+            try {
+                const chunks = [];
+                let size = 0;
+                for await (const chunk of response) {
+                    size += chunk.length;
+                    if (size > MAX_TASK_PROBE_BYTES) {
+                        resolve(null);
+                        return; // Closing the response iterator destroys the unread stream.
+                    }
+                    chunks.push(chunk);
+                }
+                const tasks = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.data;
+                resolve(Array.isArray(tasks) && tasks.every(task => task?.status === status) ? tasks.length > 0 : null);
+            } catch (error) {
+                reject(error);
+            }
+        });
+        request.once('error', reject);
+    });
+}
 
 async function defaultIsBusy() {
-    // Ask for active states directly: a page of recent terminal jobs can hide
-    // an older running job. An unreadable result is not evidence of idleness.
-    const statuses = await Promise.all(ACTIVE_ENGINE_TASK_STATES.map(async (status) => {
-        try {
-            const query = new URLSearchParams({ status, limit: '1' });
-            const response = await fetch(`http://127.0.0.1:${port}/api/tasks?${query}`, { signal: AbortSignal.timeout(2000) });
-            if (!response.ok) {
-                await response.body?.cancel();
-                return null;
-            }
-            const tasks = (await response.json())?.data;
-            if (!Array.isArray(tasks) || tasks.some(task => task?.status !== status)) return null;
-            return tasks.length > 0;
-        } catch {
-            return null;
-        }
-    }));
+    // A page of terminal jobs can hide an older running job. An unreadable
+    // result must never count as idle. Use the same token precedence as the CLI.
+    const token = process.env.COMFYUI2API_TOKEN ?? process.env.MEDIA_ENGINE_TOKEN ?? '';
+    const statuses = await Promise.all(ACTIVE_ENGINE_TASK_STATES.map(status =>
+        taskStateProbe(status, token).catch(() => null)));
     if (statuses.includes(true)) return true;
     return statuses.every(status => status === false) ? false : null;
 }
