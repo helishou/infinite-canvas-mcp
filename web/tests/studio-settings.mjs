@@ -36,7 +36,7 @@ export async function checkStudioSettings(page, origin, theme, episodes) {
     await queue.click();
     await page.getByRole("tablist", { name: "队列筛选" }).getByRole("tab", { name: "进行中" }).click();
     await page.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
-    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*排队\s*2\s*已完成\s*8/);
+    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*等待中\s*2\s*已完成\s*8/);
     await queue.click();
     const settings = page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name: "设置" });
     await settings.click();

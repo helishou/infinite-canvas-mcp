@@ -14,6 +14,7 @@ import { characterGroupBindings, clipReferencePolicyBaseline, compileReferenceSu
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { applySegmentReferenceOverrides } from "./clip-inputs.js";
 import { sourceDirectSegment } from "./clip-inputs.js";
@@ -769,6 +770,37 @@ test("an authorized prose repair releases a stale picture citation without autom
     assert.deepEqual(compiled.references.filter(r => r.mediaType === "image").map(r => [r.id, r.ordinal]), [["b", 1]]);
     assert.doesNotMatch(compiled.compiledPrompt, /Picture|旧镜墙图/);
     assert.deepEqual(clip.results, previousResult);
+});
+
+test("saving punctuation changes does not retarget a displaced Picture at H3 preflight", async t => {
+    const original = wallPrompt("她进入房间，沿着 <Picture 1> 的镜墙平移。");
+    const f = await boundClip(t, original);
+    const stores = createStores(f.db);
+    await f.service.edit("episode", f.request("disable-wall", {
+        canvasEdit: f.address(), order: ["a", "voice", "off", "b"], disabled: ["off", "a"],
+    }));
+    const preview = () => {
+        const { projectId, nodeId, segmentId } = f.address();
+        return new H3RunPlanner(stores).preview({ projectId, nodeId, segmentId });
+    };
+    const identityErrors = () => preview().diagnostics.filter(issue => issue.code === "prompt_reference_identity_changed");
+    const before = identityErrors();
+    assert.equal(before.length, 1);
+    const punctuationOnly = original.replace("房间，", "房间。");
+    const save = (operationId: string, from: string, to: string) => f.service.edit("episode", {
+        operationId, expectedRevision: f.revision(), ops: [{
+            type: "set_director_clip_prompt", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+            expectedRevision: f.address().expectedCanvasRevision, confirmed: true, allowDirectClipEdit: true,
+            reason: "复查镜头描述与参考图引用", replacements: [{ oldText: from, newText: to }],
+        }],
+    });
+    await save("copy-edit", "房间，", "房间。");
+    assert.equal(f.clip().prompt, punctuationOnly);
+    assert.deepEqual(identityErrors(), before);
+    assert.equal(preview().ready, false);
+    await save("drop-citation", "沿着 <Picture 1> 的镜墙平移。", "镜头沿墙边平移。");
+    assert.deepEqual(identityErrors(), []);
+    assert.deepEqual(stores.tasks.list(), []);
 });
 
 test("a handwritten first line is a real citation and never retargets when a different image takes its number", async t => {

@@ -83,3 +83,18 @@ test("unbound legacy raw numbering and canonical storyboard-first numbering do n
     assert.equal(ordered.prompt, "Follow <picture  3>.");
     assert.equal(compileReferenceSubmission({}, ordered).compiledPrompt, "Follow <Picture 3>.");
 });
+
+test("punctuation edits do not let an occupied Picture ordinal silently adopt its new binding", () => {
+    const original = clip("The rider enters, then follows <Picture 1>.\nSound: quiet steps.");
+    const pending = edit(original, [b]);
+    assert.ok(blocked(pending).length);
+    const afterPunctuation = correct(pending, "The rider enters. Then follows <picture  1>!\nSound: quiet steps.");
+    assert.deepEqual(blocked(afterPunctuation), blocked(pending));
+    const afterMixedEdit = correct(pending, "The rider enters。then follows <Picture 1>.\nSound: drums.");
+    assert.deepEqual(blocked(afterMixedEdit), blocked(pending));
+    const noCue = correct(afterMixedEdit, "The rider pauses.");
+    assert.deepEqual(blocked(noCue), []);
+    const rebound = correct(afterMixedEdit, "The rider follows {{picture:picture-Bert}} on camera.");
+    assert.deepEqual(blocked(rebound), []);
+    assert.match(compileReferenceSubmission({}, rebound).compiledPrompt, /follows <Picture 1>/);
+});
