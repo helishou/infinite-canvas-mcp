@@ -46,6 +46,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
             }
             if (url.pathname === "/v1/videos" && req.method === "POST") {
                 seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+                if (dimensions.rejectPng === true) return json(400, { error: { message: "png chunk too big" } });
                 return json(202, { id: "engine-video-1", object: "video", status: "queued" });
             }
             if (taskState && url.pathname === "/v1/tasks/engine-video-1") {
@@ -384,13 +385,16 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
     const fake = await startFakeEngine(seen, { driver: "tela", fields: [], workflow_revision: null });
     const { db, stores, dispatcher } = makeDispatcher(fake.url);
     const picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==";
+    const log = stores.logs.create({ projectId: "p", nodeId: "node", segmentId: "s", status: "running",
+        platform: "canvas-video", runtimeTaskId: "canvas-video-parent", params: { original: true },
+        references: [], inputCounts: {}, startedAt: new Date().toISOString(), durationMs: 0, outputs: [] });
     const run = (size: string) => (dispatcher as unknown as {
         dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>>;
     }).dispatchVideoViaEngine({
         kind: "engine",
         engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
         input: { model: "ch1::tela-h3", prompt: "Start at <Picture 1>; follow <Picture 2>.",
-            seconds: "7", sourceClipTiming: true, size, params: { seconds: "2", seed: 42, taskMode: "ref2va" },
+            seconds: "7", sourceClipTiming: true, size, params: { seconds: "2", seed: 42, taskMode: "ref2va", canvasBinding: { segmentId: "s", generationLogId: log.id } },
             references: [{ url: picture, name: "anchor", usage: "first_frame" }, { url: picture, name: "subject" }],
             videoReferences: [{ url: `data:video/mp4;base64,${MP4.toString("base64")}`, name: "motion" }] },
     }, "canvas-video-parent");
@@ -406,7 +410,13 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
         const png = Buffer.from(picture.split(",")[1], "base64");
         const fingerprint = (slot: string, mimeType: string, bytes: Buffer) =>
             ({ slot, mimeType, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
-        assert.deepEqual(fingerprintEvent?.payload.references, [
+        const refs = fingerprintEvent?.payload.references as Array<{ storageKey: string }>;
+        assert.deepEqual(stores.logs.get(log.id)?.params.engineReferenceDiagnostics, fingerprintEvent?.payload);
+        assert.equal(fingerprintEvent?.payload.requestId, stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_video_request")?.payload.requestId);
+        assert.deepEqual(await stores.media.read(refs[0].storageKey), png);
+        assert.deepEqual(await stores.media.read(refs[1].storageKey), MP4);
+        assert.deepEqual(await stores.media.read(refs[2].storageKey), png);
+        assert.deepEqual(refs.map(({ storageKey, ...ref }) => ref), [
             fingerprint("images[0]", "image/png", png), fingerprint("videos[0]", "video/mp4", MP4),
             fingerprint("first_frame", "image/png", png),
         ]);
@@ -417,6 +427,35 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
         db.close();
         await fake.close();
     }
+});
+
+test("failed engine submission leaves the exact archived reference on its own generation log", async () => {
+    const fake = await startFakeEngine([], { driver: "tela", rejectPng: true, fields: [], workflow_revision: null });
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    const picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==";
+    const log = (runtimeTaskId: string) => stores.logs.create({ projectId: "p", nodeId: "n", runtimeTaskId,
+        status: "running", platform: "canvas-video", params: { original: true }, references: [],
+        inputCounts: {}, startedAt: new Date().toISOString(), durationMs: 0, outputs: [] });
+    const current = log("canvas-video-parent"), previous = log("other-attempt");
+    const invoke = (generationLogId: string) => (dispatcher as unknown as {
+        dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<unknown>;
+    }).dispatchVideoViaEngine({ engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
+        input: { model: "ch1::tela-h3", prompt: "A reference", seconds: "7", size: "1280x704",
+            params: { canvasBinding: { segmentId: "s", generationLogId } }, references: [{ url: picture }] },
+    }, "canvas-video-parent");
+    try {
+        await assert.rejects(() => invoke(previous.id), /png chunk too big/);
+        assert.deepEqual(stores.logs.get(previous.id)?.params, { original: true });
+        assert.deepEqual(stores.logs.get(current.id)?.params, { original: true });
+        await assert.rejects(() => invoke(current.id), /png chunk too big/);
+        const diagnostic = stores.logs.get(current.id)?.params.engineReferenceDiagnostics as {
+            requestId: string; driver: string; references: Array<{ storageKey: string }>;
+        };
+        assert.equal(diagnostic.driver, "tela");
+        assert.equal(diagnostic.requestId, stores.tasks.events("canvas-video-parent").findLast(e => e.type === "engine_video_request")?.payload.requestId);
+        assert.deepEqual(await stores.media.read(diagnostic.references[0].storageKey), Buffer.from(picture.split(",")[1], "base64"));
+        assert.ok(!JSON.stringify(diagnostic).includes(picture));
+    } finally { db.close(); await fake.close(); }
 });
 
 test("local video cancellation never asks the remote engine for permission", async () => {

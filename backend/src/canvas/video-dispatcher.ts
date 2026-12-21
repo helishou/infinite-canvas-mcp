@@ -631,12 +631,12 @@ export class CanvasVideoDispatcher {
             if (field.type === "text" && (field.isPrompt || field.id.toLowerCase() === "prompt")) values[field.id] = plan.input.prompt;
         }
         const slots = info.mediaInputs;
-        const referenceFingerprints: Array<{ slot: string; mimeType: string; bytes: number; sha256: string }> = [];
+        const referenceFingerprints: Array<{ slot: string; mimeType: string; bytes: number; sha256: string; storageKey: string }> = [];
         let referenceIndex = 0;
         const wireReference = (slot: string, ref: CanvasVideoReference) => {
             const index = referenceIndex++;
-            return this.dataUrl(ref, (bytes, mimeType) => {
-                referenceFingerprints[index] = { slot, mimeType, bytes: bytes.length,
+            return this.dataUrl(ref, (bytes, mimeType, storageKey) => {
+                referenceFingerprints[index] = { slot, mimeType, bytes: bytes.length, storageKey,
                     sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
             });
         };
@@ -682,9 +682,19 @@ export class CanvasVideoDispatcher {
         this.track(taskId, childId);
         try {
             if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, configuredTarget());
-            if (referenceFingerprints.length) this.stores.tasks.addEvent(taskId, "engine_reference_fingerprints", { references: referenceFingerprints });
-            if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
             const requestId = crypto.randomUUID();
+            if (referenceFingerprints.length) {
+                const diagnostic = { requestId, driver: tela ? "tela" : "comfyui", references: referenceFingerprints };
+                this.stores.tasks.addEvent(taskId, "engine_reference_fingerprints", diagnostic);
+                // Save the materialized source alongside the attempt, even if POST
+                // fails before a receipt. Never replace another attempt's diagnostics.
+                const log = (isH3 && typeof binding.generationLogId === "string")
+                    ? this.stores.logs.get(binding.generationLogId)
+                    : this.stores.logs.list({ runtimeTaskId: taskId, limit: 1 })[0];
+                if (log?.runtimeTaskId === taskId)
+                    this.stores.logs.update(log.id, { params: { ...log.params, engineReferenceDiagnostics: diagnostic } });
+            }
+            if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
             this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl,
                 channelId: target!.channelId, canvasModel: plan.input.model, model: workflowName,
                 ...(expected ? { workflowRevision: expected } : {}) });
@@ -888,10 +898,10 @@ export class CanvasVideoDispatcher {
                 : (explicit !== undefined && explicit !== null && String(explicit).trim() !== "" ? explicit : null);
         }
     }
-    private async dataUrl(reference: CanvasVideoReference, inspect?: (bytes: Buffer, mimeType: string) => void) {
+    private async dataUrl(reference: CanvasVideoReference, inspect?: (bytes: Buffer, mimeType: string, storageKey: string) => void) {
         const stored = await this.materialize(reference);
         const bytes = await this.stores.media.read(stored.storageKey);
-        inspect?.(bytes, stored.mimeType);
+        inspect?.(bytes, stored.mimeType, stored.storageKey);
         return `data:${stored.mimeType};base64,${bytes.toString("base64")}`;
     }
     private assertActive(taskId: string) { if (this.stores.tasks.get(taskId)?.status === "cancelled") throw new Error("视频任务已取消，未启动子执行器"); }
