@@ -890,3 +890,60 @@ test("an addressed addition appends under the existing policy and restores autom
     assert.ok(f.clip().referenceBindings.find((r: any) => r.id === "a").enabled);
     assert.ok(f.clip().referenceBindings.some((r: any) => r.id === "new-manual"));
 });
+
+test("an explicit save of an already restored formal reference list reconciles its prior witness", async t => {
+    const body = wallPrompt("沿着 <Picture 1> 的镜墙平移。");
+    const f = await boundClip(t, body);
+    const original = structuredClone(f.clip());
+    await f.service.edit("episode", f.request("witness-disable", {
+        canvasEdit: f.address(), order: original.referenceOrder, disabled: ["off", "a"],
+    }));
+    assert.ok(f.clip().productionClipProjection.referencePromptBaseline);
+    assert.ok(compileReferenceSubmission(f.project(), f.clip()).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+
+    // Simulate an older projection that restored the original reference list,
+    // but left the pending witness in the Clip metadata.
+    const { nodeId, segmentId, expectedCanvasRevision } = f.address();
+    f.db.applyCanvasProjectOperations("canvas", expectedCanvasRevision, [{ type: "update_h3_segment", nodeId, segmentId,
+        patch: { referenceBindings: original.referenceBindings, referenceOrder: original.referenceOrder, inputOutdated: false },
+    }], { operationId: "historical-reference-restore", runtimeWrite: true });
+    const before = structuredClone(f.clip());
+    assert.ok(before.productionClipProjection.referencePromptBaseline);
+    await f.service.edit("episode", f.request("save-restored-reference", {
+        canvasEdit: f.address(), order: original.referenceOrder, disabled: ["off"],
+    }));
+    const after = f.clip();
+    assert.deepEqual(after.referenceBindings, before.referenceBindings);
+    assert.deepEqual(after.referenceOrder, before.referenceOrder);
+    assert.equal(after.prompt, body);
+    assert.equal(after.inputOutdated, false);
+    assert.deepEqual(after.results, before.results);
+    assert.ok(!after.productionClipProjection.referencePromptBaseline);
+});
+
+test("direct canvas edits on a bound Clip persist warnings atomically and allow an explicit combined repair", async t => {
+    const body = wallPrompt("沿着 <Picture 1> 的镜墙平移。");
+    const f = await boundClip(t, body);
+    const { projectId, nodeId, segmentId } = f.address();
+    const projectRevision = () => Number(f.db.getCanvasProjectRevision(projectId));
+    const stores = createStores(f.db);
+    const identityDiagnostics = () => new H3RunPlanner(stores).preview({ projectId, nodeId, segmentId }).diagnostics
+        .filter(issue => issue.code === "prompt_reference_identity_changed");
+    const refs = f.clip().referenceBindings.filter((r: any) => r.id !== "a");
+    const remove = [{ type: "update_h3_segment", nodeId, segmentId, patch: { referenceBindings: refs, referenceOrder: ["b", "voice", "off"] } }];
+    const initialRev = projectRevision();
+    f.db.applyCanvasProjectOperations(projectId, initialRev, remove, { operationId: "canvas-ref-drop" });
+    assert.equal(projectRevision(), initialRev + 1, "the witness is saved in the same revision as the reference edit");
+    assert.equal(f.clip().prompt, body);
+    assert.ok(f.clip().productionClipProjection.referencePromptBaseline);
+    assert.equal(identityDiagnostics().length, 1);
+    f.db.applyCanvasProjectOperations(projectId, initialRev, remove, { operationId: "canvas-ref-drop" });
+    assert.equal(projectRevision(), initialRev + 1, "receipt replay makes no second edit");
+    const actualPrompt = wallPrompt("镜头改为展示 <Picture 1> 的门框内侧。");
+    f.db.applyCanvasProjectOperations(projectId, projectRevision(), [{
+        type: "replace_h3_segments", nodeId, segments: [{ id: segmentId, prompt: actualPrompt, referenceBindings: refs, referenceOrder: ["b", "off", "voice"] }],
+    }], { operationId: "canvas-combined-reference-repair" });
+    assert.equal(f.clip().prompt, actualPrompt);
+    assert.deepEqual(identityDiagnostics(), []);
+    assert.ok(!f.clip().productionClipProjection.referencePromptBaseline);
+});

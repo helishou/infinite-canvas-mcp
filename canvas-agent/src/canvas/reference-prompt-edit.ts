@@ -1,5 +1,5 @@
 import { compileReferenceSubmission, type CompiledReference, type ReferenceIssue } from "./reference-contract.js";
-import { mapH3PromptOutsideDialogue, noDialogue, type H3SubmissionSubject } from "./h3-subject-map.js";
+import { mapH3PromptOutsideDialogue, noDialogue, resolveH3AuthoredReferences, type H3SubmissionSubject } from "./h3-subject-map.js";
 import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 
 type Clip = Record<string, unknown>;
@@ -71,14 +71,26 @@ function withoutLegend(prompt: string, refs: CompiledReference[], prior?: Refere
 }
 export const REFERENCE_PROMPT_IDENTITY_ISSUE = "prompt_reference_identity_changed";
 
+// A formal definition with a unique, explicit entity name AND its live Picture
+// witnesses the Subject ordinal even when an older write left a stale baseline.
+// Never infer this from a generic "the woman", or transfer a Picture citation:
+// two outfits belonging to the same woman are still different references.
+function namedSubjectCitations(clip: Clip, body: string, manifest: Manifest) {
+    if (!projection(clip).targetId) return new Set<string>();
+    const result = resolveH3AuthoredReferences(body, manifest.references, new Map(), manifest.subjectMap, true, true);
+    return new Set(result.issues.length ? [] : [...(result.namedSubjectOrdinals ?? [])].map(n => `<Subject ${n}>`));
+}
+
 /** Always compare BEFORE scene coalescing, composite sheets or injected wardrobe cues. */
 export function savedReferencePromptIssues(clip: Clip, manifest: Manifest): ReferenceIssue[] {
     const baseline = saved(clip);
     if (!baseline) return [];
     const live = slots(manifest);
-    const used = new Set(cited(withoutLegend(String(clip.prompt || ""), manifest.references, baseline)));
-    return Object.entries(baseline.citations).flatMap(([token, cue]) =>
-        used.has(token) && !agrees(cue, token, live) ? [{ severity: "error", code: REFERENCE_PROMPT_IDENTITY_ISSUE,
+    const body = withoutLegend(String(clip.prompt || ""), manifest.references, baseline);
+    const used = new Set(cited(body));
+    const conflicts = Object.entries(baseline.citations).filter(([token, cue]) => used.has(token) && !agrees(cue, token, live));
+    const witnessed = conflicts.some(([token]) => token.startsWith("<Subject ")) ? namedSubjectCitations(clip, body, manifest) : new Set<string>();
+    return conflicts.flatMap(([token, cue]) => !witnessed.has(token) ? [{ severity: "error", code: REFERENCE_PROMPT_IDENTITY_ISSUE,
             message: `正文中的 ${token} 已不再对应原绑定（${cue.id}）。请修改这处引用，或恢复原参考后再生成。` }] : []);
 }
 
@@ -98,10 +110,12 @@ export function referencePromptEditPatch(project: Clip, previous: Clip, next: Cl
     // a legacy authored Subject. Correspond by occurrence, not by names or image bytes.
     const canonicalBody = withoutLegend(before.authoredReferencePrompt ?? prompt, before.references, prior);
     const canonicalTokens = cited(canonicalBody);
+    const currentWitnesses = prior && Object.keys(prior.citations).some(token => token.startsWith("<Subject "))
+        ? namedSubjectCitations(previous, body, before) : new Set<string>();
     const citations: Record<string, Citation> = {};
     originalTokens.forEach((token, i) => {
         const old = atToken(oldSlots, token.startsWith("{{") || originalTokens.length !== canonicalTokens.length ? token : canonicalTokens[i]);
-        const witness = prior?.citations[token];
+        const witness = currentWitnesses.has(token) ? undefined : prior?.citations[token];
         if (witness) citations[token] = witness;
         else if (old) {
             const { id, use, formal } = old;
@@ -163,7 +177,9 @@ export function referencePromptCorrectionPatch(project: Clip, previous: Clip, co
     // If the words are unchanged, retain every existing citation regardless of line breaks.
     const retained = new Set((before.join("") === after.join("") ? after : after.filter(key => old.has(key))).flatMap(cited));
     const live = slots(manifest);
+    const witnessed = Object.keys(prior.citations).some(token => token.startsWith("<Subject "))
+        ? namedSubjectCitations(previous, withoutLegend(correctedPrompt, manifest.references, prior), manifest) : new Set<string>();
     const citations = Object.fromEntries(Object.entries(prior.citations).filter(([token, cue]) =>
-        retained.has(token) && !agrees(cue, token, live)));
+        retained.has(token) && !witnessed.has(token) && !agrees(cue, token, live)));
     return patchBaseline(previous, Object.keys(citations).length ? { ...prior, citations } : null);
 }

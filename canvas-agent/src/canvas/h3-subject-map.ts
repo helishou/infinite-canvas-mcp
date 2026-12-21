@@ -77,6 +77,7 @@ export function resolveH3AuthoredReferences(prompt: string, references: Compiled
     const section = subjectDefinitionsPattern.exec(prompt);
     const definitions = section ? [...section[2].matchAll(/^[ \t]*(?:[-*][ \t]+)?<Subject\s+(\d+)>([^\r\n]*)/gimu)] : [];
     const byPicture = new Map(references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref]));
+    const namedSubjectOrdinals = new Set<number>();
     const known = new Set<number>();
     const effectiveSet = new Map<number, number>();
     for (const definition of definitions) {
@@ -119,6 +120,7 @@ export function resolveH3AuthoredReferences(prompt: string, references: Compiled
             fail(`<Subject ${n}> 的正文描述与 ${match.name} 的参考用途冲突（正确槽位：${match.pictures.join("、")}）`); continue;
         }
         subjects.set(n, match);
+        if (hits.length === 1 && tags.length && tags.every(slot => match.pictures.includes(slot))) namedSubjectOrdinals.add(n);
         for (const source of tags) {
             const current = byPicture.get(source);
             const old = prior.get(source);
@@ -170,5 +172,5 @@ export function resolveH3AuthoredReferences(prompt: string, references: Compiled
     const rewritten = mapH3PromptOutsideDialogue(prompt, part => part
         .replace(pictureTag, (tag, n) => pictures.has(Number(n)) ? `<Picture ${pictures.get(Number(n))}>` : tag)
         .replace(subjectTag, (tag, n) => canonicalSubjects && subjects.has(Number(n)) ? `<Subject ${subjects.get(Number(n))!.ordinal}>` : tag));
-    return { prompt: rewritten, issues, authored, recognized: subjects.size > 0 || prompt !== sourcePrompt };
+    return { prompt: rewritten, issues, authored, namedSubjectOrdinals, recognized: subjects.size > 0 || prompt !== sourcePrompt };
 }

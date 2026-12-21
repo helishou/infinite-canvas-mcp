@@ -50,6 +50,36 @@ export function promptIncompleteSixSectionError(detail: {
     });
 }
 
+/** Client-authored reference and prompt changes are saved together. Runtime
+ * writebacks and committed replay already carry their own authoritative fields. */
+function reconcileClientReferenceEdit(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
+    const refsChanged = H3_REFERENCE_EDIT_FIELDS.some(field => !sameValue(previous[field], next[field]));
+    const promptChanged = next.prompt !== previous.prompt;
+    const deferred = refsChanged ? referencePromptEditPatch(project, previous, { ...next, prompt: previous.prompt }) : {};
+    if (!promptChanged) return deferred;
+    // Apply a correction only to the actual client-authored prose, not to a
+    // synthetic rewrite of the old prompt from the reference-only half.
+    const changes = {
+        ...deferred,
+        ...referencePromptCorrectionPatch(project, { ...next, ...deferred, prompt: previous.prompt },
+            typeof next.prompt === "string" ? next.prompt : ""),
+    };
+    delete changes.prompt;
+    return changes;
+}
+
+function reconcileClientReferenceRows(project: Record<string, unknown>, previousById: Map<string, Record<string, unknown>>, segments: Array<Record<string, unknown>>) {
+    const edits = new Map<string, ReturnType<typeof reconcileClientReferenceEdit>>();
+    for (const segment of segments) {
+        const id = String(segment.id || "");
+        const previous = previousById.get(id);
+        if (!previous) continue; // imports/new rows have no earlier citation intent to preserve
+        const patch = reconcileClientReferenceEdit(project, previous, segment);
+        if (Object.keys(patch).length) edits.set(id, patch);
+    }
+    return edits;
+}
+
 /** 从节点 metadata 中拿到 segments 数组（不修改原对象）。 */
 function segmentsOf(node: Record<string, unknown>): Array<Record<string, unknown>> {
     const metadata = recordOf(node.metadata);
@@ -94,6 +124,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
     // operation. Keep the first few probes linear so small changes do not pay
     // for indexing a large canvas. Never retain indexes between snapshots.
     const lookup = new BatchLookup(nodes, connections);
+    const trackReferenceEdits = options.trackDraftReferenceEdits && !options.committedReplay;
     const previousH3Segments = new Map<string, Map<string, Record<string, unknown>>>();
     for (const operation of operations) {
         const touchesReferences = operation.type === "update_h3_segment" && Object.hasOwn(recordOf(operation.patch), "referenceBindings")
@@ -185,8 +216,16 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                     if (!isH3CanvasNode(node)) {
                         throw new Error("只有 H3 节点的 metadata.segments 允许在 update_node 中出现");
                     }
-                    const incomingSegments = Array.isArray(metadataPatch.segments) ? metadataPatch.segments as Array<Record<string, unknown>> : [];
+                    let incomingSegments = Array.isArray(metadataPatch.segments) ? metadataPatch.segments as Array<Record<string, unknown>> : [];
                     assertFullSegmentsReplacement(node, incomingSegments);
+                    if (trackReferenceEdits) {
+                        const previousById = new Map(segmentsOf(previousNode).map(segment => [String(segment.id), segment]));
+                        const edits = reconcileClientReferenceRows(project, previousById, incomingSegments);
+                        if (edits.size) {
+                            incomingSegments = incomingSegments.map(segment => ({ ...segment, ...edits.get(String(segment.id)) }));
+                            operation.metadata = { ...metadataPatch, segments: incomingSegments };
+                        }
+                    }
                     metadataPatch = { ...metadataPatch, segments: incomingSegments };
                 }
                 const imageField = entityImageField(String(node.type));
@@ -338,22 +377,8 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             if (Array.isArray(operation.patchDelete)) {
                 for (const key of (operation.patchDelete as unknown[]).map(String)) delete nextSegment[key];
             }
-            // Draft Clips bypass formal production edits. Record ambiguous Picture changes
-            // in the same durable operation, after validating the client's own fields.
-            const previousSegment = segments[index];
-            if (options.trackDraftReferenceEdits && !options.committedReplay && !recordOf(previousSegment.productionClipProjection).targetId) {
-                const refsChanged = H3_REFERENCE_EDIT_FIELDS.some(key => Object.hasOwn(patch, key)
-                    || (Array.isArray(operation.patchDelete) && operation.patchDelete.includes(key)));
-                const promptChanged = nextSegment.prompt !== previousSegment.prompt;
-                const deferred = refsChanged
-                    ? referencePromptEditPatch(project, previousSegment, { ...nextSegment, prompt: previousSegment.prompt })
-                    : {};
-                const changes = {
-                    ...deferred,
-                    ...(promptChanged ? referencePromptCorrectionPatch(project, { ...nextSegment, ...deferred, prompt: previousSegment.prompt },
-                        typeof nextSegment.prompt === "string" ? nextSegment.prompt : "") : {}),
-                };
-                if (promptChanged) delete changes.prompt;
+            if (trackReferenceEdits) {
+                const changes = reconcileClientReferenceEdit(project, segments[index], nextSegment);
                 if (Object.keys(changes).length) {
                     Object.assign(nextSegment, changes);
                     operation.patch = { ...patch, ...changes };
@@ -430,7 +455,17 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const previousById = new Map(previousSegments.map((segment) => [String(segment.id || ""), segment]));
             // replace_h3_segments 替换段数组的顺序和成员；同 ID 段按字段合并，省略字段继承旧值，
             // 只有调用方明确传入字段（例如 []）时才覆盖旧值。
-            metadata.segments = incoming.map((segment) => ({ ...(previousById.get(String(segment.id || "")) || {}), ...segment }));
+            const merged = incoming.map((segment) => ({ ...(previousById.get(String(segment.id || "")) || {}), ...segment }));
+            if (trackReferenceEdits) {
+                const edits = reconcileClientReferenceRows(project, previousById, merged);
+                if (edits.size) {
+                    // Persist only the requested fields plus the derived authoring patch.
+                    // Other fields continue to inherit from the same ID on history replay.
+                    operation.segments = incoming.map(segment => ({ ...segment, ...edits.get(String(segment.id)) }));
+                    for (const segment of merged) Object.assign(segment, edits.get(String(segment.id)));
+                }
+            }
+            metadata.segments = merged;
             node.metadata = metadata;
         } else if (operation.type === "delete_h3_segment") {
             const nodeId = String(operation.nodeId || "");

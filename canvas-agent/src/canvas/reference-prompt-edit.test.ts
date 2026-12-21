@@ -98,3 +98,36 @@ test("punctuation edits do not let an occupied Picture ordinal silently adopt it
     assert.deepEqual(blocked(rebound), []);
     assert.match(compileReferenceSubmission({}, rebound).compiledPrompt, /follows <Picture 1>/);
 });
+
+test("formal names plus live Pictures supersede a stale Subject-only baseline, including the next canvas reorder", () => {
+    const scene = { ...picture("mirror", "EP4-SCENE-MIRROR"), label: "镜墙", role: "scene" };
+    const muli = { ...picture("muli"), label: "慕璃" };
+    const lu = { ...picture("lu-chen"), label: "陆沉" };
+    const current = [
+        "subject_definitions:",
+        "<Subject 1> 是慕璃，见 <Picture 1>。",
+        "<Subject 2> 是镜墙，见 <Picture 2>。",
+        "<Subject 3> 是陆沉，见 <Picture 3>。",
+        "summary:",
+        "<Subject 1> 站稳，<Subject 3> 看向镜墙。<d>照念 <Subject 1></d>",
+    ].join("\n");
+    const pending = clip(current, [muli, scene, lu]);
+    pending.productionClipProjection.referencePromptBaseline = { version: 1, citations: {
+        "<Subject 1>": { id: "EP4-SCENE-MIRROR", use: "subject" },
+    } };
+    assert.deepEqual(blocked(pending), []);
+    assert.equal(correct(pending, current).productionClipProjection.referencePromptBaseline, undefined);
+    const moved = edit(pending, [scene, lu, muli]);
+    assert.match(moved.prompt, /<Subject 3> 是慕璃，见 <Picture 3>/);
+    assert.match(moved.prompt, /<Subject 3> 站稳，<Subject 2> 看向镜墙。<d>照念 <Subject 1><\/d>/);
+    assert.equal(moved.productionClipProjection.referencePromptBaseline, undefined);
+    assert.deepEqual(blocked(moved), []);
+
+    const anonymous = { ...pending, prompt: current.replace("是慕璃", "is the woman") };
+    assert.equal(blocked(anonymous).length, 1, "a generic role and slot alone do not re-author identity");
+    const inconsistent = { ...pending, prompt: current.replace("见 <Picture 1>", "见 <Picture 2>") };
+    assert.equal(blocked(inconsistent).length, 1, "a name without an agreeing image cannot override the baseline");
+    const unresolvedPicture = structuredClone(pending);
+    unresolvedPicture.productionClipProjection.referencePromptBaseline.citations["<Picture 1>"] = { id: "removed-outfit", use: "unresolved" };
+    assert.equal(blocked(unresolvedPicture).length, 1, "same Subject cannot silently adopt a different outfit Picture");
+});

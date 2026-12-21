@@ -418,13 +418,17 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     const referenceOrder = restore || append && normalized.mode === "auto"
         ? clipReferenceOrder(requestedOrder, referenceBindings.map((r: Record<string, any>) => String(r.id)), existing.h3CharacterGroups)
         : projected.referenceOrder;
-    if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
-        && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
-    const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
-    if (ctx.supersededClipPromptTarget !== op.segmentId) {
+    const refsChanged = canonicalProduction(referenceOrder) !== canonicalProduction(existing.referenceOrder)
+        || canonicalProduction(referenceBindings) !== canonicalProduction(existing.referenceBindings);
+    const patch: Record<string, unknown> = refsChanged ? { referenceBindings, referenceOrder } : {};
+    if (ctx.supersededClipPromptTarget !== op.segmentId
+        && (refsChanged || record(existing.productionClipProjection).referencePromptBaseline)) {
+        // Even an explicitly saved equivalent reference list may repair a stale
+        // witness. Evaluate it with the same conservative authoring rules.
         Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
     }
-    if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
+    if (!Object.keys(patch).some(key => canonicalProduction(patch[key]) !== canonicalProduction(existing[key]))) return;
+    if ((refsChanged || Object.hasOwn(patch, "prompt")) && (existing.resultStorageKey || existing.result)) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{
         type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch,
     }], { operationId: `${crypto.randomUUID()}:clip-references`, runtimeWrite: true, withinTransaction: true,
