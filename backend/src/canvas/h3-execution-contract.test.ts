@@ -442,3 +442,17 @@ test("identical physical Clip IDs on different H3 nodes retain separate source t
     const rows = Object.fromEntries(frozen.project.nodes.map(node => [node.id, (node.metadata as any).segments[0]]));
     assert.deepEqual([rows.a.storyboardShots[0].id, rows.b.storyboardShots[0].id, rows.manual.storyboardShots], ["s1", "s2", undefined]);
 });
+
+test("batch preflight counts unique Clips, distinguishes mixed results and does not create tasks", t => {
+    const { stores, runner } = fixture(t, { productionClipProjection: { targetId: 'missing' }, storyboardModeEnabled: true });
+    const input = { projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false };
+    const mixed = runner.preview(input);
+    assert.deepEqual(mixed.batch, { status: 'partial', readyCount: 1, blockedCount: 1, targetCount: 2 });
+    assert.equal(mixed.ready, false);
+    assert.deepEqual(mixed.readyTargets, [{ nodeId: 'n', segmentId: 'b' }]);
+    assert.deepEqual(runner.preview({ ...input, runFromCurrent: false, segmentId: 'a' }).batch, { status: 'blocked', readyCount: 0, blockedCount: 1, targetCount: 1 });
+    assert.equal(runner.preview({ ...input, segmentId: 'b' }).ready, true);
+    const frozen = new H3RunPlanner(stores).prepare(normalizeInput({ ...input, expectedPlanHash: mixed.planHash }), () => {}).runPlan;
+    assert.deepEqual(frozen.plans.map(plan => plan.segmentId), ['b']);
+    assert.equal(stores.tasks.list().length, 0);
+});

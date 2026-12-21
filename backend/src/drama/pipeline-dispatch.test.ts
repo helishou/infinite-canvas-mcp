@@ -53,7 +53,7 @@ function setup(t: TestContext) {
         assert.equal(reads, 1);
         return result;
     };
-    return { store, scheduler, dramaId, enqueue, status, dispatch };
+    return { pipeline, store, scheduler, dramaId, enqueue, status, dispatch };
 }
 
 test("领取只能使用当前队列快照，直写任务切换后旧选择失效", t => {
@@ -73,7 +73,12 @@ test("领取只能使用当前队列快照，直写任务切换后旧选择失�
 });
 
 test("等待说明和实际派发共用同集同段提示词、上一段视频与合成门槛", t => {
-    const { store, enqueue, dispatch, status } = setup(t);
+    const { pipeline, store, enqueue, dispatch, status } = setup(t);
+    let promptSaved = false;
+    (pipeline as any).segmentQueueReader = {
+        readPromptInputs: () => new Map([["s1", { clipId: "clip1", issue: promptSaved ? null : { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空" } }]]),
+        readVideoDependencies: () => new Map([["s1", { previousSegmentId: "s0", previousCanvasSegmentId: "clip0", previousReady: store.job("prev")?.status === "succeeded" }]]),
+    };
     for (const kind of ["prompts", "video"]) {
         enqueue(kind, kind);
         store.succeed(kind, {});
@@ -87,7 +92,8 @@ test("等待说明和实际派发共用同集同段提示词、上一段视频�
     assert.deepEqual(dispatch(), []);
     enqueue("prompt", "segment_prompt", 1);
     store.succeed("prompt", {});
-    assert.match(reason(), /上一段/);
+    promptSaved = true;
+    assert.match(reason(), /上一画布 Clip/);
     assert.deepEqual(dispatch(), []);
     enqueue("prev", "segment_video", 0);
     store.succeed("prev", {});

@@ -39,7 +39,7 @@ const OLD_PROMPT = "旧的烂提示词-待重写";
 /** LLM 原始回包（六段式英文段名 + 对白协议；含中文「参考图N」仅测对齐兜底）。 */
 const GENERATED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A 参考图1与参考图2";
 /** 写回画布前的对齐结果：正文里残留的中文编号 → <Picture N>。 */
-const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
+const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] 0–2s — <Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
 const SHOT_VISUAL = "雪夜街道，主角撑伞远去";
 
 type Op = { type: string; nodeId: string; segmentId: string; patch: { prompt?: string; [k: string]: unknown }; patchDelete?: string[] };

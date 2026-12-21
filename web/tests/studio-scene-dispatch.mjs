@@ -211,7 +211,10 @@ try {
     const alternateAngleCard = page.locator("[data-studio-segment-refs]").nth(1);
     await alternateAngleCard.waitFor();
     assert.deepEqual(await alternateAngleCard.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
-    assert.equal(await card.locator("[data-studio-submitted-count]").innerText(), "提交时合并为 4 张图");
+    const submissionCount = card.locator("[data-studio-submitted-count]");
+    assert.equal(await submissionCount.innerText(), "实际提交 4 张");
+    await submissionCount.hover();
+    await page.getByRole("tooltip").filter({ hasText: "同一张图用作尾帧等不同用途时仍单独提交" }).waitFor();
     // Production still returns the old digest alias. The newer canvas keeps the same
     // five IDs, archives and order, but one scene is now a last-frame input.
     const detailPath = url => url.pathname === "/drama/episodes/ep";

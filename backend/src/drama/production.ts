@@ -1,3 +1,4 @@
+import { summarizeBatchPreflight } from "@basketikun/canvas-agent/generation-contract";
 import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { singleSourceStorageBlockers } from "./director-storage-inspection.js";
 import {
@@ -2249,11 +2250,13 @@ export class EpisodeProductionService {
                 }
                 candidate = { ...current.draft, director };
              } else {
-                const checked = this.batchCandidate(episodeId, current, input.request);
+                const checked = this.batchCandidate(episodeId, current, input.request, true);
                 if (checked.director && this.checkEngine === assertDirectorEngine) await this.validateSource(checked.director, "generate");
                 if (checked.executionSnapshot) {
                     const snapshot = checked.executionSnapshot;
-                    return { ...result, valid: true, generationReady: true, engine: null, readyTargets: snapshot.targets.map(target => target.id), blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision };
+                    const readyTargets = snapshot.targets.map(target => target.id);
+                    const batch = summarizeBatchPreflight(readyTargets.length, new Set(snapshot.blockedTargets.map(item => item.targetId)).size);
+                    return { ...result, batch, valid: batch.status === "ready", generationReady: batch.status === "ready", engine: null, readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision };
                 }
                 candidate = current.published!;
             }
@@ -2266,6 +2269,10 @@ export class EpisodeProductionService {
         result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, input.action));
         result.generationReady = input.action === "generate" && result.valid && !diagnostics.some(item => item.severity === "unverified");
         result.compileReady = input.action === "compile" && result.valid;
+        if (input.action === "generate") {
+            const requestedCount = new Set(input.request.targets).size;
+            result.batch = summarizeBatchPreflight(result.generationReady ? requestedCount : 0, result.generationReady ? 0 : requestedCount);
+        }
         result.nextActions = diagnostics.filter(item => diagnosticBlocksAction(item, input.action)).map(item => item.nextAction || { action: item.code === "REVISION_CONFLICT" ? "refresh" : "correct_source", message: item.message,
             tool: "production_get", input: { kind: this.projectScope ? "canvas" : "episode", id: episodeId } });
         return result;
@@ -3211,13 +3218,16 @@ export class EpisodeProductionService {
         return snapshot;
     }
 
-    private canvasBatchCandidate(id: string, current: ProductionRecord, input: DirectorRunStart) {
+    private canvasBatchCandidate(id: string, current: ProductionRecord, input: DirectorRunStart, preview: boolean) {
         // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
         const director = current.draft.director;
         if (!director) throw new Error("生产对象缺少导演登记信息");
         // 生成前先把源稿已具备、画布尚未绑定的参考图补到 Clip 上（画布权威 + 自动补缺）。
-        try { this.autoBindClipReferences(id, input.targets); } catch { /* 补绑失败不阻断生成，制作台侧检验会暴露差异 */ }
-        try { this.pushSharedAssetMetadata(id); } catch { /* 共享节点不可写时保留制作稿，审计会报漂移 */ }
+        // Read-only inspection and submission of an already inspected plan must not rewrite its inputs.
+        if (!preview && !input.expectedPlanHash) {
+            try { this.autoBindClipReferences(id, input.targets); } catch { /* 补绑失败不阻断生成，制作台侧检验会暴露差异 */ }
+            try { this.pushSharedAssetMetadata(id); } catch { /* 共享节点不可写时保留制作稿，审计会报漂移 */ }
+        }
         const executionSnapshot = this.canvasExecution(id, input.targets, input.expectedCanvasRevision);
         const draftReadiness = this.formalWorkflowReadiness(id, "draft");
         const readinessById = new Map(draftReadiness.targets.map(target => [target.id, target]));
@@ -3229,7 +3239,7 @@ export class EpisodeProductionService {
         for (const batch of this.listBatches(id)) if (["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.some(target => input.targets.includes(target))) {
             throw new ProductionValidationError([{ code: "TARGET_OCCUPIED", path: "targets", message: `目标已由运行 ${batch.runId} 占用`, severity: "error", blockingRun: { runId: batch.runId, status: batch.status, taskIds: batch.submitted.map(item => item.taskId) } }]);
         }
-        if (!executionSnapshot.targets.length) throw new ProductionValidationError(executionSnapshot.blockedTargets.map(item => ({ ...item, path: "targets", severity: "error" as const })));
+        if (!preview && !executionSnapshot.targets.length) throw new ProductionValidationError(executionSnapshot.blockedTargets.map(item => ({ ...item, path: "targets", severity: "error" as const })));
         const selectedTargets = executionSnapshot.targets.map(target => target.id);
         const plan: ProductionImpact = { changedSceneIds: [], affectedShotIds: [], imageShotIds: [], clipGroupIds: [], missingAssetNodeIds: [], assetIds: [] };
         for (const target of selectedTargets) {
@@ -3238,7 +3248,7 @@ export class EpisodeProductionService {
             else plan.assetIds!.push(target.slice(6));
         }
         let nextDraft: EpisodeProductionData | undefined;
-        if (input.workId) {
+        if (input.workId && selectedTargets.length) {
             nextDraft = structuredClone(current.draft);
             const [kind, ...parts] = selectedTargets[0].split(":");
             const targetId = parts.join(":");
@@ -3250,8 +3260,8 @@ export class EpisodeProductionService {
         return { selectedTargets, plan, workflow: director.workflow, runSettings: current.draft.settings, nextDraft, director, executionSnapshot };
     }
 
-    private batchCandidate(episodeId: string, current: ProductionRecord, input: DirectorRunStart) {
-            if (input.inputBasis === "canvas") return this.canvasBatchCandidate(episodeId, current, input);
+    private batchCandidate(episodeId: string, current: ProductionRecord, input: DirectorRunStart, preview = false) {
+            if (input.inputBasis === "canvas") return this.canvasBatchCandidate(episodeId, current, input, preview);
             // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
             if (current.publishedVersion !== input.version || !current.published?.director) throw new Error("请先发布当前 Acheng 制作稿");
             this.assertCurrentDirectorFormat(current.published.director);

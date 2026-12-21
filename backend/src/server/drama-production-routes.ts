@@ -26,6 +26,7 @@ import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
+import { segmentVideoPreflight, type PromptInput, type PromptInputs } from "../drama/pipeline/prompt-input.js";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { verifyScheduledVideoReuse } from "../drama/pipeline/workflow-reuse.js";
 import { createStores } from "../stores/index.js";
@@ -394,6 +395,27 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 } catch { return undefined; }
             }, boundaryIndex);
     };
+    // A finished writing job is only history. Read the text/refs that H3 will
+    // actually consume, intersected with the stable IDs in today's formal draft.
+    const promptInputs = (episodeId: string, project: CanvasProject | null, rows: readonly { id?: unknown }[],
+        targets = segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId)), includeHistoricalTarget?: string): PromptInputs => {
+        const projectId = project?.id || "";
+        const activeWriters = new Set(projectId ? (db.db.prepare(`SELECT DISTINCT segment_id FROM tasks
+            WHERE project_id=? AND status IN ('queued','running','awaiting_confirmation')
+            AND (kind='canvas-text' OR (kind='canvas-browser-script' AND json_extract(stored_json_text(input_json),'$.mode')='text'))`)
+            .all(projectId) as { segment_id: string }[]).map(row => row.segment_id) : []);
+        const inputs = new Map<string, PromptInput>();
+        for (const row of rows) {
+            const id = String(row?.id || "");
+            if (!id) continue;
+            const target = !inputs.has(id) ? targets.get(id) : undefined;
+            inputs.set(id, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,
+                issue: target ? segmentVideoPreflight(target.clip) : null, activeWriter: activeWriters.has(id) });
+        }
+        if (includeHistoricalTarget && !inputs.has(includeHistoricalTarget)) inputs.set(includeHistoricalTarget,
+            { projectId, issue: null, activeWriter: activeWriters.has(includeHistoricalTarget) });
+        return inputs;
+    };
     return {
         listEpisodes(dramaId) {
             // Only the durable identity, order and owning canvas are needed.
@@ -403,6 +425,11 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             return rows.map(row => ({ ...row }));
         },
         reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
+        readPromptInputs(episodeId, includeHistoricalTarget) {
+            const info = service.episodeInfo(episodeId);
+            const rows = service.getForRead(episodeId).draft.director?.source?.segments;
+            return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget);
+        },
         readVideoDependencies(episodeId) {
             const canvasId = service.episodeInfo(episodeId).canvasId;
             return dependencies(episodeId, canvasId ? db.getCanvasProject(canvasId) : null);
@@ -433,6 +460,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
                 canvasSegmentIds, canvasNodeIds, readVideoDependencies: () => dependencies(episodeId, project),
+                readPromptInputs: () => promptInputs(episodeId, project, rows, targets),
             };
         },
     };

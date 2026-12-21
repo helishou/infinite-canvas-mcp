@@ -4365,7 +4365,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         );
                                     })}
                                     {c.submittedThumbnails.length < c.thumbnails.length ? (
-                                        <Tooltip title="相同参考图只提交一次，保留对应的引用编号" trigger={["hover", "focus"]}>
+                                        <Tooltip title={t("director.studio.submittedReferenceHint")} trigger={["hover", "focus"]}>
                                             <span tabIndex={0} className="cursor-help self-center text-[11px] text-muted-foreground" data-studio-submitted-count>
                                                 实际提交 {c.submittedThumbnails.filter(t => t.media === "image").length} 张
                                             </span>

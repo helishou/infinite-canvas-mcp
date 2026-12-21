@@ -12,7 +12,7 @@ import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { createStores } from "../stores/index.js";
 import { readSegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 
-const clip = (id: string, patch: Record<string, unknown> = {}) => ({ id: `h3-${id}`, productionClipProjection: { targetId: id }, ...patch });
+const clip = (id: string, patch: Record<string, unknown> = {}) => ({ id: `h3-${id}`, prompt: "saved prompt", productionClipProjection: { targetId: id }, ...patch });
 const node = (id: string, segments: Array<Record<string, unknown>>, metadata = {}) => ({ id, type: "minimax-h3", metadata: { segments, ...metadata } });
 const owner = { kind: "episode", id: "episode" } as const;
 const native = { selectedVideoModel: "fixture::legacy", selectedVideoModelEnabled: false };
@@ -31,6 +31,12 @@ function fixture(t: TestContext) {
         node("cut", [clip("unrelated")]),
     ], connections: [] });
     db.upsertDramaEpisode({ id: owner.id, dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas" });
+    const source = { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        segments: ["dependent", "unrelated", "head", "middle", "tail", "source"].map(id => ({ id })) };
+    const draft = { ...service.getForRead(owner.id).draft, director: { schemaVersion: 1, engine: {
+        commit: "a".repeat(40), patchVersion: "test", runtimeId: "test-engine", version: "4.3.9" }, source,
+        sourceHash: "a".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [] } };
+    db.db.prepare("INSERT INTO episode_productions(episode_id,draft_json,updated_at) VALUES (?,?,?)").run(owner.id, JSON.stringify(draft), new Date().toISOString());
     const row = store.upsert({ dramaId: "drama", status: "running", mediaMode: "auto", reviewMode: "auto" });
     function enqueue(id: string, kind: "prompts" | "segment_prompt" | "segment_video", index: number, targetId: string, priority = 0) {
         store.enqueue({ id, dramaId: "drama", episodeId: owner.id, kind, stage: kind, dedupeKey: id, priority,
@@ -126,15 +132,17 @@ test("new exact manual take releases tail/video continuation without mutating th
 });
 
 test("no identifiable Clip fails closed; same index with a different prompt owner does not release it", t => {
-    const { enqueue, store, reason } = fixture(t);
+    const { db, enqueue, store, reason } = fixture(t);
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "scene",
+        segmentId: "h3-dependent", patch: { prompt: "", promptCustom: true } }]);
     enqueue("p-old", "segment_prompt", 0, "old");
     store.succeed("p-old", {});
     enqueue("dependent", "segment_video", 0, "dependent");
-    assert.equal(reason("dependent"), "等待本段视频提示词完成");
+    assert.match(reason("dependent") || "", /提示词为空.*撰写/);
     enqueue("p-missing", "segment_prompt", 1, "missing");
     store.succeed("p-missing", {});
     enqueue("missing", "segment_video", 1, "missing");
-    assert.equal(reason("missing"), "等待本段同步到唯一的画布 Clip");
+    assert.match(reason("missing") || "", /缺少唯一的正式画布 Clip/);
 });
 
 test("video continuation and native latent match actual saved edge settings; another node starts independently", t => {
@@ -183,4 +191,95 @@ test("queued native ancestor protects downstream Clips even with a previously co
     assert.match(reason("tail") || "", /等待调度提交/, "an earlier frozen submission remains eligible for its same-key replay");
     store.upsert({ dramaId: "drama", reviewMode: "every" });
     assert.equal(reason("tail"), "等待审阅", "frozen replay preserves permission gates");
+});
+
+test("manual/MCP saved text releases only its formal target, with no matching prompt or fanout job; scheduler, status and preflight agree", t => {
+    const { db, store, pipeline, row, enqueue, reason } = fixture(t);
+    store.fail("prompts", "old fanout");
+    enqueue("old-write", "segment_prompt", 0, "old-id");
+    store.succeed("old-write", {});
+    const history = store.job("old-write");
+    enqueue("take", "segment_video", 0, "unrelated");
+    const internals = pipeline as unknown as { dispatch(row: unknown): void; launchJob(row: unknown, job: JobRow): void };
+    const launched: string[] = [];
+    t.mock.method(internals, "launchJob", (_row: unknown, job: JobRow) => launched.push(job.id));
+    const patch = (fields: Record<string, unknown>) => db.applyCanvasProjectOperations("canvas", undefined,
+        [{ type: "update_h3_segment", nodeId: "cut", segmentId: "h3-unrelated", patch: fields }], { runtimeWrite: true });
+    patch({ prompt: "", promptCustom: true });
+    assert.match(reason("take") || "", /提示词为空.*撰写/);
+    internals.dispatch(row);
+    assert.deepEqual(launched, []);
+    patch({ prompt: "subject_definitions:\nActor", promptCustom: true });
+    assert.match(reason("take") || "", /尚未写完整/);
+    patch({ prompt: "Current manually saved shot", referenceBindings: [{ id: "no-media" }] });
+    assert.match(reason("take") || "", /修正本段参考图/);
+    internals.dispatch(row);
+    assert.deepEqual(launched, []);
+    patch({ referenceBindings: [] });
+    assert.match(reason("take") || "", /等待调度提交/);
+    internals.dispatch(row);
+    internals.dispatch(row);
+    assert.deepEqual(launched, ["take"]);
+    assert.deepEqual(store.job("old-write"), history);
+    assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get()?.n, 0);
+});
+
+test("restart closes abandoned direct-write display rows by the saved target, once, without touching real writers, receipts or history", async t => {
+    const { db, store, pipeline, enqueue, reason } = fixture(t);
+    const raw = db.db;
+    const clear = (physical: string, nodeId: string) => db.applyCanvasProjectOperations("canvas", undefined,
+        [{ type: "update_h3_segment", nodeId, segmentId: physical, patch: { prompt: "", promptCustom: true } }]);
+    clear("h3-dependent", "scene");
+    clear("h3-unrelated", "cut");
+    const seed = (id: string, segmentId: string, taskId?: string) => {
+        enqueue(id, "segment_prompt", 0, segmentId);
+        store.setJobRecovery(id, { directWrite: true, ...(taskId ? { recoveryTaskId: taskId } : {}),
+            // The missing target occupies the saved Clip's old ordinal.
+            canvasSegmentId: "h3-" + segmentId });
+        raw.prepare(`INSERT INTO episode_segment_prompt_states(episode_id,segment_id,prompt_status,task_id,updated_at)
+            VALUES (?,?,'queued',?,?) ON CONFLICT(episode_id,segment_id) DO UPDATE SET prompt_status='queued',task_id=excluded.task_id`)
+            .run(owner.id, segmentId, taskId ?? null, new Date().toISOString());
+    };
+    seed("saved", "source");
+    seed("empty", "dependent", "pruned-text-task");
+    seed("old-id", "deleted");
+    // Active task center ownership exists even if a legacy row lost its receipt.
+    const task = db.createTask("real-text", "canvas-text", { projectId: "canvas", segmentId: "unrelated" }, {});
+    const writing = store.listJobs("drama").find(j => j.task_id === task.id)!;
+    raw.prepare("UPDATE drama_pipeline_jobs SET task_id=NULL WHERE id=?").run(writing.id);
+    enqueue("waiting", "segment_video", 99, "unrelated");
+    assert.equal(reason("waiting"), "等待本段视频提示词完成");
+    const receipt = db.getTask(task.id);
+    const beforeActive = store.job(writing.id);
+    const service = new EpisodeProductionService(db);
+    const reader = studioSegmentQueueReader(service);
+    const recovered = new DramaPipeline({ token: "fixture", store, segmentQueueReader: reader,
+        readRecoveryTask: async id => db.getTask(id) ?? null });
+    t.after(() => recovered.stop());
+    const internals = recovered as any;
+    // Only non-direct orphans need the formal source over HTTP. These are the
+    // same in-memory synthetic IDs as the stored test draft; prohibit any POST.
+    internals.request = async (method: string, path: string) => {
+        assert.equal(method, "GET");
+        if (path.endsWith("/episodes")) return { episodes: [{ id: owner.id }] };
+        if (path.includes("/production")) return { production: service.getForRead(owner.id) };
+        assert.fail("unexpected request: " + path);
+    };
+    await internals.reconcileRunningJobs("drama");
+    assert.equal(store.job("saved")?.status, "succeeded");
+    for (const id of ["empty", "old-id"]) {
+        assert.equal(store.job(id)?.status, "failed");
+        assert.match(store.job(id)?.error || "", /DIRECT_WRITE_NOT_COMMITTED/);
+        assert.throws(() => pipeline.retryJobManually("drama", id), /当前 Clip 重新撰写/);
+    }
+    const byTarget = new Map(raw.prepare("SELECT segment_id,prompt_status FROM episode_segment_prompt_states WHERE episode_id=?").all(owner.id)
+        .map(row => [row.segment_id, row.prompt_status]));
+    assert.equal(byTarget.get("source"), "ready");
+    assert.equal(byTarget.get("dependent"), "failed");
+    assert.deepEqual(store.job(writing.id), beforeActive);
+    assert.deepEqual(db.getTask(task.id), receipt);
+    const history = store.listJobs("drama");
+    await internals.reconcileRunningJobs("drama");
+    assert.deepEqual(store.listJobs("drama"), history);
+    assert.equal(raw.prepare("SELECT count(*) AS n FROM tasks").get()?.n, 1);
 });

@@ -1,3 +1,4 @@
+import { summarizeBatchPreflight } from "../../canvas/generation-contract.js";
 import { modelCatalogReadSchema } from "../../runtime/model-catalog.js";
 import { validateH3Edit } from "../../canvas/edit-validation.js";
 import { H3_PARAM_KEYS } from "./runtime-params.js";
@@ -197,9 +198,9 @@ const TOOLS: PluginMcpToolWire[] = [
         },
     },
     {
-        id: 'h3_preview_run', version: '1.1.0', name: 'H3 执行预检', annotations: { readOnlyHint: true },
-        description: '默认只返回 ready/blocked 目标、阻断项计数和 planHash；需要模型参数、参考映射与尺寸详情时传 view=full，按 clip 分页并用 cursor 续读。正式运行传同一 planHash 到 expectedPlanHash；预检过期时刷新后沿用原 idempotencyKey 提交。',
-        inputJsonSchema: { type: 'object', properties: { projectId: { type: 'string' }, nodeId: { type: 'string' }, nodeIds: { type: 'array', items: { type: 'string' } }, segmentId: { type: 'string' }, endSegmentId: { type: 'string' }, runFromCurrent: { type: 'boolean' }, skipCompleted: { type: 'boolean' }, forceRegenerate: { type: 'boolean' }, params: { type: 'object' }, view: { type: 'string', enum: ['summary', 'full'] }, pageSize: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, cursor: { type: 'string' } }, required: ['projectId'] },
+        id: 'h3_preview_run', version: '1.2.0', name: 'H3 执行预检', annotations: { readOnlyHint: true },
+        description: '默认返回批次状态（ready 全通过、partial 部分通过、blocked 全阻断、empty 无待执行目标）及数量；ready=true 仅表示全通过。view=full/diagnostics/reused 分别按页返回 Clip 详情/阻断原因/复用目标。部分通过时，选定可执行段后用新范围预检；提交传同一范围的 expectedPlanHash。',
+        inputJsonSchema: { type: 'object', properties: { projectId: { type: 'string' }, nodeId: { type: 'string' }, nodeIds: { type: 'array', items: { type: 'string' } }, segmentId: { type: 'string' }, segmentIds: { type: 'array', maxItems: 200, items: { type: 'string', minLength: 1 } }, endSegmentId: { type: 'string' }, runFromCurrent: { type: 'boolean' }, skipCompleted: { type: 'boolean' }, forceRegenerate: { type: 'boolean' }, params: { type: 'object' }, view: { type: 'string', enum: ['summary', 'full', 'diagnostics', 'reused'] }, pageSize: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, cursor: { type: 'string' } }, required: ['projectId'] },
     },
     {
         id: "h3_get_defaults", annotations: { readOnlyHint: true },
@@ -952,13 +953,23 @@ export const pluginMcp: PluginMcpModule = {
                 const preview = await context.backend.previewH3Generation({ ...runInput, mode: 'video', operation: 'h3-run' } as import('../../canvas/generation-contract.js').CanvasGenerationCommand);
                 const clips = Array.isArray(preview.clips) ? preview.clips : [];
                 const diagnostics = Array.isArray(preview.blockedTargets) ? preview.blockedTargets : Array.isArray(preview.diagnostics) ? preview.diagnostics : [];
-                const counts = Object.fromEntries([...new Set(diagnostics.map(item => String((item as Record<string, unknown>).code || 'UNKNOWN')))].map(code => [code, diagnostics.filter(item => String((item as Record<string, unknown>).code || 'UNKNOWN') === code).length]));
-                const selection = JSON.stringify({ projectId: runInput.projectId, nodeId: runInput.nodeId, nodeIds: runInput.nodeIds, segmentId: runInput.segmentId, endSegmentId: runInput.endSegmentId, runFromCurrent: runInput.runFromCurrent, skipCompleted: runInput.skipCompleted, forceRegenerate: runInput.forceRegenerate, params: runInput.params, revision: preview.revision, planHash: preview.planHash, pageSize });
-                if (view !== 'full') return {
-                    ready: preview.ready, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash,
-                    targetCount: clips.length, readyTargets: preview.readyTargets, blockedTargetCount: diagnostics.length,
-                    diagnosticCounts: counts, blockedTargets: diagnostics,
+                const diagnosticCounts = Object.fromEntries(new Map(diagnostics.map(({ code }) => [code, 0])));
+                for (const { code } of diagnostics) diagnosticCounts[code]++;
+                const scope = { ...runInput, revision: preview.revision, planHash: preview.planHash, pageSize, view };
+                const selection = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+                const reusedTargetCount = preview.reusedTargets?.length ?? 0;
+                const targetKey = ({ nodeId, segmentId }: { nodeId: string; segmentId: string }) => JSON.stringify([nodeId, segmentId]);
+                const blockedKeys = new Set(diagnostics.map(targetKey));
+                // Older Backend versions used any-pass `ready`; never forward it as all-pass.
+                const readyKeys = new Set((preview.readyTargets ?? []).map(targetKey).filter(key => !blockedKeys.has(key)));
+                const batch = preview.batch ?? summarizeBatchPreflight(readyKeys.size, blockedKeys.size);
+                const totals = { ready: batch.status === 'ready', batch, targetCount: batch.targetCount,
+                    readyTargetCount: batch.readyCount, blockedTargetCount: batch.blockedCount,
+                    reusedTargetCount, diagnosticCount: diagnostics.length, diagnosticCounts };
+                if (view === 'summary') return { ...totals, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash,
                     nextRead: clips.length ? { tool: 'h3_preview_run', input: { ...runInput, view: 'full', pageSize } } : undefined,
+                    diagnosticsRead: diagnostics.length ? { tool: 'h3_preview_run', input: { ...runInput, view: 'diagnostics', pageSize } } : undefined,
+                    reusedRead: reusedTargetCount ? { tool: 'h3_preview_run', input: { ...runInput, view: 'reused', pageSize } } : undefined,
                 };
                 let offset = 0;
                 if (cursor) {
@@ -968,10 +979,13 @@ export const pluginMcp: PluginMcpModule = {
                     offset = Number(decoded.offset);
                     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('INVALID_CURSOR');
                 }
-                const page = clips.slice(offset, offset + pageSize), nextOffset = offset + page.length;
-                const nextCursor = nextOffset < clips.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
-                const { clips: _clips, diagnostics: _diagnostics, blockedTargets: _blockedTargets, ...summary } = preview;
-                return { ...summary, targetCount: clips.length, blockedTargets: diagnostics, clips: page, clipOffset: offset, pageSize, nextCursor };
+                const rows = view === 'diagnostics' ? diagnostics : view === 'reused' ? preview.reusedTargets ?? [] : clips;
+                const page = rows.slice(offset, offset + pageSize), nextOffset = offset + page.length;
+                const nextCursor = nextOffset < rows.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
+                return { ...totals, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash, view, offset, pageSize, nextCursor,
+                    ...(view === 'diagnostics' ? { blockedTargets: page } : view === 'reused' ? { reusedTargets: page } : {
+                        clipOffset: offset, clips: (page as typeof clips).map(row => ({ ...row, status: readyKeys.has(targetKey(row)) ? 'ready' : 'blocked' })),
+                    }) };
             },
             h3_get_defaults: async () => context.backend.getH3Defaults(),
             h3_set_defaults: async (input) => {

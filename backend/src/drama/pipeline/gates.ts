@@ -1,5 +1,6 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
 import { STAGE_REQUIRES } from "./stages.js";
+import type { PromptInputs } from "./prompt-input.js";
 import type { SegmentVideoDependencies, SegmentVideoDependency } from "./video-dependencies.js";
 
 /** approve 哨兵：样片（第1集）已批准，放行 sample 模式其余集（对齐影策 production.SampleApproved）。 */
@@ -51,11 +52,8 @@ export function needsReview(
 type JobData = Record<string, unknown>;
 type Progress = {
     stages: Set<string>;
-    prompts: Set<number>;
-    promptsById: Set<string>;
-    unidentifiedPrompts: Set<number>;
+    scheduledWriters: Set<string>;
     videoJobsById: Map<string, JobRow>;
-    videos: Set<number>;
     pendingVideos: number;
     pendingImages: JobRow[];
     lateAssets: string[];
@@ -88,33 +86,31 @@ export class QueueIndex {
 
     private readonly depsByEpisode = new Map<string, SegmentVideoDependencies>();
 
+    private readonly promptInputs = new Map<string, PromptInputs | undefined>();
+
     constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData,
-        private readonly readVideoDependencies?: (episodeId: string) => SegmentVideoDependencies) {
+        private readonly readVideoDependencies?: (episodeId: string) => SegmentVideoDependencies,
+        private readonly readPromptInputs?: (episodeId: string) => PromptInputs) {
         for (const job of jobs) {
             const payload = readPayload(job);
             this.payloads.set(job.id, payload);
             // Drama-level bible/plan jobs use the same empty bucket for a SQL NULL.
             const id = String(job.episode_id || "");
             const state: Progress = this.episodes.get(id) ?? {
-                stages: new Set<string>(), prompts: new Set<number>(), videos: new Set<number>(),
-                promptsById: new Set<string>(), unidentifiedPrompts: new Set<number>(), videoJobsById: new Map<string, JobRow>(),
+                stages: new Set<string>(),
+                scheduledWriters: new Set<string>(), videoJobsById: new Map<string, JobRow>(),
                 pendingVideos: 0, pendingImages: [], lateAssets: [],
             };
             this.episodes.set(id, state);
             const segmentId = String(payload.segmentId || "");
+            if (job.stage === "segment_prompt" && segmentId && !payload.directWrite
+                && (job.status === "queued" || job.status === "running")) state.scheduledWriters.add(segmentId);
             if (job.stage === "segment_video" && segmentId) {
                 const prior = state.videoJobsById.get(segmentId);
                 if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
             }
             if (job.status === "succeeded" && !(job.stage === "segment_video" && segmentId)) {
                 state.stages.add(job.stage);
-                const segment = Number(payload.segmentIndex ?? -1);
-                if (job.stage === "segment_prompt" && id && Number.isFinite(segment)) {
-                    state.prompts.add(segment);
-                    if (segmentId) state.promptsById.add(segmentId);
-                    else state.unidentifiedPrompts.add(segment);
-                }
-                if (job.stage === "segment_video") state.videos.add(segment);
             } else if (job.stage === "segment_video" && !segmentId && job.status !== "canceled") {
                 state.pendingVideos++;
             }
@@ -128,7 +124,6 @@ export class QueueIndex {
             for (const current of state.videoJobsById.values()) {
                 if (current.status === "succeeded") {
                     state.stages.add(current.stage);
-                    state.videos.add(Number(this.payload(current).segmentIndex ?? -1));
                 } else if (current.status !== "canceled") {
                     state.pendingVideos++;
                 }
@@ -151,6 +146,9 @@ export class QueueIndex {
 
     missingStage(job: JobRow) {
         const state = this.progress(episodeOf(job, this.payload(job)));
+        // An episode-level fanout receipt says nothing about this Clip. Its
+        // current formal inputs below are the prerequisite for an identified run.
+        if (job.stage === "segment_video") return;
         return (STAGE_REQUIRES[job.stage] || []).find(name => !state?.stages.has(name));
     }
 
@@ -187,31 +185,29 @@ export class QueueIndex {
         const missingStage = this.missingStage(waiting);
         if (missingStage) return missingStage === failed.stage;
         if (waiting.stage !== "segment_video") return false;
-        const payload = this.payload(waiting);
-        const failedPayload = this.payload(failed);
-        const id = String(payload.segmentId || "");
-        const failedId = String(failedPayload.segmentId || "");
-        const index = Number(payload.segmentIndex ?? -1);
-        const state = this.progress(episodeOf(waiting, payload));
-        const promptsReady = this.videoPromptReady(state, id, index);
-        if (failed.stage === "segment_prompt") {
-            return !promptsReady
-                && (id ? id === failedId : !failedId && index >= 0 && index === Number(failedPayload.segmentIndex));
-        }
-        if (failed.stage !== "segment_video" || !promptsReady) return false;
-        if (!id || !this.readVideoDependencies) {
-            // A known stable target without a graph must not fall back to index guessing.
-            return !id && !failedId && index > 0 && Number(failedPayload.segmentIndex) === index - 1
-                && !state?.videos.has(index - 1);
-        }
+        // A current Clip may need a physical predecessor, never a previous
+        // ordinal or a historical (possibly paid) writing task.
+        if (failed.stage !== "segment_video") return false;
         let blocker: JobRow | undefined;
         this.videoDependency(waiting, row => { blocker = row; });
         return blocker?.id === failed.id;
     }
 
-    private videoPromptReady(state: Progress | undefined, segmentId: string, index: number) {
-        return segmentId ? state?.promptsById.has(segmentId) || state?.unidentifiedPrompts.has(index)
-            : state?.prompts.has(index);
+    private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): string | undefined {
+        if (!id) return "该历史作业没有制作段身份，请在当前 Clip 重新发起生成";
+        if (!this.promptInputs.has(episodeId)) {
+            let inputs: PromptInputs | undefined;
+            try { inputs = this.readPromptInputs?.(episodeId); } catch { /* unavailable is not empty */ }
+            this.promptInputs.set(episodeId, inputs);
+        }
+        const inputs = this.promptInputs.get(episodeId);
+        if (!inputs) return "无法核对本段当前制作稿与画布，请刷新后重试";
+        const input = inputs.get(id);
+        if (!input?.clipId) return "本段缺少唯一的正式画布 Clip，请同步本集分镜后重试";
+        if (input.issue?.code === "SEGMENT_PROMPT_EMPTY" && (input.activeWriter || state?.scheduledWriters.has(id))) {
+            return "等待本段视频提示词完成";
+        }
+        return input.issue?.message;
     }
 
     private videoDependencies(episodeId: string): SegmentVideoDependencies {
@@ -229,15 +225,12 @@ export class QueueIndex {
         const payload = this.payload(job);
         const episodeId = episodeOf(job, payload);
         const state = this.progress(episodeId);
-        const index = Number(payload.segmentIndex ?? -1);
         const segmentId = String(payload.segmentId || "");
-        if (!this.videoPromptReady(state, segmentId, index)) return "等待本段视频提示词完成";
-        // Recovery for old rows without a stable target identity retains
-        // the old conservative ordering; never guess the physical edge.
-        if (!segmentId || !this.readVideoDependencies) {
-            if (index > 0 && !state?.videos.has(index - 1)) return `等待上一段（第 ${index} 段）视频完成（续接关系待核对）`;
-            return;
+        if (job.episode_id && payload.episodeId && job.episode_id !== payload.episodeId) {
+            return "作业分集与当前制作段不匹配，请在当前 Clip 重新发起生成";
         }
+        const blocked = this.videoPromptBlock(episodeId, state, segmentId);
+        if (blocked) return blocked;
         const dependencies = this.videoDependencies(episodeId);
         const dependency = dependencies.get(segmentId);
         if (dependency === undefined) return "等待本段同步到唯一的画布 Clip";

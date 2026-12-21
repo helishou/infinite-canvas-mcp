@@ -1,11 +1,12 @@
 import { isOwnedH3ExecutionNode, type SegmentExecutionOwner } from "@basketikun/canvas-agent/drama/segment-execution-targets";
-import { recordOf, type H3Segment } from "./h3-run-input.js";
+import { mediaStorageKey, recordOf, type H3Segment } from "./h3-run-input.js";
 
 export type H3FormalBoundary = { from: string; to: string; tailFrame: boolean; videoContinuation: boolean };
 type ClipLocation = { nodeId: string; segmentId: string };
 export type H3BoundaryIndex = Record<string, {
     source?: ClipLocation;
     sourceClipNumber?: number;
+    sourceTargetId?: string;
     tailFrame: boolean;
     videoContinuation: boolean;
 }>;
@@ -29,7 +30,7 @@ export function indexH3Boundaries(project: Record<string, unknown>, edges: reado
         const sources = locations.get(edge.from);
         for (const destination of locations.get(edge.to) ?? []) {
             index[h3BoundaryKey(destination.nodeId, destination.segmentId)] = {
-                sourceClipNumber: offset + 1,
+                sourceClipNumber: offset + 1, sourceTargetId: edge.from,
                 source: sources?.length === 1 ? sources[0] : undefined,
                 tailFrame: edge.tailFrame,
                 videoContinuation: edge.videoContinuation,
@@ -46,13 +47,34 @@ function records(value: unknown) {
 /** Previous frozen runs and unowned H3 clips retain their physical-neighbor contract. */
 export function h3PreviousClip(project: Record<string, unknown>, nodeId: string, segmentId: string, local?: H3Segment) {
     const edge = (project.h3BoundaryIndex as H3BoundaryIndex | undefined)?.[h3BoundaryKey(nodeId, segmentId)];
-    if (!edge) return { nodeId, sourceClipNumber: undefined, previous: local, formal: false as const };
+    if (!edge) return { nodeId, sourceClipNumber: undefined, previous: withSourceUrl(local), sourceTargetId: undefined, formal: false as const };
     const source = edge.source;
     const sourceNode = source && records(project.nodes).find(node => node.id === source.nodeId);
     const clip = source && records(recordOf(sourceNode?.metadata).segments).find(item => item.id === source.segmentId);
     // Keep an enabled but unresolved dependency visible. Falling back to an unrelated
     // neighbor or treating it as disabled makes the UI lie and can feed the wrong take.
     const fallback = edge.tailFrame || edge.videoContinuation ? {} : undefined;
-    return { nodeId: source?.nodeId ?? nodeId, formal: true as const, sourceClipNumber: edge.sourceClipNumber,
-        previous: (clip || fallback) ? { ...clip, tailFrameContinuation: edge.tailFrame, videoContinuation: edge.videoContinuation } as H3Segment : undefined };
+    return { nodeId: source?.nodeId ?? nodeId, formal: true as const, sourceClipNumber: edge.sourceClipNumber, sourceTargetId: edge.sourceTargetId,
+        previous: (clip || fallback) ? { ...withSourceUrl(clip), tailFrameContinuation: edge.tailFrame, videoContinuation: edge.videoContinuation } as H3Segment : undefined };
+}
+
+/** The archive key is sufficient even when the presentation URL was not materialized. */
+function withSourceUrl(clip?: H3Segment): H3Segment | undefined {
+    return clip && !clip.result && clip.resultStorageKey ? { ...clip, result: `/media/${encodeURIComponent(clip.resultStorageKey)}` } : clip;
+}
+
+export function h3TailSourceTask(previous: H3Segment) {
+    return previous.tailFrameContinuation === true && previous.parentTaskId && ["queued", "loading"].includes(String(previous.status))
+        ? String(previous.parentTaskId) : undefined;
+}
+
+/** Explain one external dependency without searching history or using another Clip's take. */
+export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
+    if (!previous.id) return "未找到唯一的前置 Clip 绑定";
+    if (previous.firstPassReady === true || previous.status === "awaiting_confirmation") return "上一段只有待确认的一采结果";
+    if (previous.inputOutdated === true) return "上一段的选中成片已过期";
+    if (["queued", "loading", "running", "error", "failed", "cancelled"].includes(String(previous.status))) return "上一段本轮尚未成功收片";
+    const key = previous.resultStorageKey || mediaStorageKey(String(previous.result || ""));
+    if (key && !archiveExists(key)) return "上一段的选中视频归档不存在";
+    if (!previous.result && !key) return "上一段尚无选中成片";
 }

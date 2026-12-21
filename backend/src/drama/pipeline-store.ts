@@ -331,6 +331,17 @@ export class PipelineStore {
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */
     appendAttemptRecord(id: string, entry: Record<string, unknown>): void { this.appendAttempt(id, entry); }
 
+    /** The queued row and its matching display state settle together. A later
+     * attempt or terminal editor state owns its own revision and is untouched. */
+    settlePendingDirectPrompt(job: JobRow, taskId: string, error: string | null): boolean {
+        if (!this.db.prepare("SELECT 1 FROM drama_episodes WHERE id=? AND drama_id=?").get(job.episode_id, job.drama_id)) return false;
+        const id = String(this.jobPayload(job).segmentId || "");
+        this.db.prepare(`UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=?, updated_at=?
+            WHERE episode_id=? AND segment_id=? AND COALESCE(task_id,'')=? AND prompt_status IN ('queued','running')`)
+            .run(error ? "failed" : "ready", error, new Date().toISOString(), job.episode_id, id, taskId);
+        return true;
+    }
+
     /** Update only the still-pending prompt owned by this exact canvas receipt. */
     settleDirectPromptFailure(job: JobRow, receipt: { id?: string; projectId?: string; segmentId?: string }, error: string): boolean {
         // Old receipts may have no location. They can close the queue row,
@@ -576,8 +587,7 @@ export class PipelineStore {
             WHERE COALESCE(p.status, 'draft')<>'running' AND (
                 (p.drama_id IS NOT NULL AND j.status='running' AND COALESCE(j.task_id,'')<>'')
                 OR (j.status IN ('queued','running') AND j.kind='segment_prompt' AND CASE WHEN json_valid(j.payload_json) THEN
-                    json_extract(j.payload_json, '$.directWrite')=1 AND
-                    (COALESCE(j.task_id,'')<>'' OR COALESCE(json_extract(j.payload_json, '$.recoveryTaskId'),'')<>'')
+                    json_extract(j.payload_json, '$.directWrite')=1
                     ELSE 0 END)
             )`)
             .all() as { drama_id: string }[];

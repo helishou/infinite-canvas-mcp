@@ -150,7 +150,7 @@ test("推进中唤醒不会释放租约，失去租约后旧实例不派发", as
     }
 });
 
-const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
+const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:01 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
 
 function promptRecoveryFixture(promptText: string) {
     const f = fixture();
@@ -205,6 +205,19 @@ test("付费结果回收：段提示词任务成功后必须用原文本补写�
         assert.ok(patch, "必须向画布写 update_h3_segment");
         assert.equal(patch.operations[0].patch.prompt, H3_PROMPT.trim(), "写回的必须是已付费文本");
         assert.ok((f.store.logs(DRAMA, 20) as Array<Record<string, any>>).some(row => String(row.message).includes("复用已完成文本任务结果补写画布")));
+    } finally { f.close(); }
+});
+
+test("recovery refuses an otherwise complete model result for a different cut without asking the model again", async () => {
+    const f = promptRecoveryFixture(H3_PROMPT.replace("00:00-00:01", "00:00-00:02"));
+    let calls = 0;
+    (f.pipeline as any).generateText = async () => { calls++; throw new Error("unexpected extra request"); };
+    try {
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        assert.equal(f.store.job("j-prompt")!.status, "failed");
+        assert.match(String(f.store.job("j-prompt")!.error), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+        assert.equal(calls, 0);
+        assert.deepEqual(f.ops, []);
     } finally { f.close(); }
 });
 

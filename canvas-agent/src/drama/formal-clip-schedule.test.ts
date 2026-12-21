@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formalClipScheduleIssue } from "./formal-clip-schedule.js";
+import { formalClipScheduleIssue, renderWriterClipSchedule } from "./formal-clip-schedule.js";
 
 const source = { fps_num: 24000, fps_den: 1001, segments: [{ id: "two", shot_ids: ["b", "a"] }, { id: "three", shot_ids: ["b", "a", "c"] }],
     shots: [{ id: "a", duration_frames: 72 }, { id: "b", duration_frames: 48 }, { id: "c", duration_frames: 24 }] };
@@ -37,4 +37,25 @@ test("free-form prose, non-header Shot references, action timings and quoted dia
     assert.equal(issue("two", two + '\n<d>[English] Cut at 1s.\n[Shot 9] is the label.</d>'), undefined);
     assert.equal(issue("two", "Shot 1: Hold.\nShot 2: Turn."), undefined);
     assert.ok(issue("two", "Shot 1: Hold.\nShot 3: Turn."));
+});
+
+test("writer fills only source-owned frame windows; quoted prose and unrelated sections survive byte for byte", () => {
+    const text = "retention_analysis:\n[Shot 9] reference only\ndetailed_description:\nStyle.\n[Shot 1] <d>[Chinese] 你好🌧\n[Shot 7] Cut at 9s.</d>\n[Shot 2] At 3s, she turns.\noverall_soundscape:\n[Shot 8] music.";
+    const rendered = renderWriterClipSchedule(source, "two", text);
+    assert.equal(rendered, text.replace("[Shot 1] <d>", "[Shot 1] 0–2.002s — <d>").replace("[Shot 2] At", "[Shot 2] 2.002–5.005s — At"));
+    assert.equal(renderWriterClipSchedule(source, "two", rendered), rendered, "recovery must not append times twice");
+    assert.equal(formalClipScheduleIssue(source, "two", rendered), undefined);
+    for (const bad of [
+        text.replace("[Shot 2]", "[Shot 3]"),
+        text.replace("[Shot 2] At", "[Shot 2] 2–4s At"),
+        text.replace("[Shot 2] At", "[Shot 2]: 1–5s At"),
+        text.replace("[Shot 2] At", "[Shot 2] from 1s to 5s At"),
+        text.replace("At 3s, she turns.", ""),
+        text.replace("At 3s, she turns", "At 3s, the camera cuts to a chair"),
+        "detailed_description:\nTwo unaddressed paragraphs.",
+    ]) assert.throws(() => renderWriterClipSchedule(source, "two", bad), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+    const single = { ...source, segments: [{ id: "one", shot_ids: ["b"] }] };
+    assert.equal(renderWriterClipSchedule(single, "one", "detailed_description:\nWait.\noverall_soundscape:\nRain."),
+        "detailed_description:\n[Shot 1] 0–2.002s — Wait.\noverall_soundscape:\nRain.");
+    assert.equal(formalClipScheduleIssue(source, "two", "Two unaddressed paragraphs."), undefined, "ordinary human freeform is not model writeback");
 });

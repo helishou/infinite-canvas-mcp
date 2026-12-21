@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { characterGroupBindings, formalPictureBindingBase, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, findCharacterGroupTwin, inferReferenceRole, isClipStoryboardFrame, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
@@ -527,8 +527,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 return [groupId, nextGroup];
             }));
             if (!changed) continue;
-            // 写入前按参考槽位归并：同一张图（referenceSlotKey 相同）只留一条，避免
-            // 「独立绑定 + 角色组造型行」各存一份，提交时占两个 Picture 槽位。
+            // Use the same group-twin identity as the editor/compiler; distinct roles can share media.
             const deduped = dedupeReferenceSlotRows(referenceBindings as Array<Record<string, any>>);
             if (deduped.length !== referenceBindings.length) changed = true;
             const nextSegment: Record<string, any> = { ...segment, referenceBindings: deduped, h3CharacterGroups };
@@ -545,54 +544,37 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
     }
     return operations;
 }
-/**
- * 按参考槽位归并绑定：`referenceSlotKey` 相同即同一张图，只留第一条（角色组身份优先，
- * 因为它带 groupId/outfitId，换装与音色要靠它）。
- * 保留者若缺展示字段（label/pictureBindingId/order），用被丢弃的那条补齐。
- */
+/** Refresh only redundant group snapshots, preserving the first position and each independent authored use. */
 export function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
-    const kept = new Map<string, Record<string, any>>();
-    const passthrough: Record<string, any>[] = [];
-    const formalByMedia = new Map<string, Map<string, string>>();
-    // 正式 owner 身份键：pictureBindingId 先经 formalPictureBindingBase 归一掉 :outfit:/:look:
-    // 等派生限定后缀，旧 entity 基础行与角色组造型派生行才算同一 owner/slot；非 picture id
-    // （历史自由串如 borrowed/lender-own）归一为 undefined，退回原值严格区分，不做猜测性合并。
-    const identityKey = (row: Record<string, any>): string => {
-        const raw = String(row.pictureBindingId || "");
-        const base = formalPictureBindingBase(raw) ?? raw;
-        return JSON.stringify([row.subjectId || "", base]);
-    };
+    const groups = rows.filter(row => row.groupId);
+    const emitted = new Map<Record<string, any>, number>();
+    const ordinary = new Set<string>();
+    const result: Array<Record<string, any>> = [];
     for (const row of rows) {
-        const media = referenceSlotKey(row);
-        if (!media || !row.pictureBindingId) continue;
-        const choices = formalByMedia.get(media) || new Map<string, string>();
-        choices.set(identityKey(row), String(row.subjectId || ""));
-        formalByMedia.set(media, choices);
+        const twin = row.groupId ? row : findCharacterGroupTwin(row, groups);
+        if (!twin) {
+            // Two legacy aliases of the same ordinary source/use may be retired on refresh.
+            // Never collapse distinct Shot anchors, fixed archives or explicit picture bindings.
+            const key = referencePolicyMediaKey(row);
+            if (key && row.assetId && row.sourceNodeId && !isClipStoryboardFrame(row) && !row.pictureBindingId && !row.mediaBinding) {
+                const alias = canonicalProduction([key, row.assetId, row.sourceNodeId, row.role, row.enabled !== false,
+                    row.resultSelectionPolicy, row.storyboardSubjectIds, row.tags, row.label, row.description]);
+                if (ordinary.has(alias)) continue;
+                ordinary.add(alias);
+            }
+            result.push(row);
+            continue;
+        }
+        const index = emitted.get(twin) ?? result.length;
+        const winner = result[index] ?? twin;
+        result[index] = (row === twin) ? winner : { ...winner,
+            ...(!winner.label && row.label ? { label: row.label } : {}),
+            ...(!winner.pictureBindingId && row.pictureBindingId ? { pictureBindingId: row.pictureBindingId } : {}),
+            ...(winner.order === undefined && row.order !== undefined ? { order: row.order } : {}),
+        };
+        emitted.set(twin, index);
     }
-    for (const row of rows) {
-        const media = referenceSlotKey(row);
-        if (!media) { passthrough.push(row); continue; }
-        // Multiple formal pictures can legitimately use one media file. Merge
-        // a legacy snapshot into a formal slot only if the owner is unambiguous.
-        const choices = formalByMedia.get(media);
-        const candidates = row.pictureBindingId || !choices ? [] : [...choices.entries()]
-            .filter(([, subjectId]) => !row.subjectId || !subjectId || row.subjectId === subjectId);
-        const identity = row.pictureBindingId ? identityKey(row)
-            : candidates.length === 1 ? candidates[0][0] : null;
-        const slot = JSON.stringify([media, identity]);
-        const prior = kept.get(slot);
-        if (!prior) { kept.set(slot, row); continue; }
-        // 角色组派生行优先；若新来的才带组身份，则用它替换并回填展示字段。
-        const preferNew = !prior.groupId && Boolean(row.groupId);
-        const winner = { ...(preferNew ? row : prior) };
-        const loser = preferNew ? prior : row;
-        if (!winner.label && loser.label) winner.label = loser.label;
-        if (!winner.pictureBindingId && loser.pictureBindingId) winner.pictureBindingId = loser.pictureBindingId;
-        if (winner.pictureBindingId && !winner.subjectId && loser.subjectId) winner.subjectId = loser.subjectId;
-        if (winner.order === undefined && loser.order !== undefined) winner.order = loser.order;
-        kept.set(slot, winner);
-    }
-    return [...passthrough, ...kept.values()];
+    return result;
 }
 
 function hasMissingPromptReferenceBindings(segment: Record<string, any>) {

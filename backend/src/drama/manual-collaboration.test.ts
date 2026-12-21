@@ -570,3 +570,22 @@ test('native production observer keeps identical Clip input reusable across new 
     const next = clips.cacheState({ projectId: 'canvas' }, { nodeId: 'h3', segmentId: 'clip', segmentIndex: 0 }, {}, new Map());
     assert.notEqual(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'explicit true is never equivalent to off');
 });
+
+test('production preflight distinguishes partial and blocked without running write-side preparation', async t => {
+    const f = fixture(t);
+    const bind = t.mock.method(f.service, 'autoBindClipReferences', () => { throw Error('preview attempted binding'); });
+    const push = t.mock.method(f.service, 'pushSharedAssetMetadata', () => { throw Error('preview attempted asset sync'); });
+    fs.unlinkSync(path.join(f.directory, 'reference.png'));
+    const request = { runId: 'run', idempotencyKey: 'run', expectedRevision: 0, targets: ['asset:A', 'segment:G'] };
+    const preview = await f.service.preflight('ep', { action: 'generate', request });
+    assert.deepEqual(preview.batch, { status: 'partial', readyCount: 1, blockedCount: 1, targetCount: 2 });
+    assert.equal(preview.valid, false);
+    assert.equal(preview.generationReady, false);
+    assert.deepEqual(preview.readyTargets, ['segment:G']);
+    assert.equal(preview.blockedTargets?.[0].targetId, 'asset:A');
+    const blocked = await f.service.preflight('ep', { action: 'generate', request: { ...request, targets: ['asset:A'] } });
+    assert.equal(blocked.batch?.status, 'blocked');
+    assert.equal(bind.mock.callCount(), 0);
+    assert.equal(push.mock.callCount(), 0);
+    assert.equal(f.stores.tasks.list().length, 0);
+});

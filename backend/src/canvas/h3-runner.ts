@@ -1,3 +1,4 @@
+import { h3PreviousClip } from "./h3-boundary-source.js";
 import { createHash } from "node:crypto";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject, RuntimeTask } from "../db.js";
@@ -653,6 +654,7 @@ export class CanvasH3Runner {
                     throw new Error("Clip 续跑前上一段活动成片已改变，请重新提交本次任务");
                 }
             }
+            const failedSources = new Map<string, { segmentId: string; message: string }>();
             const clipFailures: Array<{ nodeId: string; segmentId: string; message: string; code?: typeof MISSING_RUNNER_NODE }> = [];
             for (let planIndex = 0; planIndex < plans.length; planIndex++) {
                 // 每段之间让出事件循环：Clip 投影是整画布同步写入（实测单次 ops 约 430ms），
@@ -667,6 +669,22 @@ export class CanvasH3Runner {
                     const fingerprint = String(completed.fingerprint || segment.cacheFingerprint || "");
                     if (fingerprint) effectiveFingerprints.set(key, fingerprint);
                     continue;
+                }
+                // Never let one failed source abort an unrelated later Clip, or
+                // satisfy its dependents with the older selected take.
+                const frozenClip = this.planner.clips.read(input, plan);
+                const edge = h3PreviousClip(frozenClip.project, plan.nodeId, plan.segmentId, frozenClip.segments[plan.segmentIndex - 1]);
+                if (edge.previous?.id && (edge.previous.tailFrameContinuation || edge.previous.videoContinuation)) {
+                    const sourceKey = JSON.stringify([edge.nodeId, edge.previous.id]);
+                    const failure = failedSources.get(sourceKey);
+                    const mismatch = specificationMismatches.get(`${edge.nodeId}:${edge.previous.id}`);
+                    const source = failure || (mismatch && { segmentId: edge.previous.id, message: String(mismatch.error || "成片规格不符") });
+                    if (source) {
+                        const message = `接续链阻塞于 Clip「${source.segmentId}」：${source.message}`;
+                        clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+                        failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), source);
+                        continue;
+                    }
                 }
                 let confirmation = confirmationOf(task);
                 const pending = confirmation.pending.find((item) => item.nodeId === plan.nodeId && item.segmentId === plan.segmentId);
@@ -719,7 +737,7 @@ export class CanvasH3Runner {
                         status: "loading", parentTaskId: task.id, runtimeTaskId: task.id,
                         progress: 0, errorDetails: "",
                     });
-                    child = await this.children.start(task, plan, override, childId, completedByKey, this.planner.clips.read(input, plan));
+                    child = await this.children.start(task, plan, override, childId, completedByKey, frozenClip);
                 } else if (["queued", "running"].includes(child.status)) {
                     const decision = submissionDecision(child, this.stores.tasks.events(child.id));
                     if (decision === "fail") child = this.stores.tasks.update(child.id, { status: "failed", error: "子任务既无远端提交回执，也无可安全重放的排队意图，拒绝重复提交" });
@@ -774,13 +792,16 @@ export class CanvasH3Runner {
                 if (child.status !== "succeeded" || !output) {
                     const message = String(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
                     const correction = child.status === "failed" && child.kind === "canvas-video" && child.result?.engineFailureCode === MISSING_RUNNER_NODE;
+                    failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), { segmentId: plan.segmentId, message });
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message, ...(correction ? { code: MISSING_RUNNER_NODE } : {}) });
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: correction ? "validation" : classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
                     continue;
                 }
                 const settled = await this.settleSuccessfulClip(task, plan, planIndex, plans.length, child, output, cache, completedOutput(), confirmation, secondPass);
                 if (!settled) {
-                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message: `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败` });
+                    const message = "终态回写失败";
+                    failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), { segmentId: plan.segmentId, message });
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
                     continue;
                 }
                 task = settled;
@@ -793,7 +814,7 @@ export class CanvasH3Runner {
             const result = recordOf(finished.result);
             // 一次任务覆盖多段时，单段失败不能让后面的段不再执行：失败逐段记录，跑完再统一收口。
             if (clipFailures.length) {
-                const failureSummary = clipFailures.map((item, index) => `Clip ${index + 1} ${item.message}`).join('；');
+                const failureSummary = clipFailures.map(item => `Clip「${item.segmentId}」：${item.message}`).join('；');
                 const completedCount = Math.max(0, plans.length - clipFailures.length - specificationMismatches.size);
                 const error = completedCount
                     ? `${failureSummary}；其余 ${completedCount} 个 Clip 已继续完成。`
@@ -1174,36 +1195,36 @@ export class CanvasH3Runner {
     }
 
     /** Do not let a separately started next Clip race its predecessor's canvas writeback. */
-    private async waitForTailFrameSource(parentId: string, projectId: string, nodeId: string, snapshot: H3Segment, frozen = false) {
+    private async waitForTailFrameSource(parentId: string, projectId: string, nodeId: string, snapshot: H3Segment) {
         const segmentId = String(snapshot.id || "");
         const plan = { nodeId, segmentId, segmentIndex: 0 };
-        let current = this.segmentFor(projectId, plan);
-        const sourceParentId = String((frozen ? snapshot : current).parentTaskId || "");
-        if (frozen && (!sourceParentId || current.parentTaskId !== sourceParentId)) throw new Error("上一段所选任务已变化，请重新预检，避免错用其他版本的尾帧");
-        if (sourceParentId && sourceParentId !== parentId && ["queued", "loading"].includes(String(current.status || ""))) {
-            while (true) {
-                this.assertActive(parentId);
-                const sourceTask = this.stores.tasks.get(sourceParentId);
-                if (!sourceTask) throw new Error(`Clip ${segmentId} 的上一段任务状态丢失，无法确认最新尾帧`);
-                if (["succeeded", "failed", "cancelled", "awaiting_confirmation"].includes(sourceTask.status)) {
-                    if (sourceTask.status !== "succeeded" && sourceTask.status !== "awaiting_confirmation") {
-                        throw new Error(`Clip ${segmentId} 的上一段尚未成功收片，无法截取最新尾帧`);
-                    }
-                    break;
+        const sourceParentId = String(snapshot.parentTaskId || "");
+        if (!sourceParentId || sourceParentId === parentId) throw new Error("尾帧依赖未绑定独立的前置任务，请重新预检");
+        while (true) {
+            this.assertActive(parentId);
+            const current = this.segmentFor(projectId, plan);
+            const sourceTask = this.stores.tasks.get(sourceParentId);
+            if (sourceTask?.kind !== "canvas-h3-run" || sourceTask.input.projectId !== projectId) throw new Error("上一段固定任务不存在或不属于当前画布");
+            if (current.parentTaskId && current.parentTaskId !== sourceParentId) throw new Error("上一段所选任务已变化，请重新预检，避免错用其他版本的尾帧");
+            if (!current.parentTaskId && current.status === "success" && current.resultStorageKey && !current.inputOutdated && !current.firstPassReady) {
+                // Successful writeback clears parentTaskId. Prove the released binding
+                // against this exact Clip receipt AND the currently selected take.
+                const selected = selectedH3Take(current);
+                const receipt = this.stores.tasks.events(sourceParentId).findLast(event =>
+                    (event.type === "clip_completed" || event.type === "clip_reused") && event.payload.nodeId === nodeId && event.payload.segmentId === segmentId);
+                if (receipt && recordOf(receipt.payload.output).storageKey === current.resultStorageKey &&
+                    (receipt.type === "clip_completed"
+                        ? !!selected?.taskId && receipt.payload.childTaskId === selected.taskId
+                        : !!current.generationLogId && current.generationLogId === snapshot.generationLogId && current.resultStorageKey === snapshot.resultStorageKey &&
+                            !!current.cacheFingerprint && current.cacheFingerprint === receipt.payload.fingerprint)) {
+                    return { ...snapshot, result: current.result || `/media/${encodeURIComponent(current.resultStorageKey)}`,
+                        resultStorageKey: current.resultStorageKey, tailFrameAnchor: current.tailFrameAnchor };
                 }
-                await new Promise((resolve) => setTimeout(resolve, 250));
+                if (receipt) throw new Error("上一段当前选片不属于固定任务，请重新预检");
             }
-            current = this.segmentFor(projectId, plan);
+            if (!["queued", "running"].includes(sourceTask.status)) throw new Error("上一段固定任务没有可用的已归档成片，请重新预检");
+            await new Promise(resolve => setTimeout(resolve, 250));
         }
-        if (frozen && (current.parentTaskId !== sourceParentId || ["queued", "loading"].includes(String(current.status || ""))
-            || !current.resultStorageKey || current.firstPassReady === true)) {
-            throw new Error("上一段固定任务没有可用的已归档成片，请重新预检");
-        }
-        return {
-            ...snapshot,
-            result: String(current.result || ""),
-            resultStorageKey: String(current.resultStorageKey || ""),
-        };
     }
 
     private async captureTailFrame(videoPath: string, name: string) {

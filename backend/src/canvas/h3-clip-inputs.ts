@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { h3PreviousClip } from "./h3-boundary-source.js";
+import { h3PreviousClip, h3TailSourceTask } from "./h3-boundary-source.js";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
@@ -69,6 +69,14 @@ export class H3ClipInputs {
         return Boolean(media?.filePath && existsSync(media.filePath));
     }
 
+    canWaitForTail(projectId: string, nodeId: string, previous: H3Segment) {
+        const parentId = h3TailSourceTask(previous);
+        const task = parentId ? this.stores.tasks?.get(parentId) : undefined;
+        if (task?.kind !== "canvas-h3-run" || task.input.projectId !== projectId || !["queued", "running"].includes(task.status)) return false;
+        const plans = (task.input as H3RunInput).runPlan?.plans ?? task.result?.plans;
+        return Array.isArray(plans) && plans.some(row => row?.nodeId === nodeId && row.segmentId === previous.id);
+    }
+
     cacheState(
         input: H3RunInput,
         plan: H3Plan,
@@ -87,6 +95,7 @@ export class H3ClipInputs {
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const { previous, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
         let previousFingerprint = previous ? fingerprints.get(`${sourceNodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
+        let unresolvedSource = false;
         if (previous?.tailFrameContinuation === true || previous?.videoContinuation === true) {
             // The previous clip's prompt/settings fingerprint can stay the same
             // when a fresh random generation replaces its video. Continuation
@@ -94,13 +103,13 @@ export class H3ClipInputs {
             // in the cache key (prefer this run's completed output over the
             // frozen canvas snapshot).
             const completed = completedByKey.get(`${sourceNodeId}:${String(previous.id || "")}`);
-            const selectedSource = formal && input.runPlan?.plans.some(candidate => candidate.nodeId === sourceNodeId && candidate.segmentId === previous.id);
-            const activeSource = formal && previous.parentTaskId && ["queued", "loading"].includes(String(previous.status));
-            const completedOutput = formal && completed?.specification ? {} : recordOf(completed?.output);
+            const selectedSource = input.runPlan?.plans.some(candidate => candidate.nodeId === sourceNodeId && candidate.segmentId === previous.id);
+            const activeSource = h3TailSourceTask(previous);
+            const completedOutput = completed?.specification ? {} : recordOf(completed?.output);
             // Do not reuse a dependent using a previous take while the selected
             // predecessor is still unresolved or produced a specification mismatch.
-            const unanswered = (selectedSource || activeSource) && !completedOutput.url;
-            const previousMediaIdentity = unanswered ? "unresolved-source-take" : String(completedOutput.storageKey || completedOutput.url || previous.resultStorageKey || previous.result || "");
+            unresolvedSource = Boolean((selectedSource || activeSource) && !completedOutput.url);
+            const previousMediaIdentity = unresolvedSource ? "unresolved-source-take" : String(completedOutput.storageKey || completedOutput.url || previous.resultStorageKey || previous.result || "");
             previousFingerprint = stableH3Fingerprint({ fingerprint: previousFingerprint,
                 ...(formal ? { from: [sourceNodeId, previous.id] } : {}),
                 ...(previous.tailFrameContinuation === true ? { tailFrameMedia: previousMediaIdentity } : { continuationVideo: previousMediaIdentity }) });
@@ -160,7 +169,7 @@ export class H3ClipInputs {
                 unprovenArchiveMismatch = true;
             }
         }
-        const output = !confirming && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
+        const output = !confirming && !unresolvedSource && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
             url: String(segment.result),
             ...(segment.resultStorageKey ? { storageKey: String(segment.resultStorageKey) } : {}),
             mimeType: "video/mp4",

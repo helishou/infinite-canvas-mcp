@@ -126,15 +126,7 @@ export function inferReferenceMediaType(value: { mediaType?: unknown; type?: unk
     return "image";
 }
 
-/**
- * 参考槽位身份：只按「媒体身份」认图，不看绑定 id、不看是否来自角色组、不看角色。
- *
- * 同一张图可以有两条绑定来源：制作稿投影的独立绑定（id 形如 `binding-xxxxx`）与
- * 角色组造型派生的绑定（id 形如 `outfit-binding-xxxxx`）。两者 id 天然不同，
- * 只按 id 判重会让同一张图占两个 Picture 槽位（实测段卡 2 张、实际提交 4 张）。
- *
- * 按用户 2026-12-08 的决定：同图多角色也只算一个槽位，因此键里不含 subjectId/role。
- */
+/** Physical media identity. Shared bytes alone do not identify an authored Picture slot. */
 export function referenceSlotKey(value: {
     mediaType?: unknown; type?: unknown; kind?: unknown;
     storageKey?: unknown; url?: unknown; mimeType?: unknown; name?: unknown;
@@ -187,6 +179,30 @@ export function sameFormalPictureBindingId(a: unknown, b: unknown): boolean {
     const baseA = formalPictureBindingBase(idA);
     const baseB = formalPictureBindingBase(idB);
     return Boolean(baseA && baseB && baseA === baseB);
+}
+
+/** Only an unambiguous group projection can absorb an independent legacy snapshot.
+ * Scene, prop, frame and explicit archive/selection bindings keep their own slots
+ * even when they use the exact same image as the actor's face or wardrobe. */
+export function findCharacterGroupTwin<T extends Record<string, unknown>>(row: Record<string, unknown>, groups: readonly T[]): T | undefined {
+    if (row.groupId || row.enabled === false || (row.usage && row.usage !== "reference") || row.mediaBinding) return;
+    const selection = recordOf(row.resultSelectionPolicy);
+    const media = referenceSlotKey(row);
+    if (!media) return;
+    const role = inferReferenceRole(row);
+    if (!["character_identity", "character_turnaround", "character_voice", "other"].includes(role)) return;
+    const candidates = groups.filter(candidate => {
+        if (!candidate.groupId || candidate.enabled === false || (candidate.usage && candidate.usage !== "reference")
+            || referenceSlotKey(candidate) !== media || (row.subjectId && row.subjectId !== candidate.subjectId)) return false;
+        // Do not replace a historical selection on the strength of a stale storageKey snapshot.
+        if (selection.mode === "selected_result" && selection.resultId !== candidate.storageKey
+            && selection.resultId !== `${candidate.sourceNodeId}:character-image:${candidate.storageKey}`) return false;
+        if (role === "other" && !row.pictureBindingId && !row.subjectId &&
+            !(row.sourceNodeId && row.sourceNodeId === candidate.sourceNodeId)) return false;
+        if (row.pictureBindingId && candidate.pictureBindingId && !sameFormalPictureBindingId(row.pictureBindingId, candidate.pictureBindingId)) return false;
+        return !row.retentionLevel || row.retentionLevel === candidate.retentionLevel;
+    });
+    return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 export function referenceCatalogOf(project: Record<string, unknown>): ProjectReferenceAsset[] {
@@ -296,26 +312,18 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
         const mediaType = binding.mediaType || inferReferenceMediaType(binding);
         if (!binding.groupId) {
             if (derivedIds.has(binding.id)) return [];
-            // 制作稿投影来的独立绑定天然没有 groupId，而同一张图往往正挂在角色组的造型里
-            // （referenceBindings 与 h3CharacterGroups 是两条互不知情的写入通道）。
-            // 判重统一走 referenceSlotKey：只按媒体身份认，不看绑定 id。
-            const slot = referenceSlotKey(binding);
-            if (slot) {
-                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot
-                    && (!item.pictureBindingId || !binding.pictureBindingId || sameFormalPictureBindingId(item.pictureBindingId, binding.pictureBindingId))
-                    && (!binding.pictureBindingId || !binding.subjectId || item.subjectId === binding.subjectId));
-                if (twin) {
-                    used.add(twin.id);
-                    orderAliases.set(binding.id, twin.id);
-                    // 身份归角色组，展示字段（label/Picture 编号、pictureBindingId）沿用制作稿给出的那份。
-                    const authored = binding as ReferenceBinding & { order?: number };
-                    return [{
-                        ...twin,
-                        ...(authored.label ? { label: authored.label } : {}),
-                        ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
-                        ...(authored.order !== undefined ? { order: authored.order } : {}),
-                    } as ReferenceBinding];
-                }
+            const twin = findCharacterGroupTwin(binding, derived);
+            if (twin) {
+                orderAliases.set(binding.id, twin.id);
+                if (used.has(twin.id)) return [];
+                used.add(twin.id);
+                const authored = binding as ReferenceBinding & { order?: number };
+                return [{
+                    ...twin,
+                    ...(authored.label ? { label: authored.label } : {}),
+                    ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                    ...(authored.order !== undefined ? { order: authored.order } : {}),
+                } as ReferenceBinding];
             }
             return [binding];
         }
@@ -467,7 +475,9 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     issues.push(...authored.issues);
     // Old free-form prompts retain the historical binding move. Structured,
     // witnessed identities instead take precedence over every numeric snapshot.
-    const orderedPrompt = !authored.recognized && !promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId)
+    // Formal editors already number the canonical manifest (including storyboard-first placement).
+    // Only legacy unbound nodes can contain free text authored against raw binding-array positions.
+    const orderedPrompt = !recordOf(segment.productionClipProjection).targetId && !authored.recognized && !promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId)
         && bindings.some((binding, index) => binding.id !== originalBindings[index]?.id)
         ? mapH3PromptOutsideDialogue(semanticPrompt, part => remapPictureTags(part, originalBindings.filter((binding) => binding.enabled), bindings.filter((binding) => binding.enabled),
             (binding) => binding.id, (binding) => (binding.mediaType || inferReferenceMediaType(binding)) === "image"))

@@ -167,6 +167,14 @@ try {
     await toggle(2);
     alreadyCompleted = true;
     await generate(1);
+    const forceDialog = page.getByRole("dialog").filter({ hasText: "本次没有排队生成" });
+    await forceDialog.waitFor();
+    assert.equal(submits.length, 3);
+    assert.deepEqual(submits.at(-1).targets, [targets[0]]);
+    assert.equal(submits.at(-1).command.skipCompleted, true);
+    await forceDialog.getByRole("button", { name: "不用了", exact: true }).click();
+    await forceDialog.waitFor({ state: "hidden" });
+
     const reusedReceipt = firstCard.locator('[data-studio-segment-dispatch="reused"]');
     await reusedReceipt.waitFor();
     assert.equal(await reusedReceipt.innerText(), "已复用成片");
@@ -175,14 +183,17 @@ try {
     await reuseExplanation.waitFor({ state: "visible" });
     await page.mouse.move(0, 0);
     await reuseExplanation.waitFor({ state: "hidden" });
-    const hardRetry = page.getByRole("button", { name: "强制重拍", exact: true });
-    await hardRetry.waitFor();
-    assert.equal(submits.length, 3);
+    assert.equal(submits.length, 3, "dismissing the dialog never submits a force request");
+    assert.equal(await checkbox(1).isChecked(), true, "keep the reused Clip selected after dismissal");
+
+    await generate(1);
+    await forceDialog.waitFor();
+    assert.equal(submits.length, 4, "reopening only checks for reuse again");
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
     assert.equal(submits.at(-1).command.skipCompleted, true);
-    await hardRetry.click();
+    await forceDialog.getByRole("button", { name: "强制重拍", exact: true }).click();
     await page.getByText(/已提交 1 段强制重拍/).first().waitFor();
-    assert.equal(submits.length, 4, "the immediate force action submits once after its own review");
+    assert.equal(submits.length, 5, "force submits once after explicit confirmation");
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
     assert.equal(submits.at(-1).command.forceRegenerate, true);
 
@@ -198,11 +209,11 @@ try {
     await resumePassed.waitFor();
     await report.getByText(/可能恢复本剧目已有的队列/).waitFor();
     assert.equal(resumes, 0, "mixed preflight is read-only even while production is paused");
-    assert.equal(submits.length, 4);
+    assert.equal(submits.length, 5);
     await resumePassed.click();
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
     assert.equal(resumes, 1);
-    assert.equal(submits.length, 5);
+    assert.equal(submits.length, 6);
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
 
     // An aggregate can confirm the number of plans but cannot confirm this Clip.
@@ -214,7 +225,7 @@ try {
     await unconfirmedReceipt.waitFor();
     assert.equal(await unconfirmedReceipt.innerText(), "入队未确认，请查队列");
     assert.equal(await checkbox(1).isChecked(), true, "the Clip stays selected without a matched receipt");
-    assert.equal(submits.length, 6, "an unknown result never replays the request");
+    assert.equal(submits.length, 7, "an unknown result never replays the request");
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
     assert.deepEqual(errors, []);
     console.log("PASS: exact partial approval, continuity, old scope, resolution change, deleted target, force replay, and pause consequences");

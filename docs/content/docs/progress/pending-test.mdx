@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- In a formal Clip, use the same archived still for a costume, scene and opening frame. Refresh shared assets, save the prompt, and compare the Studio preview with the submission preview: each use should keep its own Picture, and the face and costume should belong to the same Subject.
 
 - Remove a first frame cited only in the generated legend. Verify that remaining slots follow their bindings and that an explicit body citation still prevents removal.
 - Shorten an over-limit six-section H3 prompt in Studio and in the pipeline. If the shorter response omits a Picture citation from its section (including moving it into dialogue), keep the original draft. A shorter valid response is accepted; a bound image never cited in the draft does not prevent shortening.
@@ -978,6 +979,7 @@ description: Implemented changes that still need manual verification
 
 - Save the video delivery aspect ratio on the production page. For a new video, the first creative turn must ask for a missing ratio before story breakdown or prompt writing; an explicit brief or confirmed production setting must not be asked again. Choosing “Use canvas settings” persists `videoAspectRatio=null` with `videoAspectRatioConfirmed=true`. Asset-only work skips the question, and character-sheet/keyframe ratios stay independent. New episode H3 nodes load Backend defaults; syncing existing Clips preserves user parameters and prior results.
 - H3 settings show effective values and sources, with saved-default and explicit-override policies. `h3_preview_run` and existing preflight return effective parameters, reference maps, estimated first/second-pass sizes and a planHash. Revision or defaults changes must reject a stale expectedPlanHash.
+- Batch generation preflight marks `ready=true` only when every actionable Clip passes; a mixed batch returns `batch.status=partial`. Counts are per Clip, not per error. Use the summary’s diagnostic link and cursor to read every blocker; already-matching outputs are reported separately. Formal production preflight does not bind assets or modify the canvas.
 - Direct canvas submissions also check published aspect ratio, stable storyboard shot IDs/order/durations, complete director prompts and literal dialogue. Missing selected models or enabled LoRAs must not silently change settings or downgrade output.
 - Check frozen parameters against executable workflow inputs before submission, then measure archived video with ffprobe. Validate first and second passes separately. A specification mismatch keeps task/media history and the previous active result, and stops remaining submissions. Unavailable probing must not count as a pass.
 

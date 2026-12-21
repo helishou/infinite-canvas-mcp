@@ -40,11 +40,15 @@ try {
     const skills = page.getByRole("tab", {name: /技能|Skills/i});
     await skills.waitFor();
     assert.deepEqual((await read()).skillRequests, [], "closed updates or opening the ordinary chat must not enumerate skills");
+    await skills.hover();
+    const tabHint = page.getByRole("tooltip").filter({hasText: /^(技能|Skills)$/i});
+    await tabHint.waitFor({state: "visible"});
     await skills.click();
     await waitCount(1);
     assert.deepEqual((await read()).skillRequests, [true], "the picker must honor the deferred forced refresh once");
     await page.getByRole("button", {name: /重新读取 Skill|Reload Skills/i}).click();
     await waitCount(2);
+    await tabHint.waitFor({state: "hidden"});
     await page.getByRole("button", {name: "Close sidebar"}).click();
     await page.getByRole("button", {name: "Notify skills changed"}).click();
     const final = await read();
