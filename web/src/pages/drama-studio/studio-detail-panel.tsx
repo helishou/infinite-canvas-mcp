@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
+import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
@@ -14,7 +14,7 @@ import {
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -2634,7 +2634,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const { message, modal } = App.useApp();
     // 同文案 toast 去重：停止链等幂等提示 3s 内只弹一条（防双击/重渲染重复叠弹）。
     const toastSeenRef = useRef<Map<string, number>>(new Map());
-    const toastOnce = (key: string, kind: "warning" | "error" | "success", text: string) => {
+    const toastOnce = (key: string, kind: "warning" | "error" | "success" | "info", text: string) => {
         const now = Date.now();
         const seen = toastSeenRef.current.get(key) || 0;
         if (now - seen < 3000) return;
@@ -3167,12 +3167,26 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         const current = await verify();
                         if (!current || current.taskId !== target.taskId || current.batch !== target.batch
                             || useBackendStore.getState().url !== backendUrl) { unconfirmed(); return; }
-                        const { task } = await cancelBackendTask(target.taskId);
-                        if (task?.id !== target.taskId) throw new Error("后端未返回原任务的停止确认");
-                        if (task.status === "cancelled") {
+                        const receipt = await cancelBackendTask(target.taskId).then(
+                            ({ task }) => task,
+                            (error: unknown) => {
+                                if (error instanceof BackendApiError && error.status === 409
+                                    && ["TASK_TERMINAL", "TASK_CANCEL_NOT_APPLIED"].includes(String(error.details.code))) {
+                                    return error.details.task as Record<string, unknown> | undefined;
+                                }
+                                throw error;
+                            },
+                        );
+                        const result = await settleStudioClipStop(target.taskId, receipt, async (id) => {
+                            if (useBackendStore.getState().url !== backendUrl) return;
+                            return (await fetchBackendTaskStatus(id)).task;
+                        });
+                        if (result === "cancelled") {
                             toastOnce("cancel-success", "success", target.batch ? "已停止本批生成" : "已停止本段生成");
+                        } else if (result === "already_terminal") {
+                            toastOnce("cancel-already-terminal", "info", "这次生成已结束");
                         } else {
-                            throw new Error("后端未返回已停止确认");
+                            toastOnce("cancel-legacy", "warning", "当前运行的是旧版 Backend，任务尚未停止。请更新并重启 Backend。");
                         }
                         setModelReload((n) => n + 1);
                     } catch (error) {

@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In Studio, stop a queued H3 Clip, one already sent to the engine, and one waiting for first-pass approval. Stop should clear the local task without waiting for the engine. The previous selected video remains available, and the batch does not submit any further Clips.
 - Switch an outfit on a formal Clip with an obsolete look baseline in Studio. The first conflict resynchronizes that Clip; a new explicit selection succeeds without overwriting concurrent edits, dispatching media, or touching its existing video.
 - Restore a formal Clip take whose prompt, shots, references and settings still match, then reload. It should be ready without another generation. Older previewable takes without enough evidence should be unverified. In two tabs, change the same outfit and confirm the other tab refreshes after the conflict without overwriting it.
 

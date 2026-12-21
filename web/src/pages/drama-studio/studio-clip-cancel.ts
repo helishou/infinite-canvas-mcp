@@ -63,7 +63,7 @@ export async function verifyStudioClipStopTarget(intent: StudioClipStopIntent, r
 }
 
 function verifyParent(intent: StudioClipStopIntent, parent: BackendRuntimeTask, parentId: string, requirePlan = false): StudioClipStopTarget | undefined {
-    if (parent.id !== parentId || parent.kind !== "canvas-h3-run" || !active(parent)
+    if (parent.id !== parentId || parent.kind !== "canvas-h3-run" || (!active(parent) && parent.status !== "awaiting_confirmation")
         || taskOwnerField(parent, "projectId") !== intent.projectId) return;
     const runPlan = parent.input?.runPlan as { plans?: unknown } | undefined;
     const result = parent.result as { plans?: unknown } | null | undefined;
@@ -71,4 +71,23 @@ function verifyParent(intent: StudioClipStopIntent, parent: BackendRuntimeTask, 
     if (requirePlan && !plans) return;
     if (plans && !plans.some(plan => plan?.nodeId === intent.nodeId && plan?.segmentId === intent.segmentId)) return;
     return { taskId: parent.id, batch: !plans || plans.length > 1, plannedClips: plans?.length };
+}
+
+type StudioStopReceipt = { id?: unknown; status?: unknown; stopAfterCurrent?: unknown };
+
+export async function settleStudioClipStop(
+    taskId: string,
+    receipt: StudioStopReceipt | undefined,
+    readStatus: (taskId: string) => Promise<StudioStopReceipt | undefined>,
+): Promise<"cancelled" | "already_terminal" | "legacy_pending"> {
+    if (receipt?.id !== taskId) throw new Error("后端未返回原任务的停止回执");
+    if (receipt.status === "cancelled") return "cancelled";
+    if (receipt.status === "succeeded" || receipt.status === "failed") return "already_terminal";
+    // Read Backend's own persisted state; don't contact the engine or take an old HTTP 200 as proof.
+    const current = await readStatus(taskId);
+    if (current?.id !== taskId) throw new Error("无法核对原任务的停止状态");
+    if (current.status === "cancelled") return "cancelled";
+    if (current.status === "succeeded" || current.status === "failed") return "already_terminal";
+    if (receipt.status === "running" && receipt.stopAfterCurrent === true && current.status === "running") return "legacy_pending";
+    throw new Error("Backend 尚未取消此任务，当前任务状态：" + String(current.status ?? "未知"));
 }

@@ -267,7 +267,7 @@ test("重启按最新回执接回原视频并归档，影像只写回原绑定�
     assert.equal(db.readCanvasChanges("p", 0).commits.filter(commit => commit.operationId === `video-task-result:${id}`).length, 1);
 });
 
-test("cancel after restart follows the exact persisted H3 child and its original engine receipt", async t => {
+test("cancel after restart stops only the exact owned H3 child locally without contacting the engine", async t => {
     const { db, stores, dispatcher } = fixture();
     t.after(() => db.close());
     stores.settings.set("ai.config", configured);
@@ -286,10 +286,10 @@ test("cancel after restart follows the exact persisted H3 child and its original
     const ours = make("ours", "ours");
     const foreign = make("foreign", "other-parent");
     const moved = make("moved", "moved", "https://old-engine.invalid/team");
-    for (const id of ["ours", "foreign", "moved"]) assert.equal(runner.cancel(id).status, "cancelled");
+    for (const id of ["ours", "foreign", "moved"]) assert.equal((await runner.cancel(id)).status, "cancelled");
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(stores.tasks.get(ours)!.status, "cancelled");
     assert.equal(stores.tasks.get(foreign)!.status, "running");
     assert.equal(stores.tasks.get(moved)!.status, "cancelled");
-    assert.deepEqual(requests, [`POST ${baseUrl}/v1/tasks/original-ours/cancel`]);
+    assert.deepEqual(requests, []);
 });

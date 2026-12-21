@@ -594,6 +594,14 @@ export class CanvasH3Runner {
     async cancel(id: string): Promise<RuntimeTask> {
         const current = this.stores.tasks.get(id);
         if (current?.status === "cancelled") return current;
+        if (current?.status === "awaiting_confirmation") {
+            // Stop also releases an unconfirmed first pass using the existing
+            // revision-checked discard, restoring the previously selected output.
+            const confirmation = confirmationOf(current);
+            const pending = confirmation.pending[0];
+            if (!pending) throw new Error("H3 待确认任务缺少一采快照，无法安全恢复原成片");
+            return this.resolveConfirmation(id, { action: "discard", segmentId: pending.segmentId, expectedRevision: confirmation.revision });
+        }
         if (!current || !["queued", "running"].includes(current.status)) throw new Error(`任务状态 ${current?.status || "missing"} 不可取消`);
         // Commit the local decision before the execution loop can dispatch another Clip.
         const task = this.stores.tasks.cancel(id);

@@ -10,6 +10,7 @@ import { createStores } from "../stores/index.js";
 import { buildMediaCheckpoint } from "../drama/media-recovery.js";
 import { CanvasAudioDispatcher } from "../canvas/audio-dispatcher.js";
 import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
+import { CanvasH3Runner } from "../canvas/h3-runner.js";
 import { CanvasVideoDispatcher } from "../canvas/video-dispatcher.js";
 import { channelConcurrency } from "../canvas/channel-concurrency.js";
 import { CanvasGenerationService } from "../canvas/generation-service.js";
@@ -46,8 +47,10 @@ async function fixture(t: TestContext) {
     app.use(express.json());
     registerCanvasGenerationRoutes(app, new CanvasGenerationService({} as never, stores, events, text, video, undefined, audio));
     registerGenerationLogHttpRoutes(app, { db, stores, events });
+    const runner = new CanvasH3Runner(stores, events, video);
+    let cancelH3: ((id: string) => ReturnType<typeof stores.tasks.create>) | undefined;
     registerTaskLifecycleHttpRoutes(app, { db, stores, events, deps: {
-        cancelTask: task => task.kind === "canvas-video" ? video.cancel(task.id) : task.kind === "canvas-text" ? text.cancel(task.id) : audio.cancel(task.id),
+        cancelTask: task => task.kind === "canvas-h3-run" ? (cancelH3 ? cancelH3(task.id) : runner.cancel(task.id)) : task.kind === "canvas-video" ? video.cancel(task.id) : task.kind === "canvas-text" ? text.cancel(task.id) : audio.cancel(task.id),
         retryTask: task => audio.retry(task),
     } });
     const server = app.listen(0, "127.0.0.1");
@@ -64,7 +67,7 @@ async function fixture(t: TestContext) {
         assert.equal(response.status, status, result.error);
         return result;
     }
-    return { db, stores, calls, request, video };
+    return { db, stores, calls, request, video, setH3Cancel: (fn: typeof cancelH3) => { cancelH3 = fn; } };
 }
 
 for (const [mode, model, bucket] of [
@@ -217,4 +220,50 @@ test("轻量任务轮询不加载正文，保留终态与原任务不存在语�
     const absent = await request(canvasTaskPath("missing") + "/status", undefined, 404);
     assert.equal(absent.code, "TASK_NOT_FOUND");
     assert.equal(taskRead.mock.callCount(), 0);
+});
+
+test("H3 停止 HTTP 回执以本地持久状态为准", async t => {
+    const { stores, calls, request, setH3Cancel } = await fixture(t);
+    const id = "h3-batch";
+    stores.tasks.create(id, "canvas-h3-run", { projectId: "p" }, {});
+    const old = stores.tasks.update(id, { status: "running", result: { stopAfterCurrent: true } });
+    setH3Cancel(() => old);
+    const path = canvasTaskActionPath(id, "cancel");
+    const pending = await request(path, {}, 409);
+    assert.equal(pending.code, "TASK_CANCEL_NOT_APPLIED");
+    assert.deepEqual(pending.task, { id, status: "running" });
+
+    setH3Cancel(target => { stores.tasks.cancel(target); return old; });
+    const response = await request(path, {});
+    assert.equal(response.task.id, id);
+    assert.equal(response.task.status, "cancelled");
+    assert.deepEqual((await request(canvasTaskPath(id) + "/status")).task, { id, status: "cancelled" });
+    assert.deepEqual(calls, []);
+});
+
+test("停止请求经过真实 H3 runner，旧 Tela 停止挂起的父子任务也能在画布收口", async t => {
+    const { db, stores, calls, request } = await fixture(t);
+    const parentId = "legacy-tela-batch";
+    const childId = "legacy-tela-video";
+    const plan = { nodeId: "h3", segmentId: "clip" };
+    db.createCanvasProject({ id: "tela", nodes: [{
+        id: plan.nodeId, type: "minimax-h3", metadata: {
+            status: "loading", runtimeTaskId: parentId, segments: [
+                { id: plan.segmentId, status: "loading", parentTaskId: parentId, runtimeTaskId: childId },
+                { id: "next", status: "queued", parentTaskId: parentId },
+            ],
+        },
+    }], connections: [] });
+    stores.tasks.create(parentId, "canvas-h3-run", { projectId: "tela", nodeId: plan.nodeId }, {});
+    stores.tasks.update(parentId, { status: "running", result: { plans: [plan], currentChildTaskId: childId, stopAfterCurrent: true } });
+    stores.tasks.create(childId, "canvas-video", {}, { parentTaskId: parentId, canvasBinding: { projectId: "tela", ...plan } });
+    stores.tasks.update(childId, { status: "running" });
+    stores.tasks.addEvent(childId, "engine_submitted", { engineTaskId: "remote", model: "tela-h3", baseUrl: "http://127.0.0.1:0" });
+    const path = canvasTaskActionPath(parentId, "cancel");
+    for (let attempt = 0; attempt < 2; attempt++) assert.equal((await request(path, {})).task.status, "cancelled");
+    assert.equal(stores.tasks.get(childId)?.status, "cancelled");
+    const [node] = stores.projects.get("tela")!.nodes as Array<{ metadata: { runtimeTaskId: string; segments: Array<{ status: string; runtimeTaskId?: string }> } }>;
+    assert.equal(node.metadata.runtimeTaskId, "");
+    assert.deepEqual(node.metadata.segments.map(clip => clip.status), ["cancelled", "cancelled"]);
+    assert.deepEqual(calls, []);
 });

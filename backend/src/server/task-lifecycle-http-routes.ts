@@ -159,9 +159,20 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
         return void res
           .status(404)
           .json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
-      const task = deps.cancelTask
+      const requested = deps.cancelTask
         ? await deps.cancelTask(current)
         : stores.tasks.cancel(taskId);
+      const localVideo = current.kind === "canvas-h3-run" || current.kind === "canvas-video";
+      const task = localVideo ? stores.tasks.get(taskId) : requested;
+      if (!task || (localVideo && task.status !== "cancelled")) {
+        const terminal = task?.status === "succeeded" || task?.status === "failed";
+        return void res.status(409).json({
+          ok: false,
+          code: terminal ? "TASK_TERMINAL" : "TASK_CANCEL_NOT_APPLIED",
+          error: terminal ? "任务已结束" : "画布任务尚未取消",
+          task: { id: taskId, status: task?.status },
+        });
+      }
       const h3TaskSummary = current.kind === "canvas-h3-run" ? {
         id: task.id,
         kind: task.kind,

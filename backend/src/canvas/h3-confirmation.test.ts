@@ -257,8 +257,13 @@ test("一采就绪使同一父任务持久暂停，保留绑定且不提前提�
     assert.equal(node().runtimeTaskId, task.id);
     assert.ok(db.getTask(task.id)!.progress < 1);
     assert.equal(runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1", runFromCurrent: true }, "another").id, task.id);
-    assert.throws(() => runner.cancel(task.id), /不可取消|待确认/);
-    assert.equal(db.getTask(task.id)?.status, "awaiting_confirmation");
+    assert.equal((await runner.cancel(task.id)).status, "cancelled");
+    assert.equal((await runner.cancel(task.id)).status, "cancelled");
+    assert.equal(db.getTask(task.id)?.status, "cancelled");
+    assert.equal(segment().status, "cancelled");
+    assert.equal(segment().runtimeTaskId, "");
+    assert.equal(segment().firstPassReady, false);
+    assert.equal(submitted.length, 1);
 });
 
 test("两个窗口同时提交相同 H3 命令时接回同一活动父任务", async (t) => {
