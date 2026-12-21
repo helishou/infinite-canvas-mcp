@@ -67,6 +67,10 @@ import {
 } from "@basketikun/canvas-agent/drama/production-contract";
 import { BASE_H3_NODE_METADATA, isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { createStores } from "../stores/index.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { segmentLookBaselines } from "./shot-outfits.js";
+import { derivedStoryboardTracks } from "./storyboard-track.js";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
@@ -4470,10 +4474,11 @@ export class EpisodeProductionService {
             shotDependencyFreeEdit: shotDependencyFreeEdit || Boolean(archiveOp), maintenanceLegacyRead: false,
             overwriteCompiledPromptTargets, forceBoundaryTargets, repartitionShotIds, structuralTargets, directPromptWrites, orchestrationIntentHash: input.orchestrationIntentHash,
             allowArchived: Boolean(archiveOp),
-            // Final selection and review notes do not edit H3 inputs. Re-projecting here can
-            // change those very inputs (e.g. implicit → explicit continuation defaults) at adoption.
+            // Segment history already writes its exact active Clip and source Shots atomically.
+            // A second full projection can silently alter unrelated or newly verified inputs.
             skipCanvasProjection: Boolean(archiveOp || canvasClipEdit || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
-                op.type === "set_final_cutpoint_review" || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
+                op.type === "set_final_cutpoint_review" || op.type === "select_director_result" && op.targetKind === "segment"
+                || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };
         const commitPrepared = (sourceAdvisories: ProductionDiagnostic[] = []) => {
             const commitStartedAt = performance.now();
@@ -5246,10 +5251,13 @@ export class EpisodeProductionService {
         const taskId = String(suppliedParent || legacyParent || task.id);
         const parent = op.targetKind === "segment" && taskId !== task.id ? this.db.getTask(taskId) : null;
         const frozenTake = parent && log.segmentId ? this.selectedTakeFrozenClip(parent, canvasId!, episodeId, op.nodeId, log.segmentId, op.targetId) : undefined;
+        const completed = () => parent ? this.db.listTaskEvents(parent.id).filter(({ type, payload }) => type === "clip_completed"
+            && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
+            && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey) : [];
+        let completedEvents: ReturnType<typeof completed> | undefined;
+        const completedReceipts = () => completedEvents ??= completed();
         const hasChildReceipt = () => parent && ((parent.status === "cancelled" && parent.result?.currentChildTaskId === task.id)
-            || this.db.listTaskEvents(parent.id).some(({ type, payload }) => type === "clip_completed"
-                && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
-                && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey));
+            || completedReceipts().length > 0);
         if (!suppliedParent && legacyParent && !(frozenTake && hasChildReceipt()))
             throw new Error("历史任务不属于当前正式制作对象：旧版父任务指针缺少对应完成回执");
         const childBinding = record(record(task.params).canvasBinding);
@@ -5359,6 +5367,10 @@ export class EpisodeProductionService {
                 ? submission.authoredPrompt : frozen?.clip.prompt;
             const patch: Record<string, unknown> = {};
             let restoredShots = false;
+            // The historical whole-episode hash predates these restored Shot edits.
+            // It identifies the archive, but cannot prove the restored Clip is stale.
+            staleInput = false;
+            const priorSourceHash = director.sourceHash;
             if (typeof archivedPrompt === "string" && archivedPrompt.trim()) {
                 let shots: unknown = submission.shotSnapshot ?? frozen?.shots;
                 // Older logs did not store Shot rows. Only use a publication if the
@@ -5393,10 +5405,10 @@ export class EpisodeProductionService {
                 };
                 const referenceMismatch = currentRefs && historicalRefs && fingerprint(currentRefs.map(refKey)) !== fingerprint(historicalRefs.map(refKey));
                 if (restored?.full && !scheduleIssue && !referenceMismatch) patch.promptSourceHash = director.sourceHash;
-                staleInput ||= !restored?.full || Boolean(scheduleIssue || referenceMismatch);
+                staleInput = Boolean(referenceMismatch);
                 if (referenceMismatch) selectionDiagnostic = {
                     code: "HISTORY_INPUT_SNAPSHOT_INCOMPLETE", severity: "warning", path: "request.ops", targetId: op.targetId,
-                    message: "已恢复原始提示词；当前参考素材和历史版本不同，请核对图号后再生成",
+                    message: "已恢复原始提示词；已选视频仍可预览。当前参考素材与历史版本不同，请核对图号",
                 };
             }
             if ((!restoredShots || !patch.prompt) && !selectionDiagnostic) selectionDiagnostic = {
@@ -5404,13 +5416,61 @@ export class EpisodeProductionService {
                 message: !patch.prompt ? "此版本没有保存原始提示词，已切换视频并保留现有编辑内容"
                     : "已恢复原始提示词；此版本的分镜快照不完整或镜头已重新分组，无法完整恢复分镜",
             };
+            // Video evidence and current outfit ownership are independent. No
+            // history restore rewrites current selectors or references; refresh
+            // only the editor's baseline for selectors already known to match.
+            const projection = record(clip.productionClipProjection);
+            const lookBaselines = segmentLookBaselines(director.source, group.shotIds);
+            const ownsLookBaseline = Object.hasOwn(projection, "lookBaselines")
+                ? fingerprint(lookBaselines) === fingerprint(projection.lookBaselines)
+                : projection.sourceHash === priorSourceHash;
+            if (projection.targetId === op.targetId && ownsLookBaseline) {
+                patch.productionClipProjection = { ...projection, sourceHash: director.sourceHash, lookBaselines };
+                if (patch.promptSourceHash) patch.directorSourceHash = director.sourceHash;
+            }
+            const selection = restoredH3Output(clip, { storageKey: op.storageKey, mimeType: media.mimeType,
+                generationLogId: log.id, taskId: task.id, productionSelection: selectedResult });
+            if (patch.promptSourceHash && !staleInput && parent?.kind === "canvas-h3-run"
+                && parent.projectId === canvasId && record(task.result?.specification).status !== "mismatch") {
+                // A fingerprint belongs to the exact completed child, not to the
+                // last video selected in this slot or to a cancelled child pointer.
+                const fingerprints = new Set(completedReceipts().map(event => event.payload.fingerprint));
+                const [digest] = fingerprints;
+                if (fingerprints.size === 1 && typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)) {
+                    const references = record(record(parent.input.runPlan).referenceDigests);
+                    const mediaKeys = new Set([...log.references, ...clipRows(submission.editableReferences), ...clipRows(submission.actualReferences)]
+                        .map(ref => record(ref).storageKey).filter((key): key is string => typeof key === "string" && Boolean(key)));
+                    const changedMedia = [...mediaKeys].some(key => {
+                        const archived = this.db.getMediaFile(key);
+                        if (!archived?.filePath || !fs.existsSync(archived.filePath)) return true;
+                        if (!Object.hasOwn(references, key)) return false;
+                        try { return archivedMediaDigest(archived) !== references[key]; }
+                        catch { return true; }
+                    });
+                    if (!changedMedia) {
+                        const candidate = { ...project!, nodes: (project!.nodes as Record<string, any>[]).map(row => row.id !== op.nodeId ? row : {
+                            ...row, metadata: { ...metadata, segments: clipRows(metadata.segments).map(part => part !== clip ? part
+                                : { ...clip, ...selection, ...patch, cacheFingerprint: digest, inputOutdated: false }) },
+                        }) };
+                        const stores = createStores(this.db);
+                        // Use the restored source, which has not been committed yet.
+                        stores.projects.getStoryboardTrackResolver = () => parts => derivedStoryboardTracks(draft, parts);
+                        const state = new H3RunPlanner(stores).selectedOutputStates(candidate, op.nodeId)
+                            .find(row => row.segmentId === group.segmentId)?.state;
+                        if (state === "current") patch.cacheFingerprint = digest;
+                    }
+                    if (!patch.cacheFingerprint) selectionDiagnostic ??= {
+                        code: "HISTORY_INPUT_SNAPSHOT_INCOMPLETE", severity: "warning", path: "request.ops", targetId: op.targetId,
+                        message: "已切换视频并恢复提示词与分镜；当前参考、生成设置或接续没有通过该版本的输入核对，视频仍可预览",
+                    };
+                }
+            }
             const unchanged = alreadyActive && record(active?.productionSelection).taskId === taskId
-                && clip.inputOutdated === staleInput
+                && clip.inputOutdated === staleInput && (clip.cacheFingerprint || "") === (patch.cacheFingerprint || "")
                 && Object.entries(patch).every(([key, value]) => fingerprint(clip[key]) === fingerprint(value));
             operations = unchanged ? [] : [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: group.segmentId,
                 expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status, prompt: clip.prompt },
-                patch: { ...restoredH3Output(clip, { storageKey: op.storageKey, mimeType: media.mimeType,
-                    generationLogId: log.id, taskId: task.id, productionSelection: selectedResult }), ...patch, inputOutdated: staleInput },
+                patch: { ...selection, ...patch, inputOutdated: staleInput },
             }];
             if (patch.storyboardShots) projectDirector(draft);
             const writtenGroup = draft.clipGroups.find(row => row.id === group.id) ?? group;
@@ -5421,7 +5481,8 @@ export class EpisodeProductionService {
             // 依赖本段尾帧的下一段必须重跑（只靠 tail-frame-worker 的 sourceStorageKey CAS 会让旧锚点失效，
             // 但下一段自身不会被标过期），且整集成片显式过期——不依赖 generatedAt 与 final.at 的时间先后，
             // 否则切回更早的 take 时 isFinalStale() 因时间比较判不出过期。
-            const needsCascade = !unchanged;
+            const needsCascade = !alreadyActive || staleInput && clip.inputOutdated !== true
+                || ["prompt", "duration", "storyboardShots"].some(key => Object.hasOwn(patch, key) && fingerprint(patch[key]) !== fingerprint(clip[key]));
             if (needsCascade) {
                 const outgoing = (director.boundaries || []).filter((boundary: Record<string, unknown>) =>
                     String(boundary.from) === op.targetId && (
