@@ -86,6 +86,7 @@ import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
 /** 新版制作台工作区标识；连续性页签由 StudioContinuityPanel 原生实现。 */
 type DirectorWorkspace = "series" | "overview" | "story" | "assets" | "shots" | "continuity" | "clips" | "production" | "advanced";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
+import { studioQueueWaitKind } from "./studio-queue-wait";
 import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
@@ -564,14 +565,14 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     const jobs = (status.jobs || []).map((job) => [
         job.id, job.stage, job.kind, job.status, job.attempt, job.episodeId, job.error,
         job.retryExhausted, job.retryBlockReason, job.retryVersion, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
-        job.runtimeTaskId, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
+        job.runtimeTaskId, job.waitKind, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
     ].join("\u0001")).join("\u0002");
     // segmentJobs 必须进签名：段提示词/段视频是独立通道（后端 status 的 jobs 已剔除 segment_*，
     // 它们只出现在 segmentJobs），签名只看 jobs+jobCounts 时，段行状态变化（queued→running→succeeded）
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
+        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
@@ -805,7 +806,7 @@ function DramaStudioInner() {
     type QueueJob = {
         id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
         createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
-        runtimeTaskId?: string; waitReason?: string; stage?: string; attempt?: number;
+        runtimeTaskId?: string; waitKind?: string; waitReason?: string; stage?: string; attempt?: number;
         /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
         model?: string;
         workflow?: string;
@@ -1436,6 +1437,7 @@ function DramaStudioInner() {
             durationMs: typeof job.durationMs === "number" ? job.durationMs : undefined,
             runtimeTaskId: job.runtimeTaskId ? String(job.runtimeTaskId) : undefined,
             attempt: Number(job.attempt) || 0,
+            waitKind: studioQueueWaitKind(job),
             waitReason: job.waitReason ? String(job.waitReason) : undefined,
             attempts: queueAttemptsOf(job.attempts),
         });
@@ -2355,11 +2357,10 @@ function DramaStudioInner() {
     // 影策队列行 = DramaJob（流水线作业 + 失败 inbox + 批次），不把 generation_logs 的单次模型请求当行。
     const QUEUE_ALL_LIMIT = 120;
     // 队列派生带 O(n log n) 排序与逐行真值映射，队列收起时不必每次父级渲染都跑。
-    const filteredQueue = useMemo<QueueJob[]>(() => {
-        if (!queueOpen) return [];
-        // 段级队列行的 waitReason 是渠道排队真值（tasks/generation_logs.params.waitReason）；
-        // 集级作业行的 waitReason 是流水线闸文案。同一段两处都出现时统一显示渠道真值，
-        // 段卡本来就是这个优先级（segment-state.ts:firstText），避免同屏两种因果说法。
+    const selectedQueueId = queueDetail?.id;
+    const queueRows = useMemo<QueueJob[]>(() => {
+        if (!queueOpen && !selectedQueueId) return [];
+        // 每行只显示本作业的等待原因；同集/同阶段不是同一次运行。
         const segmentRows = Array.isArray(pipeline?.segmentJobs) ? pipeline.segmentJobs : [];
         const queueJobs: QueueJob[] = [
             // inbox 的 pipeline:<jobId> 项与下面的流水线行同源，且去重时排在前面：把该作业自己的
@@ -2414,18 +2415,14 @@ function DramaStudioInner() {
                     ? labelRaw
                     : labelRaw.replace(/\b(script|assets|prompts|video|render|review)\b/g, (m) => PIPELINE_STAGE_LABEL[m] || m)
                         || `${ep ? `第 ${ep.no} 集` : "剧目"} · ${PIPELINE_STAGE_LABEL[stage] || stage || "作业"}`;
-                // 统一口径：同集同阶段的段级渠道真值存在时优先于流水线闸文案；没有才用后端 status 的现算文案。
-                const channelWait = status === "queued" && ["prompts", "video"].includes(stage)
-                    ? segmentRows.find((s) => s.episodeId === ep?.id && s.stage === stage
-                        && s.status === "queued" && s.waitReason)?.waitReason
-                    : undefined;
                 return {
                     id: `pipeline:${String(j.id || "")}`,
                     title: `${base}${Number(j.attempt) > 1 ? `（第 ${j.attempt} 次）` : ""}`,
                     error: err, status, episodeId: ep?.id,
                     kind: PIPELINE_STAGE_LABEL[stage] || undefined,
                     stage, attempt: Number(j.attempt) || 0,
-                    waitReason: channelWait ? String(channelWait) : (j.waitReason ? String(j.waitReason) : undefined),
+                    waitKind: studioQueueWaitKind(j), waitReason: j.waitReason ? String(j.waitReason) : undefined,
+                    runtimeTaskId: j.runtimeTaskId ? String(j.runtimeTaskId) : undefined,
                     createdAt: j.createdAt ? String(j.createdAt) : undefined,
                     startedAt: j.startedAt ? String(j.startedAt) : undefined,
                     finishedAt: j.finishedAt ? String(j.finishedAt) : undefined,
@@ -2447,6 +2444,7 @@ function DramaStudioInner() {
                         episodeId: j.episodeId ? String(j.episodeId) : undefined,
                         kind: stage === "video" ? "段视频" : "段提示词",
                         stage: stage || undefined,
+                        waitKind: studioQueueWaitKind(j),
                         waitReason: j.waitReason ? String(j.waitReason) : undefined,
                         createdAt: j.createdAt ? String(j.createdAt) : undefined,
                         startedAt: j.startedAt ? String(j.startedAt) : undefined,
@@ -2479,24 +2477,41 @@ function DramaStudioInner() {
                 status: task.status, error: "", kind: task.kind === "parent" ? "H3 视频批次" : "段视频",
                 episodeId: current?.id, stage: task.kind === "video" ? "video" : undefined,
                 segmentId: clip?.targetId, runtimeTaskId: task.taskId,
-                waitReason: task.waitReason, createdAt: task.createdAt,
+                waitKind: task.waitKind, waitReason: task.waitReason, createdAt: task.createdAt,
             });
         }
         const seenQueueIds = new Set<string>();
-        const rows = queueJobs
-            .filter((j) => {
-                if (queueFilter === "all") return true;
-                if (queueFilter === "failed") return ["failed", "error", "retry"].includes(j.status) || Boolean(j.error);
-                return ["running", "checking", "compiling", "applying", "queued"].includes(j.status);
-            })
-            .filter((j) => {
-                if (seenQueueIds.has(j.id)) return false;
-                seenQueueIds.add(j.id);
-                return true;
-            });
+        return queueJobs.filter(j => {
+            if (seenQueueIds.has(j.id)) return false;
+            seenQueueIds.add(j.id);
+            return true;
+        });
+    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+
+    // The detail may stay open while a wait clears, including after its row leaves the active tab.
+    useEffect(() => {
+        const fresh = selectedQueueId && queueRows.find(row => row.id === selectedQueueId);
+        if (fresh) setQueueDetail(previous => {
+            if (previous?.id !== fresh.id) return previous;
+            // The hook can return a new empty batches array each render. Do not
+            // synchronously republish an unchanged modal snapshot.
+            if (previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
+                && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
+                && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
+            return { ...fresh, segmentUnavailable: previous.segmentUnavailable };
+        });
+    }, [queueRows, selectedQueueId]);
+
+    const filteredQueue = useMemo(() => {
+        if (!queueOpen) return [];
+        const rows = queueRows.filter(j => {
+            if (queueFilter === "all") return true;
+            if (queueFilter === "failed") return ["failed", "error", "retry", "rejected"].includes(j.status);
+            return ["running", "checking", "compiling", "applying", "queued"].includes(j.status);
+        });
         const ordered = orderStudioQueue(rows);
         return queueFilter === "all" ? ordered.slice(0, QUEUE_ALL_LIMIT) : ordered;
-    }, [queueOpen, errorInbox, batches, pipeline, episodeById, queueFilter, clipTaskIndex, clipMedia, current?.id, current?.no]);
+    }, [queueOpen, queueRows, queueFilter]);
 
     // 改编提交后把该集的新作业滚进可见区；作业还没到达时保留焦点，等下一次状态刷新再试。
     useEffect(() => {
@@ -3738,13 +3753,13 @@ function DramaStudioInner() {
                                         ? "text-amber-500"
                                         : ["running", "checking", "compiling", "applying"].includes(job.status)
                                             ? "text-foreground"
-                                            : "text-rose-500";
-                                // 影策 queue-bar.tsx:93-101：第 4 列是专属错误/等待槽（error 优先、wait 次之），
-                                // 无真值就留空；状态本身由图标表达，不把错误/等待混进状态文案。
+                                            : ["failed", "error", "retry", "rejected"].includes(job.status) ? "text-rose-500" : "text-muted-foreground";
+                                // State remains readable without relying on motion or color.
                                 const waitNote = (job.status === "queued" || job.status === "running") ? job.waitReason || "" : "";
-                                const jobError = ["failed", "queued"].includes(job.status) ? localizeJobText(job.error) : "";
-                                const detailText = jobError || waitNote;
-                                const statusTitle = jobStatusText(job.status);
+                                const jobError = ["failed", "error", "rejected", "retry"].includes(job.status) ? localizeJobText(job.error) : "";
+                                const waitKind = studioQueueWaitKind(job);
+                                const statusTitle = waitKind ? t(`studioLayout.queueWait.${waitKind}`) : jobStatusText(job.status);
+                                const detailText = waitKind && waitNote ? `${statusTitle} · ${waitNote}` : jobError || waitNote || statusTitle;
                                 // 影策 queue-bar.tsx:102：完成作业优先显示结束时间，进行中才回退开始/加入时间。
                                 const timeValue = job.finishedAt || job.startedAt || job.createdAt;
                                 const timeTitle = [
@@ -3761,7 +3776,7 @@ function DramaStudioInner() {
                                         data-studio-queue-row={job.id}
                                         data-studio-queue-episode={job.episodeId || ""}
                                     >
-                                        <span className="grid place-items-center" title={statusTitle}><JobStatusIcon status={job.status} className="size-4 shrink-0" /></span>
+                                        <span className="grid place-items-center" title={statusTitle}><JobStatusIcon status={waitKind ? "waiting" : job.status} className="size-4 shrink-0" /></span>
                                         <span className="truncate">{job.kind ? (JOB_KIND_LABEL[job.kind] || job.kind) : "—"}</span>
                                         {/* 影策 queue-bar.tsx:89-92：完整标题走 title，窄列只显示省略文本。 */}
                                         <span className="truncate text-foreground/90" title={job.title}>{job.title}</span>
@@ -3800,7 +3815,7 @@ function DramaStudioInner() {
                         return (
                             <div className="flex items-center gap-3 max-md:[&>span]:flex-col max-md:[&>span]:gap-0 md:gap-4">
                                 <span className="flex items-center gap-2 text-muted-foreground max-md:[&>svg]:hidden max-md:[&>span]:hidden">{running > 0 ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-3.5 rounded-full bg-muted-foreground/40" />} 运行中 <b className="font-semibold text-foreground">{running}</b></span>
-                                <span className="flex items-center gap-2 text-muted-foreground"> 排队 <b className="font-semibold text-foreground">{queued}</b></span>
+                                <span className="flex items-center gap-2 text-muted-foreground">{t("studioLayout.queueWaiting")} <b className="font-semibold text-foreground">{queued}</b></span>
                                 <span className="flex items-center gap-2 text-muted-foreground"> 已完成 <b className="font-semibold text-foreground">{done}</b></span>
                             </div>
                         );
@@ -4049,8 +4064,8 @@ function DramaStudioInner() {
                 {queueDetail ? (
                     <div className="space-y-3 py-2" data-studio-queue-detail>
                         <div className="flex flex-wrap items-center gap-2">
-                            <JobStatusIcon status={queueDetail.status || ""} />
-                            <div className="text-[11px] text-muted-foreground">状态：{jobStatusText(queueDetail.status)}</div>
+                            <JobStatusIcon status={studioQueueWaitKind(queueDetail) ? "waiting" : queueDetail.status || ""} />
+                            <div className="text-[11px] text-muted-foreground">状态：{studioQueueWaitKind(queueDetail) ? t(`studioLayout.queueWait.${studioQueueWaitKind(queueDetail)}`) : jobStatusText(queueDetail.status)}</div>
                             <div className="ml-auto flex flex-wrap items-center gap-2">
                                 {queueEpisode ? (
                                     <button type="button" onClick={locateQueueTarget}
@@ -4069,9 +4084,9 @@ function DramaStudioInner() {
                             </div>
                         </div>
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
-                        {queueDetail.waitReason ? (
+                        {(queueDetail.status === "queued" || queueDetail.status === "running") && queueDetail.waitReason ? (
                             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400" data-studio-queue-wait-reason>
-                                等待原因：{queueDetail.waitReason}
+                                {t("studioLayout.queueEvidence")}：{queueDetail.waitReason}
                             </div>
                         ) : null}
                         {/* 对齐影策 JobDetailModal：只留四格时间 + 模型/类型 + 提示词 + 产物，

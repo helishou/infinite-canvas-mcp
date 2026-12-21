@@ -19,6 +19,7 @@ export type CanvasTaskLite = {
     segmentId?: string;
     nodeId?: string;
     parentTaskId?: string;
+    params?: { waitReason?: unknown };
     updatedAt?: string;
     createdAt?: string;
 };
@@ -29,6 +30,7 @@ export type ClipTaskEntry = {
     /** canvas clip id（任务的 segmentId）。 */
     segmentId: string;
     parentTaskId?: string;
+    waitReason?: string;
     updatedAt: string;
     createdAt?: string;
 };
@@ -39,7 +41,7 @@ export type ClipTaskIndex = {
     latestWithoutNode: Map<string, ClipTaskEntry>;
     runningChildren: ClipTaskEntry[];
     queuedChildren: ClipTaskEntry[];
-    activeParents: Array<{ taskId: string; status: "queued" | "running"; createdAt?: string }>;
+    activeParents: Array<{ taskId: string; status: "queued" | "running" | "awaiting_confirmation"; createdAt?: string }>;
 };
 
 const ACTIVE_CHILD = new Set(["queued", "running", "awaiting_confirmation"]);
@@ -58,7 +60,7 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
     for (const task of tasks) {
         const status = String(task.status || "").toLowerCase();
         if (String(task.kind || "") === "canvas-h3-run") {
-            if (status === "running" || status === "queued") {
+            if (status === "running" || status === "queued" || status === "awaiting_confirmation") {
                 activeParents.push({ taskId: String(task.id), status, createdAt: task.createdAt });
             }
             continue;
@@ -73,6 +75,7 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
             status,
             segmentId,
             parentTaskId: task.parentTaskId ? String(task.parentTaskId) : undefined,
+            waitReason: typeof task.params?.waitReason === "string" ? task.params.waitReason.trim() || undefined : undefined,
             updatedAt: taskTime(task),
             createdAt: task.createdAt,
         };
@@ -135,6 +138,7 @@ export type CanvasQueueEntry = {
     kind: "video" | "parent";
     createdAt?: string;
     waitReason?: string;
+    waitKind?: string;
 };
 
 /** Both the counter and queue render this same set of otherwise unlisted exact receipts. */
@@ -148,12 +152,13 @@ export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
     for (const child of children) {
         if (!child.taskId || represented.has(child.taskId)) continue;
         represented.add(child.taskId);
-        const queued = child.status !== "running";
+        const queued = child.status !== "running" || Boolean(child.waitReason);
         rows.push({
             taskId: child.taskId, kind: "video", segmentId: child.segmentId, createdAt: child.createdAt,
             status: queued ? "queued" : "running",
+            waitKind: child.status === "awaiting_confirmation" ? "verification" : child.waitReason ? "channel" : queued ? "dispatch" : undefined,
             waitReason: child.status === "awaiting_confirmation" ? "等待执行器确认原请求结果"
-                : queued ? "视频尚未开始执行" : undefined,
+                : child.waitReason || (queued ? "视频尚未开始执行" : undefined),
         });
     }
     for (const parent of index.activeParents) {
@@ -162,7 +167,8 @@ export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
         represented.add(parent.taskId);
         rows.push({
             ...parent, kind: "parent", status: "queued",
-            waitReason: parent.status === "queued" ? "H3 批次等待派发" : "尚无在途段视频，等待派发或结果回写",
+            waitKind: parent.status === "awaiting_confirmation" ? "input" : "dispatch",
+            waitReason: parent.status === "awaiting_confirmation" ? "一采结果等待确认，请在 H3 制作台选择下一步" : parent.status === "queued" ? "H3 批次等待派发" : "尚无在途段视频，等待派发或结果回写",
         });
     }
     return rows;

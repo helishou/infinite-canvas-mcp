@@ -352,6 +352,8 @@ export type StudioSegmentVersion = {
     durationSource: "media-file" | "shots-frames" | null;
     /** true = 只在画布 Clip 的 results[] 里留存、generation_logs 已无对应记录（日志被裁剪或画布内直接生成）。 */
     canvasKept?: boolean;
+    /** A playable archived log without its required runtime task can only be previewed. */
+    previewOnlyReason?: string;
 };
 
 /** Bind the current badge to a receipt, never to every row sharing the same file.
@@ -1801,6 +1803,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 status: String(log.status || ""),
                 error: log.error ? String(log.error) : "",
                 source: deriveGenerationSource(log),
+                ...(success && !log.runtimeTaskId ? { previewOnlyReason: "仅可预览：此版本没有关联生成任务" } : {}),
                 storageKey,
                 url: storageKey ? backendMediaUrl(storageKey) : "",
                 current: false,
@@ -1813,6 +1816,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
 
     /** A formal take restores its archived prompt and shots in the same production transaction. */
     const setSegmentCurrentVideo = async (episodeId: string, segmentId: string, version: StudioSegmentVersion) => {
+        if (version.previewOnlyReason) throw new Error(version.previewOnlyReason);
         if (!version.storageKey) throw new Error("该版本没有可用的视频产物，不能设为当前");
         const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
         // Once the formal operation is attempted, a rejected or lost response

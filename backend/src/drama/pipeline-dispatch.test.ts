@@ -48,7 +48,7 @@ function setup(t: TestContext) {
         reads = 0;
         const result = pipeline.status(dramaId) as {
             jobs: Array<{ id: string; waitReason: string }>;
-            segmentJobs: Array<{ id: string; waitReason: string }>;
+            segmentJobs: Array<{ id: string; waitReason: string; waitKind: string; status: string }>;
         };
         assert.equal(reads, 1);
         return result;
@@ -87,13 +87,17 @@ test("等待说明和实际派发共用同集同段提示词、上一段视频�
     store.succeed("other", {});
     enqueue("next", "segment_video", 1);
     enqueue("render", "render");
-    const reason = () => status().segmentJobs.find(row => row.id === "seg:ep1:s1:video")!.waitReason;
+    const current = () => status().segmentJobs.find(row => row.id === "seg:ep1:s1:video")!;
+    const reason = () => current().waitReason;
+    assert.equal(current().waitKind, "input");
+    assert.equal(current().status, "queued");
     assert.match(reason(), /本段视频提示词/);
     assert.deepEqual(dispatch(), []);
     enqueue("prompt", "segment_prompt", 1);
     store.succeed("prompt", {});
     promptSaved = true;
     assert.match(reason(), /上一画布 Clip/);
+    assert.equal(current().waitKind, "upstream");
     assert.deepEqual(dispatch(), []);
     enqueue("prev", "segment_video", 0);
     store.succeed("prev", {});

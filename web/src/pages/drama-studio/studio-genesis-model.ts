@@ -1,3 +1,4 @@
+import { studioQueueWaitKind } from "./studio-queue-wait";
 import type { DramaPipelineStatus } from "@/services/backend-api";
 import { supplementalCanvasQueue, type ClipTaskIndex } from "./studio-clip-task-state";
 
@@ -51,9 +52,15 @@ export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips
     const jobs = [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])];
     const running = jobs.filter(job => job.status === "running");
     const queued = jobs.filter(job => job.status === "queued");
+    // Keep backend totals when history/scope truncates the list. Only a counted real
+    // job can move from the running bucket; derived segment history has no jobId.
+    const observed = (pipeline?.jobCounts ? [
+        ...(pipeline.jobs || []), ...(pipeline.segmentJobs || []).filter(job => job.jobId),
+    ] : jobs).filter(job => job.status === "running" && studioQueueWaitKind(job)).length;
+    const waiting = Math.min(pipeline?.jobCounts?.running ?? running.length, observed);
     return {
-        running: (pipeline?.jobCounts?.running ?? running.length) + additional.filter(job => job.status === "running").length,
-        queued: (pipeline?.jobCounts?.queued ?? queued.length) + additional.filter(job => job.status === "queued").length,
+        running: (pipeline?.jobCounts?.running ?? running.length) - waiting + additional.filter(job => job.status === "running").length,
+        queued: (pipeline?.jobCounts?.queued ?? queued.length) + waiting + additional.filter(job => job.status === "queued").length,
         succeeded: pipeline?.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length,
     };
 }
@@ -64,7 +71,7 @@ function stageState(job: Record<string, unknown> | undefined, paused: boolean): 
         case "failed": return "failed";
         case "cancelled": case "canceled": return "cancelled";
         case "queued": return paused ? "paused" : "queued";
-        case "running": return paused ? "paused" : "active";
+        case "running": return paused ? "paused" : studioQueueWaitKind(job) ? "queued" : "active";
         default: return "idle";
     }
 }
@@ -119,7 +126,7 @@ export function deriveStudioProgress(input: {
     const queued = phases.find(p => p.status === "queued");
     if (queued) return show("queued", `${queued.name}排队中`, `${queued.name}排队中`,
         String(queued.job?.waitReason || "作业已入队，等待后台调度。"));
-    if (counts?.queued) return show("queued", "排队中", `${counts.queued} 项作业排队中`, "展开底部队列可查看等待原因。");
+    if (counts?.queued) return show("queued", "等待中", `${counts.queued} 项作业等待中`, "展开底部队列可查看等待原因。");
 
     const failed = phases.find(p => p.status === "failed");
     if (failed) return {

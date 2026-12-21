@@ -1,6 +1,6 @@
 import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue } from "@basketikun/canvas-agent/generation-contract";
 import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
-import { h3PreviousClip, h3SourceMediaProblem, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
+import { h3PreviousClip, h3SourceMediaProblem, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import type { CanvasProject, RuntimeTask } from "../db.js";
@@ -40,7 +40,7 @@ export function h3SegmentCompleted(
 ): boolean {
     if (!segment) return false;
     if (!segment.result && !segment.resultStorageKey) return false;
-    if (segment.inputOutdated === true) return false;
+    if (segment.inputOutdated === true || unverifiedFormalHistoryTake(segment)) return false;
     return inputChanged !== true;
 }
 

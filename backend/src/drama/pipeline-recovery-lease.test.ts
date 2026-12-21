@@ -197,9 +197,20 @@ test("付费结果回收：段提示词任务成功后必须用原文本补写�
     const f = promptRecoveryFixture(H3_PROMPT);
     let llmCalls = 0;
     (f.pipeline as any).generateText = async () => { llmCalls += 1; throw new Error("不应重复调用 LLM"); };
+    const current = () => (f.pipeline.status(DRAMA) as any).segmentJobs.find((row: any) => row.jobId === "j-prompt");
+    assert.equal(current().waitKind, null, "a saved receipt alone does not mean recovery is executing");
+    const request = (f.pipeline as any).request;
+    (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, any>) => {
+        if (method === "POST" && url.endsWith("/ops")) {
+            assert.equal(current().status, "running", "display classification cannot alter lifecycle");
+            assert.equal(current().waitKind, "restoring", "the observed result is being applied to Canvas");
+        }
+        return request(method, url, body);
+    };
     try {
         await (f.pipeline as any).reconcileRunningJobs(DRAMA);
         assert.equal(f.store.job("j-prompt")!.status, "succeeded", "补写成功后作业才收敛");
+        assert.equal(current().waitKind, null, "completed repair has no active wait");
         assert.equal(llmCalls, 0, "回收文本必须原样复用，不得再次付费");
         const patch = f.ops.find(op => Array.isArray(op.operations) && op.operations.some((o: any) => o.type === "update_h3_segment")) as any;
         assert.ok(patch, "必须向画布写 update_h3_segment");

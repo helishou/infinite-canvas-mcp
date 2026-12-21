@@ -49,6 +49,9 @@ export function needsReview(
     return false;
 }
 
+export type DependencyBlock = { waitKind: "upstream" | "input" | "verification"; waitReason: string };
+function block(waitKind: DependencyBlock["waitKind"], waitReason: string): DependencyBlock { return { waitKind, waitReason }; }
+
 type JobData = Record<string, unknown>;
 type Progress = {
     stages: Set<string>;
@@ -162,14 +165,16 @@ export class QueueIndex {
     }
 
     /** Dispatch and the queued-row explanation must agree, including per-segment dependencies. */
-    dependency(job: JobRow): string | undefined {
+    dependency(job: JobRow): string | undefined { return this.dependencyBlock(job)?.waitReason; }
+
+    dependencyBlock(job: JobRow): DependencyBlock | undefined {
         if (this.frozenVideoReplay(job)) return;
         const missing = this.missingStage(job);
-        if (missing) return `等待上游：${missing}`;
-        if (job.stage === "segment_video") return this.videoDependency(job);
+        if (missing) return block("upstream", `等待上游：${missing}`);
+        if (job.stage === "segment_video") return this.videoBlock(job);
         if (job.stage === "render") {
             const state = this.progress(episodeOf(job, this.payload(job)));
-            if (state?.pendingVideos) return `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`;
+            if (state?.pendingVideos) return block("upstream", `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`);
         }
     }
 
@@ -193,21 +198,21 @@ export class QueueIndex {
         return blocker?.id === failed.id;
     }
 
-    private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): string | undefined {
-        if (!id) return "该历史作业没有制作段身份，请在当前 Clip 重新发起生成";
+    private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): DependencyBlock | undefined {
+        if (!id) return block("input", "该历史作业没有制作段身份，请在当前 Clip 重新发起生成");
         if (!this.promptInputs.has(episodeId)) {
             let inputs: PromptInputs | undefined;
             try { inputs = this.readPromptInputs?.(episodeId); } catch { /* unavailable is not empty */ }
             this.promptInputs.set(episodeId, inputs);
         }
         const inputs = this.promptInputs.get(episodeId);
-        if (!inputs) return "无法核对本段当前制作稿与画布，请刷新后重试";
+        if (!inputs) return block("verification", "无法核对本段当前制作稿与画布，请刷新后重试");
         const input = inputs.get(id);
-        if (!input?.clipId) return "本段缺少唯一的正式画布 Clip，请同步本集分镜后重试";
+        if (!input?.clipId) return block("input", "本段缺少唯一的正式画布 Clip，请同步本集分镜后重试");
         if (input.issue?.code === "SEGMENT_PROMPT_EMPTY" && (input.activeWriter || state?.scheduledWriters.has(id))) {
-            return "等待本段视频提示词完成";
+            return block("upstream", "等待本段视频提示词完成");
         }
-        return input.issue?.message;
+        return input.issue?.message ? block("input", input.issue.message) : undefined;
     }
 
     private videoDependencies(episodeId: string): SegmentVideoDependencies {
@@ -221,19 +226,23 @@ export class QueueIndex {
     }
 
     videoDependency(job: JobRow, onFailedPredecessor?: (row: JobRow) => void): string | undefined {
+        return this.videoBlock(job, onFailedPredecessor)?.waitReason;
+    }
+
+    private videoBlock(job: JobRow, onFailedPredecessor?: (row: JobRow) => void): DependencyBlock | undefined {
         if (this.frozenVideoReplay(job)) return;
         const payload = this.payload(job);
         const episodeId = episodeOf(job, payload);
         const state = this.progress(episodeId);
         const segmentId = String(payload.segmentId || "");
         if (job.episode_id && payload.episodeId && job.episode_id !== payload.episodeId) {
-            return "作业分集与当前制作段不匹配，请在当前 Clip 重新发起生成";
+            return block("input", "作业分集与当前制作段不匹配，请在当前 Clip 重新发起生成");
         }
         const blocked = this.videoPromptBlock(episodeId, state, segmentId);
         if (blocked) return blocked;
         const dependencies = this.videoDependencies(episodeId);
         const dependency = dependencies.get(segmentId);
-        if (dependency === undefined) return "等待本段同步到唯一的画布 Clip";
+        if (dependency === undefined) return block("input", "等待本段同步到唯一的画布 Clip");
         if (dependency === null) return;
         const predecessor = (edge: SegmentVideoDependency) => {
             const previous = state?.videoJobsById.get(edge.previousSegmentId);
@@ -246,7 +255,7 @@ export class QueueIndex {
         const pending = (edge: SegmentVideoDependency, job?: JobRow) => edge.previousActive || job?.status === "queued" || job?.status === "running";
         const { exact, label } = predecessor(dependency);
         const waiting = `等待${label}视频完成（尾帧/续接需要它）`;
-        if (pending(dependency, exact)) return waiting;
+        if (pending(dependency, exact)) return block("upstream", waiting);
         // The group head can dispatch multiple Clips in one parent. A completed
         // intermediate scheduler row from a previous run is not a free slot.
         if (dependency.motionContext) {
@@ -254,7 +263,7 @@ export class QueueIndex {
             let edge = dependencies.get(dependency.previousSegmentId);
             while (edge?.motionContext && !visited.has(edge.previousSegmentId)) {
                 const ancestor = predecessor(edge);
-                if (pending(edge, ancestor.exact)) return `等待${ancestor.label}的潜空间连续组完成`;
+                if (pending(edge, ancestor.exact)) return block("upstream", `等待${ancestor.label}的潜空间连续组完成`);
                 visited.add(edge.previousSegmentId);
                 edge = dependencies.get(edge.previousSegmentId);
             }
@@ -266,10 +275,10 @@ export class QueueIndex {
             // manual take was actually committed and selected on this Clip.
             if (recoveredAt === undefined || !(recoveredAt > failedAt)) {
                 if (String(this.payload(exact).canvasSegmentId || "") === dependency.previousCanvasSegmentId) onFailedPredecessor?.(exact);
-                return `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`;
+                return block("upstream", `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`);
             }
         }
-        if (!dependency.previousReady) return waiting;
+        if (!dependency.previousReady) return block("upstream", waiting);
     }
 
     permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {

@@ -36,6 +36,7 @@ interface StatusInput {
     poolRunning: Readonly<Record<PoolName, number>>;
     poolLimit(pool: PoolName): number;
     retryAt: ReadonlyMap<string, number>;
+    isRestoring?(job: JobRow): boolean;
     now: number;
 }
 
@@ -62,34 +63,41 @@ function jobsAhead(jobs: JobRow[]) {
     return ahead;
 }
 
-function waitReason(job: JobRow, input: StatusInput, ahead: number): string | null {
+type WaitKind = "resource" | "upstream" | "input" | "verification" | "restoring" | "retry" | "dispatch" | "paused";
+function wait(waitKind: WaitKind, waitReason: string) { return { waitKind, waitReason }; }
+
+// Display evidence only; status, dispatch, retry and accounting still use the lifecycle row.
+function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     const { pipeline, queue, gates } = input;
     const payload = queue.payload(job);
     const observing = jobObservationWait(job, payload);
-    if (observing) return observing;
+    if (job.status === "running" && input.isRestoring?.(job)) return wait("restoring", "已取得原任务结果，正在补写制作记录，不会重新生成");
+    if (observing) return wait("verification", observing);
     if (!pipeline || job.status !== "queued") return null;
+    if (pipeline.status === "paused") return wait("paused", pipeline.pause_reason === "manual" || !pipeline.pause_reason ? "制作已暂停，继续制作后恢复调度" : pipeline.pause_reason);
+    if (job.kind === "segment_prompt" && payload.directWrite) return wait("verification", "等待核对当前 Clip 的提示词写入结果，不会重复提交");
     const episodeId = episodeOf(job, payload);
-    if (input.accountFull) return "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交";
+    if (input.accountFull) return wait("resource", "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交");
     const pool = POOL_OF_KIND[job.kind as JobKind];
     if (pool) {
         const limit = input.poolLimit(pool);
         if (input.poolRunning[pool] >= limit) {
-            return `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`;
+            return wait("resource", `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`);
         }
     }
-    const dependency = queue.dependency(job);
+    const dependency = queue.dependencyBlock(job);
     if (dependency) return dependency;
     const progress = queue.progress(episodeId);
-    if (progress?.lateAssets.length) return `等待补全后出现角色、道具或场景的外貌：${progress.lateAssets.join("、")}`;
-    if (input.now < (input.retryAt.get(job.id) || 0)) return "等待重试";
+    if (progress?.lateAssets.length) return wait("upstream", `等待补全后出现角色、道具或场景的外貌：${progress.lateAssets.join("、")}`);
+    if (input.now < (input.retryAt.get(job.id) || 0)) return wait("retry", "等待重试");
     const permission = queue.permission(job, pipeline, gates);
-    if (permission) return permission;
+    if (permission) return wait("input", permission);
     if (progress && ["video", "segment_video", "prompts", "assets"].includes(job.stage)) {
         const images = progress.pendingImages.filter(image => image.id !== job.id);
-        if (images.length) return `等待参考图生成：${images.map(image => image.label || image.id).join("、")}`;
+        if (images.length) return wait("upstream", `等待参考图生成：${images.map(image => image.label || image.id).join("、")}`);
     }
-    if (pipeline.media_mode !== "auto" && !gates.released.has("all") && !gates.released.has(episodeId)) return "本集尚未放行生图";
-    return "排队中，等待调度提交";
+    if (pipeline.media_mode !== "auto" && !gates.released.has("all") && !gates.released.has(episodeId)) return wait("input", "本集尚未放行生图");
+    return wait("dispatch", "排队中，等待调度提交");
 }
 
 function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState, failures: ReadonlyMap<string, Record<string, unknown>>) {
@@ -218,7 +226,7 @@ export function projectQueueStatus(input: StatusInput) {
             retryBlockReason: null, ...failures.get(job.id),
             createdAt: job.created_at ?? null, startedAt: job.started_at ?? null, finishedAt: job.finished_at ?? null,
             durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
-            attempts: jobAttempts(job.attempts_json), waitReason: waitReason(job, input, ahead.get(job.id) ?? 0),
+            attempts: jobAttempts(job.attempts_json), ...(queueWait(job, input, ahead.get(job.id) ?? 0) ?? { waitKind: null, waitReason: null }),
         };
         if (!job.stage.startsWith("segment_")) jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common });
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {

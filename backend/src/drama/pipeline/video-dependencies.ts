@@ -1,4 +1,4 @@
-import { h3PreviousClip, type H3BoundaryIndex } from "../../canvas/h3-boundary-source.js";
+import { h3PreviousClip, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "../../canvas/h3-boundary-source.js";
 import { h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-run-input.js";
 import { segmentExecutionTargets, type SegmentExecutionOwner } from "../segment-execution.js";
 
@@ -48,7 +48,7 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
         const previousTarget = targets.get(previousSegmentId);
         const ownsPrevious = !previousSegmentId || (previousTarget?.nodeId === sourceNodeId && previousTarget?.clip.id === previous.id);
         const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId) && previous.inputOutdated !== true
-            && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
+            && !unverifiedFormalHistoryTake(previous) && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
         const previousActive = [previous.runtimeTaskId, previous.runtimeRunId, previous.parentTaskId]
             .some(id => typeof id === "string" && id !== "" && isTaskActive(id));
         const logId = typeof previous.generationLogId === "string" ? previous.generationLogId : "";

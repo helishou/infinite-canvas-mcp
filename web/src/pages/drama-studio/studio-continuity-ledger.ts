@@ -18,3 +18,11 @@ export function continuityLedgerChanges(currentLedger: Row | undefined, nextLedg
         ];
     });
 }
+
+/** Ignore stale or ambiguous route targets; a shot id is local to an episode. */
+export function studioContinuityShot(query: URLSearchParams, episodeId: string, dramaId?: string) {
+    if (!dramaId || query.get("dramaId") !== dramaId || query.get("episodeId") !== episodeId || query.get("workspace") !== "continuity"
+        || ["dramaId", "episodeId", "workspace", "target"].some(key => query.getAll(key).length !== 1)) return undefined;
+    const target = query.get("target");
+    return target?.startsWith("shot:") && target.slice(5).trim() ? target.slice(5) : undefined;
+}

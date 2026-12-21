@@ -891,6 +891,8 @@ export class DramaPipeline {
     private readonly pauseReports = new Map<string, DramaPipelinePauseReport>();
     /** jobId → 当前这次执行的令牌：暂停后退回队列又被 resume 重新领取时，旧执行的迟到结果不得结算新作业。 */
     private readonly runTokens = new Map<string, string>();
+    // Exists only while applying an already completed receipt. A saved recoveryTaskId alone is not progress.
+    private readonly restoringResults = new Map<string, JobRow>();
     private readonly segmentQueueReader?: StudioSegmentQueueReader;
     private readonly commitRender?: DramaPipelineOptions["commitRender"];
     private readonly startPinnedSegmentVideo?: DramaPipelineOptions["startPinnedSegmentVideo"];
@@ -1827,8 +1829,14 @@ export class DramaPipeline {
             readPromptInput: this.segmentQueueReader?.readPromptInputs
                 ? (episodeId, targetId) => this.segmentQueueReader!.readPromptInputs!(episodeId, targetId).get(targetId) : undefined,
             locallyRunning: jobId => this.runTokens.has(jobId),
-            repairResult: (job, task) => job.kind === "render" ? this.finishRender(job)
-                : this.repairSegmentPromptFromTask(job.id, task, job),
+            repairResult: async (job, task) => {
+                this.restoringResults.set(job.id, job);
+                try {
+                    return await (job.kind === "render" ? this.finishRender(job) : this.repairSegmentPromptFromTask(job.id, task, job));
+                } finally {
+                    if (this.restoringResults.get(job.id) === job) this.restoringResults.delete(job.id);
+                }
+            },
             retryTime: attempt => Date.now() + backoffMs(attempt),
             afterCommit: (job, retryAt) => {
                 if (retryAt !== undefined) this.retryAt.set(job.id, retryAt);
@@ -4821,7 +4829,12 @@ export class DramaPipeline {
                 lastResult: this.pauseReports.get(dramaId) || null,
             },
             ...projectQueueStatus({
-                pipeline, queue, gates, accountFull: this.effectiveActive() >= this.globalLimit,
+                pipeline, queue, gates,
+                isRestoring: job => {
+                    const receipt = this.restoringResults.get(job.id);
+                    return !!receipt && !!job.task_id && receipt.task_id === job.task_id && receipt.attempt === job.attempt && receipt.started_at === job.started_at;
+                },
+                accountFull: this.effectiveActive() >= this.globalLimit,
                 poolRunning: this.poolRunning, poolLimit: pool => this.poolLimitOf(dramaId, pool, runtime),
                 retryAt: this.retryAt, now: Date.now(),
             }),
@@ -5113,6 +5126,8 @@ export class DramaPipeline {
                             error: rowError,
                             retryBlockReason: real && mapped === "failed" ? jobRetryBlockReason(real) : null,
                             retryVersion: real && mapped === "failed" ? retryVersion(real) : undefined,
+                            // Only a live, matching video execution can supply a channel wait.
+                            waitKind: !observationWait && ownsWait && videoTaskId && waiting && (mapped === "running" || mapped === "queued") ? "channel" : null,
                             waitReason: observationWait
                                 || (ownsWait && (!videoTaskId || mapped === "queued" || mapped === "running") ? waiting : "") || staleNote || null,
                             segmentId: String(segment.id || ""),

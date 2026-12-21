@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { isOwnedH3ExecutionNode, type SegmentExecutionOwner } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { mediaStorageKey, recordOf, type H3Segment } from "./h3-run-input.js";
 
@@ -69,10 +70,18 @@ export function h3TailSourceTask(previous: H3Segment) {
 }
 
 /** Explain one external dependency without searching history or using another Clip's take. */
+/** Manual selection keeps an archived video visible without certifying it as a reusable input. */
+export function unverifiedFormalHistoryTake(segment: Record<string, unknown>) {
+    if (segment.cacheFingerprint) return false;
+    const take = selectedH3Take(segment);
+    return take?.source === "restore" && Boolean(take.productionSelection);
+}
+
 export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
     if (!previous.id) return "未找到唯一的前置 Clip 绑定";
     if (previous.firstPassReady === true || previous.status === "awaiting_confirmation") return "上一段只有待确认的一采结果";
     if (previous.inputOutdated === true) return "上一段的选中成片已过期";
+    if (unverifiedFormalHistoryTake(previous)) return "上一段选中的历史视频尚未核实生成输入";
     if (["queued", "loading", "running", "error", "failed", "cancelled"].includes(String(previous.status))) return "上一段本轮尚未成功收片";
     const key = previous.resultStorageKey || mediaStorageKey(String(previous.result || ""));
     if (key && !archiveExists(key)) return "上一段的选中视频归档不存在";

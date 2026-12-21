@@ -88,6 +88,14 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.deepEqual(missing.jobs, []);
     assert.deepEqual(missing.segmentJobs, []);
     assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "无法核对本段当前制作稿与画布，请刷新后重试", "no formal Clip reader was attached");
+    const video = "show:live:segment_video:2";
+    store.claimById(video);
+    store.markRunning(video, "exact-original");
+    store.setJobRecovery(video, { awaitingObservationForTaskId: "exact-original" });
+    const recent = (await read("/status")).segmentJobs.find((row: any) => row.jobId === video);
+    assert.equal(recent.status, "running", "a cached queued row cannot undo the claim");
+    assert.equal(recent.waitKind, "verification");
+    assert.equal(recent.runtimeTaskId, "exact-original");
     db.setSetting("drama.pipeline.options.show", { acceptingWork: false, sampleMode: true, budgetMicrocredits: 123 });
     db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='live'").run(now);
     const archived = await read("/status?segmentJobs=0");

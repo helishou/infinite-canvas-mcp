@@ -5,7 +5,15 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Restore a formal Clip take whose prompt, shots, references and settings still match, then reload. It should be ready without another generation. Older previewable takes without enough evidence should be unverified. In two tabs, change the same outfit and confirm the other tab refreshes after the conflict without overwriting it.
+
+Open the ledger from Shot 3 and reload: Shot 3 should remain selected. Edit the same shot in two tabs; after one saves, the other must retain its rejected draft for review. Discard it to display only the saved change.
+
+Open the Studio queue and compare a running job with one waiting on capacity, an earlier Clip, user input, or an unverified receipt. Only the executing job should spin. While a completed result is being written back, the row should show restoration. Leave its details open and confirm they refresh on completion.
+
 ## Direct Tela H3 execution
+
+- Select an older H3 take with no displayed Clip number. A matching frozen Clip and completed child receipt must restore the archived edit; a take with no linked task should remain preview-only.
 
 Configure the Tela upstream through `COMFYUI2API_TELA_URL` on the standalone comfyui2api server. Connect that engine channel in Canvas, refresh its models, then select `tela-h3` (Tela · MiniMax H3) in a Studio Clip or H3 node. Regular image, video, and audio references use native media inputs; explicitly marked first and last frames use dedicated fields. A previous tail frame used as a regular reference stays a regular reference. Verify preflight, queued execution, and result archival. Both output dimensions must be multiples of 32, and anchor support depends on the checkpoint loaded in Tela. This route does not support ComfyUI revision pins or latent continuation, and Canvas does not mark a submitted task cancelled without remote confirmation.
 

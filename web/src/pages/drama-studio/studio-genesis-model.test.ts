@@ -112,3 +112,13 @@ test("画布有真实任务但剧目级作业无记录，不漏报、不冒充�
     assert.deepEqual(studioProgressCounts({ ...pipeline, segmentJobs: [{ status: "running", runtimeTaskId: "T1" }] }, clips),
         { running: 1, queued: 0, succeeded: 0 });
 });
+
+test("待核验和恢复不冒充生成；终态忽略陈旧的等待信息，未列出的正式作业仍计入", () => {
+    const p = snapshot([{ id: "b", stage: "bible", status: "running", waitKind: "verification", waitReason: "等原回执" }]);
+    p.segmentJobs = [{ jobId: "r", status: "running", waitKind: "restoring" }, { status: "succeeded", waitKind: "verification" }];
+    assert.deepEqual(studioProgressCounts(p), { running: 0, queued: 2, succeeded: 1 });
+    assert.equal(progress(p).state, "queued");
+    assert.equal(progress(p).description, "等原回执");
+    p.jobCounts = { running: 3, queued: 1, succeeded: 1, failed: 0 };
+    assert.deepEqual(studioProgressCounts(p), { running: 1, queued: 3, succeeded: 1 });
+});

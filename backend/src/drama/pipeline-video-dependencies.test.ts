@@ -75,6 +75,18 @@ test("dispatch and status follow same-node saved edges, not episode indexes, whi
     assert.deepEqual(launched, ["unrelated", "dependent", "source"], "removing the edge does not reorder the remaining ready jobs");
 });
 
+test("a manually selected but unverified formal history take cannot supply a pipeline tail frame", () => {
+    const key = "video:archived", log = "historical-log";
+    const take = clip("source", { tailFrameContinuation: true, result: "/old.mp4", resultStorageKey: key,
+        generationLogId: log, results: [{ source: "restore", generationLogId: log, storageKey: key, productionSelection: { generationLogId: log } }] });
+    const read = () => readSegmentVideoDependencies([node("scene", [take, clip("dependent")])], owner, {}, () => false).get("dependent");
+    assert.equal(read()?.previousReady, false);
+    Object.assign(take, { cacheFingerprint: "a".repeat(64) });
+    assert.equal(read()?.previousReady, true);
+    Object.assign(take, { inputOutdated: true });
+    assert.equal(read()?.previousReady, false);
+});
+
 test("valid predecessor media from a prior manual run satisfies continuation without a scheduler row", t => {
     const { db, enqueue, store, reason } = fixture(t);
     enqueue("p-dependent", "segment_prompt", 0, "dependent");
