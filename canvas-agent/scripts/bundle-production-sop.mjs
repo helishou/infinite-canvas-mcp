@@ -19,5 +19,3 @@ fs.rmSync(target, { recursive: true, force: true });
 // 目录复制走异步 cp:部分 Node 22 的 Windows 构建里 fs.cpSync 递归复制会直接终止进程
 // (0xC0000409,无异常无输出),整个构建表现为静默失败。
 await cp(source, target, { recursive: true, dereference: false });
-fs.mkdirSync(path.join(packageRoot, "dist", "skills"), { recursive: true });
-fs.copyFileSync(path.join(packageRoot, "src", "skills", "compile-preflight.py"), path.join(packageRoot, "dist", "skills", "compile-preflight.py"));

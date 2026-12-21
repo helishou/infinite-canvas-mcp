@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDirectorSourcePatch, changedModelTextIdDiagnostics, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionPreflightSchema,productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, productionPreflightSchema,productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -287,10 +287,9 @@ test("a retained Ref2VA receipt uses its original compiler policy after scoped c
     assert.equal(ref2vaPromptDiagnostics(director, null).length, 1);
 });
 
-test("manual compilation is retired while the internal compiler schema still supports legacy work", () => {
+test("manual compilation is retired from tools and requests", () => {
     assert.ok(!Object.hasOwn(toolInputSchemas, "production_compile"));
     assert.ok(!Object.hasOwn(toolInputSchemas, "production_apply_compilation"));
-    assert.equal(productionCompileSchema.safeParse({ expectedRevision: 1 }).success, true, "internal compiler inputs need no transport operation id");
     assert.equal(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success, false);
     const contract = productionOperationContract();
     assert.equal(Object.hasOwn(contract.requests, "compile"), false);
@@ -300,32 +299,13 @@ test("manual compilation is retired while the internal compiler schema still sup
 
 test("diagnostic actions override severity and retain legacy error compatibility", () => {
     const qualityError: ProductionDiagnostic = { code: "QUALITY_ADVICE", path: "segment.prompt", targetId: "SEG1", message: "Improve wording", severity: "error", blockingActions: [] };
-    assert.equal(diagnosticBlocksAction(qualityError, "compile"), false);
     assert.equal(diagnosticBlocksAction(qualityError, "generate"), false);
 
     const missingMedia: ProductionDiagnostic = { code: "REFERENCE_MISSING", path: "segment.references", targetId: "SEG1", message: "Selected image is unavailable", severity: "warning", blockingActions: ["generate"] };
-    assert.equal(diagnosticBlocksAction(missingMedia, "compile"), false);
     assert.equal(diagnosticBlocksAction(missingMedia, "generate"), true);
 
     const legacy: ProductionDiagnostic = { code: "LEGACY_SOURCE_INVALID", path: "director.source", message: "Invalid source", severity: "error" };
-    assert.equal(diagnosticBlocksAction(legacy, "compile"), true);
-});
-
-test("compact compiler diagnostics distinguish action, target and global failures, including older receipts", () => {
-    const advisory = { severity: "error", blocksCompilation: true, blockingActions: [] };
-    const missingMedia = { ...advisory, blockingActions: ["generate"] };
-    const explicit = { severity: "warning", blocksCompilation: false, blockingActions: ["compile"] };
-    assert.equal(blocksCompilationDiagnostic(advisory), false);
-    assert.equal(blocksCompilationDiagnostic(missingMedia), false);
-    assert.equal(diagnosticBlocksAction(missingMedia, "generate"), true);
-    assert.equal(blocksCompilationDiagnostic(explicit), true);
-    assert.equal(blocksCompilationDiagnostic({ severity: "unverified" }), false);
-    assert.equal(blocksCompilationDiagnostic({ severity: "error", blocksCompilation: false }), false);
-    assert.equal(blocksCompilationDiagnostic({ blocksCompilation: true }), true);
-    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE" }), true);
-    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE", ...missingMedia }), false);
-    assert.equal(isGlobalCompilationBlocker({ code: "INVALID_SCHEMA", targetId: "A", ...explicit }), false);
-    assert.equal(isGlobalCompilationBlocker({ code: "UNSCOPED_QUALITY_DIAGNOSTIC", ...explicit }), false);
+    assert.equal(diagnosticBlocksAction(legacy, "generate"), true);
 });
 
 test("production spec fields patch document-level settings with strict shapes", () => {

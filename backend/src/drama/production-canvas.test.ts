@@ -31,7 +31,6 @@ import { NativeProductionGeneration } from "./native-generation.js";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationScopeInput, currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
-import type { compileAchengDirector } from "@basketikun/canvas-agent/skills/acheng";
 import { directorSourceV2Diagnostics, emptyEpisodeProduction, productionEditSchema, productionWriteReceipt } from "@basketikun/canvas-agent/drama/production-contract";
 import express from "express";
 import { once } from "node:events";

@@ -6,7 +6,7 @@
 - [新增] H3 制作台可选择执行引擎发布的 Tela 直连视频模型，沿现有队列提交与归档。
 - [修复] 正式 Clip 的「设为当前」同步恢复该版本留存的提示词与分镜；旧记录缺少快照时明确提示。
 - [调整] 旧版制作台编辑器、对象抽屉与专用浏览器夹具全部删除：连续性账本改由新版制作台页签直接读取与保存，画布页对象抽屉只保留跳转新版制作台的入口；旧返修刷新操作从制作合同移除。
-- [调整] 旧制作台的编译服务（ProductionCompilationService / Acheng 编译 worker / 历史编译回执路由）与其专属测试全部删除；MCP 不再暴露任何旧编译工具，`production_preflight` 的只读编译检查与现行 H3 流水线保持不变。
+- [调整] 旧制作台的编译执行链全部删除：ProductionCompilationService、Acheng 编译 worker、历史编译回执路由，`production_preflight` 的 compile action 分支、`compileAchengDirector`、`preflightCompilationDirector`、`compile-preflight.py` 及其专属测试与 dist 产物。MCP 不再暴露任何旧编译工具；现行源稿校验、制作稿哈希与 H3 流水线保持不变。
 - [修复] 确认视频已取消后可立即重新生成；同一次重试不会重复入队。
 - [修复] 视频按当前正式 Clip 的提示词判定就绪；无执行来源的旧提示词作业不再占用队列。
 - [修复] 自动撰写按正式分镜帧数生成镜号与切点，错误的镜号或时间不会覆盖已有提示词。

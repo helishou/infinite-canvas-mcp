@@ -114,8 +114,7 @@ if not compiler.is_file() or not overlay.is_dir():
 
 # Load the current project-owned files before the managed compile_h3.py imports
 # their names. The base compiler and its dependencies stay on the verified runtime.
-runtime_scripts = (Path(arguments[0]).resolve() / "scripts"
-                   if compiler.name == "compile-preflight.py" and arguments else compiler.parent)
+runtime_scripts = compiler.parent
 sys.path.insert(0, str(runtime_scripts))
 load("continuity_v2", runtime_scripts / "continuity_v2.py")
 load("h3_contract", runtime_scripts / "h3_contract.py", fix_speech_remap)

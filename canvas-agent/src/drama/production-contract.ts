@@ -288,17 +288,7 @@ export function isClothingPictureBinding(bindingValue: unknown) {
         ? bindingValue as Record<string, unknown> : {};
     return Array.isArray(binding.provides) && binding.provides.map(String).some((value: string) => value === "clothing" || value === "wardrobe");
 }
-export const productionCompilationScopeSchema = z.object({ sceneId: id.optional(), targetIds: z.array(id).min(1).optional(), output: z.literal("selected").optional() }).strict().refine(scope => Boolean(scope.sceneId || scope.targetIds?.length), "编译范围不能为空");
-export const productionCompileSchema = z.object({
-    operationId: id.optional(),
-    expectedRevision: z.number().int().nonnegative().describe("读取制作稿的基线 revision；编译使用 Backend 当前已保存源稿，并在完成/应用时校验目标输入 manifest"),
-    // Kept for compatibility with older HTTP clients. Backend compilation must
-    // use its saved draft; a caller-provided snapshot is never authoritative.
-    director: directorProductionSchema.optional().describe("已废弃并忽略；编译始终使用 Backend 已保存的正式制作稿。"),
-    scope: productionCompilationScopeSchema.optional(),
-    /** 编译成功后由 Backend 作业立即应用该 preparedId；调用方无需再拿 preparedId 调 apply。 */
-    apply: z.boolean().optional().describe("true 时编译成功后自动应用；沿内部编译回执读取 applyStatus（历史场次兼容）"),
-}).strict();
+export const productionPublishScopeSchema = z.object({ sceneId: id.optional(), targetIds: z.array(id).min(1).optional(), output: z.literal("selected").optional() }).strict().refine(scope => Boolean(scope.sceneId || scope.targetIds?.length), "发布范围不能为空");
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */
 export const promptSourceMapSchema = z.object({
     version: z.literal(1), offsetUnit: z.literal("utf16"), segmentId: id, sourceHash: hash, promptHash: hash,
@@ -1033,7 +1023,7 @@ export const activeProductionOperationSchema = z.discriminatedUnion("type", [act
 export const activeProductionEditSchema: typeof productionEditSchema = productionEditSchema.extend({
     ops: z.array(activeProductionOperationSchema.superRefine(validateProductionOperationInput)).min(1),
 });
-export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionCompilationScopeSchema.optional() }).strict();
+export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionPublishScopeSchema.optional() }).strict();
 export const directorRunStartSchema = z.object({ runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id).min(1), scope: z.enum(["selected", "all_ready"]).default("selected") }).strict();
 export const directorRunControlSchema = z.object({ runId: id }).strict();
 export const productionContractQuerySchema = z.object({
@@ -1065,12 +1055,10 @@ export const productionPreflightSchema = z.object({
 type ProductionPreflightRequest =
     | { action: "edit"; request: z.infer<typeof productionEditSchema> }
     | { action: "publish"; request: z.infer<typeof productionPublishSchema> }
-    | { action: "compile"; request: z.infer<typeof productionCompileSchema> }
     | { action: "generate"; request: z.infer<typeof directorRunStartSchema> };
 export const productionPreflightRequestSchema: z.ZodType<ProductionPreflightRequest, z.ZodTypeDef, any> = z.discriminatedUnion("action", [
     z.object({ action: z.literal("edit"), request: productionEditSchema }),
     z.object({ action: z.literal("publish"), request: productionPublishSchema }),
-    z.object({ action: z.literal("compile"), request: productionCompileSchema }),
     z.object({ action: z.literal("generate"), request: directorRunStartSchema }),
 ]);
 export type ProductionNextAction = { action: "correct_source" | "refresh" | "configure" | "read_run" | "review" | "wait"; message: string; tool?: string; input?: Record<string, unknown> };
@@ -1097,22 +1085,7 @@ export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | Diagno
     return diagnostic.severity === "error" && (action !== "compile" || diagnostic.blocksCompilation !== false);
 }
 
-/** Old compiler records with no recognized severity were treated as errors. */
-export function blocksCompilationDiagnostic(item: DiagnosticActionFields) {
-    const severity = item.severity === "warning" || item.severity === "unverified" ? item.severity : "error";
-    return diagnosticBlocksAction({ severity, blockingActions: item.blockingActions, blocksCompilation: item.blocksCompilation }, "compile");
-}
-
-// A missing target alone does not turn a quality issue into a global rejection.
-const globalCompilationFailures = new Set([
-    "COMPILE_STAGE_NOT_READY", "COMPILE_HISTORICAL_FIXTURE", "COMPILE_PREFLIGHT_UNAVAILABLE",
-    "ENGINE_UNAVAILABLE", "ENGINE_MISMATCH", "INVALID_SCHEMA", "SOURCE_HASH_MISMATCH",
-]);
-export function isGlobalCompilationBlocker(item: DiagnosticActionFields & { code?: string; targetId?: string }) {
-    return !item.targetId && globalCompilationFailures.has(item.code || "") && blocksCompilationDiagnostic(item);
-}
-
-export type ProductionPreflight = { batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; compileReady?: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
+export type ProductionPreflight = { batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 
 export type ProductionScene = z.infer<typeof productionSceneSchema>;

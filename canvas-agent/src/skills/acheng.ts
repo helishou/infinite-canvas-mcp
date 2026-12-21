@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
-import { directorModules, directorProductionSchema, productionOperationSchema, canonicalProduction, isSubjectPromptAssembly, resolveSubjectPictureBindingIds, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
+import { directorModules, directorProductionSchema, productionOperationSchema, canonicalProduction, isSubjectPromptAssembly, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
 import { productionOperationContract, schemaDiagnostics, ProductionValidationError, applyDirectorSourcePatch, ref2vaPromptDiagnostics, continuityBoundaryDiagnostics } from "../drama/production-validation.js";
 
 const canvasRepositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -27,124 +27,6 @@ export function defaultAchengHome(repositoryRoot = canvasRepositoryRoot): string
 let discoveredPython: string | undefined;
 let discoveredPythonLauncher: string[] | undefined;
 let useDiscoveredPythonLauncher = false;
-/** Only isolated compilation copies consume Backend-approved bindings; never change authored source. */
-function hydrateScopedApprovedInputs(director: DirectorProduction, resolver?: (targetId: string, label: string) => string | undefined) {
-    if (!director.source._canvas_compilation_scope || !resolver) return;
-    const scope = director.source._canvas_compilation_scope as Record<string, any>;
-    for (const segment of (director.source.segments || []) as Array<Record<string, any>>) {
-        const shift = scope.frameShifts?.[segment.shot_ids?.[0]] || 0;
-        for (const ref of [...(segment.references || []), ...(segment.subjects || [])]) {
-            if (typeof ref.start_frame !== "number" || typeof ref.end_frame !== "number") continue;
-            const outside = ref.start_frame < segment.start_frame || ref.end_frame > segment.end_frame;
-            if (outside && ref.start_frame + shift >= segment.start_frame && ref.end_frame + shift <= segment.end_frame) {
-                ref.start_frame += shift; ref.end_frame += shift;
-            }
-        }
-    }
-    const plans = Array.isArray(director.source.asset_plan) ? director.source.asset_plan as Array<Record<string, any>> : [];
-    const files = new Map<string, string>();
-    for (const plan of plans) {
-        const id = String(plan.asset_id || plan.id || ""), asset = director.assets[id];
-        if (!asset || !["approved", "generated"].includes(asset.status)) continue;
-        const file = resolver(id, "asset");
-        if (!file || !fs.existsSync(file)) throw new Error(`素材 ${id} 缺少真实编译输入`);
-        if (!asset.sha256 || crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== asset.sha256) throw new Error(`素材 ${id} 字节已变化`);
-        if (plan.version && String(plan.version) !== asset.version) throw new Error(`素材 ${id} 的源版本未更新`);
-        plan.status = asset.status; plan.file = file; plan.sha256 = asset.sha256;
-        files.set(id, file);
-    }
-    const source = director.source as Record<string, any>;
-    const anchor = source.style_lock && director.assets[source.style_lock.anchor_asset_id];
-    const anchorFile = source.style_lock && files.get(source.style_lock.anchor_asset_id);
-    if (anchorFile && anchor && ["approved", "generated"].includes(anchor.status)) {
-        if (source.style_lock.anchor_version !== anchor.version) throw new Error("风格母图版本与风格绑定不符");
-        source.style_lock.status = anchor.status;
-        source.style_lock.approved_file = anchorFile;
-        source.style_lock.approved_sha256 = anchor.sha256;
-    }
-    for (const item of [...(source.asset_cards || []), ...(source.segments || [])]) for (const ref of item.references || []) {
-        const id = String(ref.asset_id || ""), asset = director.assets[id], file = files.get(id);
-        if (!file || !asset) continue;
-        if (ref.asset_version && ref.asset_version !== asset.version || ref.sha256 && ref.sha256 !== asset.sha256) throw new Error(`参考 ${id} 声明的批准版本已过期`);
-        ref.file = file; ref.sha256 = asset.sha256;
-    }
-    director.sourceHash = crypto.createHash("sha256").update(canonicalProduction(director.source)).digest("hex");
-}
-
-/** Freeze only the selected Subject and keyframe image results into the compiler's scratch source. */
-function hydrateSubjectPictureSources(director: DirectorProduction, resolver?: (targetId: string, label: string) => string | undefined) {
-    if (!isSubjectPromptAssembly(director.source) || !resolver) return;
-    const subjects = (Array.isArray(director.source.subject_registry) ? director.source.subject_registry : []) as Array<Record<string, any>>;
-    const subjectById = new Map(subjects.map(subject => [String(subject.id), subject]));
-    const selected = new Map<string, { assetId: string; subjectId: string; kind: "subject" | "keyframe" | "composition"; role: string; binding: Record<string, any> }>();
-    const segments = (Array.isArray(director.source.segments) ? director.source.segments : []) as Array<Record<string, any>>;
-    const videoShotIds = new Set(segments
-        .flatMap(segment => (segment.shot_ids || []).map(String)));
-    // Scoped incremental compiles only freeze Subject pictures required by
-    // Ref2VA outputs. Other modes still carry subject usage for continuity,
-    // but their compiler input must not require picture files that the scope
-    // deliberately omitted.
-    const subjectReferenceShotIds = new Set(segments.filter(segment => String(segment.mode) === "Ref2VA")
-        .flatMap(segment => (segment.shot_ids || []).map(String)));
-    for (const shot of (Array.isArray(director.source.shots) ? director.source.shots : []) as Array<Record<string, any>>) {
-        if (!videoShotIds.has(String(shot.id))) continue;
-        for (const usage of subjectReferenceShotIds.has(String(shot.id)) && Array.isArray(shot.subject_usages) ? shot.subject_usages : []) {
-            const subjectId = String(usage.subjectId || "");
-            const subject = subjectById.get(subjectId);
-            for (const bindingId of resolveSubjectPictureBindingIds(subject, usage).bindingIds) {
-                const binding = (subject?.pictureBindings || []).find((item: Record<string, any>) => String(item.id) === bindingId);
-                if (binding) selected.set(bindingId, { assetId: String(binding.assetId), subjectId, kind: "subject", role: String((binding.provides || [])[0] || "identity"), binding });
-            }
-        }
-        for (const frame of (Array.isArray(shot.keyframes) ? shot.keyframes.filter((item: Record<string, any>) => item.requiredForSubmission && item.anchor !== "composition") : []) as Array<Record<string, any>>) {
-            selected.set(String(frame.id), { assetId: String(frame.assetId || frame.id), subjectId: String((frame.subjectIds || [])[0] || ""), kind: "keyframe", role: "keyframe", binding: frame });
-        }
-        for (const reference of (Array.isArray(shot.reference_requirements) ? shot.reference_requirements.filter((item: Record<string, any>) => item.requiredForSubmission) : []) as Array<Record<string, any>>) {
-            selected.set(String(reference.id || reference.asset_id), { assetId: String(reference.asset_id), subjectId: String((reference.subjectIds || [])[0] || ""), kind: "composition", role: "composition", binding: reference });
-        }
-        for (const frame of (Array.isArray(shot.keyframes) ? shot.keyframes.filter((item: Record<string, any>) => item.requiredForSubmission && item.anchor === "composition") : []) as Array<Record<string, any>>) {
-            selected.set(String(frame.id), { assetId: String(frame.assetId || frame.id), subjectId: String((frame.subjectIds || [])[0] || ""), kind: "composition", role: "composition", binding: frame });
-        }
-    }
-    const snapshots: Record<string, Record<string, unknown>> = {};
-    for (const [bindingId, item] of selected) {
-        const asset = director.assets[item.assetId];
-        const file = resolver(item.assetId, "asset");
-        if (!asset?.storageKey || !asset.sha256 || !file || !fs.existsSync(file)) throw new Error("Subject picture " + bindingId + " has no frozen verified compiler file");
-        const digest = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-        if (digest !== asset.sha256) throw new Error("Subject picture " + bindingId + " bytes differ from the frozen source result");
-        const selectedResult = asset.selectedResult && typeof asset.selectedResult === "object"
-            ? asset.selectedResult as Record<string, unknown>
-            : undefined;
-        snapshots[bindingId] = {
-            id: bindingId, assetId: item.assetId, assetVersion: asset.version, subjectId: item.subjectId, kind: item.kind, role: item.role,
-            file, sha256: digest, storageKey: asset.storageKey, nodeId: asset.nodeId || item.binding.sourceNode?.nodeId,
-            resultId: item.binding.selection?.resultId || selectedResult?.imageId || "",
-            generationTaskId: asset.generationTaskId || selectedResult?.taskId || "",
-            retain: item.binding.retain || [], exclude: item.binding.exclude || [],
-            purpose: item.binding.purpose,
-            applicableState: item.binding.applicableState || {}, defaultFor: item.binding.defaultFor || [],
-            anchor: item.binding.anchor, localFrame: item.binding.localFrame, requiredForSubmission: item.binding.requiredForSubmission === true,
-        };
-    }
-    (director.source as Record<string, unknown>)._canvas_subject_picture_sources = snapshots;
-    (director.source as Record<string, unknown>)._canvas_subject_source_hash = director.sourceHash;
-}
-/** Freeze exact source-owned audio bytes for the compiler without restoring legacy Segment.references in authored source. */
-function hydrateSubjectAudioSources(director: DirectorProduction, resolver?: (targetId: string, label: string) => string | undefined) {
-    if (!isSubjectPromptAssembly(director.source) || !resolver) return;
-    const snapshots: Record<string, Record<string, unknown>> = {};
-    for (const segment of (Array.isArray(director.source.segments) ? director.source.segments : []) as Array<Record<string, any>>) {
-        for (const binding of Array.isArray(segment.audio_bindings) ? segment.audio_bindings as Array<Record<string, any>> : []) {
-            const id = String(binding.id || ""), label = String(binding.label || ""), file = resolver(String(segment.id || ""), label);
-            if (!id || !file || !fs.existsSync(file)) throw new Error("Subject Prompt v2 audio binding " + id + " has no frozen compiler file");
-            const bytes = fs.readFileSync(file), digest = crypto.createHash("sha256").update(bytes).digest("hex");
-            if (digest !== String(binding.sha256 || "")) throw new Error("Subject Prompt v2 audio binding " + id + " bytes differ from its source hash");
-            snapshots[id] = { file, sha256: digest, storageKey: String(binding.storageKey || ""), nodeId: String(binding.sourceNode?.nodeId || "") };
-        }
-    }
-    (director.source as Record<string, unknown>)._canvas_subject_audio_sources = snapshots;
-}
 /** Resolve once; a configured executable never silently falls back. */
 export function resolveAchengPython() {
     if (process.env.ACHENG_PYTHON) {
@@ -298,240 +180,7 @@ export async function runAchengPythonAsync(args: string[], options: ExecFileSync
     }
 }
 
-/** Compile authored source using the locally active compiler; never call a media model. */
-/** Compiler prompts stay inside the package; media may use only exact verified resolver paths. */
-export function readCompilationReference(output: string, filename: string, verifiedFiles: Array<string | undefined>) {
-    // The compiler reports reference files relative to the compilation root that stages `assets/`
-    // (the parent of the package output), and may report an absolute frozen path. Try the package
-    // first, then that root; both stay behind the same inside-package-or-verified-snapshot check.
-    const roots = [output, path.dirname(output)];
-    const candidates = path.isAbsolute(filename) ? [filename] : roots.map(root => path.resolve(root, filename));
-    const canonical = (file: string) => process.platform === "win32" ? path.resolve(file).toLowerCase() : path.resolve(file);
-    for (const resolved of candidates) {
-        const inside = roots.some(root => canonical(resolved).startsWith(canonical(root) + path.sep));
-        if (!inside && !verifiedFiles.some(file => file && canonical(file) === canonical(resolved))) continue;
-        if (fs.existsSync(resolved)) return fs.readFileSync(resolved);
-    }
-    throw new Error("Compiler reference path is not in the package or verified media snapshot");
-}
 
-function storyboardBindingIdForAsset(assetId: string) {
-    if (!assetId.startsWith("storyboard:")) return "";
-    try { return decodeURIComponent(assetId.slice("storyboard:".length)); }
-    catch { return ""; }
-}
-
-function isSelectedArchivedKeyframe(director: DirectorProduction, assetId: string, storageKey: string, digest: string) {
-    const asset = director.assets[assetId];
-    if (!asset || asset.nodeId || asset.storageKey !== storageKey || asset.sha256 !== digest || !storyboardBindingIdForAsset(assetId)) return false;
-    return (Array.isArray(director.source.shots) ? director.source.shots : []).some((shot: any) =>
-        (Array.isArray(shot.keyframes) ? shot.keyframes : []).some((frame: any) =>
-            String(frame.assetId || frame.id || "") === assetId
-            && frame.requiredForSubmission !== false && frame.anchor !== "composition"
-            && !frame.sourceNode
-            && frame.selection?.mode === "selected_result"
-            && String(frame.selection.resultId || "") === storageKey));
-}
-
-export function compileAchengDirector(input: DirectorProduction, directory: string, resolveReferenceFile?: (targetId: string, label: string) => string | undefined, selectedRuntimeId?: string) {
-    const director = directorProductionSchema.parse(structuredClone(input));
-    hydrateScopedApprovedInputs(director, resolveReferenceFile);
-    // Runtime metadata in the source is descriptive, never a compiler selector.
-    void selectedRuntimeId;
-    const runtime = resolveAchengEngine();
-    director.engine = achengEngineIdentity(runtime);
-    if (JSON.stringify(director.source).includes('"legacy_fixture"')) throw new Error("Historical fixtures cannot be submitted as new production");
-    fs.mkdirSync(directory, { recursive: true });
-    const sourceFile = path.join(directory, "source.json"), output = path.join(directory, "compiled");
-    const plans = (Array.isArray(director.source.asset_plan) ? director.source.asset_plan : []) as Array<Record<string, any>>;
-    const style = director.source.style_lock as Record<string, any> | undefined;
-    const sourceAdjustments: Array<{ path: string; before: string; after: string; reason: string }> = [];
-    if (style?.approved_file && path.isAbsolute(style.approved_file) && resolveReferenceFile) {
-        const frozen = resolveReferenceFile(style.anchor_asset_id, "asset");
-        if (frozen && frozen !== style.approved_file) { sourceAdjustments.push({ path: "style_lock.approved_file", before: style.approved_file, after: frozen, reason: "Use frozen verified style input" }); style.approved_file = frozen; }
-    }
-    if (style?.approved_file && !path.isAbsolute(style.approved_file)) {
-        const anchor = plans.find(p => p.id === style.anchor_asset_id);
-        const original = anchor?.file && path.isAbsolute(anchor.file) ? anchor.file : resolveReferenceFile?.(style.anchor_asset_id, "asset");
-        if (original) {
-            const bytes = fs.readFileSync(original);
-            if (crypto.createHash("sha256").update(bytes).digest("hex") !== style.approved_sha256) throw new Error("Style reference bytes changed");
-            if (anchor?.file && path.isAbsolute(anchor.file)) {
-                sourceAdjustments.push({ path: "style_lock.approved_file", before: style.approved_file, after: anchor.file, reason: "Resolve the same verified anchor file independently of the original working directory" });
-                style.approved_file = anchor.file;
-            } else {
-                const destination = path.resolve(directory, style.approved_file);
-                if (!destination.startsWith(directory + path.sep)) throw new Error("Style reference escapes the compilation directory");
-                fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.writeFileSync(destination, bytes);
-            }
-        }
-    }
-    for (const plan of plans) if (plan.file && path.isAbsolute(plan.file) && resolveReferenceFile) {
-        const original = resolveReferenceFile(String(plan.id || plan.asset_id), "asset");
-        if (original && original !== plan.file) { sourceAdjustments.push({ path: `asset_plan.${plan.id || plan.asset_id}.file`, before: plan.file, after: original, reason: "Use frozen verified compilation input" }); plan.file = original; }
-    }
-    for (const plan of plans) if (plan.file && !path.isAbsolute(plan.file)) {
-        const original = resolveReferenceFile?.(plan.id, "asset");
-        const destination = path.resolve(directory, plan.file);
-        if (!destination.startsWith(directory + path.sep)) throw new Error("Asset path escapes the compilation directory");
-        if (original) { fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); }
-    }
-    for (const card of (Array.isArray(director.source.asset_cards) ? director.source.asset_cards : []) as Array<Record<string, any>>) {
-        for (const ref of card.references || []) {
-            if (!ref.file) continue;
-            if (path.isAbsolute(ref.file)) {
-                const frozen = (ref.asset_id ? resolveReferenceFile?.(ref.asset_id, "asset") : undefined) || resolveReferenceFile?.(card.id, ref.label || `<Picture ${ref.image}>`);
-                if (frozen && frozen !== ref.file) { sourceAdjustments.push({ path: `asset_cards.${card.id}.references.${ref.label || ref.image}.file`, before: ref.file, after: frozen, reason: "Use frozen verified compilation input" }); ref.file = frozen; }
-                continue;
-            }
-            const destination = path.resolve(directory, ref.file);
-            if (!destination.startsWith(directory + path.sep)) throw new Error("Reference path escapes the compilation directory");
-            const original = (ref.asset_id ? resolveReferenceFile?.(ref.asset_id, "asset") : undefined) || resolveReferenceFile?.(card.id, ref.label || `<Picture ${ref.image}>`);
-            if (original) { fs.mkdirSync(path.dirname(destination), { recursive: true }); fs.copyFileSync(original, destination); }
-        }
-    }
-    // Every segment must name the same frozen file as its approved asset plan.
-    // Matching bytes with different paths would otherwise become a blocked draft.
-    for (const segment of (Array.isArray(director.source.segments) ? director.source.segments : []) as Array<Record<string, any>>) {
-        for (const ref of segment.references || []) {
-            const frozen = (ref.asset_id ? resolveReferenceFile?.(ref.asset_id, "asset") : undefined) || resolveReferenceFile?.(segment.id, ref.label || `<Picture ${ref.image}>`);
-            if (frozen && ref.file !== frozen) {
-                sourceAdjustments.push({ path: `segments.${segment.id}.references.${ref.label || ref.image}.file`, before: String(ref.file || ""), after: frozen, reason: "Keep approved asset and segment reference on the same verified frozen file" });
-                ref.file = frozen;
-            }
-        }
-    }
-   director.sourceHash = crypto.createHash("sha256").update(canonicalProduction(director.source)).digest("hex");
-    hydrateSubjectPictureSources(director, resolveReferenceFile);
-    hydrateSubjectAudioSources(director, resolveReferenceFile);
-   fs.writeFileSync(sourceFile, JSON.stringify(director.source), "utf8");
-    const onlyAssets = !Array.isArray(director.source.segments) || !director.source.segments.length;
-    let exitCode = 0;
-    try {
-        const liveCompiler = runtime.liveCompiler;
-        const projectAssetCompiler = liveCompiler
-            ? path.resolve(liveCompiler.directory, "../../.agents/skills/acheng-director/scripts/compile_assets.py")
-            : "";
-        const useProjectAssetCompiler = Boolean(onlyAssets && liveCompiler && fs.existsSync(projectAssetCompiler));
-        const compiler = useProjectAssetCompiler
-            ? projectAssetCompiler
-            : path.join(runtime.path, "scripts", onlyAssets ? "compile_assets.py" : "compile_h3.py");
-        const useLiveCompiler = Boolean(liveCompiler && (!onlyAssets || useProjectAssetCompiler));
-        const args = useLiveCompiler && liveCompiler
-            ? ["-B", "-X", "utf8", liveCompiler.runnerPath, compiler, liveCompiler.directory, sourceFile, "--out", output, "--draft"]
-            : ["-B", "-X", "utf8", compiler, sourceFile, "--out", output, "--draft"];
-        runAchengPython(args, { cwd: runtime.path, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    } catch (error: any) {
-        exitCode = error.status;
-        if (exitCode !== 2 || !fs.existsSync(path.join(output, "index.json"))) throw new Error(`Acheng compiler failed: ${String(error.stderr || error.stdout || error.message).trim()}`);
-    }
-    const readFile = (name: string) => {
-        const file = path.resolve(output, name);
-        if (!file.startsWith(output + path.sep)) throw new Error("Compiler output path escapes its package");
-        return fs.readFileSync(file);
-    };
-    const index = JSON.parse(readFile("index.json").toString("utf8"));
-    const prior = director.artifacts;
-    const diagnostics: ProductionDiagnostic[] = [];
-    director.artifacts = [];
-    for (const [kind, entries] of [["image", index.asset_prompts || index.assets || []], ["h3", index.segments || []]] as const) {
-        for (const entry of entries) {
-            const targetId = entry.asset_id || entry.segment_id;
-            const prompt = readFile(entry.prompt_file || entry.file).toString("utf8");
-            const sha256 = crypto.createHash("sha256").update(prompt).digest("hex");
-            let ready = kind === "h3" ? entry.accepted === true && entry.format_pass === "PASSED" : ["PROMPT_READY", "ready-to-submit-not-generated"].includes(entry.status);
-            for (const item of Array.isArray(entry.quality_diagnostics) ? entry.quality_diagnostics : []) {
-                const actions = Array.isArray(item.blockingActions) ? item.blockingActions.filter((action: unknown): action is NonNullable<ProductionDiagnostic["blockingActions"]>[number] =>
-                    ["edit", "compile", "apply", "publish", "generate"].includes(String(action))) : [];
-                diagnostics.push({
-                    code: String(item.code || "PROMPT_QUALITY"), path: String(item.path || `artifacts.${targetId}`), targetId,
-                    message: String(item.message || "提示词质量建议"), severity: item.severity === "error" ? "error" : "warning", origin: "compiler", blockingActions: actions,
-                });
-            }
-            for (const message of Array.isArray(entry.blockers) ? entry.blockers : []) {
-                const missingReference = entry.status === "DRAFT_MISSING_REFERENCES";
-                diagnostics.push({
-                    code: missingReference ? "COMPILED_REFERENCE_NOT_READY" : "COMPILED_TARGET_INVALID",
-                    path: `artifacts.${targetId}.${missingReference ? "references" : "prompt"}`, targetId,
-                    message: /^'[^'\s]+'$/.test(String(message))
-                        ? `Clip ${targetId} 的编译器查找不到字段或引用 ID ${String(message)}；先按该 Clip 的镜头核对主体、对白与参考绑定`
-                        : String(message),
-                    severity: missingReference ? "warning" : "error", origin: "compiler",
-                    blocksCompilation: !missingReference, blockingActions: [missingReference ? "generate" : "compile"],
-                });
-            }
-            const references: DirectorProduction["artifacts"][number]["references"] = [];
-            for (const ref of entry.references || entry.binding_snapshot?.references || []) {
-                if (!ref.file) continue;
-                const label = ref.label || `<Picture ${ref.image}>`;
-                const bytes = readCompilationReference(output, ref.file, [ref.asset_id ? resolveReferenceFile?.(ref.asset_id, "asset") : undefined, resolveReferenceFile?.(targetId, label)]);
-                const digest = crypto.createHash("sha256").update(bytes).digest("hex");
-                const asset = ref.asset_id ? director.assets[ref.asset_id] : undefined;
-                const segmentSource = (director.source.segments as Array<Record<string, any>> || []).find(segment => segment.id === targetId);
-                const authoredAudio = (segmentSource?.audio_bindings as Array<Record<string, any>> || []).find(binding =>
-                    binding.label === label && binding.sha256 === digest && binding.sourceNode?.nodeId && binding.storageKey);
-                const old = prior.find(a => a.targetId === targetId && a.kind === kind)?.references.find(r => r.label === label && r.sha256 === digest);
-                const canvasStyleAnchorId = String(director.source.style_anchor_node_id || "");
-                const canvasStyleBinding = ref.canvas_style_anchor === true && ref.role === "style"
-                    && String(ref.canvas_node_id || "") === canvasStyleAnchorId
-                    && typeof ref.canvas_storage_key === "string" && ref.canvas_storage_key
-                    ? { nodeId: canvasStyleAnchorId, storageKey: ref.canvas_storage_key, sha256: digest }
-                    : undefined;
-                const audioBinding = authoredAudio ? { nodeId: authoredAudio.sourceNode.nodeId, storageKey: authoredAudio.storageKey } : undefined;
-                const assetId = String(ref.asset_id || "");
-                const directStoryboardBinding = assetId && asset?.storageKey && isSelectedArchivedKeyframe(director, assetId, String(asset.storageKey), digest)
-                    ? { assetId, bindingId: storyboardBindingIdForAsset(assetId), storageKey: String(asset.storageKey), sha256: digest }
-                    : undefined;
-                const binding: { nodeId?: string; bindingId?: string; assetId?: string; storageKey?: string; sha256?: string; version?: string; role?: string } | undefined =
-                    asset?.nodeId && asset.storageKey && asset.sha256 === digest ? asset : canvasStyleBinding || old || audioBinding || directStoryboardBinding;
-                if (!binding || !binding.storageKey || binding.sha256 !== digest || (!binding.nodeId && !binding.bindingId)) {
-                    diagnostics.push({ code: "MISSING_REFERENCE_BINDING", path: `artifacts.${kind}-${targetId}.references`, targetId,
-                        message: `No matching Canvas media binding for ${label}`, severity: "warning", blocksCompilation: false, blockingActions: ["generate"] });
-                    ready = false; continue;
-                }
-                const resolvedAssetId = ref.asset_id || Object.keys(director.assets).find(id => director.assets[id].nodeId === binding.nodeId && director.assets[id].storageKey === binding.storageKey);
-                const card = (director.source.asset_cards as Array<Record<string, any>> || []).find(card => card.id === targetId);
-                const sourceRef = card?.references?.find((item: Record<string, any>) => item.image === ref.image);
-                references.push({ label, ...(binding.nodeId ? { nodeId: binding.nodeId } : {}),
-                    ...(binding.bindingId ? { bindingId: binding.bindingId } : {}),
-                    ...(binding.assetId || resolvedAssetId ? { assetId: binding.assetId || resolvedAssetId } : {}),
-                    storageKey: binding.storageKey, sha256: digest, role: ref.role || old?.role || "reference",
-                    ...(resolvedAssetId ? { assetVersion: director.assets[resolvedAssetId]?.version } : {}),
-                    ...(sourceRef?.preserve !== undefined ? { preserve: sourceRef.preserve } : {}), ...(sourceRef?.exclude !== undefined ? { exclude: sourceRef.exclude } : {}) });
-            }
-            director.artifacts.push({ id: `${kind}-${targetId}`, kind, targetId, prompt, sha256, sourceHash: director.sourceHash, status: ready ? "ready" : "draft", references,
-               receipt: { sourceHash: director.sourceHash, promptHash: sha256, engineRuntimeId: runtime.runtimeId, engine: director.engine, validator: onlyAssets ? "compile_assets/validate_asset_entries" : "compile_h3/validate_package",
-                    ...(entry.source_map ? { sourceMap: entry.source_map } : {}),
-                   diagnostics: { englishWords: entry.detailed_description_english_words ?? null, detailPolicy: entry.h3_detail_policy ?? null, blockers: entry.blockers || [], formatPass: entry.format_pass || null, accepted: entry.accepted ?? ready } } });
-        }
-    }
-    if (Array.isArray(director.source.asset_cards)) {
-        director.source.asset_cards = (director.source.asset_cards as Array<Record<string, any>>).map(card => ({
-            ...card,
-            references: Array.isArray(card.references) ? card.references.filter((ref: Record<string, any>) => ref.canvas_style_anchor !== true) : card.references,
-        }));
-    }
-    delete (director.source as Record<string, unknown>)._canvas_subject_picture_sources;
-    delete (director.source as Record<string, unknown>)._canvas_subject_source_hash;
-    delete (director.source as Record<string, unknown>)._canvas_subject_audio_sources;
-    director.sourceHash = crypto.createHash("sha256").update(canonicalProduction(director.source)).digest("hex");
-    for (const artifact of director.artifacts) {
-        artifact.sourceHash = director.sourceHash;
-        artifact.receipt.sourceHash = director.sourceHash;
-    }
-    const audit = JSON.parse(readFile("audit.json").toString("utf8"));
-    const located: ProductionDiagnostic[] = Array.isArray(audit.diagnostics) ? audit.diagnostics.filter((item: ProductionDiagnostic) => item.code === "PROMPT_EXTERNAL_CONTEXT")
-        .map((item: ProductionDiagnostic) => ({ ...item, severity: "warning" as const, blocksCompilation: false, blockingActions: [] })) : [];
-    diagnostics.push(...located);
-    for (const gate of audit.gates || []) if (gate.status === "FAIL") {
-        for (const message of gate.errors || []) {
-            if (located.length && (message.startsWith("Prompt depends on external prose:") || message.startsWith("external-context dependency:"))) continue;
-            diagnostics.push({ code: "COMPILER_GATE_FAILED", path: `audit.${gate.gate}`, message, severity: "warning", origin: "compiler", blocksCompilation: false, blockingActions: [] });
-        }
-    }
-    diagnostics.push(...validateAchengSourceInCompileWorker(director, "edit", runtime).filter(d => diagnosticBlocksAction(d, "compile")));
-    return { director, exitCode, diagnostics, audit, sourceAdjustments, acceptance: JSON.parse(readFile("delivery.acceptance.json").toString("utf8")) };
-}
 
 const H3_COMPILER_FILES = [
     "scripts/compile_h3.py", "scripts/canvas_subject_prompt_v2.py", "scripts/canvas_source_contract.py",
@@ -775,27 +424,6 @@ export async function auditAchengContinuity(director: DirectorProduction, target
 const sourceContractResponseCache = new Map<string, string>();
 export function resetAchengSourceValidationCache() { sourceContractResponseCache.clear(); }
 
-/** Compile workers may retain the synchronous validator because they are already isolated from the Backend event loop. */
-function validateAchengSourceInCompileWorker(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime: AchengRuntime): ProductionDiagnostic[] {
-    if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), continuityBoundaryDiagnostics(director, stage), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }].flat() as ProductionDiagnostic[];
-    const inputJson = JSON.stringify({ source: director.source, artifacts: director.artifacts || [], stage });
-    // Dev overlay: the compile worker runs project-owned compiler code (scripts/acheng), so the
-    // post-compile source contract check must read the same overlay file. Otherwise the immutable
-    // runtime baseline rejects project-owned fields (e.g. shot.imagePrompt) that the overlay just emitted.
-    const scriptPath = runtime.liveCompiler
-        ? path.join(runtime.liveCompiler.directory, "source-contract.py")
-        : path.join(runtime.path, "scripts", "canvas_source_contract.py");
-    const cacheKey = crypto.createHash("sha256").update(`${runtime.runtimeId}\u0000${scriptPath}\u0000${inputJson}`).digest("hex");
-    let response = sourceContractResponseCache.get(cacheKey);
-    if (response === undefined) {
-        response = runAchengPython(["-B", "-X", "utf8", scriptPath], { cwd: runtime.path, windowsHide: true, encoding: "utf8", input: inputJson });
-        if (sourceContractResponseCache.size >= 256) sourceContractResponseCache.clear();
-        sourceContractResponseCache.set(cacheKey, response);
-    }
-    const diagnostics: ProductionDiagnostic[] = JSON.parse(response).diagnostics;
-    for (const item of diagnostics) if (String(item.code).startsWith("CONTINUITY_")) item.severity = "warning";
-    return [...diagnostics, ...continuityBoundaryDiagnostics(director, stage)];
-}
 
 export async function validateAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime = resolveAchengEngine(), scope?: AchengSourceValidationScope): Promise<ProductionDiagnostic[]> {
     if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), ...(scope ? [] : continuityBoundaryDiagnostics(director, stage)), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }];
@@ -833,67 +461,6 @@ export async function assertAchengSource(director: DirectorProduction, stage: "e
     if (diagnostics.length) throw new ProductionValidationError(diagnostics);
 }
 
-/** Read-only checks use the active compiler, or the runtime captured for this compilation request. */
-export async function preflightCompilationDirector(raw: unknown, resolveReferenceFile?: (targetId: string, label: string) => string | undefined, selectedRuntimeId?: string): Promise<ProductionPreflight> {
-    let runtime: AchengRuntime;
-    void selectedRuntimeId;
-    try { runtime = resolveAchengEngine(); }
-    catch (error) { return { valid: false, compileReady: false, generationReady: false, contractVersion: productionContractVersion, engine: null, revision: null,
-        diagnostics: [{ code: "ENGINE_UNAVAILABLE", path: "director.engine", message: error instanceof Error ? error.message : String(error), severity: "error" }] }; }
-    const parsed = directorProductionSchema.safeParse(raw);
-    // Previous receipts are replaced by compilation, so their staleness must not block rebuilding.
-    const result = await preflightDirector(parsed.success ? { ...parsed.data, artifacts: [] } : raw, "edit", runtime);
-    result.compileReady = false;
-    if (parsed.success) {
-        const decisions = continuityBoundaryDiagnostics(parsed.data, "compile");
-        result.diagnostics = result.diagnostics.filter(item => !decisions.some(issue => issue.code === item.code && issue.targetId === item.targetId));
-        result.diagnostics.push(...decisions.map(issue => ({ ...issue, severity: "warning" as const, blocksCompilation: false, blockingActions: [] })));
-    }
-    result.diagnostics = result.diagnostics.map(item => String(item.code).startsWith("CONTINUITY_")
-        ? { ...item, severity: "warning", blocksCompilation: false, blockingActions: [] } : item);
-    if (result.diagnostics.some(item => diagnosticBlocksAction(item, "compile") && ["INVALID_SCHEMA", "ENGINE_UNAVAILABLE", "ENGINE_MISMATCH"].includes(item.code))) return result;
-    const director = directorProductionSchema.parse(structuredClone(raw));
-    hydrateScopedApprovedInputs(director, resolveReferenceFile);
-    if (JSON.stringify(director.source).includes('"legacy_fixture"')) {
-        result.diagnostics.push({ code: "COMPILE_HISTORICAL_FIXTURE", path: "director.source", message: "历史示例不能作为新制作输入；请使用本次实际撰写的源稿。", severity: "error" });
-        result.valid = false;
-        return result;
-    }
-    const source = director.source;
-    const plans = (Array.isArray(source.asset_plan) ? source.asset_plan : []).filter(plan => plan && typeof plan === "object") as Array<Record<string, any>>;
-    for (const plan of plans) if (typeof plan.file === "string" && plan.file && !path.isAbsolute(plan.file)) {
-        const file = resolveReferenceFile?.(String(plan.id || plan.asset_id), "asset");
-        if (file) plan.file = file;
-    }
-    const style = source.style_lock as Record<string, any> | undefined;
-    if (typeof style?.approved_file === "string" && style.approved_file && !path.isAbsolute(style.approved_file)) {
-        const anchor = plans.find(plan => plan.id === style.anchor_asset_id);
-        const file = anchor?.file && path.isAbsolute(anchor.file) ? anchor.file : resolveReferenceFile?.(style.anchor_asset_id, "asset");
-        if (file) style.approved_file = file;
-    }
-    for (const card of (Array.isArray(source.asset_cards) ? source.asset_cards : []).filter(card => card && typeof card === "object") as Array<Record<string, any>>) {
-        for (const ref of Array.isArray(card.references) ? card.references : []) if (ref && typeof ref.file === "string" && ref.file && !path.isAbsolute(ref.file)) {
-            const file = resolveReferenceFile?.(card.id, ref.label || `<Picture ${ref.image}>`);
-            if (file) ref.file = file;
-        }
-    }
-    try {
-        const preflightScript = fileURLToPath(new URL("./compile-preflight.py", import.meta.url));
-        const args = runtime.liveCompiler
-            ? ["-B", "-X", "utf8", runtime.liveCompiler.runnerPath, preflightScript, runtime.liveCompiler.directory, runtime.path]
-            : ["-B", "-X", "utf8", preflightScript, runtime.path];
-        const response = await runAchengPythonAsync(args, {
-            cwd: runtime.path, windowsHide: true, encoding: "utf8", input: JSON.stringify({ source }),
-        });
-        result.diagnostics.push(...JSON.parse(response).diagnostics);
-    } catch (error) {
-        result.diagnostics.push({ code: "COMPILE_PREFLIGHT_UNAVAILABLE", path: "director.engine", message: error instanceof Error ? error.message : String(error), severity: "error" });
-    }
-    result.valid = !result.diagnostics.some(item => diagnosticBlocksAction(item, "compile"));
-    result.compileReady = result.valid;
-    result.nextActions = result.diagnostics.filter(item => diagnosticBlocksAction(item, "compile")).map(item => item.nextAction || { action: "correct_source", message: item.message });
-    return result;
-}
 
 /** Shared file/Backend check. File checks cannot establish online ownership. */
 export async function preflightDirector(raw: unknown, stage: "edit" | "publish" | "generate" = "edit", selectedRuntime?: AchengRuntime): Promise<ProductionPreflight> {
@@ -916,6 +483,8 @@ export async function preflightDirector(raw: unknown, stage: "edit" | "publish" 
 }
 
 /** Offline formal-request envelope; missing Backend context stays unverified. */
+
+/** Offline formal-request envelope; missing Backend context stays unverified. */
 export async function preflightProductionRequest(raw: unknown, production?: { revision: number; draft: { director?: DirectorProduction }; published?: { director?: DirectorProduction } | null; publishedVersion?: number }): Promise<ProductionPreflight> {
     const diagnostics = schemaDiagnostics(productionPreflightRequestSchema, raw);
     const result: ProductionPreflight = { valid: false, contractVersion: productionContractVersion, engine: production?.draft.director?.engine || null, revision: production?.revision ?? null, diagnostics, generationReady: false };
@@ -924,7 +493,6 @@ export async function preflightProductionRequest(raw: unknown, production?: { re
     if (production && input.request.expectedRevision !== production.revision) diagnostics.push({ code: "REVISION_CONFLICT", path: "request.expectedRevision", message: `Snapshot revision is ${production.revision}`, severity: "error" });
     let director = structuredClone(input.action === "generate" ? production?.published?.director : production?.draft.director);
     if (input.action === "generate" && production && production.publishedVersion !== input.request.version) diagnostics.push({ code: "VERSION_CONFLICT", path: "request.version", message: "Published snapshot version differs", severity: "error" });
-    if (input.action === "compile" && input.request.director) director = structuredClone(input.request.director);
     if (input.action === "edit") for (const [index, operation] of input.request.ops.entries()) {
         try {
             if (operation.type === "set_director_production") director = structuredClone(operation.director);
@@ -937,9 +505,8 @@ export async function preflightProductionRequest(raw: unknown, production?: { re
         } catch (error) { diagnostics.push({ code: "INVALID_OPERATION", path: `request.ops.${index}`, targetId: "id" in operation ? String(operation.id) : undefined, message: error instanceof Error ? error.message : String(error), severity: "error" }); break; }
     }
     if (!diagnostics.some(item => diagnosticBlocksAction(item, input.action)) && director) {
-        const checked = input.action === "compile" ? await preflightCompilationDirector(director) : await preflightDirector(director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate");
+        const checked = await preflightDirector(director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate");
         diagnostics.push(...checked.diagnostics); result.engine = checked.engine;
-        result.compileReady = input.action === "compile" && checked.compileReady;
     } else diagnostics.push({ code: "ONLINE_CONTEXT_UNVERIFIED", path: "production", message: "Current production and Backend checks remain unverified", severity: "unverified" });
     result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, input.action));
     return result;

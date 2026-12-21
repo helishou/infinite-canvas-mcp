@@ -39,8 +39,7 @@
 - 模型或工作流新增优先扩展已有执行器注册和输入契约；不要为每个模型再开专用 MCP/API。
 - H3/ComfyUI 排障方法按需读[工程 Skill](../.agents/skills/canvas-h3-implementation/SKILL.md)。
 
-## Production 编译素材
+## Production 制作稿素材
 
-- 当前 Clip 的镜头、参考和最终正文沿制作稿 `/ops` 一次保存，不调用旧 Acheng 编译、不创建编译或返修任务。只读源稿结构校验、现有流水线唤醒和历史编译任务恢复是不同路径，不把它们当作本轮编译或出片。
-- 编译只解析已登记在 Backend `media_files` 的正式媒体路径；SQLite 的 `storageKey` 与 SHA-256 是持久身份，媒体字节只保留在 MediaStore。缺少索引或摘要不匹配时阻塞编译，不在 `production-compilations/inputs` 建第二份内容池。
-- prepare 与 enqueue 共用 `collectMaterial` / `resolveArchivedMaterial` 校验入口；编译器只在单次作业工作目录写临时产物，完成、失败或取消后清理。绝对路径仅允许在执行期间交给编译器，禁止写入持久源稿、作业摘要或回执。
+- 当前 Clip 的镜头、参考和最终正文沿制作稿 `/ops` 一次保存，不调用旧 Acheng 编译、不创建编译或返修任务。只读源稿结构校验、现有流水线唤醒是不同路径，不把它们当作出片。
+- 正式媒体以 Backend `media_files` 的 `storageKey` 与 SHA-256 为持久身份，媒体字节只保留在 MediaStore；制作稿只引用这些身份，不建第二份内容池。绝对路径不得写入持久源稿、作业摘要或回执。

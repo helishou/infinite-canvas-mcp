@@ -68,7 +68,7 @@ import {
 import { BASE_H3_NODE_METADATA, isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
-import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
+import { auditAchengContinuity, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
 import { authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
@@ -1514,38 +1514,6 @@ export class EpisodeProductionService {
         return { nodeId, storageKey: reference.storageKey, sha256: promptHashBytes(media.filePath), filePath: media.filePath };
     }
 
-    compilationReferenceFiles(id: string, director: DirectorProduction) {
-        this.verifyCompilationBindings(id, director, { allowUnreferencedAssetNodes: true });
-        const files: Record<string, string> = {};
-        for (const [assetId, asset] of Object.entries(director.assets)) {
-            const file = this.db.getMediaFile(asset.storageKey || "")?.filePath;
-            if (file) files[`${assetId}\0asset`] = file;
-        }
-        for (const artifact of director.artifacts) for (const ref of artifact.references) {
-            const file = this.db.getMediaFile(ref.storageKey)?.filePath;
-            if (file) files[`${artifact.targetId}\0${ref.label}`] = file;
-        }
-        for (const segment of clipRows(director.source.segments)) for (const binding of clipRows(segment.audio_bindings)) {
-            const file = this.db.getMediaFile(String(binding.storageKey || ""))?.filePath;
-            if (file) files[`${String(segment.id || "")}\0${String(binding.label || "")}`] = file;
-        }
-        const styleAnchor = this.canvasStyleAnchorInput(id, director);
-        if (styleAnchor) for (const card of Array.isArray(director.source.asset_cards) ? director.source.asset_cards.map(record) : []) {
-            for (const ref of Array.isArray(card.references) ? card.references.map(record) : []) {
-                if (ref.canvas_style_anchor === true && ref.canvas_node_id === styleAnchor.nodeId && ref.canvas_storage_key === styleAnchor.storageKey && ref.sha256 === styleAnchor.sha256) {
-                    files[`${String(card.id || "")}\0${String(ref.label || `<Picture ${ref.image}>`)}`] = styleAnchor.filePath;
-                }
-            }
-        }
-        return files;
-    }
-
-    compilationReferenceFile(id: string, director: DirectorProduction, targetId: string, label: string) {
-        this.verifyCompilationBindings(id, director, { allowUnreferencedAssetNodes: true });
-        if (label === "asset") return this.db.getMediaFile(director.assets[targetId]?.storageKey || "")?.filePath;
-        const ref = director.artifacts.find(a => a.targetId === targetId)?.references.find(r => r.label === label);
-        return ref ? this.db.getMediaFile(ref.storageKey)?.filePath : undefined;
-    }
 
     /**
      * 共享资产与参考的一致性巡检。保存期校验只能挡住新写入，已经落库的脏数据要靠这里一键体检。
@@ -2200,8 +2168,8 @@ export class EpisodeProductionService {
         return occupied;
     }
 
-    async preflight(episodeId: string, raw: unknown, compilationRuntimeId?: string): Promise<ProductionPreflight> {
-        const linked = this.linked(episodeId); if (linked) return linked.service.preflight(linked.id, raw, compilationRuntimeId);
+    async preflight(episodeId: string, raw: unknown): Promise<ProductionPreflight> {
+        const linked = this.linked(episodeId); if (linked) return linked.service.preflight(linked.id, raw);
         const current = this.get(episodeId);
         const diagnostics = schemaDiagnostics(productionPreflightRequestSchema, raw);
         const result: ProductionPreflight = { valid: false, contractVersion: productionContractVersion, engine: current.draft.director?.engine || null, revision: current.revision, diagnostics, generationReady: false };
@@ -2227,30 +2195,7 @@ export class EpisodeProductionService {
                 diagnostics.push(...edited.pictureDiagnostics);
             }
             else if (input.action === "publish") candidate = await this.publishedCandidate(current, input.request.stage, input.request.scope);
-            else if (input.action === "compile") {
-                if (!current.draft.director) throw new ProductionValidationError([{ code: "COMPILE_STAGE_NOT_READY", path: "director", message: "请先保存正式导演源稿，再准备编译。", severity: "error" }]);
-                const director = directorProductionSchema.parse(structuredClone(current.draft.director));
-                const referenceFiles = this.compilationReferenceFiles(episodeId, director);
-                if (this.checkEngine === assertDirectorEngine) {
-                    const checked = await preflightCompilationDirector(director, (targetId, label) => referenceFiles[`${targetId}\0${label}`], compilationRuntimeId);
-                    if (checked.engine) director.engine = checked.engine;
-                    diagnostics.push(...checked.diagnostics.filter(item => item.code !== "ONLINE_CONTEXT_UNVERIFIED"));
-                } else if (!(Array.isArray(director.source.asset_cards) && director.source.asset_cards.length) && !(Array.isArray(director.source.segments) && director.source.segments.length)) {
-                    diagnostics.push({ code: "COMPILE_STAGE_NOT_READY", path: "director.source.asset_cards", message: "当前只有剧情规划，尚无资产提示词卡或视频段落可编译。", severity: "error" });
-                }
-                if ((director.source.ledger as any)?.contract_version === 2) {
-                    const continuity = this.continuityForDirector(episodeId, director);
-                    const targetIds = [...new Set([
-                        ...(Array.isArray(director.source.segments) ? director.source.segments.map((segment: any) => String(segment.id || "")) : []),
-                        ...director.artifacts.filter(artifact => artifact.kind === "h3").map(artifact => artifact.targetId),
-                    ].filter(Boolean))];
-                    for (const targetId of targetIds) for (const blocker of continuityTargetBlockers(continuity, [targetId])) diagnostics.push({
-                        code: blocker.code, path: `director.segments.${targetId}.continuity`, targetId, message: blocker.message, severity: "warning",
-                        nextAction: { action: "correct_source", message: "在连续性工作区补齐覆盖证据或解决本片段问题，再重新检查。" },
-                    });
-                }
-                candidate = { ...current.draft, director };
-             } else {
+            else {
                 const checked = this.batchCandidate(episodeId, current, input.request, true);
                 if (checked.director && this.checkEngine === assertDirectorEngine) await this.validateSource(checked.director, "generate");
                 if (checked.executionSnapshot) {
@@ -2262,14 +2207,13 @@ export class EpisodeProductionService {
                 candidate = current.published!;
             }
             result.engine = candidate.director?.engine || null;
-            if (input.action !== "compile" && candidate.director && this.checkEngine === assertDirectorEngine) diagnostics.push(...(await validateAchengSource(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined)));
+            if (candidate.director && this.checkEngine === assertDirectorEngine) diagnostics.push(...(await validateAchengSource(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined)));
         } catch (error) {
             if (error instanceof ProductionValidationError) diagnostics.push(...error.diagnostics);
             else diagnostics.push({ code: "PRODUCTION_BLOCKED", path: "request", message: error instanceof Error ? error.message : String(error), severity: "error" });
         }
         result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, input.action));
         result.generationReady = input.action === "generate" && result.valid && !diagnostics.some(item => item.severity === "unverified");
-        result.compileReady = input.action === "compile" && result.valid;
         if (input.action === "generate") {
             const requestedCount = new Set(input.request.targets).size;
             result.batch = summarizeBatchPreflight(result.generationReady ? requestedCount : 0, result.generationReady ? 0 : requestedCount);
