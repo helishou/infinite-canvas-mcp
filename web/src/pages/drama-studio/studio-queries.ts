@@ -66,12 +66,15 @@ export async function refreshStudioQueries(client: QueryClient, scope: StudioSco
 }
 
 /** Refresh only the two authoritative reads affected by a committed H3 reference edit. */
-export async function refreshStudioClipInputs(client: QueryClient, scope: StudioScope, episodeId: string, canvasId: string) {
+export async function refreshStudioClipInputs(client: QueryClient, scope: StudioScope, episodeId: string, canvasId: string, requireFresh = false) {
     const keys = [
         studioProductionQuery(scope, episodeId).queryKey,
         studioEpisodeCanvasQuery(scope, episodeId, canvasId).queryKey,
     ];
     const filters = keys.map(queryKey => ({ queryKey, exact: true as const }));
     await Promise.all(filters.map(filter => client.cancelQueries(filter)));
-    await Promise.all(filters.map(filter => client.invalidateQueries(filter)));
+    await Promise.all(filters.map(filter => client.invalidateQueries(
+        { ...filter, ...(requireFresh ? { refetchType: "all" as const } : {}) },
+        { throwOnError: requireFresh },
+    )));
 }

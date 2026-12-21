@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Switch an outfit on a formal Clip with an obsolete look baseline in Studio. The first conflict resynchronizes that Clip; a new explicit selection succeeds without overwriting concurrent edits, dispatching media, or touching its existing video.
 - Restore a formal Clip take whose prompt, shots, references and settings still match, then reload. It should be ready without another generation. Older previewable takes without enough evidence should be unverified. In two tabs, change the same outfit and confirm the other tab refreshes after the conflict without overwriting it.
 
 Open the ledger from Shot 3 and reload: Shot 3 should remain selected. Edit the same shot in two tabs; after one saves, the other must retain its rejected draft for review. Discard it to display only the saved change.

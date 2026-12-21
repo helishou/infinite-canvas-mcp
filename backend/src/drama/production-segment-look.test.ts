@@ -1,6 +1,6 @@
 import { lookSubjectIndex, segmentLookBaselines } from "./shot-outfits.js";
 import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
-import { productionClipProjection } from "./clip-inputs.js";
+import { clipInputHash, productionClipProjection } from "./clip-inputs.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,6 +11,10 @@ import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
 import { directorHash } from "./director.js";
+import { createStores } from "../stores/index.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import { h3Prompt } from "../../tests/h3-prompt.js";
 
 function fixture(t: test.TestContext, shared = false) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "segment-look-"));
@@ -303,4 +307,55 @@ test("registered Subject IDs beat borrowed node IDs; ambiguous historical aliase
     assert.equal(index.requested("borrowed"), undefined);
     const src = { subject_registry: registry, shots: [{ id: "S", subject_usages: [{ subjectId: "P", pictureBindingIds: ["p"] }] }] };
     assert.deepEqual(Object.keys(segmentLookBaselines(src, ["S"])), ["P"]);
+});
+
+test("refreshing a stale Studio look baseline unblocks the next explicit selection without changing Clip inputs", async t => {
+    const service = fixture(t), director = directorV2();
+    const db = service.storageDatabase();
+    const look = (baseline: NonNullable<ReturnType<typeof observedSegmentLook>>) => ({
+        type: "set_segment_subject_look" as const, segmentId: "C1", subjectId: "P",
+        storageKey: "image:look-b", lookBaseline: baseline,
+    });
+    const edit = (operationId: string, op: ProductionOperation) => service.edit("ep", {
+        operationId, expectedRevision: service.get("ep").revision, ops: [op],
+    });
+    await edit("save", { type: "set_director_production", director });
+    const runner = new EpisodeProductionRunner(service, createStores(db), {} as CanvasGenerationService);
+    const prepare = (key: string) => runner.prepareTargets("ep", service.get("ep").revision, ["segment:C1"], key);
+    await prepare("materialize");
+    const clip = () => {
+        const project = db.getCanvasProject("CANVAS_EP")!;
+        const group = service.get("ep").draft.clipGroups.find(row => row.id === "C1")!;
+        const node = (project.nodes as any[]).find(row => row.id === group.nodeId);
+        return { project, group, row: node.metadata.segments.find((s: any) => s.id === group.segmentId)! };
+    };
+    const scaffold = clip();
+    db.applyCanvasProjectOperations("CANVAS_EP", Number(scaffold.project.revision), [{
+        type: "update_h3_segment", nodeId: scaffold.group.nodeId!, segmentId: scaffold.group.segmentId!,
+        patch: { prompt: h3Prompt("The visitor looks out the window."), promptSourceHash: director.sourceHash,
+            status: "success", resultStorageKey: "video:keep", results: [{ storageKey: "video:keep" }] },
+    }], { operationId: "seed-finished-clip", runtimeWrite: true });
+    await prepare("settle");
+    const initial = clip();
+    const { lookBaselines: _removed, ...projection } = initial.row.productionClipProjection;
+    const stale = { ...projection, sourceHash: "a".repeat(64) };
+    db.applyCanvasProjectOperations("CANVAS_EP", Number(initial.project.revision), [{
+        type: "update_h3_segment", nodeId: initial.group.nodeId!, segmentId: initial.group.segmentId!,
+        patch: { productionClipProjection: stale },
+    }], { operationId: "seed-legacy-projection", runtimeWrite: true });
+    const old = observedSegmentLook(clip().row.productionClipProjection, "P")!;
+    assert.throws(() => edit("reject-stale-selection", look(old)), /SEGMENT_LOOK_CONFLICT/);
+    assert.deepEqual(clip().row.productionClipProjection, stale, "a rejected choice does not rewrite the displayed inputs");
+    const res = await prepare("repair-stale-look");
+    assert.equal(res.referenceSync?.find(row => row.targetId === "C1")?.projected, true, JSON.stringify(res.referenceSync));
+    const refreshed = clip().row;
+    const baseline = observedSegmentLook(refreshed.productionClipProjection, "P")!;
+    assert.ok("shots" in baseline);
+    assert.equal(clipInputHash(refreshed), clipInputHash(initial.row));
+    assert.deepEqual(refreshed.results, initial.row.results);
+    assert.equal(refreshed.resultStorageKey, "video:keep");
+    assert.equal(refreshed.inputOutdated, initial.row.inputOutdated);
+    const saved = await edit("reselect-after-review", look(baseline));
+    assert.notDeepEqual(saved.draft.director!.source.shots, director.source.shots);
+    assert.equal(createStores(db).tasks.list().length, 0, "repair and reselection never enqueue media");
 });

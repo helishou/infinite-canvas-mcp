@@ -311,7 +311,9 @@ export class EpisodeProductionRunner {
                     try { this.service.validateClipMedia(id, director, group.id); }
                     catch (error) { projected = { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [{ code: "REFERENCE_NOT_APPROVED", message: String(error) }] } }; }
                 }
-                referenceSync.push(projected.result);
+                // Readiness can be blocked by editable input (e.g. a missing Picture);
+                // callers also need to know whether there was a projection to persist.
+                referenceSync.push({ ...projected.result, projected: Boolean(projected.segment) });
                 const taskMode = ({ T2VA: "t2v", I2VA: "i2v", FL2VA: "fl2v", L2VA: "l2v", Ref2VA: "ref2va" } as Record<string, string>)[String(planned.mode)] || "ref2va";
                 const segment: Record<string, any> = projected.segment || { id: segmentId, title: group.id, duration: sourceClipTiming(director.source, group)?.duration ?? 0, prompt: "", referenceBindings: [], status: "idle", taskMode };
                 if (!projected.segment && !existing) {
@@ -322,7 +324,20 @@ export class EpisodeProductionRunner {
                     segment.productionClipProjection.inputHash = clipInputHash(segment);
                 }
                 if (existing) {
-                    if (projected.segment && (clipInputHash(existing) !== clipInputHash(segment) || !existing.productionClipProjection)) canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId, patch: segment });
+                    if (projected.segment) {
+                        const inputChanged = clipInputHash(existing) !== clipInputHash(segment);
+                        const prior = object(existing.productionClipProjection), next = object(segment.productionClipProjection);
+                        const lookBaselineChanged = prior.sourceHash !== next.sourceHash
+                            || canonicalProduction(prior.lookBaselines ?? null) !== canonicalProduction(next.lookBaselines ?? null);
+                        // A source edit can change only the conflict baseline. Persist it
+                        // without rewriting identical generation inputs or result history.
+                        if (inputChanged || !existing.productionClipProjection) {
+                            canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId, patch: segment });
+                        } else if (lookBaselineChanged) {
+                            canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId,
+                                patch: { productionClipProjection: { ...prior, sourceHash: next.sourceHash, lookBaselines: next.lookBaselines } } });
+                        }
+                    }
                 } else if (existingNode || plannedNodeIds.has(member.nodeId)) canvasOps.push({ type: "add_h3_segment", nodeId: member.nodeId, segment });
                 else {
                     const scene = unit.sceneId ? productionSceneEntries(director.source).find(item => item.id === unit.sceneId) : undefined;

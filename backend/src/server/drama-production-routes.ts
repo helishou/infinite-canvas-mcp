@@ -689,8 +689,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const input = productionWorkspaceSchemas.production_prepare_targets.omit({ kind: true, id: true }).parse(req.body);
             if (!runner) throw new Error("制作执行器不可用");
             const prepared: Awaited<ReturnType<EpisodeProductionRunner["prepareTargets"]>> = await runner.prepareTargets(req.params.episodeId, input.expectedRevision, input.targets, input.operationId);
-            const { layoutReceipt, ...production } = prepared;
-            res.json({ ok: true, production: publicProductionRecord(production), ...(layoutReceipt ? { layoutReceipt } : {}), mediaSubmitted: false });
+            const { layoutReceipt, referenceSync, ...production } = prepared;
+            res.json({ ok: true, production: publicProductionRecord(production), ...(layoutReceipt ? { layoutReceipt } : {}),
+                ...(referenceSync ? { referenceSync } : {}), mediaSubmitted: false });
         } catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/shared-assets`, (req, res) => {

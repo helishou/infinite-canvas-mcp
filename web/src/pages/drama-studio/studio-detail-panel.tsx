@@ -1084,11 +1084,13 @@ async function commitProductionOps(episodeId: string, ops: ProductionOperation[]
 
 /**
  * 参考真值写回源稿后立刻 prepare 目标段：让 prepare 事务把源稿参考直接投影进画布 Clip 的 referenceBindings，
- * 画布与制作台只读这一份，不再依赖读时派生/编译快照兜底。prepare 失败不吞：保留源稿改动，提示用户重编译。
+ * 画布与制作台只读这一份。prepare 受阻时保留已写入的源稿，并返回实际阻碍。
  */
 async function prepareSegmentReference(episodeId: string, segmentId: string): Promise<void> {
     const fresh = await fetchEpisodeProduction(episodeId as never);
-    await prepareProductionTargets(episodeId as never, Number(fresh.production?.revision || 0), [`segment:${segmentId}`], `studio-ref-prepare-${nanoid()}`);
+    const result = await prepareProductionTargets(episodeId as never, Number(fresh.production?.revision || 0), [`segment:${segmentId}`], `studio-ref-prepare-${nanoid()}`);
+    const sync = result.referenceSync?.find(item => item.targetId === segmentId);
+    if (sync?.projected === false) throw new Error(sync.diagnostics[0]?.message || "未能同步该段参考");
 }
 
 /** 段级音色覆写写回：voiceOverrides 走 update_h3_segment.patch（整张对象替换）；恢复自动用 patchDelete。 */
@@ -3371,7 +3373,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         if (!refTruth || refTruth.targetId !== editingSegmentId || refLoading) return;
         if (promptDirty || savingPrompt) return void message.warning(t("studioLayout.savePromptBeforeReferences"));
         if (!subjectId || !storageKey) return;
-        const refreshLook = () => refreshStudioClipInputs(studioClient, studioScope, ep.id, refTruth.canvasId);
+        const refreshLook = (requireFresh = false) => refreshStudioClipInputs(studioClient, studioScope, ep.id, refTruth.canvasId, requireFresh);
         const { lookBaseline, subjectId: fromSubjectId, storageKey: fromStorageKey } = binding;
         if (!lookBaseline) return void message.warning("该参考的造型基线不可用；请刷新制作段后重新选择。");
         const swap = fromSubjectId !== subjectId;
@@ -3384,10 +3386,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 await commitProductionOps(ep.id as never, ops);
             } catch (error) {
                 if (!(error instanceof BackendApiError) || error.details.code !== "SEGMENT_LOOK_CONFLICT") throw error;
-                // A fresh revision alone cannot authorize replacing a different look.
-                // Refresh both sides and keep the editor open for an explicit choice.
-                await refreshLook();
-                message.warning("本段造型有变动，已读取最新参考。请核对后再选一次。");
+                // A GET cannot repair an obsolete persisted projection. Reproject
+                // this Clip before rereading it; never replay a rejected choice.
+                await prepareSegmentReference(ep.id as never, editingSegmentId);
+                await refreshLook(true);
+                message.warning("本段参考已同步，请核对当前造型后再选一次。");
                 return;
             }
             try {

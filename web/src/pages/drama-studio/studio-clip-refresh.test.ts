@@ -39,3 +39,24 @@ test("an acknowledged H3 edit retires older reads and refreshes only its Studio 
         client.clear();
     }
 });
+
+test("strict Studio conflict recovery reports a failed canvas reread instead of claiming references are fresh", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    const scope = ["http://backend", "drama"] as const;
+    const production = studioProductionQuery(scope, "ep").queryKey;
+    const canvas = studioEpisodeCanvasQuery(scope, "ep", "canvas").queryKey;
+    const failed = new Error("canvas read failed");
+    client.setQueryData(production, "old source");
+    client.setQueryData(canvas, "old inputs");
+    const cleanup = [
+        new QueryObserver(client, { queryKey: production, queryFn: async () => "new source" }).subscribe(() => {}),
+        new QueryObserver(client, { queryKey: canvas, queryFn: async () => { throw failed; } }).subscribe(() => {}),
+    ];
+    try {
+        await assert.rejects(refreshStudioClipInputs(client, scope, "ep", "canvas", true), /canvas read failed/);
+        assert.equal(client.getQueryData(canvas), "old inputs");
+    } finally {
+        cleanup.forEach(unsubscribe => unsubscribe());
+        client.clear();
+    }
+});
