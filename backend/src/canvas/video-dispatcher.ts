@@ -621,6 +621,13 @@ export class CanvasVideoDispatcher {
                 });
             } catch (error) {
                 if (!(error instanceof EngineRequestError)) throw new EngineVideoStatusUnverified("没有收到可核实的提交回执");
+                // This code is emitted by the local-engine launch gate before it forwards
+                // /v1/videos. Treat only this explicit proof as safely not submitted; a generic
+                // 503 remains uncertain because the provider may already have accepted the job.
+                if (error.code === "local_engine_start_failed") {
+                    writeSubmission(this.stores.tasks, taskId, { outcome: "not_submitted", retryClass: "recover_result", provider: "local", force: true });
+                    throw error;
+                }
                 const ambiguous = error.status === 0 || [408, 425, 429].includes(error.status) || error.status >= 500;
                 const detail = error.status ? `引擎提交返回 HTTP ${error.status}` : "引擎提交响应中断";
                 if (ambiguous && error.taskId) {

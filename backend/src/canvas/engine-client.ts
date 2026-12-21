@@ -116,7 +116,7 @@ function engineJobId(value: unknown): string | undefined {
 }
 
 export class EngineRequestError extends Error {
-    constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId)) {
+    constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId), readonly code?: string) {
         super(message);
         this.name = "EngineRequestError";
     }
@@ -147,16 +147,19 @@ export class CanvasEngineClient {
             if (!response.ok) {
                 let message = text || `HTTP ${response.status}`;
                 let taskId: string | undefined, workflowRevision: string | undefined, hasTaskRef = false;
+                let code: string | undefined;
                 try {
                     const parsed = JSON.parse(text);
                     message = engineErrorText(parsed?.error) || engineErrorText(parsed) || message;
+                    const rawCode = parsed?.error?.code ?? parsed?.code;
+                    if (typeof rawCode === "string") code = rawCode;
                     // Some engines return an original job ID alongside an error message. A prose
                     // diagnostic is not a receipt, and conflicting identities must never be guessed.
                     hasTaskRef = parsed?.error?.task_id != null || parsed?.task_id != null;
                     taskId = engineJobId(consistentReceiptField(parsed?.error?.task_id, parsed?.task_id));
                     workflowRevision = consistentReceiptField(parsed?.error?.workflow_revision, parsed?.workflow_revision);
                 } catch { /* 非 JSON 错误体 */ }
-                throw new EngineRequestError(message, response.status, taskId, workflowRevision, hasTaskRef);
+                throw new EngineRequestError(message, response.status, taskId, workflowRevision, hasTaskRef, code);
             }
             return (text ? JSON.parse(text) : {}) as T;
         } catch (error) {

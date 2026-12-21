@@ -55,7 +55,8 @@ for (const c of [
             const restarted = make();
             restarted.resume(task);
             assert.throws(() => restarted.retry(stores.tasks.get(taskId)!), /原执行引擎/);
-            assert.throws(() => restarted.retry(restarted.cancel(taskId)), /原执行引擎/);
+            restarted.cancel(taskId);
+            assert.throws(() => restarted.retry(stores.tasks.get(taskId)!), /原执行引擎/);
             await new Promise(resolve => setImmediate(resolve));
         }
         assert.deepEqual(calls, [
@@ -86,6 +87,33 @@ test("503 from model discovery is before submission and may be retried after cor
     await new Promise(resolve => setImmediate(resolve));
     assert.notEqual(next.id, source.id);
     assert.equal(calls, 2);
+});
+
+test("local engine startup 503 is a confirmed pre-submit failure, not an unknown submission", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let posts = 0;
+    t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+            posts++;
+            return Response.json({ error: { code: "local_engine_start_failed", message: "Tela 未启动" } }, { status: 503 });
+        }
+        return Response.json({ id: "custom/pipe.json" });
+    });
+    const first = dispatcher.start({ model, prompt: "test" });
+    for (let i = 0; i < 300 && stores.tasks.get(first.taskId)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const failed = stores.tasks.get(first.taskId)!;
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error || "", /Tela 未启动/);
+    assert.equal(submissionDecision(failed, stores.tasks.events(failed.id)), "fail");
+    assert.equal(stores.tasks.events(failed.id).some(e => e.type === "submission_not_submitted"), true);
+    assert.equal(stores.tasks.events(failed.id).some(e => e.type === "submission_unknown"), false);
+    const retry = dispatcher.retry(failed);
+    for (let i = 0; i < 300 && stores.tasks.get(retry.id)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.notEqual(retry.id, failed.id);
+    assert.equal(posts, 2);
 });
 
 test("a mismatched observation cannot attach another job's output; restart observes the original receipt", async t => {
