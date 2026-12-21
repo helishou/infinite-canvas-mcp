@@ -160,6 +160,7 @@ export class H3ChildSubmission {
             this.hooks.assertActive(parent.id);
             const submission = {
                 ...(plan.numbering ? { numbering: plan.numbering } : {}),
+                ...(plan.shotSnapshot ? { shotSnapshot: plan.shotSnapshot, shotSnapshotSourceHash: recordOf(segment.productionClipProjection).sourceHash } : {}),
                 authoredPrompt: String(segment.prompt || ""),
                 editableReferences,
                 semanticPrompt: compilation.semanticPrompt,

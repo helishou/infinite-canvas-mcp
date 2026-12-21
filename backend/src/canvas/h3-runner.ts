@@ -593,10 +593,14 @@ export class CanvasH3Runner {
     cancel(id: string) {
         const current = this.stores.tasks.get(id);
         if (!current || !["queued", "running"].includes(current.status)) throw new Error(`任务状态 ${current?.status || "missing"} 不可取消`);
-        const task = this.stores.tasks.cancel(id);
-        this.cancelled.add(id);
         const childId = this.currentChildren.get(id) ?? (this.lastIntendedChild(current)
             ?? this.ownedChild(current, current.result?.currentChildTaskId))?.id;
+        const child = childId ? this.stores.tasks.get(childId) : undefined;
+        if (child?.kind === "canvas-video" && ["queued", "running"].includes(child.status)) {
+            this.videoDispatcher?.assertCancellationSupported(child.id);
+        }
+        const task = this.stores.tasks.cancel(id);
+        this.cancelled.add(id);
         if (childId) {
             this.cancelChild(childId);
             const child = this.stores.tasks.get(childId);

@@ -27,6 +27,7 @@ import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
+import { archiveClipShots, archiveFrozenClipTiming, restoreArchivedClipShots } from "./history-clip-inputs.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
@@ -3923,6 +3924,7 @@ export class EpisodeProductionService {
         const revisions = { baseRevision: input.expectedRevision ?? record.revision, currentRevision: record.revision };
         const allowMissingSourceEntityCreate = revisions.baseRevision >= revisions.currentRevision;
         const directPromptWrites = new Map<string, { prompt: string; sourceHash: string }>();
+        const selectionDiagnostics: ProductionDiagnostic[] = [];
         const context: EditContext = {
             db: this.db, owner, sourceVersion: record.publishedVersion,
             canvasCommits, sceneRuntime, overwriteCompiledPromptTargets, allowMissingSourceEntityCreate,
@@ -4047,7 +4049,8 @@ export class EpisodeProductionService {
                         if (!published) throw new Error("尚无发布版本，不能核验迁移前 H3 结果");
                         this.restoreArchivedSceneResults(episodeId, record, draft, published, applied, input.operationId, canvasCommits);
                     } else if (applied.type === "select_director_result") {
-                        this.selectDirectorResult(episodeId, draft, applied, input.operationId, canvasCommits);
+                        const diagnostic = this.selectDirectorResult(episodeId, draft, applied, input.operationId, canvasCommits, (targetId, prompt, sourceHash) => directPromptWrites.set(targetId, { prompt, sourceHash }));
+                        if (diagnostic) selectionDiagnostics.push(diagnostic);
                     } else if (applied.type === "set_final_cutpoint_review") {
                         const director = draft.director;
                         const canvasId = this.episodeInfo(episodeId).canvasId;
@@ -4191,7 +4194,7 @@ export class EpisodeProductionService {
             const projectId = this.episodeInfo(episodeId).canvasId;
             if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true));
         }
-        return { draft, published, directPromptWrites, pictureDiagnostics };
+        return { draft, published, directPromptWrites, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
     }
 
     async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>, options?: DirectorStorageMigrationOptions): Promise<ProductionRecord & { replayed?: boolean }> {
@@ -5200,8 +5203,28 @@ export class EpisodeProductionService {
         });
     }
 
+    /** Only the exact take's frozen physical Clip is a valid fallback for historical cuts/prompt. */
+    private selectedTakeFrozenClip(taskId: string, canvasId: string, episodeId: string, nodeId: string, segmentId: string, targetId: string, sourceHash: unknown) {
+        const parent = this.db.getTask(taskId);
+        if (parent?.kind !== "canvas-h3-run" || parent.projectId !== canvasId) return undefined;
+        const run = record(record(parent.input).runPlan);
+        const nodes = record(run.project).nodes;
+        const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
+        if (run.version !== 1 || !Array.isArray(nodes) || !plans.some(plan => plan.nodeId === nodeId && plan.segmentId === segmentId
+            && (!plan.numbering || record(plan.numbering).segmentId === targetId))) return undefined;
+        const matches = nodes.map(record).filter(node => node.id === nodeId);
+        if (matches.length !== 1) return undefined;
+        const meta = record(matches[0].metadata);
+        const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(clip => clip.id === segmentId) : [];
+        if (meta.productionOwnerKind !== this.ownerKind || meta.productionOwnerId !== episodeId || clips.length !== 1) return undefined;
+        const projection = record(clips[0].productionClipProjection);
+        if (projection.targetId === targetId && typeof sourceHash === "string" && sourceHash && projection.sourceHash === sourceHash) return clips[0];
+        return undefined;
+    }
+
     private selectDirectorResult(episodeId: string, draft: EpisodeProductionData,
-        op: Extract<ProductionOperation, { type: "select_director_result" }>, operationId: string, canvasCommits?: CanvasCommit[]) {
+        op: Extract<ProductionOperation, { type: "select_director_result" }>, operationId: string, canvasCommits?: CanvasCommit[],
+        notePrompt?: (targetId: string, prompt: string, sourceHash: string) => void) {
         const canvasId = this.episode(episodeId).canvasId;
         const project = canvasId && this.db.getCanvasProject(canvasId);
         const node = project && (project.nodes as Record<string, any>[]).find(node => node.id === op.nodeId);
@@ -5224,25 +5247,40 @@ export class EpisodeProductionService {
             // Production batches persist their exact task/target mapping in submitted_json,
             // independently of native node controls' production_task_bindings.
             const targetId = `${op.targetKind === "keyframe" ? "frame" : op.targetKind}:${op.targetId}`;
-            const receipt = this.prepare(`SELECT b.version,
-                COALESCE(json_extract(b.execution_snapshot_json, '$.sourceHash'), json_extract(v.snapshot_json, '$.director.sourceHash')) AS source_hash
-                FROM episode_production_batches b
+            // Earlier runners wrote bare target IDs, including in versioned runs.
+            const receipt = this.prepare(`WITH run_receipts AS (
+                SELECT b.episode_id, b.version, b.submitted_json, b.created_at AS recorded_at,
+                    json_extract(b.execution_snapshot_json, '$.sourceHash') AS frozen_hash
+                FROM episode_production_batches b WHERE b.episode_id=?
+                UNION ALL
+                SELECT r.episode_id, r.version, r.submitted_json, r.updated_at, NULL
+                FROM episode_production_runs r WHERE r.episode_id=?
+            ), owned_receipts AS (
+                SELECT b.version, b.recorded_at,
+                    COALESCE(NULLIF(b.frozen_hash, ''), json_extract(v.snapshot_json, '$.director.sourceHash')) AS source_hash
+                FROM run_receipts b
                 LEFT JOIN episode_production_versions v ON v.episode_id=b.episode_id AND v.version=b.version,
                 json_each(b.submitted_json) submitted
-                WHERE b.episode_id=? AND json_extract(submitted.value, '$.taskId')=?
-                AND json_extract(submitted.value, '$.id')=? AND json_extract(submitted.value, '$.kind')=?
+                WHERE json_extract(submitted.value, '$.taskId')=?
+                AND json_extract(submitted.value, '$.id') IN (?,?) AND json_extract(submitted.value, '$.kind')=?
                 AND json_extract(submitted.value, '$.projectId')=? AND json_extract(submitted.value, '$.nodeId')=?
                 AND json_extract(submitted.value, '$.segmentId') IS ?
-                ORDER BY b.created_at DESC LIMIT 1`).get(episodeId, taskId, targetId, op.targetKind === "segment" ? "h3" : "image", canvasId!, op.nodeId, log.segmentId || null);
+            )
+            SELECT version, source_hash FROM owned_receipts WHERE source_hash <> ''
+            ORDER BY recorded_at DESC LIMIT 1`).get(episodeId, episodeId, taskId, targetId, op.targetId,
+                op.targetKind === "segment" ? "h3" : "image", canvasId!, op.nodeId, log.segmentId || null);
             if (receipt?.source_hash) binding = { ...receipt, project_id: canvasId, node_id: op.nodeId, target_kind: op.targetKind, target_id: op.targetId,
                 targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]), status: "bound" };
         }
-        // A cancelled multi-node run can outlive its execution loop. Only its exact
-        // completed child and frozen formal Clip can attest an unrecorded selection.
+        // A sealed Clip receipt remains valid after the parent moves on to another Clip.
+        // For cancelled legacy runs without a receipt, keep the exact child-pointer check.
         if (!binding && op.targetKind === "segment" && log.segmentId && task.parentTaskId === taskId) {
             const parent = this.db.getTask(taskId);
-            if (parent?.kind === "canvas-h3-run" && parent.status === "cancelled" && parent.projectId === canvasId
-                && parent.result?.currentChildTaskId === task.id) {
+            if (parent?.kind === "canvas-h3-run" && parent.projectId === canvasId
+                && ((parent.status === "cancelled" && parent.result?.currentChildTaskId === task.id)
+                    || this.db.listTaskEvents(parent.id).some(({ type, payload }) => type === "clip_completed"
+                        && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
+                        && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey))) {
                 const run = record(record(parent.input).runPlan);
                 const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
                 const nodes = record(run.project).nodes;
@@ -5272,8 +5310,9 @@ export class EpisodeProductionService {
         const active = String(metadata.runtimeTaskId || "");
         if (["queued", "loading", "awaiting_confirmation"].includes(String(metadata.status)) || active && ["queued", "running", "awaiting_confirmation"].includes(this.db.getTask(active)?.status || "")) throw new Error("节点正在生成，不能替换活动结果");
         const selectedResult = { generationLogId: log.id, taskId, sourceVersion: Number(binding.version), sourceHash: String(binding.source_hash) };
-        const staleInput = binding.source_hash !== director.sourceHash;
+        let staleInput = binding.source_hash !== director.sourceHash;
         let operations: Array<Record<string, unknown> & { type: string }>;
+        let selectionDiagnostic: ProductionDiagnostic | undefined;
         if (op.targetKind === "segment") {
             const group = draft.clipGroups.find(group => group.id === op.targetId);
             const targets = JSON.parse(String(binding.targets_json)) as Array<{ targetId: string; segmentId?: string }>;
@@ -5284,22 +5323,75 @@ export class EpisodeProductionService {
             const active = selectedH3Take(clip);
             const alreadyActive = clip.status === "success" && clip.resultStorageKey === op.storageKey
                 && active?.generationLogId === log.id && active.taskId === task.id;
-            // v2 stores no draft Clip mirror. Carry the verified parent binding on the
-            // selected child receipt so a reload can reconstruct that same selection.
-            // Choosing a video is not an instruction to restore the old prompt/settings.
+            const submission = record(record(log.params).submission);
+            const frozen = this.selectedTakeFrozenClip(taskId, canvasId!, episodeId, op.nodeId, group.segmentId!, op.targetId, binding.source_hash);
+            const archivedPrompt = typeof submission.authoredPrompt === "string" && submission.authoredPrompt.trim()
+                ? submission.authoredPrompt : frozen?.prompt;
+            const patch: Record<string, unknown> = {};
+            let restoredShots = false;
+            if (typeof archivedPrompt === "string" && archivedPrompt.trim()) {
+                let shots: unknown = submission.shotSnapshot;
+                // Older logs did not store Shot rows. Only use a publication if the
+                // actual submitted source hash matches, never the latest publication.
+                const logSourceHash = submission.sourceHash;
+                if (!shots && typeof logSourceHash === "string" && logSourceHash && selectedResult.sourceVersion > 0) {
+                    const version = this.prepare("SELECT snapshot_json FROM episode_production_versions WHERE episode_id=? AND version=?")
+                        .get(episodeId, selectedResult.sourceVersion) as { snapshot_json: string } | undefined;
+                    const archivedDirector = version && record(record(JSON.parse(version.snapshot_json)).director);
+                    if (archivedDirector && archivedDirector.sourceHash === logSourceHash)
+                        shots = archiveClipShots(record(archivedDirector.source), group);
+                }
+                if (!shots && frozen) shots = archiveFrozenClipTiming(op.targetId, frozen, director.source);
+                const restored = restoreArchivedClipShots(director.source, group, shots);
+                if (restored) {
+                    restoredShots = restored.full;
+                    director.source = restored.source;
+                    director.sourceHash = directorHash(director.source);
+                    patch.duration = restored.timing.duration;
+                    patch.storyboardShots = timedStoryboardSlots(restored.timing, clip.storyboardShots);
+                }
+                patch.prompt = archivedPrompt;
+                patch.promptCustom = true;
+                // A historical Picture label is not authority for a current reference.
+                const scheduleIssue = formalClipScheduleIssue(director.source, op.targetId, archivedPrompt);
+                const historicalRefs = Array.isArray(submission.editableReferences) ? submission.editableReferences : null;
+                const currentRefs = historicalRefs
+                    ? compileReferenceSubmission(project!, { ...clip, ...patch, prompt: "" }).references : null;
+                const refKey = (value: unknown) => {
+                    const ref = record(value);
+                    return [ref.token, ref.storageKey, ref.role, ref.assetId, ref.usage];
+                };
+                const referenceMismatch = currentRefs && historicalRefs && fingerprint(currentRefs.map(refKey)) !== fingerprint(historicalRefs.map(refKey));
+                if (restored?.full && !scheduleIssue && !referenceMismatch) patch.promptSourceHash = director.sourceHash;
+                staleInput ||= !restored?.full || Boolean(scheduleIssue || referenceMismatch);
+                if (referenceMismatch) selectionDiagnostic = {
+                    code: "HISTORY_INPUT_SNAPSHOT_INCOMPLETE", severity: "warning", path: "request.ops", targetId: op.targetId,
+                    message: "已恢复原始提示词；当前参考素材和历史版本不同，请核对图号后再生成",
+                };
+            }
+            if ((!restoredShots || !patch.prompt) && !selectionDiagnostic) selectionDiagnostic = {
+                code: "HISTORY_INPUT_SNAPSHOT_INCOMPLETE", severity: "warning", path: "request.ops", targetId: op.targetId,
+                message: !patch.prompt ? "此版本没有保存原始提示词，已切换视频并保留现有编辑内容"
+                    : "已恢复原始提示词；此版本的分镜快照不完整或镜头已重新分组，无法完整恢复分镜",
+            };
             const unchanged = alreadyActive && record(active?.productionSelection).taskId === taskId
-                && clip.inputOutdated === staleInput;
+                && clip.inputOutdated === staleInput
+                && Object.entries(patch).every(([key, value]) => fingerprint(clip[key]) === fingerprint(value));
             operations = unchanged ? [] : [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: group.segmentId,
-                expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status },
+                expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status, prompt: clip.prompt },
                 patch: { ...restoredH3Output(clip, { storageKey: op.storageKey, mimeType: media.mimeType,
-                    generationLogId: log.id, taskId: task.id, productionSelection: selectedResult }), inputOutdated: staleInput },
+                    generationLogId: log.id, taskId: task.id, productionSelection: selectedResult }), ...patch, inputOutdated: staleInput },
             }];
-            Object.assign(group, { selectedResult, inputOutdated: staleInput });
+            if (patch.storyboardShots) projectDirector(draft);
+            const writtenGroup = draft.clipGroups.find(row => row.id === group.id) ?? group;
+            Object.assign(writtenGroup, { selectedResult, inputOutdated: staleInput });
+            if (patch.promptSourceHash && typeof patch.prompt === "string")
+                notePrompt?.(op.targetId, patch.prompt, String(patch.promptSourceHash));
             // 级联标脏（影策 drama_canvas.go Cascade 语义）：切回更早/不同的成片时，
             // 依赖本段尾帧的下一段必须重跑（只靠 tail-frame-worker 的 sourceStorageKey CAS 会让旧锚点失效，
             // 但下一段自身不会被标过期），且整集成片显式过期——不依赖 generatedAt 与 final.at 的时间先后，
             // 否则切回更早的 take 时 isFinalStale() 因时间比较判不出过期。
-            const needsCascade = staleInput || clip.status !== "success" || clip.resultStorageKey !== op.storageKey;
+            const needsCascade = !unchanged;
             if (needsCascade) {
                 const outgoing = (director.boundaries || []).filter((boundary: Record<string, unknown>) =>
                     String(boundary.from) === op.targetId && (
@@ -5309,11 +5401,10 @@ export class EpisodeProductionService {
                     if (!nextIds.has(String(next.id))) continue;
                     next.inputOutdated = true;
                     // 同步把画布上该段的提示词/绑定标成过期（运行时投影，不写源稿）。
-                    if (canvasCommits && next.nodeId && next.segmentId) {
-                        canvasCommits.push({
-                            type: "update_h3_segment", nodeId: next.nodeId, segmentId: next.segmentId,
-                            patch: { inputOutdated: true },
-                        } as never);
+                    if (next.nodeId && next.segmentId && (project!.nodes as Record<string, any>[]).some(node =>
+                        node.id === next.nodeId && Array.isArray(node.metadata?.segments) && node.metadata.segments.some((row: Record<string, unknown>) => row.id === next.segmentId))) {
+                        operations.push({ type: "update_h3_segment", nodeId: next.nodeId, segmentId: next.segmentId,
+                            patch: { inputOutdated: true } });
                     }
                 }
                 const draftDirector = draft.director as Record<string, any> | undefined;
@@ -5392,6 +5483,7 @@ export class EpisodeProductionService {
             }
         }
         if (canvasCommits && operations.length) this.db.applyCanvasProjectOperations(canvasId!, op.canvasRevision, operations, { operationId: `${operationId}:result:${op.targetKind}:${op.targetId}`, runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:history", label: "选用制作历史结果" } });
+        return selectionDiagnostic;
     }
 
     private applyDirectorAssetReview(episodeId: string, draft: EpisodeProductionData, published: EpisodeProductionData, op: Extract<ProductionOperation, { type: "review_director_asset" }>, version: number) {

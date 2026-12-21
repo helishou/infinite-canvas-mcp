@@ -39,6 +39,7 @@ export type H3Plan = {
     audioSelectionHash?: string;
     nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
     numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null;
+    shotSnapshot?: import("../drama/history-clip-inputs.js").ArchivedClipShots;
     continuation?: { group: string; index: number };
 };
 export type H3ResumeSeed = { nodeId: string; sourceNodeId: string; group: string; previousIndex: number; sourceParentTaskId: string; sourceChildTaskId: string; sourceSegmentId: string; sourceStorageKey: string; contextParams: Record<string, unknown> };

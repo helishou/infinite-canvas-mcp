@@ -1811,14 +1811,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return markCurrentVideoTake(clip, rows, backendMediaUrl);
     };
 
-    /**
-     * 影策「设为当前」真实写回：restore_h3_output 是后端专用的历史结果还原 op，
-     * 它会校验 generationLog 归属/视频产物/归档媒体，再把 resultStorageKey、results、result、
-     * status、progress 等运行字段写到画布 H3 Clip（直接 patch resultStorageKey 会被
-     * operation-authority 的 H3_RUNTIME_SEGMENT_FIELDS 拒绝）。settings 传空 = 保留当前
-     * 提示词与 H3 参数，只切换视频版本，与 H3 插件 formal Clip 的语义一致。
-     * 只有画布 Clip 留存、日志已无记录的版本（id 以 canvas: 开头）不带日志凭证，后端按 storageKey 校验留存。
-     */
+    /** A formal take restores its archived prompt and shots in the same production transaction. */
     const setSegmentCurrentVideo = async (episodeId: string, segmentId: string, version: StudioSegmentVersion) => {
         if (!version.storageKey) throw new Error("该版本没有可用的视频产物，不能设为当前");
         const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
@@ -1826,13 +1819,14 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         // cannot authorize a second independent canvas write.
         if (!version.canvasKept) {
             const prod = (await fetchEpisodeProduction(episodeId)).production;
-            await editEpisodeProduction(episodeId, Number(prod?.revision || 0), [{
+            const receipt = await editEpisodeProduction(episodeId, Number(prod?.revision || 0), [{
                 type: "select_director_result", targetKind: "segment", targetId: segmentId,
                 nodeId: target.nodeId, generationLogId: version.id, storageKey: version.storageKey,
                 canvasRevision: Number(target.project.revision || 0),
             }]);
             await refreshEpisode(episodeId);
-            return;
+            const warnings = (receipt.production as { writeDiagnostics?: Array<{ code: string; message: string }> }).writeDiagnostics;
+            return warnings?.find(item => item.code === "HISTORY_INPUT_SNAPSHOT_INCOMPLETE")?.message;
         }
         await applyBackendCanvasOperations(target.canvasId, [{
             type: "restore_h3_output",
@@ -1843,6 +1837,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             settings: {},
         }], Number(target.project.revision || 0));
         await refreshEpisode(episodeId);
+        return "此版本只留存了视频，未保存提示词或分镜快照";
     };
 
     const toggleBatch = async (runId: string, action: "pause" | "resume") => {

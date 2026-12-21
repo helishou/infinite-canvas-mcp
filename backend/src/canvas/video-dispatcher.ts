@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
+import { projectTelaPictures, telaRequestSettings } from "./tela-video-input.js";
 import { H3_EXPLICIT_WORKFLOW_SIZE, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
@@ -42,14 +44,14 @@ async function observeEngineVideo(engine: CanvasEngineClient, taskId: string) {
     }
 }
 
-export type CanvasVideoReference = CanvasImageReference;
+export type CanvasVideoReference = CanvasImageReference & { usage?: "first_frame" | "last_frame" };
 export type CanvasVideoGenerationInput = {
     projectId?: string;
     nodeId?: string;
     sourceNodeId?: string;
     model: string;
     prompt: string;
-    references?: CanvasImageReference[];
+    references?: CanvasVideoReference[];
     videoReferences?: CanvasVideoReference[];
     audioReferences?: CanvasVideoReference[];
     /** H3 can bind videos/audio as workflow refs; ordinary video calls route by image refs only. */
@@ -311,9 +313,19 @@ export class CanvasVideoDispatcher {
         } catch (error) { this.fail(task, input, error); }
     }
 
+    /** Tela may refuse to cancel an active render. Do not report local cancellation before the provider confirms it. */
+    assertCancellationSupported(id: string) {
+        const events = this.stores.tasks.events(id);
+        const lastDispatch = events.findLast(event => event.type === "tela_submission_started" || event.type === "submission_not_submitted");
+        if (lastDispatch?.type === "tela_submission_started") {
+            throw new Error("Tela 任务已开始提交，画布无法确认远端取消；请等待原任务结束，避免重复生成");
+        }
+    }
+
     cancel(id: string) {
         const task = this.stores.tasks.get(id);
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
+        this.assertCancellationSupported(id);
         let sentEngineCancel = false;
         for (const child of this.children.get(id) || []) {
             const engineTask = this.engineTasks.get(child);
@@ -544,9 +556,12 @@ export class CanvasVideoDispatcher {
                 values[ids[index]] = await this.dataUrl(references[index]);
             }
         };
-        await fill(slots.images, plan.input.references || [], "图片");
-        await fill(slots.videos, plan.input.videoReferences || [], "视频");
-        await fill(slots.audios, plan.input.audioReferences || [], "音频");
+        const tela = info.driver === "tela";
+        if (!tela) {
+            await fill(slots.images, plan.input.references || [], "图片");
+            await fill(slots.videos, plan.input.videoReferences || [], "视频");
+            await fill(slots.audios, plan.input.audioReferences || [], "音频");
+        }
 
         const binding = recordOf(plan.input.params?.canvasBinding);
         const isH3 = typeof binding.segmentId === "string" && Boolean(binding.segmentId);
@@ -554,11 +569,30 @@ export class CanvasVideoDispatcher {
         // fields. Do not let an old Clip preset override that mapped value.
         if (plan.input.sourceClipTiming) applySourceSeconds(info, values, Number(plan.input.seconds));
         const output = engineVideoOutput(plan.input, info, values, isH3);
+        const projection = tela ? projectTelaPictures(plan.input.references || [], plan.input.prompt,
+            String(values.taskMode ?? values.mode ?? ""), mapH3PromptOutsideDialogue) : null;
+        const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined) : null;
+        if (tela && (values.latent_save === true || values.latent_prev_task || values.prev_video)) {
+            throw new Error("Tela H3 直连不支持 ComfyUI 潜变量或上一段视频续写，请改用参考图或首帧接续");
+        }
+        const native = projection && settings ? {
+            prompt: projection.prompt,
+            fields: {},
+            size: settings.size,
+            seconds: settings.seconds,
+            nativeVideo: settings.options,
+            images: await Promise.all(projection.images.map(ref => this.dataUrl(ref))),
+            videos: await Promise.all((plan.input.videoReferences || []).map(ref => this.dataUrl(ref))),
+            audios: await Promise.all((plan.input.audioReferences || []).map(ref => this.dataUrl(ref))),
+            firstFrame: projection.firstFrame ? await this.dataUrl(projection.firstFrame) : undefined,
+            lastFrame: projection.lastFrame ? await this.dataUrl(projection.lastFrame) : undefined,
+        } : null;
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
         this.track(taskId, childId);
         try {
             if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, configuredTarget());
+            if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
             writeSubmission(this.stores.tasks, taskId, { outcome: "unknown", retryClass: "reconcile_submission", provider: "local" });
             let created: Awaited<ReturnType<CanvasEngineClient["createVideo"]>>;
             try {
@@ -569,6 +603,7 @@ export class CanvasVideoDispatcher {
                     fields: values,
                     seconds: plan.input.seconds,
                     size: output.size,
+                    ...native,
                 });
             } catch (error) {
                 if (!(error instanceof EngineRequestError)) throw new EngineVideoStatusUnverified("没有收到可核实的提交回执");
@@ -598,14 +633,18 @@ export class CanvasVideoDispatcher {
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
             const log = isH3 && typeof binding.generationLogId === "string" ? this.stores.logs.get(binding.generationLogId) : null;
-            if (log?.runtimeTaskId === taskId && output.dimensions) {
+            if (log?.runtimeTaskId === taskId && (output.dimensions || projection)) {
                 const prior = recordOf(log.params.generationSettings);
                 const generationSettings = generationSettingsSnapshot(values, {
                     executor: "engine", workflowReferenceCount: prior.workflowReferenceCount,
                     ...output.dimensions, size: output.size, resolution: plan.input.resolution,
                     ...(plan.input.sourceClipTiming ? { seconds: plan.input.seconds, duration: Number(plan.input.seconds) } : {}),
                 }, info.fields);
-                this.stores.logs.update(log.id, { params: { ...log.params, generationSettings, requestedVideoSize: output.dimensions } });
+                this.stores.logs.update(log.id, { params: { ...log.params, generationSettings,
+                    ...(output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
+                    ...(projection && settings ? { providerSubmission: { driver: "tela", prompt: projection.prompt,
+                        pictureMap: projection.pictureMap, size: settings.size, seconds: settings.seconds, ...settings.options } } : {}),
+                } });
             }
             const finished = await observeEngineVideo(engine, created.taskId);
             if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);

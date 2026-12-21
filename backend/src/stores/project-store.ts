@@ -1,3 +1,4 @@
+import { archiveClipShots } from "../drama/history-clip-inputs.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase, CanvasProject } from "../db.js";
 import { derivedStoryboardTracks, productionDraftForCanvas } from "../drama/storyboard-track.js";
@@ -52,6 +53,8 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
                     return input?.keyframeAssetId && input.keyframePolicy !== "none";
                 }),
                 sourceHash: snapshot.director?.sourceHash,
+                shotSnapshot: column === "draft_json" && snapshot.director?.source
+                    ? archiveClipShots(snapshot.director.source, { id: group.id, shotIds: group.shotIds }) : undefined,
                 literalDialogues: h3ExpectedDialogues(snapshot.director?.source || {}, group.shotIds),
                 promptContentHash: (() => { const artifact = snapshot.director?.artifacts?.find((item: any) => item.kind === 'h3' && item.targetId === group.id); return artifact ? createHash('sha256').update(h3PromptContent(artifact.prompt)).digest('hex') : undefined; })(),
                 shots: group.shotIds.map((id: string) => (snapshot.shots || []).find((shot: any) => shot.id === id)).filter(Boolean).map((shot: any) => ({ id: shot.id, duration: shot.duration })) })) };

@@ -958,7 +958,13 @@ test("history selection restores the exact Clip without changing authored timing
 test("HTTP: selection, replay and publish follow the exact take even when several logs reuse the same bytes", async t => {
     const f = await historyFixture(t), key = "video:shared";
     const takes = ["a", "b", "c"].map(id => f.result("segment", "seg2", key, id));
-    f.db.updateGenerationLog(takes[0].generationLogId, { params: { submission: { authoredPrompt: "historical prompt" } } });
+    const authoredPrompts = ["a", "b", "c"].map(id => `integrated_multimodal_description:\n[Shot 1] Take ${id}.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A\n`);
+    takes.forEach((take, index) => f.db.updateGenerationLog(take.generationLogId, { params: { submission: {
+        authoredPrompt: authoredPrompts[index],
+        shotSnapshot: { version: 1, targetId: "seg2", fpsNum: 24, fpsDen: 1, shots: [{
+            id: "s2", frames: 120 + index * 24, content: { title: "Return", visual: `take ${index}`, camera: index ? "pan" : "static" },
+        }] },
+    } } }));
     const logs = takes.map(take => f.db.getGenerationLog(take.generationLogId)!);
     const before = f.episode.get("ep"), group = before.draft.clipGroups[1];
     const app = express(); app.use(express.json());
@@ -975,7 +981,6 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
     };
     const active = () => (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === group.nodeId)
         .metadata.segments.find((clip: any) => clip.id === group.segmentId);
-    const initialPrompt = active().prompt;
     const seen = new Set<string>();
     // All ordered pairs including repeated selections; original receipts must survive A -> B -> A.
     let frozenVersion = 0;
@@ -989,7 +994,13 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
         assert.equal(f.db.getCanvasProject(f.projectId)!.revision, revision);
         assert.equal((await request("/production/clip-videos/current")).clipVideos[0].generationLogId, log.id);
         assert.equal((await request(`/segments/${group.segmentId}/reprocess-video`)).generationLogId, log.id);
-        assert.equal(active().prompt, initialPrompt);
+        assert.equal(active().prompt, authoredPrompts[index]);
+        assert.equal(active().duration, 5 + index);
+        assert.equal(active().storyboardShots.find((shot: any) => shot.id === "s2").duration, 5 + index);
+        const restoredShot = (f.episode.get("ep").draft.director!.source.shots as any[]).find(shot => shot.id === "s2");
+        assert.equal(restoredShot.duration_frames, 120 + index * 24);
+        assert.equal(restoredShot.visual, `take ${index}`);
+        assert.equal(restoredShot.camera, index ? "pan" : "static");
         assert.equal(active().generationLogId, log.id);
         assert.equal(f.episode.get("ep").draft.clipGroups[1].selectedResult?.taskId, log.runtimeTaskId);
         seen.add(log.id);
@@ -1001,7 +1012,10 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
     assert.equal(selected.taskId, logs[1].runtimeTaskId);
     assert.equal((await request(`/production/clip-videos/${frozenVersion}`)).clipVideos[0].generationLogId, logs[0].id);
     assert.deepEqual(logs.map(log => f.db.getGenerationLog(log.id)), logs);
-    assert.deepEqual(f.episode.get("ep").draft.director!.source, before.draft.director!.source);
+    const source = f.episode.get("ep").draft.director!.source;
+    assert.deepEqual(source.ledger, before.draft.director!.source.ledger);
+    assert.deepEqual((source.shots as any[]).find(shot => shot.id === "s1"), (before.draft.director!.source.shots as any[]).find(shot => shot.id === "s1"));
+    assert.deepEqual(source.segments, before.draft.director!.source.segments);
 });
 
 test("canvas snapshot history selects into an unpublished draft and preserves published history", async t => {
@@ -1101,13 +1115,30 @@ test("batch history selects exact successful child media without a native bindin
     }
 });
 
-test("cancelled H3 batch history requires the exact frozen owner, Clip and successful child", async t => {
+test("formal video history accepts bare target IDs in both batch and versioned run receipts", async t => {
+    for (const storage of ["batch", "run"]) {
+        const f = await batchHistoryFixture(t, "segment"), before = f.episode.get("ep");
+        const submitted = JSON.stringify([{ ...f.entry, id: f.op.targetId }]);
+        if (storage === "batch") {
+            f.db.db.prepare("UPDATE episode_production_batches SET submitted_json=? WHERE run_id='history-batch'").run(submitted);
+        } else {
+            f.db.db.prepare("DELETE FROM episode_production_batches WHERE run_id='history-batch'").run();
+            f.db.db.prepare(`INSERT OR REPLACE INTO episode_production_runs
+                (episode_id,version,status,plan_json,submitted_json,updated_at) VALUES ('ep',?,'succeeded','{}',?,?)`)
+                .run(before.publishedVersion, submitted, before.updatedAt);
+        }
+        const selected = await f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: before.revision, ops: [f.op] });
+        assert.equal(selected.draft.clipGroups[1].selectedResult?.generationLogId, f.op.generationLogId);
+        assert.equal(selected.draft.clipGroups[1].selectedResult?.sourceHash, before.draft.director!.sourceHash);
+    }
+});
+
+test("H3 batch history requires the exact frozen owner, Clip and successful child", async t => {
     const f = await historyFixture(t);
     const op = f.result("segment", "seg2", "video:orphan");
     const childId = "history:seg2", segmentId = f.db.getTask(childId)!.segmentId!;
-    const before = f.episode.get("ep");
     f.db.db.prepare("DELETE FROM production_task_bindings WHERE task_id=?").run(childId);
-    for (const variant of ["owner", "clip", "child", "valid"]) {
+    for (const variant of ["owner", "clip", "child", "wrong-output", "wrong-event-child", "valid", "completed"]) {
         const parent = f.db.createTask("parent-" + variant, "canvas-h3-run", {
             projectId: f.projectId, runPlan: { version: 1,
                 plans: [{ nodeId: op.nodeId, segmentId, numbering: { segmentId: op.targetId } }],
@@ -1118,10 +1149,15 @@ test("cancelled H3 batch history requires the exact frozen owner, Clip and succe
                 } }] },
             },
         }, {});
-        f.db.updateTask(parent.id, { status: "cancelled", result: { currentChildTaskId: variant === "child" ? "other" : childId } });
+        const hasReceipt = variant === "completed" || variant.startsWith("wrong-");
+        f.db.updateTask(parent.id, { status: hasReceipt ? "succeeded" : "cancelled", result: { currentChildTaskId: variant === "valid" || variant === "owner" || variant === "clip" ? childId : "other" } });
+        if (hasReceipt) f.db.addTaskEvent(parent.id, "clip_completed", {
+            nodeId: op.nodeId, segmentId, childTaskId: variant === "wrong-event-child" ? "other" : childId,
+            output: { storageKey: variant === "wrong-output" ? "video:wrong" : op.storageKey },
+        });
         f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id=?").run(JSON.stringify({ parentTaskId: parent.id }), childId);
-        const request = { operationId: crypto.randomUUID(), expectedRevision: before.revision, ops: [op] };
-        if (variant !== "valid") {
+        const request = { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, ops: [op] };
+        if (variant !== "valid" && variant !== "completed") {
             await assert.rejects(async () => await f.episode.edit("ep", request), /历史任务不属于/);
             continue;
         }
