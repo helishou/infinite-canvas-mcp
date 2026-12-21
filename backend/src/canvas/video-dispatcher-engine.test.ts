@@ -373,3 +373,36 @@ test("engine edits after discovery reject the old POST pin without legacy fallba
         assert.equal(seen.length, 1, "a changed queue route must not hit either engine address");
     } finally { db.close(); await fake.close(); }
 });
+
+test("Tela H3 submits references and anchor natively, observes one job and archives the MP4", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [], workflow_revision: null });
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    const picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==";
+    const run = (size: string) => (dispatcher as unknown as {
+        dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>>;
+    }).dispatchVideoViaEngine({
+        kind: "engine",
+        engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
+        input: { model: "ch1::tela-h3", prompt: "Start at <Picture 1>; follow <Picture 2>.",
+            seconds: "7", sourceClipTiming: true, size, params: { seconds: "2", seed: 42, taskMode: "ref2va" },
+            references: [{ url: picture, name: "anchor", usage: "first_frame" }, { url: picture, name: "subject" }],
+            videoReferences: [{ url: `data:video/mp4;base64,${MP4.toString("base64")}`, name: "motion" }] },
+    }, "canvas-video-parent");
+    try {
+        await assert.rejects(() => run("1920x1080"), /32 的倍数/);
+        assert.equal(seen.length, 0);
+        const media = await run("1280x704");
+        assert.equal(seen.length, 1);
+        assert.deepEqual(seen[0], { model: "tela-h3", prompt: "Start at the supplied opening frame; follow <Picture 1>.", fields: {},
+            images: [picture], videos: [`data:video/mp4;base64,${MP4.toString("base64")}`], first_frame: picture,
+            seed: 42, seconds: 7, size: "1280x704" });
+        assert.deepEqual(await stores.media.read(String(media.storageKey)), MP4);
+        assert.equal(stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_submitted")?.payload.engineTaskId, "engine-video-1");
+        assert.throws(() => dispatcher.cancel("canvas-video-parent"), /无法确认远端取消/);
+        assert.equal(stores.tasks.get("canvas-video-parent")?.status, "running");
+    } finally {
+        db.close();
+        await fake.close();
+    }
+});

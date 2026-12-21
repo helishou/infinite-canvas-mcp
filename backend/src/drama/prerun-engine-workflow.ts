@@ -1,6 +1,7 @@
 import { CanvasEngineClient, EngineRequestError, type EngineModelInfo } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
 import { builtinWorkflowName, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
+import { telaRequestSettings } from "../canvas/tela-video-input.js";
 import type { PrerunSegment, PrerunEngineCheck } from "./video-prerun.js";
 
 /** Inspect the same configured engine/model as video dispatch. No prompt, credentials, reference media,
@@ -63,6 +64,16 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
         if (!info.capability && !Object.values(info.reportedMediaSlots ?? {}).some(Boolean) && !info.workflowRevision) {
             probe.status = "unverified";
             warn("引擎只返回模型标识，未提供可核验的视频工作流描述");
+        }
+        if (info.driver === "tela") {
+            // Native inputs are ordered media, not ComfyUI field IDs. This read does
+            // not verify the upstream Tela worker or its loaded checkpoint.
+            const requested = segment.videoGeometry?.requested;
+            if (requested) {
+                try { telaRequestSettings({ seconds: requested.seconds }, `${requested.width}x${requested.height}`); }
+                catch (error) { probe.status = "incompatible"; fail((error as Error).message); }
+            }
+            return;
         }
         const used = new Set<string>();
         for (const [kind, label] of [["images", "图片"], ["videos", "视频"], ["audios", "音频"]] as const) {

@@ -39,6 +39,7 @@ export type EngineModelInfo = {
     id: string;
     title?: string;
     capability?: string;
+    driver?: string;
     fields: WorkflowField[];
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
@@ -90,6 +91,9 @@ export type EngineVideoRequest = {
     images?: string[];
     videos?: string[];
     audios?: string[];
+    firstFrame?: string;
+    lastFrame?: string;
+    nativeVideo?: { frames?: number; fps?: number; seed?: number; steps?: number; audio?: string; negative_prompt?: string };
     /** 时长（秒）；由引擎按工作流的 durationTarget 换算注入。 */
     seconds?: string | number;
     size?: string;
@@ -165,7 +169,7 @@ export class CanvasEngineClient {
 
     async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; capability?: string; model_type?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; capability?: string; model_type?: string; driver?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
@@ -178,6 +182,7 @@ export class CanvasEngineClient {
             title: body.title,
             ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
+            ...(typeof body.driver === "string" ? { driver: body.driver } : {}),
             ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
             outputNodes: body.output_nodes ?? [],
@@ -239,6 +244,9 @@ export class CanvasEngineClient {
                 ...(request.images?.length ? { images: request.images } : {}),
                 ...(request.videos?.length ? { videos: request.videos } : {}),
                 ...(request.audios?.length ? { audios: request.audios } : {}),
+                ...(request.firstFrame ? { first_frame: request.firstFrame } : {}),
+                ...(request.lastFrame ? { last_frame: request.lastFrame } : {}),
+                ...request.nativeVideo,
                 ...(request.seconds ? { seconds: request.seconds } : {}),
                 ...(request.size ? { size: request.size } : {}),
             }),

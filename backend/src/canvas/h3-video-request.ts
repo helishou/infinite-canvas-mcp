@@ -200,7 +200,9 @@ export function videoModelReferences(actualReferences: Record<string, unknown>[]
 
 function videoModelReference(reference: Record<string, unknown>) {
     const stringValue = (key: string) => typeof reference[key] === "string" && reference[key] ? String(reference[key]) : undefined;
+    const usage = reference.usage === "first_frame" ? "first_frame" as const : reference.usage === "last_frame" ? "last_frame" as const : undefined;
     return {
+        ...(usage ? { usage } : {}),
         ...(stringValue("id") ? { id: stringValue("id") } : {}),
         name: String(reference.name || reference.label || reference.id || "H3 reference"),
         ...(stringValue("url") ? { url: stringValue("url") } : {}),

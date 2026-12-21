@@ -81,10 +81,14 @@ test("Studio readiness checks exact selected model and reference slots once, nev
     const compatible = await read();
     assert.ok(compatible.items.every((item: any) => item.engineCheck.status === "verified_model"));
     assert.ok(compatible.ok && compatible.planHash, "the same Clip with a published tail slot can pass the gate");
+    descriptor = { id: "tela-h3", capability: "video", driver: "tela" };
+    const tela = await read();
+    assert.ok(tela.items.every((item: any) => item.engineCheck.status === "verified_model"));
+    assert.ok(tela.ok && tela.planHash, "native reference images do not require graph slots");
     db.setSetting("ai.config", { channels: [] });
     const absent = await read();
     assert.ok(absent.items.every((item: any) => item.engineCheck.status === "missing" && item.status === "error"));
-    assert.equal(calls.length, 7, "no random-channel fallback or generation calls");
+    assert.equal(calls.length, 8, "no random-channel fallback or generation calls");
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM tasks").get()?.n, 0);
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM generation_logs").get()?.n, 0);
 });
