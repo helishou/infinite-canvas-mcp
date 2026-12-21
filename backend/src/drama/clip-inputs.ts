@@ -178,7 +178,34 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     const afterMap = compileReferenceSubmission(project, { ...next, prompt: "" });
     const pictures = (resolution: typeof beforeMap) => resolution.references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
     const before = pictures(beforeMap), after = pictures(afterMap);
+    // A projection may replace a physical row without changing the formal
+    // Subject picture. Match only a unique, unchanged media/semantic identity.
+    const formalPictures = (resolution: typeof beforeMap) => {
+        const byKey = new Map<string, string[]>();
+        for (const ref of resolution.references) {
+            if (ref.mediaType !== "image" || !ref.pictureBindingId) continue;
+            const owner = resolution.subjectMap.find(row => row.pictures.includes(ref.ordinal));
+            const media = ref.storageKey || ref.url;
+            if (!owner || !media) continue;
+            const key = JSON.stringify([owner.id, ref.pictureBindingId, media, ref.role, ref.usage,
+                ref.retentionLevel, [...(ref.picturePurpose || [])].sort()]);
+            const ids = byKey.get(key) || [];
+            ids.push(ref.id);
+            byKey.set(key, ids);
+        }
+        return byKey;
+    };
     const formal = Boolean(object(previous.productionClipProjection).targetId);
+    const reminted = new Map<string, string>();
+    if (formal && before.some(id => !after.includes(id))) {
+        const newPictures = formalPictures(afterMap), priorIds = new Set(before), liveIds = new Set(after);
+        for (const [key, oldIds] of formalPictures(beforeMap)) {
+            const newIds = newPictures.get(key);
+            if (oldIds.length === 1 && newIds?.length === 1 && !liveIds.has(oldIds[0]) && !priorIds.has(newIds[0])) {
+                reminted.set(oldIds[0], newIds[0]);
+            }
+        }
+    }
     const changedSubjects = formal && JSON.stringify(beforeMap.subjectMap.map(row => row.id)) !== JSON.stringify(afterMap.subjectMap.map(row => row.id));
     // A replacement can keep every binding ID and ordinal while transferring
     // a cited picture to a different Subject. Compare owners, not image bytes:
@@ -187,7 +214,7 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
         const cited = new Set([...noDialogue(beforeMap.authoredReferencePrompt).matchAll(/<Picture\s+(\d+)>/giu)].map(match => Number(match[1])));
         const nextSlots = new Map(after.map((id, index) => [id, index + 1]));
         for (const ordinal of cited) {
-            const id = before[ordinal - 1], nextSlot = nextSlots.get(id);
+            const id = before[ordinal - 1], nextSlot = nextSlots.get(reminted.get(id) || id);
             if (!nextSlot) continue; // The removal check below reports a disappeared binding.
             const owner = beforeMap.subjectMap.find(row => row.pictures.includes(ordinal));
             const nextOwner = afterMap.subjectMap.find(row => row.pictures.includes(nextSlot));
@@ -219,8 +246,9 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     const rebased = mapH3PromptOutsideDialogue(authored, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
         const index = Number(number) - 1, id = before[index];
         if (!id && !after[index]) return tag; // unrelated, already unresolved
-        const target = targets.get(id);
-        if (!id || target === undefined || duplicate.has(id)) {
+        const destination = reminted.get(id) || id;
+        const target = targets.get(destination);
+        if (!id || target === undefined || duplicate.has(id) || duplicate.has(destination)) {
             throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 引用的图片无法唯一保留（${id || "原编号无绑定"}），请先修改正文中的该标签`),
                 { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: Number(number) });
         }

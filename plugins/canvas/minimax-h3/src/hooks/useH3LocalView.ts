@@ -205,7 +205,7 @@ export function useH3LocalView(ctx: CanvasNodeContext): H3LocalContext {
                         ...(Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id),
                     ].filter((id: unknown): id is string => typeof id === "string" && Boolean(id)))];
                     const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, referenceBaseline: clipReferenceEditFingerprint(before), ...(excluded.length ? { excluded } : {}) });
-                    if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
+                    if (!result.sourceSaved) return false;
                 }
                 if (nextSegments && ordinaryPatch.segments) {
                     // The production edit reprojects the authoritative Shot list back to this H3 Clip.

@@ -189,3 +189,14 @@ test("a pruned HTTP receipt remains distinguishable from a never-committed edit 
     assert.deepEqual(await (await http(path.replace("save-clip", "never-written"))).json(), { ok: true, found: false });
     assert.deepEqual(await (await http(path.replace("/ep/", "/another-episode/"))).json(), { ok: true, found: false });
 });
+
+test("an atomic picture recovery rolls the reference edit back when final prose cites a nonexistent picture", async t => {
+    const f = await fixture(t), baseline = f.state();
+    const [shot, references, prompt] = f.request.ops;
+    await assert.rejects(async () => f.current.service.edit("ep", { ...f.request, ops: [shot, references,
+        { ...prompt, prompt: h3Prompt("A visitor sets down the object from <Picture 99>.") },
+    ] }), /Picture 99/);
+    assert.deepEqual(f.state(), baseline);
+    await f.current.service.edit("ep", f.request);
+    assert.deepEqual(compileReferenceSubmission(f.canvas(), f.clip()).references.map(r => r.id), ["two"]);
+});

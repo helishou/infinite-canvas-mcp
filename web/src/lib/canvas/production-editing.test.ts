@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Modal } from "antd";
 import test from "node:test";
 import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
 import { buildDirectorClipStoryboardOperation, createProductionEditing, sourceSegmentForCanvasClip } from "./production-editing";
@@ -538,4 +539,57 @@ test("H3 sends the look snapshot captured at open, never substituting today's pr
     assert.equal(writes.length, 1);
     assert.equal(writes[0].expectedRevision, 4);
     assert.deepEqual(writes[0].ops[0].lookBaseline, stale);
+});
+
+test("a picture conflict offers one atomic save with the original revisions; cancelling sends no write", async t => {
+    const originalFetch = globalThis.fetch, originalConfirm = Modal.confirm;
+    t.after(() => { globalThis.fetch = originalFetch; Modal.confirm = originalConfirm; });
+    const current = node(), clip = current.metadata!.segments![0];
+    clip.prompt = "Use <Picture 4> in the opening.";
+    const service = createProductionEditing("canvas", () => current, async () => {});
+    const writes: any[] = [];
+    let open!: (value: Parameters<typeof Modal.confirm>[0]) => void;
+    Modal.confirm = args => {
+        open(args);
+        return { destroy() {}, update() {} };
+    };
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: 3, nodes: [current] } });
+        if (path.endsWith("/production-context")) return Response.json({ context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/production")) return Response.json({ production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) {
+            const body = JSON.parse(String(init?.body));
+            writes.push(body);
+            return body.ops.length === 1
+                ? Response.json({ error: "Picture 4 conflict", code: "CLIP_PICTURE_CONFLICT" }, { status: 400 })
+                : Response.json({ ok: true, production: {} });
+        }
+        throw new Error("unexpected path " + path);
+    };
+    const request = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4",
+        referenceBaseline: clipReferenceEditFingerprint(clip), order: [], additions: [] };
+    const run = () => {
+        const modal = new Promise<Parameters<typeof Modal.confirm>[0]>(resolve => { open = resolve; });
+        return { modal, save: service.setSegmentReferencePolicy!(request) };
+    };
+    const cancelled = run();
+    (await cancelled.modal).onCancel?.();
+    assert.deepEqual(await cancelled.save, { sourceSaved: false });
+    assert.equal(writes.length, 1);
+
+    const accepted = run();
+    const modal = await accepted.modal;
+    const editor = (modal.content as any).props.children[2];
+    assert.equal(editor.props.defaultValue, clip.prompt);
+    editor.props.onChange({ target: { value: "The opening uses no picture." } });
+    await modal.onOk?.();
+    assert.deepEqual(await accepted.save, { sourceSaved: true });
+    assert.equal(writes.length, 3);
+    assert.equal(writes[2].expectedRevision, 7);
+    assert.deepEqual(writes[2].ops[0], writes[1].ops[0]);
+    const final = writes[2].ops[1];
+    assert.equal(final.type, "set_director_clip_prompt");
+    assert.equal(final.canvasRevision, 3);
+    assert.equal(final.prompt, "The opening uses no picture.");
 });

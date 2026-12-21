@@ -34,6 +34,11 @@ export default {
         details: "详细堆栈",
     },
     canvasRecovery: {
+        h3PictureRecoveryTitle: "修改参考图与提示词",
+        h3PictureRecoveryHint: "正文仍在引用将要更换或删除的图片。请修改对应句子或移除该引用，然后一起保存；取消不会改变参考图或正文。",
+        h3PictureRecoveryPrompt: "当前片段提示词",
+        h3PictureRecoverySave: "一起保存",
+        h3PictureRecoveryCancel: "取消更改",
         h3ReferenceConflict: "本段参考已在其他窗口更新，这次没有覆盖。请查看本段最新参考，再重做刚才的编辑。",
         h3StoryboardConflict: "本段分镜已在别处修改，这次没有覆盖。请查看最新分镜后重试。",
         h3ProductionVersionMismatch: "前后端版本不一致，这次 H3 修改未保存。请把前端和 Backend 更新到同一版本，重新构建并重启 Backend，然后刷新页面再试。",

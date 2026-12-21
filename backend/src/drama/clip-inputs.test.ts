@@ -948,3 +948,15 @@ test("dedupeReferenceSlotRows 保留不同正式 owner，并让无 pictureBindin
     assert.equal((merged[0] as any).groupId, "g1");
     assert.equal((merged[0] as any).pictureBindingId, formal.pictureBindingId);
 });
+
+test("a reminted picture row keeps its citation only when formal owner, binding and media uniquely match", () => {
+    const scene = { id: "river", assetId: "river", role: "scene", label: "River", storageKey: "image:river", subjectId: "river", enabled: true, mediaType: "image" };
+    const character = { id: "old-look-row", assetId: "look", role: "character_identity", label: "Mu Li", storageKey: "image:muli", subjectId: "muli", enabled: true, mediaType: "image", pictureBindingId: "formal-muli-look" };
+    const draft = { prompt: "subject_definitions:\n<Subject 1> is River in <Picture 1>.\n<Subject 2> is Mu Li in <Picture 2>.\nsummary:\n<Subject 2> steps out.",
+        productionClipProjection: { targetId: "formal" }, referenceBindings: [scene, character], referenceOrder: [scene.id, character.id] };
+    const newRow = { ...character, id: "new-look-row" };
+    const next = { ...draft, referenceBindings: [newRow, scene], referenceOrder: [newRow.id, scene.id] };
+    assert.match(remapEditedClipPictureTags({}, draft, next), /<Subject 1> is Mu Li in <Picture 1>/);
+    assert.throws(() => remapEditedClipPictureTags({}, draft, { ...next, referenceBindings: [{ ...newRow, subjectId: "other" }, scene] }), /CLIP_PICTURE_CONFLICT/);
+    assert.throws(() => remapEditedClipPictureTags({}, draft, { ...next, referenceBindings: [{ ...newRow, storageKey: "image:other" }, scene] }), /CLIP_PICTURE_CONFLICT/);
+});

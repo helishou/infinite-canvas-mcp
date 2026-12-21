@@ -1,5 +1,6 @@
 import i18n from "@/i18n";
-import { Modal } from "antd";
+import { Modal, Input as AntInput } from "antd";
+import { createElement } from "react";
 import { sourceReferenceListEdit } from "./production-reference-policy";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
@@ -314,6 +315,43 @@ async function editAtomicCanvasClip(owner: ProductionTarget, revision: number, o
     }
 }
 
+function pictureConflict(error: unknown): error is BackendApiError {
+    return error instanceof BackendApiError && error.status === 400 && error.details.code === "CLIP_PICTURE_CONFLICT";
+}
+
+function recoverReferenceEdit(prompt: string, error: BackendApiError, save: (prompt: string) => Promise<unknown>): Promise<boolean> {
+    return new Promise(resolve => {
+        let edited = prompt;
+        const contents = (feedback: string) => createElement("div", null,
+            createElement("p", null, i18n.t("canvasRecovery.h3PictureRecoveryHint")),
+            createElement("p", { role: "alert" }, feedback),
+            createElement(AntInput.TextArea, {
+                "aria-label": i18n.t("canvasRecovery.h3PictureRecoveryPrompt"), defaultValue: edited, autoSize: { minRows: 8, maxRows: 16 },
+                onChange: event => { edited = event.target.value; },
+            }));
+        const modal = Modal.confirm({
+            title: i18n.t("canvasRecovery.h3PictureRecoveryTitle"),
+            width: 780,
+            content: contents(error.message),
+            okText: i18n.t("canvasRecovery.h3PictureRecoverySave"),
+            cancelText: i18n.t("canvasRecovery.h3PictureRecoveryCancel"),
+            autoFocusButton: null,
+            onCancel: () => { resolve(false); },
+            afterClose: () => { resolve(false); },
+            onOk: async () => {
+                try {
+                    await save(edited);
+                    resolve(true);
+                } catch (failure) {
+                    modal.update({ content: contents(failure instanceof Error ? failure.message : String(failure)) });
+                    // Keep the prompt and pending reference edit together until validated or cancelled.
+                    throw failure;
+                }
+            },
+        });
+    });
+}
+
 export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>, receiveConfirmedProject?: (project: Awaited<ReturnType<typeof fetchBackendProject>>["project"]) => void): CanvasProductionEditing {
     const ownerForCanvas = async (): Promise<ProductionTarget> => {
         const { context } = await fetchProductionCanvasContext(projectId);
@@ -369,11 +407,23 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const { owner, production, director } = await readFormalOwner(input.targetId);
         const source = rows(director.source.segments).find(row => row.id === input.targetId)!;
         const policyEdit = sourceReferenceListEdit(clip, source.referenceOverrides || {}, input.additions, input.excluded);
-        await editAtomicCanvasClip(owner, production.revision, {
+        const operation: Extract<AtomicCanvasEdit, { type: "set_segment_reference_policy" }> = {
             type: "set_segment_reference_policy", segmentId: input.targetId,
             mode: "manual", order: input.order, ...policyEdit,
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
-        });
+        };
+        try {
+            await editAtomicCanvasClip(owner, production.revision, operation);
+        } catch (error) {
+            if (!pictureConflict(error) || typeof clip.prompt !== "string" || !clip.prompt.trim()) throw error;
+            const saved = await recoverReferenceEdit(clip.prompt, error, prompt => editEpisodeProduction(owner, production.revision, [
+                operation,
+                { type: "set_director_clip_prompt", nodeId: input.nodeId, segmentId: input.segmentId,
+                    canvasRevision: Number(project.revision), confirmed: true, allowDirectClipEdit: true,
+                    reason: "在画布核对并同步保存参考图与提示词", prompt },
+            ]));
+            if (!saved) return { sourceSaved: false };
+        }
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         // Do not wait for a WebSocket broadcast to show the committed list in this window.
         if (receiveConfirmedProject) {

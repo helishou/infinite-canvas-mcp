@@ -3986,6 +3986,9 @@ export class EpisodeProductionService {
                         const rebased = remapEditedClipPictureTags(project!, { ...priorClip!.clip, prompt: oldBody }, live.clip);
                         if (rebased !== oldBody) throw Object.assign(new Error("CLIP_PICTURE_CONFLICT: 图片编号或主体已变化，请在最终正文中确认正确的引用"), { code: "CLIP_PICTURE_CONFLICT" });
                     }
+                    const finalReferences = compileReferenceSubmission(project!, { ...live.clip, prompt: operation.prompt! }, { strictAuthoredReferences: true });
+                    const unavailable = finalReferences.issues.find(issue => issue.code === "prompt_reference_missing" && /\bPicture\s+\d+/iu.test(issue.message));
+                    if (unavailable) throw Object.assign(new Error(unavailable.message), { code: "CLIP_PICTURE_CONFLICT" });
                     // Bind to the already-checked physical address; the Shot path can
                     // repair/create targets and is intentionally unnecessary here.
                     operation = { ...operation, shotId: undefined, nodeId: address.nodeId, segmentId: address.segmentId,
