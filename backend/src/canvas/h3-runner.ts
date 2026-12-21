@@ -473,8 +473,30 @@ export class CanvasH3Runner {
         if (child.status === "running" && !child.error) this.videoDispatcher.resumeOriginalObservation?.(child);
         const adopted = child.status === "succeeded" || (child.status === "running" && !child.error)
             ? this.stores.tasks.get(child.id)! : await this.videoDispatcher.reclaim(child.id);
+        if (parent.status === "cancelled" && ["running", "succeeded"].includes(adopted.status)) this.rebindCancelledClip(parent, adopted);
+        return this.adoptReconciledVideo(parent, adopted);
+    }
+
+    private rebindCancelledClip(parent: RuntimeTask, child: RuntimeTask) {
+        const { projectId, nodeId, segmentId } = recordOf(child.params.canvasBinding);
+        if (typeof projectId !== "string" || typeof nodeId !== "string" || typeof segmentId !== "string") return;
+        const project = this.stores.projects.get(projectId);
+        const node = (project?.nodes as Array<Record<string, unknown>> | undefined)?.find(item => item.id === nodeId);
+        const clips = recordOf(node?.metadata).segments;
+        const clip = Array.isArray(clips) ? clips.find(c => c.id === segmentId) : null;
+        if (!project || !clip || clip.status !== "cancelled" || clip.recoverableVideoTaskId !== child.id
+            || clip.runtimeTaskId || clip.parentTaskId) return;
+        this.stores.projects.applyOperations(projectId, Number(project.revision || 0), [{
+            type: "update_h3_segment", nodeId, segmentId,
+            expectedFields: { status: "cancelled", recoverableVideoTaskId: child.id, runtimeTaskId: clip.runtimeTaskId, parentTaskId: clip.parentTaskId },
+            patch: { runtimeTaskId: child.id, parentTaskId: parent.id }, patchDelete: ["recoverableVideoTaskId"],
+        }], { runtimeWrite: true, source: { clientId: `task:${parent.id}`, kind: "task", label: "H3 回捞原视频" } });
+    }
+
+    private async adoptReconciledVideo(parent: RuntimeTask, adopted: RuntimeTask) {
         // A current active observer will settle this exact child through the existing
         // orphan sweep; do not re-enter the parent execution loop or restart its batch.
+        const parentId = parent.id;
         const latest = this.stores.tasks.get(parentId)!;
         if (latest.status === "succeeded" || latest.status === "awaiting_confirmation"
             || (latest.status === "cancelled" && parent.status !== "cancelled")) return latest;
@@ -486,6 +508,23 @@ export class CanvasH3Runner {
             phase: "reconciling_submission", submissionReviewChildTaskId: undefined, currentChildTaskId: adopted.id, currentChildKind: adopted.kind } });
         await this.reconcileOrphanedRunning(running);
         return this.stores.tasks.get(parentId)!;
+    }
+
+    private async restoreParkedH3(selected: RuntimeTask) {
+        const parent = this.stores.tasks.get(selected.id);
+        if (parent?.status !== "failed" || !this.videoDispatcher || this.executing.has(parent.id)) return false;
+        const child = this.ownedChild(parent, parent.result?.submissionReviewChildTaskId);
+        if (child?.kind !== "canvas-video" || child.status === "cancelled") return false;
+        if (child.status === "running" && !child.error) {
+            this.videoDispatcher.resumeOriginalObservation(child);
+        } else if (this.isHeldVideoChild(child)) {
+            const recovered = await this.videoDispatcher.restoreParked(child);
+            if (!recovered) return false;
+            await this.adoptReconciledVideo(parent, recovered);
+            return true;
+        } else if (child.status !== "succeeded" && child.status !== "failed") return false;
+        await this.adoptReconciledVideo(parent, this.stores.tasks.get(child.id) ?? child);
+        return true;
     }
 
     private async replayArchivedClip(task: RuntimeTask, child: RuntimeTask) {
@@ -626,6 +665,7 @@ export class CanvasH3Runner {
     async reconcileTerminal(task: RuntimeTask) {
         if (task.kind !== "canvas-h3-run" || !["succeeded", "failed", "cancelled", "awaiting_confirmation"].includes(task.status)) return;
         if (task.status === "awaiting_confirmation") { this.projectAwaiting(task); return; }
+        if (task.status === "failed" && await this.restoreParkedH3(task)) return;
         const projectId = String((task.input as H3RunInput)?.projectId || "");
         if (!projectId) return;
         const abandoned = task.status === "cancelled" && this.stores.tasks.events(task.id).some((event) => event.type === "h3_decision" && event.payload.action === "discard") ? confirmationOf(task).pending[0] : null;
@@ -823,7 +863,7 @@ export class CanvasH3Runner {
                     // while previous output and later, unstarted Clips stay intact.
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, {
                         status: "loading", parentTaskId: task.id, runtimeTaskId: task.id,
-                        progress: 0, errorDetails: "",
+                        progress: 0, errorDetails: "", recoverableVideoTaskId: "",
                     });
                     child = await this.children.start(task, plan, override, childId, completedByKey, frozenClip);
                 } else if (["queued", "running"].includes(child.status)) {
@@ -1114,7 +1154,8 @@ export class CanvasH3Runner {
             const operations: CanvasOperation[] = owned.map((segment) => ({
                 type: "update_h3_segment", nodeId: String(node.id), segmentId: String(segment.id),
                 patch: { status, progress: task.progress, ...(heldChildId && segment.runtimeTaskId === heldChildId
-                    ? { runtimeTaskId: heldChildId, parentTaskId: task.id } : { runtimeTaskId: "", parentTaskId: "" }),
+                    ? status === "cancelled" ? { runtimeTaskId: "", parentTaskId: "", recoverableVideoTaskId: heldChildId }
+                        : { runtimeTaskId: heldChildId, parentTaskId: task.id } : { runtimeTaskId: "", parentTaskId: "", recoverableVideoTaskId: "" }),
                     ...(status === "error" || heldChildId && segment.runtimeTaskId === heldChildId
                         ? { errorDetails: error || segment.errorDetails, failureLayer: segment.runtimeTaskId === heldChildId ? failureLayer
                             : failureLayer === "submission_reconciliation" ? "" : failureLayer } : {}) },

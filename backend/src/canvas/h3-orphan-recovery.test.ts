@@ -300,3 +300,25 @@ test("a newer intended child wins over an unrelated active pointer; a genuine le
     assert.equal(f.stores.tasks.get(legacy.id)?.status, "running");
     assert.deepEqual(f.calls, []);
 });
+
+test("a cancelled H3 Clip has no active pointer and explicit reclaim adopts only its original archive", async t => {
+    const f = archivedOrphan(t);
+    const parent = f.stores.tasks.get(f.parent.id)!;
+    f.stores.tasks.update(parent.id, { status: "cancelled", result: { ...parent.result, submissionReviewChildTaskId: f.child.id } });
+    f.stores.projects.applyOperations("p", undefined, [
+        { type: "update_h3_segment", nodeId: "n", segmentId: "clip-a", patch: {
+            status: "cancelled", runtimeTaskId: "", parentTaskId: "", recoverableVideoTaskId: f.child.id,
+        } },
+    ], { runtimeWrite: true });
+    const runner = f.runner();
+    await runner.reconcileTerminal(f.stores.tasks.get(parent.id)!);
+    assert.equal(f.clips()[0].status, "cancelled");
+    assert.equal(f.clips()[0].runtimeTaskId, "");
+    assert.equal(f.clips()[0].recoverableVideoTaskId, f.child.id);
+    const reclaimed = await runner.reclaim(parent.id);
+    assert.equal(reclaimed.status, "succeeded", reclaimed.error || "");
+    assert.equal(f.clips()[0].resultStorageKey, f.storageKey);
+    assert.equal(f.clips()[0].runtimeTaskId, "");
+    assert.ok(!f.clips()[0].recoverableVideoTaskId);
+    assert.deepEqual(f.calls, []);
+});

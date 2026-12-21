@@ -862,22 +862,57 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try {
             const source = z.enum(["draft", "published"]).default("draft").parse(req.query.source);
             const runId = typeof req.query.runId === "string" ? req.query.runId : undefined;
-            const view = z.enum(["full", "summary", "targets"]).default("full").parse(req.query.view);
+            const view = z.enum(["full", "summary", "targets", "identity_suggestions"]).default("full").parse(req.query.view);
             const pageSize = z.coerce.number().int().positive().max(50).default(20).parse(req.query.pageSize);
             const cursor = typeof req.query.cursor === "string" ? req.query.cursor : undefined;
-            // 条件请求短路：输入戳（制作稿修订 + SQLite data_version）未变 ⇒ 结果必然一致，
-            // 直接 304，跳过 1.2s 的全量 readiness 计算（前端轮询/浏览器 revalidate 实测 2000+ 次）。
+            const targetIds = [...new Set(z.array(z.string().min(1)).parse(req.query.targetIds === undefined ? []
+                : Array.isArray(req.query.targetIds) ? req.query.targetIds : [req.query.targetIds]))].sort();
+            const scope = { owner: req.params.episodeId, source, view, pageSize, targetIds, runId };
+            // The ETag covers the requested representation, not just the production snapshot.
             const stamp = service.readinessInputStamp(req.params.episodeId, source, runId);
             if (stamp) {
-                const etag = `"rd-${stamp}"`;
+                const queryStamp = crypto.createHash("sha256").update(JSON.stringify([scope, cursor])).digest("hex").slice(0, 16);
+                const etag = `"rd-${stamp}-${queryStamp}"`;
                 const incoming = String(req.headers["if-none-match"] || "");
                 if (incoming.split(",").some(candidate => candidate.trim().replace(/^W\//, "") === etag)) { res.status(304).end(); return; }
                 res.setHeader("ETag", etag);
             }
             const readiness = service.workflowReadiness(req.params.episodeId, source, runId);
-            if (view === "full") return void res.json({ ok: true, readiness });
-            const targets = Array.isArray(readiness.targets) ? readiness.targets : [];
-            const selection = JSON.stringify({ owner: req.params.episodeId, revision: readiness.revision, source, view, pageSize });
+            if (view === "full" && !targetIds.length) return void res.json({ ok: true, readiness });
+            const selected = new Set(targetIds);
+            const allTargets = readiness.targets.filter(target => !selected.size || selected.has(target.id));
+            const unmatchedTargetIds = targetIds.filter(id => !allTargets.some(target => target.id === id));
+            const suggestedTargets = allTargets.filter(target => target.status === "blocked" && target.identityPictureSuggestions?.length);
+            const targets = view === "identity_suggestions" ? suggestedTargets : allTargets;
+            const owner = { kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId };
+            const readInput = { ...owner, source, pageSize, ...(targetIds.length ? { targetIds } : {}) };
+            const counts = Object.fromEntries(["ready", "blocked", "needs_review", "complete"].map(status => [status, targets.filter(target => target.status === status).length]));
+            const suggestionCount = suggestedTargets.reduce((total, target) => total + target.identityPictureSuggestions!.length, 0);
+            const { targets: _targets, modules: allModules, unresolved, sceneWorks, ...rest } = readiness;
+            const meta = { revision: readiness.revision, publishedVersion: readiness.publishedVersion, source,
+                canvasId: readiness.canvasId, canvasRevision: readiness.canvasRevision, targetCount: targets.length, targetCounts: counts,
+                ...(targetIds.length ? { unmatchedTargetIds } : {}) };
+            if (view === "summary") {
+                const modules = Object.fromEntries(Object.entries(allModules ?? {}).map(([name, value]) => {
+                    const module = value && typeof value === "object" ? value as Record<string, unknown> : {};
+                    return [name, { ...(typeof module.status === "string" ? { status: module.status } : {}), unresolvedCount: Array.isArray(module.unresolved) ? module.unresolved.length : 0 }];
+                }));
+                const blocked = targets.find(target => target.kind === "segment" && target.status === "blocked")
+                    ?? targets.find(target => target.status === "blocked");
+                return void res.json({ ok: true, readiness: {
+                    ...(targetIds.length ? {} : rest), ...meta, view,
+                    ...(blocked ? { firstBlockedTarget: { id: blocked.id, kind: blocked.kind, targetId: blocked.targetId, blocker: blocked.blockers[0] } } : {}),
+                    identityPictureSuggestionCount: suggestionCount,
+                    ...(suggestionCount ? { nextIdentityPictureRead: { tool: "production_get_readiness", input: { ...readInput, view: "identity_suggestions" } } } : {}),
+                    ...(!targetIds.length ? { modules, unresolvedCount: unresolved.length, unresolvedPreview: unresolved.slice(0, 10), sceneWorkCount: sceneWorks ? Object.keys(sceneWorks).length : 0 } : {}),
+                    nextRead: { tool: "production_get_readiness", input: { ...readInput, view: "targets" } },
+                } });
+            }
+            // A canvas mode/ownership edit can remove a candidate without changing the source revision.
+            // Reject an old suggestions cursor rather than silently dropping or repeating a Clip.
+            const suggestionStamp = view === "identity_suggestions"
+                ? crypto.createHash("sha256").update(JSON.stringify(suggestedTargets.map(target => target.identityPictureSuggestions))).digest("hex") : undefined;
+            const selection = JSON.stringify({ ...scope, revision: readiness.revision, suggestionStamp });
             let offset = 0;
             if (cursor) {
                 let decoded: Record<string, unknown>;
@@ -885,31 +920,16 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 if (decoded.selection !== selection) throw Object.assign(new Error("READ_CURSOR_EXPIRED: 制作就绪状态已变化，请重新读取摘要"), { code: "READ_CURSOR_EXPIRED" });
                 offset = z.number().int().nonnegative().parse(decoded.offset);
             }
-            const counts = Object.fromEntries(["ready", "blocked", "needs_review", "complete"].map(status => [status, targets.filter(target => target.status === status).length]));
-            if (view === "summary") {
-                const modules = Object.fromEntries(Object.entries(readiness.modules || {}).map(([name, value]) => {
-                    const module = value && typeof value === "object" ? value as Record<string, unknown> : {};
-                    return [name, { ...(typeof module.status === "string" ? { status: module.status } : {}), unresolvedCount: Array.isArray(module.unresolved) ? module.unresolved.length : 0 }];
-                }));
-                // Summary surfaces the actionable Segment even if the canonical page starts with assets.
-                // Keep target order and cursor offsets independent of changing runtime blocker states.
-                const blocked = targets.find(target => target.kind === "segment" && target.status === "blocked")
-                    ?? targets.find(target => target.status === "blocked");
-                const { targets: _targets, modules: _modules, unresolved, sceneWorks, ...rest } = readiness;
-                return void res.json({ ok: true, readiness: {
-                    ...rest, view, targetCount: targets.length, targetCounts: counts,
-                    ...(blocked ? { firstBlockedTarget: { id: blocked.id, kind: blocked.kind, targetId: blocked.targetId, blocker: blocked.blockers[0] } } : {}),
-                    modules, unresolvedCount: Array.isArray(unresolved) ? unresolved.length : 0,
-                    unresolvedPreview: Array.isArray(unresolved) ? unresolved.slice(0, 10) : [],
-                    sceneWorkCount: sceneWorks && typeof sceneWorks === "object" ? Object.keys(sceneWorks).length : 0,
-                    nextRead: { tool: "production_get_readiness", input: { kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId, source, view: "targets", pageSize } },
-                } });
-            }
             const page = targets.slice(offset, offset + pageSize);
             const nextOffset = offset + page.length;
             const nextCursor = nextOffset < targets.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
-            const { targets: _targets, ...rest } = readiness;
-            res.json({ ok: true, readiness: { ...rest, view, targetCount: targets.length, targetCounts: counts, targets: page, targetOffset: offset, pageSize, nextCursor } });
+            const rows = view === "identity_suggestions" ? page.map(({ id, targetId, status, identityPictureSuggestions }) =>
+                ({ id, targetId, status, identityPictureSuggestions })) : page;
+            res.json({ ok: true, readiness: {
+                ...(view === "targets" && !targetIds.length ? { ...rest, modules: allModules, unresolved, sceneWorks } : {}),
+                ...meta, view, targets: rows, targetOffset: offset, pageSize, nextCursor,
+                ...(view === "identity_suggestions" ? { identityPictureSuggestionCount: suggestionCount } : {}),
+            } });
         } catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/scene-archives`, (req, res) => {

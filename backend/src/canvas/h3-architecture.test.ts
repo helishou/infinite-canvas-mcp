@@ -198,3 +198,17 @@ test("历史输出只由 Backend 核对日志与媒体后还原", (t) => {
     assert.equal(segment.prompt, "historical prompt");
     assert.throws(() => db.applyCanvasProjectOperations("p", undefined, [{ type: "restore_h3_output", nodeId: "other", segmentId: "clip", generationLogId: log.id }]), /不属于/);
 });
+
+test("startup retries parked standalone video receipts but leaves cancelled tasks and H3 children to their owners", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    db.createTask("standalone-held", "canvas-video", {}, {});
+    db.createTask("h3-child-held", "canvas-video", {}, { canvasBinding: { projectId: "p", nodeId: "n", segmentId: "clip" } });
+    db.createTask("cancelled-held", "canvas-video", {}, {});
+    db.createTask("terminal-failure", "canvas-video", {}, {});
+    db.updateTask("standalone-held", { status: "failed", result: { engineSubmissionPending: true } });
+    db.updateTask("h3-child-held", { status: "failed", result: { engineSubmissionPending: true } });
+    db.updateTask("cancelled-held", { status: "cancelled", result: { engineSubmissionPending: true } });
+    db.updateTask("terminal-failure", { status: "failed" });
+    assert.deepEqual(db.listStartupRecoveryTasks([]).map(task => task.id), ["standalone-held"]);
+});

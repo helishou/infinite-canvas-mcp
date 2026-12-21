@@ -290,7 +290,7 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
@@ -300,7 +300,9 @@ export class CanvasEngineClient {
         while (Date.now() < deadline) {
             let body: { id?: string; status?: string; media?: EngineMedia[]; error?: unknown };
             try {
-                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`, { signal });
+                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`, {
+                    signal, ...(options.requireTaskId ? { cache: "no-store", redirect: "error" } : {}),
+                });
             } catch (error) {
                 // 断线/限流等瞬时错误：重试查询原任务，绝不抛出让上层重新提交（否则同一段重复出片）。
                 if (!CanvasEngineClient.isTransientPollError(error)) throw error;
@@ -312,8 +314,12 @@ export class CanvasEngineClient {
                 continue;
             }
             transientFailures = 0;   // 查询成功即清零，允许后续再次断线重连
-            if (body.id !== undefined && body.id !== taskId) throw new EngineRequestError("引擎状态回执与所查询的视频任务不符", 502, taskId);
+            if (!body || typeof body !== "object" || Array.isArray(body)) throw new EngineRequestError("无效的引擎视频状态回执", 502, taskId);
+            if ((options.requireTaskId || body.id !== undefined) && body.id !== taskId) throw new EngineRequestError("引擎状态回执与所查询的视频任务不符", 502, taskId);
             const status = String(body.status ?? "");
+            if (options.requireTaskId && !["queued", "pending", "running", "in_progress", "succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
+                throw new EngineRequestError("引擎未确认原视频任务的状态", 502, taskId);
+            }
             // 引擎按 OpenAI 词表返回 queued/in_progress/completed/failed；
             // 老代码只认内部词 succeeded，会一直等到超时（节点永远停在 loading）。
             if (["succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
@@ -351,7 +357,7 @@ export class CanvasEngineClient {
 
     async exactTaskStatus(taskId: string, signal?: AbortSignal): Promise<string> {
         const body = await this.request<{ id?: string; status?: string }>(`/v1/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error", signal });
-        if (body.id !== taskId || typeof body.status !== "string") {
+        if (body?.id !== taskId || typeof body.status !== "string") {
             throw new EngineRequestError("引擎状态回执与原任务不符", 502, taskId);
         }
         return body.status;

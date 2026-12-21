@@ -1,4 +1,4 @@
-import { isSubjectPromptAssembly, resolveSubjectPictureBindingIds, type EpisodeProductionData, type IdentityPictureSuggestion } from "@basketikun/canvas-agent/drama/production-contract";
+import { isSubjectPromptAssembly, resolveSubjectPictureBindingIds, type EpisodeProductionData, type IdentityPictureSuggestion, type IdentityPicturePreview, type ProductionDiagnostic, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { referencePromptEditPatch } from "@basketikun/canvas-agent/reference-contract";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { rows } from "../clip-storyboard.js";
@@ -11,6 +11,12 @@ import type { CanvasOperation } from "../../canvas/project-ops.js";
 import { refreshSource, type EditContext, type Op } from "./contract.js";
 
 type Row = Record<string, any>;
+
+/** The read-only edit preview and commit accept exactly the same operation scope. */
+export function identityPictureBatchScopeDiagnostic(ops: readonly ProductionOperation[], hasOtherWrites: boolean): ProductionDiagnostic | undefined {
+    if (!ops.some(op => op.type === "apply_director_identity_picture_suggestions") || ops.length === 1 && !hasOtherWrites) return;
+    return { code: "IDENTITY_SUGGESTION_MIXED_EDIT", path: "request.ops", message: "身份图片建议已支持批量，请把所需建议放在同一个操作中单独提交", severity: "error" };
+}
 
 /** The read and write paths agree on exactly which visible usage may be amended. */
 export function identityPictureSuggestion(segmentId: string, shotId: string, usage: Row, usages: Row[], pictureBindingId: string | undefined): IdentityPictureSuggestion | undefined {
@@ -79,16 +85,20 @@ export function applyIdentityPictureSuggestions(draft: EpisodeProductionData, op
 /** Append only the requested formal pictures, leaving the existing H3 prompt,
  * clip styles, other slots and takes under their respective authorities. */
 export function syncIdentitySuggestionsToCanvas(draft: EpisodeProductionData, suggestions: IdentityPictureSuggestion[],
-    operationId: string, ctx: Pick<EditContext, "canvasId" | "db" | "owner" | "canvasCommits">) {
+    operationId: string, ctx: Pick<EditContext, "canvasId" | "db" | "owner" | "canvasCommits">): IdentityPicturePreview {
     const director = draft.director, projectId = ctx.canvasId();
     const project = projectId ? ctx.db.getCanvasProject(projectId) : null;
-    if (!director || !project || !projectId) return;
     const bindingsByTarget = new Map<string, Set<string>>();
     for (const { segmentId, pictureBindingId } of suggestions) {
         const bindings = bindingsByTarget.get(segmentId) || new Set<string>();
         bindings.add(pictureBindingId);
         bindingsByTarget.set(segmentId, bindings);
     }
+    const preview: IdentityPicturePreview = {
+        suggestionCount: suggestions.length, shotCount: new Set(suggestions.map(row => row.shotId)).size, targetCount: bindingsByTarget.size,
+        updatedCanvasTargetCount: 0, alreadyBoundCanvasTargetCount: 0, sourceOnlyTargetCount: bindingsByTarget.size,
+    };
+    if (!director || !project || !projectId) return preview;
     const live = segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set(bindingsByTarget.keys()) });
     const ops: CanvasOperation[] = [];
     const source = director.source, shots = rows(source.shots);
@@ -97,6 +107,7 @@ export function syncIdentitySuggestionsToCanvas(draft: EpisodeProductionData, su
         if (!wanted) continue;
         const active = live.byTarget.get(group.id);
         if (!active) continue; // A valid formal Shot can be repaired before its H3 row exists.
+        preview.sourceOnlyTargetCount--;
         if (active.nodeId !== group.nodeId || active.segmentId !== group.segmentId)
             throw new Error(`IDENTITY_SUGGESTION_SCOPE_CHANGED: ${group.id} 的 H3 归属已变化，未写入本批建议`);
         const clip = active.clip;
@@ -112,7 +123,8 @@ export function syncIdentitySuggestionsToCanvas(draft: EpisodeProductionData, su
             if (!proposed || stored.length !== 1 || stored[0].storageKey !== proposed.storageKey || stored[0].enabled === false)
                 throw new Error(`IDENTITY_SUGGESTION_REFERENCE_CONFLICT: ${group.id} 的 ${id} 已被排除、禁用或对应不同图片，未写入本批建议`);
         }
-        if (JSON.stringify(existing) === JSON.stringify(merged)) continue;
+        if (JSON.stringify(existing) === JSON.stringify(merged)) { preview.alreadyBoundCanvasTargetCount++; continue; }
+        preview.updatedCanvasTargetCount++;
         const order = Array.isArray(clip.referenceOrder) ? clip.referenceOrder.map(String) : existing.map(ref => String(ref.id));
         const patch: Record<string, unknown> = { referenceBindings: merged,
             referenceOrder: clipReferenceOrder(order, merged.map(ref => String(ref.id)), clip.h3CharacterGroups) };
@@ -124,4 +136,5 @@ export function syncIdentitySuggestionsToCanvas(draft: EpisodeProductionData, su
         operationId: `${operationId}:identity-pictures`, runtimeWrite: true, withinTransaction: true, deferredCommits: ctx.canvasCommits,
         source: { kind: "system", clientId: "production:identity-pictures", label: "应用镜头身份图建议" },
     });
+    return preview;
 }

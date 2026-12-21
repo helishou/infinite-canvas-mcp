@@ -60,7 +60,7 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     assert.match(await policy.innerText(), /仅跳过同参数成片/);
     await generate.click();
     await page.getByText(/已提交 1 段视频生成，1 段复用已有成片/).waitFor();
-    await page.locator('[data-segment="unfinished"] [data-studio-segment-dispatch="scheduled"]').waitFor();
+    await page.locator('[data-segment="unfinished"][data-studio-segment-dispatch="scheduled"]').waitFor();
     await page.locator('[data-segment="finished"] [data-studio-segment-dispatch="reused"]').waitFor();
     assert.equal(submissions[0].command.skipCompleted, true);
     assert.deepEqual(submissions[0].targets, targets);
@@ -70,7 +70,7 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     await generate.click();
     await page.getByText(/已提交 2 段视频生成/).waitFor();
     assert.equal(submissions[1].command.params.resolution, "1080p");
-    await page.locator('[data-segment="finished"] [data-studio-segment-dispatch="scheduled"]').waitFor();
+    await page.locator('[data-segment="finished"][data-studio-segment-dispatch="scheduled"]').waitFor();
     assert.equal(submissions[1].command.skipCompleted, true);
     assert.deepEqual(submissions[1].targets, targets);
     await select();

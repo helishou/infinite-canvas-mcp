@@ -1755,8 +1755,11 @@ export class BackendDatabase {
             if (!project) return null;
             const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
             const node = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
+            if (!node) return null;
             const metadata = recordOf(node.metadata);
+            const ownCancelledSlot = !metadata.runtimeTaskId && metadata.status === "cancelled"
+                && metadata.recoverableVideoTaskId === task.id && task.result?.recoveredCancelledVideo === true;
+            if (metadata.runtimeTaskId !== task.id && !ownCancelledSlot) return null;
             const initialSize = recordOf(task.params.videoTargetSize);
             const naturalWidth = Number(media.width || 0);
             const naturalHeight = Number(media.height || 0);
@@ -1769,7 +1772,7 @@ export class BackendDatabase {
                 bytes: media.bytes, naturalWidth: media.width, naturalHeight: media.height, durationMs: media.durationMs,
                 prompt: input.prompt, model: input.model,
             };
-            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, patch: size, metadata: patch, metadataDelete: ["runtimeTaskId", "errorDetails"] }];
+            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, patch: size, metadata: patch, metadataDelete: ["runtimeTaskId", "recoverableVideoTaskId", "errorDetails"] }];
             operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, "success"));
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
                 { runtimeWrite: true, operationId: `video-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
@@ -1782,12 +1785,16 @@ export class BackendDatabase {
             const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String((item as Record<string, unknown>).id || "") === input.nodeId) as Record<string, any> | undefined;
             if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
-            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined },
-                metadataDelete: task.result?.engineSubmissionPending === true ? (status === "cancelled" ? ["errorDetails"] : [])
-                    : status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
+            const held = task.result?.engineSubmissionPending === true;
+            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: {
+                    status, errorDetails: status === "error" ? error : undefined,
+                    ...(status === "cancelled" && held ? { recoverableVideoTaskId: task.id } : {}),
+                },
+                metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails", ...(held ? [] : ["recoverableVideoTaskId"])]
+                    : held ? [] : ["runtimeTaskId", "recoverableVideoTaskId"] }];
             operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
-                { runtimeWrite: true, operationId: `video-task-${task.result?.engineSubmissionPending === true ? "held" : "failed"}:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
+                { runtimeWrite: true, operationId: `video-task-${status === "cancelled" ? "cancelled" : held ? "held" : "failed"}:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
             return { project: result.project, operations: result.operations };
     }
 
@@ -3411,6 +3418,13 @@ export class BackendDatabase {
                OR (t.kind = 'canvas-h3-run'
                    AND t.status IN ('succeeded', 'failed', 'cancelled')
                    AND t.id IN (SELECT value FROM json_each(?)))
+               OR (t.kind = 'canvas-video' AND t.status = 'failed'
+                   AND json_valid(t.result_json)
+                   AND json_extract(t.result_json, '$.engineSubmissionPending') = 1
+                   AND COALESCE(CASE
+                       WHEN typeof(t.params_json) = 'blob' THEN json_extract(stored_json_text(t.params_json), '$.canvasBinding.segmentId')
+                       WHEN json_valid(t.params_json) THEN json_extract(t.params_json, '$.canvasBinding.segmentId')
+                   END, '') = '')
                OR (t.kind IN ('comfyui:minimax-h3', 'runninghub:minimax-h3', 'runninghub:workflow')
                    AND t.status IN ('succeeded', 'failed', 'cancelled')
                    AND EXISTS (

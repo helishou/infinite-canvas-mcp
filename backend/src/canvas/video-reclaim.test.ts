@@ -293,7 +293,9 @@ test("cancel after restart stops only the exact owned H3 child locally without c
     assert.equal(stores.tasks.get(ours)?.result?.engineSubmissionPending, true);
     const clip = (stores.projects.get("p")!.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments[0];
     assert.equal(clip.status, "cancelled");
-    assert.equal(clip.runtimeTaskId, ours);
+    assert.equal(clip.runtimeTaskId, "");
+    assert.equal(clip.parentTaskId, "");
+    assert.equal(clip.recoverableVideoTaskId, ours);
     assert.equal(clip.resultStorageKey, "previous.mp4");
     assert.throws(() => dispatcher.retry(stores.tasks.get(ours)!), /原执行引擎/);
     assert.equal(stores.tasks.get(foreign)!.status, "running");

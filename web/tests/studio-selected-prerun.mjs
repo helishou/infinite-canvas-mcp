@@ -92,7 +92,10 @@ try {
     await toggle(1);
     await generate(1);
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
-    await firstCard.locator('[data-studio-segment-dispatch="scheduled"]').waitFor();
+    await firstCard.and(page.locator('[data-studio-segment-dispatch="scheduled"]')).waitFor();
+    assert.equal(await firstCard.getByText("已入队", { exact: true }).count(), 0);
+    assert.match(await firstCard.getAttribute("aria-label"), /本次已排入生成队列/);
+    assert.equal(await firstCard.evaluate(card => getComputedStyle(card).borderLeftWidth), "2px");
     assert.equal(await checkbox(1).isChecked(), false, "an exact scheduled receipt clears only that Clip");
     assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     assert.deepEqual(submits.map(call => call.targets), [[targets[0]]]);

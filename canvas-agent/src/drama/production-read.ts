@@ -308,6 +308,11 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
     const kind = input.kind || (input.sceneId && !input.episodeId && !input.projectId ? "scene" : input.projectId || context.tool?.startsWith("canvas_") ? "canvas" : "episode");
     const tool = kind === "scene" ? "production_get_scene_production" : "production_get";
     const readInput = kind === "scene" ? { sceneId: ownerId, view: "summary" } : { kind, id: ownerId };
+    const identityTargets = input.ops?.length === 1 && input.ops[0]?.type === "apply_director_identity_picture_suggestions"
+        && Array.isArray(input.ops[0].suggestions)
+        ? [...new Set(input.ops[0].suggestions.flatMap((suggestion: { segmentId?: string }) =>
+            typeof suggestion.segmentId === "string" ? [`segment:${suggestion.segmentId}`] : []))] : [];
+
     return { ...pick(result, ["ok", "replayed", "mediaSubmitted", "mediaAuthorized", "operationId", "workId", "runId", "status", "updated", "created", "reused", "skipped"]),
         // 目标集身份回显：写回执必须能当场看出改的是哪部剧的第几集，避免错集编辑被当成正确目标继续处理。
         ...(result.targetIdentity ? { targetIdentity: result.targetIdentity } : {}),
@@ -332,6 +337,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         ...(syncIssues.length ? { syncIssues } : {}),
         warnings: { count: sync.reduce((n: number, item: any) => n + count(item.diagnostics), 0) + count(layout.diagnostics), codes: diagnosticCodes },
         ...(["production_edit", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard"].includes(context.tool || "") ? { readPolicy: { nextReadRequired: false, guidance: "成功回执已给出 revision/sourceHash；复用已知输入。仅缺少任务所需字段或遇到冲突时定向读取，不整稿回读或对已保存源稿重复计算哈希。" } } : {}),
-        ...(result.project ? { nextRead: { tool: "production_get_canvas_context", input: { projectId: result.project.id } } } : ownerId ? { nextRead: { tool: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? "production_get_scene_work" : tool,
+        ...(ownerId && identityTargets.length ? { nextRead: { tool: "production_get_readiness", input: { kind, id: ownerId, view: "targets", targetIds: identityTargets } } }
+            : result.project ? { nextRead: { tool: "production_get_canvas_context", input: { projectId: result.project.id } } } : ownerId ? { nextRead: { tool: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? "production_get_scene_work" : tool,
             input: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? { kind, id: ownerId } : readInput } } : {}) };
 }

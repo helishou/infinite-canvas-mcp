@@ -1039,9 +1039,30 @@ test("HTTP MCP draft readiness offers exact identity repairs and applies two sel
         assert.notEqual(result.isError, true, JSON.stringify(result));
         return JSON.parse((result.content as any[])[0].text);
     };
+    const summary = (await call("production_get_readiness", { pageSize: 1 })).readiness;
+    assert.equal(summary.identityPictureSuggestionCount, 2);
+    assert.equal(summary.nextIdentityPictureRead.tool, "production_get_readiness");
+    assert.equal(summary.nextIdentityPictureRead.input.view, "identity_suggestions");
+    const firstPage = (await call(summary.nextIdentityPictureRead.tool, summary.nextIdentityPictureRead.input)).readiness;
+    assert.deepEqual(firstPage.targets.map((row: any) => row.id), ["segment:C1"]);
+    assert.ok(firstPage.nextCursor);
+    const secondPage = (await call("production_get_readiness", { view: "identity_suggestions", pageSize: 1, cursor: firstPage.nextCursor })).readiness;
+    assert.deepEqual(secondPage.targets.map((row: any) => row.id), ["segment:C2"]);
+    assert.equal(secondPage.nextCursor, null);
+    const scoped = (await call("production_get_readiness", { view: "identity_suggestions", targetIds: ["segment:C2", "segment:gone"] })).readiness;
+    assert.deepEqual(scoped.targets.map((row: any) => row.id), ["segment:C2"]);
+    assert.deepEqual(scoped.unmatchedTargetIds, ["segment:gone"]);
     const readiness = (await call("production_get_readiness", { view: "targets" })).readiness as ReturnType<typeof service.workflowReadiness>;
     const targets = readiness.targets.filter(target => target.kind === "segment");
-    const suggestions = targets.flatMap(target => target.identityPictureSuggestions ?? []);
+    const suggestions = [...firstPage.targets, ...secondPage.targets]
+        .flatMap((target: typeof targets[number]) => target.identityPictureSuggestions ?? []);
+    const generationPreview = (await call("production_preflight", {
+        action: "generate", request: { runId: "refuses-missing-identity", idempotencyKey: "refuses-missing-identity", expectedRevision: initial.revision,
+            inputBasis: "canvas", targets: ["segment:C1"] },
+    })).preflight;
+    assert.equal(generationPreview.generationReady, false);
+    assert.ok(generationPreview.nextActions.some((action: any) => action.tool === "production_get_readiness"
+        && action.input.view === "identity_suggestions" && action.input.targetIds.join(",") === "segment:C1"));
     assert.deepEqual(suggestions.map(item => [item.segmentId, item.shotId, item.subjectId, item.pictureBindingId, item.expectedPictureBindingIds]),
         [["C1", "S1", "P", "P_ID", ["P_OUTFIT"]], ["C2", "S2", "P", "P_ID", ["P_OUTFIT"]]]);
     assert.equal(targets.find(target => target.targetId === "C1")?.status, "blocked");
@@ -1063,15 +1084,36 @@ test("HTTP MCP draft readiness offers exact identity repairs and applies two sel
     assert.equal(service.operationReceipt("ep", stale.operationId), undefined);
 
     const requested = write("exact-identity-batch", suggestions);
+    const mixed = { ...requested, operationId: "mixed-identity", ops: [...requested.ops, { type: "set_settings", patch: { parallelScenes: true } }] };
+    const mixedPreview = (await call("production_preflight", { action: "edit", request: mixed, view: "diagnostics" })).preflight;
+    assert.equal(mixedPreview.valid, false);
+    assert.ok(JSON.stringify(mixedPreview).includes("IDENTITY_SUGGESTION_MIXED_EDIT"));
+    assert.throws(() => service.edit("ep", mixed), /同一个操作中单独提交/);
+    const preview = (await call("production_preflight", { action: "edit", request: requested })).preflight;
+    assert.equal(preview.valid, true);
+    assert.equal(preview.generationReady, false);
+    assert.deepEqual(preview.identityPicturePreview, { suggestionCount: 2, shotCount: 2, targetCount: 2,
+        updatedCanvasTargetCount: 2, alreadyBoundCanvasTargetCount: 0, sourceOnlyTargetCount: 0 });
+    assert.deepEqual(currentUsages(), before);
+    assert.equal(service.get("ep").revision, initial.revision);
+    assert.equal(db.getCanvasProjectRevision("CANVAS_EP"), canvasRevision);
+    assert.equal(service.operationReceipt("ep", requested.operationId), undefined);
     const archived = db.getMediaFile("image:identity")!;
     const imageBytes = fs.readFileSync(archived.filePath);
     fs.unlinkSync(archived.filePath);
+    const missingPreview = (await call("production_preflight", { action: "edit", request: requested, view: "diagnostics" })).preflight;
+    assert.equal(missingPreview.valid, false);
+    assert.equal(missingPreview.identityPicturePreview, undefined);
+    assert.ok(JSON.stringify(missingPreview).includes("SUBJECT_IMAGE_NOT_ARCHIVED"));
     assert.throws(() => service.edit("ep", requested), /尚未归档/);
     assert.deepEqual(currentUsages(), before);
     assert.equal(db.getCanvasProjectRevision("CANVAS_EP"), canvasRevision);
     assert.equal(service.operationReceipt("ep", requested.operationId), undefined);
     fs.writeFileSync(archived.filePath, imageBytes);
-    const receipt = (await call("production_edit", requested)).production;
+    const writeResult = await call("production_edit", requested);
+    const receipt = writeResult.production;
+    assert.equal(writeResult.nextRead.tool, "production_get_readiness");
+    assert.deepEqual(writeResult.nextRead.input.targetIds, ["segment:C1", "segment:C2"]);
     const updated = service.get("ep");
     assert.equal(receipt.revision, initial.revision + 1);
     assert.ok(!JSON.stringify(receipt).includes("unrelated archived production notes"));
@@ -1090,8 +1132,15 @@ test("HTTP MCP draft readiness offers exact identity repairs and applies two sel
         { ...before[1], pictureBindingMode: "explicit", pictureBindingIds: ["P_OUTFIT", "P_ID"] },
         before[2],
     ]);
-    const verified = (await call("production_get_readiness", { view: "targets" })).readiness as ReturnType<typeof service.workflowReadiness>;
+    const verified = (await call(writeResult.nextRead.tool, writeResult.nextRead.input)).readiness as ReturnType<typeof service.workflowReadiness>;
+    assert.deepEqual(verified.targets.map(target => target.id), ["segment:C1", "segment:C2"]);
     assert.ok(verified.targets.every(target => !target.identityPictureSuggestions?.length));
+    const noSuggestions = (await call("production_get_readiness", { view: "identity_suggestions" })).readiness;
+    assert.equal(noSuggestions.identityPictureSuggestionCount, 0);
+    const expired = await client.callTool({ name: "production_get_readiness", arguments: { kind: "episode", id: "ep",
+        view: "identity_suggestions", pageSize: 1, cursor: firstPage.nextCursor } });
+    assert.equal(expired.isError, true);
+    assert.match(JSON.stringify(expired), /READ_CURSOR_EXPIRED/);
     assert.equal((await call("production_edit", requested)).production.replayed, true);
     assert.equal(service.get("ep").revision, updated.revision);
     assert.equal(db.db.prepare("SELECT COUNT(*) AS count FROM tasks").get()?.count, 0);

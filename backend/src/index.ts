@@ -869,6 +869,10 @@ async function startBackendHttpServer() {
       task.kind === "canvas-video"
     )
       canvasVideoDispatcher.resume(stores.tasks.get(task.id) ?? task);
+    if (task.kind === "canvas-video" && task.status === "failed" && task.result?.engineSubmissionPending === true)
+      void canvasVideoDispatcher.restoreParked(task).catch((error) =>
+        logger.warn("原视频请求启动核对失败", { taskId: task.id, error: error instanceof Error ? error.message : String(error) }),
+      );
     if (
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-audio"

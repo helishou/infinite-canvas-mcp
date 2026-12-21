@@ -96,19 +96,16 @@ async function ensureProxyEnv() {
     log(`已挂本地代理 ${candidate}（beam-free 需要）`);
 }
 
-const ACTIVE_ENGINE_TASK_STATES = ['running', 'queued'];
-// Each probe requests one task summary; oversized or invalid replies are not evidence of idleness.
+// Oversized, invalid or pre-upgrade replies cannot prove this process is idle.
 const MAX_TASK_PROBE_BYTES = 256 * 1024;
 
-function taskStateProbe(status, token) {
-    const query = new URLSearchParams({ status, limit: '1' });
+function engineActivityProbe(token) {
     return new Promise((resolve, reject) => {
-        // Do not let a configured HTTP proxy or a redirect receive the engine token.
-        // A one-off HTTP agent makes a direct connection, and http.get never follows redirects.
+        // Direct loopback, bearer header only; http.get does not follow redirects.
         const request = http.get({
             hostname: '127.0.0.1',
             port,
-            path: `/api/tasks?${query}`,
+            path: '/api/tasks?activity=1',
             agent: false,
             headers: token ? { authorization: `Bearer ${token}` } : {},
             signal: AbortSignal.timeout(2000),
@@ -125,12 +122,12 @@ function taskStateProbe(status, token) {
                     size += chunk.length;
                     if (size > MAX_TASK_PROBE_BYTES) {
                         resolve(null);
-                        return; // Closing the response iterator destroys the unread stream.
+                        return;
                     }
                     chunks.push(chunk);
                 }
-                const tasks = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.data;
-                resolve(Array.isArray(tasks) && tasks.every(task => task?.status === status) ? tasks.length > 0 : null);
+                const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                resolve(data?.object === 'engine.activity.v1' && typeof data.busy === 'boolean' ? data.busy : null);
             } catch (error) {
                 reject(error);
             }
@@ -140,13 +137,9 @@ function taskStateProbe(status, token) {
 }
 
 async function defaultIsBusy() {
-    // A page of terminal jobs can hide an older running job. An unreadable
-    // result must never count as idle. Use the same token precedence as the CLI.
+    // The gateway sees both queued/running tasks and the active HTTP submissions that precede them.
     const token = process.env.COMFYUI2API_TOKEN ?? process.env.MEDIA_ENGINE_TOKEN ?? '';
-    const statuses = await Promise.all(ACTIVE_ENGINE_TASK_STATES.map(status =>
-        taskStateProbe(status, token).catch(() => null)));
-    if (statuses.includes(true)) return true;
-    return statuses.every(status => status === false) ? false : null;
+    return engineActivityProbe(token).catch(() => null);
 }
 
 /**
@@ -196,7 +189,7 @@ export function startEngineWatch({
             if (busy !== false) {
                 const message = busy
                     ? '引擎有在途生成任务，推迟热更新；等待任务完成后重启'
-                    : '无法确认引擎空闲，推迟热更新；请检查 /api/tasks';
+                    : '无法确认引擎空闲，推迟热更新；请检查 /api/tasks?activity=1（旧版本需在确认空闲后手动重启）';
                 if (message !== waitMessage) emit(message);
                 waitMessage = message;
                 schedule(retryMs);

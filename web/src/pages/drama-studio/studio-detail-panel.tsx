@@ -4208,6 +4208,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     // The latest attempt status and the selected playable archive are independent.
                     const hasCover = Boolean(c.videoUrl);
                     const outcome = batchOutcomeByTarget.get(c.id);
+                    const scheduledReceipt = outcome?.status === "scheduled";
                     const videoFailed = ["error", "failed"].includes(videoStatusNorm);
                     const postprocessFailed = videoFailed && c.state.label === "视频后处理失败";
                     const statusDetail = c.state.detail
@@ -4227,7 +4228,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         setActive(c.id); anchorRef.current = c.id;
                     };
                     return (
-                    <section key={c.id} data-segment={c.id} tabIndex={0} role="option" aria-selected={selected.has(c.id)} aria-current={active === c.id}
+                    <section key={c.id} data-segment={c.id} data-studio-segment-dispatch={scheduledReceipt ? "scheduled" : undefined}
+                        title={scheduledReceipt ? "本次已排入生成队列" : undefined} tabIndex={0} role="option" aria-selected={selected.has(c.id)} aria-current={active === c.id}
                         onFocus={() => setActive(c.id)}
                         onDoubleClick={(e) => {
                             // 双击卡体才进段弹窗；落在卡内按钮/输入上的双击归控件自己处理。
@@ -4247,7 +4249,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         className={cn("flex cursor-default select-none flex-col gap-2 rounded-[8px] border border-border bg-card p-2 outline-none transition-colors hover:border-foreground/25",
                             active === c.id && "border-primary/45",
                             c.state.tone === "failed" && !selected.has(c.id) && "border-rose-500/45",
-                            selected.has(c.id) && "border-primary/70 bg-primary/[0.06]")} aria-label={`第 ${c.index + 1} 段 ${c.title}，${c.state.label}`}>
+                            selected.has(c.id) && "border-primary/70 bg-primary/[0.06]",
+                            scheduledReceipt && "border-l-2 border-l-sky-600 dark:border-l-sky-400")}
+                        aria-label={`第 ${c.index + 1} 段 ${c.title}，${c.state.label}${scheduledReceipt ? "，本次已排入生成队列" : ""}`}>
                         <div className="flex items-center gap-2">
                             <label className="-m-1 flex size-[24px] shrink-0 cursor-pointer items-center justify-center" data-studio-seg-checkbox-hit>
                             <input type="checkbox" checked={selected.has(c.id)} onClick={(e) => {
@@ -4323,7 +4327,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 return cap ? ` · 上限 ${cap}s` : c.mode ? ` · ${c.mode}` : "";
                             })()}</span>
                         </div>
-                        {outcome && (
+                        {outcome && outcome.status !== "scheduled" && (
                             <div className="flex min-w-0 text-[11px] leading-4 text-muted-foreground" data-studio-segment-dispatch={outcome.status}>
                                 {outcome.status === "blocked" ? (
                                     <Tooltip title={outcome.reason} trigger={["hover", "focus"]}>
@@ -4332,8 +4336,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 ) : outcome.status === "unconfirmed" ? (
                                     <span className="text-amber-700 dark:text-amber-300">入队未确认，请查队列</span>
                                 ) : (
-                                    <Tooltip title={outcome.status === "scheduled" ? "本次已排入生成队列" : "已有成片与本次生成输入一致"} trigger={["hover", "focus"]}>
-                                        <span tabIndex={0} className="cursor-help truncate">{outcome.status === "scheduled" ? "已入队" : "已复用成片"}</span>
+                                    <Tooltip title="已有成片与本次生成输入一致" trigger={["hover", "focus"]}>
+                                        <span tabIndex={0} className="cursor-help truncate">已复用成片</span>
                                     </Tooltip>
                                 )}
                             </div>
@@ -5884,19 +5888,23 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         ? previewTimeline.shots.find(shot => shot.segmentIndex === nextPlayableClip && Boolean(shot.clipKey)) : undefined;
     const seekPreviewShot = useCallback((shot: FinalPreviewShot) => {
         const targetClip = slots[shot.segmentIndex];
-        if (!previewFinal && (!shot.clipKey || !targetClip)) return;
-        const key = previewFinal ? playerKey : clipPlayerKey(shot.segmentIndex, targetClip!);
+        // Clicking a current shot explicitly leaves the historical full cut. Never seek
+        // or review a new shot against a stale assembled file.
+        const seekInFinal = previewFinal && !previewFinalIsStale;
+        if (!seekInFinal && (!shot.clipKey || !targetClip)) return;
+        const key = seekInFinal ? playerKey : clipPlayerKey(shot.segmentIndex, targetClip!);
         if (!key) return;
         const samePlayer = key === playerKey;
         const resume = !samePlayer && ((videoRef.current && !videoRef.current.paused) || pendingSeekRef.current?.resume === true);
         pendingSeekRef.current = {
-            key, resume: Boolean(resume), seconds: previewFinal ? shot.start : shot.clipStart,
-            duration: previewFinal ? previewTimeline.totalSec : shot.clipDuration,
+            key, resume: Boolean(resume), seconds: seekInFinal ? shot.start : shot.clipStart,
+            duration: seekInFinal ? previewTimeline.totalSec : shot.clipDuration,
         };
         setFollowActiveShot(true);
+        if (previewFinalIsStale) setPreviewCurrentSegments(true);
         if (samePlayer && videoRef.current) syncPreviewTime(videoRef.current, key);
         else setSelectedSegmentId(segmentId(shot.segmentIndex));
-    }, [previewFinal, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime]);
+    }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime]);
     const skipPreviewShot = (index: number) => {
         const target = previewTimeline.shots[index];
         if (target) seekPreviewShot(target);
@@ -5929,7 +5937,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     }, [previewTimeline.shots, adjacentShotIndex, seekPreviewShot, syncPreviewTime, playerKey]);
     const previewRows = useMemo(() => previewTimeline.shots.map((shot, i) => (
         <Fragment key={shot.key}>
-            <FinalShotRow shot={shot} i={i} active={i === activeShotIndex} playable={!previewFinalIsStale && (previewFinal || Boolean(shot.clipKey))} note={noteDraft[shot.key] ?? ""} noteDisabled={previewFinalIsStale}
+            <FinalShotRow shot={shot} i={i} active={i === activeShotIndex} playable={(previewFinal && !previewFinalIsStale) || Boolean(shot.clipKey)} note={noteDraft[shot.key] ?? ""} noteDisabled={previewFinalIsStale}
                 previewRowRefs={previewRowRefs} seekPreviewShot={seekPreviewShot} updateNote={updateNote}
                 onNoteKeyDown={onNoteKeyDown} />
             {shot.segmentIndex < segments.length - 1 && cutpointShots[shot.segmentIndex]?.last === shot.no && <div className="flex items-center gap-2 px-2 py-0.5">

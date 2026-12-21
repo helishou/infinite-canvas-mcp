@@ -114,26 +114,25 @@ for (const [label, primary, fallback, expected] of [
             observations.push({
                 origin: url.origin,
                 path: url.pathname,
-                limit: url.searchParams.get('limit'),
-                status: url.searchParams.get('status'),
+                activity: url.searchParams.get('activity'),
                 queryKeys: [...url.searchParams.keys()],
                 authorization: new Headers(options.headers).get('authorization'),
                 direct: options.agent === false,
                 signal: options.signal instanceof AbortSignal,
             });
-            return Response.json({ data: [] });
+            return Response.json({ object: 'engine.activity.v1', busy: false });
         });
         const watch = watchFixture(t);
         watch.change();
         await watch.tick(10);
         assert.deepEqual(watch.actions, ['start', 'build', 'start']);
-        assert.deepEqual(observations.map((item) => item.status), ['running', 'queued', 'running', 'queued']);
-        for (const { status, ...request } of observations) {
+        assert.equal(observations.length, 2, 'one current observation before building and one before restart');
+        for (const request of observations) {
             assert.deepEqual(request, {
                 origin: `http://127.0.0.1:${Number(process.env.COMFYUI2API_PORT || 8300)}`,
                 path: '/api/tasks',
-                limit: '1',
-                queryKeys: ['status', 'limit'],
+                activity: '1',
+                queryKeys: ['activity'],
                 authorization: expected,
                 direct: true,
                 signal: true,
@@ -142,16 +141,13 @@ for (const [label, primary, fallback, expected] of [
     });
 }
 
-test('任务表不可读时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
+test('引擎忙或没有空闲证据时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
     let response = () => new Response(null, { status: 503 });
-    const observed = [];
     mockTaskHttp(t, ({ path }) => {
         const url = new URL(path, 'http://127.0.0.1');
         assert.equal(url.pathname, '/api/tasks');
-        assert.equal(url.searchParams.get('limit'), '1');
-        const status = url.searchParams.get('status');
-        observed.push(status);
-        return response(status);
+        assert.equal(url.searchParams.get('activity'), '1');
+        return response();
     });
     const watch = watchFixture(t);
     watch.change();
@@ -164,29 +160,33 @@ test('任务表不可读时保留引擎；构建期间接到的任务完成后�
         await watch.tick(100);
         assert.deepEqual(watch.actions, ['start']);
     }
-    response = (state) => Response.json({ data: [], ignored: state === 'queued' ? 'x'.repeat(256 * 1024) : '' });
-    await watch.tick(100);
-    assert.deepEqual(watch.actions, ['start']);
-    response = () => Response.json({ data: null });
-    await watch.tick(100);
-    response = () => Response.json({ data: [{}] });
-    await watch.tick(100);
+    for (const invalid of [
+        { object: 'list', data: [] }, // Already-running older engine cannot prove idle.
+        { object: 'engine.activity.v1', busy: false, ignored: 'x'.repeat(256 * 1024) },
+        { object: 'engine.activity.v1', busy: 0 },
+        { object: 'engine.activity.v1' },
+    ]) {
+        response = () => Response.json(invalid);
+        await watch.tick(100);
+        assert.deepEqual(watch.actions, ['start']);
+    }
     response = () => { throw new Error('offline'); };
+    await watch.tick(100);
+    const activity = busy => Response.json({ object: 'engine.activity.v1', busy });
+    response = () => activity(true);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start']);
 
-    let runningChecks = 0;
-    response = status => Response.json({ data: status === 'running' && ++runningChecks > 1 ? [{ status: 'running' }] : [] });
+    let checks = 0;
+    response = () => activity(++checks > 1);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build']);
-    // The queued query can independently keep the old process alive.
-    response = status => Response.json({ data: status === 'queued' ? [{ status: 'queued' }] : [] });
+    response = () => activity(true);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build']);
-    response = () => Response.json({ data: [] });
+    response = () => activity(false);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build', 'start']);
-    assert.deepEqual(new Set(observed), new Set(['running', 'queued']));
 });
 
 test('等待重启时继续保存，只加载最新构建', async (t) => {

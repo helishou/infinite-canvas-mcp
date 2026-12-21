@@ -286,3 +286,25 @@ test("only exact explicit pre-submit rejection unlocks a prior generic 503", asy
     for (let i = 0; i < 300 && stores.tasks.get(newTask.id)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
     assert.equal(posts, 2);
 });
+
+test("malformed HTTP success on video status cannot turn an accepted POST into a retryable local error", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        calls.push(`${init?.method || "GET"} ${url}`);
+        if (url.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (init?.method === "POST") return Response.json({ id: "original-video" });
+        assert.equal(url, baseUrl + "/v1/videos/original-video");
+        return Response.json(null);
+    });
+    const { taskId } = dispatcher.start({ model, prompt: "test malformed receipt" });
+    for (let i = 0; i < 200 && stores.tasks.get(taskId)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    const held = stores.tasks.get(taskId)!;
+    assert.equal(held.result?.engineSubmissionPending, true);
+    assert.match(held.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    assert.throws(() => dispatcher.retry(held), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    assert.equal(calls.filter(call => call.startsWith("POST ")).length, 1);
+});

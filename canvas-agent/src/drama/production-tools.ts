@@ -113,7 +113,7 @@ export const productionToolSchemas = {
     production_get_artifact_index: artifactIndexRead,
     production_get_artifact: artifactRead,
     production_get_workbench: workbenchRead,
-    production_get_readiness: identity.extend({ source: z.enum(["draft", "published"]).optional(), snapshot: z.enum(["draft", "published"]).optional().describe("与 source 同义；其他制作读取统一使用该名称，二者二选一，省略均为 draft"), view: z.enum(["summary", "targets"]).default("summary"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
+    production_get_readiness: identity.extend({ source: z.enum(["draft", "published"]).optional(), snapshot: z.enum(["draft", "published"]).optional().describe("与 source 同义；其他制作读取统一使用该名称，二者二选一，省略均为 draft"), view: z.enum(["summary", "targets", "identity_suggestions"]).default("summary"), targetIds: z.array(z.string().min(1)).min(1).optional().describe("只返回指定目标；使用 readiness 的完整目标 ID，如 segment:CLIP1"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
     production_start_run: identity.extend({ runId: z.string().min(1), idempotencyKey: z.string().min(1), workId: z.string().min(1).optional(),
         expectedRevision: z.number().int().nonnegative(), version: z.number().int().nonnegative().optional(), inputBasis: z.enum(["canvas", "published"]).optional(),
         expectedCanvasRevision: z.number().int().nonnegative().optional(), expectedPlanHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -141,13 +141,13 @@ export type ProductionToolName = keyof typeof productionToolSchemas;
 export const productionToolNames = Object.keys(productionToolSchemas) as ProductionToolName[];
 export const isProductionTool = (name: string): name is ProductionToolName => Object.hasOwn(productionToolSchemas, name);
 export const productionToolDescriptions: Record<ProductionToolName, string> = {
-    production_preflight: "按显式 kind/id 检查制作请求；只读，不提交媒体。默认仅返回摘要；生成批次 batch.status 区分 ready、partial、blocked 和 empty，generationReady 只表示全通过；view=diagnostics 或 targets 分页读取完整诊断/目标，默认每页 20 条、最多 50 条，使用 cursor 续页。单条超大诊断使用同工具 chunkBytes 分块。request 必须符合 action 对应的请求结构：edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。",
+    production_preflight: "按显式 kind/id 检查制作请求；只读，不提交媒体。默认仅返回摘要；生成批次 batch.status 区分 ready、partial、blocked 和 empty，generationReady 只表示全通过；view=diagnostics 或 targets 分页读取完整诊断/目标，默认每页 20 条、最多 50 条，使用 cursor 续页。单条超大诊断使用同工具 chunkBytes 分块。request 必须符合 action 对应的请求结构：edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。身份图建议编辑预演返回 identityPicturePreview，区分只写正式 Shot 的未落点段、会补绑的画布段和已绑定的段。",
     production_get: "默认读取 kind/id 制作摘要；view=numbering 分页返回当前制作页统一编号、稳定 Segment/Shot ID、标题与时长，按 nextCursor 续读。源稿、产物目录、单个提示词或单目标工作台内容分别使用 production_get_source、production_get_artifact_index、production_get_artifact、production_get_workbench；本工具不接受全量视图。",
     production_get_source: "读取指定 sourceSection，或用 sourceSections 一次读取多段（最多 8 段，如 shots、segments、script_scenes、settings）——同类分区优先合并成一次调用，不要同一秒内并发逐段读。只查局部字段时用 fields（顶层字段名），返回 partialSource/sourceFields、稳定 ID 与缺失字段，不附带画布输入或任务上下文；部分结果不能用于整稿替换。省略 fields 保持完整章节。script、production_shots、clip_groups、keyframes、keyframe_reviews、settings 是制作正文分区，其余章节来自导演源稿。单段默认每页 20 条、最多 50 条，用 cursor 续页；多段返回各段完整内容与 counts，不分页也不分块，体积超限时退回单段。读取单个对象可传唯一 targetIds 和 chunkBytes 分块。v2 的 sourceSection=shots 额外返回与当前页 Shot 对应的 targetClipMappings（shotId→segmentIds），用于核对当前分组；正式写入返修仍优先传稳定 Shot ID 给 production_edit 的相应 op，由 Backend 在事务内重新解析当前 Segment 映射。",
     production_get_artifact_index: "分页读取轻量产物目录，不含提示词和引用；默认每页 20 条，最多 50 条。",
     production_get_artifact: "按 targetId 分块读取正式编译提示词及引用绑定；Picture 编号对应本产物引用列表。Clip 应用时若画布参考顺序不同，Backend 按绑定身份同步重编号。使用 cursor 读完并核对 sha256。",
     production_get_workbench: "读取单个 Subject、Shot 或 Clip 工作台。优先按用户当前页面编号定位：clip_workbench + clipNumber；shot_workbench + clipNumber + shotInClip，或 shotNumber（全片镜号）。编号从 1 开始，严禁从稳定 ID 后缀或 H3 节点 index 猜编号。已解析目标后沿用返回的稳定 ID。targetId、targetName（页面显示名称）与编号参数三选一；名称命中多个目标时会要求改用稳定 ID。默认返回 32 KiB 内容块及完整性摘要；用 cursor 续读到 nextCursor=null。核对单镜姿势时用 shot_workbench；Shot/Clip 默认只返回正文核心（Shot/Segment）。需要连续性和解析上下文时传 includeContext=true，需要画布 Prompt、导演基线、参考与运行状态时传 includeRuntime=true。两者都传 true 可读取完整工作台。audio_bindings 是导演源稿正式音频绑定，audioRuntime 是 H3 画布设置的只读映射；映射依来源节点和 storageKey 确认，H3 referenceBindingId 与 authoredBindingId 不可互换。Subject 草稿返回 entityNodeSource 时，用真实 projectId/nodeId 定位实体节点。检查状态优先用 production_get_artifact_index。",
-    production_get_readiness: "默认读取制作就绪摘要、目标总数和状态计数；有阻塞时 firstBlockedTarget 优先给出受阻 Segment 的准确目标 ID 与首要缺项。缺正式 H3 落点时先按提示 production_prepare_targets，回读绑定后再写正文；source 与 snapshot 同义（二选一，省略为 draft）。view='targets' 分页读取目标级 blocker/warning，默认每页 20 条、最多 50 条，用 cursor 续读。draft 的身份图阻塞若有唯一适用建议，目标会返回 identityPictureSuggestions；选需修复条目原样传给 production_edit 的 apply_director_identity_picture_suggestions，一次原子补齐。",
+    production_get_readiness: "默认读取制作就绪摘要、目标总数和状态计数；有阻塞时 firstBlockedTarget 优先给出受阻 Segment 的准确目标 ID 与首要缺项。缺正式 H3 落点时先按提示 production_prepare_targets，回读绑定后再写正文；source 与 snapshot 同义（二选一，省略为 draft）。view='targets' 分页读取目标级 blocker/warning，默认每页 20 条、最多 50 条，用 cursor 续读。view=identity_suggestions 只读 draft 的可应用身份图建议，支持游标；targetIds 可限定为准备修复或刚修复的完整目标 ID（例如 segment:CLIP1）。选中建议原样传给 production_edit 的 apply_director_identity_picture_suggestions。需要先预演时，用 production_preflight(action=edit) 提交同一份 request。",
     production_start_run: "按 kind/id 启动已有授权的制作运行；inputBasis 默认 canvas，冻结当前有效画布输入，显式 published 核验指定发布稿。Backend 在提交边界执行一次权威预检并返回 ready/blocked 目标，输入未变化时不要先重复调用 production_preflight。默认返回紧凑批次回执；完整冻结快照用 production_get_batch({ view: \"full\" }) 按需读取。保留 runId/idempotencyKey 与版本边界；保存、审核和发布不授权生成。",
     production_get_batch: "按 kind/id/runId 读取固定生产范围、状态与任务 ID。默认返回紧凑摘要；传 view: \"full\" 读取完整执行快照、逐目标诊断与运行参数。",
     production_pause_run: "先用 production_get_batch 按原 kind/id/runId 核对批次；已结束的批次不能暂停。在途任务会完成后停在边界，不取消已提交任务。",
@@ -185,7 +185,9 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_get_workbench": return get(base + productionReadQuery({ ...input, ...(input.targetId ? { targetIds: [input.targetId] } : {}) }));
         case "production_get_readiness": {
             if (input.source !== undefined && input.snapshot !== undefined) throw new Error("READINESS_SNAPSHOT_CONFLICT: source 与 snapshot 二选一");
-            return get(base + `/readiness?${new URLSearchParams({ source: input.source ?? input.snapshot ?? "draft", view: input.view, pageSize: String(input.pageSize), ...(input.cursor ? { cursor: input.cursor } : {}) })}`);
+            const query = new URLSearchParams({ source: input.source ?? input.snapshot ?? "draft", view: input.view, pageSize: String(input.pageSize), ...(input.cursor ? { cursor: input.cursor } : {}) });
+            for (const id of input.targetIds ?? []) query.append("targetIds", id);
+            return get(base + `/readiness?${query}`);
         }
         case "production_preflight": return post(base + "/preflight", { action: input.action, request: input.request });
         case "production_start_run": return post(base + "/runs", input);

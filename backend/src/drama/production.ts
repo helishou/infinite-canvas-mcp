@@ -56,6 +56,7 @@ import {
     defaultRequiredShotKeyframes,
     resolveSubjectPictureBindingIds,
     type IdentityPictureSuggestion,
+    type IdentityPicturePreview,
     type ProductionLayoutPlan,
     type ProductionLayoutReceipt,
     type ProductionEdit,
@@ -114,7 +115,7 @@ import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-stor
 import type { NativeProductionTarget } from "./native-generation.js";
 import { applyDraftOperation, defersProjection } from "./production-edit/dispatch.js";
 import { changedSubjectPictureClaims } from "./production-edit/picture-claims.js";
-import { identityPictureSuggestion, syncIdentitySuggestionsToCanvas } from "./production-edit/identity-picture-suggestions.js";
+import { identityPictureBatchScopeDiagnostic, identityPictureSuggestion, syncIdentitySuggestionsToCanvas } from "./production-edit/identity-picture-suggestions.js";
 import { invalidateStructure, record, type EditContext } from "./production-edit/contract.js";
 
 export { legacySharedBindingIds, localBindingsShadowedByShared } from "./production-edit/subjects.js";
@@ -2193,6 +2194,10 @@ export class EpisodeProductionService {
             }
         }
         // 乐观锁放行：expectedRevision 不再作为预检拦截项（版本号仍返回在 result.revision）。
+        if (input.action === "edit") {
+            const scopeIssue = identityPictureBatchScopeDiagnostic(input.request.ops, Boolean(input.request.adoptions));
+            if (scopeIssue) diagnostics.push(scopeIssue);
+        }
         if (input.action === "edit" && input.request.ops.some(operation => operation.type === "restore_archived_scene_results") && input.request.ops.length !== 1) diagnostics.push({ code: "ARCHIVED_RESULT_RESTORE_MIXED", path: "request.ops", message: "归档视频恢复必须单独提交，不能与其他制作编辑混批", severity: "error" });
         if (diagnostics.length) { result.nextActions = diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []); return result; }
         let candidate = current.draft;
@@ -2201,6 +2206,7 @@ export class EpisodeProductionService {
                 const edited = this.simulateEditedCandidate(episodeId, input.request);
                 candidate = edited.draft;
                 diagnostics.push(...edited.pictureDiagnostics);
+                if (edited.identityPicturePreview) result.identityPicturePreview = edited.identityPicturePreview;
             }
             else if (input.action === "publish") candidate = await this.publishedCandidate(current, input.request.stage, input.request.scope);
             else {
@@ -2221,6 +2227,7 @@ export class EpisodeProductionService {
             else diagnostics.push({ code: "PRODUCTION_BLOCKED", path: "request", message: error instanceof Error ? error.message : String(error), severity: "error" });
         }
         result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, input.action));
+        if (!result.valid) delete result.identityPicturePreview;
         result.generationReady = input.action === "generate" && result.valid && !diagnostics.some(item => item.severity === "unverified");
         if (input.action === "generate") {
             const requestedCount = new Set(input.request.targets).size;
@@ -2695,8 +2702,8 @@ export class EpisodeProductionService {
                         blockers.push(...resolved.issues.map(issue => `Shot ${shotId}: ${issue}`));
                         if (identityReferencesUsed && resolved.identityBlocker)
                             clipChecks.push({ gate: "subject_identity", passed: false, detail: `Shot ${shotId}: ${resolved.identityBlocker}` });
-                        if (identityReferencesUsed && source === "draft" && segment.locked !== true
-                            && !liveClips?.ambiguous.has(segmentId) && shotMembershipCounts.get(shotId) === 1) {
+                        if (identityReferencesUsed && source === "draft" && segment.locked !== true && !current.archivedAt
+                            && canvasRole !== "shared-assets" && !liveClips?.ambiguous.has(segmentId) && shotMembershipCounts.get(shotId) === 1) {
                             const suggestion = identityPictureSuggestion(segmentId, shotId, usage, usages, resolved.identitySuggestion);
                             if (suggestion) identityPictureSuggestions.push(suggestion);
                         }
@@ -3205,9 +3212,15 @@ export class EpisodeProductionService {
         const executionSnapshot = this.canvasExecution(id, input.targets, input.expectedCanvasRevision);
         const draftReadiness = this.formalWorkflowReadiness(id, "draft");
         const readinessById = new Map(draftReadiness.targets.map(target => [target.id, target]));
-        const missingMedia: ProductionDiagnostic[] = input.targets.flatMap(targetId => productionMediaDependencyBlockers(readinessById.get(targetId)).map(message => ({
-            code: "PRODUCTION_MEDIA_DEPENDENCY", path: "targets", targetId, message, severity: "error" as const, blockingActions: ["generate"],
-        })));
+        const missingMedia: ProductionDiagnostic[] = input.targets.flatMap(targetId => {
+            const target = readinessById.get(targetId);
+            return productionMediaDependencyBlockers(target).map(message => ({
+                code: "PRODUCTION_MEDIA_DEPENDENCY", path: "targets", targetId, message, severity: "error" as const, blockingActions: ["generate"],
+                ...(target?.identityPictureSuggestions?.length && target.diagnostics?.some(check => check.gate === "subject_identity" && check.detail === message)
+                    ? { nextAction: { action: "correct_source" as const, message: "读取当前受阻 Clip 的身份图建议，核对后批量补绑。",
+                        tool: "production_get_readiness", input: { kind: this.ownerKind, id, view: "identity_suggestions", targetIds: [targetId] } } } : {}),
+            }));
+        });
         if (missingMedia.length) throw new ProductionValidationError(missingMedia);
         if (input.expectedPlanHash && input.expectedPlanHash !== executionSnapshot.planHash) throw new Error("生成预检已过期，请刷新当前输入");
         for (const batch of this.listBatches(id)) if (["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.some(target => input.targets.includes(target))) {
@@ -4160,6 +4173,7 @@ export class EpisodeProductionService {
             published!.keyframeReviews[operation.shotId] = draft.keyframeReviews[operation.shotId];
         }
         const pictureDiagnostics: ProductionDiagnostic[] = [];
+        let identityPicturePreview: IdentityPicturePreview | undefined;
         if (draft.director) {
             if (isSubjectPromptAssembly(draft.director.source)) {
                 const identitySuggestions = input.ops.flatMap(op => op.type === "apply_director_identity_picture_suggestions" ? op.suggestions : []);
@@ -4186,7 +4200,7 @@ export class EpisodeProductionService {
                     const resolved = this.resolveSubjectPictureInputs(episodeId, draft.director, [], false, undefined, pictureDiagnostics, { editBindingIds, strictEditBindingIds });
                     // Persist only the exact newly selected media, not the rest of the resolver's copy.
                     for (const assetId of strictAssets) draft.director.assets[assetId] = resolved.assets[assetId];
-                    if (identitySuggestions.length) syncIdentitySuggestionsToCanvas(draft, identitySuggestions, input.operationId, context);
+                    if (identitySuggestions.length) identityPicturePreview = syncIdentitySuggestionsToCanvas(draft, identitySuggestions, input.operationId, context);
                 }
             }
             if (record.draft.director && isSubjectPromptAssembly(draft.director.source)) {
@@ -4198,7 +4212,7 @@ export class EpisodeProductionService {
             const projectId = this.episodeInfo(episodeId).canvasId;
             if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true));
         }
-        return { draft, published, directPromptWrites, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
+        return { draft, published, directPromptWrites, identityPicturePreview, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
     }
 
     async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>, options?: DirectorStorageMigrationOptions): Promise<ProductionRecord & { replayed?: boolean }> {
@@ -4268,8 +4282,8 @@ export class EpisodeProductionService {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
         const identityRepair = input.ops[0]?.type === "apply_director_identity_picture_suggestions" && input.ops.length === 1;
-        if (input.ops.some(op => op.type === "apply_director_identity_picture_suggestions") && (!identityRepair || input.adoptions || canvasPreparation))
-            throw new Error("身份图片建议已支持批量，请把所需建议放在同一个操作中单独提交");
+        const identityScopeIssue = identityPictureBatchScopeDiagnostic(input.ops, Boolean(input.adoptions || canvasPreparation));
+        if (identityScopeIssue) throw new ProductionValidationError([identityScopeIssue]);
         if (!this.projectScope && !sceneRuntime) {
             const owner = this.episode(episodeId);
             const mismatch = shotEpisodeMismatch(input.ops, Number(owner.episodeNumber));

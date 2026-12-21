@@ -15,7 +15,7 @@ export const H3_RUNTIME_NODE_FIELDS = [
     "cancelRequested", "errorDetails", "content", "storageKey",
 ] as const;
 export const H3_RUNTIME_SEGMENT_FIELDS = [
-    "status", "progress", "runtimeTaskId", "parentTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
+    "status", "progress", "runtimeTaskId", "parentTaskId", "recoverableVideoTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
     "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin", "tailFrameAnchor", "referencePromptBaseline",
 ] as const;
 export const H3_LOCAL_VIEW_FIELDS = [
@@ -28,7 +28,7 @@ export const H3_LOCAL_VIEW_FIELDS = [
 
 /** 普通生成节点在任务绑定期间由 Backend 独占的瞬态字段。媒体正文与结果槽仍允许细粒度用户操作。 */
 export const CANVAS_ACTIVE_TASK_NODE_FIELDS = [
-    "status", "runProgress", "runtimeTaskId", "errorDetails", "generationTaskId",
+    "status", "runProgress", "runtimeTaskId", "errorDetails", "generationTaskId", "recoverableVideoTaskId",
 ] as const;
 
 /** A storage key identifies bytes, not a take. Older Clips without a receipt
