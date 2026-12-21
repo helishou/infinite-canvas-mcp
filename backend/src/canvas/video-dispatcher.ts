@@ -27,13 +27,23 @@ export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
 
 const UNKNOWN_ENGINE_SUBMISSION = "引擎提交回执缺失、不完整或与任务不符。请先在原执行引擎的任务列表核对状态，避免重复生成";
 
+class EngineVideoCancelled extends Error {
+    constructor(readonly taskId: string) { super("执行引擎已取消原视频任务"); }
+}
+
 class EngineVideoStatusUnverified extends Error {
     constructor(detail: string) { super(`ENGINE_VIDEO_STATUS_UNVERIFIED: ${detail}；请核对原引擎任务，不自动重提`); }
 }
 
-async function observeEngineVideo(engine: CanvasEngineClient, taskId: string) {
+async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, telaReceiptClient?: CanvasEngineClient) {
     try {
         const observed = await engine.waitVideo(taskId);
+        if (observed.status === "cancelled") throw new EngineVideoCancelled(taskId);
+        // The gateway's video compatibility route reports cancelled Tela jobs as failed.
+        if (observed.status === "failed" && telaReceiptClient) {
+            const status = await telaReceiptClient.exactTaskStatus(taskId);
+            if (["cancelled", "canceled"].includes(status)) throw new EngineVideoCancelled(taskId);
+        }
         if (observed.errorCode === MISSING_RUNNER_NODE) throw new MissingRunnerNode(observed.error || "执行实例缺少工作流必需节点，请修正后重试");
         return observed;
     }
@@ -201,7 +211,10 @@ export class CanvasVideoDispatcher {
         const receipt = this.engineReceipt(task, events);
         const uncertainObservation = receipt && ["running", "cancelled"].includes(task.status)
             && events.findLast(event => ["submission_unknown", "engine_submitted", "result"].includes(event.type))?.type === "submission_unknown";
-        if (receipt?.incomplete || uncertainObservation || (!receipt && unresolvedSubmission(task, events))) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
+        const cancellation = events.findLast(event => ["engine_cancel_confirmed", "engine_submitted"].includes(event.type));
+        const confirmedCancellation = task.status === "cancelled" && receipt && !receipt.incomplete &&
+            cancellation?.type === "engine_cancel_confirmed" && cancellation.payload.engineTaskId === receipt.engineTaskId;
+        if (receipt?.incomplete || (!confirmedCancellation && uncertainObservation) || (!receipt && unresolvedSubmission(task, events))) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
         const previous = task.input as CanvasVideoGenerationInput;
         const result = this.start({ ...previous, ...(previous.loopOutput || previous.model === CANVAS_VIDEO_TRIM_MODEL ? { nodeId: previous.sourceNodeId } : {}), clientTaskId: `canvas-video-retry-${crypto.randomUUID()}` });
         const retried = this.stores.tasks.get(result.taskId)!;
@@ -264,7 +277,8 @@ export class CanvasVideoDispatcher {
 
     private async waitReclaimed(task: RuntimeTask, engineTaskId: string, target: EngineChannelTarget, plan: Plan, logId: string | null) {
         const engine = new CanvasEngineClient(target.baseUrl, target.token);
-        const finished = await observeEngineVideo(engine, engineTaskId);
+        const finished = await observeEngineVideo(engine, engineTaskId,
+            this.isTelaSubmission(task.id) ? new CanvasEngineClient(target.baseUrl, target.token, 5_000) : undefined);
         if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
         this.assertActive(task.id);
         const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
@@ -313,19 +327,32 @@ export class CanvasVideoDispatcher {
         } catch (error) { this.fail(task, input, error); }
     }
 
-    /** Tela may refuse to cancel an active render. Do not report local cancellation before the provider confirms it. */
-    assertCancellationSupported(id: string) {
-        const events = this.stores.tasks.events(id);
-        const lastDispatch = events.findLast(event => event.type === "tela_submission_started" || event.type === "submission_not_submitted");
-        if (lastDispatch?.type === "tela_submission_started") {
-            throw new Error("Tela 任务已开始提交，画布无法确认远端取消；请等待原任务结束，避免重复生成");
-        }
+    isTelaSubmission(id: string) {
+        const lastDispatch = this.stores.tasks.events(id).findLast(event => event.type === "tela_submission_started" || event.type === "submission_not_submitted");
+        return lastDispatch?.type === "tela_submission_started";
     }
 
-    cancel(id: string) {
+    async cancel(id: string): Promise<RuntimeTask> {
         const task = this.stores.tasks.get(id);
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
-        this.assertCancellationSupported(id);
+        if (this.isTelaSubmission(id)) {
+            // Tela DELETE is not an atomic queued-only cancel: it can delete a just-completed take.
+            // Read the original gateway receipt but never use its legacy destructive cancel path.
+            const receipt = this.recoveryTarget(task);
+            if (!receipt || receipt.incomplete) throw new Error("Tela 尚无可核实的任务回执，未取消原任务");
+            const engine = new CanvasEngineClient(receipt.target.baseUrl, receipt.target.token, 5_000);
+            const status = await engine.exactTaskStatus(receipt.engineTaskId);
+            if (!["cancelled", "canceled"].includes(status)) {
+                throw new Error("Tela 未确认本段已取消，正在等待原任务结束");
+            }
+            const latest = this.stores.tasks.get(id);
+            if (latest?.status !== "queued" && latest?.status !== "running") {
+                if (latest?.status === "cancelled") return latest;
+                throw new Error(`任务状态 ${latest?.status || "unknown"} 不可取消`);
+            }
+            this.stores.tasks.addEvent(id, "engine_cancel_confirmed", { engineTaskId: receipt.engineTaskId });
+            return this.finishCancellation(latest);
+        }
         let sentEngineCancel = false;
         for (const child of this.children.get(id) || []) {
             const engineTask = this.engineTasks.get(child);
@@ -344,6 +371,11 @@ export class CanvasVideoDispatcher {
                 if (receipt && !receipt.incomplete) void new CanvasEngineClient(receipt.target.baseUrl, receipt.target.token).cancel(receipt.engineTaskId);
             } catch { /* Original channel no longer configured; never guess a replacement. */ }
         }
+        return this.finishCancellation(task);
+    }
+
+    private finishCancellation(task: RuntimeTask) {
+        const id = task.id;
         const cancelled = this.stores.tasks.cancel(id);
         const input = task.input as CanvasVideoGenerationInput;
         const log = this.stores.logs.list({ runtimeTaskId: id, limit: 1 })[0];
@@ -646,7 +678,8 @@ export class CanvasVideoDispatcher {
                         pictureMap: projection.pictureMap, size: settings.size, seconds: settings.seconds, ...settings.options } } : {}),
                 } });
             }
-            const finished = await observeEngineVideo(engine, created.taskId);
+            const finished = await observeEngineVideo(engine, created.taskId,
+                native ? new CanvasEngineClient(target!.baseUrl, target!.token, 5_000) : undefined);
             if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
             this.assertActive(taskId);
             const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
@@ -780,6 +813,13 @@ export class CanvasVideoDispatcher {
     private fail(task: RuntimeTask, input: CanvasVideoGenerationInput, error: unknown, logId?: string | null, startedAt?: number) {
         const current = this.stores.tasks.get(task.id);
         if (!current || current.status === "cancelled") return;
+        if (error instanceof EngineVideoCancelled) {
+            if (["queued", "running"].includes(current.status)) {
+                this.stores.tasks.addEvent(task.id, "engine_cancel_confirmed", { engineTaskId: error.taskId });
+                this.finishCancellation(current);
+            }
+            return;
+        }
         if (error instanceof EngineVideoStatusUnverified) {
             holdUnknownSubmission(this.stores.tasks, task.id, error.message);
             return;

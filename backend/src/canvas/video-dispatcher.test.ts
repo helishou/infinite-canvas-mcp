@@ -95,7 +95,7 @@ test("普通视频取消覆盖子任务，迟到失败不覆盖取消；重试�
     const { db, dispatcher, input, node } = fixture(t, true);
     dispatcher.start(input);
     await new Promise((resolve) => setImmediate(resolve));
-    dispatcher.cancel("outer");
+    await dispatcher.cancel("outer");
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(db.listGenerationLogs({ runtimeTaskId: "outer" })[0]?.status, "cancelled");
     assert.equal(db.getTask("outer")!.status, "cancelled");
@@ -104,7 +104,7 @@ test("普通视频取消覆盖子任务，迟到失败不覆盖取消；重试�
     const retried = dispatcher.retry(db.getTask("outer")!);
     assert.match(retried.id, /^canvas-video-retry-/);
     assert.equal(node("video").metadata.runtimeTaskId, retried.id);
-    dispatcher.cancel(retried.id);
+    await dispatcher.cancel(retried.id);
     await new Promise((resolve) => setImmediate(resolve));
 });
 

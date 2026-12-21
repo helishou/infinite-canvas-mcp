@@ -194,7 +194,7 @@ test("H3 参考图保持画布 refs 槽位顺序，不按旧 order 字段重排"
 
 // ---- skipCompleted 全完成 = 成功空跑：真契约回归防线 ----
 
-function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
+function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>, options: { deferVideo?: boolean } = {}) {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     db.createCanvasProject({ id: "p", nodes: [
@@ -205,7 +205,11 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
     stores.settings.set("plugin:minimax-h3:defaults:v1", { sampler: "er_sde", megapixels: 0.6, loraSlots: [{ name: "turbo", strength: 0.75, enabled: true }] });
     const submitted: string[] = [];
     const requests: Array<Record<string, unknown>> = [];
-    // 假视频调度器：子任务立刻 succeeded，记录本次真正提交的目标段。
+    const completeChild = (id: string) => {
+        stores.media.store(Buffer.from("fake-video"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
+        stores.tasks.update(id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${id}`, storageKey: id, mimeType: "video/mp4" }] } });
+    };
+    // 测试可以在提交与结果写回之间精确插入停止操作。
     const dispatcher = {
         start(request: any, bind?: (task: any) => void) {
             const id = String(request?.clientTaskId || `video-${submitted.length + 1}`);
@@ -213,13 +217,16 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
             requests.push(request.params);
             const child = stores.tasks.create(id, "canvas-video", request, request?.params || {});
             bind?.(child);
-            stores.media.store(Buffer.from("fake-video"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
-            stores.tasks.update(id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${id}`, storageKey: id, mimeType: "video/mp4" }] } });
+            if (options.deferVideo) {
+                stores.tasks.addEvent(id, "tela_submission_started", {});
+                stores.tasks.update(id, { status: "running" });
+            } else completeChild(id);
             return { taskId: id };
         },
         generationSettings() { return {}; },
         resume() {},
-        cancel() {},
+        isTelaSubmission() { return Boolean(options.deferVideo); },
+        async cancel() { throw new Error("Tela still running"); },
     };
     const events = new BackendEventBus();
     const runner = new CanvasH3Runner(stores, events, dispatcher as never);
@@ -233,7 +240,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
         }
         throw new Error(`任务 ${id} 未能在超时前收口`);
     };
-    return { db, stores, events, runner, submitted, requests, segment, nodeMeta, settle };
+    return { db, stores, events, runner, submitted, requests, segment, nodeMeta, settle, completeChild };
 }
 
 test("reference cap has the same Picture identities in H3 preflight and the dispatched request", async t => {
@@ -1089,4 +1096,32 @@ test("formal river scene preview and captured H3 dispatch share Subject identity
     const child = f.stores.tasks.list({ kind: "canvas-video" }).find(task => task.params.parentTaskId === done.id)!;
     assert.match(String(child.input.prompt), /<Subject 2> greets <Subject 3> in <Subject 1> using <Picture 2>/);
     assert.equal(f.segment("river-clip").prompt, prompt);
+});
+
+test("H3 stops dispatching a Tela batch while preserving the in-flight Clip output", async t => {
+    const f = skipFixture(t, [
+        { id: "first", mode: "t2va", prompt: "First scene." },
+        { id: "second", mode: "t2va", prompt: "Second scene." },
+    ], { deferVideo: true });
+    const task = f.runner.start({ projectId: "p", nodeId: "n" }, "h3-stop-after-tela");
+    let childId = "";
+    for (let i = 0; i < 200 && !childId; i++) {
+        childId = String(f.stores.tasks.get(task.id)?.result?.currentChildTaskId || "");
+        if (!childId) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok(childId, "expected first Clip to start");
+    const stopping = await f.runner.cancel(task.id);
+    assert.equal(stopping.status, "running");
+    assert.equal(stopping.result?.stopAfterCurrent, true);
+    assert.equal(f.stores.tasks.get(childId)?.status, "running");
+    assert.deepEqual(f.submitted, ["first"]);
+
+    f.completeChild(childId);
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "cancelled");
+    assert.equal(f.segment("first").status, "success");
+    assert.equal(f.segment("first").resultStorageKey, childId);
+    assert.equal(f.segment("second").runtimeTaskId || "", "");
+    assert.deepEqual(f.submitted, ["first"]);
+    assert.equal(f.stores.tasks.events(task.id).filter(e => e.type === "clip_completed").length, 1);
 });

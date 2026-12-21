@@ -113,7 +113,7 @@ for (const [mode, model, bucket] of [
 test("视频选路 await 中取消也不能复活或请求引擎", async t => {
     const { db, calls, video } = await fixture(t);
     const { taskId } = video.start({ projectId: "p", nodeId: "source", prompt: "movie", model: "local::movie" });
-    video.cancel(taskId);
+    await video.cancel(taskId);
     await flush();
     assert.deepEqual(calls, []);
     assert.equal(db.getTask(taskId)?.status, "cancelled");

@@ -11,7 +11,7 @@ import { CanvasEngineClient } from "./engine-client.js";
 const MP4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
 
 /** 假引擎：模型详情 + 异步视频任务 + 带鉴权的媒体下载。 */
-async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}, beforePinned?: () => void) {
+async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}, beforePinned?: () => void, taskState?: { video: string; receipt: string }) {
     const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const chunks: Buffer[] = [];
@@ -47,7 +47,11 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                 seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
                 return json(202, { id: "engine-video-1", object: "video", status: "queued" });
             }
+            if (taskState && url.pathname === "/v1/tasks/engine-video-1") {
+                return json(200, { id: "engine-video-1", status: taskState.receipt });
+            }
             if (url.pathname === "/v1/videos/engine-video-1") {
+                if (taskState) return json(200, { id: "engine-video-1", status: taskState.video, error: "generation ended" });
                 return json(200, {
                     id: "engine-video-1", object: "video", status: "succeeded", progress: 1,
                     urls: [`http://127.0.0.1:${(server.address() as { port: number }).port}/media/video%3Aabc`],
@@ -399,10 +403,69 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
             seed: 42, seconds: 7, size: "1280x704" });
         assert.deepEqual(await stores.media.read(String(media.storageKey)), MP4);
         assert.equal(stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_submitted")?.payload.engineTaskId, "engine-video-1");
-        assert.throws(() => dispatcher.cancel("canvas-video-parent"), /无法确认远端取消/);
+        await assert.rejects(() => dispatcher.cancel("canvas-video-parent"), /任务不存在|not found/);
         assert.equal(stores.tasks.get("canvas-video-parent")?.status, "running");
     } finally {
         db.close();
         await fake.close();
     }
+});
+
+test("Tela cancellation reconciles only the matching original engine receipt", async () => {
+    const requests: Array<[string | undefined, string | undefined]> = [];
+    let reply = { id: "engine-video-1", status: "running" };
+    const server = http.createServer((req, res) => {
+        requests.push([req.method, req.url]);
+        assert.equal(req.headers.authorization, "Bearer t0ken");
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(reply));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as {port: number}).port;
+    const base = "http://127.0.0.1:" + port;
+    const { db, stores, dispatcher } = makeDispatcher(base);
+    const id = "canvas-video-parent";
+    try {
+        stores.tasks.addEvent(id, "tela_submission_started", {});
+        await assert.rejects(dispatcher.cancel(id), /尚无可核实/);
+        assert.deepEqual(requests, []);
+
+        stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "engine-video-1", baseUrl: base, model: "ch1::tela-h3" });
+        await assert.rejects(dispatcher.cancel(id), /未确认本段已取消/);
+        reply.status = "succeeded";
+        await assert.rejects(dispatcher.cancel(id), /未确认本段已取消/);
+        reply = { id: "wrong-task", status: "cancelled" };
+        await assert.rejects(dispatcher.cancel(id), /与原任务不符/);
+        assert.equal(stores.tasks.get(id)?.status, "running");
+
+        reply.id = "engine-video-1";
+        assert.equal((await dispatcher.cancel(id)).status, "cancelled");
+        assert.equal(stores.tasks.events(id).filter(e => e.type === "engine_cancel_confirmed").length, 1);
+        assert.deepEqual(requests, Array.from({ length: 4 }, () => ["GET", "/v1/tasks/engine-video-1"]));
+    } finally {
+        db.close();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+});
+
+
+test("Tela video compatibility failure is reconciled against the original cancelled receipt", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const taskState = { video: "failed", receipt: "cancelled" };
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [] }, undefined, taskState);
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    const run = () => (dispatcher as unknown as {
+        dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<unknown>;
+    }).dispatchVideoViaEngine({
+        kind: "engine",
+        engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
+        input: { model: "ch1::tela-h3", prompt: "Frame.", seconds: "7", size: "1280x704",
+            params: { taskMode: "t2va" } },
+    }, "canvas-video-parent");
+    try {
+        await assert.rejects(run, /已取消原视频任务/);
+        taskState.receipt = "failed";
+        await assert.rejects(run, /generation ended/);
+        assert.equal(seen.length, 2, "neither poll result may trigger a retry");
+    } finally { db.close(); await fake.close(); }
 });

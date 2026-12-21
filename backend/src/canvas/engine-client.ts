@@ -327,6 +327,14 @@ export class CanvasEngineClient {
         };
     }
 
+    async exactTaskStatus(taskId: string): Promise<string> {
+        const body = await this.request<{ id?: string; status?: string }>(`/v1/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
+        if (body.id !== taskId || typeof body.status !== "string") {
+            throw new EngineRequestError("引擎状态回执与原任务不符", 502, taskId);
+        }
+        return body.status;
+    }
+
     async cancel(taskId: string): Promise<void> {
         await this.request(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }).catch(() => undefined);
     }

@@ -44,7 +44,7 @@ export type ServerDeps = {
   comfy?: { status: () => Promise<unknown> };
   events?: BackendEventBus;
   stores?: Stores;
-  cancelTask?: (task: RuntimeTask) => RuntimeTask;
+  cancelTask?: (task: RuntimeTask) => RuntimeTask | Promise<RuntimeTask>;
   reclaimTask?: (task: RuntimeTask) => RuntimeTask | Promise<RuntimeTask>;
   retryTask?: (task: RuntimeTask) => RuntimeTask | Promise<RuntimeTask>;
   resolveH3Confirmation?: (id: string, action: H3ConfirmationAction) => RuntimeTask;

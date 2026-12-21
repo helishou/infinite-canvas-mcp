@@ -150,7 +150,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       res.status(404).json({ ok: false, error: (error as Error).message });
     }
   });
-  app.post(canvasTaskActionRoute("cancel"), (req, res) => {
+  app.post(canvasTaskActionRoute("cancel"), async (req, res) => {
     let current: ReturnType<typeof stores.tasks.get> | undefined;
     try {
       const taskId = String(req.params.id);
@@ -160,7 +160,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
           .status(404)
           .json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
       const task = deps.cancelTask
-        ? deps.cancelTask(current)
+        ? await deps.cancelTask(current)
         : stores.tasks.cancel(taskId);
       const h3TaskSummary = current.kind === "canvas-h3-run" ? {
         id: task.id,
@@ -170,6 +170,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
         nodeId: String((task.input as Record<string, unknown> | undefined)?.nodeId || ""),
         segmentId: String((task.input as Record<string, unknown> | undefined)?.segmentId || ""),
         updatedAt: task.updatedAt,
+        ...(task.status === "running" && task.result?.stopAfterCurrent === true ? { stopAfterCurrent: true } : {}),
       } : null;
       events.publish({
         type: "task.updated",
@@ -181,6 +182,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       const message = error instanceof Error ? error.message : String(error);
       // 终态任务（succeeded/failed/cancelled）不可取消：409 附带 code+task，
       // 前端据此重新对账并退出生成中，而不是只弹 toast 后原地卡住。
+      if (current) current = stores.tasks.get(current.id);
       const terminal = current && ["succeeded", "failed", "cancelled"].includes(String(current.status));
       if (terminal) {
         return void res.status(409).json({ ok: false, error: message, code: "TASK_TERMINAL", task: current });
