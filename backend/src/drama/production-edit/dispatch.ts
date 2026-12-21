@@ -7,6 +7,7 @@ import * as scenes from "./scenes.js";
 import * as storyboard from "./storyboard.js";
 import * as prompt from "./prompt.js";
 import * as segments from "./segments.js";
+import { applyIdentityPictureSuggestions } from "./identity-picture-suggestions.js";
 import * as projection from "./projection.js";
 
 // These operations are validated against live canvas media or publication history by
@@ -15,7 +16,7 @@ type DraftOperation = Exclude<ProductionOperation, Op<"restore_archived_scene_re
 
 /** Consecutive source-only changes can share one projection. The next consumer must see it. */
 export function defersProjection(op: ProductionOperation) {
-    return op.type === "patch_director_source" || op.type === "set_director_shot_keyframes" || op.type === "set_director_shot_utterances";
+    return op.type === "apply_director_identity_picture_suggestions" || op.type === "patch_director_source" || op.type === "set_director_shot_keyframes" || op.type === "set_director_shot_utterances";
 }
 
 /** Dispatch only. Each reducer receives the candidate and the specific capabilities it uses. */
@@ -32,6 +33,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
 
         case "upsert_director_subject": return subjects.upsertSubject(draft, op, ctx);
         case "repair_director_subject_bindings": return subjects.repairSubjectBindings(draft);
+        case "apply_director_identity_picture_suggestions": return applyIdentityPictureSuggestions(draft, op, ctx);
         case "create_manual_director_asset": return subjects.createManualAsset(draft, op, ctx);
         case "delete_director_asset": return subjects.deleteAsset(draft, op);
         case "remove_shared_director_asset": return subjects.removeSharedAsset(draft, op, ctx);

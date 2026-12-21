@@ -55,6 +55,7 @@ import {
     isSubjectPromptAssembly,
     defaultRequiredShotKeyframes,
     resolveSubjectPictureBindingIds,
+    type IdentityPictureSuggestion,
     type ProductionLayoutPlan,
     type ProductionLayoutReceipt,
     type ProductionEdit,
@@ -107,12 +108,13 @@ import { auditContinuityFactBindings } from "./continuity-binding.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { archivedMediaDigest } from "../canvas/archived-media-digest.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
-import { productionClipModes, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
+import { productionClipModes, productionModeFromH3TaskMode, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
 import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-storage.js";
 import type { NativeProductionTarget } from "./native-generation.js";
 import { applyDraftOperation, defersProjection } from "./production-edit/dispatch.js";
 import { changedSubjectPictureClaims } from "./production-edit/picture-claims.js";
+import { identityPictureSuggestion, syncIdentitySuggestionsToCanvas } from "./production-edit/identity-picture-suggestions.js";
 import { invalidateStructure, record, type EditContext } from "./production-edit/contract.js";
 
 export { legacySharedBindingIds, localBindingsShadowedByShared } from "./production-edit/subjects.js";
@@ -175,7 +177,7 @@ export type ProductionBatch = {
     executionSnapshot?: CanvasExecutionSnapshot | null; submitted: ProductionRun["submitted"]; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string;
 };
 export type ReadinessDiagnostic = { gate: string; passed: boolean; detail: string };
-export type DirectorReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string; diagnostics?: ReadinessDiagnostic[] };
+export type DirectorReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string; diagnostics?: ReadinessDiagnostic[]; identityPictureSuggestions?: IdentityPictureSuggestion[] };
 export type DirectorPresentation = {
     key: string; workId: string; owner: { kind: "canvas" | "episode" | "scene"; id: string }; aliases?: string[]; workspace: "overview" | "story" | "assets" | "shots" | "continuity" | "production" | "advanced";
     action: "author" | "compile" | "produce" | "review" | "deliver" | "blocked"; targetKind?: string; targetId?: string; canvasId?: string;
@@ -339,6 +341,8 @@ export type SubjectPictureResolutionContext = {
     canvasProjects?: Map<string, ReturnType<BackendDatabase["getCanvasProject"]>>;
     /** Edit preflight: check only newly chosen subject bindings; a floating selection may still be a draft. */
     editBindingIds?: ReadonlySet<string>;
+    /** Applying a readiness suggestion requires usable archived image media now. */
+    strictEditBindingIds?: ReadonlySet<string>;
     h3Modes?: { canvas: ReturnType<BackendDatabase["getCanvasProject"]>; index: ReturnType<typeof productionClipModes> };
 };
 
@@ -612,7 +616,7 @@ export class EpisodeProductionService {
             const plan = assetPlans.find(asset => String(asset.asset_id || asset.id) === assetId);
             const ref = binding.sourceNode && typeof binding.sourceNode === "object" ? binding.sourceNode as Record<string, any> : {};
             const projectId = String(ref.projectId || ""), nodeId = String(ref.nodeId || "");
-            const pendingEditPicture = Boolean(editBindingIds && (!productionCanvasId || projectId === productionCanvasId)
+            const pendingEditPicture = Boolean(editBindingIds && !shared?.strictEditBindingIds?.has(bindingId) && (!productionCanvasId || projectId === productionCanvasId)
                 && binding.selection?.mode !== "selected_result" && !director.assets[assetId]?.storageKey);
             if (!productionCanvasId) {
                 unresolvedBinding({ code: "SUBJECT_IMAGE_PRODUCTION_CANVAS_MISSING", path: `${bindingPath}.sourceNode`, targetId: bindingId,
@@ -2236,6 +2240,10 @@ export class EpisodeProductionService {
             "prompt_contract_version", "subject_usages", "utterance_refs", "reference_requirements", "keyframes",
         ]);
         for (const operation of ops) {
+            if (operation.type === "apply_director_identity_picture_suggestions") {
+                for (const suggestion of operation.suggestions) shotIds.add(suggestion.shotId);
+                continue;
+            }
             if (operation.type === "patch_director_source" && operation.entity === "shot" && operation.id
                 && Object.keys(operation.patch).every(field => localShotFields.has(field))) {
                 shotIds.add(operation.id);
@@ -2328,7 +2336,7 @@ export class EpisodeProductionService {
                 // workbench overlays its current-canvas readiness snapshot.
                 const referenceModeBlockers = previous?.blockers.filter(message => message.startsWith("Ref2VA")) || [];
                 const segmentId = id.startsWith("segment:") ? id.slice("segment:".length) : "";
-                const clipBlockers = segmentId ? previous?.diagnostics?.filter(check => !check.passed && ["clip_binding", "clip_prompt"].includes(check.gate)).map(check => check.detail) || [] : [];
+                const clipBlockers = segmentId ? previous?.diagnostics?.filter(check => !check.passed && ["clip_binding", "clip_prompt", "subject_identity"].includes(check.gate)).map(check => check.detail) || [] : [];
                 const canvasBlockers = checked.blockedTargets.filter(target => target.targetId === id).map(target => target.message);
                 const stageGaps = productionStageGaps(data.settings.productionStage, id.startsWith("segment:") ? "segment" : id.startsWith("frame:") ? "keyframe" : "asset");
                 const dependencyMessages = dependencyBlocked.has(id) ? [`请先生成前置目标：${dependencyBlocked.get(id)!.join(", ")}`] : [];
@@ -2601,6 +2609,11 @@ export class EpisodeProductionService {
             kind: this.projectScope && current.episodeId !== episodeId ? "episode" : this.ownerKind, id: current.episodeId,
         }) : undefined;
         const completionBatches = batches ?? this.listBatches(episodeId);
+        const shotMembershipCounts = new Map<string, number>();
+        if (source === "draft" && promptV2) for (const segment of segments) {
+            for (const shotId of Array.isArray(segment.shot_ids) ? segment.shot_ids.map(String) : [])
+                shotMembershipCounts.set(shotId, (shotMembershipCounts.get(shotId) || 0) + 1);
+        }
         for (const [index, segment] of segments.entries()) {
             const segmentId = String(segment.id || "");
             if (!segmentId) continue;
@@ -2671,12 +2684,22 @@ export class EpisodeProductionService {
                 return [...(input?.assetIds || []), ...idList(shot?.required_assets)].filter(Boolean);
             });
             const subjectAssetIds: string[] = [];
-            if (isSubjectPromptAssembly(director.source)) {
+            const identityPictureSuggestions: IdentityPictureSuggestion[] = [];
+            const identityReferencesUsed = (productionModeFromH3TaskMode(liveClip?.clip.taskMode ?? liveClip?.clip.mode) ?? segment.mode) === "Ref2VA";
+            if (promptV2) {
                 for (const shotId of shotIds) {
                     const shot = sourceShots.get(shotId);
-                    for (const usage of objectList(shot?.subject_usages)) {
+                    const usages = objectList(shot?.subject_usages);
+                    for (const usage of usages) {
                         const resolved = resolveSubjectPictureBindingIds(subjectById.get(String(usage.subjectId || "")), usage);
                         blockers.push(...resolved.issues.map(issue => `Shot ${shotId}: ${issue}`));
+                        if (identityReferencesUsed && resolved.identityBlocker)
+                            clipChecks.push({ gate: "subject_identity", passed: false, detail: `Shot ${shotId}: ${resolved.identityBlocker}` });
+                        if (identityReferencesUsed && source === "draft" && segment.locked !== true
+                            && !liveClips?.ambiguous.has(segmentId) && shotMembershipCounts.get(shotId) === 1) {
+                            const suggestion = identityPictureSuggestion(segmentId, shotId, usage, usages, resolved.identitySuggestion);
+                            if (suggestion) identityPictureSuggestions.push(suggestion);
+                        }
                         for (const bindingId of resolved.bindingIds) {
                             const binding = pictureBindingsById.get(String(bindingId));
                             if (binding) subjectAssetIds.push(String(binding.assetId || binding.id));
@@ -2732,7 +2755,9 @@ export class EpisodeProductionService {
             const hasMotionChain = chainEnd > chainStart;
             const completed = !blockers.length && this.completedSegment(episodeId, data, segmentId, completionBatches);
             addTarget({ id: `segment:${segmentId}`, targetId: segmentId, kind: "segment", title: segmentId, status: blockers.length ? "blocked" : completed ? "complete" : "ready", blockers: [...new Set(blockers)], ...(continuityWarnings.length ? { warnings: continuityWarnings } : {}),
-                ...(clipChecks.length ? { diagnostics: clipChecks } : {}), ...(artifact ? { artifactId: artifact.id } : {}), ...(hasMotionChain ? { executionTargets, notice: `Motion Context 使用同一连续组运行；本次范围从 ${String(segments[chainStart].id)} 到 ${String(segments[chainEnd].id)}。如果没有可复用 latent，将从组首段重新运行。` } : {}) });
+                ...(clipChecks.length ? { diagnostics: clipChecks } : {}),
+                ...(identityPictureSuggestions.length ? { identityPictureSuggestions } : {}),
+                ...(artifact ? { artifactId: artifact.id } : {}), ...(hasMotionChain ? { executionTargets, notice: `Motion Context 使用同一连续组运行；本次范围从 ${String(segments[chainStart].id)} 到 ${String(segments[chainEnd].id)}。如果没有可复用 latent，将从组首段重新运行。` } : {}) });
         }
         let engineError = "";
         for (const item of targets) {
@@ -4137,8 +4162,32 @@ export class EpisodeProductionService {
         const pictureDiagnostics: ProductionDiagnostic[] = [];
         if (draft.director) {
             if (isSubjectPromptAssembly(draft.director.source)) {
+                const identitySuggestions = input.ops.flatMap(op => op.type === "apply_director_identity_picture_suggestions" ? op.suggestions : []);
+                const strictEditBindingIds = new Set(identitySuggestions.map(suggestion => suggestion.pictureBindingId));
                 const editBindingIds = changedSubjectPictureClaims(record.draft.director?.source, draft.director.source, input.ops);
-                if (editBindingIds.size) this.resolveSubjectPictureInputs(episodeId, draft.director, [], false, undefined, pictureDiagnostics, { editBindingIds });
+                for (const id of strictEditBindingIds) editBindingIds.add(id);
+                if (editBindingIds.size) {
+                    const strictAssets = new Set<string>();
+                    if (strictEditBindingIds.size) {
+                        const selectionByAsset = new Map<string, string>();
+                        const ambiguousAssets = new Set<string>();
+                        for (const subject of clipRows(draft.director.source.subject_registry)) for (const binding of clipRows(subject.pictureBindings)) {
+                            const assetId = String(binding.assetId || binding.id);
+                            const signature = fingerprint([binding.sourceNode, binding.selection]);
+                            const prior = selectionByAsset.get(assetId);
+                            if (prior && prior !== signature) ambiguousAssets.add(assetId);
+                            selectionByAsset.set(assetId, signature);
+                            if (strictEditBindingIds.has(String(binding.id))) strictAssets.add(assetId);
+                        }
+                        for (const assetId of strictAssets) if (ambiguousAssets.has(assetId))
+                            throw new ProductionValidationError([{ code: "IDENTITY_SUGGESTION_ASSET_AMBIGUOUS", path: "source.subject_registry",
+                                targetId: assetId, message: "同一资产键对应不同图片来源；请先核对图片绑定，未应用本批建议", severity: "error" }]);
+                    }
+                    const resolved = this.resolveSubjectPictureInputs(episodeId, draft.director, [], false, undefined, pictureDiagnostics, { editBindingIds, strictEditBindingIds });
+                    // Persist only the exact newly selected media, not the rest of the resolver's copy.
+                    for (const assetId of strictAssets) draft.director.assets[assetId] = resolved.assets[assetId];
+                    if (identitySuggestions.length) syncIdentitySuggestionsToCanvas(draft, identitySuggestions, input.operationId, context);
+                }
             }
             if (record.draft.director && isSubjectPromptAssembly(draft.director.source)) {
                 const diagnostics = measure("model_prompt_text_validation", () =>
@@ -4218,6 +4267,9 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
+        const identityRepair = input.ops[0]?.type === "apply_director_identity_picture_suggestions" && input.ops.length === 1;
+        if (input.ops.some(op => op.type === "apply_director_identity_picture_suggestions") && (!identityRepair || input.adoptions || canvasPreparation))
+            throw new Error("身份图片建议已支持批量，请把所需建议放在同一个操作中单独提交");
         if (!this.projectScope && !sceneRuntime) {
             const owner = this.episode(episodeId);
             const mismatch = shotEpisodeMismatch(input.ops, Number(owner.episodeNumber));
@@ -4320,7 +4372,7 @@ export class EpisodeProductionService {
                     if (!saved || saved.delivery !== utterance.delivery) throw new ProductionValidationError([{ code: "WRITE_VERIFICATION_FAILED", path: `utterances.${utterance.utteranceId}.delivery`, targetId: utterance.utteranceId, message: "对白指导未能按请求写入；本次制作编辑已回滚", severity: "error" }]);
                 }
             }
-            if (record.draft.director && draft.director && isSubjectPromptAssembly(draft.director.source)) {
+            if (!identityRepair && record.draft.director && draft.director && isSubjectPromptAssembly(draft.director.source)) {
                 Object.assign(clipSync, planClipSync({
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
                     overwriteCompiledPromptTargets, forceBoundaryTargets, measure,
@@ -4428,7 +4480,7 @@ export class EpisodeProductionService {
             allowArchived: Boolean(archiveOp),
             // Segment history already writes its exact active Clip and source Shots atomically.
             // A second full projection can silently alter unrelated or newly verified inputs.
-            skipCanvasProjection: Boolean(archiveOp || canvasClipEdit && !(canvasClipEdit.type === "set_segment_reference_policy" && canvasClipEdit.mode === "auto") || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
+            skipCanvasProjection: Boolean(archiveOp || identityRepair || canvasClipEdit && !(canvasClipEdit.type === "set_segment_reference_policy" && canvasClipEdit.mode === "auto") || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
                 op.type === "set_final_cutpoint_review" || op.type === "select_director_result" && op.targetKind === "segment"
                 || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };

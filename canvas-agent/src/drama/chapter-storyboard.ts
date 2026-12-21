@@ -305,8 +305,10 @@ export function planStoryboardWriteOps(input: {
     opType?: "replace_director_scene_storyboard" | "rebuild_director_scene_storyboard";
     /** 没有现成 Clip ID 时的目标段数；与 clipIds 二选一，优先 clipIds.length。 */
     clipCount?: number;
+    /** MCP duration search: find the closest greedy Clip count without rebuilding Shots for each trial. */
+    fitClipCount?: number;
 }) {
-    const plan = planChapterStoryboard({
+    const planningInput: ChapterStoryboardInput = {
         chapterId: input.chapterId,
         scenes: [input.scene],
         fps: input.fps,
@@ -315,14 +317,38 @@ export function planStoryboardWriteOps(input: {
         pacing: input.pacing,
         dialogueMode: input.dialogueMode,
         executionMode: input.executionMode,
-    });
+    };
+    let plan = planChapterStoryboard(planningInput);
+    const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
+    const preferredCount = input.fitClipCount;
+    if (preferredCount && plan.segments.length !== preferredCount) {
+        const initialFrames = storyboardClipFrames(input.clipSeconds, fps);
+        const testedFrames = new Set([initialFrames]);
+        let bestDiff = Math.abs(plan.segments.length - preferredCount);
+        // Preserve the old first match / closest match policy and 0.05s search grid.
+        // The grouping predicate only reacts to integer-frame thresholds.
+        for (let hundredths = 400; hundredths < 1500; hundredths += 5) {
+            const candidateSeconds = hundredths / 100;
+            const candidateFrames = storyboardClipFrames(candidateSeconds, fps);
+            if (testedFrames.has(candidateFrames)) continue;
+            testedFrames.add(candidateFrames);
+            const count = groupSceneShots(plan.shots, candidateFrames, fps).length;
+            const diff = Math.abs(count - preferredCount);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                planningInput.clipSeconds = candidateSeconds;
+                if (!diff) break;
+            }
+        }
+        if (storyboardClipFrames(planningInput.clipSeconds, fps) !== initialFrames)
+            plan = planChapterStoryboard(planningInput);
+    }
     const environmentId = String(input.scene.environmentId || "").trim();
     // 分段对齐：pacing 会把 5s hint 拉长到 7s 左右，贪心装箱就会切出比目标更多的段。
     // 有目标段数时先按「每段均分镜数」收窄单镜时长，再重新装箱，让段数正好等于目标。
     const target = input.clipIds?.length ?? input.clipCount;
     if (target && plan.shots.length >= target) {
-        const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
-        const maxFrames = Math.round((input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
+        const maxFrames = Math.round((planningInput.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
         const per = Math.ceil(plan.shots.length / target);
         const each = Math.floor(maxFrames / per);
         if (each >= Math.round(0.5 * fps)) {
@@ -371,7 +397,7 @@ export function planStoryboardWriteOps(input: {
         }
         segments.forEach((segment, index) => { segment.id = input.clipIds![index]; });
     }
-    const totalSeconds = Number((plan.shots.reduce((sum, shot) => sum + shot.duration_frames, 0) / Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS))).toFixed(3));
+    const totalSeconds = Number((plan.shots.reduce((sum, shot) => sum + shot.duration_frames, 0) / fps).toFixed(3));
     return {
         ops,
         preview: {
@@ -391,7 +417,7 @@ export function planStoryboardWriteOps(input: {
  */
 export function planChapterStoryboard(input: ChapterStoryboardInput): StoryboardPlan {
     const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
-    const clipFrames = Math.max(1, Math.round(Math.max(0.5, input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps));
+    const clipFrames = storyboardClipFrames(input.clipSeconds, fps);
     const minFrames = Math.max(1, Math.round(Math.max(0.1, input.minShotSeconds ?? DEFAULT_MIN_SHOT_SECONDS) * fps));
     const timelineId = (input.timelineId || "main").trim() || "main";
     // 编译器只认 T2VA/I2VA/FL2VA/L2VA/Ref2VA；新版工作台段默认走 Ref2VA
@@ -563,56 +589,49 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
  * Clip 时长由 Shots 派生，且硬性落在 4–15 秒（编译器校验，越界直接拒）。
  * 切段策略：目标 5 秒一段；没到 4 秒下限就不切（继续装下一镜）；尾段不足 4 秒并入前一段。
  */
-function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number): PlannedSegment[] {
+function storyboardClipFrames(seconds: number | undefined, fps: number) {
+    return Math.max(1, Math.round(Math.max(0.5, seconds ?? DEFAULT_CLIP_SECONDS) * fps));
+}
+
+function groupSceneShots(shots: PlannedShot[], clipFrames: number, fps: number) {
     const minClipFrames = Math.round(4 * fps);
     const maxClipFrames = Math.round(15 * fps);
-    const segments: PlannedSegment[] = [];
-    let current: PlannedShot[] = [];
-    let currentFrames = 0;
-    const flush = () => {
-        if (!current.length) return;
-        const shotIds = current.map(shot => shot.id);
-        segments.push({ id: stableId("clip", chapterId, scene.sceneKey || scene.environmentId, shotIds.join(",")), shot_ids: shotIds, mode });
-        current = [];
-        currentFrames = 0;
-    };
-    for (const shot of shots) {
-        // 「装下这一镜会超目标」时才考虑切；但当前段还没到 4 秒下限就继续装
-        //（除非装下会突破 15 秒硬上限，那时只能硬切并靠诊断提示）。
-        const wouldOverflowTarget = currentFrames + shot.duration_frames > clipFrames;
-        const wouldOverflowHard = currentFrames + shot.duration_frames > maxClipFrames;
-        if (current.length && wouldOverflowHard) flush();
-        else if (current.length && wouldOverflowTarget && currentFrames >= minClipFrames) flush();
-        current.push(shot);
-        currentFrames += shot.duration_frames;
-    }
-    flush();
-    // 尾段不足 4 秒：并回前一段（合并后仍在 15 秒内）或者整体重排 —— 简单起见直接并回。
-    if (segments.length >= 2) {
-        const last = segments[segments.length - 1];
-        if (last.shot_ids.length) {
-            const lastFrames = shots.filter(shot => last.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-            if (lastFrames < minClipFrames) {
-                const previous = segments[segments.length - 2];
-                const previousFrames = shots.filter(shot => previous.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-                if (previousFrames + lastFrames <= maxClipFrames) {
-                    previous.shot_ids = [...previous.shot_ids, ...last.shot_ids];
-                    segments.pop();
-                    diagnostics.push(`末段只有 ${(lastFrames / fps).toFixed(1)} 秒，低于 4 秒下限，已并入前一段`);
-                }
-            }
+    const groups: Array<{ start: number; end: number; seedEnd: number; frames: number; mergedTailFrames?: number }> = [];
+    let start = 0, frames = 0;
+    for (const [index, shot] of shots.entries()) {
+        const nextFrames = frames + shot.duration_frames;
+        if (index > start && (nextFrames > maxClipFrames || nextFrames > clipFrames && frames >= minClipFrames)) {
+            groups.push({ start, end: index, seedEnd: index, frames });
+            start = index;
+            frames = 0;
         }
+        frames += shot.duration_frames;
     }
-    for (const segment of segments) {
-        const frames = shots.filter(shot => segment.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-        if (frames < minClipFrames) diagnostics.push(`Clip ${(frames / fps).toFixed(1)} 秒低于 4 秒下限，编译会被拒；请加长镜头或增加镜头数`);
-        if (frames > maxClipFrames) diagnostics.push(`Clip ${(frames / fps).toFixed(1)} 秒超过 15 秒上限，编译会被拒；请拆分镜头`);
+    if (start < shots.length) groups.push({ start, end: shots.length, seedEnd: shots.length, frames });
+    const tail = groups.at(-1), previous = groups.at(-2);
+    if (tail && previous && tail.frames < minClipFrames && previous.frames + tail.frames <= maxClipFrames) {
+        previous.end = tail.end;
+        previous.frames += tail.frames;
+        previous.mergedTailFrames = tail.frames;
+        groups.pop();
     }
-    if (segments.length) {
-        const covered = new Set(segments.flatMap(segment => segment.shot_ids));
-        if (covered.size !== shots.length) diagnostics.push(`场次 ${scene.sceneKey || scene.environmentId} 的 Clip 未完整覆盖镜头`);
-    }
-    return segments;
+    return groups;
+}
+
+function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number): PlannedSegment[] {
+    const groups = groupSceneShots(shots, clipFrames, fps);
+    const mergedTailFrames = groups.at(-1)?.mergedTailFrames;
+    if (mergedTailFrames !== undefined)
+        diagnostics.push(`末段只有 ${(mergedTailFrames / fps).toFixed(1)} 秒，低于 4 秒下限，已并入前一段`);
+    const minClipFrames = Math.round(4 * fps), maxClipFrames = Math.round(15 * fps);
+    return groups.map(group => {
+        if (group.frames < minClipFrames) diagnostics.push(`Clip ${(group.frames / fps).toFixed(1)} 秒低于 4 秒下限，编译会被拒；请加长镜头或增加镜头数`);
+        if (group.frames > maxClipFrames) diagnostics.push(`Clip ${(group.frames / fps).toFixed(1)} 秒超过 15 秒上限，编译会被拒；请拆分镜头`);
+        const shot_ids = shots.slice(group.start, group.end).map(shot => shot.id);
+        // Recover the original ID after merging a short tail, as before.
+        const seed = shot_ids.slice(0, group.seedEnd - group.start).join(",");
+        return { id: stableId("clip", chapterId, scene.sceneKey || scene.environmentId, seed), shot_ids, mode };
+    });
 }
 
 /**

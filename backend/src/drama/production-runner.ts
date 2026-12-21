@@ -544,9 +544,10 @@ export class EpisodeProductionRunner {
         const activePublished = synced.publishedVersion === version ? synced.published : null;
         if (activePublished?.clipGroups.length && episode.canvasId) {
             const activeGroups = [...activePublished.clipGroups, ...synced.draft.clipGroups];
+            const draftSegments = synced.draft.director?.source.segments;
             const activeTargets = new Set([
                 ...activeGroups.map(group => group.id),
-                ...(synced.draft.director?.source.segments || []).map(segment => String(segment.id || "")),
+                ...(Array.isArray(draftSegments) ? draftSegments.map(segment => String(object(segment).id || "")) : []),
             ].filter(Boolean));
             const boundClips = new Map<string, Set<string>>();
             for (const group of activeGroups) {

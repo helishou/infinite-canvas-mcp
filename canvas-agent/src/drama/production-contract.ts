@@ -234,10 +234,19 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
             && (!Array.isArray(usage.referencePurpose) || !usage.referencePurpose.length || usage.referencePurpose.includes("identity"));
         const identityIssue = needsIdentity && explicit.length > 0
             && !selected.some(binding => binding && applicable(binding) && binding.provides?.includes("identity"));
-        const identityOptions = bindings.filter(binding => applicable(binding) && binding.provides?.includes("identity"))
-            .map(binding => String(binding.id));
-        return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])), issues: [
-            ...(identityIssue ? [`缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；衣装图不能替代身份图${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.join("、")}` : ""}`] : []),
+        const identityOptions = bindings.filter(binding => applicable(binding) && binding.provides?.includes("identity"));
+        const identityBlocker = identityIssue
+            ? `缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；衣装图不能替代身份图${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.map(binding => binding.id).join("、")}` : ""}`
+            : undefined;
+        // An opt-in batch may append one real identity, never replace explicit
+        // selections or introduce a second, competing outfit from a coupled image.
+        const uniqueIdentity = identityOptions.length === 1 ? identityOptions[0] : undefined;
+        const identitySuggestion = identityBlocker && !missing.length && !mismatched.length && uniqueIdentity?.id
+            && !(isClothingPictureBinding(uniqueIdentity) && selected.some(isClothingPictureBinding))
+            ? String(uniqueIdentity.id) : undefined;
+        return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])),
+            ...(identityBlocker ? { identityBlocker } : {}), ...(identitySuggestion ? { identitySuggestion } : {}), issues: [
+            ...(identityBlocker ? [identityBlocker] : []),
             ...missing.map(id => "图片绑定 " + id + " 不属于 Subject " + String(subject.id || "")),
             ...mismatched.map(binding => "图片绑定 " + String(binding.id) + " 的适用状态与本镜状态要求冲突"),
         ] };
@@ -886,6 +895,12 @@ const canvasClipEditTargetSchema = z.object({ projectId: id, nodeId: id, segment
 const segmentLookBaselineSchema = z.union([z.object({ shots: z.record(id) }).strict(), z.object({ sourceHash: id }).strict()]);
 export type SegmentLookBaseline = z.infer<typeof segmentLookBaselineSchema>;
 
+const identityPictureSuggestionSchema = z.object({
+    segmentId: id, shotId: id, subjectId: id, pictureBindingId: id,
+    expectedPictureBindingIds: z.array(id).min(1).describe("原样使用 readiness 返回的本镜已选绑定顺序，防止覆盖后续选图"),
+}).strict();
+export type IdentityPictureSuggestion = z.infer<typeof identityPictureSuggestionSchema>;
+
 export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
@@ -897,6 +912,9 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("upsert_director_subject"), subject: subjectEntrySchema }).strict(),
     z.object({ type: z.literal("rebind_director_subject"), subjectId: id, sourceProjectId: id, sourceNodeId: id }).strict(),
     z.object({ type: z.literal("repair_director_subject_bindings") }).strict(),
+    z.object({ type: z.literal("apply_director_identity_picture_suggestions"),
+        suggestions: z.array(identityPictureSuggestionSchema).min(1),
+    }).strict().describe("仅应用 draft readiness 返回且当前仍唯一适用的同主体身份图片建议；保留已选图及其顺序，任一项失效或未归档整批拒写"),
     z.object({ type: z.literal("delete_director_subject"), id, referenceAction: z.enum(["clear", "replace"]).optional(), replacementSubjectId: id.optional() }).strict(),
     z.object({ type: z.literal("create_manual_director_asset"), assetPlan: z.object({ id, kind: z.enum(["character", "scene", "prop"]), asset_name: z.string().min(1), entity_id: id.optional(), version: id, description: z.string(), purpose: z.string(), depends_on: z.array(id), status: z.literal("planned"), canvas_scope: z.enum(["episode", "shared"]).optional(), sharedSource: sharedAssetSourceSchema.optional() }).strict(), assetCard: z.object({ id, asset_id: id, asset_kind: z.enum(["character", "scene", "prop"]), asset_version: id, prompt: z.string(), references: z.array(z.unknown()) }).passthrough(), registryKind: z.enum(["character", "scene"]).optional(), registryEntity: z.record(z.unknown()).optional(), subject: subjectEntrySchema.optional() }).strict(),
     z.object({ type: z.literal("delete_director_asset"), id, confirmed: z.literal(true), removeEntity: z.boolean().optional().describe("删除素材的同时清掉它登记的角色/场景实体与主体；仅当实体无人引用时允许，默认 false 保留实体") }).strict(),

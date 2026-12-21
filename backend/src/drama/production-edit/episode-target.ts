@@ -44,7 +44,7 @@ function* shotAddresses(op: ProductionOperation): Generator<Address> {
     if (obj.shot) yield ["shot.id", obj.shot.id];
     yield* structuredShots(obj);
     if (obj.segment) yield* segmentShots(obj.segment, "segment.");
-    for (const field of ["shotLooks", "keyframeBindings"]) {
+    for (const field of ["shotLooks", "keyframeBindings", "suggestions"]) {
         for (const [i, item] of rows(obj[field]).entries()) yield [`${field}.${i}.shotId`, item?.shotId];
     }
     if (op.type === "set_director_production") {

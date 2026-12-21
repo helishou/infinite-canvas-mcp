@@ -15,6 +15,9 @@ const sceneStoryboard = { sceneId: "SC1", shots: [{ id: "SH1", source_scene_id: 
 const examples: Record<z.infer<typeof activeProductionOperationSchema>["type"], object> = {
     initialize_director_from_demand: {},
     repair_director_subject_bindings: {},
+    apply_director_identity_picture_suggestions: { suggestions: [
+        { segmentId: "CLIP1", shotId: "SHOT1", subjectId: "SUBJECT1", pictureBindingId: "IDENTITY", expectedPictureBindingIds: ["COSTUME"] },
+    ] },
     merge_director_scenes: { sceneIds: ["SCENE1", "SCENE2"], targetSceneId: "SCENE1" },
     reorder_director_scenes: { ids: ["SCENE2", "SCENE1"] },
     patch_shot_inputs: { patch: { SHOT1: { keyframePolicy: "none" } } },

@@ -64,37 +64,18 @@ const storyboardWrite = z.object({
 type StoryboardWriteInput = z.infer<typeof storyboardWrite>;
 /** 与制作台改编共用同一装箱/诊断路径；调用方只给 beats，不接触 Clip 分区与整条替换规则。 */
 function planStoryboardWrite(input: StoryboardWriteInput) {
-    const plan = (clipSeconds: number | undefined, withClipIds: boolean) => planStoryboardWriteOps({
+    return planStoryboardWriteOps({
         chapterId: input.chapterId,
         scene: input.scene as Parameters<typeof planStoryboardWriteOps>[0]["scene"],
         fps: input.fps,
-        clipSeconds,
+        clipSeconds: input.clipSeconds,
         pacing: input.pacing,
         dialogueMode: input.dialogueMode,
         sceneId: input.scene.sourceSceneId,
         opType: input.mode === "rebuild" ? "rebuild_director_scene_storyboard" : "replace_director_scene_storyboard",
-        clipIds: withClipIds ? input.clipIds : undefined,
+        clipIds: input.clipIds,
+        fitClipCount: input.clipCount ?? input.clipIds?.length,
     });
-    // 已有场次的分段数必须等于原 Clip 集合（后端 SCENE_STORYBOARD_SEGMENTS）。
-    // 不把「27 镜正好 9 段」这类算术留给调用方：先不带 clipIds 探分段数，反解 clipSeconds 后再带 clipIds 校验。
-    const target = input.clipCount ?? input.clipIds?.length;
-    let clipSeconds = input.clipSeconds;
-    if (target && target > 0) {
-        const probe = plan(clipSeconds, false);
-        if (probe.preview.segments !== target) {
-            let bestDiff = Math.abs(probe.preview.segments - target);
-            let bestSeconds = clipSeconds;
-            for (let cs = 4; cs <= 15; cs += 0.05) {
-                const candidate = Number(cs.toFixed(2));
-                const segments = plan(candidate, false).preview.segments;
-                const diff = Math.abs(segments - target);
-                if (diff === 0) { bestSeconds = candidate; bestDiff = 0; break; }
-                if (diff < bestDiff) { bestDiff = diff; bestSeconds = candidate; }
-            }
-            clipSeconds = bestSeconds;
-        }
-    }
-    return plan(clipSeconds, Boolean(input.clipIds));
 }
 const productionLinePatchLineSchema = z.object({
     shotId: z.string().min(1),
@@ -166,7 +147,7 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_get_artifact_index: "分页读取轻量产物目录，不含提示词和引用；默认每页 20 条，最多 50 条。",
     production_get_artifact: "按 targetId 分块读取正式编译提示词及引用绑定；Picture 编号对应本产物引用列表。Clip 应用时若画布参考顺序不同，Backend 按绑定身份同步重编号。使用 cursor 读完并核对 sha256。",
     production_get_workbench: "读取单个 Subject、Shot 或 Clip 工作台。优先按用户当前页面编号定位：clip_workbench + clipNumber；shot_workbench + clipNumber + shotInClip，或 shotNumber（全片镜号）。编号从 1 开始，严禁从稳定 ID 后缀或 H3 节点 index 猜编号。已解析目标后沿用返回的稳定 ID。targetId、targetName（页面显示名称）与编号参数三选一；名称命中多个目标时会要求改用稳定 ID。默认返回 32 KiB 内容块及完整性摘要；用 cursor 续读到 nextCursor=null。核对单镜姿势时用 shot_workbench；Shot/Clip 默认只返回正文核心（Shot/Segment）。需要连续性和解析上下文时传 includeContext=true，需要画布 Prompt、导演基线、参考与运行状态时传 includeRuntime=true。两者都传 true 可读取完整工作台。audio_bindings 是导演源稿正式音频绑定，audioRuntime 是 H3 画布设置的只读映射；映射依来源节点和 storageKey 确认，H3 referenceBindingId 与 authoredBindingId 不可互换。Subject 草稿返回 entityNodeSource 时，用真实 projectId/nodeId 定位实体节点。检查状态优先用 production_get_artifact_index。",
-    production_get_readiness: "默认读取制作就绪摘要、目标总数和状态计数；有阻塞时 firstBlockedTarget 优先给出受阻 Segment 的准确目标 ID 与首要缺项。缺正式 H3 落点时先按提示 production_prepare_targets，回读绑定后再写正文；source 与 snapshot 同义（二选一，省略为 draft）。view='targets' 分页读取目标级 blocker/warning，默认每页 20 条、最多 50 条，用 cursor 续读。",
+    production_get_readiness: "默认读取制作就绪摘要、目标总数和状态计数；有阻塞时 firstBlockedTarget 优先给出受阻 Segment 的准确目标 ID 与首要缺项。缺正式 H3 落点时先按提示 production_prepare_targets，回读绑定后再写正文；source 与 snapshot 同义（二选一，省略为 draft）。view='targets' 分页读取目标级 blocker/warning，默认每页 20 条、最多 50 条，用 cursor 续读。draft 的身份图阻塞若有唯一适用建议，目标会返回 identityPictureSuggestions；选需修复条目原样传给 production_edit 的 apply_director_identity_picture_suggestions，一次原子补齐。",
     production_start_run: "按 kind/id 启动已有授权的制作运行；inputBasis 默认 canvas，冻结当前有效画布输入，显式 published 核验指定发布稿。Backend 在提交边界执行一次权威预检并返回 ready/blocked 目标，输入未变化时不要先重复调用 production_preflight。默认返回紧凑批次回执；完整冻结快照用 production_get_batch({ view: \"full\" }) 按需读取。保留 runId/idempotencyKey 与版本边界；保存、审核和发布不授权生成。",
     production_get_batch: "按 kind/id/runId 读取固定生产范围、状态与任务 ID。默认返回紧凑摘要；传 view: \"full\" 读取完整执行快照、逐目标诊断与运行参数。",
     production_pause_run: "先用 production_get_batch 按原 kind/id/runId 核对批次；已结束的批次不能暂停。在途任务会完成后停在边界，不取消已提交任务。",
