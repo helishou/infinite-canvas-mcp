@@ -17,6 +17,7 @@ import {
     confirmationOf, effectiveH3Runtime, extractParams, h3MotionContextEdge, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
     type H3DispatchOutcome, type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
+import { archiveFrozenClipTiming } from "../drama/history-clip-inputs.js";
 import type { CanvasOperation } from "./project-ops.js";
 
 export type H3SelectedOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable";
@@ -690,8 +691,22 @@ export class H3RunPlanner {
             if (digest) referenceDigests[key] = digest;
         }
         Object.assign(referenceDigests, recordOf((before as any).canvasReferenceDigests));
+        const draftRequirements = this.stores.projects.getH3DraftRequirements?.(input.projectId, project);
+        const frozenPlans = plans.map(plan => {
+            const meta = recordOf(nodes.find(node => node.id === plan.nodeId)?.metadata);
+            const clip = (Array.isArray(meta.segments) ? meta.segments.map(recordOf) : []).find(row => row.id === plan.segmentId);
+            const projection = recordOf(clip?.productionClipProjection);
+            const entry = draftRequirements?.clips.find(row => row.nodeId === plan.nodeId && row.segmentId === plan.segmentId);
+            const shotSnapshot = entry?.shotSnapshot;
+            if (!clip || !shotSnapshot || !entry.sourceHash || projection.sourceHash !== entry.sourceHash
+                || projection.targetId !== shotSnapshot.targetId || meta.productionOwnerId !== draftRequirements?.ownerId) return plan;
+            const cuts = archiveFrozenClipTiming(shotSnapshot.targetId, clip, { fps_num: shotSnapshot.fpsNum, fps_den: shotSnapshot.fpsDen });
+            if (!cuts || cuts.shots.length !== shotSnapshot.shots.length || !cuts.shots.every((shot, i) =>
+                shot.id === shotSnapshot.shots[i].id && shot.frames === shotSnapshot.shots[i].frames)) return plan;
+            return { ...plan, shotSnapshot };
+        });
         return structuredClone({
-            version: 1, plans,
+            version: 1, plans: frozenPlans,
             referenceDigests,
             project: {
                 nodes: nodes.filter((node) => selectedNodeIds.has(String(node.id)) || sourceNodeIds.has(String(node.id))),

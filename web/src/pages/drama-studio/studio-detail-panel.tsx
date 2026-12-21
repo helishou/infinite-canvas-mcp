@@ -2618,7 +2618,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     /** 未附图 chip 点击：带资产身份跳到资产库并聚焦该资产（影策 segment-parts.tsx:143-150 的 onOpenCast 同语义）。 */
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
-    onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;
+    onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<string | void>;
     onListSegmentVideoModels?: () => Promise<StudioClipVideoModels>;
     onSetSegmentVideoModels?: (segmentIds: string[], model: string | null) => Promise<StudioClipVideoModelReceipt>;
     onChanged?: () => void;
@@ -3180,11 +3180,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const handleSetCurrentVersion = async (version: StudioSegmentVersion) => {
         if (!editingSegmentId || !onSetSegmentCurrentVideo) return void message.warning("版本写回入口尚未就绪");
+        if (promptDirty || savingPrompt || settingVersionId) return void message.warning("请先保存当前提示词，再切换版本");
         setSettingVersionId(version.id);
         try {
-            await onSetSegmentCurrentVideo(editingSegmentId, version);
-            message.success(version.version ? `已将 V${version.version} 设为本段当前视频` : "已将该版本设为本段当前视频");
+            const warning = await onSetSegmentCurrentVideo(editingSegmentId, version);
+            if (warning) message.warning(warning);
+            else message.success(version.version ? `已设为当前：V${version.version}` : "已设为当前版本");
             setVersionReload((n) => n + 1);
+            if (ep.canvasId) void panelCanvas.refetch();
             onChanged?.();
         } catch (error) {
             message.error(`设为当前失败：${(error as Error).message}`);
@@ -5340,16 +5343,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
-                                                        {v.storageKey && !v.current && (v.canvasKept || v.version !== null) ? (
+                                                        {v.storageKey && (v.canvasKept ? !v.current : v.version !== null) ? (
                                                             <Popconfirm
                                                                 title={`把 V${v.version ?? "?"} 设为本段当前视频？`}
-                                                                description="只改本段当前版本，成片会标记为需重新合成。不会重新生成，也不删除其它版本。"
+                                                                description={v.canvasKept ? "此版本只留存了视频，提示词和分镜保持不变。" : "恢复此版本保存的提示词和分镜。旧记录可能不完整，不会重新生成或删除其他版本。"}
                                                                 okText="设为当前"
                                                                 cancelText="取消"
                                                                 onConfirm={() => void handleSetCurrentVersion(v)}
                                                             >
-                                                                <button type="button" disabled={settingVersionId === v.id} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
-                                                                    {settingVersionId === v.id ? "设置中…" : "设为当前"}
+                                                                <button type="button" disabled={Boolean(settingVersionId) || savingPrompt || promptDirty} title={promptDirty ? "请先保存提示词" : "切换视频并恢复该版本保存的提示词和分镜"} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
+                                                                    {settingVersionId === v.id ? "设置中…" : v.current ? "恢复该版编辑" : "设为当前"}
                                                                 </button>
                                                             </Popconfirm>
                                                         ) : null}
@@ -6172,7 +6175,7 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite, baseline?: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
-    onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;
+    onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<string | void>;
     onListSegmentVideoModels?: () => Promise<StudioClipVideoModels>;
     onSetSegmentVideoModels?: (segmentIds: string[], model: string | null) => Promise<StudioClipVideoModelReceipt>;
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;

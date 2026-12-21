@@ -959,7 +959,13 @@ test("history selection restores the exact Clip without changing authored timing
 test("HTTP: selection, replay and publish follow the exact take even when several logs reuse the same bytes", async t => {
     const f = await historyFixture(t), key = "video:shared";
     const takes = ["a", "b", "c"].map(id => f.result("segment", "seg2", key, id));
-    f.db.updateGenerationLog(takes[0].generationLogId, { params: { submission: { authoredPrompt: "historical prompt" } } });
+    const authoredPrompts = ["a", "b", "c"].map(id => `integrated_multimodal_description:\n[Shot 1] Take ${id}.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A\n`);
+    takes.forEach((take, index) => f.db.updateGenerationLog(take.generationLogId, { params: { submission: {
+        authoredPrompt: authoredPrompts[index],
+        shotSnapshot: { version: 1, targetId: "seg2", fpsNum: 24, fpsDen: 1, shots: [{
+            id: "s2", frames: 120 + index * 24, content: { title: "Return", visual: `take ${index}`, camera: index ? "pan" : "static" },
+        }] },
+    } } }));
     const logs = takes.map(take => f.db.getGenerationLog(take.generationLogId)!);
     const before = f.episode.get("ep"), group = before.draft.clipGroups[1];
     const app = express(); app.use(express.json());
@@ -976,7 +982,6 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
     };
     const active = () => (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === group.nodeId)
         .metadata.segments.find((clip: any) => clip.id === group.segmentId);
-    const initialPrompt = active().prompt;
     const seen = new Set<string>();
     // All ordered pairs including repeated selections; original receipts must survive A -> B -> A.
     let frozenVersion = 0;
@@ -990,7 +995,13 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
         assert.equal(f.db.getCanvasProject(f.projectId)!.revision, revision);
         assert.equal((await request("/production/clip-videos/current")).clipVideos[0].generationLogId, log.id);
         assert.equal((await request(`/segments/${group.segmentId}/reprocess-video`)).generationLogId, log.id);
-        assert.equal(active().prompt, initialPrompt);
+        assert.equal(active().prompt, authoredPrompts[index]);
+        assert.equal(active().duration, 5 + index);
+        assert.equal(active().storyboardShots.find((shot: any) => shot.id === "s2").duration, 5 + index);
+        const restoredShot = (f.episode.get("ep").draft.director!.source.shots as any[]).find(shot => shot.id === "s2");
+        assert.equal(restoredShot.duration_frames, 120 + index * 24);
+        assert.equal(restoredShot.visual, `take ${index}`);
+        assert.equal(restoredShot.camera, index ? "pan" : "static");
         assert.equal(active().generationLogId, log.id);
         assert.equal(f.episode.get("ep").draft.clipGroups[1].selectedResult?.taskId, log.runtimeTaskId);
         seen.add(log.id);
@@ -1002,7 +1013,10 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
     assert.equal(selected.taskId, logs[1].runtimeTaskId);
     assert.equal((await request(`/production/clip-videos/${frozenVersion}`)).clipVideos[0].generationLogId, logs[0].id);
     assert.deepEqual(logs.map(log => f.db.getGenerationLog(log.id)), logs);
-    assert.deepEqual(f.episode.get("ep").draft.director!.source, before.draft.director!.source);
+    const source = f.episode.get("ep").draft.director!.source;
+    assert.deepEqual(source.ledger, before.draft.director!.source.ledger);
+    assert.deepEqual((source.shots as any[]).find(shot => shot.id === "s1"), (before.draft.director!.source.shots as any[]).find(shot => shot.id === "s1"));
+    assert.deepEqual(source.segments, before.draft.director!.source.segments);
 });
 
 test("canvas snapshot history selects into an unpublished draft and preserves published history", async t => {

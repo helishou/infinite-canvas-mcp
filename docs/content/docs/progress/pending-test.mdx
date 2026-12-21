@@ -4,6 +4,8 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+
+- Switch between two formal Clip takes with different prompts, camera directions and cut timings, then reload. Check that each selection restores the matching editable inputs without another generation; older records with incomplete snapshots must report what could not be recovered.
 - In a formal Clip, use the same archived still for a costume, scene and opening frame. Refresh shared assets, save the prompt, and compare the Studio preview with the submission preview: each use should keep its own Picture, and the face and costume should belong to the same Subject.
 
 - Remove a first frame cited only in the generated legend. Verify that remaining slots follow their bindings and that an explicit body citation still prevents removal.
