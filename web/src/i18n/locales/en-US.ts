@@ -1410,6 +1410,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         finalPlannedShots: "All {{count}} shots are listed. Click a shot with video to switch Clips and seek.",
         assetTargetUnavailable: "Could not identify this asset in the current episode. Choose a card from the library.",
         queueClip: "Locate Clip", queuePrompt: "View Clip prompt", queueEpisode: "View episode storyboard",
+        queueEvidence: "Reason", queueWaiting: "Waiting",
+        queueWait: { resource: "Waiting for capacity", upstream: "Waiting for upstream", input: "Action needed", verification: "Awaiting verification", restoring: "Restoring result", retry: "Waiting to retry", dispatch: "Awaiting dispatch", channel: "Waiting for provider", paused: "Paused" },
         queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",
         episodes: "Episodes", backToEpisode: "Back to episode", backToScript: "Back to script",
         versionEpisode: "Choose an episode to compare", versionLeft: "First version", versionRight: "Second version",

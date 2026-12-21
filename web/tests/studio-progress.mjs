@@ -168,6 +168,31 @@ try {
     await button("开始制作").click();
     await expectState("accepted");
     assert.deepEqual(writes, ["start", "start", "retry-job", "pause", "resume", "start"].map(action => "/drama/demo/pipeline/" + action));
+    jobs = [
+        { id: "observe", stage: "video", status: "running", waitKind: "verification", waitReason: "原回执暂不可查" },
+        { id: "restore", stage: "render", status: "running", waitKind: "restoring", waitReason: "正在补写原任务结果" },
+        { id: "up", stage: "render", status: "queued", waitKind: "upstream", waitReason: "等待上一段尾帧" },
+        { id: "cap", stage: "assets", status: "queued", waitKind: "resource", waitReason: "等待作品空位" },
+        { id: "input", stage: "video", status: "queued", waitKind: "input", waitReason: "请保存本段提示词", error: "先前尝试已结束" },
+        { id: "fail", stage: "video", status: "failed", error: "本次提交被拒绝" },
+    ];
+    await expectState("queued");
+    if (await queueToggle.getAttribute("aria-expanded") !== "true") await queueToggle.click();
+    const queueRow = id => page.locator('[data-studio-queue-row="pipeline:' + id + '"]');
+    for (const [id, label] of [["observe", "待核验"], ["restore", "恢复中"], ["up", "等上游"], ["cap", "等资源"], ["input", "需处理"]]) {
+        await queueRow(id).getByText(new RegExp(label)).waitFor();
+        assert.equal(await queueRow(id).locator(".animate-spin").count(), 0);
+    }
+    await page.getByRole("tab", { name: "失败", exact: true }).click();
+    await queueRow("fail").waitFor();
+    assert.equal(await queueRow("input").count(), 0, "a past error does not make a queued row failed");
+    await page.getByRole("tab", { name: "进行中", exact: true }).click();
+    await queueRow("observe").click();
+    const detail = page.getByRole("dialog").filter({ has: page.locator("[data-studio-queue-detail]") });
+    await detail.getByText("状态：待核验").waitFor();
+    jobs[0] = { ...jobs[0], status: "succeeded", waitKind: null, waitReason: null };
+    await detail.getByText("状态：已完成").waitFor();
+    assert.equal(await detail.locator("[data-studio-queue-wait-reason]").count(), 0);
     assert.deepEqual(errors, []);
     console.log("Studio progress checks passed: first read, draft, rejected, submitting, accepted + offline, empty, queued, active, pause/resume, plan, failed, stale read, mobile.");
 } finally {

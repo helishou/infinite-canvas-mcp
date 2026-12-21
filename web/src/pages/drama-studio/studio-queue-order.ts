@@ -1,3 +1,5 @@
+import { studioQueueWaitKind } from "./studio-queue-wait";
+
 /**
  * 制作台队列的展示顺序（对齐影策 queue-bar：运行中 → 排队 → 失败/待重试 → 完成历史）。
  *
@@ -9,6 +11,7 @@
 
 export type StudioQueueOrderJob = {
     status?: string;
+    waitKind?: string;
     error?: string;
     createdAt?: string;
     startedAt?: string;
@@ -18,6 +21,7 @@ export type StudioQueueOrderJob = {
 /** 状态桶：0 运行中、1 排队、2 失败/待重试、3 完成历史。 */
 export function studioQueueRank(job: StudioQueueOrderJob): number {
     const status = String(job.status || "").toLowerCase();
+    if (studioQueueWaitKind(job)) return 1;
     if (["running", "checking", "compiling", "applying"].includes(status)) return 0;
     if (["queued", "waiting", "pending", "blocked"].includes(status)) return 1;
     if (["failed", "error", "retry", "rejected", "paused", "paused_by_user"].includes(status) || Boolean(job.error)) return 2;

@@ -203,7 +203,21 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
                 // A cached failure or an older task must never replace a live retry identity.
                 if ((live?.status === "failed" || (row.jobId && row.status === "failed"))
                     && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
-                byRowId.set(id, row);
+                if (!live) { byRowId.set(id, row); continue; }
+                // Keep current lifecycle and blocker together; cached details may describe
+                // a previous poll/retry for the same Clip. A channel wait needs the exact receipt.
+                if (live.jobId !== row.jobId || live.status !== row.status || live.attempt !== row.attempt
+                    || (live.runtimeTaskId && live.runtimeTaskId !== row.runtimeTaskId)) continue;
+                const channelWait = row.waitKind === "channel" && !!live.runtimeTaskId
+                    && (!live.waitKind || live.waitKind === "dispatch");
+                byRowId.set(id, {
+                    ...row, ...live, label: row.label || live.label,
+                    runtimeTaskId: live.runtimeTaskId || row.runtimeTaskId,
+                    createdAt: live.createdAt || row.createdAt, startedAt: live.startedAt || row.startedAt,
+                    finishedAt: live.finishedAt || row.finishedAt, durationMs: live.durationMs ?? row.durationMs,
+                    waitKind: channelWait ? row.waitKind : live.waitKind,
+                    waitReason: channelWait ? row.waitReason : live.waitReason || (live.status === "canceled" ? row.waitReason : null),
+                });
             }
             const episodeId = typeof req.query.episodeId === "string" ? req.query.episodeId.trim() : "";
             const mergedSegmentJobs = [...byRowId.values()].filter(row => !episodeId || String(row.episodeId || "") === episodeId);

@@ -96,3 +96,13 @@ test("pill 同 tone 同色：busy 蓝、blocked/stale 黄", () => {
     assert.match(segmentPillToneClass("blocked"), /amber/);
     assert.equal(segmentPillToneClass("blocked"), segmentPillToneClass("stale"));
 });
+
+test("H3 首采等待人工选择不算生成，渠道等待按本子任务自己的回执展示", () => {
+    const idx = buildClipTaskIndex([
+        { id: "choose", kind: "canvas-h3-run", status: "awaiting_confirmation" },
+        { id: "slot", kind: "canvas-video", status: "running", segmentId: "b", params: { waitReason: "等待视频渠道并发空位" } },
+    ]);
+    const rows = supplementalCanvasQueue(idx, []);
+    assert.deepEqual(rows.map(item => [item.taskId, item.status, item.waitKind]), [["slot", "queued", "channel"], ["choose", "queued", "input"]]);
+    assert.equal(rows[0].waitReason, "等待视频渠道并发空位");
+});
