@@ -5204,21 +5204,24 @@ export class EpisodeProductionService {
     }
 
     /** Only the exact take's frozen physical Clip is a valid fallback for historical cuts/prompt. */
-    private selectedTakeFrozenClip(taskId: string, canvasId: string, episodeId: string, nodeId: string, segmentId: string, targetId: string, sourceHash: unknown) {
-        const parent = this.db.getTask(taskId);
-        if (parent?.kind !== "canvas-h3-run" || parent.projectId !== canvasId) return undefined;
+    private selectedTakeFrozenClip(parent: NonNullable<ReturnType<BackendDatabase["getTask"]>>, canvasId: string, episodeId: string, nodeId: string, segmentId: string, targetId: string) {
+        if (parent.kind !== "canvas-h3-run" || parent.projectId !== canvasId) return undefined;
         const run = record(record(parent.input).runPlan);
         const nodes = record(run.project).nodes;
-        const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
-        if (run.version !== 1 || !Array.isArray(nodes) || !plans.some(plan => plan.nodeId === nodeId && plan.segmentId === segmentId
-            && (!plan.numbering || record(plan.numbering).segmentId === targetId))) return undefined;
+        const plans = clipRows(run.plans).filter(plan => plan.nodeId === nodeId && plan.segmentId === segmentId);
+        // Formal numbering is optional even in planner v1. The frozen projection, not
+        // the display number, identifies this exact owner and physical/formal Clip pair.
+        if (run.version !== 1 || !Array.isArray(nodes) || plans.length !== 1
+            || (plans[0].numbering != null && record(plans[0].numbering).segmentId !== targetId)
+            || (plans[0].shotSnapshot != null && record(plans[0].shotSnapshot).targetId !== targetId)) return undefined;
         const matches = nodes.map(record).filter(node => node.id === nodeId);
         if (matches.length !== 1) return undefined;
         const meta = record(matches[0].metadata);
-        const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(clip => clip.id === segmentId) : [];
+        const clips = clipRows(meta.segments).filter(clip => clip.id === segmentId);
         if (meta.productionOwnerKind !== this.ownerKind || meta.productionOwnerId !== episodeId || clips.length !== 1) return undefined;
         const projection = record(clips[0].productionClipProjection);
-        if (projection.targetId === targetId && typeof sourceHash === "string" && sourceHash && projection.sourceHash === sourceHash) return clips[0];
+        if (projection.targetId === targetId && typeof projection.sourceHash === "string" && projection.sourceHash)
+            return { clip: clips[0], sourceHash: projection.sourceHash, shots: plans[0].shotSnapshot };
         return undefined;
     }
 
@@ -5236,13 +5239,37 @@ export class EpisodeProductionService {
         if (Number(project!.revision) !== op.canvasRevision) throw new Error("画布已变化，请刷新历史后重新选择");
         const task = log.runtimeTaskId && this.db.getTask(log.runtimeTaskId);
         if (!task || task.status !== "succeeded" || task.projectId !== canvasId || task.nodeId !== op.nodeId || task.segmentId !== log.segmentId) throw new Error("历史结果缺少可核验的成功任务");
-        const taskId = String(task.parentTaskId || record(task.params).parentTaskId || task.id);
+        const suppliedParent = task.parentTaskId || record(task.params).parentTaskId;
+        const legacyParent = op.targetKind === "segment" ? record(task.input).parentTaskId : undefined;
+        if (legacyParent != null && (typeof legacyParent !== "string" || (suppliedParent && legacyParent !== suppliedParent)))
+            throw new Error("历史任务父级记录不一致，不能核验版本归属");
+        const taskId = String(suppliedParent || legacyParent || task.id);
+        const parent = op.targetKind === "segment" && taskId !== task.id ? this.db.getTask(taskId) : null;
+        const frozenTake = parent && log.segmentId ? this.selectedTakeFrozenClip(parent, canvasId!, episodeId, op.nodeId, log.segmentId, op.targetId) : undefined;
+        const hasChildReceipt = () => parent && ((parent.status === "cancelled" && parent.result?.currentChildTaskId === task.id)
+            || this.db.listTaskEvents(parent.id).some(({ type, payload }) => type === "clip_completed"
+                && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
+                && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey));
+        if (!suppliedParent && legacyParent && !(frozenTake && hasChildReceipt()))
+            throw new Error("历史任务不属于当前正式制作对象：旧版父任务指针缺少对应完成回执");
+        const childBinding = record(record(task.params).canvasBinding);
+        const saved = record(record(log.params).submission);
+        const frozenTargets = [record(saved.shotSnapshot).targetId, record(saved.numbering).segmentId].filter(id => id != null);
+        if (op.targetKind === "segment") {
+            const scope = { projectId: canvasId, nodeId: op.nodeId, segmentId: log.segmentId, generationLogId: log.id };
+            if (Object.entries(scope).some(([key, expected]) => childBinding[key] != null && childBinding[key] !== expected)
+                || frozenTargets.some(id => id !== op.targetId))
+                throw new Error("历史任务不属于这个正式 Clip：子任务或快照指向了其他版本");
+        }
         // An explicit human history selection targets the current draft. Publication
         // and old task snapshot formats are not prerequisites for this edit.
         const director = draft.director;
         if (!director) throw new Error("当前制作记录缺少导演数据，无法核对历史结果归属");
-        let binding = this.db.db.prepare("SELECT * FROM production_task_bindings WHERE task_id=? AND owner_kind=? AND owner_id=?")
-            .get(taskId, this.ownerKind, episodeId) as Record<string, any> | undefined;
+        let binding = this.db.db.prepare("SELECT * FROM production_task_bindings WHERE task_id=?")
+            .get(taskId) as Record<string, any> | undefined;
+        // An explicitly foreign binding is not a missing binding. Do not try legacy fallbacks.
+        if (binding && (binding.owner_kind !== this.ownerKind || binding.owner_id !== episodeId))
+            throw new Error("历史任务不属于当前正式制作对象");
         if (!binding) {
             // Production batches persist their exact task/target mapping in submitted_json,
             // independently of native node controls' production_task_bindings.
@@ -5274,30 +5301,10 @@ export class EpisodeProductionService {
         }
         // A sealed Clip receipt remains valid after the parent moves on to another Clip.
         // For cancelled legacy runs without a receipt, keep the exact child-pointer check.
-        if (!binding && op.targetKind === "segment" && log.segmentId && task.parentTaskId === taskId) {
-            const parent = this.db.getTask(taskId);
-            if (parent?.kind === "canvas-h3-run" && parent.projectId === canvasId
-                && ((parent.status === "cancelled" && parent.result?.currentChildTaskId === task.id)
-                    || this.db.listTaskEvents(parent.id).some(({ type, payload }) => type === "clip_completed"
-                        && payload.nodeId === op.nodeId && payload.segmentId === log.segmentId
-                        && payload.childTaskId === task.id && record(payload.output).storageKey === op.storageKey))) {
-                const run = record(record(parent.input).runPlan);
-                const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
-                const nodes = record(run.project).nodes;
-                const matches = Array.isArray(nodes) ? nodes.map(record).filter(item => item.id === op.nodeId) : [];
-                const meta = record(matches[0]?.metadata);
-                const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(item => item.id === log.segmentId) : [];
-                const projection = record(clips[0]?.productionClipProjection);
-                if (run.version === 1 && matches.length === 1 && clips.length === 1
-                    && meta.productionOwnerKind === this.ownerKind && meta.productionOwnerId === episodeId
-                    && projection.targetId === op.targetId && typeof projection.sourceHash === "string" && projection.sourceHash
-                    && plans.some(plan => plan.nodeId === op.nodeId && plan.segmentId === log.segmentId
-                        && record(plan.numbering).segmentId === op.targetId)) {
-                    binding = { version: 0, source_hash: projection.sourceHash, project_id: canvasId, node_id: op.nodeId,
-                        target_kind: "segment", target_id: op.targetId, status: "bound",
-                        targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]) };
-                }
-            }
+        if (!binding && frozenTake && hasChildReceipt()) {
+            binding = { version: 0, source_hash: frozenTake.sourceHash, project_id: canvasId, node_id: op.nodeId,
+                target_kind: "segment", target_id: op.targetId, status: "bound",
+                targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]) };
         }
         // A successful log produced by the exact physical Clip is also a durable
         // ownership record. Older runs can lack a production binding altogether;
@@ -5307,12 +5314,8 @@ export class EpisodeProductionService {
             const group = draft.clipGroups.find(group => group.id === op.targetId);
             const meta = record(node.metadata);
             const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(clip => clip.id === log.segmentId) : [];
-            const saved = record(record(log.params).submission);
-            const frozenTargets = [record(saved.shotSnapshot).targetId, record(saved.numbering).segmentId]
-                .filter(target => target != null);
-            const taskBinding = record(record(task.params).canvasBinding);
-            const exactTaskBinding = taskBinding.projectId === canvasId && taskBinding.nodeId === op.nodeId
-                && taskBinding.segmentId === log.segmentId && taskBinding.generationLogId === log.id;
+            const exactTaskBinding = childBinding.projectId === canvasId && childBinding.nodeId === op.nodeId
+                && childBinding.segmentId === log.segmentId && childBinding.generationLogId === log.id;
             const targets = binding ? clipRows(JSON.parse(String(binding.targets_json || "[]"))) : [];
             const consistentBinding = !binding || (binding.project_id === canvasId && binding.node_id === op.nodeId
                 && binding.target_kind === "segment"
@@ -5320,7 +5323,6 @@ export class EpisodeProductionService {
             if (consistentBinding && group?.nodeId === op.nodeId && group.segmentId && group.segmentId === log.segmentId
                 && clips.length === 1 && meta.productionOwnerKind === this.ownerKind && meta.productionOwnerId === episodeId
                 && record(clips[0].productionClipProjection).targetId === op.targetId
-                && frozenTargets.every(target => target === op.targetId)
                 && (binding || (task.kind === "canvas-video" && exactTaskBinding && frozenTargets.length > 0))) {
                 binding = { version: 0, source_hash: String(saved.shotSnapshotSourceHash || saved.sourceHash || ""),
                     ...binding, project_id: canvasId, node_id: op.nodeId, target_kind: "segment", target_id: op.targetId,
@@ -5351,14 +5353,14 @@ export class EpisodeProductionService {
             const active = selectedH3Take(clip);
             const alreadyActive = clip.status === "success" && clip.resultStorageKey === op.storageKey
                 && active?.generationLogId === log.id && active.taskId === task.id;
-            const submission = record(record(log.params).submission);
-            const frozen = this.selectedTakeFrozenClip(taskId, canvasId!, episodeId, op.nodeId, group.segmentId!, op.targetId, binding.source_hash);
+            const submission = saved;
+            const frozen = frozenTake && frozenTake.sourceHash === binding.source_hash ? frozenTake : undefined;
             const archivedPrompt = typeof submission.authoredPrompt === "string" && submission.authoredPrompt.trim()
-                ? submission.authoredPrompt : frozen?.prompt;
+                ? submission.authoredPrompt : frozen?.clip.prompt;
             const patch: Record<string, unknown> = {};
             let restoredShots = false;
             if (typeof archivedPrompt === "string" && archivedPrompt.trim()) {
-                let shots: unknown = submission.shotSnapshot;
+                let shots: unknown = submission.shotSnapshot ?? frozen?.shots;
                 // Older logs did not store Shot rows. Only use a publication if the
                 // actual submitted source hash matches, never the latest publication.
                 const logSourceHash = submission.sourceHash;
@@ -5369,7 +5371,7 @@ export class EpisodeProductionService {
                     if (archivedDirector && archivedDirector.sourceHash === logSourceHash)
                         shots = archiveClipShots(record(archivedDirector.source), group);
                 }
-                if (!shots && frozen) shots = archiveFrozenClipTiming(op.targetId, frozen, director.source);
+                if (!shots && frozen) shots = archiveFrozenClipTiming(op.targetId, frozen.clip, director.source);
                 const restored = restoreArchivedClipShots(director.source, group, shots);
                 if (restored) {
                     restoredShots = restored.full;

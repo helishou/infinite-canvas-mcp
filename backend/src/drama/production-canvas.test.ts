@@ -1219,6 +1219,66 @@ test("history selection restores exact dispatcher takes without a production bin
     assert.equal(f.db.db.prepare("SELECT status FROM production_task_bindings WHERE task_id='lagging-native'").get()?.status, "submitted");
 });
 
+test("Studio HTTP restores the exact legacy unnumbered H3 take and rejects conflicting provenance", async t => {
+    const f = await historyFixture(t), op = f.result("segment", "seg2", "video:legacy-18");
+    const childId = "history:seg2", segmentId = f.db.getTask(childId)!.segmentId!;
+    f.db.db.prepare("DELETE FROM production_task_bindings WHERE task_id=?").run(childId);
+    const server = express(); server.use(express.json()); registerDramaProductionRoutes(server, f.episode);
+    const listener = server.listen(0, "127.0.0.1"); await once(listener, "listening");
+    t.after(() => { listener.closeAllConnections(); listener.close(); });
+    const url = `http://127.0.0.1:${(listener.address() as { port: number }).port}/drama/episodes/ep/production/ops`;
+    const current = () => f.episode.get("ep");
+    const active = () => (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(n => n.id === op.nodeId).metadata.segments.find((c: any) => c.id === segmentId);
+    const binding = { projectId: f.projectId, nodeId: op.nodeId, segmentId, generationLogId: op.generationLogId };
+    const snapshot = { version: 1, targetId: op.targetId, fpsNum: 24, fpsDen: 1, shots: [{ id: "s2", frames: 144,
+        content: { title: "Archived title", visual: "V18 frozen shot", camera: "pan" } }] };
+    const variants = ["foreign-episode", "foreign-project", "other-clip", "wrong-number", "duplicate-plan", "foreign-native-binding",
+        "missing-receipt", "foreign-log", "wrong-child", "wrong-key", "legacy-v18", "legacy-input-owner", "partial-child-binding", "no-shot-text"];
+    for (const variant of variants) {
+        const before = current(), canvasBefore = f.db.getCanvasProject(f.projectId)!;
+        const parentId = "h3-" + variant;
+        const inputOnly = variant === "legacy-input-owner";
+        const child = f.db.getTask(childId)!;
+        const dispatchBinding = variant === "foreign-log" ? { ...binding, generationLogId: "other" }
+            : variant === "partial-child-binding" ? { generationLogId: op.generationLogId } : binding;
+        f.db.db.prepare("UPDATE tasks SET kind='canvas-video',input_json=?,params_json=? WHERE id=?").run(
+            JSON.stringify({ ...child.input, parentTaskId: inputOnly ? parentId : undefined }),
+            JSON.stringify(inputOnly ? {} : { parentTaskId: parentId, canvasBinding: dispatchBinding }), childId);
+        const clip = { id: segmentId, prompt: "Archived " + variant, sourceShotId: "s2", duration: 6, storyboardShots: [{ id: "s2", duration: 6 }],
+            productionClipProjection: { targetId: variant === "other-clip" ? "seg1" : op.targetId, sourceHash: "historical-source" } };
+        const plan = { nodeId: op.nodeId, segmentId, numbering: variant === "wrong-number" ? { segmentId: "seg1" } : null,
+            shotSnapshot: variant === "no-shot-text" ? undefined : snapshot };
+        f.db.createTask(parentId, "canvas-h3-run", { projectId: variant === "foreign-project" ? "foreign" : f.projectId,
+            runPlan: { version: 1, plans: variant === "duplicate-plan" ? [plan, plan] : [plan],
+                project: { nodes: [{ id: op.nodeId, metadata: { productionOwnerKind: "episode",
+                    productionOwnerId: variant === "foreign-episode" ? "other" : "ep", segments: [clip] } }] } } }, {});
+        f.db.updateTask(parentId, { status: "succeeded" });
+        if (variant !== "missing-receipt") f.db.addTaskEvent(parentId, "clip_completed", {
+            nodeId: op.nodeId, segmentId, childTaskId: variant === "wrong-child" ? "other" : childId,
+            output: { storageKey: variant === "wrong-key" ? "video:other" : op.storageKey },
+        });
+        if (variant === "foreign-native-binding") f.db.db.prepare("INSERT INTO production_task_bindings(task_id,owner_kind,owner_id,version,source_hash,target_kind,target_id,project_id,node_id,targets_json,status) VALUES (?,'episode','different',1,'h','segment',?,?,?,'[]','bound')").run(parentId,op.targetId,f.projectId,op.nodeId);
+        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision: before.revision, operationId: crypto.randomUUID(), ops: [{ ...op, canvasRevision: canvasBefore.revision }] }) });
+        const body = await response.json();
+        if (!["legacy-v18", "legacy-input-owner", "partial-child-binding", "no-shot-text"].includes(variant)) {
+            assert.equal(response.status, 400, variant);
+            assert.deepEqual(current(), before, variant);
+            assert.deepEqual(f.db.getCanvasProject(f.projectId), canvasBefore, variant);
+            continue;
+        }
+        assert.equal(response.status, 200, variant + ": " + JSON.stringify(body).slice(0, 1000));
+        assert.equal(active().prompt, clip.prompt); assert.equal(active().resultStorageKey, op.storageKey);
+        const shot = (current().draft.director!.source.shots as any[]).find(s => s.id === "s2");
+        assert.equal(shot.duration_frames, 144);
+        assert.equal(shot.camera, "pan"); assert.equal(shot.visual, "V18 frozen shot");
+        const restored = current().draft.clipGroups.find(g => g.id === op.targetId)?.selectedResult;
+        assert.equal(restored?.generationLogId, op.generationLogId); assert.equal(restored?.taskId, parentId);
+        const incomplete = body.production.writeDiagnostics?.some((warning: any) => warning.code === "HISTORY_INPUT_SNAPSHOT_INCOMPLETE") === true;
+        assert.equal(incomplete, variant === "no-shot-text");
+    }
+});
+
 test("batch history resolves a shared parent by exact Clip and rolls back a mixed-operation failure", async t => {
     const f = await batchHistoryFixture(t, "segment"), before = f.episode.get("ep"), canvasBefore = f.db.getCanvasProject(f.projectId);
     const entries = [{ ...f.entry, id: "segment:seg1", segmentId: before.draft.clipGroups[0].segmentId }, f.entry];
