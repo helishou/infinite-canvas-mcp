@@ -5,10 +5,13 @@
  * 架构）。这样无需把方法塞进 BackendDatabase 大类、也不用升 schema version——表由
  * DRAMA_PIPELINE_DDL 在 BackendDatabase 构造时补建。
  */
+import { statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
+import { VIDEO_RECEIPT_ARCHIVED } from "../canvas/video-submission-recovery.js";
+import { readVideoSubmission } from "./pipeline/video-submission.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
@@ -104,6 +107,8 @@ const accountOccupancySql = `(
         AND NOT EXISTS (SELECT 1 FROM tasks
             WHERE tasks.id = active_job.task_id AND tasks.status IN ${activeTaskStatuses}))
 )`;
+
+export const PIPELINE_LEASE_TTL_MS = 2 * 60_000;
 
 export class PipelineStore {
     private db: DatabaseSync;
@@ -580,6 +585,59 @@ export class PipelineStore {
             WHERE id=? AND status='running' AND ${snapshotWhere}
             AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)`)
             .run(taskId, taskId, new Date().toISOString(), job.id, ...snapshotValues(job), taskId).changes === 1;
+    }
+
+    /** Called under commitCurrentJob's SQLite write lock after the local reader returned null.
+     * The frozen standalone command must prove ownership; a remote 404, a mutable Clip index,
+     * an unbound pre-POST key, or a partial group cannot authorize retiring that attempt. */
+    settleAbsentStandaloneVideo(job: JobRow, taskId: string, expiredHold: boolean): boolean {
+        if (job.kind !== "segment_video" || job.status !== "running" || job.task_id !== taskId || !job.episode_id) return false;
+        const payload = this.jobPayload(job), frozen = readVideoSubmission(payload);
+        if (!frozen?.targetId || frozen.groupMembers || frozen.command.idempotencyKey !== taskId
+            || !Array.isArray(frozen.command.segmentIds) || frozen.command.segmentIds.length !== 1
+            || frozen.command.segmentIds[0] !== frozen.command.segmentId) return false;
+        const { projectId, nodeId, segmentId } = frozen.command;
+        if (!this.db.prepare("SELECT 1 FROM drama_episodes WHERE id=? AND drama_id=? AND canvas_id=?")
+            .get(job.episode_id, job.drama_id, projectId) || this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(taskId)) return false;
+        const tombstone = this.db.prepare("SELECT kind,terminal_status FROM task_history_tombstones WHERE task_id=?").get(taskId);
+        if ((tombstone && tombstone.kind !== "canvas-h3-run") || (!tombstone && !expiredHold)) return false;
+        // Existing children may carry a recoverable paid result or a running engine request.
+        // Keep their receipts attached; a missing parent must not assume it owns their output.
+        let terminalChild = false;
+        const children = this.db.prepare(`SELECT status,params_json,input_json FROM tasks WHERE
+            (project_id=? AND node_id=? AND segment_id=?) OR status IN ('queued','running','awaiting_confirmation')`)
+            .iterate(projectId, nodeId, segmentId);
+        for (const child of children) {
+            const params = parseStoredJson(child.params_json, null) as Record<string, unknown> | null;
+            const input = parseStoredJson(child.input_json, null) as Record<string, unknown> | null;
+            if (!params || !input) return false;
+            if (params.parentTaskId !== taskId && input.parentTaskId !== taskId) continue;
+            if (["queued","running","awaiting_confirmation"].includes(String(child.status))) return false;
+            terminalChild = true;
+        }
+        const take = this.db.prepare(`SELECT v.storage_key,v.duration_ms,m.file_path,m.file_size FROM clip_video_versions v
+            JOIN media_files m ON m.storage_key=v.storage_key AND m.mime_type LIKE 'video/%'
+            WHERE v.episode_id=? AND v.clip_id=? AND v.kind='video' AND v.source='take' AND v.status='ready' AND v.source_task_id=?
+            ORDER BY v.version DESC LIMIT 1`).get(job.episode_id, frozen.targetId, taskId);
+        let media;
+        try { media = typeof take?.file_path === "string" ? statSync(take.file_path, { throwIfNoEntry: false }) : undefined; }
+        catch { return false; } // Temporarily unreadable storage is not proof of a lost take.
+        const verified = media?.isFile() && media.size > 0 && media.size === take?.file_size;
+        if (terminalChild && !verified) return false; // A child's result alone may only be the first pass.
+        this.setJobRecovery(job.id, { videoSubmission: undefined, expectedWorkflowRevisions: undefined,
+            manualForceRegenerate: false, awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined });
+        if (verified && take) {
+            this.succeed(job.id, { recoveredFromTask: taskId, taskId, segmentId: frozen.targetId, nodeId,
+                storageKey: take.storage_key, durationMs: take.duration_ms, source: "recorded_take" });
+            this.log(job.drama_id, `本地父任务 ${taskId} 已不可查，核实本段原任务已登记的成片；未重提或更改当前选片`, "info", job.episode_id, job.id);
+        } else {
+            const log = latestClipVideoReceiptId(this.db, { projectId, nodeId, segmentId, taskId });
+            const detail = tombstone ? `本地历史已清理，记录状态为 ${tombstone.terminal_status}` : "经再次核对，本地任务仍不存在";
+            const error = `${VIDEO_RECEIPT_ARCHIVED}: 原任务 ${taskId} ${detail}；未核实本段成片，未重提，可重新生成${log ? `（原日志 ${log}）` : ""}`;
+            this.fail(job.id, error);
+            this.log(job.drama_id, error, "warn", job.episode_id, job.id);
+        }
+        return true;
     }
 
     /** A parked H3 parent is terminal locally but still fences its exact engine request. */

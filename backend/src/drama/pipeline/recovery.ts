@@ -1,6 +1,6 @@
 import { uncommittedSegmentPromptError } from "../../segment-prompt-events.js";
 import type { PromptInput } from "./prompt-input.js";
-import type { JobRow, PipelineStore } from "../pipeline-store.js";
+import { PIPELINE_LEASE_TTL_MS, type JobRow, type PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
 import { archivedParentFailure, archivedVideoFailure, runnerCorrection, readVideoSubmission, standaloneVideoOutput } from "./video-submission.js";
@@ -22,7 +22,7 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure">;
+        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "settleAbsentStandaloneVideo" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     // null means the exact ID is absent from the authoritative local ledger;
@@ -214,9 +214,16 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
         // Never turn a lost receipt into an automatic resubmit. Only a bound
         // task (not merely a pre-submit idempotency key) can release occupancy.
         if (observation.state === "missing" && observation.authoritative && !direct && job.task_id === taskId) {
-            if (payload.receiptMissingForTaskId === taskId) continue;
+            const held = payload.receiptMissingForTaskId === taskId;
+            const frozen = job.kind === "segment_video" && readVideoSubmission(payload);
+            // Give a previous scheduler its full existing lease window from the first durable absence.
+            // Repeated status reads cannot shorten it; an exact pruned ID cannot reappear.
+            const expired = held && Date.now() - Date.parse(job.updated_at) >= PIPELINE_LEASE_TTL_MS;
+            if (held && (!frozen || frozen.groupMembers || !expired)) continue;
             const committed = store.commitCurrentJob(job, () => {
-                if (ports.locallyRunning(job.id) || !store.holdMissingTaskReceipt(job, taskId)) return false;
+                if (ports.locallyRunning(job.id)) return false;
+                if (frozen && store.settleAbsentStandaloneVideo(job, taskId, expired)) return true;
+                if (held || !store.holdMissingTaskReceipt(job, taskId)) return false;
                 store.log(dramaId, `原任务 ${taskId} 暂不可查；保留作业 ${job.id} 原凭证，释放空占的调度位，不重新派发`, "warn", job.episode_id, job.id);
                 return true;
             });

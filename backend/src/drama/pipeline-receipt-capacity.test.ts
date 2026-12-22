@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "../db.js";
+import { recordTake } from "./clip-video-versions.js";
 import { PipelineStore } from "./pipeline-store.js";
 import { DramaPipeline } from "./pipeline.js";
 import { jobObservationWait } from "./pipeline/execution.js";
@@ -255,3 +256,66 @@ test("parked prompt settlement updates the owning pending card but cannot overwr
         assert.equal(store.listJobs(dramaId).find(job => store.jobPayload(job).segmentId === "wrong-canvas")?.status, "queued");
     } finally { raw.close(); }
 });
+
+for (const mode of ["expired", "pruned", "pruned-take", "child-and-take", "wrong-kind", "live-child", "misbound-live", "foreign-take", "gone-file", "wrong-owner", "group", "stale-read"] as const) {
+    test(`missing local H3 parent: ${mode} only settles exact standalone ownership once`, async t => {
+        const { db, store, add, path } = fixture(t);
+        db.upsertCanvasFolder({ id: "drama", name: "D", isDrama: true, createdAt: new Date().toISOString() });
+        db.createCanvasProject({ id: "canvas", nodes: [], connections: [] });
+        db.upsertDramaEpisode({ id: "ep", dramaId: "drama", canvasId: "canvas", episodeNumber: 1, title: "E", synopsis: "" });
+        const id = "parent", target = "target", physical = "clip";
+        add(target);
+        const command = { idempotencyKey: id, mode: "video", operation: "h3-run", projectId: mode === "wrong-owner" ? "other" : "canvas",
+            nodeId: "node", segmentId: physical, segmentIds: mode === "group" ? [physical, "clip-b"] : [physical] };
+        store.setJobRecovery(target, { canvasSegmentId: physical, videoSubmission: { targetId: target, command, storageKey: "", requestedMs: 1500,
+            ...(mode === "group" ? { groupMembers: [{ targetId: target, canvasSegmentId: physical }, { targetId: "b", canvasSegmentId: "clip-b" }] } : {}) } });
+        assert.ok(store.claimById(target));
+        store.markRunning(target, id);
+        if (!["expired", "stale-read"].includes(mode)) db.recordTaskTombstone(id, mode === "wrong-kind" ? "canvas-text" : "canvas-h3-run",
+            "succeeded", "2025-01-01", "2025-01-01", 1);
+        if (mode === "live-child" || mode === "misbound-live") db.createTask("child", "canvas-video", {
+            projectId: mode === "misbound-live" ? "foreign" : "canvas", nodeId: "node", segmentId: physical,
+        }, { parentTaskId: id });
+        if (mode === "child-and-take") {
+            db.createTask("child", "canvas-video", { projectId: "canvas", nodeId: "node", segmentId: physical }, { parentTaskId: id });
+            db.updateTask("child", { status: "succeeded" });
+        }
+        if (mode === "pruned-take" || mode === "child-and-take" || mode === "foreign-take" || mode === "gone-file") {
+            const filePath = path + ".testmedia";
+            if (mode !== "gone-file") writeFileSync(filePath, "owned");
+            db.upsertMediaFile({ storageKey: "video:take", mimeType: "video/mp4", bytes: 5, filePath, durationMs: 1500, width: null, height: null, createdAt: new Date().toISOString() });
+            recordTake(db, { episodeId: "ep", ownerId: mode === "foreign-take" ? "foreign" : target, kind: "video", taskId: id, storageKey: "video:take" });
+        }
+        const ports: RecoveryPorts = { store, episodeIds: async () => [], segmentIds: async () => undefined,
+            locallyRunning: () => false, readTask: async () => null,
+            repairResult: async () => assert.fail("no writeback or generation"), retryTime: () => assert.fail("no automatic retry"),
+            afterCommit: () => {} };
+        await recoverTasks("drama", ports);
+        if (["expired","wrong-kind","live-child","misbound-live","wrong-owner","group","stale-read"].includes(mode)) {
+            assert.equal(store.job(target)?.status, "running", "first miss releases only occupancy");
+            await recoverTasks("drama", ports);
+            assert.equal(store.job(target)?.status, "running", "immediate duplicate reads cannot exhaust the hold");
+            db.db.prepare("UPDATE drama_pipeline_jobs SET updated_at=? WHERE id=?").run(new Date(Date.now() - 110_000).toISOString(), target);
+            await recoverTasks("drama", ports);
+            assert.equal(store.job(target)?.status, "running", "one existing scheduler lease must elapse first");
+            db.db.prepare("UPDATE drama_pipeline_jobs SET updated_at=? WHERE id=?").run(new Date(Date.now() - 121_000).toISOString(), target);
+            if (mode === "stale-read") db.createTask(id, "canvas-h3-run", command, {});
+            await recoverTasks("drama", ports);
+        }
+        const final = store.job(target)!;
+        if (mode === "pruned-take" || mode === "child-and-take") {
+            assert.equal(final.status, "succeeded");
+            assert.equal(JSON.parse(final.attempts_json).at(-1).result.storageKey, "video:take");
+        } else if (["pruned","expired","foreign-take","gone-file"].includes(mode)) {
+            assert.equal(final.status, "failed");
+            assert.match(final.error!, /ENGINE_VIDEO_RECEIPT_ARCHIVED: 原任务 parent/);
+            assert.equal(store.jobPayload(final).videoSubmission, undefined);
+            assert.equal(store.jobPayload(final).receiptMissingForTaskId, undefined);
+        } else assert.equal(final.status, "running", "active children, foreign/partial ownership, or reappeared parent stay recoverable");
+        assert.equal(final.task_id, id);
+        assert.equal(final.attempt, 1);
+        await recoverTasks("drama", ports);
+        assert.deepEqual(store.job(target), final, "idempotent; preserves the original history");
+        assert.deepEqual(store.pendingRetries(), []);
+    });
+}

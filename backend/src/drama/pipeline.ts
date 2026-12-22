@@ -79,7 +79,7 @@ import { canonicalH3AspectRatio, h3MotionGroup } from "@basketikun/canvas-agent/
 import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
-import { PipelineStore, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
+import { PipelineStore, PIPELINE_LEASE_TTL_MS as LEASE_TTL_MS, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
 import { RENDER_INPUT_VERSION, type renderCommit } from "./pipeline/render-commit.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
@@ -110,7 +110,6 @@ export { sampleBlocked, mediaHeld, needsReview } from "./pipeline/gates.js";
 // ── 常量 ─────────────────────────────────────────────────────────────────
 const DEFAULT_BASE_URL = "http://127.0.0.1:17370";
 const TICK_MS = 3000;
-const LEASE_TTL_MS = 2 * 60 * 1000;
 // 同步 script-proposal 是一次完整 LLM 分场生成，实测 flash 档也要 3-10 分钟；
 // 3 分钟会把正常在跑的请求 abort（This operation was aborted），作业重跑只是重复烧一次生成。
 // 只对 Backend 自调用生效；失败仍走既有错误归一化与作业重试，不静默吞结果。

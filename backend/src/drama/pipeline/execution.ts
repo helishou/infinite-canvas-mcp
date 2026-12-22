@@ -73,7 +73,7 @@ export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payl
         return "原生成请求等待对账；不占调度位，不重新提交";
     }
     if (job.status === "running" && job.task_id && payload.receiptMissingForTaskId === job.task_id) {
-        return "原任务已不可查，保留原任务号等待核验，不自动重发";
+        return "原任务已不可查，本段不占调度位；正在自动核对旧任务与成片，不会重发";
     }
     return job.status === "running" && job.task_id && payload.awaitingObservationForTaskId === job.task_id
         ? "原任务状态暂不可核验，等待重新查询" : null;
