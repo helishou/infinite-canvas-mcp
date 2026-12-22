@@ -1376,6 +1376,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         finalReadyCount: "可合成 {{ready}}/{{total}} 段",
         finalEpisodePreview: "第 {{episode}} 集 · 整集成片",
         finalPreviousPreview: "第 {{episode}} 集 · 旧版整集成片",
+        promptDraftOverModelLimit: "当前正文有 {{chars}} 个字符，可以先保存。用这个模型生成前，请精简到 {{limit}} 个字符以内。",
         promptConflict: "本段提示词已被修改。你的草稿仍在编辑框中；请核对已保存正文后继续。",
         showSavedPrompt: "查看已保存正文",
         keepPromptDraft: "已核对，继续编辑我的草稿",

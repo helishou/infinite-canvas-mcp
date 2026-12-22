@@ -169,6 +169,30 @@ export async function checkStudioClipEdits(page, origin) {
     await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
     assert.equal(clip.prompt, rejectedText); assert.match(clip.prompt, /\[Shot 1\] 缓步/); assert.equal(promptWrites, 2);
     console.log("Studio: direct replacement/removal with a stale citation; benign revisions permitted, real slot conflict preserved; prompt draft retained across read/write races, saved only after review.");
+    // Both save gestures persist the exact draft. A model cap or a not-yet-bound
+    // picture describes generation readiness, not a failure to write the Clip.
+    await page.evaluate(async () => {
+        const { useConfigStore } = await import("/src/stores/use-config-store.ts");
+        const config = useConfigStore.getState().config;
+        useConfigStore.setState({ config: { ...config, videoModel: "fixture::Tiny", channels: [
+            ...config.channels, { id: "fixture", name: "Fixture", kind: "local", models: [{ name: "Tiny", capability: "video", promptMaxChars: 200 }] },
+        ] } });
+    });
+    const long = complete.replace("缓步", "走过雨巷。".repeat(55));
+    await editor.fill(long);
+    await page.locator("[data-studio-prompt-over-model-limit]").waitFor();
+    const [longAck] = await Promise.all([post(), editor.press("Control+Enter")]);
+    assert.equal(longAck.status(), 200);
+    await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
+    assert.equal(clip.prompt, long);
+    const missing = complete.replace("[Shot 1] 缓步", "[Shot 1] 看向 <Picture 9> 的石桥");
+    await editor.fill(missing);
+    await page.locator("[data-studio-prompt-invalid-ref]").waitFor();
+    const [missingAck] = await Promise.all([post(), page.locator("[data-studio-prompt-foot]").click()]);
+    assert.equal(missingAck.status(), 200);
+    await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
+    assert.equal(clip.prompt, missing);
+    assert.equal(promptWrites, 4);
     source.subject_registry = [{ id: "muli", kind: "character", pictureBindings: [{ sourceNode: { nodeId: "character" } }] }];
     clip.referenceBindings = [lookBinding]; clip.referenceOrder = [lookBinding.id];
     clip.productionClipProjection.lookBaselines = { muli: { shot: "shown" } };

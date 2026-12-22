@@ -613,6 +613,9 @@ export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
     const known = new Set([...ordinary, ...groups].map(ref => ref.id));
     const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).filter(id => known.has(id));
     const normalized = applyReferenceOrder(ordinary, order, ref => ref.id).map(ref => {
+        // A stored character-group row is a cache of a live group. Protect its slot
+        // identity/position, not obsolete media/labels that this edit never writes.
+        if (ref.groupId) return [ref.id, ref.groupId, ref.outfitId || "", ref.mediaType || inferReferenceMediaType(ref)];
         // UI numbering and the transport URL of an archived image are derived.
         const { order: _order, ordinal: _ordinal, url, ...binding } = ref as ReferenceBinding & { order?: unknown; ordinal?: unknown };
         return { ...binding, ...(!binding.storageKey && url ? { url } : {}) };

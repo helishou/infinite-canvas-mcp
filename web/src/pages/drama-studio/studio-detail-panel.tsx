@@ -685,14 +685,7 @@ export function referenceSourceLabel(ref: { assetId?: unknown; nodeId?: unknown;
     return "未绑定设定";
 }
 
-/**
- * 提示词字数上限真值（对齐影策 segment-dialog.tsx:740-751）：
- * - 影策用 VideoReferenceConfig.PromptMaxChars（视频默认 8000）按码点硬校验，超限禁止保存，
- *   界面 role=alert 明示「超过视频模型上限 N 个字符」。
- * - 本地由 D 路在 ChannelModel / 模型目录派生 promptMaxChars，前端按约定从
- *   modelVideoCapabilitiesOf(config, 段模型).promptMaxChars 读取（number | undefined）。
- *   字段尚未落地的中间态读不到真值 → 不编造上限、不拦截保存，仅保留本地软提醒。
- */
+/** Without a registered model limit, offer only a local draft-length suggestion. */
 export const LOCAL_PROMPT_SOFT_LIMIT_CHARS = 40_000;
 
 /** 只认有限正数；undefined / NaN / 0 / 负数一律视为「无真值」，兼容字段未落地的中间态。 */
@@ -2700,7 +2693,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [promptConflict, setPromptConflict] = useState<StudioPromptConflict | null>(null);
     const promptDirty = editIdx !== null && editPrompt !== promptBaseline;
     const editingCard = editIdx !== null ? cards[editIdx] : undefined;
-    // 影策 referenceUsage 的本地对齐：正文 <Picture N> 必须落在本段 thumbnails[].ordinal 内，非法则红字提示并禁止保存。
+    // 影策 referenceUsage 的本地对齐：正文 <Picture N> 必须落在本段 thumbnails[].ordinal 内，缺失时提示生成前补齐，允许先保存正文。
     // 只把图片引用的编号算进来：视频/音频不占 Picture 号（ordinal = 0）。
     const promptRefUsage = pictureReferenceUsage(editPrompt, editingCard ? editingCard.thumbnails.filter(t => t.media !== "video" && t.media !== "audio" && t.ordinal > 0).map(t => t.ordinal) : []);
     const promptRefInvalid = promptRefUsage.unknown.length > 0;
@@ -2708,7 +2701,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const promptUnmentioned = editingCard && editPrompt.trim()
         ? editingCard.thumbnails.filter((t) => t.media !== "video" && t.media !== "audio" && t.ordinal > 0 && !promptRefUsage.used.has(Number(t.ordinal)))
         : [];
-    // 字数只做统计显示 + 本地软提醒；本地无模型字数上限真值，不据此禁止保存（见 promptCharStats 注释）。
+    // 字数只做统计显示 + 本地软提醒；不据此禁止保存（见 promptCharStats 注释）。
     const { sentChars, overSoftLimit } = promptCharStats(editPrompt);
     // 影策段视频版本：所有 Hooks 必须在下面「还没有分镜」的早退之前声明。
     const [versionRead, setVersionRead] = useState<{ owner: string; rows: StudioSegmentVersion[]; error?: string }>();
@@ -2883,9 +2876,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             .finally(() => { if (!cancelled) setModelsLoading(false); });
         return () => { cancelled = true; };
     }, [ep.id, production?.revision, modelReload]);
-    // 提示词硬上限真值：与本段实际出片模型同源（画布段 selectedVideoModel → 全局配置 → 默认模型），
-    // 与下方 generateAudio 走同一条 modelVideoCapabilitiesOf 链。D 路 promptMaxChars 未落地时读不到
-    // 真值 → promptMaxChars=null → 不拦截保存，保留软上限提示；字段落地后自动按真值硬校验。
+    // Show the selected model’s declared submission limit without restricting draft persistence.
     const editingSegModel = editingCard ? (segmentVideoModels[editingCard.id] || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL)
         : (config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL);
     const promptMaxChars = modelPromptMaxChars(modelVideoCapabilitiesOf(config, editingSegModel));
@@ -3953,16 +3944,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         const card = cards[editIdx ?? -1];
         if (!card || promptConflict) return false;
         if (!promptDirty) return true;
-        if (promptRefInvalid) {
-            message.warning(`提示词里的 ${promptRefUsage.unknown.map(n => `<Picture ${n}>`).join("、")} 不是本段参考图，请先改成正确编号再保存`);
-            return false;
-        }
-        // 模型能力读到 promptMaxChars 真值时硬校验：超限禁止保存（影策 segment-dialog.tsx:740-751 同口径）。
-        // 字段未落地时 promptMaxChars=null、overModelLimit=false，行为与原先软提醒一致。
-        if (overModelLimit && promptMaxChars !== null) {
-            message.error(`当前正文 ${sentChars} 个字符，超过视频模型上限 ${promptMaxChars} 个字符，请精简后再保存`);
-            return false;
-        }
+        // Drafts may precede reference selection or exceed the current model. H3 preflight checks the actual submission.
         if (!onSaveSegmentPrompt) { message.warning("保存入口尚未就绪"); return false; }
         const savingText = editPrompt;
         // 六段完整性闸：本段当前正文（card.prompt）是六段式时，手动保存的新正文必须六段完整；
@@ -3982,9 +3964,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             return false;
         } finally { setSavingPrompt(false); }
     };
-    /** 影策 segment-dialog.tsx:747 的「失焦或 ⌘↵ 保存」：脏了才写，正在保存/非法引用/超上限时不写。 */
+    /** 影策 segment-dialog.tsx:747 的「失焦或 ⌘↵ 保存」：仅在有未保存改动且没有进行中的写入时保存。 */
     const autosavePrompt = () => {
-        if (!promptDirty || savingPrompt || promptRefInvalid || (overModelLimit && promptMaxChars !== null)) return;
+        if (!promptDirty || savingPrompt) return;
         void handleSavePrompt();
     };
     // 影策 .drama-studio-board.is-landscape：横屏项目卡片最小 400px，竖屏 320px。
@@ -5244,7 +5226,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 </p>
                                  </div>
                                 {/* 字数真值：统计实际提交正文（含 <Picture N>），按码点计，口径与影策 Array.from / 后端 RuneCount 一致。
-                                    有模型 promptMaxChars 真值时按硬上限校验并禁止保存；无真值时回落本地软提醒。 */}
+                                    有模型上限时提醒生成前精简；无真值时只显示本地建议。 */}
                                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px]" data-studio-prompt-chars>
                                     {/* 影策 segment-dialog.tsx:748-751：提示词 {n} / {max} 字（无千分位，title 说明校验口径）。 */}
                                     <span title="与视频模型校验口径一致：开头的参考图说明 + 正文" className={overModelLimit ? "text-rose-500" : overSoftLimit ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}>
@@ -5257,7 +5239,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 {promptMaxChars !== null ? (
                                     overModelLimit ? (
                                         <p className="text-[11px] leading-relaxed text-rose-500" role="alert" data-studio-prompt-over-model-limit>
-                                            当前正文 {sentChars.toLocaleString()} 个字符，超过视频模型上限 {promptMaxChars} 个字符，请精简后再保存。
+                                            {t("studioLayout.promptDraftOverModelLimit", { chars: sentChars.toLocaleString(), limit: promptMaxChars.toLocaleString() })}
                                         </p>
                                     ) : null
                                 ) : overSoftLimit ? (

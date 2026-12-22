@@ -865,6 +865,59 @@ test("standalone reference CAS accepts unrelated canvas and production writes bu
         referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) }), /CLIP_REFERENCE_MEDIA_MISSING/);
 });
 
+test("an obsolete character-group media snapshot cannot veto an independent ordinary reference edit", async t => {
+    const f = await boundClip(t, "No citations.");
+    const src = () => (f.service.get("episode").draft.director!.source.segments as any[])[0];
+    const g = { id: "g", characterNodeId: "hero", characterName: "Actor", outfitEnabled: true,
+        outfits: [{ id: "day", name: "day", storageKey: "image:live", enabled: true }] };
+    const live = characterGroupBindings(g)[0];
+    const set = (id: string, patch: Record<string, unknown>) => {
+        const addr = f.address();
+        f.db.applyCanvasProjectOperations("canvas", addr.expectedCanvasRevision, [{ type: "update_h3_segment", nodeId: addr.nodeId,
+            segmentId: addr.segmentId, patch }], { operationId: id, runtimeWrite: true });
+    };
+    const ordinary = [slot("a"), slot("b")], order = ["a", live.id, "b"];
+    const retained = { ...live, assetId: "legacy-group-slot", storageKey: "image:stale" };
+    set("initial-group-snapshot", { h3CharacterGroups: { g }, referenceBindings: [...ordinary, retained], referenceOrder: order });
+    const stale = f.request("ordinary-after-cache-refresh", { canvasEdit: f.address(), order: ["b", live.id, "a"],
+        referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) });
+    set("refresh-only-the-snapshot", { referenceBindings: [...ordinary, { ...retained, storageKey: "image:refreshed" }] });
+    await f.service.edit("episode", stale);
+    assert.deepEqual(f.clip().referenceOrder, ["b", live.id, "a"]);
+    assert.deepEqual(f.clip().h3CharacterGroups.g, g);
+    assert.equal(f.clip().referenceBindings.find((r: any) => r.groupId === "g")?.storageKey, "image:refreshed");
+    const beforeMembershipChange = f.request("ordinary-before-new-live-slot", { canvasEdit: f.address(), order,
+        referenceBaseline: clipReferencePolicyBaseline(f.clip(), src()) });
+    set("change-live-group-membership", { h3CharacterGroups: { g: { ...g, outfits: [...g.outfits, { id: "night", storageKey: "image:night" }] } } });
+    await assert.rejects(async () => f.service.edit("episode", beforeMembershipChange), /参考顺序、素材或来源策略已变化/);
+});
+
+test("Studio canvas ops persist exact unfinished prompt text while H3 preflight still refuses missing Picture or model length", async t => {
+    const f = await boundClip(t, wallPrompt("抬头。"));
+    const stores = createStores(f.db);
+    const aiConfig = { videoModel: "engine-local::fixture", channels: [{ id: "engine-local", models: [
+        { name: "fixture", capability: "video", promptMaxChars: 300 },
+    ] }] };
+    stores.settings.set("ai.config", aiConfig);
+    const write = (operationId: string, prompt: string) => {
+        const { projectId, nodeId, segmentId, expectedCanvasRevision } = f.address();
+        f.db.applyCanvasProjectOperations(projectId, expectedCanvasRevision, [{ type: "update_h3_segment", nodeId, segmentId,
+            patch: { prompt, promptCustom: true, selectedVideoModelEnabled: true, selectedVideoModel: aiConfig.videoModel } }],
+            { operationId, strictRevision: true });
+        assert.equal(f.clip().prompt, prompt);
+        return new H3RunPlanner(stores).preview({ projectId, nodeId, segmentId });
+    };
+    const missing = write("save-draft-before-binding", wallPrompt("参考 <Picture 9>。"));
+    assert.equal(missing.ready, false);
+    assert.match(missing.diagnostics.map(d => d.message).join(" "), /Picture 9/);
+    const long = write("save-long-draft", wallPrompt("镜头转向水面。".repeat(60)));
+    assert.equal(long.ready, false);
+    assert.match(long.diagnostics.map(d => d.message).join(" "), /300/);
+    const fixed = write("save-short-repair", wallPrompt("抬头。"));
+    assert.ok(!fixed.diagnostics.some(d => /Picture 9|300/.test(d.message)));
+    assert.deepEqual(stores.tasks.list(), []);
+});
+
 test("an addressed addition appends under the existing policy and restores automatic policy without losing the archived selection", async t => {
     const f = await boundClip(t, "No citations.");
     const src = () => (f.service.get("episode").draft.director!.source.segments as any[])[0];

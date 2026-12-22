@@ -1373,6 +1373,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         finalReadyCount: "Ready to compose: {{ready}}/{{total}}",
         finalEpisodePreview: "Episode {{episode}} · Full cut",
         finalPreviousPreview: "Episode {{episode}} · Previous full cut",
+        promptDraftOverModelLimit: "This draft has {{chars}} characters. You can save it now. Shorten it to {{limit}} characters or fewer before generating with this model.",
         promptConflict: "This Clip’s prompt changed. Your draft is still in the editor. Review the saved text before continuing.",
         showSavedPrompt: "Show saved text",
         keepPromptDraft: "Reviewed: continue editing my draft",
