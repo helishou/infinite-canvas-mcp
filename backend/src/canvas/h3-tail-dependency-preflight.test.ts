@@ -49,15 +49,21 @@ test("formal source wins over a wrong physical neighbor and reversed node order 
     const result = planner.preview(request, undefined, { project, stale: [], missingTiming: [], scheduleIssues: new Map(), dialogueWarnings: new Map() });
     assert.deepEqual(result.readyTargets.map(row => row.segmentId), ["source", "consumer"]);
 });
-test("single Clip preflight rejects stale, first-pass, failed and missing selected archives but accepts a key-only archived take", t => {
+test("single Clip preflight warns on a stale selected archive but rejects first-pass, failed and missing sources", t => {
     const { db, stores, planner } = fixture(t, [node("n", [clip("source", { tailFrameContinuation: true }), clip("next")])]);
     const selected = stores.media.store(Buffer.from("local fixture output"), { name: "a.mp4", mimeType: "video/mp4", category: "output" });
     const set = (patch: Record<string, unknown>) => db.applyCanvasProjectOperations("p", undefined,
         [{ type: "update_h3_segment", nodeId: "n", segmentId: "source", patch: { result: "", resultStorageKey: selected.storageKey,
             status: "success", inputOutdated: false, firstPassReady: false, ...patch } }], { runtimeWrite: true });
     const request = { projectId: "p", nodeId: "n", segmentId: "next" };
-    for (const [patch, reason] of [[{ inputOutdated: true }, /已过期/], [{ firstPassReady: true }, /一采/], [{ status: "error" }, /尚未成功/],
-        [{ resultStorageKey: "video:missing" }, /归档不存在/]] as const) {
+    set({ inputOutdated: true });
+    const stale = planner.preview(request);
+    assert.equal(stale.ready, true);
+    assert.deepEqual(stale.diagnostics, []);
+    assert.equal(stale.warnings.filter(issue => issue.code === "H3_CONTINUITY_SOURCE_OUTDATED").length, 1);
+    assert.equal(planner.prepare(request, () => {}).blockedPlans.length, 0);
+    for (const [patch, reason] of [[{ firstPassReady: true }, /一采/], [{ status: "error" }, /尚未成功/],
+        [{ inputOutdated: true, resultStorageKey: "video:missing" }, /归档不存在/]] as const) {
         set(patch);
         const issue = planner.preview(request).diagnostics.find(issue => issue.code === "H3_CONTINUITY_SOURCE_UNAVAILABLE")!;
         assert.ok(issue);

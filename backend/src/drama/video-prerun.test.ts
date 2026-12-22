@@ -231,3 +231,10 @@ test("剧目未设画幅：报告 notes 提示一次，不逐段刷警告", () =
     assert.equal(report.items[0].status, "ok");
     assert.ok(report.notes.some(note => note.includes("剧目未设置交付画幅")));
 });
+
+ test("same diagnostic appears once even when two checks report it; error still wins", () => {
+    const message = "同一依赖不可用";
+    const report = planVideoPrerun({ segments: [segment({ dependencyIssue: message, compilationIssues: [message], inputWarnings: [message, "普通提醒", "普通提醒"] })] });
+    assert.equal(report.failed, 1);
+    assert.deepEqual(report.items[0].issues, [message, "普通提醒"]);
+});

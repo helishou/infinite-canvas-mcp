@@ -80,10 +80,19 @@ export function unverifiedFormalHistoryTake(segment: Record<string, unknown>) {
 export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
     if (!previous.id) return "未找到唯一的前置 Clip 绑定";
     if (previous.firstPassReady === true || previous.status === "awaiting_confirmation") return "上一段只有待确认的一采结果";
-    if (previous.inputOutdated === true) return "上一段的选中成片已过期";
     if (unverifiedFormalHistoryTake(previous)) return "上一段选中的历史视频尚未核实生成输入";
     if (["queued", "loading", "running", "error", "failed", "cancelled"].includes(String(previous.status))) return "上一段本轮尚未成功收片";
     const key = previous.resultStorageKey || mediaStorageKey(String(previous.result || ""));
     if (key && !archiveExists(key)) return "上一段的选中视频归档不存在";
     if (!previous.result && !key) return "上一段尚无选中成片";
+    // Staleness describes the source's editorial inputs, not the usability of
+    // its explicitly selected archived output. Never relax missing media.
+    if (previous.inputOutdated === true && !key) return "上一段的选中成片已过期且没有可核验的归档";
+}
+
+/** An available selected take can be used intentionally even if its original
+ * input differs from today's edit. This does not mark the source current. */
+export function h3SourceMediaWarning(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
+    if (previous.inputOutdated === true && !h3SourceMediaProblem(previous, archiveExists))
+        return "上一段的选中成片已过期，本次仍使用该选中成片接续；建议核对画面连续性。";
 }

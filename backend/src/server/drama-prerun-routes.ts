@@ -1,4 +1,4 @@
-import { h3PreviousClip, h3SourceMediaProblem } from "../canvas/h3-boundary-source.js";
+import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../canvas/h3-boundary-source.js";
 /**
  * 视频生成前只读体检的 HTTP 路由（忠实移植影策 cloudAgentHandleCanvasPreflight 的入口语义）。
  *
@@ -145,14 +145,23 @@ async function buildVideoPrerunReport(
             if (targets && checked.has(key)) throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 在画布中有重复身份，请刷新画布后重试");
             checked.add(key);
             let dependencyIssue: string | undefined;
+            let dependencyWarning: string | undefined;
             const dependency = h3PreviousClip(project, nodeId, segmentId, clips[index - 1] as H3Segment | undefined);
             const previous = dependency.previous;
-            if (targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
+            // Exact execution preflight owns dependency diagnostics and warnings.
+            // Legacy read-only checks still evaluate the same shared contract.
+            if (!options.execution && targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
                 const previousSelected = targets.has(clipKey(dependency.nodeId, text(previous.id)));
                 // Tail-frame execution already waits on that exact predecessor in a live task.
                 if (!previousSelected && !planner.clips.canWaitForTail(canvasId, dependency.nodeId, previous)) {
-                    const problem = h3SourceMediaProblem(previous, key => planner.clips.hasSelectedArchive({ resultStorageKey: key }));
-                    if (problem) dependencyIssue = `本段依赖上一段「${text(previous.title || previous.id || dependency.sourceTargetId || "未绑定")}」：${problem}。请先核对该段，再复查本段。`;
+                    const archiveExists = (key: string) => planner.clips.hasSelectedArchive({ resultStorageKey: key });
+                    const problem = h3SourceMediaProblem(previous, archiveExists);
+                    const name = text(previous.title || previous.id || dependency.sourceTargetId || "未绑定");
+                    if (problem) dependencyIssue = `本段依赖上一段「${name}」：${problem}。请先核对该段，再复查本段。`;
+                    else {
+                        const warning = h3SourceMediaWarning(previous, archiveExists);
+                        if (warning) dependencyWarning = `本段依赖上一段「${name}」：${warning}`;
+                    }
                 }
             }
             const references: PrerunReference[] = [];
@@ -165,6 +174,7 @@ async function buildVideoPrerunReport(
             const params = extractParams(raw as H3Segment, options.execution?.params ?? {}, metadata, defaults);
             const trackKey = storyboardTargetKey(nodeId, segmentId);
             const inputWarnings = (dialogueWarnings.get(trackKey) || []).map(item => item.message);
+            if (dependencyWarning) inputWarnings.push(dependencyWarning);
             const schedule = scheduleIssues.get(trackKey);
             if (schedule) compilationIssues.push(schedule.message);
             if (stale.includes(trackKey)) compilationIssues.push("分镜槽已变化，请更新本段提示词后再生成");
@@ -246,6 +256,11 @@ async function buildVideoPrerunReport(
                 requested: { width: planned.width, height: planned.height, mode: planned.mode, seconds: planned.durationSeconds },
                 previous,
             };
+        }
+        for (const warning of execution.warnings) {
+            const segment = byTarget.get(clipKey(warning.nodeId, warning.segmentId));
+            if (!segment) throw new Error("PRERUN_TARGETS_INVALID: 执行计划与所选 Clip 不一致");
+            if (!segment.inputWarnings?.includes(warning.message)) segment.inputWarnings?.push(warning.message);
         }
         for (const issue of execution.diagnostics) {
             const segment = byTarget.get(clipKey(issue.nodeId, issue.segmentId));

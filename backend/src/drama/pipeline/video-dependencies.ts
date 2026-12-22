@@ -47,7 +47,11 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
         const previousCanvasSegmentId = String(previous.id || "");
         const previousTarget = targets.get(previousSegmentId);
         const ownsPrevious = !previousSegmentId || (previousTarget?.nodeId === sourceNodeId && previousTarget?.clip.id === previous.id);
-        const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId) && previous.inputOutdated !== true
+        // A selected archived take remains usable as a media reference even
+        // when its prompt was subsequently edited. Native latent resume still
+        // needs exact current inputs, and the planner verifies archive existence.
+        const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId)
+            && (previous.inputOutdated !== true || (!motion && Boolean(previous.resultStorageKey)))
             && !unverifiedFormalHistoryTake(previous) && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
         const previousActive = [previous.runtimeTaskId, previous.runtimeRunId, previous.parentTaskId]
             .some(id => typeof id === "string" && id !== "" && isTaskActive(id));
