@@ -230,7 +230,9 @@ try {
                 return rect.right > surface.right || rect.bottom > surface.bottom;
             });
             if (offscreen) await dock.getByRole("button", { name: /总览全部节点|Fit all nodes/ }).click();
-            // The reference grid shrinks after fit-to-canvas. Use the actual slot center,\n            // not a fixed point that can land below a short scaled slot.\n            await addSlot.click();
+            // The reference grid shrinks after fit-to-canvas. Use the actual slot center,
+            // not a fixed point that can land below a short scaled slot.
+            await addSlot.click();
             await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
             await pickNode("extra");
             await waitForWrite(start + 5);
