@@ -13,14 +13,17 @@ import { getAntThemeConfig } from "../src/lib/app-theme";
 import "../src/i18n";
 import "../../plugins/canvas/minimax-h3/src/styles/h3.css";
 
+import { canvasH3TaskControl } from "../src/services/api/canvas-h3-task-control";
+const stopFixture = new URLSearchParams(location.search).has("stop-fixture");
+const running = (id: string) => stopFixture ? { status: "queued", parentTaskId: "p-" + id, runtimeTaskId: "c-" + id } : {};
 Object.assign(window, { InfiniteCanvasRuntime: { React } });
 setDefaultParamsCache({ motionContextEnabled: false });
 function Harness() {
     const [dark, setDark] = useState(false);
     const [, render] = useState(0);
     const metadata = useRef<Record<string, unknown>>({ selectedSegmentId: "a", segments: [
-        { id: "a", duration: 5, mode: "t2v", prompt: "A", motionContextEnabled: true },
-        { id: "b", duration: 5, mode: "t2v", prompt: "B", motionContextEnabled: false },
+        { id: "a", ...running("a"), duration: 5, mode: "t2v", prompt: "A", motionContextEnabled: true },
+        { id: "b", ...running("b"), duration: 5, mode: "t2v", prompt: "B", motionContextEnabled: false },
         { id: "outside", duration: 5, mode: "t2v", prompt: "Outside", motionContextEnabled: false },
     ] });
     const calls = useRef<unknown[]>([]);
@@ -39,6 +42,8 @@ function Harness() {
             return () => handlers.current.get(name)!.delete(handler);
         },
         ai: {
+            ...canvasH3TaskControl("motion-fixture"),
+            describeVideoModel: async (model: string) => ({ model, supported: true, kind: "workflow", fields: [] }),
             listModels: () => [], listLocalH3Models: async () => ({ models: [], loras: [], textEncoders: [], videoVaes: [], audioVaes: [], nanfeng: {} }),
             runCanvasGeneration: async (command: unknown) => { calls.current.push(command); render(n => n + 1); },
         },
@@ -48,6 +53,7 @@ function Harness() {
     const selected = clips.find(clip => clip.id === metadata.current.selectedSegmentId)!;
     return <ConfigProvider theme={getAntThemeConfig(dark)}><App><main style={{ padding: 20, background: dark ? "#222" : "#fafafa", color: dark ? "#eee" : "#222" }}>
         <button onClick={() => setDark(!dark)}>Theme</button>
+        {stopFixture && <button onClick={() => ctx.updateMetadata({ segments: clips.map(s => s.id === "a" ? { ...s, parentTaskId: "new-owner" } : s) })}>Replace A owner</button>}
         <div style={{ position: "relative", width: 1500, height: 140 }}>{clips.map((clip, index) => <H3ClipCard key={clip.id} ctx={ctx} segment={clip} index={index} segments={clips} selectedId={selected.id} fmt={String} />)}</div>
         <div style={{ width: 850 }}><H3ClipSettingsPanel ctx={ctx} metadata={metadata.current} selected={selected} patchSelected={patch => patchSelectedSegment(ctx, metadata.current, patch)} patchAllSettings={() => {}} /></div>
         <H3Runner ctx={ctx} />

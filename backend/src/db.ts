@@ -1728,9 +1728,9 @@ export class BackendDatabase {
             if (!project) return null;
             const nodes = Array.isArray(project.nodes) ? structuredClone(project.nodes) as Array<Record<string, any>> : [];
             const source = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!source) return null;
+
             // 与 writeBackCanvasImageTask 同口径：目标未持有时按源节点回退，避免源节点残留 loading。
-            const runtimeTaskId = String(recordOf(source.metadata).runtimeTaskId || "");
+            const runtimeTaskId = String(recordOf(source?.metadata).runtimeTaskId || "");
             const sourceNodeId = String(recordOf(task.input).sourceNodeId || "");
             const sourceCarrier = sourceNodeId && sourceNodeId !== input.nodeId
                 ? nodes.find((item) => String(item.id || "") === sourceNodeId)
@@ -1739,6 +1739,12 @@ export class BackendDatabase {
             if (runtimeTaskId !== task.id && !sourceCarriesTask) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
             const errorDetails = task.status === "cancelled" ? undefined : error;
+            if (!source || (runtimeTaskId && runtimeTaskId !== task.id)) {
+                const operations = imageSourceStatus(project, input.nodeId, sourceNodeId, task.id, status);
+                if (!operations.length) return null;
+                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, {runtimeWrite: true, source: {clientId: `task:${task.id}`, kind: "task", label: "图片旧任务解绑"}});
+                return {project: result.project, operations: result.operations};
+            }
             const failedIds = Array.isArray(task.input.imageIds) ? task.input.imageIds.map(String).filter(Boolean) : [];
             const dropPatch = dropImageSlots(project, input.nodeId, failedIds);
             const metadataPatch = { status, runtimeTaskId: undefined, errorDetails, ...dropPatch };
@@ -1814,10 +1820,10 @@ export class BackendDatabase {
         const project = this.getCanvasProject(input.projectId);
         if (!project) return null;
         const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String((item as Record<string, unknown>).id || "") === input.nodeId) as Record<string, any> | undefined;
-        if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
         const status = task.status === "cancelled" ? "cancelled" : "error";
-        const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined }, metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
+        const operations: CanvasOperation[] = node && recordOf(node.metadata).runtimeTaskId === task.id ? [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined }, metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }] : [];
         operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
+        if (!operations.length) return null;
         const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, operationId: `audio-task-failed:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "音频生成任务" } });
         return { project: result.project, operations: result.operations };
     }

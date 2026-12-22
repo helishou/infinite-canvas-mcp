@@ -131,17 +131,17 @@ export class CanvasTextDispatcher {
      * Hermes 渠道（导演 agent 的运行时）由宿主注入：text-dispatcher 拿不到
      * HermesAgent（它在 index.ts 里创建得更晚），所以用 setter 而不是构造参数。
      */
-    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>;
+    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string; recoverOnly?: boolean }) => Promise<string>;
 
-    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>) {
+    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string; recoverOnly?: boolean }) => Promise<string>) {
         this.hermesRunner = runner;
     }
 
     /** 导演 agent（Hermes）跑一次文本生成；图片参考暂不支持（Hermes structured 吃文件路径，与 dataUrl 通道不同）。 */
-    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal, taskId?: string) {
+    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal, taskId?: string, recoverOnly?: boolean) {
         if (!this.hermesRunner) throw new Error("Hermes 运行时不可用：导演 agent 未连接（请确认设置里的导演渠道已启动）");
         if (imageDataUrls.length) throw new Error("Hermes 渠道的文本任务暂不支持图片参考，请改用 API 渠道或去掉参考图");
-        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls, signal, taskId });
+        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls, signal, taskId, recoverOnly });
     }
 
     start(rawInput: CanvasTextGenerationInput) {
@@ -220,6 +220,7 @@ export class CanvasTextDispatcher {
 
     resume(task: RuntimeTask) {
         if (task.kind !== "canvas-text" || !["queued", "running"].includes(task.status)) return;
+        if (this.controllers.has(task.id) || this.stores.tasks.get(task.id)?.status !== task.status) return;
         const input = task.input as CanvasTextGenerationInput;
         const log = this.findLog(task.id);
         const startedAt = log ? Date.parse(log.startedAt) : Date.parse(task.createdAt);
@@ -227,9 +228,21 @@ export class CanvasTextDispatcher {
         try {
             const project = this.canvasTarget(input);
             const node = project && arrayRecords(project.nodes).find((node) => node.id === input.nodeId);
+            if (task.status === "running") {
+                const saved = arrayRecords(task.result?.texts);
+                if (saved.length === Math.max(1, Math.min(4, Math.floor(Number(input.count || 1))))
+                    && saved.every((item,i) => item.index === i && typeof item.content === "string" && item.content.trim())) {
+                    const contents = saved.map(item => String(item.content));
+                    if (!project || recordOf(node?.metadata).runtimeTaskId === task.id)
+                        this.writeBackCanvasText(task.id, input, contents, String(task.params.model || input.model), String(input.params?.reasoningEffort || "auto"));
+                    this.completeExternalLog(task.id, contents);
+                    this.stores.tasks.update(task.id, { status: "succeeded", progress: 1 });
+                    return;
+                }
+            }
             if (project && recordOf(node?.metadata).runtimeTaskId !== task.id) throw new Error("文本任务已失去节点绑定，保留当前画布，不恢复旧任务");
             provider = this.resolveProvider(input);
-            if (provider.kind === "codex-cli" && task.status === "running") throw new Error("Codex CLI 文本请求已中断，原输入与任务已保留；未自动重跑，请确认后重试");
+            if (provider.kind !== "hermes" && task.status === "running") throw new Error("文本请求已中断，原输入和已返回的内容已保留；未自动重跑");
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             this.stores.tasks.update(task.id, { status: "failed", error: message });
@@ -239,7 +252,7 @@ export class CanvasTextDispatcher {
         }
         const controller = new AbortController();
         this.controllers.set(task.id, controller);
-        void withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
+        return withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
             const failure = error instanceof Error ? error : new Error(String(error));
             const current = this.stores.tasks.get(task.id);
             if (current && current.status !== "cancelled" && current.status !== "failed") {
@@ -266,16 +279,17 @@ export class CanvasTextDispatcher {
         const imageDataUrls = await Promise.all((input.references || []).map(async (reference) => normalizeImageDataUrl(await this.referenceDataUrl(reference))));
         if (imageDataUrls.length) await ensureImageSupport(provider, controller.signal);
         const count = Math.max(1, Math.min(4, Math.floor(Number(input.count || 1))));
-        const contents: string[] = [];
-        for (let index = 0; index < count; index++) {
+        const recovering = task.status === "running";
+        const contents: string[] = recovering ? arrayRecords(task.result?.texts).map(item => String(item.content)) : [];
+        for (let index = contents.length; index < count; index++) {
             if (controller.signal.aborted) return;
             const content = provider.kind === "hermes"
-                ? (await this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, task.id)).trim()
-                : (await this.requestTextWithRetry(provider, input.prompt, imageDataUrls, controller.signal)).trim();
+                ? (await this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, count === 1 ? task.id : `${task.id}:part:${index + 1}`, recovering)).trim()
+                : (await this.requestText(provider, input.prompt, imageDataUrls, controller.signal)).trim();
             if (controller.signal.aborted) return; // 提供方可能忽略 AbortSignal；迟到结果不能把 cancelled 改回 succeeded。
             if (!content) throw new Error("文本模型返回了空内容");
             contents.push(content);
-            this.stores.tasks.update(task.id, { progress: 0.1 + ((index + 1) / count) * 0.75 });
+            this.stores.tasks.update(task.id, { progress: 0.1 + ((index + 1) / count) * 0.75, result: {texts: contents.map((content,index) => ({index,content}))} });
         }
         this.writeBackCanvasText(task.id, input, contents, provider.model, provider.reasoningEffort);
         this.updateLog(logId, {
@@ -347,30 +361,6 @@ export class CanvasTextDispatcher {
         try { log = this.stores.logs.get(logId); } catch { return; }
         if (log && !["queued", "running"].includes(log.status)) return;
         this.updateLog(logId, { status, ...(error ? { error } : {}), finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - (log ? Date.parse(log.startedAt) : Date.now())) });
-    }
-
-    /**
-     * 在任务自身的 controller 未取消的前提下，对文本提供方请求做有限重试。
-     * 用于吸收运行环境（如 WorkBuddy 运行时对后台请求的强制中断）抛出的
-     * “signal is aborted without reason” 类中止错误，而不是一次失败就判定任务失败。
-     * 一旦检测到用户主动取消（signal 已 abort）则立即抛出，不重试。
-     */
-    private async requestTextWithRetry(provider: TextProvider, prompt: string, imageDataUrls: string[], signal: AbortSignal, maxAttempts = 3): Promise<string> {
-        let lastError: unknown;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            if (signal.aborted) throw new Error("Aborted");
-            try {
-                return await this.requestText(provider, prompt, imageDataUrls, signal);
-            } catch (error) {
-                lastError = error;
-                const err = error instanceof Error ? error : new Error(String(error));
-                const aborted = err.name === "AbortError" || /abort|without reason|this operation was aborted/i.test(err.message);
-                // 非中止类错误、用户主动取消、或已到最大重试次数：直接抛出。
-                if (!aborted || signal.aborted || attempt >= maxAttempts) throw error;
-                await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
-            }
-        }
-        throw lastError instanceof Error ? lastError : new Error(String(lastError));
     }
 
     private canvasTarget(input: CanvasTextGenerationInput) {

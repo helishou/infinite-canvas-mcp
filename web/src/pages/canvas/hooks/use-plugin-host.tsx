@@ -17,7 +17,8 @@ import { fetchComfyModels } from "@/services/api/canvas-agent";
 import { applyBackendCanvasOperations, backendMediaUrl, createBackendGenerationLog, deleteBackendGenerationLogs, fetchBackendGenerationLogs, getBackendUrl, resolveBackendH3Confirmation, startCanvasGeneration, updateBackendGenerationLog } from "@/services/backend-api";
 import { observeCanvasGenerationTask } from "@/services/api/canvas-generation-task";
 import { getBackendTokenShared } from "@/lib/backend-token";
-import { canvasTaskActionPath, canvasTaskPath } from "@basketikun/canvas-agent/generation-api";
+import { canvasH3TaskControl } from "@/services/api/canvas-h3-task-control";
+import { canvasTaskPath } from "@basketikun/canvas-agent/generation-api";
 import { decodeChannelModel, modelOptionLabel, resolveModelWorkflow, resolveModelWorkflowParams, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { createCanvasReferenceService } from "@/lib/canvas/reference-service";
@@ -291,18 +292,7 @@ export function usePluginHost(params: PluginHostParams) {
                 if (!response.ok || !data.task) throw new Error(data.error || `读取 H3 运行失败（HTTP ${response.status}）`);
                 return data.task;
             },
-            getCanvasH3TaskStatus: async (taskId) => {
-                const response = await fetch(`${getBackendUrl()}${canvasTaskPath(taskId)}/status?token=${encodeURIComponent(getBackendTokenShared())}`);
-                const data = await response.json() as { task?: { status?: string }; error?: string };
-                if (!response.ok || !data.task) throw new Error(data.error || `读取 H3 运行状态失败（HTTP ${response.status}）`);
-                return { status: String(data.task.status || "") };
-            },
-            cancelCanvasH3Task: async (taskId) => {
-                const response = await fetch(`${getBackendUrl()}${canvasTaskActionPath(taskId, "cancel")}?token=${encodeURIComponent(getBackendTokenShared())}`, { method: "POST" });
-                const data = await response.json() as { task?: Pick<import("@/types/canvas-plugin").LocalH3Task, "id" | "status">; error?: string };
-                if (!response.ok || !data.task) throw new Error(data.error || `取消 H3 运行失败（HTTP ${response.status}）`);
-                return data.task;
-            },
+            ...canvasH3TaskControl(projectId),
             restoreH3Output: async (input) => {
                 const project = getProject();
                 if (!project) throw new Error("画布已关闭，无法还原历史输出");

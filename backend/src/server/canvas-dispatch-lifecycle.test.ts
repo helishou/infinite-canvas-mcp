@@ -267,3 +267,40 @@ test("停止请求经过真实 H3 runner，旧 Tela 停止挂起的父子任务�
     assert.deepEqual(node.metadata.segments.map(clip => clip.status), ["cancelled", "cancelled"]);
     assert.deepEqual(calls, []);
 });
+
+test("H3 本地停止：缺失父任务只解除原 Clip 旧绑定，活动子任务、换绑和相邻成片保持原样", async t => {
+    const { db, stores, request, calls } = await fixture(t);
+    const old = "absent-parent", path = canvasTaskActionPath(old, "cancel");
+    const binding = { projectId: "orphan-canvas", nodeId: "h3", segmentId: "a", childTaskId: "child" };
+    const clip = { id: "a", start: 0, duration: 5, parentTaskId: old, runtimeTaskId: "child", status: "loading", prompt: "保留正文", resultStorageKey: "keep.mp4" };
+    const other = { id: "b", start: 5, duration: 5, parentTaskId: "live", runtimeTaskId: "", status: "queued" };
+    db.createCanvasProject({ id: binding.projectId, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: {
+        runtimeTaskId: old, status: "loading", segments: [clip, other],
+    } }], connections: [] });
+    const saved = () => stores.projects.get(binding.projectId)!;
+    const snap = saved();
+    await request(path, {}, 404);
+    for (const mismatch of [{ segmentId: "b" }, { nodeId: "wrong" }, { projectId: "p" }, { childTaskId: "newer" }]) {
+        assert.equal((await request(path, { binding: { ...binding, ...mismatch } }, 409)).code, "TASK_BINDING_CHANGED");
+    }
+    stores.tasks.create("child", "canvas-video", { ...binding, parentTaskId: old }, {});
+    assert.equal((await request(path, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+    assert.deepEqual(saved(), snap);
+    stores.tasks.cancel("child");
+    const response = await request(path, { binding });
+    assert.equal(response.task, undefined, "do not invent a cancelled task");
+    assert.deepEqual(response.releasedBinding, { projectId: binding.projectId, nodeId: "h3", segmentId: "a", taskId: old });
+    const [node] = saved().nodes as Array<{ metadata: { runtimeTaskId: string; segments: any[] } }>;
+    assert.equal(node.metadata.runtimeTaskId, "live");
+    assert.deepEqual(node.metadata.segments[1], other);
+    assert.deepEqual(node.metadata.segments[0], { ...clip, runtimeTaskId: "", parentTaskId: "", status: "idle", progress: 0 });
+    assert.equal(stores.tasks.get(old), null);
+    assert.equal((await request(path, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+
+    const livePath = canvasTaskActionPath("live", "cancel");
+    stores.tasks.create("live", "canvas-h3-run", { projectId: binding.projectId, nodeId: "h3", segmentId: "b" }, {});
+    assert.equal((await request(livePath, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+    assert.equal(stores.tasks.get("live")?.status, "queued");
+    assert.equal((await request(livePath, { binding: { ...binding, segmentId: "b", childTaskId: "" } })).task.status, "cancelled");
+    assert.deepEqual(calls, []);
+});

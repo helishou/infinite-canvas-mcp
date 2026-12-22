@@ -13,8 +13,9 @@ import { createLogger } from "./logger.js";
 import { createStores } from "./stores/index.js";
 import { registerComfyRoutes } from "./server/comfy-routes.js";
 import { BackendEventBus } from "./events.js";
+import { nonvideoStartupBacklog } from "./runtime/nonvideo-startup-backlog.js";
 import { createBackendRuntimeContext } from "./runtime/context.js";
-import { holdUnknownSubmission, submissionDecision, submissionDiagnostic } from "./engine-contract/submission-outcome.js";
+import { archiveRetiredWithoutReceipt, retiredWorkflowKind } from "./runtime/retired-workflow-recovery.js";
 import { VideoConcatBackend } from "./engine-contract/video-concat.js";
 import { SubtitleTranscribeBackend } from "./runtime/subtitle-transcribe.js";
 import { registerSubtitleTranscribeRoutes } from "./server/subtitle-transcribe-routes.js";
@@ -562,7 +563,7 @@ async function startBackendHttpServer() {
   });
   // 画布文本任务打通导演 agent：模型选到 hermes 渠道时由它执行（structured 单轮，
   // 输出若是对象取 text/demand 字段，否则原样返回字符串）。
-  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId }) => {
+  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId, recoverOnly }) => {
     // 会话复用（对齐影策 applyJob）：把 taskId → {threadId, turnId} 持久化到 runtime_settings。
     // 重启/重载/recovery 触发同 taskId 重跑时，直接从原 Hermes 会话取回已完成回合的结果，
     // 不再重新提交 LLM。映射存库不存内存，避免进程重启丢失。
@@ -600,6 +601,7 @@ async function startBackendHttpServer() {
         // 原回合没有完整结果（被取消/仍在进行/session 失效）——落到下方重新生成。
       }
     }
+    if (recoverOnly) throw new Error("原 Hermes 回合没有可取回的文本；旧任务已结束，未自动重跑");
     // 导演 agent（Hermes structured）强制 JSON 输出；把回答包进 {text} 字段，
     // 既给模型一个明确的落点，也避免它回显 schema。
     // 模型偶发用散文回话（不按 JSON）：带逐次加强的纠正前缀重试（最多 3 次），
@@ -816,6 +818,17 @@ async function startBackendHttpServer() {
   // 传空数组会让这些父任务被 SQL 排除；limit 太小会让僵尸任务永久漏检。
   const boundParents = [...boundH3ParentTaskIds(stores.projects.list())];
   const recoveryTasks = db.listStartupRecoveryTasks(boundParents, 100);
+  const nonvideoBacklog = nonvideoStartupBacklog(db, new Set(recoveryTasks.map(t => t.id)));
+  const resumeNonvideo = (task: (typeof recoveryTasks)[number]) => {
+    if (task.status !== "queued" && task.status !== "running") return;
+    if (retiredWorkflowKind(task.kind)) { archiveRetiredWithoutReceipt(db,task.id); return; }
+    switch (task.kind) {
+      case "canvas-image": return canvasImageDispatcher.resume(task);
+      case "canvas-text": return canvasTextDispatcher.resume(task);
+      case "canvas-audio": return canvasAudioDispatcher.resume(task);
+      case "direct-audio": return directAudio.resume(task.id);
+    }
+  };
   // 影策媒体恢复自动 requeue：进程重启后内存定时器丢失，扫描仍 failed 且有检查点的 task 重新挂调度。
   // 只重放回写，不新建任务、不重新生成、不扣费（checkpoint 内 attempts 防无限循环）。
   const recoveryScheduled = canvasH3Runner.reconcileRecovery();
@@ -854,16 +867,7 @@ async function startBackendHttpServer() {
         continue;
       }
     }
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-image"
-    )
-      canvasImageDispatcher.resume(task);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-text"
-    )
-      canvasTextDispatcher.resume(task);
+    void resumeNonvideo(task);
     if (
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-video"
@@ -873,11 +877,6 @@ async function startBackendHttpServer() {
       void canvasVideoDispatcher.restoreParked(task).catch((error) =>
         logger.warn("原视频请求启动核对失败", { taskId: task.id, error: error instanceof Error ? error.message : String(error) }),
       );
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-audio"
-    )
-      canvasAudioDispatcher.resume(task);
     if (task.kind === CANVAS_BROWSER_TASK_KIND && task.status === "running")
       canvasBrowserScriptDispatcher.resume(task);
     if (
@@ -885,11 +884,6 @@ async function startBackendHttpServer() {
       task.kind === "direct-video"
     )
       directVideo.resume(task.id);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "direct-audio"
-    )
-      directAudio.resume(task.id);
   }
   // ── 孤儿任务回收（防僵尸堆积）───────────────────────────────────
   // backend 重启（tsx --watch 源码热更、崩溃等）会杀掉内存中的执行循环，遗留
@@ -922,38 +916,6 @@ async function startBackendHttpServer() {
       });
       stores.tasks.addEvent(task.id, "status", { status: "failed" });
       continue;
-    }
-    // 已提交的 ComfyUI/RunningHub 子任务按各自远端 ID 恢复观察；只把未提交且没有
-    // 可安全重放的本地队列意图标记失败，避免猜测任务是否已计费。
-    if (task.kind.startsWith("comfyui:") || task.kind.startsWith("runninghub:")) {
-      const events = stores.tasks.events(task.id);
-      const submitted = events.find((e) => e.type === "submitted")?.payload;
-      const promptId = task.kind.startsWith("runninghub:") ? submitted?.taskId : submitted?.promptId;
-      const decision = submissionDecision(task, events);
-      // 确定没提交（可安全重提）或已拿到远端 ID（resume 会恢复观察）的任务保持原状。
-      if (decision === "resubmit" || decision === "observe") continue;
-      const createdTs = task.createdAt ? new Date(task.createdAt).getTime() : 0;
-      // 超过 24 小时的 ComfyUI 任务，其 history 早被 ComfyUI 清理，resume 观察必然超时失败。
-      const tooOld = task.kind.startsWith("comfyui:") && createdTs > 0 && Date.now() - createdTs > 24 * 60 * 60 * 1000;
-      if (decision === "reconcile" && !tooOld) {
-        // 提交窗口内的 unknown 既不重提也不误判失败：保留 running 并写明核对入口。
-        holdUnknownSubmission(stores.tasks, task.id, "backend 重启后未找到远端提交回执");
-        continue;
-      }
-      if (typeof promptId !== "string" || !promptId || tooOld) {
-        stores.tasks.update(task.id, {
-          status: "failed",
-          error:
-            decision === "reconcile"
-              ? submissionDiagnostic("backend 重启后提交状态仍未确认且已超过可恢复窗口（孤儿任务回收）")
-              : tooOld && promptId
-                ? "backend 重启后该 ComfyUI 任务已超过 24 小时，history 已不可恢复，已自动置为失败（孤儿任务回收）"
-                : task.kind.startsWith("runninghub:")
-                  ? "backend 重启后该 RunningHub 任务没有远端 taskId，无法安全恢复，已自动置为失败（孤儿任务回收）"
-                  : "backend 重启后该 ComfyUI 任务没有 promptId，无法安全恢复，已自动置为失败（孤儿任务回收）",
-        });
-        stores.tasks.addEvent(task.id, "status", { status: "failed" });
-      }
     }
     // canvas-*/direct-* 类型：上面的 resume 循环已尝试恢复，此处不再处理
   }
@@ -1003,6 +965,8 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
+  void nonvideoBacklog.run(resumeNonvideo, (taskId,error) =>
+    logger.warn("nonvideo-startup-recovery-failed", {taskId, ...describeError(error)}));
   const stopRuntimeMonitor = startRuntimeMonitor(withSlowDiagnostics(logger));
   // 运行期僵尸 H3 父任务巡检：子任务在启动收敛之后才超时失败时，父任务/画布段会
   // 永久停在 running/loading。定时收敛这类父任务，避免段卡「生成中」再也点不动。
@@ -1041,6 +1005,7 @@ async function startBackendHttpServer() {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
+    nonvideoBacklog.stop();
     stopH3OrphanSweep();
     tailFrameWorker.stop();
     releaseInstanceLock();
