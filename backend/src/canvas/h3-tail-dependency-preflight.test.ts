@@ -129,3 +129,18 @@ test("a failed latent member blocks its group's outgoing tail without poisoning 
     assert.deepEqual(result.readyTargets.map(row => [row.nodeId, row.segmentId]), [["valid", "one"], ["valid", "two"], ["valid", "three"]]);
     assert.deepEqual(planner.prepare(input, () => {}).blockedPlans.map(row => row.nodeId), ["invalid", "invalid", "invalid"]);
 });
+test("a reused predecessor with a stale error status still supplies its tail to the same batch", t => {
+    const { db, stores, planner } = fixture(t, [node("n", [clip("head", { tailFrameContinuation: true }), clip("next")])]);
+    const key = stores.media.store(Buffer.from("local fixture output"), { name: "head.mp4", mimeType: "video/mp4", category: "output" }).storageKey;
+    const request = { projectId: "p", nodeIds: ["n"], segmentIds: ["head", "next"],
+        skipCompleted: true, requireMatchingOutput: true, params: { resolution: "1080p" } };
+    const plan = planner.plansFor(request)[0];
+    const fingerprint = planner.clips.cacheState(request, plan, request.params, new Map()).matchingOutputFingerprint;
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n", segmentId: "head",
+        patch: { status: "error", result: "/media/" + encodeURIComponent(key), resultStorageKey: key,
+            cacheFingerprint: fingerprint, inputOutdated: false, firstPassReady: false } }], { runtimeWrite: true });
+    const result = planner.preview(request);
+    assert.deepEqual(result.reusedTargets, [{ nodeId: "n", segmentId: "head" }]);
+    assert.deepEqual(result.diagnostics, []);
+    assert.deepEqual(result.readyTargets.map(row => row.segmentId), ["next"]);
+});

@@ -399,3 +399,25 @@ test("production preflight only exposes supported online actions", () => {
     assert.equal(productionPreflightSchema.safeParse({ action: "compile", request: { expectedRevision: 1 } }).success, false);
     assert.equal(productionPreflightSchema.safeParse({ action: "generate", request: {} }).success, true);
 });
+
+test("角色造型（characterImages 的 selected_result）就是身份图：显式选造型不再被身份校验拦下", () => {
+    const look = { id: "LOOK_MARRIAGE", assetId: "A1", sourceNode: { projectId: "CANVAS", nodeId: "CHAR_NODE" },
+        selection: { mode: "selected_result", resultId: "CHAR_NODE:character-image:image:marriage" }, provides: ["clothing"], applicableState: {}, defaultFor: [] };
+    const identity = { id: "IDENTITY", assetId: "A1", sourceNode: { projectId: "CANVAS", nodeId: "CHAR_NODE" },
+        selection: { mode: "node_selection" }, provides: ["identity"], applicableState: {}, defaultFor: ["identity"] };
+    const subject = { id: "SUB_CHAR", kind: "character", entityRef: { kind: "character", id: "CHAR" }, pictureBindings: [identity, look] };
+    const explicitLook = { subjectId: "SUB_CHAR", presentation: "visible", referencePurpose: ["identity"], pictureBindingMode: "explicit", pictureBindingIds: ["LOOK_MARRIAGE"] };
+    const resolved = resolveSubjectPictureBindingIds(subject, explicitLook);
+    assert.deepEqual(resolved.bindingIds, ["LOOK_MARRIAGE"]);
+    assert.deepEqual(resolved.issues, []);
+    assert.equal(resolved.identityBlocker, undefined);
+    assert.equal(resolved.identitySuggestion, undefined, "造型已是身份图，不需要再补一张身份图");
+    // 默认（未显式选图）仍取声明了 identity 的默认绑定，不会因为造型也算身份图而歧义。
+    assert.deepEqual(resolveSubjectPictureBindingIds(subject, { subjectId: "SUB_CHAR", presentation: "visible", referencePurpose: ["identity"] }).bindingIds, ["IDENTITY"]);
+    // 只是借来的纯服装图（没有造型的 character-image selected_result）仍不算身份图，校验照旧拦下并可建议补身份图。
+    const borrowed = { id: "BORROW_COAT", assetId: "A2", sourceNode: { projectId: "CANVAS", nodeId: "LENDER" }, provides: ["clothing"], applicableState: {}, defaultFor: [] };
+    const blocked = resolveSubjectPictureBindingIds({ ...subject, pictureBindings: [identity, borrowed] },
+        { ...explicitLook, pictureBindingIds: ["BORROW_COAT"] });
+    assert.ok(blocked.identityBlocker?.includes("已选图片绑定"), JSON.stringify(blocked));
+    assert.equal(blocked.identitySuggestion, "IDENTITY");
+});

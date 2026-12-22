@@ -60,7 +60,8 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
         return () => { cancelled = true; };
     }, [open, channel]);
 
-    // 本地 OpenAI 引擎渠道：拉 /v1/models 拿到 Tela 预设清单，供每个视频模型直接选执行版本。
+    // 本地 OpenAI 引擎渠道：Tela 预设是场景路由/执行版本目标（/api/tela-workflows），
+    // 不作为 /v1/models 的 model 暴露；两端合并供每个视频模型直接选 ComfyUI 版或 Tela 版。
     useEffect(() => {
         if (!open || !channel || channel.apiFormat !== "openai" || (channel.kind !== "local" && channel.kind !== "comfyui")) {
             setEngineCatalog([]);
@@ -68,10 +69,20 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
         }
         let cancelled = false;
         const base = channel.baseUrl.replace(/\/v1\/?$/, "").replace(/\/+$/, "");
-        void fetch(`${base}/v1/models`, { headers: channel.apiKey ? { authorization: `Bearer ${channel.apiKey}` } : {} })
-            .then((res) => res.ok ? res.json() : { data: [] as EngineCatalogItem[] })
-            .then((json: { data?: EngineCatalogItem[] }) => { if (!cancelled) setEngineCatalog(json.data ?? []); })
-            .catch(() => { if (!cancelled) setEngineCatalog([]); });
+        const headers: Record<string, string> = channel.apiKey ? { authorization: `Bearer ${channel.apiKey}` } : {};
+        const get = (url: string) => fetch(url, { headers }).then((res) => res.ok ? res.json() : null).catch(() => null);
+        void Promise.all([
+            get(`${base}/v1/models`) as Promise<{ data?: EngineCatalogItem[] } | null>,
+            get(`${base}/api/tela-workflows`) as Promise<{ data?: Array<{ id: string; title?: string }> } | null>,
+        ]).then(([models, tela]) => {
+            if (cancelled) return;
+            const fromCatalog = models?.data ?? [];
+            const fromTela: EngineCatalogItem[] = (tela?.data ?? [])
+                .filter((item) => item?.id)
+                .map((item) => ({ id: item.id, title: item.title, driver: "tela" }));
+            const seen = new Set(fromCatalog.map((item) => item.id).filter(Boolean));
+            setEngineCatalog([...fromCatalog, ...fromTela.filter((item) => !seen.has(item.id))]);
+        });
         return () => { cancelled = true; };
     }, [open, channel]);
 

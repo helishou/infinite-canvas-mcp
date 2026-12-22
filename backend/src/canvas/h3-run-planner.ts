@@ -80,6 +80,10 @@ export class H3RunPlanner {
             catch (error) { diagnostics.push({ code: 'H3_LATENT_RESUME_UNAVAILABLE', nodeId: firstPlan.nodeId, segmentId: firstPlan.segmentId, message: (error as Error).message }); }
         }
         const planKeys = new Set(plans.map(plan => storyboardTargetKey(plan.nodeId, plan.segmentId)));
+        // A predecessor whose selected output is reused by skipCompleted is still a valid
+        // tail source for this batch even when a later failed attempt left its canvas
+        // status as error/failed. The runner resolves that archived take from clip_reused.
+        const reusedKeys = new Set((reused ?? []).map(row => storyboardTargetKey(row.nodeId, row.segmentId)));
         const hashedReferences = new Map<string, string | null>();
         const digestFor = (key: string) => {
             if (!hashedReferences.has(key)) {
@@ -145,6 +149,7 @@ export class H3RunPlanner {
                 const sourceKey = storyboardTargetKey(dependency.nodeId, previous.id);
                 if (planKeys.has(sourceKey)) predecessor.set(storyboardTargetKey(plan.nodeId, plan.segmentId), sourceKey);
                 else if (!(this.snapshot?.deferredPredecessor?.nodeId === dependency.nodeId && this.snapshot.deferredPredecessor.segmentId === previous.id)
+                    && !reusedKeys.has(sourceKey)
                     && !this.clips.canWaitForTail(normalized.projectId, dependency.nodeId, previous)) {
                     const archiveExists = (key: string) => this.clips.hasSelectedArchive({ resultStorageKey: key });
                     const problem = h3SourceMediaProblem(previous, archiveExists);

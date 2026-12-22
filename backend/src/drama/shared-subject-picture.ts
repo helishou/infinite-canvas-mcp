@@ -126,9 +126,10 @@ export function sharedSubjectOutfitPictureBindings(subject: Row, assetPlan: Row,
             assetId: String(assetPlan.id || assetPlan.asset_id || ""),
             sourceNode: { projectId: canvasId, nodeId: localNodeId },
             selection: { mode: "selected_result", resultId } as any,
-            provides: ["clothing"],
-            retain: ["character costume and visual state"],
-            exclude: ["face, pose, camera angle, background, and unrelated composition"],
+            // 共享角色节点上的每套造型同样是该造型的身份图，不只是可借的衣服。
+            provides: ["identity", "clothing"],
+            retain: ["character identity, face, costume and visual state"],
+            exclude: ["pose, camera angle, background, and unrelated composition"],
             applicableState: {},
             defaultFor: [],
         });

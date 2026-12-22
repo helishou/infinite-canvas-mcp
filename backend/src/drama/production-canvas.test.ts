@@ -317,7 +317,7 @@ test("episode asset registration creates an identity-bound shared reference and 
     assert.equal(plan.sharedSource.sourceNodeId, "shared-person");
     assert.equal(added.draft.director!.source.asset_cards.find((card: any) => card.id === canonicalId)?.reference_policy, "none");
     assert.equal(registeredSubject.pictureBindings.length, 2);
-    assert.deepEqual(registeredSubject.pictureBindings[1].provides, ["clothing"]);
+    assert.deepEqual(registeredSubject.pictureBindings[1].provides, ["identity", "clothing"]);
     assert.equal(registeredSubject.pictureBindings[1].selection.resultId, ref.id + ":character-image:image:shared-person");
     assert.deepEqual(registeredSubject.pictureBindings[0].sourceNode, { projectId, nodeId: ref.id });
     assert.equal(registeredSubject.pictureBindings[0].assetId, canonicalId);
@@ -456,7 +456,7 @@ test("switching a Subject directly to an unregistered shared node includes it an
     const projected = (f.db.getCanvasProject(canvasId)!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === "CHAR_CANON_PERSON");
     assert.equal(updatedSubject.entityRef.id, "CHAR_CANON_PERSON");
     assert.equal(updatedSubject.pictureBindings.length, 2);
-    assert.deepEqual(updatedSubject.pictureBindings[1].provides, ["clothing"]);
+    assert.deepEqual(updatedSubject.pictureBindings[1].provides, ["identity", "clothing"]);
     assert.equal(updatedSubject.pictureBindings[1].selection.resultId, projected.id + ":character-image:image:shared-person");
     assert.deepEqual(updatedSubject.pictureBindings[0].sourceNode, { projectId: canvasId, nodeId: projected.id });
     const canonicalId = f.db.listSharedAssetRecordsForProject(shared.project.id).find(asset => asset.metadata.sharedAssetSource?.sourceNodeId === "shared-person")!.id;

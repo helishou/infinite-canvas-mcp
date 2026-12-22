@@ -13,7 +13,7 @@
  * 不写任何 DB / HTTP，只做数据派生，便于单测锁定顺序、去重与 id 稳定性。
  */
 import { REFERENCE_ROLES, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
-import { resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
+import { pictureBindingPurposes, resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
 import { buildReferenceIndex, type ReferenceIndex } from "./hermes-reference-map.js";
 
 type Rec = Record<string, any>;
@@ -38,7 +38,7 @@ export type DerivedSegmentReferenceBindings = {
     referencesByShot: Record<string, number[]>;
 };
 
-type PictureIdentity = { subjectId: string; pictureBindingId: string; sourceNodeId: string; picturePurpose?: string[] };
+type PictureIdentity = { subjectId: string; pictureBindingId: string; sourceNodeId: string; picturePurpose?: string[]; declaredIdentity?: boolean };
 type AssetDesc = { assetId: string; name: string; kind: string; picture?: PictureIdentity; pinnedResult?: string };
 
 const MAX_H3_REFERENCE_IMAGES = 9;
@@ -161,7 +161,9 @@ export function deriveSegmentReferenceBindings(
         subjectId: textOf(subject.id),
         pictureBindingId: textOf(binding.id),
         sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId),
-        picturePurpose: Array.isArray(binding.provides) ? binding.provides.map(String) : undefined,
+        // 角色造型（characterImages 的 selected_result）就是该造型的身份图；旧稿只写了 clothing，这里按实际用途读。
+        picturePurpose: pictureBindingPurposes(binding),
+        declaredIdentity: Array.isArray(binding.provides) && binding.provides.map(String).includes("identity"),
     });
     for (const subject of subjects) for (const binding of rows(subject.pictureBindings)) {
         const id = textOf(binding.assetId);
@@ -177,6 +179,9 @@ export function deriveSegmentReferenceBindings(
     const identityFor = (assetId: string) => {
         const candidates = assetIdentities.get(assetId) || [];
         if (candidates.length === 1) return candidates[0];
+        // 造型绑定也算身份图，但它只是某一套造型；同资产同时挂着声明了 identity 的默认绑定时，以声明的为准。
+        const declared = candidates.filter(candidate => candidate.declaredIdentity);
+        if (declared.length === 1) return declared[0];
         const identity = candidates.filter(candidate => candidate.picturePurpose?.includes("identity"));
         return identity.length === 1 ? identity[0] : undefined;
     };

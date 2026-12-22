@@ -273,9 +273,10 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
             assetId: String(clipRows(targetSubject!.pictureBindings).find(binding => String(binding.assetId || ""))?.assetId || ""),
             sourceNode: { projectId, nodeId },
             selection: { mode: "selected_result", resultId },
-            provides: ["clothing"],
-            retain: ["character costume and visual state"],
-            exclude: ["face, pose, camera angle, background, and unrelated composition"],
+            // 角色节点上的一套造型就是这个角色在这张镜头里的身份图（造型解决「这个人是谁」），服装与状态随之带出。
+            provides: ["identity", "clothing"],
+            retain: ["character identity, face, costume and visual state"],
+            exclude: ["pose, camera angle, background, and unrelated composition"],
             applicableState: {},
             defaultFor: [],
         };

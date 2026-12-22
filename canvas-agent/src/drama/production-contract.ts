@@ -233,10 +233,10 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
             && (subject.kind === "character" || subject.entityRef?.kind === "character")
             && (!Array.isArray(usage.referencePurpose) || !usage.referencePurpose.length || usage.referencePurpose.includes("identity"));
         const identityIssue = needsIdentity && explicit.length > 0
-            && !selected.some(binding => binding && applicable(binding) && binding.provides?.includes("identity"));
-        const identityOptions = bindings.filter(binding => applicable(binding) && binding.provides?.includes("identity"));
+            && !selected.some(binding => binding && applicable(binding) && pictureBindingPurposes(binding).includes("identity"));
+        const identityOptions = bindings.filter(binding => applicable(binding) && pictureBindingPurposes(binding).includes("identity"));
         const identityBlocker = identityIssue
-            ? `缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；衣装图不能替代身份图${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.map(binding => binding.id).join("、")}` : ""}`
+            ? `缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；请把该角色的造型图选进本镜${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.map(binding => binding.id).join("、")}` : ""}`
             : undefined;
         // An opt-in batch may append one real identity, never replace explicit
         // selections or introduce a second, competing outfit from a coupled image.
@@ -274,7 +274,8 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
             || purpose === "environment" && legacySceneBindings && values.map(String).includes("scene"));
     const selected: string[] = [], issues: string[] = [];
     for (const purpose of purposes) {
-        const eligible = bindings.filter(binding => matchesPurpose(binding.provides, purpose) && applicable(binding));
+        const eligible = bindings.filter(binding => (matchesPurpose(binding.provides, purpose)
+            || purpose === "identity" && pictureBindingPurposes(binding).includes("identity")) && applicable(binding));
         const matches = eligible.filter(binding => matchesPurpose(binding.defaultFor, purpose));
         const fixedResults = eligible.filter(binding => binding.selection?.mode === "selected_result");
         if (matches.length === 1) selected.push(String(matches[0].id));
@@ -296,6 +297,25 @@ export function isClothingPictureBinding(bindingValue: unknown) {
     const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
         ? bindingValue as Record<string, unknown> : {};
     return Array.isArray(binding.provides) && binding.provides.map(String).some((value: string) => value === "clothing" || value === "wardrobe");
+}
+
+/** 角色节点「造型」目录里选定的一套造型（characterImages 的 selected_result）就是这个角色在这张镜头里的身份图：
+ *  造型回答的是「这个人是谁」，不是「只借一身衣服」。旧稿里这类绑定只写了 clothing，读取时一律按身份图认。 */
+export function isCharacterLookPictureBinding(bindingValue: unknown): boolean {
+    const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
+        ? bindingValue as Record<string, any> : undefined;
+    if (!binding) return false;
+    const selection = binding.selection && typeof binding.selection === "object" && !Array.isArray(binding.selection) ? binding.selection as Record<string, any> : {};
+    if (String(selection.mode || "") !== "selected_result") return false;
+    return String(selection.resultId || selection.storageKey || binding.storageKey || "").includes(":character-image:");
+}
+
+/** 这张图实际提供的用途：角色造型图同时是身份图（identity），声明的 other 用途原样保留。 */
+export function pictureBindingPurposes(bindingValue: unknown): string[] {
+    const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
+        ? bindingValue as Record<string, any> : undefined;
+    const provides = Array.isArray(binding?.provides) ? binding!.provides.map(String) : [];
+    return isCharacterLookPictureBinding(binding) && !provides.includes("identity") ? [...provides, "identity"] : provides;
 }
 export const productionPublishScopeSchema = z.object({ sceneId: id.optional(), targetIds: z.array(id).min(1).optional(), output: z.literal("selected").optional() }).strict().refine(scope => Boolean(scope.sceneId || scope.targetIds?.length), "发布范围不能为空");
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */

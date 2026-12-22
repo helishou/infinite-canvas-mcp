@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { directorModules, directorProductionSchema, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { directorModules, directorProductionSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
@@ -90,7 +90,7 @@ test("段级换造型：写 shot.subject_usages 显式选造型绑定，幂等�
     const subject = (source.subject_registry as any[]).find(row => row.id === "P");
     const look = subject.pictureBindings.find((binding: any) => binding.selection?.mode === "selected_result");
     assert.ok(look, "应补一条 selected_result 造型绑定");
-    assert.deepEqual(look.provides, ["clothing"]);
+    assert.deepEqual(look.provides, ["identity", "clothing"], "造型就是这个角色的身份图（同时带出这套造型的服装）");
     assert.equal(look.selection.resultId, "IMAGE_P:character-image:image:look-b");
     assert.equal(look.sourceNode.nodeId, "IMAGE_P");
     const usage = (source.shots as any[])[0].subject_usages[0];
@@ -358,4 +358,31 @@ test("refreshing a stale Studio look baseline unblocks the next explicit selecti
     const saved = await edit("reselect-after-review", look(baseline));
     assert.notDeepEqual(saved.draft.director!.source.shots, director.source.shots);
     assert.equal(createStores(db).tasks.list().length, 0, "repair and reselection never enqueue media");
+});
+
+test("段级换造型后，本段造型图即身份图：readiness 不再报缺少 identity 已选绑定", t => {
+    const service = fixture(t), director = directorV2();
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "look-identity-save", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "look-identity-select", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:look-b" },
+    ] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    const usage = (source.shots as any[])[0].subject_usages[0];
+    assert.equal(usage.pictureBindingMode, "explicit");
+    assert.equal(usage.pictureBindingIds.length, 1);
+    const readiness = service.workflowReadiness("ep", "draft");
+    const segment = readiness.targets.find((target: any) => target.id === "segment:C1") as any;
+    assert.ok(segment, "readiness 应列出 segment:C1");
+    assert.ok(!segment.blockers.some((message: string) => message.includes("已选图片绑定")), JSON.stringify(segment.blockers));
+    assert.equal(segment.identityPictureSuggestions, undefined, "造型已是身份图，不再给出补身份图建议");
+    // 旧稿里这类只写了 clothing 的造型绑定，同样按身份图认。
+    const look = (source.subject_registry as any[]).find(row => row.id === "P").pictureBindings.find((binding: any) => binding.selection?.mode === "selected_result");
+    const legacy = structuredClone(saved.draft.director!);
+    const legacyLook = (legacy.source.subject_registry as any[]).find(row => row.id === "P").pictureBindings.find((binding: any) => binding.id === look.id);
+    legacyLook.provides = ["clothing"];
+    const resolved = resolveSubjectPictureBindingIds((legacy.source.subject_registry as any[]).find(row => row.id === "P"), (legacy.source.shots as any[])[0].subject_usages[0]);
+    assert.deepEqual(resolved.bindingIds, [look.id]);
+    assert.deepEqual(resolved.issues, [], "旧的 clothing-only 造型绑定不再被身份校验拦下");
 });
