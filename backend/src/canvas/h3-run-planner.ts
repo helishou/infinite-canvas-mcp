@@ -7,7 +7,7 @@ import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runti
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
-import { videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
+import { VIDEO_SUBMISSION_UNVERIFIED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
 import { h3VideoSettings } from "./h3-video-request.js";
@@ -193,6 +193,14 @@ export class H3RunPlanner {
                 : undefined;
             return { segment, clip, continuation, submissionRefs };
         });
+        // The duplicate-charge guard belongs to each planned engine POST. Reused
+        // outputs need no POST; dependent cuts inherit the cause through the same
+        // graph as other preflight failures. Preview and submit hash the same facts.
+        for (const child of this.unresolvedVideoSubmissions(normalized.projectId, plans)) {
+            const { nodeId, segmentId } = recordOf(child.params.canvasBinding);
+            diagnostics.push({ nodeId: String(nodeId), segmentId: String(segmentId), code: VIDEO_SUBMISSION_UNVERIFIED,
+                recoveryTaskId: child.id, message: `上次视频请求的回执待核实，本次不重复提交此段。原任务：${child.id}（可用 h3_reclaim_task 单独核对）` });
+        }
         const clips = inspected.map(({ clip }) => clip);
         const fingerprintInput = { projectId: normalized.projectId,
             selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIds: normalized.segmentIds,
@@ -275,7 +283,13 @@ export class H3RunPlanner {
         mark("preview");
         if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error(this.snapshot ? '所选生成输入已变化，请刷新预览' : '生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
         const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
-        if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !preview.readyTargets.length)) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
+        if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !preview.readyTargets.length)) {
+            const held = !preview.readyTargets.length && blocking.find(issue => issue.code === VIDEO_SUBMISSION_UNVERIFIED);
+            if (held) throw Object.assign(new Error(`${VIDEO_SUBMISSION_UNVERIFIED}: ${held.message}`), {
+                code: VIDEO_SUBMISSION_UNVERIFIED, taskId: held.recoveryTaskId, diagnostics: preview.diagnostics,
+            });
+            throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
+        }
         // Preview already validates every selected Clip against the execution projection.
         // A second pass over node defaults can inspect the first pending, unselected Clip.
         const blockedByTarget = new Map<string, BlockedClip>();
@@ -349,29 +363,29 @@ export class H3RunPlanner {
     }
 
     /** Local terminal status frees the UI and queue, but does not authorize a duplicate engine POST. */
-    findUnresolvedVideoSubmission(input: H3RunInput) {
-        const project = this.clips.getProject(input.projectId);
-        if (!project) return null;
-        const requested = this.selectPlans(project, input);
+    private unresolvedVideoSubmissions(projectId: string, requested: readonly H3Plan[]) {
+        const held: RuntimeTask[] = [];
         for (let start = 0; start < requested.length; start += 250) {
             const group = requested.slice(start, start + 250);
             const keys = new Set(group.map(plan => JSON.stringify([plan.nodeId, plan.segmentId])));
             const nodeIds = [...new Set(group.map(plan => plan.nodeId))];
             const segmentIds = [...new Set(group.map(plan => plan.segmentId))];
             for (let offset = 0; ; offset += 500) {
-                const page = this.stores.tasks.list({ kind: "canvas-video", projectId: input.projectId, nodeIds, segmentIds, limit: 500, offset });
-                const found = page.find(child => {
+                const page = this.stores.tasks.list({ kind: "canvas-video", projectId, nodeIds, segmentIds, limit: 500, offset });
+                for (const child of page) {
+                    if (child.status === "succeeded") continue;
                     const binding = recordOf(child.params.canvasBinding);
-                    return binding.projectId === input.projectId && keys.has(JSON.stringify([binding.nodeId, binding.segmentId]))
-                        && child.status !== "succeeded" && videoSubmissionNeedsReconciliation(child, this.stores.tasks.events(child.id));
-                });
-                if (found || page.length < 500) {
-                    if (found) return found;
-                    break;
+                    const key = JSON.stringify([binding.nodeId, binding.segmentId]);
+                    if (binding.projectId !== projectId || !keys.has(key)) continue;
+                    if (videoSubmissionNeedsReconciliation(child, this.stores.tasks.events(child.id))) {
+                        held.push(child);
+                        keys.delete(key);
+                    }
                 }
+                if (!keys.size || page.length < 500) break;
             }
         }
-        return null;
+        return held;
     }
 
     private targetKeys(project: Record<string, unknown>, input: H3RunInput) {

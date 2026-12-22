@@ -245,8 +245,6 @@ export class CanvasH3Runner {
             }
             return duplicate;
         }
-        const held = this.planner.findUnresolvedVideoSubmission(normalized);
-        if (held) throw new EngineVideoStatusUnverified("此 Clip 的原引擎请求尚未核实", String(held.params.parentTaskId || held.id));
         const stages: Record<string, number> = {};
         let stageAt = performance.now();
         const mark = (name: string) => { const now = performance.now(); stages[name] = Math.round(now - stageAt); stageAt = now; };
@@ -260,7 +258,7 @@ export class CanvasH3Runner {
             throw workflowRevisionChanged("固定版本的 Clip 未进入运行计划");
         }
         mark("buildRunPlan");
-        if (blockedPlans.length) logger.warn("H3 批量运行跳过参考素材不完整的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
+        if (blockedPlans.length) logger.warn("H3 批量运行跳过预检未通过的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
         const frozenInput = { ...normalized, runPlan };
         const created = clientTaskId
             ? this.stores.tasks.create(clientTaskId, "canvas-h3-run", frozenInput, {})

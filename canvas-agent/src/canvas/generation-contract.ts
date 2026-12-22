@@ -7,7 +7,7 @@ export function summarizeBatchPreflight(readyCount: number, blockedCount: number
 }
 export type BatchPreflightSummary = ReturnType<typeof summarizeBatchPreflight>;
 
-export type H3PreflightCause = { code: string; nodeId: string; segmentId: string; message: string };
+export type H3PreflightCause = { code: string; nodeId: string; segmentId: string; message: string; recoveryTaskId?: string };
 export type H3PreflightIssue = H3PreflightCause & { rootCause?: H3PreflightCause };
 
 export type H3ExecutionPreview = {
