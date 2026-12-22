@@ -126,7 +126,7 @@ export function resolveH3AuthoredReferences(prompt: string, references: Compiled
             const old = prior.get(source);
             const existing = current && match.pictures.includes(current.ordinal) ? current.ordinal : undefined;
             const oldSlot = old && match.pictures.includes(old.ordinal) ? old.ordinal : undefined;
-            const target = existing ?? (strict ? undefined : oldSlot ?? (match.pictures.length === 1 ? match.pictures[0] : undefined));
+            const target = existing ?? (strict ? undefined : oldSlot ?? (old ? (match.pictures.find(slot => !effectiveSet.has(slot)) ?? (match.pictures.length ? match.pictures[0] : undefined)) : undefined));
             const targetRef = target && byPicture.get(target);
             if (!target || !targetRef) {
                 fail(`<Subject ${n}>（${match.name}）引用 <Picture ${source}> 与主体不符；允许的图片：${match.pictures.map(slot => `<Picture ${slot}>`).join("、")}`);
