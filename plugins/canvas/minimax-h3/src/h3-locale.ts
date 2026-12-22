@@ -54,6 +54,7 @@ const labels = {
     cancelScopeHint: ["画布立即停止，不再提交后续 Clip；已派发的引擎任务可能继续，但不会自动回写", "Stop in Canvas and skip later Clips. Dispatched engine jobs may continue without writing back."],
     cancelUnavailableHint: ["缺少父任务 ID，无法取消；请使用重置操作", "The parent task ID is missing; use reset to recover"],
     generationCancelled: ["已取消生成", "Generation cancelled"],
+    generationBindingReleased: ["已解除失效任务绑定", "Cleared the obsolete task binding"],
     generationAlreadyFinished: ["任务已结束", "The task has already finished"],
     loraPresetName: ["LoRA 组合名称", "LoRA combination name"],
     loraPresetDefaultName: ["组合", "Combination"],

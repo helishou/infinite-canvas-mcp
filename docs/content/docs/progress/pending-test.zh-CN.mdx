@@ -9,6 +9,7 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 - 从 草稿就绪摘要的 `nextIdentityPictureRead`（或直接用 `view: identity_suggestions`）中选择目标 Clip 的 `identityPictureSuggestions`，原样放入单条 `production_edit` 的 `apply_director_identity_picture_suggestions` 操作（字段 `suggestions`）。可先用 `production_preflight(action: edit)` 原样预演，核对哪些段会补画布参考、哪些尚无落点，且预演不增加版本、不建任务或回执。身份图应追加到现有参考，不替换衣装、不重排图号、不重写 Clip 正文。身份有歧义、另一张图会带入竞争衣装、已有选图变化或媒体未归档时，不自动写入。用写入回执的 `nextRead` 仅回查此次修改的 Clip 及剩余阻塞。
 
+- 在 H3 节点等待停止一段时切换另一段，应仍可操作。旧父任务缺失时仅解除原段的失效绑定；旧 Backend 仍报告 running 时不得显示已停止或重复出片。
 - 在制作台分别停止排队中、已派发到引擎和一采待确认的 H3 Clip。画布不等引擎即停止，原已选成片仍可用，同批后续 Clip 不再派发。
 - 用带旧造型校验记录的正式 Clip 在制作台切换角色造型：首次冲突应同步该段，核对后再次选择可落库；不覆盖同期编辑，不触发生成或改变已有视频。
 - 恢复提示词、镜头、参考与设置一致的正式 Clip 历史成片，刷新后应显示已生成，无需重跑；证据不足的旧成片仍可预览。两页同时改同段造型，后提交的一页应刷新参考并保留对方的选择。

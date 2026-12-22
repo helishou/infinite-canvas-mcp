@@ -1,3 +1,4 @@
+import { checkH3StopBinding } from "../canvas/h3-stop-binding.js";
 import { publicRecoverySummary } from "../drama/media-recovery.js";
 import type { RuntimeTaskStatus } from "../db.js";
 import type { Stores } from "../stores/types.js";
@@ -155,6 +156,10 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     try {
       const taskId = String(req.params.id);
       current = stores.tasks.get(taskId);
+      if (req.body?.binding !== undefined) {
+        const releasedBinding = checkH3StopBinding(stores, taskId, current ?? null, req.body.binding);
+        if (releasedBinding) return void res.json({ ok: true, releasedBinding });
+      }
       if (!current)
         return void res
           .status(404)
@@ -192,6 +197,9 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       const message = error instanceof Error ? error.message : String(error);
       // 终态任务（succeeded/failed/cancelled）不可取消：409 附带 code+task，
       // 前端据此重新对账并退出生成中，而不是只弹 toast 后原地卡住。
+      if ((error as { code?: string })?.code === "TASK_BINDING_CHANGED") {
+        return void res.status(409).json({ ok: false, error: message, code: "TASK_BINDING_CHANGED" });
+      }
       if (current) current = stores.tasks.get(current.id);
       const terminal = current && ["succeeded", "failed", "cancelled"].includes(String(current.status));
       if (terminal) {
