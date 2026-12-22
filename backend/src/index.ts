@@ -15,7 +15,7 @@ import { registerComfyRoutes } from "./server/comfy-routes.js";
 import { BackendEventBus } from "./events.js";
 import { nonvideoStartupBacklog } from "./runtime/nonvideo-startup-backlog.js";
 import { createBackendRuntimeContext } from "./runtime/context.js";
-import { holdUnknownSubmission, submissionDecision, submissionDiagnostic } from "./engine-contract/submission-outcome.js";
+import { archiveRetiredWithoutReceipt, retiredWorkflowKind } from "./runtime/retired-workflow-recovery.js";
 import { VideoConcatBackend } from "./engine-contract/video-concat.js";
 import { SubtitleTranscribeBackend } from "./runtime/subtitle-transcribe.js";
 import { registerSubtitleTranscribeRoutes } from "./server/subtitle-transcribe-routes.js";
@@ -821,6 +821,7 @@ async function startBackendHttpServer() {
   const nonvideoBacklog = nonvideoStartupBacklog(db, new Set(recoveryTasks.map(t => t.id)));
   const resumeNonvideo = (task: (typeof recoveryTasks)[number]) => {
     if (task.status !== "queued" && task.status !== "running") return;
+    if (retiredWorkflowKind(task.kind)) { archiveRetiredWithoutReceipt(db,task.id); return; }
     switch (task.kind) {
       case "canvas-image": return canvasImageDispatcher.resume(task);
       case "canvas-text": return canvasTextDispatcher.resume(task);
@@ -915,38 +916,6 @@ async function startBackendHttpServer() {
       });
       stores.tasks.addEvent(task.id, "status", { status: "failed" });
       continue;
-    }
-    // 已提交的 ComfyUI/RunningHub 子任务按各自远端 ID 恢复观察；只把未提交且没有
-    // 可安全重放的本地队列意图标记失败，避免猜测任务是否已计费。
-    if (task.kind.startsWith("comfyui:") || task.kind.startsWith("runninghub:")) {
-      const events = stores.tasks.events(task.id);
-      const submitted = events.find((e) => e.type === "submitted")?.payload;
-      const promptId = task.kind.startsWith("runninghub:") ? submitted?.taskId : submitted?.promptId;
-      const decision = submissionDecision(task, events);
-      // 确定没提交（可安全重提）或已拿到远端 ID（resume 会恢复观察）的任务保持原状。
-      if (decision === "resubmit" || decision === "observe") continue;
-      const createdTs = task.createdAt ? new Date(task.createdAt).getTime() : 0;
-      // 超过 24 小时的 ComfyUI 任务，其 history 早被 ComfyUI 清理，resume 观察必然超时失败。
-      const tooOld = task.kind.startsWith("comfyui:") && createdTs > 0 && Date.now() - createdTs > 24 * 60 * 60 * 1000;
-      if (decision === "reconcile" && !tooOld) {
-        // 提交窗口内的 unknown 既不重提也不误判失败：保留 running 并写明核对入口。
-        holdUnknownSubmission(stores.tasks, task.id, "backend 重启后未找到远端提交回执");
-        continue;
-      }
-      if (typeof promptId !== "string" || !promptId || tooOld) {
-        stores.tasks.update(task.id, {
-          status: "failed",
-          error:
-            decision === "reconcile"
-              ? submissionDiagnostic("backend 重启后提交状态仍未确认且已超过可恢复窗口（孤儿任务回收）")
-              : tooOld && promptId
-                ? "backend 重启后该 ComfyUI 任务已超过 24 小时，history 已不可恢复，已自动置为失败（孤儿任务回收）"
-                : task.kind.startsWith("runninghub:")
-                  ? "backend 重启后该 RunningHub 任务没有远端 taskId，无法安全恢复，已自动置为失败（孤儿任务回收）"
-                  : "backend 重启后该 ComfyUI 任务没有 promptId，无法安全恢复，已自动置为失败（孤儿任务回收）",
-        });
-        stores.tasks.addEvent(task.id, "status", { status: "failed" });
-      }
     }
     // canvas-*/direct-* 类型：上面的 resume 循环已尝试恢复，此处不再处理
   }
