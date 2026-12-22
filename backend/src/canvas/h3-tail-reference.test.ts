@@ -6,16 +6,17 @@ import { createStores } from "../stores/index.js";
 import { CanvasH3Runner } from "./h3-runner.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 
-for (const crossNode of [false, true]) test(crossNode
-    ? "跨 H3 节点沿正式边界独立运行仍提交上一段的准确尾帧"
-    : "单独运行下一段追加尾帧参考，保留保存模式且不启用潜空间续写", async (t) => {
+for (const crossNode of [false, true]) for (const prewritten of [false, true]) test(
+    `${crossNode ? "跨节点正式边界" : "同一节点独立运行"}：投递准确尾帧，${prewritten ? "已写入的接续正文只保留一次" : "不补写缺失的接续正文"}`, async (t) => {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const stores = createStores(db);
     const previous = stores.media.store(Buffer.from("previous-video"), { name: "previous.mp4", mimeType: "video/mp4", category: "output" });
     const tail = stores.media.store(Buffer.from("captured-image"), { name: "tail.png", mimeType: "image/png", category: "input" });
     const source = { id: "previous", mode: "t2v", prompt: "Previous shot", tailFrameContinuation: !crossNode, motionContextEnabled: false, result: stores.media.url(previous), resultStorageKey: previous.storageKey };
-    const destination = { id: "next", mode: "t2v", prompt: "The next shot follows its own camera plan." };
+    const cue = "Keep the hand on the door, then show the transition after the opening.";
+    const saved = "The next shot follows its own camera plan." + (prewritten ? `\n${cue}` : "");
+    const destination = { id: "next", mode: "t2v", prompt: saved };
     db.createCanvasProject({ id: "tail-project", nodes: crossNode ? [
         { id: "h3", type: "minimax-h3", metadata: { segments: [{ ...destination, productionClipProjection: { targetId: "b" } }] } },
         { id: "previous-node", type: "minimax-h3", metadata: { segments: [{ ...source, productionClipProjection: { targetId: "a" } }] } },
@@ -63,13 +64,13 @@ for (const crossNode of [false, true]) test(crossNode
     assert.equal(submitted[0].params!.mode, "ref2va");
     assert.equal(submitted[0].params!.motionContextEnabled, undefined);
     assert.deepEqual(submitted[0].videoReferences, []);
-    assert.match(String(submitted[0].prompt), /follows its own camera plan/);
-    assert.match(String(submitted[0].prompt), /show the transition after the opening/);
+    assert.equal(submitted[0].prompt, saved, "尾帧作为媒体提交，不应改写可见正文");
+    assert.equal(submitted[0].prompt.split(cue).length - 1, prewritten ? 1 : 0);
     const log = stores.logs.list({ projectId: "tail-project", nodeId: "h3", segmentId: "next", limit: 1 })[0];
     assert.equal((log.params.submission as Record<string, any>).actualReferences[0].role, "motion_reference");
     assert.equal((log.params.submission as Record<string, any>).actualReferences[0].runtime, true);
     assert.deepEqual((log.params.submission as Record<string, any>).editableReferences, []);
-    assert.equal((log.params.submission as Record<string, any>).authoredPrompt, "The next shot follows its own camera plan.");
+    assert.equal((log.params.submission as Record<string, any>).authoredPrompt, saved);
     assert.equal((log.params.submission as Record<string, any>).continuation.requestedMode, "t2v");
     assert.equal((log.params.submission as Record<string, any>).continuation.runtimeMode, "ref2va");
     const generationSettings = log.params.generationSettings as Record<string, unknown>;
@@ -80,7 +81,7 @@ for (const crossNode of [false, true]) test(crossNode
     assert.equal((submitted[0].params!.canvasBinding as Record<string, unknown>).generationLogId, log.id);
     const next = (stores.projects.get("tail-project")!.nodes as any[])[0].metadata.segments[crossNode ? 0 : 1];
     assert.equal(next.mode, "t2v");
-    assert.equal(next.prompt, "The next shot follows its own camera plan.");
+    assert.equal(next.prompt, saved);
     assert.equal(next.referenceBindings?.length || 0, 0, "运行时尾帧不能回写为参考绑定");
     assert.equal(next.refItems?.length || 0, 0);
 });
