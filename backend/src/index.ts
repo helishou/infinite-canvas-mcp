@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { startHostedHermes } from "./drama/hosted-hermes.js";
 import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 import { DirectorSubagents, registerDirectorSubagentRoutes } from "./drama/director-subagents.js";
 import fs from "node:fs";
@@ -135,6 +136,7 @@ async function startBackendHttpServer() {
   applyNetworkSettings(config, stores.settings.get(NETWORK_SETTINGS_KEY));
   markStartupStage("databaseAndStores");
   const events = new BackendEventBus();
+  const hostedHermes = startHostedHermes(db.db, events, {log: (status, details) => logger.warn("hosted-hermes " + status, details)});
   const writeBackStandaloneH3Task = async (
     task: import("./db.js").RuntimeTask,
   ) => {
@@ -1015,6 +1017,7 @@ async function startBackendHttpServer() {
   const shutdown = (signal: string) => {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
+    hostedHermes.stop();
     stopRuntimeMonitor();
     nonvideoBacklog.stop();
     stopH3OrphanSweep();
@@ -1048,6 +1051,7 @@ async function startBackendHttpServer() {
   // tsx --watch 默认用 SIGINT 重启：Express 5 异步关闭、可能不触发 SIGINT 监听器，
   // 补一个 beforeExit 走同样收尾，避免每次热重载都卡到 10s 兜底才退。
   process.on("beforeExit", () => {
+    hostedHermes.stop();
     db.close();
   });
 
