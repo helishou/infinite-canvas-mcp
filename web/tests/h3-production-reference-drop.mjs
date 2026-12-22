@@ -82,10 +82,17 @@ try {
     const a = ref("blocking", "blocking", "frame composition");
     const targetRefs = [ref("mountain", "scene"), ref("prop", "prop")];
     let resetSequence = 0;
+    // Each theme starts with a freshly authored prompt and reference list.
+    // Runtime writes deliberately preserve pending citation witnesses, so a
+    // fixture reset must explicitly discard the previous theme's witness.
+    const freshProjection = group => {
+        const { referencePromptBaseline: _prior, ...projection } = row(group).productionClipProjection || {};
+        return projection;
+    };
     const reset = () => db.applyCanvasProjectOperations(canvasId, undefined, [
         { type: "update_node", id: left.nodeId, patch: { position: { x: 390, y: 140 }, width: 2600, height: 905 } },
-        { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id], h3CharacterGroups: {} } },
-        { type: "update_h3_segment", nodeId: right.nodeId, segmentId: right.segmentId, patch: { prompt, referenceBindings: targetRefs, referenceOrder: targetRefs.map(item => item.id) } },
+        { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id], h3CharacterGroups: {}, referencePromptBaseline: null, productionClipProjection: freshProjection(left) } },
+        { type: "update_h3_segment", nodeId: right.nodeId, segmentId: right.segmentId, patch: { prompt, referenceBindings: targetRefs, referenceOrder: targetRefs.map(item => item.id), referencePromptBaseline: null, productionClipProjection: freshProjection(right) } },
     ], { operationId: "reset-" + (++resetSequence), runtimeWrite: true, source: { kind: "system" } });
     reset();
     db.applyCanvasProjectOperations(canvasId, undefined, ["alternate", "extra"].map((key, index) => ({
