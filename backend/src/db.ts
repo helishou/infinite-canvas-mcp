@@ -3410,6 +3410,18 @@ export class BackendDatabase {
         return row && Number.isSafeInteger(Number(row.sequence)) ? Number(row.sequence) : undefined;
     }
 
+    /** Keyset cursor over just the stopped reviews; do not decode prompt/plan/history
+     * or let a permanently unavailable old receipt starve a later one. */
+    listParkedVideoReviewIds(afterId: string, limit: number): string[] {
+        return (this.db.prepare(`SELECT id FROM tasks t WHERE status IN ('failed','cancelled') AND id>?
+            AND (result_json IS NULL OR json_valid(result_json))
+            AND NOT COALESCE(json_extract(result_json, '$.submissionReviewDisposition') IN ('archived_unverified','released_cancelled'),0)
+            AND ((status='failed' AND kind='canvas-h3-run' AND json_type(result_json, '$.submissionReviewChildTaskId')='text')
+              OR (kind='canvas-video' AND (json_extract(result_json, '$.engineSubmissionPending')=1
+                  OR error LIKE '%ENGINE_VIDEO_STATUS_UNVERIFIED%'
+                  OR (status='cancelled' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.type IN ('engine_video_request','engine_submitted')))))) ORDER BY id LIMIT ?`).all(afterId, limit) as Array<{ id: string }>).map(row => row.id);
+    }
+
     /** 启动恢复只读取最新候选；已结束任务仅限仍被 H3 画布绑定或日志未收口。 */
     listStartupRecoveryTasks(boundH3ParentIds: string[], limit = 10): RuntimeTask[] {
         const rows = this.db.prepare(`

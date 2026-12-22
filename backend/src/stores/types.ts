@@ -123,7 +123,7 @@ export type Stores = {
     canvasFolders: CanvasFolderStore;
     assets: AssetStore;
     media: MediaStore;
-    tasks: TaskStore;
+    tasks: TaskStore & { listParkedVideoReviewIds(afterId: string, limit: number): string[] };
     logs: GenerationLogStore;
     mcpObservability: McpObservabilityStore;
     settings: SettingStore;

@@ -4,16 +4,20 @@ import { readSubmission } from "../engine-contract/submission-outcome.js";
 export const VIDEO_NOT_SUBMITTED = "ENGINE_VIDEO_NOT_SUBMITTED";
 export const VIDEO_SUBMISSION_UNVERIFIED = "ENGINE_VIDEO_STATUS_UNVERIFIED";
 
+export const VIDEO_RECEIPT_ARCHIVED = "ENGINE_VIDEO_RECEIPT_ARCHIVED";
+export const VIDEO_RECEIPT_ARCHIVED_PHASE = "submission_archived_unverified";
+export const archivedVideoReceipt = (task: RuntimeTask) => task.result?.submissionReviewDisposition === "archived_unverified";
+
 export class EngineVideoStatusUnverified extends Error {
     readonly code = VIDEO_SUBMISSION_UNVERIFIED;
     constructor(detail: string, readonly taskId?: string) {
-        super(`${VIDEO_SUBMISSION_UNVERIFIED}: ${detail}；请按原任务回捞，不要重新生成`);
+        super(`${VIDEO_SUBMISSION_UNVERIFIED}: ${detail}；系统会按原回执自动核对，不会重新提交`);
     }
 }
 
 /** A stopped local observer is not proof that the original remote job stopped. */
 export function videoSubmissionNeedsReconciliation(task: RuntimeTask, events: RuntimeTaskEvent[] = []) {
-    if (task.kind !== "canvas-video" || task.status === "succeeded") return false;
+    if (task.kind !== "canvas-video" || task.status === "succeeded" || archivedVideoReceipt(task) || task.result?.submissionReviewDisposition === "released_cancelled") return false;
     const lastBoundary = events.findLast(event => [
         "submission_not_submitted", "submission_unknown", "submission_intent", "engine_terminal_observed", "engine_cancel_confirmed", "result",
     ].includes(event.type));

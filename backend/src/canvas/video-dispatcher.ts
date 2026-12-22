@@ -17,8 +17,8 @@ import { prepareCanvasGenerationTarget, prepareCanvasVideoTrimTarget } from "./g
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
-import { readSubmission, submissionDiagnostic, writeSubmission } from "../engine-contract/submission-outcome.js";
-import { EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
+import { readSubmission, writeSubmission } from "../engine-contract/submission-outcome.js";
+import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
 import { CanvasEngineClient, EngineRequestError, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
@@ -26,15 +26,17 @@ import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
 export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
 
-const UNKNOWN_ENGINE_SUBMISSION = "引擎提交回执缺失、不完整或与任务不符。请先在原执行引擎的任务列表核对状态，避免重复生成";
+const UNKNOWN_ENGINE_SUBMISSION = "原执行引擎未返回可核实的提交回执";
 
 class EngineVideoCancelled extends Error {
     constructor(readonly taskId: string) { super("执行引擎已取消原视频任务"); }
 }
 
-async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, signal: AbortSignal, telaReceiptClient?: CanvasEngineClient, requireTaskId = false) {
+type EngineVideoObservation = Awaited<ReturnType<CanvasEngineClient["waitVideo"]>>;
+
+async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, signal: AbortSignal, telaReceiptClient?: CanvasEngineClient, requireTaskId = false, terminal?: EngineVideoObservation) {
     try {
-        const observed = await engine.waitVideo(taskId, { signal, requireTaskId });
+        const observed = terminal ?? await engine.waitVideo(taskId, { signal, requireTaskId });
         if (observed.status === "cancelled") throw new EngineVideoCancelled(taskId);
         // The gateway's video compatibility route reports cancelled Tela jobs as failed.
         if (observed.status === "failed" && telaReceiptClient) {
@@ -205,7 +207,7 @@ export class CanvasVideoDispatcher {
     retry(task: RuntimeTask) {
         if (task.kind !== "canvas-video") throw new Error(`任务类型 ${task.kind} 不是画布视频任务`);
         const events = this.stores.tasks.events(task.id);
-        if (videoSubmissionNeedsReconciliation(task, events) || this.engineReceipt(task, events)?.incomplete
+        if (videoSubmissionNeedsReconciliation(task, events) || (!archivedVideoReceipt(task) && this.engineReceipt(task, events)?.incomplete)
             || (task.status === "running" && task.executor === "engine")) {
             throw new EngineVideoStatusUnverified(UNKNOWN_ENGINE_SUBMISSION, task.id);
         }
@@ -287,34 +289,52 @@ export class CanvasVideoDispatcher {
         if (this.reconciling.has(id) || this.restoringResults.has(id) || this.videoObservers.has(id)) return task;
         this.reconciling.add(id);
         try {
+            if (archivedVideoReceipt(task)) return await this.recoverOriginal(task, false, true);
             return await this.recoverOriginal(task, !pending || (task.status === "cancelled" && task.result?.engineSubmissionPending !== true));
         } finally {
             this.reconciling.delete(id);
         }
     }
 
-    /** A restart may encounter a receipt that was still pending when Canvas
-     * stopped waiting. Observe it once using the original identity only.
-     * A cancelled task is a user decision, not a startup recovery candidate. */
-    async restoreParked(selected: RuntimeTask): Promise<RuntimeTask | null> {
+    /** Automatic recovery is read-only at the engine. Only the background sweep
+     * consumes the finite review budget, never a page refresh or a manual click. */
+    async restoreParked(selected: RuntimeTask, countMiss = false): Promise<RuntimeTask | null> {
         const task = this.stores.tasks.get(selected.id);
-        if (task?.kind !== "canvas-video" || task.status !== "failed" || task.result?.engineSubmissionPending !== true
+        const stoppedOnly = task?.status === "cancelled" && countMiss;
+        if (task?.kind !== "canvas-video" || !(stoppedOnly || task.status === "failed" || task.status === "running" && !!task.error)
             || this.reconciling.has(task.id) || this.restoringResults.has(task.id) || this.videoObservers.has(task.id)) return null;
+        // Let the cancellation finish propagating. Startup itself never resumes a
+        // cancelled observer; a later sweep inspects only the original status.
+        if (stoppedOnly && !task.result?.submissionReviewAttempts && Date.now() - Date.parse(task.updatedAt) < 30_000) return null;
         const events = this.stores.tasks.events(task.id);
-        if (!videoSubmissionNeedsReconciliation(task, events)
-            || !events.some(event => event.type === "engine_submitted" || event.type === "engine_video_request")) return null;
+        if (!videoSubmissionNeedsReconciliation(task, events)) return null;
         this.reconciling.add(task.id);
         try {
-            return await this.recoverOriginal(task, false, true);
+            return await this.recoverOriginal(task, false, true, stoppedOnly);
         } catch (error) {
-            if (error instanceof EngineVideoStatusUnverified) return null;
-            throw error;
+            if (!(error instanceof EngineVideoStatusUnverified)) throw error;
+            const live = this.stores.tasks.get(task.id);
+            if (!countMiss || !live || live.status !== task.status || archivedVideoReceipt(live)) return null;
+            // A known successful original waiting on local archival is not an unknown submission.
+            if (this.stores.tasks.events(task.id).findLast(e => e.type === "engine_terminal_observed")?.payload.status === "succeeded") return null;
+            const attempts = Number(live.result?.submissionReviewAttempts || 0) + 1;
+            const review = { ...live.result, submissionReviewAttempts: attempts };
+            if (attempts < 3) {
+                this.stores.tasks.update(task.id, { result: review });
+                return null;
+            }
+            const message = `${VIDEO_RECEIPT_ARCHIVED}: 自动核对 3 次仍无有效回执，已归档并释放本段；原请求是否执行未知，没有重新提交`;
+            const archived = this.stores.tasks.update(task.id, { status: stoppedOnly ? "cancelled" : "failed", error: message,
+                result: { ...review, engineSubmissionPending: undefined, submissionReviewDisposition: "archived_unverified" } });
+            this.stores.tasks.addEvent(task.id, "submission_review_archived", { attempts, outcome: "unknown", reason: error.message });
+            if (!stoppedOnly) this.projectFailure(archived, message);
+            return archived;
         } finally {
             this.reconciling.delete(task.id);
         }
     }
 
-    private async recoverOriginal(task: RuntimeTask, useLegacyReclaim = false, requireTaskId = false): Promise<RuntimeTask> {
+    private async recoverOriginal(task: RuntimeTask, useLegacyReclaim = false, requireTaskId = false, stoppedOnly = false): Promise<RuntimeTask> {
         const id = task.id;
         const submission = this.recoveryTarget(task);
         let target: EngineChannelTarget, engineTaskId: string;
@@ -333,35 +353,59 @@ export class CanvasVideoDispatcher {
                 const current = this.stores.tasks.get(id)!;
                 const message = `${VIDEO_NOT_SUBMITTED}: 原引擎已确认本次请求未提交生成任务，可以重新生成`;
                 const safe = this.stores.tasks.update(id, { status: current.status === "cancelled" ? "cancelled" : "failed",
-                    error: message, result: { ...current.result, engineSubmissionPending: undefined } });
-                this.projectFailure(safe, message);
+                    error: message, result: { ...current.result, engineSubmissionPending: undefined,
+                        ...(stoppedOnly ? { submissionReviewDisposition: "released_cancelled" } : {}) } });
+                if (safe.status !== "cancelled") this.projectFailure(safe, message);
                 return safe;
             }
             target = exact.target;
             engineTaskId = exact.receipt.taskId;
             this.recordEngineAcceptance(id, target, String(task.input.model), exact.receipt, exact.expected);
         }
+        // The ID alone is not evidence that the remote job is active. Inspect it
+        // once before reopening a parked task; reuse a terminal response for import.
+        let terminal: EngineVideoObservation | undefined;
+        if (requireTaskId) {
+            const probe = new CanvasEngineClient(target.baseUrl, target.token, 5_000);
+            try {
+                const observation = await probe.waitVideo(engineTaskId, { requireTaskId: true, maxTransient: 0, singleObservation: true });
+                if (["succeeded", "failed", "cancelled"].includes(observation.status)) terminal = observation;
+            } catch (error) {
+                if (!(error instanceof EngineRequestError)) throw error;
+                throw new EngineVideoStatusUnverified(`原视频状态回执无效或不可查询（HTTP ${error.status}）`, id);
+            }
+        }
         const latest = this.stores.tasks.get(id)!;
+        if (stoppedOnly) {
+            if (latest.status !== "cancelled") return latest;
+            if (!terminal) return latest.result?.submissionReviewAttempts
+                ? this.stores.tasks.update(id, { result: { ...latest.result, submissionReviewAttempts: undefined } }) : latest;
+            // Confirmation releases the old hold; it never publishes a cancelled
+            // result or adopts it into the Clip. The remote ID stays in history.
+            this.stores.tasks.addEvent(id, "cancelled_receipt_resolved", { engineTaskId, status: terminal.status });
+            return this.stores.tasks.update(id, { result: { ...latest.result, engineSubmissionPending: undefined,
+                submissionReviewDisposition: "released_cancelled", originalEngineStatus: terminal.status } });
+        }
         // A new local cancel while the receipt lookup was in flight must win.
         if (latest.status === "cancelled" && task.status !== "cancelled") return latest;
         const log = this.stores.logs.list({ runtimeTaskId: id, limit: 1 })[0];
         const current = this.stores.tasks.update(id, { status: "running", progress: Math.max(latest.progress, 0.05), error: null,
-            ...(task.status === "cancelled" ? { result: { ...latest.result, recoveredCancelledVideo: true } } : {}) });
+            result: { ...latest.result, submissionReviewAttempts: archivedVideoReceipt(task) ? latest.result?.submissionReviewAttempts : undefined, ...(task.status === "cancelled" ? { recoveredCancelledVideo: true } : {}) } });
         const input = task.input as CanvasVideoGenerationInput;
         const plan: Plan = { input, kind: "engine", engine: target };
         // The poll ends before media import / projection does. Keep the claim
         // for those steps as well so a sweeper cannot race a second import.
         this.restoringResults.add(id);
-        void this.waitReclaimed(current, engineTaskId, target, plan, log?.id ?? null, requireTaskId)
+        void this.waitReclaimed(current, engineTaskId, target, plan, log?.id ?? null, requireTaskId, terminal)
             .catch((error) => this.fail(current, input, error, log?.id ?? null, Date.now()))
             .finally(() => this.restoringResults.delete(id));
         return current;
     }
 
-    private async waitReclaimed(task: RuntimeTask, engineTaskId: string, target: EngineChannelTarget, plan: Plan, logId: string | null, requireTaskId = false) {
+    private async waitReclaimed(task: RuntimeTask, engineTaskId: string, target: EngineChannelTarget, plan: Plan, logId: string | null, requireTaskId = false, terminal?: EngineVideoObservation) {
         const engine = new CanvasEngineClient(target.baseUrl, target.token);
         const finished = await this.observe(task.id, engine, engineTaskId,
-            this.isTelaSubmission(task.id) ? new CanvasEngineClient(target.baseUrl, target.token, 5_000) : undefined, requireTaskId);
+            this.isTelaSubmission(task.id) ? new CanvasEngineClient(target.baseUrl, target.token, 5_000) : undefined, requireTaskId, terminal);
         if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
         this.assertActive(task.id);
         const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
@@ -379,7 +423,7 @@ export class CanvasVideoDispatcher {
             && !videoSubmissionNeedsReconciliation(task, events)) return;
         const input = task.input as CanvasVideoGenerationInput;
         this.reconciling.add(task.id);
-        void this.recoverOriginal(task).catch(error => this.fail(task, input, error))
+        void this.recoverOriginal(task, false, archivedVideoReceipt(task)).catch(error => this.fail(task, input, error))
             .finally(() => this.reconciling.delete(task.id));
     }
 
@@ -427,12 +471,12 @@ export class CanvasVideoDispatcher {
         return cancelled;
     }
 
-    private async observe(id: string, engine: CanvasEngineClient, remoteId: string, telaReceiptClient?: CanvasEngineClient, requireTaskId = false) {
+    private async observe(id: string, engine: CanvasEngineClient, remoteId: string, telaReceiptClient?: CanvasEngineClient, requireTaskId = false, terminal?: EngineVideoObservation) {
         this.assertActive(id);
         const controller = new AbortController();
         this.videoObservers.set(id, controller);
         try {
-            const observed = await observeEngineVideo(engine, remoteId, controller.signal, telaReceiptClient, requireTaskId);
+            const observed = await observeEngineVideo(engine, remoteId, controller.signal, telaReceiptClient, requireTaskId, terminal);
             this.stores.tasks.addEvent(id, "engine_terminal_observed", { engineTaskId: remoteId, status: observed.status });
             if (observed.errorCode === MISSING_RUNNER_NODE) throw new MissingRunnerNode(observed.error || "执行实例缺少工作流必需节点，请修正后重试");
             return observed;
@@ -471,13 +515,13 @@ export class CanvasVideoDispatcher {
     /** 产物落盘与节点回写：正常执行与引擎回捞共用，避免两条路径写出不同状态。 */
     private finish(task: RuntimeTask, plan: Plan, media: Record<string, unknown>, logId: string | null, startedAt: number, recoveredCancelledVideo = false) {
         if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
-        if (plan.input.projectId && plan.input.nodeId) {
+        if (!archivedVideoReceipt(task) && plan.input.projectId && plan.input.nodeId) {
             const written = this.stores.projects.writeBackCanvasVideoTask({ ...task, status: "succeeded", result: { media: [media], ...(recoveredCancelledVideo ? { recoveredCancelledVideo: true } : {}) } },
                 plan.input as Required<Pick<CanvasVideoGenerationInput, "projectId" | "nodeId" | "prompt" | "model">>, media);
             if (!written) throw new Error("视频任务已失去节点绑定，放弃迟到结果");
         }
         if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
-        this.stores.tasks.update(task.id, { status: "succeeded", progress: 1, error: null, result: { media: [media] } });
+        this.stores.tasks.update(task.id, { status: "succeeded", progress: 1, error: null, result: { ...(archivedVideoReceipt(task) ? task.result : {}), media: [media] } });
         this.stores.tasks.addEvent(task.id, "result", { media: [media] });
         if (logId) this.stores.logs.update(logId, { status: "success", outputs: [media], finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - startedAt) });
     }
@@ -880,7 +924,7 @@ export class CanvasVideoDispatcher {
                 const sameSlot = input.loopOutput ? previous.loopOutput?.loopNodeId === input.loopOutput.loopNodeId
                     && previous.loopOutput?.roundIndex === input.loopOutput.roundIndex
                     && previous.loopOutput?.slotIndex === input.loopOutput.slotIndex : !previous.loopOutput;
-                if (!sameSlot) continue;
+                if (!sameSlot || archivedVideoReceipt(task)) continue;
                 if (["queued", "running"].includes(task.status)) return task;
                 if (task.status !== "succeeded" && videoSubmissionNeedsReconciliation(task, this.stores.tasks.events(task.id))) {
                     throw new EngineVideoStatusUnverified(UNKNOWN_ENGINE_SUBMISSION, task.id);
@@ -936,7 +980,7 @@ export class CanvasVideoDispatcher {
     }
 
     private park(task: RuntimeTask, detail: string) {
-        const message = submissionDiagnostic(detail.includes("ENGINE_VIDEO_STATUS_UNVERIFIED") ? detail : new EngineVideoStatusUnverified(detail, task.id).message);
+        const message = detail.includes("ENGINE_VIDEO_STATUS_UNVERIFIED") ? detail : new EngineVideoStatusUnverified(detail, task.id).message;
         const events = this.stores.tasks.events(task.id);
         // Persist explicit unknown even for old tasks with no receipt/intention event.
         if (!this.engineReceipt(task, events)) writeSubmission(this.stores.tasks, task.id, { outcome: "unknown", retryClass: "reconcile_submission", provider: "local" });

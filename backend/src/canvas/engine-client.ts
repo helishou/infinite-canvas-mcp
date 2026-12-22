@@ -290,7 +290,7 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
@@ -330,6 +330,7 @@ export class CanvasEngineClient {
                 return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error),
                     ...(missingNode ? { errorCode: MISSING_RUNNER_NODE } : {}) };
             }
+            if (options.singleObservation) return { status, media: [] };
             await delay(pollMs, undefined, { signal });
         }
         throw new EngineRequestError("等待视频任务超时；任务仍在运行，可用 task_id 轮询", 504, taskId);

@@ -4,7 +4,7 @@ import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/ru
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
-import { EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
+import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
@@ -468,6 +468,12 @@ export class CanvasH3Runner {
         const child = this.ownedChild(parent, parent.result?.submissionReviewChildTaskId || parent.result?.currentChildTaskId)
             ?? this.lastIntendedChild(parent);
         if (!child || child.kind !== "canvas-video") throw new Error("没有可核实的原视频子任务");
+        if (archivedVideoReceipt(parent) || archivedVideoReceipt(child) && parent.status === "cancelled") {
+            // A later explicit recovery can populate the original task/log history.
+            // Its released Clip and the parent's terminal disposition remain untouched.
+            if (archivedVideoReceipt(child) && ["failed", "cancelled"].includes(child.status)) await this.videoDispatcher.reclaim(child.id);
+            return parent;
+        }
         if (child.status === "running" && !child.error) this.videoDispatcher.resumeOriginalObservation?.(child);
         const adopted = child.status === "succeeded" || (child.status === "running" && !child.error)
             ? this.stores.tasks.get(child.id)! : await this.videoDispatcher.reclaim(child.id);
@@ -498,6 +504,15 @@ export class CanvasH3Runner {
         const latest = this.stores.tasks.get(parentId)!;
         if (latest.status === "succeeded" || latest.status === "awaiting_confirmation"
             || (latest.status === "cancelled" && parent.status !== "cancelled")) return latest;
+        if (archivedVideoReceipt(adopted)) {
+            const binding = recordOf(adopted.params.canvasBinding);
+            const archived = this.update(parentId, { status: "failed", error: adopted.error, result: { ...latest.result,
+                phase: VIDEO_RECEIPT_ARCHIVED_PHASE, submissionReviewDisposition: "archived_unverified", failureLayer: "submission_archived",
+                submissionReviewChildTaskId: undefined, archivedSubmissionChildTaskId: adopted.id,
+                ...(binding.nodeId && binding.segmentId ? { submissionReviewArchivedClip: { nodeId: binding.nodeId, segmentId: binding.segmentId } } : {}) } });
+            this.finishParentNode(archived, "error", adopted.error || "", "submission_archived");
+            return archived;
+        }
         if (this.isHeldVideoChild(adopted)) {
             this.parkForVideoReconciliation(latest, adopted);
             return this.stores.tasks.get(parentId)!;
@@ -508,19 +523,38 @@ export class CanvasH3Runner {
         return this.stores.tasks.get(parentId)!;
     }
 
-    private async restoreParkedH3(selected: RuntimeTask) {
+    private async restoreParkedH3(selected: RuntimeTask, countMiss = false) {
         const parent = this.stores.tasks.get(selected.id);
         if (parent?.status !== "failed" || !this.videoDispatcher || this.executing.has(parent.id)) return false;
         const child = this.ownedChild(parent, parent.result?.submissionReviewChildTaskId);
-        if (child?.kind !== "canvas-video" || child.status === "cancelled") return false;
+        if (child?.kind !== "canvas-video") {
+            // A deleted or foreign child cannot be queried by guessing its remote
+            // identity. Count only a scheduled review; never modify the foreign row.
+            const pointer = parent.result?.submissionReviewChildTaskId;
+            if (!countMiss || typeof pointer !== "string" || !pointer) return false;
+            const attempts = Number(parent.result?.submissionReviewAttempts || 0) + 1;
+            if (attempts < 3) {
+                this.stores.tasks.update(parent.id, { result: { ...parent.result, submissionReviewAttempts: attempts } });
+                return false;
+            }
+            const message = `${VIDEO_RECEIPT_ARCHIVED}: 已连续核对 3 次，原子任务不存在或归属不符，已释放本段；原请求结果未知，没有重新提交`;
+            const intent = this.stores.tasks.events(parent.id).findLast(e => e.type === "child_intent" && e.payload.childTaskId === pointer)?.payload;
+            const archived = this.update(parent.id, { status: "failed", error: message, result: { ...parent.result,
+                phase: VIDEO_RECEIPT_ARCHIVED_PHASE, submissionReviewDisposition: "archived_unverified", failureLayer: "submission_archived",
+                submissionReviewChildTaskId: undefined, archivedSubmissionChildTaskId: pointer, submissionReviewAttempts: attempts,
+                ...(intent?.nodeId && intent.segmentId ? { submissionReviewArchivedClip: { nodeId: intent.nodeId, segmentId: intent.segmentId } } : {}) } });
+            this.finishParentNode(archived, "error", message, "submission_archived");
+            return true;
+        }
+        if (child.status === "cancelled" && !archivedVideoReceipt(child) && child.result?.submissionReviewDisposition !== "released_cancelled") return false;
         if (child.status === "running" && !child.error) {
             this.videoDispatcher.resumeOriginalObservation(child);
         } else if (this.isHeldVideoChild(child)) {
-            const recovered = await this.videoDispatcher.restoreParked(child);
+            const recovered = await this.videoDispatcher.restoreParked(child, countMiss);
             if (!recovered) return false;
             await this.adoptReconciledVideo(parent, recovered);
             return true;
-        } else if (child.status !== "succeeded" && child.status !== "failed") return false;
+        } else if (child.status !== "succeeded" && child.status !== "failed" && child.status !== "cancelled") return false;
         await this.adoptReconciledVideo(parent, this.stores.tasks.get(child.id) ?? child);
         return true;
     }
@@ -634,7 +668,10 @@ export class CanvasH3Runner {
      * 同时收敛「父 running + 无当前子任务 + updated_at 长期不动」的僵尸（见 reconcileNoChildStale）。
      */
     startOrphanSweep(intervalMs = 30_000): () => void {
+        let reviewCursor = "", sweeping = false;
         const timer = setInterval(async () => {
+            if (sweeping) return;
+            sweeping = true;
             try {
                 // Collect pages before writing any terminal states so later rows
                 // cannot shift out of the snapshot during the sweep.
@@ -649,7 +686,27 @@ export class CanvasH3Runner {
                         if (!await this.reconcileOrphanedRunning(task)) this.reconcileNoChildStale(task);
                     }
                 }
+                if (this.videoDispatcher) {
+                    // One small rotating batch per tick, and at most one outstanding
+                    // sweep. Only a verified original task can start an observer.
+                    const ids = this.stores.tasks.listParkedVideoReviewIds(reviewCursor, 8);
+                    reviewCursor = ids.length === 8 ? ids[ids.length - 1] : "";
+                    await Promise.allSettled(ids.map(async id => {
+                        const selected = this.stores.tasks.get(id);
+                        if (!selected || (selected.status !== "failed" && selected.status !== "cancelled")) return;
+                        if (selected.kind === "canvas-h3-run") {
+                            await this.restoreParkedH3(selected, true);
+                        } else if (selected.kind === "canvas-video") {
+                            const owner = this.stores.tasks.get(String(selected.params.parentTaskId || ""));
+                            // Bound H3 children have exactly one reviewer: their parent.
+                            if (selected.status !== "cancelled" && owner && (owner.status === "cancelled" || owner.result?.submissionReviewChildTaskId === id
+                                || ["running", "queued", "awaiting_confirmation"].includes(owner.status))) return;
+                            await this.videoDispatcher!.restoreParked(selected, true);
+                        }
+                    }));
+                }
             } catch { /* 巡检失败不影响下一次 */ }
+            finally { sweeping = false; }
         }, intervalMs);
         timer.unref?.();
         return () => clearInterval(timer);
@@ -727,7 +784,7 @@ export class CanvasH3Runner {
             ?? this.lastIntendedChild(parent) ?? this.ownedChild(parent, parent.result?.currentChildTaskId);
         if (child?.kind !== "canvas-video" || !this.videoDispatcher) return;
         const stopped = ["queued", "running"].includes(child.status) ? this.videoDispatcher.cancel(child.id) : child;
-        if (stopped.status === "cancelled" && !this.isHeldVideoChild(stopped)) await writeBackH3Task(this.stores, this.events, stopped);
+        if (stopped.status === "cancelled" && !stopped.result?.submissionReviewDisposition && !this.isHeldVideoChild(stopped)) await writeBackH3Task(this.stores, this.events, stopped);
         return stopped;
     }
 
