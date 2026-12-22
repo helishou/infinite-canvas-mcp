@@ -29,7 +29,7 @@ import { buildMediaCheckpoint, readCheckpoint, canAutoRecover, markAutoAttempt, 
 
 export { resolveClipContinuation, routeTailFrameInput } from "./h3-child-submission.js";
 export { h3SegmentCompleted } from "./h3-run-planner.js";
-export { collectH3Refs, appendTailFramePrompt } from "./h3-clip-compilation.js";
+export { collectH3Refs } from "./h3-clip-compilation.js";
 
 export type H3ConfirmationAction = { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> };
 

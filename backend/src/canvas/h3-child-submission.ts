@@ -1,14 +1,15 @@
 import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, h3SourceMediaProblem, h3TailSourceTask } from "./h3-boundary-source.js";
 import { assertReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
-import { applyH3StyleTemplate, isH3StyleTemplateId, styleTemplateFromPrompt } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
+import { isH3StyleTemplateId } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import type { RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import { createLogger } from "../logger.js";
 import type { Stores } from "../stores/types.js";
 import { h3ConfirmationKind, h3ConfirmationPhaseParams, stableH3Fingerprint } from "./h3-cache.js";
 import { H3ChildMedia } from "./h3-child-media.js";
-import { appendTailFramePrompt, compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
+import { assertPromptBodyInvariant, compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
+import { storyboardCompositeDirective } from "./storyboard-composite.js";
 import type { H3ClipInputs } from "./h3-clip-inputs.js";
 import {
     confirmationOf, extractParams, H3_DEFAULT_SELECTED_VIDEO_MODEL, normalizeTaskMode, recordOf,
@@ -53,7 +54,8 @@ export function projectH3Submission(
     // 缺省/非法上限保持原行为。对齐影策 RuneCount 口径，不静默截断（截断会毁台词/时间码）。
     assertVideoPromptWithinLimit(aiConfigForAudioLimit, selectedVideoModelForLimit, scenePrompt);
     const styleTemplates = defaults.styleTemplates;
-    const styleTemplateId = params.styleTemplateId === undefined ? styleTemplateFromPrompt(scenePrompt, taskMode, styleTemplates) : params.styleTemplateId;
+    // 风格正文已在撰写期写入可见正文；运行时只校验显式选择的模板 ID，不再反推或注入文字。
+    const styleTemplateId = params.styleTemplateId;
     if (styleTemplateId && !isH3StyleTemplateId(styleTemplateId, styleTemplates)) throw new Error(`无效的 H3 视觉风格模板：${styleTemplateId}`);
     const refs = submittedCompilationReferences.map((reference) => ({ ...reference, type: reference.mediaType, name: reference.label } as H3Ref));
     const modelSelection = selectH3References(segment, refs, taskMode, selectedVideoModelForLimit, aiConfigForAudioLimit);
@@ -74,10 +76,12 @@ export function projectH3Submission(
         });
         return actualPictures.length ? [{ ...row, pictures: actualPictures }] : [];
     });
-    const promptFor = (segmentIndex: number, tailImageOrdinal?: number) => {
-        const withTail = tailImageOrdinal === undefined ? pictures.prompt : appendTailFramePrompt(pictures.prompt, `Clip ${segmentIndex}`, tailImageOrdinal);
-        return applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
-    };
+    // 保存正文即最终正文：尾帧首状态、视觉风格与场景色卡已在撰写期写入，
+    // 运行时只做引用编号映射与显式合图槽位说明，其余文字改写一律拒绝。
+    assertPromptBodyInvariant(String(segment.prompt || ""), pictures.prompt,
+        composite ? storyboardCompositeDirective(composite) : undefined);
+    // 参数保留以兼容预检与规划侧的既有调用签名。
+    const promptFor = (_segmentIndex?: number, _tailImageOrdinal?: number) => pictures.prompt;
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.
     const audioSelectionHash = stableH3Fingerprint({

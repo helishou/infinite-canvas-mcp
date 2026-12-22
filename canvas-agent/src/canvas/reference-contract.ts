@@ -5,7 +5,6 @@ import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import { canonicalProduction } from "../drama/production-canonical.js";
 import { authoredShotOutfitDirectives, outfitSubjectOrdinals, isOutfitCharacterReference } from "./outfit-subject-scope.js";
-import { h3OutfitMediaKey } from "./character-image-selection.js";
 import { validateH3CharacterGroups, type CharacterGroupValidationIssue } from "./character-reference-contract.js";
 export { authoredPromptForWrite, authoredReferenceIssues } from "./reference-authoring.js";
 export { mapH3PromptOutsideDialogue, noDialogue } from "./h3-subject-map.js";
@@ -13,7 +12,7 @@ export { productionImageInput, type ProductionImageInput, type ProductionImageRe
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
 
 import { applyReferenceOrder, orderReferencesForSubmission, remapPictureTags } from "./storyboard-reference-order.js";
-import { createH3SubjectMap, mapH3PromptOutsideDialogue, noDialogue, resolveH3AuthoredReferences, subjectDefinitionsPattern, type H3SubmissionSubject } from "./h3-subject-map.js";
+import { createH3SubjectMap, mapH3PromptOutsideDialogue, noDialogue, resolveH3AuthoredReferences, type H3SubmissionSubject } from "./h3-subject-map.js";
 import { buildLabelMap, labelMapHash, validateReferenceIdentity, type ReferenceLabelMap } from "./reference-identity.js";
 
 export const REFERENCE_ROLES = [
@@ -494,23 +493,22 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     const compiledPrompt = mapH3PromptOutsideDialogue(orderedPrompt, part => part
         .replace(/<(subject|picture|video|audio)\s+(\d+)>/giu, (_marker, kind: string, ordinal: string) => `<${kind[0].toUpperCase()}${kind.slice(1).toLowerCase()} ${ordinal}>`)
         .replace(/(<Subject\s+\d+>)(?=[\p{L}\p{N}(])/gu, "$1 "));
-    const promptWithBoundSubjects = authored.issues.length ? compiledPrompt : bindLiteralSubjectsToPictures(compiledPrompt, references, bySubjectId, authored.authored);
+    // 正文即最终正文：Subject↔Picture 关系由撰写期写进 subject_definitions，
+    // 编译期只做引用编号映射与标签规范化，不向已有正文补写任何定义或说明。
+    const promptWithBoundSubjects = compiledPrompt;
     const projection = recordOf(segment.productionClipProjection);
     if (projection.outfitPromptConflict && projection.outfitPromptConflict === bytesToHex(sha256(new TextEncoder().encode(semanticPrompt)))) {
         issues.push({ severity: "error", code: "shot_outfit_prompt_stale", message: "旧提示词引用的造型图槽已改变，无法唯一换算。请在这个 Clip 中修正旧 Picture 引用后再提交。" });
     }
     const planned = projection.shotOutfits;
     const schedule = Array.isArray(planned) ? planned.map(recordOf) : [];
-    // Global outfit guidance would demand every selected costume at once in a transformation.
-    const scheduled = new Set(schedule.map(item => item.subjectId));
     const wearerOrdinals = authored.issues.length ? new Map<string, number>()
         : new Map([...outfitSubjectOrdinals(compiledPrompt, references), ...authored.authored]);
-    const globalGuidance = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment,
-        references.filter(ref => !scheduled.has(ref.subjectId)), wearerOrdinals);
-    const promptWithBoundOutfits = bindShotOutfitSchedule(globalGuidance, project, schedule, references, wearerOrdinals, issues, Boolean(projection.targetId));
+    if (projection.targetId) authoredShotOutfitDirectives(compiledPrompt, references, wearerOrdinals, schedule, issues);
+    validateShotOutfitSchedule(schedule, references, wearerOrdinals, issues);
     const sceneProjection = !options.collapseSceneSlots
-        ? { references, prompt: promptWithBoundOutfits, aliases: {} }
-        : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits, options.sceneDigest);
+        ? { references, prompt: promptWithBoundSubjects, aliases: {} }
+        : collapseDuplicateScenePictures(segment, references, promptWithBoundSubjects, options.sceneDigest);
     if (sceneProjection.references !== references) {
         for (let i = issues.length - 1; i >= 0; i--) {
             const issue = issues[i];
@@ -821,13 +819,9 @@ function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBindi
     return { ...(storageKey ? { storageKey } : {}), ...(url ? { url } : {}), ...(media.mimeType ? { mimeType: String(media.mimeType) } : {}) };
 }
 
-/** Resolve formal Shot choices against the actual enabled submission slots. Persisted
- * prose is never rewritten by this step, and reordering Pictures cannot change the chosen outfit. */
-function bindShotOutfitSchedule(prompt: string, project: Record<string, unknown>, schedule: Record<string, unknown>[],
-    references: CompiledReference[], wearerOrdinals: ReadonlyMap<string, number>, issues: ReferenceIssue[], formal: boolean) {
-    const authored = formal ? authoredShotOutfitDirectives(prompt, references, wearerOrdinals, schedule, issues) : undefined;
-    if (authored?.conflict) return prompt;
-    const lines = new Set<string>();
+/** Shot choices constrain submitted media only. A look may represent anatomy, not clothing. */
+function validateShotOutfitSchedule(schedule: Record<string, unknown>[], references: CompiledReference[],
+    wearerOrdinals: ReadonlyMap<string, number>, issues: ReferenceIssue[]) {
     for (const choice of schedule) {
         const matches = references.filter(ref => isOutfitCharacterReference(ref) && ref.subjectId === choice.subjectId
             && ref.storageKey && ref.storageKey === choice.storageKey && ref.pictureBindingId && ref.pictureBindingId === choice.pictureBindingId);
@@ -840,77 +834,10 @@ function bindShotOutfitSchedule(prompt: string, project: Record<string, unknown>
         const ordinal = wearerOrdinals.get(String(choice.subjectId));
         if (!ordinal) {
             issues.push({ severity: "warning", code: "shot_outfit_subject_ambiguous", bindingId: ref.id,
-                message: `镜头 ${choice.shot} 的造型图 ${ref.token} 无法唯一对应正文中的角色 Subject，已省略自动服装指令。` });
+                message: `镜头 ${choice.shot} 的造型图 ${ref.token} 无法唯一对应正文中的角色 Subject。` });
             continue;
         }
-        if (authored?.has(choice.shot, ordinal, ref.ordinal)) continue;
-        const node = Array.isArray(project.nodes) ? project.nodes.map(recordOf).find(n => n.id === ref.sourceNodeId) : undefined;
-        const images = recordOf(node?.metadata).characterImages;
-        const image = Array.isArray(images) ? images.map(recordOf).find(img => img.storageKey === ref.storageKey) : undefined;
-        const description = String(image?.outfitDescription || image?.outfit || "").trim();
-        lines.add(`Shot ${choice.shot}: <Subject ${ordinal}> wears the outfit from ${ref.token}${description ? ` (${description})` : ""}.`);
     }
-    if (!lines.size || !prompt.trim()) return prompt;
-    const guidance = [...lines].join("\n");
-    const section = /^(detailed_description\s*[:：][^\S\r\n]*)(?:\r?\n|$)/im;
-    return section.test(prompt) ? prompt.replace(section, (_, heading: string) => heading + "\n" + guidance + "\n")
-        : prompt.trimEnd() + "\n" + guidance;
-}
-
-function bindOutfitReferenceDetails(
-    prompt: string,
-    project: Record<string, unknown>,
-    segment: Record<string, unknown>,
-    references: CompiledReference[],
-    wearerOrdinals: ReadonlyMap<string, number>,
-) {
-    const groups = Object.values(recordOf(segment.h3CharacterGroups)).map(recordOf);
-    const nodes = Array.isArray(project.nodes) ? project.nodes.map(recordOf) : [];
-    const additions = new Map<number, Array<{ token: string; instruction: string }>>();
-    for (const reference of references) {
-        if (!isOutfitCharacterReference(reference) || !reference.outfitId || !reference.groupId || !reference.sourceNodeId) continue;
-        const sourceGroups = groups.filter(group => group.id === reference.groupId &&
-            group.characterNodeId === reference.sourceNodeId);
-        if (sourceGroups.length !== 1) continue;
-        const [group] = sourceGroups;
-        const ordinal = wearerOrdinals.get(reference.subjectId);
-        if (!ordinal) continue;
-        const outfits = Array.isArray(group.outfits) ? group.outfits.map(recordOf) : [];
-        const outfit = outfits.find(item => item.id === reference.outfitId && h3OutfitMediaKey(item) === h3OutfitMediaKey(reference));
-        if (!outfit || outfit.enabled === false) continue;
-        const characterNodeId = String(group.characterNodeId || reference.sourceNodeId || "");
-        const characterNode = nodes.find((item) => String(item.id || "") === characterNodeId);
-        const metadata = recordOf(characterNode?.metadata);
-        const images = Array.isArray(metadata.characterImages) ? metadata.characterImages.map(recordOf) : [];
-        const key = h3OutfitMediaKey(reference);
-        const outfitImage = key ? images.find((item) => h3OutfitMediaKey(item) === key) : undefined;
-        const description = String(outfitImage?.outfitDescription || outfit.outfitDescription || outfit.description || "").trim();
-        const purposes = [...(Array.isArray(reference.picturePurpose) ? reference.picturePurpose : []), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose : [])].map(String);
-        // A character image can be present in the outfit group while serving only as
-        // the identity reference. Add wardrobe instructions only when that role is
-        // explicit or the user supplied an outfit description for this image.
-        const clothing = purposes.includes("wardrobe") || purposes.includes("clothing");
-        if (purposes.length && !clothing) continue;
-        if (!clothing && !description) continue;
-        const instruction = description
-            ? `Authored outfit description: ${description}. Match these details and the exact visible design; do not substitute or redesign it.`
-            : "This is the exact outfit reference for this Subject. Reproduce its visible clothing design without substitution, simplification, or invented details.";
-        const items = additions.get(ordinal) || [];
-        items.push({ token: reference.token, instruction });
-        additions.set(ordinal, items);
-    }
-    if (!additions.size) return prompt;
-    const section = subjectDefinitionsPattern.exec(prompt);
-    if (!section) return prompt;
-    const linkedSection = section[2].replace(/^[ \t]*<Subject\s+(\d+)>[^\r\n]*/gm, (line, ordinalText: string) => {
-        const items = additions.get(Number(ordinalText));
-        if (!items?.length) return line;
-        const missing = items.filter(({ token }) => !line.includes(token));
-        if (missing.length) return line;
-        const detail = [...new Set(items.map(({ instruction }) => instruction))].filter(instruction => !line.includes(instruction)).join(" ");
-        return detail ? `${line.trimEnd().replace(/[.。]+$/u, "")}; ${detail}` : line;
-    });
-    return `${prompt.slice(0, section.index)}${section[1]}${linkedSection}${prompt.slice(section.index + section[0].length)}`;
 }
 
 /** Resolve one image for a formal binding. Existing clips retain their legacy primary-image rule. */
@@ -963,52 +890,6 @@ export function selectSmartImageResult(metadataValue: unknown, policy?: NodeImag
     const legacy = images.find(item => item.id === metadata.primaryImageId && (item.content || item.storageKey))
         || images.find(item => item.content || item.storageKey);
     return legacy ? { image: legacy } : { image: metadata };
-}
-
-function bindLiteralSubjectsToPictures(
-    prompt: string, references: CompiledReference[],
-    bySubjectId: Map<string, { reference: CompiledReference; ordinal: number }>,
-    authored: ReadonlyMap<string, number>,
-) {
-    const section = subjectDefinitionsPattern.exec(prompt);
-    if (!section) return prompt;
-    const labels = [...new Set([...section[2].matchAll(/^[ \t]*<Subject\s+(\d+)>/gmu)].map(match => Number(match[1])))];
-    const subjectMap = new Map<number, { pictures: string[] }>();
-    const eligible = references.filter(ref => ref.mediaType === "image" && ref.usage === "reference"
-        && ref.role !== "storyboard" && ref.role !== "keyframe");
-    for (const ref of eligible) {
-        const id = ref.subjectId || ref.groupId || ref.sourceNodeId || ref.assetId || ref.id;
-        const ordinal = authored.get(id);
-        if (!ordinal) continue;
-        const row = subjectMap.get(ordinal) || { pictures: [] };
-        row.pictures.push(ref.token);
-        subjectMap.set(ordinal, row);
-    }
-    // The old single-declaration format is only unambiguous when there is
-    // precisely one eligible subject, never in a mixed scene/character clip.
-    if (!authored.size && labels.length === 1 && eligible.length === 1
-        && (eligible[0].subjectId || eligible[0].groupId) && bySubjectId.size) {
-        subjectMap.set(labels[0], { pictures: [eligible[0].token] });
-    }
-    if (!subjectMap.size) return prompt;
-
-    const linkedSection = section[2].replace(/^[ \t]*<Subject\s+(\d+)>[^\r\n]*/gm, (line, labelText: string) => {
-        // An authored Picture citation owns this definition, including non-character
-        // Subjects such as environments. Only fill a definition with no image anchor;
-        // a partial character registry must not add a conflicting positional guess.
-        if (/<Picture\s+\d+>/u.test(line)) return line;
-        const source = subjectMap.get(Number(labelText));
-        if (!source) return line;
-        const existingPictures = new Set([...line.matchAll(/<Picture\s+(\d+)>/g)].map((match) => `<Picture ${match[1]}>`));
-        const missingPictures = source.pictures.filter((picture) => !existingPictures.has(picture));
-        if (!missingPictures.length) return line;
-        const pictureList = missingPictures.length === 1
-            ? missingPictures[0]
-            : `${missingPictures.slice(0, -1).join(", ")} and ${missingPictures.at(-1)}`;
-        return `${line.trimEnd().replace(/[.。]+$/u, "")} (${pictureList}).`;
-    });
-    // Subject labels are semantic identities, independent of Picture slot numbers.
-    return `${prompt.slice(0, section.index)}${section[1]}${linkedSection}${prompt.slice(section.index + section[0].length)}`;
 }
 
 export class ReferenceCompilationError extends Error {

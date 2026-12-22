@@ -1,7 +1,7 @@
 import { sourceClipTiming } from "./clip-timing.js";
 
 type Row = Record<string, unknown>;
-type WindowWarning = { code: "DIALOGUE_WINDOW_TIGHT" | "DIALOGUE_CLIP_TAIL_TIGHT" | "DIALOGUE_CROSSES_CLIP"; message: string };
+type WindowWarning = { code: "DIALOGUE_WINDOW_TIGHT" | "DIALOGUE_CLIP_TAIL_TIGHT" | "DIALOGUE_CROSSES_CLIP" | "DIALOGUE_REPEATED"; message: string };
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(record) : [];
 const seconds = (value: number) => (value / 1000).toFixed(2);
@@ -51,4 +51,33 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
     if (latest && (cursor - latest.end) * frameMs + frameMs < 500) warning.push({ code: "DIALOGUE_CLIP_TAIL_TIGHT",
         message: `末句 ${latest.id} 说完到 Clip 结尾只剩 ${seconds((cursor - latest.end) * frameMs)} 秒；建议在原镜内留至少 0.50 秒收尾，不另加镜头` });
     return warning;
+}
+
+const normalizeLine = (text: string) => String(text || "").trim().replace(/\s+/g, "");
+
+/** 提交前零成本静态检查：同一句台词在可见正文中出现的次数不得超过正式剧本预期次数。 */
+export function dialogueRepeatWarnings(prompt: string, source: Row | undefined, targetId: string): WindowWarning[] {
+    if (!source) return [];
+    const clip = rows(source.segments).find(row => row.id === targetId);
+    if (!Array.isArray(clip?.shot_ids)) return [];
+    const shotIds = new Set(clip.shot_ids.map(String));
+    const expected = new Map<string, number>();
+    for (const line of rows(source.utterances)) {
+        const shotId = String(record(line.start).shotId ?? "");
+        const text = typeof line.text === "string" ? normalizeLine(line.text) : "";
+        if (!text || !shotIds.has(shotId)) continue;
+        expected.set(text, (expected.get(text) || 0) + 1);
+    }
+    const actual = new Map<string, number>();
+    for (const match of String(prompt || "").matchAll(/<d>\[[^\]]*\]([\s\S]*?)<\/d>/gu)) {
+        const text = normalizeLine(match[1]);
+        if (text) actual.set(text, (actual.get(text) || 0) + 1);
+    }
+    const warnings: WindowWarning[] = [];
+    for (const [text, count] of actual) {
+        const limit = expected.get(text) || 0;
+        if (count > limit) warnings.push({ code: "DIALOGUE_REPEATED",
+            message: `台词「${text.slice(0, 32)}${text.length > 32 ? "…" : ""}」在正文中出现 ${count} 次，正式剧本预期 ${limit} 次；请删除多写的对白后再生成` });
+    }
+    return warnings;
 }

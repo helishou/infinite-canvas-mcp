@@ -1,5 +1,6 @@
 import { defaultDirectorBoundary } from "./continuity-defaults.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, hasH3WorkflowOutputOverride } from "../canvas/h3-run-input.js";
+import { scenePaletteBlocks } from "../canvas/scene-generation-context.js";
 /**
  * 全自动流水线编排器（对齐影策 django drama_orchestrator.go 的七段机 + release worker）。
  *
@@ -67,6 +68,7 @@ import {
     type SegmentWriterShot,
 } from "@basketikun/canvas-agent/drama/segment-writer";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { styleTemplateText } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import { inferReferenceMediaType } from "@basketikun/canvas-agent/reference-contract";
 import { deriveSegmentReferenceBindings, alignPromptPictures } from "./segment-reference-bindings.js";
 import { applySegmentReferenceOverrides, reconcileFormalCharacterGroupSelections } from "./clip-inputs.js";
@@ -3084,6 +3086,7 @@ export class DramaPipeline {
         const cameraMotion = cameraMotionStyleText(promptOpts.cameraDynamics);
         // 表演档位与分镜规则软约束合并成 style，二者不互相覆盖。
         const styleParts = [perfStyle, ...ruleStyle];
+        const sceneColorNotes = scenePaletteBlocks(canvasNodes.filter(node => node.type === "scene")).slice(0, 6);
         // 写作技能（提示词撰写）真值：优先前端预解析 content，否则按 name 读 SKILL.md；循环外解析一次。
         // 用 resolveSlotSkill：槽位空时回退 drama-06-h3-prompt，保证提示词撰写有方法约束。
         const promptSkill = await this.resolveSlotSkill(promptOpts.textSkills?.prompt, "prompt", dramaId);
@@ -3247,6 +3250,9 @@ export class DramaPipeline {
             const independent = Boolean(promptOpts.independent)
                 || !(incoming?.tailFrame === true || incoming?.videoContinuation === true || incoming?.motionContext === true);
             const tailFrameReference = !independent && incoming?.tailFrame === true;
+            // 风格模板和尾帧首状态都在撰写期交给写作模型写进可见正文；生成链路只读校验，不再注入。
+            const styleTemplateId = (segment as Record<string, unknown>).styleTemplateId;
+            const styleTemplates = this.settingsStore ? h3Defaults(this.settingsStore).styleTemplates : undefined;
             const input: SegmentWriterInput = {
                 index,
                 count: segments.length,
@@ -3256,6 +3262,11 @@ export class DramaPipeline {
                 ...(index > 0 && !independent ? { previousEnding: String(segments[index - 1]?.ending || "") } : {}),
                 style: styleParts.join("，"),
                 cameraMotion,
+                ...(styleTemplateId !== undefined
+                    ? { styleText: styleTemplateText(String(styleTemplateId || "") || null, styleTemplates) }
+                    : {}),
+                // 场景色卡在撰写期作为素材交给写作模型写进可见正文，运行时不再隐式追加。
+                ...(sceneColorNotes.length ? { sceneColorNotes } : {}),
                 ...(promptSkill.skillContent || writerRuleNote ? { skillContent: [writerRuleNote, promptSkill.skillContent || ""].filter(Boolean).join("\n") } : {}),
                 ...(promptSkill.skillName ? { skillName: promptSkill.skillName } : {}),
                 ...(promptSkill.skillPath ? { skillPath: promptSkill.skillPath } : {}),

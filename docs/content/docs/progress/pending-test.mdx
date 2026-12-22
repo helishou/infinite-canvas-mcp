@@ -6,6 +6,7 @@ description: Implemented changes that still need manual verification
 # Pending Tests
 
 - In a non-production episode, authorize the full run once, leave Studio and reopen it. Verify stable Clip IDs, pauses and selective retries, recovery after backend restart, exact predecessor media, effective engine model/native sizes, and measured delivery size. A stopped client can replay notices after reconnect. A mock engine or software encoder does not validate a paid provider, GPU behavior or a physical mobile device.
+- Use one H3 look across three shots or a character group with a wardrobe description. Check that submission adds no clothing instructions, preserves authored cues and dialogue, and still flags missing look references.
 
 - Cancel a video job with only an unknown submission event. Verify that the original receipt is checked automatically. After three inconclusive checks, the job should be archived and the clip released without resubmission.
 
@@ -3402,3 +3403,7 @@ The Chinese version contains the complete item-by-item acceptance checklist.
 - Director-panel "Overall flow" vocabulary: with the director chat open in the production studio the six rows must be 1. Topic 2. Outline 3. Script 4. Assets 5. Storyboard 6. Final cut, with completion and the next step taken from the backend `/drama/:dramaId/stage`; the older per-episode stages (script/assets/spatial/shots/keyframes/clips) now only appear when the panel is opened from the canvas workbench alone.
 
 - Export a vertical Jianying draft where one Clip has two shots and another Clip is missing. Move the exported draft folder with its materials directory into the configured Jianying draft location; no script or media relinking should be needed. Check the canvas size and compare the draft subtitles with the included SRT after skipping the missing Clip.
+
+- H3 tail-frame continuity and visual style are now authored into the visible prompt: the writing step receives the previous segment's opening physical-state anchor and the selected style template text, while the generation chain only remaps Picture numbers and submits the saved prompt verbatim — no runtime tail-frame wording, style injection or template inference. Verify on a Clip with tail-frame continuation and a style template that the Studio copy, generation log and engine request agree (apart from Picture remapping), and that editing the saved prompt changes the submitted prompt accordingly.
+
+- H3 verbatim prompt submission end-to-end: author scene color cards and the selected style template during writing, with no legacy compiler strings in the saved prompt. On a Clip with tail-frame continuation, scene color cards and storyboard compositing, check that the Studio copy, generation log and engine request agree apart from required Picture remapping and the explicit composite-slot note, and that editing the saved prompt changes the submitted prompt accordingly. Re-run Ep4 Clip 1 as a single-factor control to see whether the spoken-line repetition disappears.

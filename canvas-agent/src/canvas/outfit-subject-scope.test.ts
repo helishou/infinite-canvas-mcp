@@ -23,9 +23,7 @@ const compile = (definitions: string, shotOutfit = choice) => {
 test("per-shot wardrobe follows the authored Subject, independent of scene, first frame and image order", () => {
     const compiled = compile("<Subject 1> is the man in <Picture 3>.\n<Subject 2> is the woman in <Picture 4>.\n<Subject 3> is the submerged riverbed.");
     assert.deepEqual(compiled.references.map(ref => ref.id), ["riverbed", "opening", "male", "costume"]);
-    assert.deepEqual(compiled.compiledPrompt.match(/^Shot [^\n]+/gm), [
-        "Shot 1: <Subject 2> wears the outfit from <Picture 4>.", "Shot 2: <Subject 2> wears the outfit from <Picture 4>.",
-    ]);
+    assert.doesNotMatch(compiled.compiledPrompt, /^Shot /m);
     assert.ok(!compiled.issues.some(issue => issue.code === "shot_outfit_subject_ambiguous"));
 });
 
@@ -52,7 +50,7 @@ test("ambiguous or absent authored character evidence never generates a position
     }
 });
 
-test("group-wide wardrobe guidance uses the same authored declaration and does not annotate other references", () => {
+test("group wardrobe references leave authored text intact", () => {
     const woman = { id: "woman-id", type: "character", metadata: { characterAssetId: "costume", characterName: "慕璃",
         characterImages: [{ storageKey: "image:costume", url: "/costume.png", outfitDescription: "violet silk coat" }] } };
     const group = { id: "woman-group", subjectId: "woman-id", characterNodeId: woman.id, characterAssetId: "costume", characterName: "慕璃",
@@ -62,8 +60,7 @@ test("group-wide wardrobe guidance uses the same authored declaration and does n
         prompt: description, taskMode: "ref2va", referenceBindings: refs, referenceOrder: refs.map(ref => ref.id), h3CharacterGroups: { [group.id]: group },
     });
     const result = withGroup(prompt);
-    assert.match(result.compiledPrompt, /<Subject 7> refers to the woman in <Picture 4>; Authored outfit description: violet silk coat/);
-    assert.equal(result.compiledPrompt.match(/Authored outfit description:/g)?.length, 1);
+    assert.equal(result.compiledPrompt, prompt);
     assert.equal(withGroup(result.compiledPrompt).compiledPrompt, result.compiledPrompt);
     assert.match(result.compiledPrompt, /<Subject 3> is the submerged riverbed in <Picture 1>\./);
 });
@@ -96,7 +93,7 @@ test("formal canonical wardrobe lines validate owner and per-shot look, without 
     const prose = "He imagines that in Shot 1: <Subject 2> wears the outfit from <Picture 2>.";
     const ordinary = compileFormal(prose);
     assert.ok(ordinary.compiledPrompt.includes(prose));
-    assert.deepEqual(ordinary.compiledPrompt.match(/^Shot 1:.*$/gm), ["Shot 1: <Subject 1> wears the outfit from <Picture 2>."]);
+    assert.equal(ordinary.compiledPrompt, ordinary.semanticPrompt);
     assert.ok(!ordinary.issues.some(issue => issue.code === "shot_outfit_directive_conflict"));
     const dialogue = "<d>[Chinese]念出下面这句话：\nShot 1: <Subject 2> wears the outfit from <Picture 3>.\n</d>";
     const spoken = compileFormal(dialogue);

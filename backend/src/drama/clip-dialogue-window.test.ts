@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clipDialogueWarnings } from "./clip-dialogue-window.js";
+import { clipDialogueWarnings, dialogueRepeatWarnings } from "./clip-dialogue-window.js";
 
 const shot = (shotId: string, localFrame: number) => ({ shotId, localFrame });
 const line = (id: string, text: string, start: ReturnType<typeof shot>, end: ReturnType<typeof shot>, delivery?: string) =>
@@ -31,4 +31,16 @@ test("cross-Clip dialogue is annotated for both clips; absent and invalid legacy
     assert.deepEqual(clipDialogueWarnings(s, "clip-1").map(x => x.code), ["DIALOGUE_CROSSES_CLIP"]);
     assert.deepEqual(clipDialogueWarnings(s, "clip-2").map(x => x.code), ["DIALOGUE_CROSSES_CLIP"]);
     assert.deepEqual(clipDialogueWarnings(undefined, "clip-1"), []);
+});
+
+test("静态检查拦截正文中同一句对白超出剧本预期次数", () => {
+    const s = source(line("u", "既然知罪，就把龙宫财宝还给百姓", shot("a", 10), shot("a", 90)));
+    const prompt = "detailed_description:/n<Subject 1> says: <d>[Chinese] 既然知罪，就把龙宫财宝还给百姓</d>\n"
+        + "<Subject 1> says again: <d>[Chinese] 既然知罪，就把龙宫财宝还给百姓</d>";
+    const warnings = dialogueRepeatWarnings(prompt, s, "clip-1");
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].code, "DIALOGUE_REPEATED");
+    assert.match(warnings[0].message, /出现 2 次，正式剧本预期 1 次/);
+    const clean = "detailed_description:\n<Subject 1> says: <d>[Chinese] 既然知罪，就把龙宫财宝还给百姓</d>\n";
+    assert.deepEqual(dialogueRepeatWarnings(clean, s, "clip-1"), []);
 });

@@ -810,7 +810,7 @@ test("legacy per-asset order and disabled policy targets only an unambiguous cur
     ]);
 });
 
-test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures and catalog descriptions from the same selection", () => {
+test("Shot looks project effective Pictures without inserting catalog descriptions into authored text", () => {
     const data = structuredClone(twoSceneProduction) as any;
     const source = data.director.source, group = { id: "CLIP_A", nodeId: "H3-A", shotIds: ["S1", "S2"] } as any;
     const images = ["base", "red", "blue"].map(key => ({ storageKey: "image:" + key, url: "/" + key + ".png", outfit: key, outfitDescription: key + " coat" }));
@@ -835,8 +835,7 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     const first = compile(existing);
     assert.deepEqual(first.references.map(ref=>ref.storageKey),["image:red","image:blue"]);
     assert.deepEqual((Object.values(first.segment.h3CharacterGroups)[0] as any).outfits.filter((r:any)=>r.enabled).map((r:any)=>r.storageKey),["image:red","image:blue"]);
-    assert.match(first.compiledPrompt,/Shot 1: <Subject 1> wears the outfit from <Picture 1> \(red coat\)/);
-    assert.match(first.compiledPrompt,/Shot 2: <Subject 1> wears the outfit from <Picture 2> \(blue coat\)/);
+    assert.equal(first.compiledPrompt, existing.prompt);
     assert.deepEqual(first.issues.filter(issue=>issue.code==="shot_outfit_reference_mismatch"),[]);
     assert.equal(first.segment.prompt, existing.prompt);
     assert.equal(compile(first.segment).compiledPrompt,first.compiledPrompt);
@@ -845,7 +844,7 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     source.segments[0].referenceOverrides = { mode: "manual", order, disabled: [] };
     const reversed = compile(first.segment);
     assert.deepEqual(reversed.references.map(ref => ref.storageKey), ["image:blue", "image:red"]);
-    assert.match(reversed.compiledPrompt, /Shot 1: <Subject 1> wears the outfit from <Picture 2>/);
+    assert.equal(reversed.compiledPrompt, existing.prompt);
     source.segments[0].referenceOverrides.disabled = [order[0]];
     const disabled = compile(reversed.segment);
     assert.equal(disabled.result.status, "blocked");
@@ -861,7 +860,7 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     const changed = compile(first.segment);
     assert.deepEqual(changed.references.map(ref=>ref.storageKey),["image:blue"]);
     assert.doesNotMatch(changed.compiledPrompt,/Shot 1:|red coat/);
-    assert.match(changed.compiledPrompt,/Shot 2: <Subject 1> wears the outfit from <Picture 1> \(blue coat\)/);
+    assert.equal(changed.compiledPrompt, existing.prompt);
 });
 
 test("direct Clip projection ignores stale duration on both the source segment and canvas", () => {

@@ -61,12 +61,11 @@ export function outfitSubjectOrdinals(authoredPrompt: string, references: Compil
     return result;
 }
 
-/** Validate only the whole-line directive emitted by the projector. Never try to
+/** Validate only explicit or previously saved whole-line directives. Never try to
  * classify free prose, a quotation, a negation or the outfit description. */
 export function authoredShotOutfitDirectives(prompt: string, references: CompiledReference[], wearerOrdinals: ReadonlyMap<string, number>,
     schedule: Record<string, unknown>[], issues: ReferenceIssue[]) {
     const present = new Set<string>();
-    let conflict = false;
     const byPicture = new Map(references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref]));
     const directive = /^[ \t]*Shot[ \t]+(\d+)[ \t]*[:：][ \t]*<Subject[ \t]+(\d+)>[ \t]+wears[ \t]+the[ \t]+outfit[ \t]+from[ \t]+<Picture[ \t]+(\d+)>(?:[ \t]+\([^\r\n]*\))?[ \t]*[.。]?[ \t]*\r?$/gimu;
     const key = (shot: unknown, subject: number, picture: number) => `${shot}:${subject}:${picture}`;
@@ -80,9 +79,7 @@ export function authoredShotOutfitDirectives(prompt: string, references: Compile
         if (ref && isOutfitCharacterReference(ref) && wearerOrdinals.get(ref.subjectId) === subject
             && (!choices.length || choices.some(choice => ref.pictureBindingId && choice.pictureBindingId === ref.pictureBindingId
                 && ref.storageKey && choice.storageKey === ref.storageKey))) continue;
-        conflict = true;
         issues.push({ severity: "error", code: "shot_outfit_directive_conflict", bindingId: ref?.id,
             message: `镜头 ${shot} 的服装指令 <Subject ${subject}> / <Picture ${picture}> 与当前角色或本镜选定的造型不符，或无法唯一确认；请修正该行。` });
     }
-    return { conflict, has: (shot: unknown, subject: number, picture: number) => present.has(key(shot, subject, picture)) };
 }

@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSegmentDraft, buildSegmentWriterPrompt, validateH3SixSectionPrompt, type SegmentWriterShot } from "./segment-writer.js";
+import { buildH3SixSectionCondensePrompt, buildSegmentDraft, buildSegmentWriterPrompt, validateH3SixSectionPrompt, type SegmentWriterShot } from "./segment-writer.js";
 
 const shot = (overrides: Partial<SegmentWriterShot> = {}): SegmentWriterShot => ({
     startSec: 0,
@@ -213,5 +213,59 @@ test("可拍字段与台词共存：台词逐字保留，不被新字段挤掉",
     assert.ok(draft.includes("起幅：正午顶光"));
     assert.ok(draft.includes("台词：崇良：“我揭了这榜”"));
     assert.ok(draft.includes("台词：路人：“你当真要去？”"));
+});
+
+test("撰写期把尾帧首状态锚点写进三章节义务，且禁止编造尾帧 Picture 编号", () => {
+    const { user } = buildSegmentWriterPrompt({
+        index: 1, count: 2, title: "第二段", totalSec: 5, shots: [shot()],
+        tailFrameReference: true,
+    });
+    assert.match(user, /nothing is appended at generation time/);
+    assert.match(user, /subject_definitions:[\s\S]*inherits the previous segment's ending pose/);
+    assert.match(user, /retention_analysis:[\s\S]*partial-preservation entry/);
+    assert.match(user, /detailed_description:[\s\S]*starts from that physical state/);
+    assert.match(user, /Never reset or repeat an action already completed/);
+    assert.match(user, /never invent a <Picture N> token/);
+    assert.match(user, /plus the authored physical-state continuity entry/);
+});
+
+test("撰写期把所选风格模板正文交给写作模型，未选风格时禁止预设风格词", () => {
+    const styleText = "Visual style: cold and ethereal xianxia, low-saturation Morandi tonality.";
+    const withStyle = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()], styleText,
+    }).user;
+    assert.ok(withStyle.includes(styleText), "所选风格正文必须进入撰写提示词");
+    assert.match(withStyle, /Write this exact visual style text in summary: immediately after the \[Ref2VA\] marker/);
+    assert.match(withStyle, /keep the opening style sentence of detailed_description consistent/);
+    assert.match(withStyle, /nothing is appended at generation time/);
+
+    const noStyle = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()], styleText: "",
+    }).user;
+    assert.match(noStyle, /no style template is selected\. Do not inject preset style wording/);
+
+    const undeclared = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()],
+    }).user;
+    assert.ok(!undeclared.includes("VISUAL STYLE:"), "源稿未声明风格时撰写提示词不擅自加风格要求");
+});
+
+test("撰写期把场景色卡与无字幕约束写进可见正文，运行时不再追加", () => {
+    const user = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()],
+        sceneColorNotes: ["【场景色彩：龙宫】\n主色 青灰 #758A88"],
+    }).user;
+    assert.ok(user.includes("主色 青灰 #758A88"), "场景色卡必须交给写作模型");
+    assert.match(user, /nothing is appended at generation time/);
+    assert.match(user, /no-extra-captions \/ no-on-screen-text \/ no-watermark \/ no-logo/);
+});
+
+test("精简提示词保留撰写期写入的风格与尾帧连续性正文", () => {
+    const condense = buildH3SixSectionCondensePrompt("subject_definitions:\nsummary:\n[Ref2VA]\n", 1000);
+    assert.match(condense, /Authored visual style wording in summary:/);
+    assert.match(condense, /authored physical-state continuity wording/);
+    assert.match(condense, /none of them are re-injected at generation time/);
+    assert.match(condense, /authored scene color\/lighting wording/);
+    assert.match(condense, /authored no-extra-caption\/no-watermark\/no-logo constraint/);
 });
 

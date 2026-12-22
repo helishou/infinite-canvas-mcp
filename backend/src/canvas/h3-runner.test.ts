@@ -12,7 +12,8 @@ import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
 
-import { appendPreviousReference, appendTailFramePrompt, boundH3ParentTaskIds, buildH3ContinuationTask, collectH3Refs, resolveClipContinuation, routeTailFrameInput, CanvasH3Runner, ENGINE_DEFAULT_PROGRESS_STALL_MS, H3_CHILD_NO_PROGRESS_GRACE_MS, H3_CHILD_NO_PROGRESS_STALE_MS, h3ChildNoProgressFallbackMs, isH3ChildNoProgressFallbackExceeded, resolveEngineStallMs } from "./h3-runner.js";
+import { appendPreviousReference, boundH3ParentTaskIds, buildH3ContinuationTask, collectH3Refs, resolveClipContinuation, routeTailFrameInput, CanvasH3Runner, ENGINE_DEFAULT_PROGRESS_STALL_MS, H3_CHILD_NO_PROGRESS_GRACE_MS, H3_CHILD_NO_PROGRESS_STALE_MS, h3ChildNoProgressFallbackMs, isH3ChildNoProgressFallbackExceeded, resolveEngineStallMs } from "./h3-runner.js";
+import { assertPromptBodyInvariant, h3ScenePrompt, normalizePromptInvariant } from "./h3-clip-compilation.js";
 
 test("跨场景全选和部分勾选按全剧段号执行，保留尾帧前后关系和未编号画布顺序", () => {
     const nodes = [[4, 5], [6, 7, 8], [9, 10, 11, 12, 13, 14], [1, 2, 3]].map(numbers => ({
@@ -135,16 +136,8 @@ test("尾帧参考追加独立图片，保留原首尾帧和引用编号", () =>
     assert.equal(routed.actualReferences[2].usage, "continuity_reference");
     assert.equal(routed.actualReferences[2].replacesBindingId, undefined);
     const original = "subject_definitions:\n<Picture 1> opening\n<Picture 2> closing\nretention_analysis:\nKeep <Picture 2>.\ndetailed_description:\n[Shot 1] Open with <Picture 1>.";
-    const prompt = appendTailFramePrompt(original, "Clip 1", routed.tailImageOrdinal);
-    assert.match(prompt, /<Picture 1> opening/);
-    assert.match(prompt, /<Picture 2> closing/);
-    assert.match(prompt, /\[Shot 1\] Open with <Picture 1>/);
-    assert.match(prompt, /<Picture 3> is the ending frame/);
-    assert.match(prompt, /pose, movement direction, scene layout, lighting and ongoing action/);
-    assert.match(prompt, /is a soft continuity reference/);
-    assert.match(prompt, /show the transition after the opening/);
-    assert.match(prompt, /Do not reset or repeat an action already completed/);
-    assert.doesNotMatch(prompt, /hard-cut|shot-entry keyframe/);
+    assert.doesNotMatch(original, /is the ending frame from Clip/);
+    assert.equal(routed.tailImageOrdinal, 3);
 });
 
 test("尾帧参考独立于保存模式，文生和图生运行时均以多参考接收", () => {
@@ -164,10 +157,8 @@ test("尾帧参考保留本段分镜、合成面板和后续镜头，不再替�
     const routed = routeTailFrameInput("ref2va", ["old.png", "next.png"], refs, { id: "tail", resolved: "tail.png" });
     assert.deepEqual(routed.images, ["old.png", "next.png", "tail.png"]);
     assert.deepEqual(routed.actualReferences.slice(0, 2), refs);
-    const prompt = appendTailFramePrompt(original, "Clip 1", routed.tailImageOrdinal);
-    for (const preserved of ["approved sheet from <Picture 1>", "Panel 1 (row 1, column 1)", "<Picture 1> ([Shot 1]): fully_preserved", "[Shot 2] Continue with <Picture 2>", "A single submitted image is a composite storyboard sheet", "Wind."]) assert.ok(prompt.includes(preserved), preserved);
-    assert.match(prompt, /Start this segment from the physical state shown in <Picture 3> from Clip 1/);
-    assert.equal(original.includes("<Picture 3>"), false);
+    for (const preserved of ["approved sheet from <Picture 1>", "Panel 1 (row 1, column 1)", "<Picture 1> ([Shot 1]): fully_preserved", "[Shot 2] Continue with <Picture 2>", "A single submitted image is a composite storyboard sheet", "Wind."]) assert.ok(original.includes(preserved), preserved);
+    assert.equal(original.includes("<Picture 3>"), false, "尾帧首状态由撰写期写入，运行时不编造尾帧 Picture 编号");
 });
 
 test("尾帧插入图片组末尾，音视频引用顺序保持且不静默丢弃超额参考", () => {
@@ -1148,4 +1139,16 @@ test("H3 cancels Tela locally and never dispatches the next Clip", async t => {
     assert.equal(f.segment("second").runtimeTaskId || "", "");
     assert.deepEqual(f.submitted, ["first"]);
     assert.equal(f.stores.tasks.events(task.id).filter(e => e.type === "clip_completed").length, 0);
+});
+
+test("正文不变式允许引用编号映射与显式合图说明，拒绝任何文字追加", () => {
+    const saved = "subject_definitions:/n<Subject 1> is Mu Li in <Picture 2>.\ndetailed_description:/n[Shot 1] <Picture 2> walks.\n";
+    assert.equal(normalizePromptInvariant("subject_definitions:/n<subject 1> is Mu Li in <Picture 4>."),
+        normalizePromptInvariant("subject_definitions:/n<Subject 1> is Mu Li in <Picture 1>."));
+    assert.doesNotThrow(() => assertPromptBodyInvariant(saved, saved.replace("<Picture 2>", "<Picture 5>")));
+    assert.doesNotThrow(() => assertPromptBodyInvariant(saved, saved + "A single submitted image is a composite storyboard sheet.", "A single submitted image is a composite storyboard sheet."));
+    assert.throws(() => assertPromptBodyInvariant(saved, saved + "wears the outfit from <Picture 3>."), /PROMPT_BODY_MUTATED/);
+    assert.throws(() => assertPromptBodyInvariant(saved, saved.replace("walks", "runs")), /PROMPT_BODY_MUTATED/);
+    assert.equal(h3ScenePrompt({ nodes: [{ id: "s", type: "scene", metadata: { sceneColorCardPrompt: "#112233 主色" } }] },
+        {}, { compiledPrompt: saved } as never), saved);
 });

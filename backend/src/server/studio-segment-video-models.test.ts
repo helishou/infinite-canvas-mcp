@@ -229,11 +229,9 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
         { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
         ...(withTail ? [{ ordinal: 3, label: "Clip 1 尾帧参考", storageKey: "image:tail" }] : []),
     ]);
-    assert.ok(preview.compiledPrompt.includes("River <Picture 1> <Picture 1>, bell <Picture 2>."));
-    assert.ok(preview.compiledPrompt.startsWith("summary:"), "copy must include the resolved style template");
+    assert.equal(preview.compiledPrompt, "River <Picture 1> <Picture 1>, bell <Picture 2>.", "保存正文除必要 Picture 编号映射外直传，运行时不注入风格或尾帧文字");
     assert.doesNotMatch(JSON.stringify(preview), /invalid\.example|image:same|video:previous/);
-    if (withTail) assert.match(preview.compiledPrompt, /<Picture 3> is the ending frame from Clip 1/);
-    else assert.doesNotMatch(preview.compiledPrompt, /<Picture 3>/);
+    assert.doesNotMatch(preview.compiledPrompt, /Visual style:|is the ending frame from Clip/);
     const draft = await (await post({ prompt: "Draft <Picture 3>" })).json() as { compiledPrompt: string };
     assert.ok(draft.compiledPrompt.includes("Draft <Picture 2>"));
     for (const patch of [{ targetId: "foreign", nodeId: "foreign", segmentId: "physical-foreign" }, { segmentId: "other" },

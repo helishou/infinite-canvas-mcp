@@ -58,6 +58,13 @@ export type SegmentWriterInput = {
     firstFrame?: boolean;
     /** Previous take is a soft motion reference, never a forced pixel-identical first frame. */
     tailFrameReference?: boolean;
+    /**
+     * 显式选择的视觉风格模板英文正文。撰写期写进可见正文，运行时不再注入。
+     * undefined=源稿未声明；空串=显式无风格模板。
+     */
+    styleText?: string;
+    /** 画布场景色卡说明（场景名、色卡提示词与 HEX 色号）。撰写期写进可见正文，运行时不再追加。 */
+    sceneColorNotes?: string[];
     /** 并行独立出片（不依赖上一段画面）。 */
     independent?: boolean;
     skillName?: string;
@@ -290,7 +297,30 @@ function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
 function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, noRefs: boolean, budget: number): string {
     const cont = input.index > 0 && !input.independent && !input.firstFrame && !input.tailFrameReference;
     let b = "";
-    if (input.tailFrameReference) b += "PHYSICAL CONTINUITY: Open on the previous ending pose, blocking, prop contact and action phase. If this segment calls for a different physical state, write the visible transition before it. The previous take will be supplied as a soft image reference, not a locked start frame. Never invent its Picture number or claim the first frame is identical.\n\n";
+    if (input.tailFrameReference) {
+        b += "PHYSICAL CONTINUITY (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+        b += "The previous take will be supplied as one extra soft continuity image reference appended to the reference images, but its Picture number is not yet known — never invent a <Picture N> token for it or claim the first frame is pixel-identical.\n";
+        b += "Write the inherited opening physical state into the visible prompt:\n";
+        b += "- subject_definitions: one plain continuity line stating that the opening inherits the previous segment's ending pose, blocking, prop contact and action phase, with NO <Picture N> token.\n";
+        b += "- retention_analysis: one clearly marked partial-preservation entry naming what carries over from that ending state — pose, movement direction, scene layout, lighting, prop ownership and the stage of any ongoing interaction.\n";
+        b += "- detailed_description: state in the opening that this segment starts from that physical state and continues the planned action; if this segment needs a different pose, prop ownership or action phase, write the visible transition after the opening rather than jumping directly to it. A camera cut or reframe is allowed while preserving physical blocking. Never reset or repeat an action already completed in the preceding segment.\n\n";
+    }
+    if (input.styleText !== undefined) {
+        const style = input.styleText.trim();
+        if (style) {
+            b += "VISUAL STYLE (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+            b += `${style}\n`;
+            b += "Write this exact visual style text in summary: immediately after the [Ref2VA] marker, and keep the opening style sentence of detailed_description consistent with it. Do not invent a conflicting style.\n\n";
+        } else {
+            b += "VISUAL STYLE: no style template is selected. Do not inject preset style wording; derive the look from the scene, lighting and reference pictures described below.\n\n";
+        }
+    }
+    if (input.sceneColorNotes?.length) {
+        b += "SCENE COLOR CARDS (author the relevant palette, lighting and material cues into the visible six-section prompt; nothing is appended at generation time):\n";
+        for (const note of input.sceneColorNotes) b += `- ${note}\n`;
+        b += "Write the matching color/lighting description in the opening style sentence of detailed_description and in the affected shot blocks. Do not paste the raw card header verbatim as a detached tail line.\n\n";
+    }
+    b += "OUTPUT CONSTRAINT: author the no-extra-captions / no-on-screen-text / no-watermark / no-logo requirement into the visible six-section prompt (e.g. in detailed_description). Nothing is appended at generation time.\n\n";
     b += `Write the MiniMax H3 r2v prompt for segment ${input.index + 1} of ${input.count} ("${input.title}"), ${secText(input.totalSec)}s, ${input.shots.length} shot(s). Body in English.\n\n`;
     if (budget > 0) b += `LENGTH: keep the whole prompt under ${budget} characters (video model hard limit). Cut decoration first, never cut dialogue, timecodes, shot blocks or picture tokens.\n\n`;
     if (input.skillContent && input.skillContent.trim()) {
@@ -306,11 +336,11 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "subject_definitions:\n";
     b += "  One line per subject in the lock list: `<Subject N> is the character <name> in <Picture N>` (or scene/prop with its asset name). Use <Subject N> as the label; <Picture N> is the identity reference inside. Define every picture, never skip or renumber. The character names come from the source draft's 台词 speaker names — use those exact names so dialogue can be attributed.\n";
     b += "summary:\n";
-    b += "  Start with [Ref2VA], then a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
+    b += "  Start with [Ref2VA], then" + (input.styleText?.trim() ? " the exact VISUAL STYLE text, then" : "") + " a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
     b += "retention_analysis:\n";
-    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action.\n";
+    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action" + (input.tailFrameReference ? ", plus the authored physical-state continuity entry described above" : "") + ".\n";
     b += "detailed_description:\n";
-    b += "  Style sentence first. Use these exact line-start content slots in order: " + input.shots.map((_, i) => `[Shot ${i + 1}]`).join(", ") + ". After each label supply only in-shot framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. The application inserts shot windows from the formal storyboard. Do not supply a second shot range or cut instruction. Preserve the dialogue from the source draft.\n";
+    b += "  Style sentence first" + (input.styleText?.trim() ? " (consistent with VISUAL STYLE)" : "") + (input.tailFrameReference ? ", then the authored opening physical-state continuity sentence" : "") + ". Use these exact line-start content slots in order: " + input.shots.map((_, i) => `[Shot ${i + 1}]`).join(", ") + ". After each label supply only in-shot framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. The application inserts shot windows from the formal storyboard. Do not supply a second shot range or cut instruction. Preserve the dialogue from the source draft.\n";
     b += "overall_soundscape:\n";
     b += "  Ambient and action sounds, concrete and audible.\n";
     b += "non_diegetic_music:\n";
@@ -388,7 +418,8 @@ export function buildH3SixSectionCondensePrompt(text: string, maxChars: number):
         "KEEP EXACTLY:\n1. The six section names (subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music) each on its own line with colon.\n" +
         "2. Every shot block [Shot K] with its start-end timecodes; do not add/remove/merge shots.\n" +
         "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution; keep its speech onset, end, delivery and release cue.\n" +
-        "4. Every <Picture N> token unchanged.\n\n" +
+        "4. Every <Picture N> token unchanged.\n" +
+        "5. Authored visual style wording in summary:, authored scene color/lighting wording in detailed_description, authored no-extra-caption/no-watermark/no-logo constraint, and any authored physical-state continuity wording in subject_definitions / retention_analysis / detailed_description; none of them are re-injected at generation time.\n\n" +
         "CUT FIRST: repeated style/lighting phrases, redundant adjectives, description overlapping between sections. Do not change the plot or add content.\n\n<prompt>\n" + text.trim() + "\n</prompt>\n";
 }
 

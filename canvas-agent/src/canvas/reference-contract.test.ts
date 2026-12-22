@@ -137,7 +137,7 @@ test("已按 Shot 与 Subject 明确绑定的正式提示词保持实际 Picture
     assert.equal(result.compiledPrompt, prompt);
 });
 
-test("提示词使用公开编号标签，主体定义补入对应图片引用", () => {
+test("提示词使用公开编号标签，编译期只规范标签不补写主体图片引用", () => {
     const project = { referenceCatalog: [
         { id: "a", label: "人物", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:a" },
         { id: "b", label: "分镜", mediaType: "image", role: "storyboard", tags: [], storageKey: "image:b" },
@@ -147,18 +147,18 @@ test("提示词使用公开编号标签，主体定义补入对应图片引用",
         { id: "bind-a", assetId: "a", label: "人物", role: "character_identity", tags: [], enabled: true, usage: "reference", subjectId: "person-a" },
     ] };
     const result = compileReferenceSubmission(project, segment);
-    assert.equal(result.compiledPrompt, "subject_definitions:\n<Subject 1> 人物定义 (<Picture 2>).\nsummary:\n对照 <Picture 1>");
+    assert.equal(result.compiledPrompt, "subject_definitions:\n<Subject 1> 人物定义\nsummary:\n对照 <Picture 1>");
     assert.deepEqual(result.references.map((ref) => ref.role), ["storyboard", "character_identity"]);
     assert.equal(result.issues.filter((issue) => issue.severity === "error").length, 0);
 });
 
-test("无图片锚点的旧主体定义可补图，但语义 Subject 标签不随图片序号重编号", () => {
+test("无图片锚点的主体定义保持原样，但语义 Subject 标签不随图片序号重编号", () => {
     const result = compileReferenceSubmission({}, {
         taskMode: "ref2va",
         prompt: "subject_definitions:\n<Subject 7> is the traveller.\nsummary:\n<Subject 7> walks in.",
         referenceBindings: [{ id: "traveller", assetId: "traveller", label: "Traveller", subjectId: "traveller", role: "character_identity", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: "image:traveller" }],
     });
-    assert.equal(result.compiledPrompt, "subject_definitions:\n<Subject 7> is the traveller (<Picture 1>).\nsummary:\n<Subject 7> walks in.");
+    assert.equal(result.compiledPrompt, "subject_definitions:\n<Subject 7> is the traveller.\nsummary:\n<Subject 7> walks in.");
 });
 
 test("旧 refs 首次读取可归一化为 bindings，色卡只警告不阻断", () => {
@@ -601,7 +601,8 @@ test("formal Clip canonicalizes body and definition together, separately from fi
     assert.equal(result.references[0].label, "<Picture 1> 澜河河底");
     assert.equal(result.references[3].label, "<Picture 4> 慕璃");
     assert.equal(result.semanticPrompt, riverPrompt);
-    assert.match(result.compiledPrompt, /<Subject 1> is the submerged riverbed \(<Picture 1>\)/);
+    assert.match(result.compiledPrompt, /<Subject 1> is the submerged riverbed\./);
+    assert.doesNotMatch(result.compiledPrompt, /<Subject 1> is the submerged riverbed \([^)]*\)/);
     assert.match(result.compiledPrompt, /<Subject 2> turns toward <Subject 3> within <Subject 1>; start from <Picture 2>/);
     assert.doesNotThrow(() => assertReferenceCompilation(result));
     const strict = compileReferenceSubmission({}, segment, { strictAuthoredReferences: true });

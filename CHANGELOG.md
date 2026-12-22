@@ -3,6 +3,10 @@
 
 ## Unreleased
 - [新增 / Added] [整集托管 / Hosted episode runs](docs/episode-hosting.md)：按正式 Clip 冻结输入，依赖就绪后自动派发；可暂停、续跑或取消余段，同轮验收原片后自动合成。Start once from Studio or MCP, resume from saved receipts, and verify original clips before final composition.
+- [调整] H3 正文直传扩展：场景色卡与无字幕/水印/Logo 约束前移到撰写期，停止编译期自动补写 Subject↔Picture 引用；加入保存正文与提交正文不变式断言。
+- [调整] H3 尾帧连续性与视觉风格模板改在撰写期写进可见正文，生成链路只读直传，不再运行时追加或反推改写。
+- [新增] 制作台提交预览静态检测对白重复次数；提供只读存量提示词特征扫描脚本 `scripts/audit-h3-legacy-prompts.mjs`。
+- [修复] H3 提交保留角色造型参考和逐镜校验，停止向提示词插入服装指令与角色目录描述。
 - [修复] H3 原视频回执待核实时只拦住该段及依赖段；后台自动核对，无法核实的旧请求归档释放，不自动重复生成。制作台与 MCP 均可查看原任务编号。
 - [修复] 取消视频任务时仅留下提交状态未知记录的片段也会自动核对回执，避免长期阻塞后续生成。
 - [修复] H3 原视频回执待核实时，只拦住该段及依赖段，并在制作台体检中给出可回捞的原任务编号。

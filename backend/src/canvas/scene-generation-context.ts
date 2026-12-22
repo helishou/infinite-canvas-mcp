@@ -1,4 +1,4 @@
-type SceneNode = Record<string, unknown>;
+export type SceneNode = Record<string, unknown>;
 
 export function sceneNodesByIds(project: { nodes?: unknown }, ids: string[]) {
     const nodes = Array.isArray(project.nodes) ? project.nodes as SceneNode[] : [];
@@ -12,9 +12,10 @@ export function sceneNodesByIds(project: { nodes?: unknown }, ids: string[]) {
     });
 }
 
-export function appendScenePalettePrompt(prompt: string, scenes: SceneNode[]) {
+/** 纯提取场景色卡文本，供撰写期作为素材交给写作模型；H3 生成链路不再追加到正文。 */
+export function scenePaletteBlocks(scenes: SceneNode[]) {
     const seen = new Set<string>();
-    const blocks = scenes.flatMap((node) => {
+    return scenes.flatMap((node) => {
         const id = String(node.id || "");
         if (id && seen.has(id)) return [];
         if (id) seen.add(id);
@@ -29,6 +30,10 @@ export function appendScenePalettePrompt(prompt: string, scenes: SceneNode[]) {
         const missingColors = colors.filter((hex) => !notedColors.has(hex));
         return [`【场景色彩：${name}】${notes ? `\n${notes}` : ""}${missingColors.length ? `\nHEX 色号：${missingColors.join("、")}` : ""}`];
     });
+}
+
+export function appendScenePalettePrompt(prompt: string, scenes: SceneNode[]) {
+    const blocks = scenePaletteBlocks(scenes);
     return blocks.length ? [prompt.trim(), ...blocks].filter(Boolean).join("\n\n") : prompt;
 }
 
