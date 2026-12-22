@@ -78,6 +78,7 @@ jobs:
           node tests/studio-selected-prerun.mjs
           node tests/studio-script-asset-extraction.mjs
           node tests/studio-exact-cancel.mjs
+          node tests/studio-episode-hosting.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs
           node tests/canvas-drag-release.mjs

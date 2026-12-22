@@ -293,8 +293,8 @@ export class FinalComposer {
         if (!final?.storageKey && !final?.key && !episode.finalResource) return { status: "skipped", episodeId, reason: "no-final" };
         const canvas = db.getCanvasProject(canvasId);
         const manifest = automaticRenderManifest(production);
-        const manifestChanged = final?.clipManifest?.version === 1
-            && commandFingerprint(final.clipManifest) !== commandFingerprint(finalClipManifest(selectedRenderClips(canvas, manifest)));
+        const manifestChanged = final?.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips)
+            && commandFingerprint(finalClipManifest(final.clipManifest.clips)) !== commandFingerprint(finalClipManifest(selectedRenderClips(canvas, manifest)));
         if (!opts?.force && !manifestChanged && !isFinalStale({ ...final, storageKey: final?.storageKey || final?.key || episode.finalResource }, segmentArtifacts(canvas, db, manifest))) {
             return { status: "skipped", episodeId, reason: "not-stale" };
         }

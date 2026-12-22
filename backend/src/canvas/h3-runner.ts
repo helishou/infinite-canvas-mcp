@@ -20,6 +20,7 @@ import {
     type H3Confirmation, type H3Plan, type H3RunInput, type H3RunPlan, type H3Segment, type PendingH3,
 } from "./h3-run-input.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
+import { hostedReuseProof } from "./hosted-h3-reuse.js";
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
@@ -199,6 +200,23 @@ export class CanvasH3Runner {
         if (normalized.params?.confirmSecondPass === true) throw new Error("请通过 H3 确认接口继续原任务，不能另建二采任务");
         const project = this.stores.projects.get(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
+        if (normalized.hostedPlanHash && preparedPlan) {
+            // A hosted unit can wait for its predecessor after preflight. Recheck only
+            // current ownership and unknown submissions, not mutable authored inputs.
+            for (const plan of preparedPlan.plans) {
+                const identity = (nodes: unknown) => {
+                    const matches = Array.isArray(nodes) ? nodes.map(recordOf).filter(node => node.id === plan.nodeId) : [];
+                    const metadata = recordOf(matches[0]?.metadata);
+                    const clips = Array.isArray(metadata.segments) ? metadata.segments.map(recordOf).filter(clip => clip.id === plan.segmentId) : [];
+                    if (matches.length !== 1 || clips.length !== 1 || metadata.productionArchiveLabel) return "";
+                    return JSON.stringify([matches[0].type, metadata.productionOwnerKind, metadata.productionOwnerId, recordOf(clips[0].productionClipProjection).targetId]);
+                };
+                const owner = identity(preparedPlan.project.nodes);
+                if (!owner || owner !== identity(project.nodes)) throw new Error("HOSTED_TARGET_CHANGED: 目标 Clip 已迁移或归档，未派发");
+            }
+            const [held] = this.planner.unresolvedVideoSubmissions(normalized.projectId, preparedPlan.plans);
+            if (held) throw Object.assign(new Error("VIDEO_SUBMISSION_UNVERIFIED: 该段有待核实的引擎回执，未重复提交"), {code:"VIDEO_SUBMISSION_UNVERIFIED", taskId:held.id});
+        }
         // Confirm every pinned member before planning (which may canonicalize settings).
         // Replays returned above keep their original plan without consulting live input.
         const pins = normalized.expectedWorkflowRevisions;
@@ -894,13 +912,18 @@ export class CanvasH3Runner {
                 const cache = this.planner.clips.cacheState(input, plan, override, effectiveFingerprints, completedByKey);
                 effectiveFingerprints.set(key, cache.outputFingerprint);
                 // Cached MP4 files do not carry the latent context saved under this new run id.
-                if (!plan.continuation && !input.forceRegenerate && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.segment.inputOutdated !== true && cache.output) {
+                // A pinned hosted plan can reuse only its explicitly verified original child. If
+                // the archive/proof vanished, never silently turn an agreed reuse into a paid POST.
+                const proof = plan.hostedReuse && hostedReuseProof(this.stores, input.projectId, plan, cache.segment, cache.outputFingerprint);
+                if (plan.hostedReuse && (!cache.output || !proof || inputHash(proof) !== inputHash(plan.hostedReuse)))
+                    throw new Error("HOSTED_REUSE_UNVERIFIED: 已验证的原成片回执不可用，未重新提交");
+                if (!plan.continuation && (!input.forceRegenerate || proof) && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.segment.inputOutdated !== true && cache.output) {
                     const output = cache.output;
                     const reusedFingerprint = output.cacheFingerprint;
                     effectiveFingerprints.set(key, reusedFingerprint);
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: reusedFingerprint } })!;
+                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: reusedFingerprint, ...(proof ? { childTaskId: proof.childTaskId, generationLogId: proof.generationLogId, originalParentTaskId: proof.parentTaskId, hostedInputFingerprint: plan.hostedInputFingerprint } : {}) } })!;
                     if (!task) throw new Error("H3 缓存复用冲突");
-                    completedByKey.set(key, { output, fingerprint: reusedFingerprint });
+                    completedByKey.set(key, { output, fingerprint: reusedFingerprint, ...(proof ? { childTaskId: proof.childTaskId } : {}) });
                     continue;
                 }
                 if (!secondPass && h3ConfirmationKind(cache.segment, cache.params) && !confirmation.prepared) {

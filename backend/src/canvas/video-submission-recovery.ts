@@ -18,6 +18,8 @@ export class EngineVideoStatusUnverified extends Error {
 /** A stopped local observer is not proof that the original remote job stopped. */
 export function videoSubmissionNeedsReconciliation(task: RuntimeTask, events: RuntimeTaskEvent[] = []) {
     if (task.kind !== "canvas-video" || task.status === "succeeded" || archivedVideoReceipt(task) || task.result?.submissionReviewDisposition === "released_cancelled") return false;
+    // An explicitly stopped Tela task is tracked separately; its remote job must not lock the Clip.
+    if (task.status === "cancelled" && task.result?.remoteCancellation) return false;
     const lastBoundary = events.findLast(event => [
         "submission_not_submitted", "submission_unknown", "submission_intent", "engine_terminal_observed", "engine_cancel_confirmed", "result",
     ].includes(event.type));

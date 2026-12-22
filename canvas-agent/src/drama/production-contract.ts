@@ -1042,7 +1042,46 @@ export const activeProductionEditSchema: typeof productionEditSchema = productio
     ops: z.array(activeProductionOperationSchema.superRefine(validateProductionOperationInput)).min(1),
 });
 export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionPublishScopeSchema.optional() }).strict();
-export const directorRunStartSchema = z.object({ runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id).min(1), scope: z.enum(["selected", "all_ready"]).default("selected") }).strict();
+export const directorRunStartFields = { runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id), scope: z.enum(["selected", "all_ready", "episode_clips"]).default("selected"),
+    forceRegenerate: z.boolean().optional(), autoRender: z.boolean().optional(),
+    videoSettings: z.object({ model: z.string().trim().min(1).optional(), resolution: z.enum(["480p","720p","900p","1080p"]).optional(), aspectRatio: z.enum(["16:9","9:16"]).optional() }).strict().optional() };
+export function validateDirectorRunScope(input: {scope?: string; targets: string[]; inputBasis?: string; kind?: string; forceRegenerate?: boolean; autoRender?: boolean; videoSettings?: unknown}, ctx: z.RefinementCtx) {
+    const issue = (field: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message });
+    if (input.scope === "episode_clips") {
+        if (input.kind && input.kind !== "episode") issue("kind", "整集托管只能用于 episode");
+        if (input.targets.length) issue("targets", "整集范围由服务端冻结，请传空数组，不混用所选目标");
+        if (input.inputBasis && input.inputBasis !== "canvas") issue("inputBasis", "整集托管必须使用当前正式画布");
+    } else {
+        if (!input.targets.length) issue("targets", "非整集运行至少选择一个目标");
+        for (const key of ["forceRegenerate","autoRender","videoSettings"] as const)
+            if (input[key] !== undefined) issue(key, "该设置只用于整集托管");
+    }
+}
+export const directorRunStartSchema = z.object(directorRunStartFields).strict().superRefine(validateDirectorRunScope);
+/** Frozen plan, dispatched request and measured output are three different facts. */
+export function hostedRunSummary(host: Record<string, any>) {
+    const clips = Array.isArray(host.clips) ? host.clips : [];
+    const counts: Record<string, number> = {};
+    for (const c of clips) counts[c.status] = (counts[c.status] ?? 0) + 1;
+    const result = host.composition;
+    return {
+        forceRegenerate: host.forceRegenerate, autoRender: host.autoRender, cancelled: host.cancelled,
+        videoSettings: host.videoSettings, counts,
+        clips: clips.map(c => {
+            const planned = c.targetMetadata, sent = c.actualRequestSize;
+            return {
+                targetId: c.targetId, segmentId: c.segmentId, nodeId: c.nodeId, status: c.status, taskId: c.taskId,
+                childTaskId: c.childTaskId, reason: c.reason, storageKey: c.storageKey,
+                retryable: c.retryable, uncertain: c.uncertain, predecessorTargetId: c.predecessorTargetId, dependency: c.dependency,
+                ...(planned ? { targetMetadata: { model: planned.model, size: planned.size, width: planned.width, height: planned.height,
+                    finalWidth: planned.finalWidth, finalHeight: planned.finalHeight } } : {}),
+                ...(sent ? { actualRequestSize: { size: sent.size, width: sent.width, height: sent.height } } : {}),
+                actualModel: c.actualModel, actualWidth: c.actualWidth, actualHeight: c.actualHeight,
+            };
+        }),
+        ...(result ? { composition: { status: result.status, jobId: result.jobId, taskId: result.taskId, storageKey: result.storageKey, error: result.error } } : {}),
+    };
+}
 export const directorRunControlSchema = z.object({ runId: id }).strict();
 export const productionContractQuerySchema = z.object({
     runtimeId: id.optional().describe("Deprecated: accepted for compatibility; the contract always uses the locally active Acheng runtime."),

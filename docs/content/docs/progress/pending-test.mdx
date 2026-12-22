@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In a non-production episode, authorize the full run once, leave Studio and reopen it. Verify stable Clip IDs, pauses and selective retries, recovery after backend restart, exact predecessor media, effective engine model/native sizes, and measured delivery size. A stopped client can replay notices after reconnect. A mock engine or software encoder does not validate a paid provider, GPU behavior or a physical mobile device.
+
 - Cancel a video job with only an unknown submission event. Verify that the original receipt is checked automatically. After three inconclusive checks, the job should be archived and the clip released without resubmission.
 
 - Select a Clip with a pending engine receipt together with a dependent tail and independent cuts. Preflight should identify the exact original task and let you submit only the eligible cuts. After three inconclusive automatic checks the local hold should be archived as unverified and the Clip released. Check the original ID via MCP: an active hold should offer a status read, and an archived receipt must never trigger automatic generation or be treated as proof the engine did not run. Reclaiming the original receipt must not generate another video.

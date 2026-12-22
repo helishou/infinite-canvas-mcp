@@ -6,6 +6,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
+import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -23,7 +25,22 @@ export function validateVideoTrimRange(start: unknown, end: unknown) {
     return { start, end };
 }
 
-export type ConcatProbe = { width: number; height: number; duration: number; hasAudio: boolean };
+export type ConcatProbe = { width: number; height: number; duration: number; hasAudio: boolean; videoDuration?: number; audioDuration?: number; frameDuration?: number };
+export type DeliveryFrame = {width: number; height: number};
+export type VerifiedSequence = {frame?: DeliveryFrame; nativeFrames: DeliveryFrame[]};
+const validFrame = (f: DeliveryFrame) => !!f && [f.width,f.height].every(x => Number.isSafeInteger(x) && x > 0);
+
+function verifySequenceOutput(output: ConcatProbe, inputs: ConcatProbe[], durations: number[], spec: VerifiedSequence) {
+    const target = spec.frame ?? inputs[0], total = durations.reduce((a,b) => a+b,0);
+    const close = (n?: number) => typeof n === "number" && n > 0 && Math.abs(n-total) <= 1/30 + 0.002;
+    if (!output.hasAudio || output.width !== target.width || output.height !== target.height ||
+        ![output.duration,output.videoDuration,output.audioDuration].every(close)) throw new Error("成片 ffprobe 实测尺寸、音轨或时长不符，未采用");
+    const ms = (s: number) => Math.round(s*1000);
+    return {version: 1, width: output.width,height: output.height,durationMs: ms(output.duration),hasAudio:true,
+        plannedDurationMs: ms(total),videoDurationMs: ms(output.videoDuration!),audioDurationMs: ms(output.audioDuration!),
+        sourceMedia: inputs.map((p,i) => ({width:p.width,height:p.height,durationMs:ms(p.duration),videoDurationMs:ms(p.videoDuration!),
+            audioDurationMs:p.audioDuration?ms(p.audioDuration):null,hasAudio:p.hasAudio,plannedDurationMs:ms(durations[i])}))};
+}
 
 /**
  * 顺序拼接 ffmpeg 参数：每一路按「段声明时长」裁齐。
@@ -41,23 +58,30 @@ export function buildTrimmedConcatArgs(input: {
     probes: ConcatProbe[];
     longEdge: number;
     output: string;
+    verification?: VerifiedSequence;
 }): string[] {
     const { inputs, durations, probes } = input;
     const first = probes[0] || { width: 0, height: 0, duration: 0, hasAudio: false };
     const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
     const longEdge = input.longEdge;
-    const width = longEdge > 0 && first.width && first.height
+    const width = input.verification?.frame?.width ?? (longEdge > 0 && first.width && first.height
         ? even(first.width >= first.height ? longEdge : (longEdge * first.width) / first.height)
-        : even(first.width || 864);
-    const height = longEdge > 0 && first.width && first.height
+        : even(first.width || 864));
+    const height = input.verification?.frame?.height ?? (longEdge > 0 && first.width && first.height
         ? even(first.width >= first.height ? (longEdge * first.height) / first.width : longEdge)
-        : even(first.height || 480);
+        : even(first.height || 480));
     const args = ["-hide_banner", "-loglevel", "error", "-y"];
+    if (input.verification) args.push("-filter_complex_threads", "2");
     const silences: string[] = [];
     inputs.forEach((file, index) => {
         const target = Math.max(0, Number(durations[index]) || 0);
         if (target > 0) args.push("-t", target.toFixed(3));
+        if (input.verification) args.push("-threads", "1");
         args.push("-i", file);
+    });
+    // All source video inputs precede any generated silence: filter input indices stay stable.
+    inputs.forEach((_, index) => {
+        const target = Math.max(0, Number(durations[index]) || 0);
         const probe = probes[index];
         if (!probe?.hasAudio && target > 0) {
             args.push("-f", "lavfi", "-t", target.toFixed(3), "-i", "anullsrc=r=48000:cl=stereo");
@@ -65,10 +89,14 @@ export function buildTrimmedConcatArgs(input: {
         }
     });
     const filters: string[] = [];
+    let elapsed = 0, frames = 0;
     inputs.forEach((_, index) => {
         const target = Math.max(0, Number(durations[index]) || 0);
         const probe = probes[index] || { width: 0, height: 0, duration: 0, hasAudio: false };
+        const crop = input.verification && (probe.width === width || probe.height === height) && probe.width >= width && probe.height >= height
+            && probe.width - width < 32 && probe.height - height < 32;
         const chain = [
+            ...(crop ? [`crop=${width}:${height}`] : []),
             `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
             `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
             "setsar=1",
@@ -76,17 +104,23 @@ export function buildTrimmedConcatArgs(input: {
             "setpts=PTS-STARTPTS",
         ];
         const short = target > 0 && probe.duration > 0 ? target - probe.duration : 0;
-        if (short > 0.05) chain.push(`tpad=stop_mode=clone:stop_duration=${short.toFixed(3)}`);
+        const nextFrame = Math.round((elapsed += target) * 30);
+        const segmentFrames = nextFrame - frames;
+        frames = nextFrame;
+        if (input.verification) {
+            if (segmentFrames < 1) throw new Error("分段不足一个交付帧");
+            chain.push("tpad=stop_mode=clone:stop=-1", `trim=end_frame=${segmentFrames}`, "setpts=PTS-STARTPTS");
+        } else if (short > 0.05) chain.push(`tpad=stop_mode=clone:stop_duration=${short.toFixed(3)}`);
         filters.push(`[${index}:v]${chain.join(",")}[v${index}]`);
         const audioChain = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo", "asetpts=PTS-STARTPTS", "apad"];
-        if (target > 0) audioChain.push(`atrim=0:${target.toFixed(3)}`);
+        if (target > 0) audioChain.push(`atrim=0:${(input.verification ? segmentFrames / 30 : target).toFixed(6)}`);
         filters.push(`${silences[index] || `[${index}:a]`}${audioChain.join(",")}[a${index}]`);
     });
     filters.push(`${inputs.map((_, index) => `[v${index}][a${index}]`).join("")}concat=n=${inputs.length}:v=1:a=1[outv][outa]`);
     args.push(
         "-filter_complex", filters.join(";"),
         "-map", "[outv]", "-map", "[outa]",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        ...(input.verification ? ["-threads", "2"] : []), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", input.output,
     );
     return args;
@@ -100,7 +134,7 @@ export class VideoConcatBackend {
     /** 拼接布局：sequence = 首尾相接；adaptive 根据首路视频方向选用横向或纵向并排。 */
     private static layout(value: unknown): "sequence" | "hstack" | "vstack" | "adaptive" { return value === "hstack" || value === "vstack" || value === "adaptive" ? value : "sequence"; }
     status() { return new Promise<{ available: boolean; path: string; error?: string }>((resolve) => { const child = spawn(this.ffmpeg, ["-version"], { stdio: "ignore" }); child.once("error", (error) => resolve({ available: false, path: this.ffmpeg, error: error.message })); child.once("exit", (code) => resolve({ available: code === 0, path: this.ffmpeg, ...(code === 0 ? {} : { error: `ffmpeg exited with ${code}` }) })); }); }
-    async run(videos: string[], output = "", longEdge: number | "auto" = "auto", clientTaskId?: string, parentTaskId?: string, layout: unknown = "sequence", durations?: number[]) {
+    async run(videos: string[], output = "", longEdge: number | "auto" = "auto", clientTaskId?: string, parentTaskId?: string, layout: unknown = "sequence", durations?: number[], verification?: VerifiedSequence) {
         if (!videos.length) throw new Error("视频拼接至少需要一个视频"); if (videos.some((file) => !file.trim())) throw new Error("视频输入无效");
         const mode = VideoConcatBackend.layout(layout);
         if (["hstack", "vstack", "adaptive"].includes(mode) && videos.length < 2) throw new Error("并排拼接至少需要两个视频");
@@ -110,9 +144,15 @@ export class VideoConcatBackend {
             ? durations.map((value) => Math.max(0, Number(value) || 0))
             : [];
         const existing = clientTaskId ? this.tasks.get(clientTaskId) : null;
-        if (existing && (!["queued", "running"].includes(existing.status) || this.executing.has(existing.id))) return existing;
-        const params = { output, longEdge, layout: mode, ...(parentTaskId ? { parentTaskId } : {}) };
+        const params = { output, longEdge, layout: mode, ...(verification ? { verification } : {}), ...(parentTaskId ? { parentTaskId } : {}) };
         const input = { videos, ...(clipDurations.length ? { durations: clipDurations } : {}) };
+        if (verification && (!this.media || !clientTaskId || !!output || mode !== "sequence" || verification.nativeFrames.length !== videos.length
+            || !verification.nativeFrames.every(validFrame) || clipDurations.length !== videos.length || !clipDurations.every(n => n > 0 && Number.isFinite(n))
+            || (verification.frame && (!validFrame(verification.frame) || verification.frame.width % 2 || verification.frame.height % 2)))) throw new Error("整集交付规格或冻结时长无效");
+        if (existing && (verification || existing.params.verification) && (existing.kind !== "video-concat" || !isDeepStrictEqual(existing.input,input)
+            || existing.params.output !== output || existing.params.longEdge !== longEdge || existing.params.layout !== mode || existing.params.parentTaskId !== parentTaskId
+            || !isDeepStrictEqual(existing.params.verification,verification))) throw new Error("合成任务 ID 已绑定不同输入或交付规格");
+        if (existing && (!["queued", "running"].includes(existing.status) || this.executing.has(existing.id))) return existing;
         const task = existing || (clientTaskId ? this.tasks.create(clientTaskId, "video-concat", input, params) : this.tasks.create("video-concat", input, params));
         this.executing.add(task.id); void this.execute(task).catch((error) => this.fail(task.id, error)).finally(() => this.executing.delete(task.id)); return task;
     }
@@ -214,7 +254,21 @@ export class VideoConcatBackend {
         const temporaryFiles: string[] = [];
         let ownedOutput = "";
         try {
-            const inputs = await Promise.all((task.input.videos as string[]).map((value, index) => this.resolveInput(value, task.id, index, temporaryFiles)));
+            const verification = task.params.verification as VerifiedSequence | undefined;
+            const key = verification ? "video:hosted-final-" + crypto.createHash("sha256").update(task.id).digest("hex") : undefined;
+            const prior = key ? this.media?.meta(key) : null;
+            if (prior) {
+                const checkpoint = task.params.verifiedArchive as {sha256?: string; proof?: ReturnType<typeof verifySequenceOutput>} | undefined;
+                if (!checkpoint?.proof || !prior.sha256 || checkpoint.sha256 !== prior.sha256 || prior.mimeType !== "video/mp4"
+                    || !(prior.bytes > 0) || (await stat(prior.filePath)).size !== prior.bytes) throw new Error("成片归档与原任务核验记录不一致");
+                const result = {longEdge: task.params.longEdge, layout:"sequence", technicalVerification:{...checkpoint.proof,sha256:prior.sha256},
+                    media:{url:this.media!.url(prior),storageKey:prior.storageKey,mimeType:prior.mimeType,filename:"episode.mp4"}};
+                this.assertActive(task.id);
+                this.update(task.id,{status:"succeeded",progress:1,result}); this.tasks.addEvent(task.id,"result",result);
+                return;
+            }
+            let proof: ReturnType<typeof verifySequenceOutput> | undefined;
+            const inputs = await Promise.all((task.input.videos as string[]).map((value, index) => verification ? this.archivedInput(value) : this.resolveInput(value, task.id, index, temporaryFiles)));
             const requestedOutput = String(task.params.output || "");
             const output = requestedOutput || path.join(engineDirs().mediaDir, `video-concat-${crypto.randomUUID()}.mp4`);
             if (!requestedOutput && this.media) ownedOutput = output;
@@ -232,7 +286,8 @@ export class VideoConcatBackend {
             else {
                 const durations = Array.isArray(task.input.durations) ? task.input.durations.map((value) => Number(value) || 0) : [];
                 if (durations.length === inputs.length && durations.some((value) => value > 0)) {
-                    await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations);
+                    const sources = await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations, verification);
+                    if (verification) proof = verifySequenceOutput(await this.probe(output),sources,durations,verification);
                 } else {
                     const concatList = path.join(os.tmpdir(), `video-concat-${crypto.randomUUID()}.txt`);
                     await writeFile(concatList, inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n"), "utf8");
@@ -240,8 +295,17 @@ export class VideoConcatBackend {
                     await this.runFfmpeg(task.id, concatList, output, Number(task.params.longEdge) || 0);
                 }
             }
-            const stored = this.media ? await this.media.storeStream(createReadStream(output), { name: path.basename(output), mimeType: "video/mp4", category: "output" }) : null;
-            const result = { ...(requestedOutput ? { path: output } : {}), longEdge: task.params.longEdge, layout, ...(stored ? { media: { url: this.media!.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, filename: path.basename(output) } } : {}) };
+            this.assertActive(task.id);
+            if (proof) {
+                const digest = crypto.createHash("sha256");
+                for await (const chunk of createReadStream(output)) digest.update(chunk);
+                this.assertActive(task.id);
+                this.update(task.id,{params:{verifiedArchive:{sha256:digest.digest("hex"),proof}}});
+            }
+            const stored = this.media ? await this.media.storeStream(createReadStream(output), { name: key ? "episode.mp4" : path.basename(output), mimeType: "video/mp4", category: "output",
+                ...(key && proof ? {storageKey:key,width:proof.width,height:proof.height,durationMs:proof.durationMs} : {}) }) : null;
+            this.assertActive(task.id);
+            const result = { ...(stored && proof ? {technicalVerification:{...proof,sha256:stored.sha256}} : {}), ...(requestedOutput ? { path: output } : {}), longEdge: task.params.longEdge, layout, ...(stored ? { media: { url: this.media!.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, filename: path.basename(output) } } : {}) };
             this.update(task.id, { status: "succeeded", progress: 1, result });
             this.tasks.addEvent(task.id, "result", result);
         } finally {
@@ -249,6 +313,12 @@ export class VideoConcatBackend {
             await Promise.all(temporaryFiles.map((file) => rm(file, { force: true })));
             if (ownedOutput) await rm(ownedOutput, { force: true });
         }
+    }
+    private async archivedInput(key: string): Promise<string> {
+        const archive = this.media?.meta(key);
+        if (!archive || !archive.mimeType.startsWith("video/") || !archive.bytes || (await stat(archive.filePath)).size !== archive.bytes)
+            throw new Error("原分段媒体未完整归档：" + key);
+        return archive.filePath;
     }
     private async resolveInput(value: string, taskId: string, index: number, temporaryFiles: string[]) {
         try { await access(value); return value; } catch {}
@@ -264,9 +334,17 @@ export class VideoConcatBackend {
         return this.spawnFfmpeg(taskId, args);
     }
     /** 顺序拼接 + 按段声明时长裁齐（见 buildTrimmedConcatArgs 的契约说明）。 */
-    private async runSequenceTrimmedFfmpeg(taskId: string, inputs: string[], output: string, longEdge: number, durations: number[]) {
+    private async runSequenceTrimmedFfmpeg(taskId: string, inputs: string[], output: string, longEdge: number, durations: number[], verification?: VerifiedSequence) {
         const probes = await Promise.all(inputs.map((file) => this.probe(file)));
-        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output }));
+        if (verification) for (const [i,p] of probes.entries()) {
+            const expected = verification.nativeFrames[i];
+            if (!p.width || !p.height || !p.duration) throw new Error("ffprobe 无法读取原分段 " + (i+1));
+            if (p.width !== expected.width || p.height !== expected.height) throw new Error(`分段 ${i+1} 原生规格实测 ${p.width}×${p.height}，计划 ${expected.width}×${expected.height}`);
+            if (!p.videoDuration || !p.frameDuration || Math.abs(p.videoDuration - durations[i]) > p.frameDuration + 0.001)
+                throw new Error(`分段 ${i+1} 视频流实测 ${p.videoDuration || 0}s，计划 ${durations[i]}s`);
+        }
+        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output, verification }));
+        return probes;
     }
     /**
      * 横向并排（hstack）多路视频：所有格子等高、保持各自宽高比，短片用末帧补齐到最长时长，
@@ -309,7 +387,7 @@ export class VideoConcatBackend {
         await this.spawnFfmpeg(taskId, args);
     }
     /** 读视频宽高与时长；ffprobe 缺失或解析失败时返回 0，由调用方走安全默认。 */
-    private probe(file: string): Promise<{ width: number; height: number; duration: number; hasAudio: boolean }> {
+    private probe(file: string): Promise<ConcatProbe> {
         const binary = mediaToolPath("ffprobe");
         const args = ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", file];
         return new Promise((resolve) => {
@@ -317,12 +395,22 @@ export class VideoConcatBackend {
             let stdout = "";
             child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
             child.once("error", () => resolve({ width: 0, height: 0, duration: 0, hasAudio: false }));
-            child.once("exit", () => {
+            child.once("close", (code) => {
                 try {
-                    const parsed = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string; width?: number; height?: number }>; format?: { duration?: string } };
-                    const video = (parsed.streams || []).find((stream) => stream.codec_type === "video");
-                    const hasAudio = (parsed.streams || []).some((stream) => stream.codec_type === "audio");
-                    resolve({ width: Number(video?.width) || 0, height: Number(video?.height) || 0, duration: Number(parsed.format?.duration) || 0, hasAudio });
+                    if (code !== 0) throw new Error("ffprobe");
+                    type Stream = {codec_type?:string;width?:number;height?:number;duration?:string;duration_ts?:number;time_base?:string;tags?:{DURATION?:string};avg_frame_rate?:string;r_frame_rate?:string};
+                    const parsed = JSON.parse(stdout) as {streams?: Stream[];format?:{duration?:string}};
+                    const video = parsed.streams?.find(s=>s.codec_type === "video"), audio = parsed.streams?.find(s=>s.codec_type === "audio");
+                    const ratio = (s?: string) => {const [n,d] = String(s || "").split("/").map(Number);return d && n>0 ? n/d : 0;};
+                    const seconds = (s?: Stream) => {
+                        if (Number(s?.duration) > 0) return Number(s!.duration);
+                        if (s?.duration_ts && ratio(s.time_base)) return s.duration_ts*ratio(s.time_base);
+                        const tag = String(s?.tags?.DURATION || "").split(":").map(Number);
+                        return tag.length === 3 ? tag[0]*3600+tag[1]*60+tag[2] : 0;
+                    };
+                    const fps = ratio(video?.avg_frame_rate) || ratio(video?.r_frame_rate);
+                    resolve({width:Number(video?.width)||0,height:Number(video?.height)||0,duration:Number(parsed.format?.duration)||0,hasAudio:!!audio,
+                        videoDuration:seconds(video),audioDuration:seconds(audio),frameDuration:fps>0 ? 1/fps : 0});
                 } catch { resolve({ width: 0, height: 0, duration: 0, hasAudio: false }); }
             });
         });

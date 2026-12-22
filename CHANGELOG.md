@@ -2,6 +2,7 @@
 
 
 ## Unreleased
+- [新增 / Added] [整集托管 / Hosted episode runs](docs/episode-hosting.md)：按正式 Clip 冻结输入，依赖就绪后自动派发；可暂停、续跑或取消余段，同轮验收原片后自动合成。Start once from Studio or MCP, resume from saved receipts, and verify original clips before final composition.
 - [修复] H3 原视频回执待核实时只拦住该段及依赖段；后台自动核对，无法核实的旧请求归档释放，不自动重复生成。制作台与 MCP 均可查看原任务编号。
 - [修复] 取消视频任务时仅留下提交状态未知记录的片段也会自动核对回执，避免长期阻塞后续生成。
 - [修复] H3 原视频回执待核实时，只拦住该段及依赖段，并在制作台体检中给出可回捞的原任务编号。

@@ -77,6 +77,8 @@ export type CanvasVideoGenerationInput = {
     sourceClipTiming?: boolean;
     resolution?: string;
     runTarget?: "local" | "cloud" | "hybrid";
+    /** Server-owned H3 geometry. Never inferred from a workflow field preset. */
+    hostedMegapixels?: number;
     width?: number;
     height?: number;
     params?: Record<string, unknown>;
@@ -94,6 +96,7 @@ export class CanvasVideoDispatcher {
     private readonly children = new Map<string, Set<string>>();
     /** 本地子任务 id → 引擎任务 id（配置了执行引擎时才有值）。 */
     private readonly videoObservers = new Map<string, AbortController>();
+    private readonly cancellingEngine = new Set<string>();
     private readonly reconciling = new Set<string>();
     private readonly restoringResults = new Set<string>();
     constructor(private readonly stores: Stores, private readonly workflows: WorkflowCatalog,
@@ -278,6 +281,9 @@ export class CanvasVideoDispatcher {
             throw new EngineVideoStatusUnverified("原引擎任务已返回编号，但未确认固定工作流版本", id);
         }
         writeSubmission(this.stores.tasks, id, { outcome: "accepted", retryClass: "recover_result", provider: "local", providerRequestId: created.taskId });
+        const cancelled = this.stores.tasks.get(id);
+        if (cancelled?.status === "cancelled" && cancelled.result?.remoteCancellation)
+            void this.forwardEngineCancel(id, true).catch(() => {});
     }
 
     private recordEngineRejection(id: string, requestId: string) {
@@ -289,6 +295,10 @@ export class CanvasVideoDispatcher {
     async reclaim(id: string): Promise<RuntimeTask> {
         const task = this.stores.tasks.get(id);
         if (!task || task.kind !== "canvas-video") throw new Error(`画布视频任务不存在：${id}`);
+        if (task.status === "cancelled" && task.result?.remoteCancellation) {
+            await this.forwardEngineCancel(id);
+            return this.stores.tasks.get(id)!;
+        }
         const pending = videoSubmissionNeedsReconciliation(task, this.stores.tasks.events(id));
         if (!["failed", "cancelled"].includes(task.status) && !(task.status === "running" && pending)) throw new Error(`任务状态 ${task.status} 不可回捞`);
         if (this.reconciling.has(id) || this.restoringResults.has(id) || this.videoObservers.has(id)) return task;
@@ -306,6 +316,10 @@ export class CanvasVideoDispatcher {
     async restoreParked(selected: RuntimeTask, countMiss = false): Promise<RuntimeTask | null> {
         const task = this.stores.tasks.get(selected.id);
         const stoppedOnly = task?.status === "cancelled" && countMiss;
+        if (stoppedOnly && task.result?.remoteCancellation) {
+            await this.forwardEngineCancel(task.id);
+            return null; // no local observer, node write or paid replay for a cancelled task
+        }
         if (task?.kind !== "canvas-video" || !(stoppedOnly || task.status === "failed" || task.status === "running" && !!task.error)
             || this.reconciling.has(task.id) || this.restoringResults.has(task.id) || this.videoObservers.has(task.id)) return null;
         // Let the cancellation finish propagating. Startup itself never resumes a
@@ -371,7 +385,7 @@ export class CanvasVideoDispatcher {
             }
             target = exact.target;
             engineTaskId = exact.receipt.taskId;
-            this.recordEngineAcceptance(id, target, String(task.input.model), exact.receipt, exact.expected);
+            this.recordEngineAcceptance(id, target, String(task.input.model), exact.receipt, exact.expected, { requestId: exact.requestId });
         }
         // The ID alone is not evidence that the remote job is active. Inspect it
         // once before reopening a parked task; reuse a terminal response for import.
@@ -477,12 +491,87 @@ export class CanvasVideoDispatcher {
         const task = this.stores.tasks.get(id);
         if (task?.status === "cancelled") return task;
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
-        const cancelled = this.finishCancellation(task);
+        const tela = this.isTelaSubmission(id);
+        const cancelled = this.finishCancellation(task, tela);
+        if (tela) {
+            const events = this.stores.tasks.events(id);
+            if (this.engineReceipt(task, events)) void this.forwardEngineCancel(id).catch(() => {});
+            else if (!events.some(e => e.type === "engine_video_request")) {
+                // A legacy intent without either identity can never be looked up safely.
+                // A receipt arriving from the outstanding POST may still deliver it later.
+                const remoteCancellation = {state:"unconfirmed", message:"原网关任务号和请求编号均缺失，未向其他任务发送取消", done:true};
+                this.stores.tasks.update(id,{result:{...cancelled.result,remoteCancellation,submissionReviewDisposition:"released_cancelled"}});
+                this.stores.tasks.addEvent(id,"remote_cancel_observed",remoteCancellation);
+            }
+        }
         for (const child of this.children.get(id) || []) {
             try { this.concat.cancel(child); } catch {}
             try { this.directVideo?.cancel(child); } catch {}
         }
-        return cancelled;
+        return this.stores.tasks.get(id)!;
+    }
+
+    /** Only an explicit local stop creates this outbox. The normal stopped-job sweep
+     * can deliver it after restart; no cancelled job is revived or projected. */
+    private async forwardEngineCancel(id: string, lateReceipt = false) {
+        if (this.cancellingEngine.has(id)) return;
+        let task = this.stores.tasks.get(id);
+        if (task?.status !== "cancelled" || !task.result?.remoteCancellation) return;
+        const prior = recordOf(task.result.remoteCancellation);
+        if (prior.done === true && !(lateReceipt && !prior.engineTaskId)) return;
+        this.cancellingEngine.add(id);
+        const write = (state:string, message:string, patch:Record<string,unknown> = {}, done=false) => {
+            const current = this.stores.tasks.get(id);
+            if (current?.status !== "cancelled") return;
+            const prev = recordOf(current.result?.remoteCancellation);
+            const next:Record<string,unknown> = {...prev,...patch,state,message,done};
+            this.stores.tasks.update(id,{result:{...current.result,remoteCancellation:next,
+                ...(done ? {engineSubmissionPending:undefined,submissionReviewDisposition:"released_cancelled",
+                    ...(typeof patch.gatewayStatus==="string"?{originalEngineStatus:patch.gatewayStatus}:{})} : {submissionReviewDisposition:undefined})}});
+            if (prev.state !== state || prev.done !== done || prev.engineTaskId !== next.engineTaskId)
+                this.stores.tasks.addEvent(id,"remote_cancel_observed",{...patch,state,message,done});
+        };
+        const miss = (message:string,patch:Record<string,unknown>={}) => {
+            const misses = Number(prior.misses || 0)+1;
+            write("unconfirmed",message,{...patch,misses},misses>=3);
+        };
+        try {
+            let original = this.recoveryTarget(task);
+            if (!original || original.incomplete) {
+                const exact = await this.lookupOriginalSubmission(task);
+                if (exact?.receipt.outcome === "not_submitted") {
+                    this.recordEngineRejection(id,exact.requestId);
+                    write("not_submitted","原网关确认未提交，无需取消",{},true); return;
+                }
+                if (exact?.receipt.outcome !== "accepted") {miss("尚未找到原引擎回执，未向其他任务发送取消");return;}
+                this.recordEngineAcceptance(id,exact.target,String(task.input.model),exact.receipt,exact.expected,{requestId:exact.requestId});
+                task = this.stores.tasks.get(id)!;
+                original = this.recoveryTarget(task);
+            }
+            if (!original || original.incomplete) {miss("原引擎任务身份不完整，未发送取消");return;}
+            const {engineTaskId,target} = original;
+            const engine = new CanvasEngineClient(target.baseUrl,target.token,5_000);
+            if (prior.engineTaskId && prior.engineTaskId!==engineTaskId) {write("unconfirmed","原任务编号不一致，已停止投递",{},true);return;}
+            const pin = this.stores.tasks.events(id).findLast(e=>e.type==="engine_video_request")?.payload;
+            if (pin && (pin.baseUrl !== target.baseUrl || typeof pin.channelId === "string" && pin.channelId !== target.channelId)) {
+                write("unconfirmed","原引擎渠道已变更，未向其他引擎发送取消",{},true);return;
+            }
+            // On interrupted POST, check durable gateway intent before deciding to re-deliver.
+            let receipt = prior.sent ? await engine.cancellationReceipt(engineTaskId) : undefined;
+            const terminal = (s:string)=>["cancelled","canceled","succeeded","completed","failed"].includes(s);
+            if (!receipt || (!receipt.gatewayRecorded && !terminal(receipt.gatewayStatus) && !prior.gatewayAcknowledged)) {
+                write("sending","正在向原网关转达取消",{engineTaskId,sent:true});
+                receipt = await engine.cancellationReceipt(engineTaskId, true);
+            }
+            const meta = {...receipt,engineTaskId,sent:true,gatewayAcknowledged:true,misses:0};
+            if (receipt.state === "unconfirmed" && !terminal(receipt.gatewayStatus) && !receipt.gatewayRecorded) {
+                miss(receipt.message,meta); return;
+            }
+            const done = terminal(receipt.gatewayStatus) || receipt.state==="confirmed";
+            write(receipt.state,receipt.message,meta,done);
+        } catch {
+            miss("未核实原任务的取消回执；画布已经停止，不会补发生成");
+        } finally { this.cancellingEngine.delete(id); }
     }
 
     private async observe(id: string, engine: CanvasEngineClient, remoteId: string, telaReceiptClient?: CanvasEngineClient, requireTaskId = false, terminal?: EngineVideoObservation) {
@@ -499,9 +588,14 @@ export class CanvasVideoDispatcher {
         }
     }
 
-    private finishCancellation(task: RuntimeTask) {
+    private finishCancellation(task: RuntimeTask, forward = false) {
         const id = task.id;
-        let cancelled = this.stores.tasks.cancel(id);
+        // The stop and the outbox intent are one SQLite update: a process restart
+        // cannot leave a cancelled Tela task with its original cancellation forgotten.
+        let cancelled = forward ? this.stores.tasks.update(id, { status: "cancelled", result: { ...task.result,
+            remoteCancellation: {state:"awaiting_receipt", message:"画布已停止，正在向原 Tela 任务转达取消", sent:false, misses:0},
+            engineSubmissionPending: undefined } }) : this.stores.tasks.cancel(id);
+        if (forward) this.stores.tasks.addEvent(id, "cancelled", {taskId:id});
         if (videoSubmissionNeedsReconciliation(cancelled, this.stores.tasks.events(id))) {
             cancelled = this.stores.tasks.update(id, { result: { ...cancelled.result, engineSubmissionPending: true } });
         }
@@ -775,8 +869,10 @@ export class CanvasVideoDispatcher {
                     this.stores.logs.update(log.id, { params: { ...log.params, engineReferenceDiagnostics: diagnostic } });
             }
             if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
+            const wireSize = isH3 ? parseVideoPixelSize(native?.size ?? output.size) : null;
             this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl,
                 channelId: target!.channelId, canvasModel: plan.input.model, model: workflowName,
+                ...(wireSize ? { effectiveSize: { ...wireSize, size: `${wireSize.width}x${wireSize.height}` } } : {}),
                 ...(expected ? { workflowRevision: expected } : {}) });
             writeSubmission(this.stores.tasks, taskId, { outcome: "unknown", retryClass: "reconcile_submission", provider: "local" });
             let created: Awaited<ReturnType<CanvasEngineClient["createVideo"]>>;
@@ -814,7 +910,7 @@ export class CanvasVideoDispatcher {
                             created = exact.receipt;
                         } else {
                             if (error.taskId && expected && error.workflowRevision !== expected) {
-                                this.recordEngineAcceptance(taskId, target!, plan.input.model, { taskId: error.taskId }, expected);
+                                this.recordEngineAcceptance(taskId, target!, plan.input.model, { taskId: error.taskId }, expected, { requestId });
                             }
                             throw new EngineVideoStatusUnverified(detail, taskId);
                         }
@@ -826,7 +922,7 @@ export class CanvasVideoDispatcher {
                 }
             }
             this.recordEngineAcceptance(taskId, target!, plan.input.model, created, expected,
-                isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {});
+                { requestId, ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
             this.assertActive(taskId);
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
@@ -1111,6 +1207,10 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
             }
             if (!info.fields.some(field => field.id === axis && axis !== ids[0])) values[axis] = explicit[axis];
         }
+        // The gateway applies workflow-specific fields after mapping OpenAI size.
+        // Do not let a saved first-pass pixel budget silently override the frozen dimensions.
+        const mp = fieldIds("megapixels")[0];
+        if (mp && input.hostedMegapixels !== undefined) values[mp] = input.hostedMegapixels;
         for (const role of ["size_option", "aspect_ratio"]) {
             for (const id of fieldIds(role)) delete values[id];
         }

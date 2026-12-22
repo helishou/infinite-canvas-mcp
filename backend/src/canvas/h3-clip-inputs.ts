@@ -11,7 +11,7 @@ import {
 } from "./h3-run-input.js";
 
 /** A frozen run reads the supplied draft during planning, then its persisted runPlan at execution. */
-export type H3DraftSnapshot = { project: CanvasProject; defaults: Record<string, unknown> };
+export type H3DraftSnapshot = { project: CanvasProject; defaults: Record<string, unknown>; hosted?: boolean; deferredPredecessor?: { nodeId: string; segmentId: string } };
 
 // These are observer bookkeeping, not generation inputs; the child wire request
 // already projects only authored H3/workflow parameters.

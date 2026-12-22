@@ -1194,7 +1194,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
             return BUSY.has(String(data.status || "").toLowerCase()) || BUSY.has(String(meta.generation_status || "").toLowerCase());
         });
-        const batchesBusy = (batchesQuery.data || []).some((batch) => BUSY.has(String(batch.status || "").toLowerCase()));
+        const batchesBusy = (batchesQuery.data || []).some((batch) => BUSY.has(String(batch.status || "").toLowerCase())
+            || batch.hosted?.clips.some(c => c.status === "running"));
         // 同源轮询：段提示词撰写中（后端 promptStatus queued/running 或画布 canvas-text 日志进行中）也必须算忙碌，
         // 否则段卡转圈时底部停表，刷新对账永远等不到后端真值。刚提交时日志还没到，由 pollActive 页面级开关兜底。
         const logsBusy = (logsQuery.data || []).some((log) => ["queued", "running", "pending"].includes(String(log.status || "").toLowerCase())
@@ -1893,6 +1894,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
+        batchesRead: batchesQuery.isError ? "error" as const : batchesQuery.isSuccess ? "ready" as const : "pending" as const,
         inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
         sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,

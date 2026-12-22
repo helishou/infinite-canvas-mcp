@@ -178,6 +178,25 @@ export class CanvasGenerationService {
         throw new Error(`画布生成模式暂不支持：${command.mode}`);
     }
 
+    /** Server-only; the caller persisted this complete plan before dispatching any Clip. */
+    startHostedH3(taskId: string, input: import("./h3-run-input.js").H3RunInput, plan: import("./h3-run-input.js").H3RunPlan) {
+        if (!this.h3) throw new Error("H3 执行器未初始化");
+        const task = this.h3.start(input, taskId, plan);
+        return { taskId: task.id };
+    }
+
+    /** Resolve an exact successful parent event, never today's selected output or another task's take. */
+    hostedPredecessorReceipt(projectId: string, source: { taskId: string; nodeId: string; segmentId: string; storageKey: string }) {
+        const task = this.stores.tasks.get(source.taskId);
+        const events = task?.kind === "canvas-h3-run" && task.status === "succeeded" && task.input.hostedPlanHash && task.input.projectId === projectId
+            ? this.stores.tasks.events(source.taskId).filter(e => (e.type === "clip_completed" || (e.type === "clip_reused" && e.payload.hostedInputFingerprint && e.payload.generationLogId)) && e.payload.nodeId === source.nodeId && e.payload.segmentId === source.segmentId)
+            : [];
+        const event = events.length === 1 ? events[0].payload : null;
+        if (!event?.childTaskId || recordOf(event.output).storageKey !== source.storageKey || !this.stores.media.meta(source.storageKey))
+            throw new Error("HOSTED_PREDECESSOR_RECEIPT_MISMATCH: 未取得本次前置 Clip 的唯一归档回执");
+        return { taskId: String(event.childTaskId), fingerprint: String(event.fingerprint || "") };
+    }
+
     prepareLoopRun(input: CanvasLoopPrepare) {
         return prepareCanvasLoopRun(this.stores, input);
     }

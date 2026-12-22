@@ -54,12 +54,20 @@ test("取消与重试由所有客户端共用 Backend 任务端点", () => {
     const web = source("web/src/services/backend-api.ts");
     const agent = source("canvas-agent/src/runtime/backend-client.ts");
     const pluginHost = source("web/src/pages/canvas/hooks/use-plugin-host.tsx");
-    assert.match(web, /canvasTaskActionPath/);
-    assert.match(agent, /canvasTaskActionPath/);
-    assert.match(pluginHost, /canvasTaskActionPath/);
-    assert.doesNotMatch(web, /`\/tasks\/\$\{encodeURIComponent\(id\)\}/);
-    assert.doesNotMatch(agent, /`\/tasks\/\$\{encodeURIComponent\(id\)\}/);
-    assert.doesNotMatch(pluginHost, /`\$\{getBackendUrl\(\)\}\/tasks\//);
+    const control = source("web/src/services/api/canvas-h3-task-control.ts");
+    for (const caller of [web, agent]) {
+        assert.match(caller, /canvasTaskActionPath\(id,\s*"cancel"\)/);
+        assert.match(caller, /canvasTaskActionPath\(id,\s*"retry"\)/);
+    }
+    assert.match(pluginHost, /import\s*\{\s*canvasH3TaskControl\s*\}\s*from\s*["']@\/services\/api\/canvas-h3-task-control["']/);
+    assert.match(pluginHost, /\.\.\.canvasH3TaskControl\(projectId\)/);
+    assert.match(control, /import\s*\{\s*canvasTaskActionPath\s*\}\s*from\s*["']@basketikun\/canvas-agent\/generation-api["']/);
+    assert.match(control, /cancelCanvasH3Task:\s*async\s*\(id, binding\)\s*=>\s*\{\s*const data = await request<[\s\S]*?>\(\s*"POST",\s*canvasTaskActionPath\(id,\s*"cancel"\)/);
+    for (const caller of [web, agent, pluginHost, control]) {
+        // Forbid both a relative literal and a path appended to an interpolated base URL.
+        // /comfy/tasks is an independent, upstream API.
+        assert.doesNotMatch(caller, /["'`}]\/tasks\//);
+    }
 });
 
 test("浏览器自定义脚本也先创建 Backend 权威任务", () => {

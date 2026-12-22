@@ -21,6 +21,8 @@ export type H3RunInput = {
     /** Explicit batch selection requires proof of input identity before skipping. */
     requireMatchingOutput?: boolean;
     expectedPlanHash?: string;
+    /** Internal immutable hosted-plan identity, included in exact task replay. */
+    hostedPlanHash?: string;
     /** Immutable scheduler evidence, separate from editable and cache-fingerprinted params. */
     expectedWorkflowRevisions?: WorkflowRevisionPins;
     params?: Record<string, unknown>;
@@ -35,6 +37,11 @@ export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 export type H3Plan = {
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
+    /** Frozen server-only geometry for this Clip; never written to an editorial project. */
+    hostedReferenceDigests?: Record<string, string>;
+    hostedInputFingerprint?: string;
+    hostedReuse?: import("./hosted-h3-reuse.js").HostedReuseProof;
+    hostedOutput?: { size: string; megapixels: number };
     /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */
     audioSelectionHash?: string;
     nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
@@ -90,6 +97,7 @@ export function normalizeInput(input: H3RunInput): H3RunInput {
     // would give the whole batch one seed and override unrelated fixed seeds.
     return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
         endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: !forceRegenerate && input.skipCompleted === true, forceRegenerate,
+        ...(input.hostedPlanHash ? { hostedPlanHash: input.hostedPlanHash } : {}),
         ...(input.expectedWorkflowRevisions ? { expectedWorkflowRevisions: input.expectedWorkflowRevisions } : {}),
         ...(input.requireMatchingOutput === true ? { requireMatchingOutput: true } : {}), ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }

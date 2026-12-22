@@ -1,7 +1,9 @@
+import { hostedEpisodeEn } from "../hosted-episode";
 import { generationGroupsEnUS } from "../generation-groups";
 import { workspaceNavigationEnUS } from "../workspace-navigation";
 
 export default {
+    hostedEpisode: hostedEpisodeEn,
     studioVoice: {
         sample: "Voice sample",
         unbound: "No sample",

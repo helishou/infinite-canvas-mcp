@@ -1716,7 +1716,7 @@ export class DramaPipeline {
         let claims = 0;
         for (const next of queue.jobs) {
             if (claims >= MAX_JOBS_PER_TICK || this.effectiveActive() >= this.globalLimit || this.budgetHeld(dramaId)) break;
-            if (next.status !== "queued" || queue.payload(next).directWrite) continue;
+            if (next.stage === "hosted_render" || next.status !== "queued" || queue.payload(next).directWrite) continue;
             const pool = POOL_OF_KIND[next.kind as JobKind];
             if (!pool || this.poolRunning[pool] >= this.poolLimitOf(dramaId, pool)) continue;
             const episodeId = episodeOf(next, queue.payload(next));

@@ -481,3 +481,188 @@ test("Automatic deferred concat rechecks takes, durations, and final pointers in
     assert.equal(f.takes().length, 1);
     assert.deepEqual(production.get("e").draft.director?.workflow.finalReviewNotes, [{ shotId: "b", note: "kept" }]);
 });
+
+// Hosted settlement exercises the real persisted receipt path, not the mock HTTP compositor above.
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { effectiveTargetInput, inputHash } from "./canvas-inputs.js";
+import { createHostedRender } from "./pipeline/hosted-render.js";
+import { hostedSelectionProject } from "./pipeline/hosted-render-proof.js";
+import { VideoConcatBackend } from "../engine-contract/video-concat.js";
+import { createMediaStore } from "../stores/media-store.js";
+import { engineDirs, setEngineDirs } from "../engine-contract/dirs.js";
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const delivery = {width:1920,height:1080};
+function hostedRows(f: Fixture, runId="hosted", reuse=false, seed?: number) {
+    const snapshot = f.production.get("e"), groups = snapshot.draft.clipGroups;
+    const canvasId = f.db.getDramaEpisode("e")!.canvasId!, project = f.db.getCanvasProject(canvasId)!;
+    const clips = groups.map((g,i) => ({targetId:g.id,nodeId:g.nodeId!,segmentId:g.segmentId!,sourceTaskId:runId+"-parent-"+i,
+        storageKey:["A","B"][i],nativeWidth:1920,nativeHeight:1088}));
+    const members = clips.map(c => {
+        const {nodeId,segmentId,storageKey,sourceTaskId} = c;
+        const childTaskId = "fixture-child:"+storageKey, generationLogId = "fixture-log:"+storageKey;
+        const originalParentTaskId = f.db.getTask(childTaskId)?.parentTaskId;
+        const inputFingerprint = "fixture-pin:"+segmentId;
+        let runPlan: Row | undefined, completedFingerprint: string | undefined;
+        if (seed !== undefined) {
+            const stores=createStores(f.db), planner=new H3RunPlanner(stores);
+            const view=planner.projectWithDerivedStoryboard(canvasId).project!;
+            const n=(view.nodes as Row[]).find(n=>n.id===nodeId)!;
+            const i=n.metadata.segments.findIndex((s:Row)=>s.id===segmentId);
+            Object.assign(n.metadata.segments[i],{seed,noiseSeed:seed,noiseSeedMode:"random"});
+            const clips=new H3ClipInputs(stores,{project:view,defaults:new H3ClipInputs(stores).defaults()});
+            completedFingerprint=clips.cacheState({projectId:canvasId,requireMatchingOutput:true},{nodeId,segmentId,segmentIndex:i},{},new Map()).outputFingerprint;
+            f.db.applyCanvasProjectOperations(canvasId,undefined,[{type:"update_h3_segment",nodeId,segmentId,patch:{cacheFingerprint:completedFingerprint}}],{runtimeWrite:true});
+            runPlan={project:{nodes:view.nodes},plans:[{nodeId,segmentId,hostedInputFingerprint:inputFingerprint,
+                canvasInputHash:inputHash(effectiveTargetInput(project,nodeId,segmentId,f.db.canvasEditorDefaults(canvasId)))}]};
+        }
+        f.db.createTask(sourceTaskId, "canvas-h3-run", {projectId:canvasId,nodeId,...(runPlan?{runPlan}:{})}, { });
+        if (!reuse) {
+            f.db.createTask(childTaskId, "canvas-video", {projectId:canvasId,nodeId,segmentId,...(seed===undefined?{}:{params:{seed,noiseSeed:seed}})},
+                {parentTaskId:sourceTaskId,canvasBinding:{projectId:canvasId,nodeId,segmentId,generationLogId}});
+            f.db.updateTask(childTaskId, {status:"succeeded", result:{media:[{storageKey,mimeType:"video/mp4"}]}});
+        }
+        f.db.updateTask(sourceTaskId,{status:"succeeded"});
+        const raw = (project.nodes as Row[]).find(n=>n.id===nodeId)!.metadata.segments.find((s:Row)=>s.id===segmentId);
+        f.db.addTaskEvent(sourceTaskId,reuse ? "clip_reused" : "clip_completed", {nodeId,segmentId,childTaskId,originalParentTaskId,generationLogId,
+            output:{storageKey},fingerprint:completedFingerprint??raw.cacheFingerprint,hostedInputFingerprint:inputFingerprint});
+        return { targetId:c.targetId,status:"succeeded",taskId:sourceTaskId,childTaskId,storageKey,
+            targetMetadata:{width:c.nativeWidth,height:c.nativeHeight,finalWidth:delivery.width,finalHeight:delivery.height,inputFingerprint} };
+    });
+    const ids=clips.map(c=>c.targetId), targets=clips.map(c=>({id:"segment:"+c.targetId,nodeId:c.nodeId,segmentId:c.segmentId,
+        inputHash:inputHash(effectiveTargetInput(project,c.nodeId,c.segmentId,f.db.canvasEditorDefaults(canvasId)))}));
+    const submitted=clips.map(c=>({id:"segment:"+c.targetId,kind:"h3",status:"succeeded",projectId:canvasId,nodeId:c.nodeId,segmentId:c.segmentId,taskId:c.sourceTaskId}));
+    const settings={hosted:{autoRender:true,forceRegenerate:!reuse,clips:members}};
+    const now=new Date().toISOString();
+    f.db.db.prepare("INSERT INTO episode_production_batches (run_id,episode_id,idempotency_key,request_hash,version,source_revision,status,targets_json,plan_json,settings_json,submitted_json,created_at,updated_at,execution_snapshot_json) VALUES (?,?,?,?,?,?,'running',?,?,?,?,?,?,?)")
+        .run(runId,"e",runId,runId,1,snapshot.revision,JSON.stringify(targets.map(t=>t.id)),JSON.stringify({clipGroupIds:ids}),JSON.stringify(settings),
+            JSON.stringify(submitted),now,now,JSON.stringify({canvasId,sourceHash:snapshot.draft.director?.sourceHash,targets}));
+    return {clips,settings,canvasId,runId};
+}
+function writeHost(f:Fixture, runId:string,settings:unknown) {
+    f.db.db.prepare("UPDATE episode_production_batches SET settings_json=? WHERE run_id=?").run(JSON.stringify(settings),runId);
+}
+async function waitUntil<T>(fn:()=>T|undefined) {
+    for(let i=0;i<3000;i++){const v=fn(); if(v)return v;await new Promise(r=>setTimeout(r,20));}
+    throw Error("timed out waiting for local media task");
+}
+test("托管只接收本轮所有成功且顺序吻合的原始回执",async t=>{
+    for (const problem of ["partial","swapped","unowned","paused","reuse-forced","missing-proof"]){
+        const f=await fixture(t), h=hostedRows(f);
+        let clips=h.clips;
+        if(problem==="partial") clips=clips.slice(0,1);
+        if(problem==="swapped") clips=[...clips].reverse();
+        if(problem==="unowned") clips=clips.map((c,i)=>i?c:{...c,sourceTaskId:"other"});
+        if(problem==="paused") f.db.db.prepare("UPDATE episode_production_batches SET pause_requested=1 WHERE run_id=?").run(h.runId);
+        if(problem==="reuse-forced" || problem==="missing-proof") {
+            f.db.db.prepare("UPDATE task_events SET type=? WHERE task_id=? AND type='clip_completed'").run(problem==="reuse-forced"?"clip_reused":"unknown",clips[0].sourceTaskId);
+        }
+        let calls=0;
+        const advance=createHostedRender(f.db,f.production,f.store,{run: async()=>{calls++;throw Error("unexpected concat");}});
+        const result=await advance("e",h.runId,clips,delivery);
+        assert.equal(result.status,"failed",problem);
+        assert.equal(calls,0,problem);assert.equal(f.takes().length,0);
+    }
+});
+test("托管 FFmpeg 核验两条原片、混合音轨与交付帧；SQLite 重开只补回同一归档",async t=>{
+    const f=await fixture(t), h=hostedRows(f);
+    const previous=engineDirs();setEngineDirs({...previous,mediaDir:f.dir});t.after(()=>setEngineDirs(previous));
+    const made=(db:BackendDatabase,encoder="ffmpeg")=>new VideoConcatBackend(createStores(db).tasks,encoder,undefined,createMediaStore(db,f.dir));
+    const advance=createHostedRender(f.db,f.production,f.store,made(f.db));
+    const run=(retry=false)=>advance("e",h.runId,h.clips,delivery,retry);
+    const settled=(id:string)=>waitUntil(()=>{const task=f.db.getTask(id);return task && ["failed","succeeded"].includes(task.status)?task:undefined;});
+    const bad=await run(); assert.equal(bad.status,"composing",bad.error);
+    assert.match((await settled(bad.taskId!)).error || "",/ffprobe/);
+    assert.equal((await run()).status,"failed");
+    assert.equal((await run()).taskId,bad.taskId);
+    function source(key:"A"|"B",size:string,videoSeconds:number) {
+        const isB=key==="B", filePath=join(f.dir,key);
+        execFileSync("ffmpeg",["-hide_banner","-loglevel","error","-y","-f","lavfi","-i",
+            `color=c=${isB?"blue":"red"}:s=${size}:r=30:d=${videoSeconds}`,...(isB?["-f","lavfi","-i","sine=frequency=440:duration=3"]:[]),
+             "-threads","2","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-f","mp4",filePath]);
+        const old=f.db.getMediaFile(key)!;f.db.upsertMediaFile({...old,filePath,bytes:statSync(filePath).size});
+    }
+    source("A","1920x1088",2);
+    for(const [size,sec,pattern] of [["320x180",3,/320×180/],["1920x1088",0.2,/视频流实测/],["1920x1088",3.5,/视频流实测/]] as const){
+        source("B",size,sec);const id=(await run(true)).taskId!;
+        assert.match((await settled(id)).error || "",pattern); assert.equal((await run()).status,"failed");assert.equal(f.takes().length,0);
+    }
+    source("B","1920x1088",3);
+    const pending=await run(true), id=pending.taskId!;assert.equal(pending.status,"composing",pending.error);
+    const finished=await settled(id);assert.equal(finished.status,"succeeded",finished.error||"");
+    const receipt=finished.result as Row, key=receipt.media.storageKey;
+    assert.equal(receipt.technicalVerification.sourceMedia[0].hasAudio,false);
+    assert.deepEqual(receipt.technicalVerification.sourceMedia.map((p:Row)=>[p.width,p.height,p.videoDurationMs]),[[1920,1088,2000],[1920,1088,3000]]);
+    assert.equal(f.takes().length,0,"concat archived before scheduler adopted");
+    f.db.updateTask(id,{status:"running",result:null});
+    const file=join(f.dir,"runtime.sqlite"),db=new BackendDatabase(file),store=new PipelineStore(file);
+    t.after(()=>{store.close();db.close();});
+    const prod=new EpisodeProductionService(db,undefined,f.dir,false,()=>{});
+    const restarted=createHostedRender(db,prod,store,made(db,"/missing/ffmpeg-must-not-run"));
+    const again=()=>restarted("e",h.runId,h.clips,delivery);
+    await again();assert.equal((await settled(id)).status,"succeeded");
+    const adopted=await again();assert.equal(adopted.status,"completed",adopted.error);assert.equal(adopted.storageKey,key);
+    assert.equal((await again()).storageKey,key);assert.equal(f.takes().length,1);
+    const final=f.final()!, verified=final.technicalVerification;
+    assert.equal(final.taskId,id);assert.equal(final.runId,h.runId);
+    assert.deepEqual(final.clipManifest.clips.map((c:Row)=>[c.sourceTaskId,c.runTaskId]),h.clips.map(c=>["fixture-child:"+c.storageKey,c.sourceTaskId]));
+    assert.deepEqual([verified.width,verified.height,verified.durationMs,verified.hasAudio],[1920,1080,5000,true]);
+    const path=db.getMediaFile(key)!.filePath;
+    function samples(time:string,audio:boolean){return execFileSync("ffmpeg",["-v","error","-ss",time,"-i",path,...(audio?
+        ["-t","0.05","-vn","-ac","1","-c:a","pcm_s16le","-f","s16le"]:["-frames:v","1","-vf","scale=1:1","-pix_fmt","rgb24","-f","rawvideo"]),"-threads","1","pipe:1"]);}
+    const red=samples("0.5",false),blue=samples("2.5",false);assert.ok(red[0]>200 && red[2]<30);assert.ok(blue[2]>200 && blue[0]<30);
+    assert.ok(samples("0.5",true).every(n=>n===0));assert.ok(samples("2.5",true).some(n=>n!==0));
+    const h2=hostedRows(f,"reuse-history",true),next=await advance("e",h2.runId,h2.clips,delivery);
+    assert.equal(next.status,"composing",next.error);
+    await f.production.edit("e",{operationId:"edited-while-composing",ops:[{type:"set_director_brief",brief:"later edit"}]});
+    const historical=await settled(next.taskId!);assert.equal(historical.status,"succeeded",historical.error||"");
+    const stale=await advance("e",h2.runId,h2.clips,delivery);assert.equal(stale.status,"failed");assert.match(stale.error||"",/制作稿已变更/);
+    assert.ok(f.db.getMediaFile((historical.result!.media as Row).storageKey));assert.deepEqual(f.final(),final);assert.equal(f.takes().length,1);
+});
+test("托管独立覆盖不改画布设置，编辑原画布后不能采用旧运行",async t=>{
+    const f=await fixture(t), h=hostedRows(f), settings=h.settings as Row;
+    settings.hosted.videoSettings={resolution:"1080p"};
+    settings.hosted.clips.forEach((m:Row)=>Object.assign(m.targetMetadata,{megapixels:2,aspectRatio:"16:9"}));writeHost(f,h.runId,settings);
+    const db=f.db, id=h.canvasId, intent={runId:h.runId,clips:h.clips,format:delivery};
+    const base=db.getCanvasProject(id)!, hash=f.production.get("e").draft.director!.sourceHash;
+    const view=hostedSelectionProject(db,f.production,"e",base,hash,intent)!;
+    assert.notDeepEqual(view.nodes,base.nodes);
+    const stores=createStores(db), derived=new H3RunPlanner(stores).projectWithDerivedStoryboard(id).project!;
+    const projection=hostedSelectionProject(db,f.production,"e",derived,hash,intent)!;
+    const planner=new H3ClipInputs(stores,{project:projection,defaults:new H3ClipInputs(stores).defaults()});
+    for(const c of h.clips){
+        const n=(projection.nodes as Row[]).find(n=>n.id===c.nodeId)!;
+        const i=n.metadata.segments.findIndex((s:Row)=>s.id===c.segmentId);
+        const val=planner.cacheState({projectId:id,requireMatchingOutput:true},{nodeId:c.nodeId,segmentId:c.segmentId,segmentIndex:i},{},new Map()).matchingOutputFingerprint;
+        db.applyCanvasProjectOperations(id,undefined,[{type:"update_h3_segment",nodeId:c.nodeId,segmentId:c.segmentId,patch:{cacheFingerprint:val}}],{runtimeWrite:true});
+    }
+    let calls=0;const advance=createHostedRender(db,f.production,f.store,{run:async()=>{calls++;throw Error("verified concat reached");}});
+    assert.match((await advance("e",h.runId,h.clips,delivery)).error||"",/verified concat reached/);
+    const c=h.clips[0];db.applyCanvasProjectOperations(id,undefined,[{type:"update_h3_segment",nodeId:c.nodeId,segmentId:c.segmentId,
+        patch:{prompt:["subject_definitions: A person enters.","summary: Later edited arrival.","retention_analysis: Keep the room.","detailed_description: Enter and sit.",
+            "overall_soundscape: Wind.","non_diegetic_music: None."].join("\n")}}]);
+    assert.match((await advance("e",h.runId,h.clips,delivery,true)).error||"",/画布输入|原分段/);assert.equal(calls,1);
+});
+
+test("非零随机数只从重开的本轮亲本恢复；种子与子任务不符则不能领取合成",async t=>{
+    for (const corrupt of [false,true]){
+        const f=await fixture(t),h=hostedRows(f,"seed-proof",false,987654321);
+        const current=f.db.getCanvasProject(h.canvasId)!;
+        const segment=(p:typeof current)=>((p.nodes as Row[])[0].metadata.segments as Row[]).find(s=>s.id===h.clips[0].segmentId)!;
+        assert.notEqual(segment(current).seed,987654321);
+        if(corrupt) {
+            const row=f.db.getTask(h.clips[0].sourceTaskId)!;
+            const input=structuredClone(row.input) as Row;
+            segment(input.runPlan.project).seed=123456;segment(input.runPlan.project).noiseSeed=123456;
+            f.db.db.prepare("UPDATE tasks SET input_json=? WHERE id=?").run(JSON.stringify(input),row.id);
+        }
+        const file=join(f.dir,"runtime.sqlite"),db=new BackendDatabase(file),store=new PipelineStore(file);
+        t.after(()=>{store.close();db.close();});
+        const prod=new EpisodeProductionService(db,undefined,f.dir,false,()=>{});
+        let calls=0;const render=createHostedRender(db,prod,store,{run:async()=>{calls++;throw Error("verified seeded take");}});
+        const outcome=await render("e",h.runId,h.clips,delivery);
+        assert.match(outcome.error || "",corrupt?/种子与所选子任务/:/verified seeded take/);assert.equal(calls,corrupt?0:1);
+        assert.deepEqual(db.getCanvasProject(h.canvasId)!.nodes,current.nodes);
+    }
+});

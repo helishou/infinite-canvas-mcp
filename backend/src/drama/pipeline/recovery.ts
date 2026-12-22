@@ -161,6 +161,7 @@ export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
 export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parkedOnly = false) {
     const { store } = ports;
     for (const job of store.listJobs(dramaId, ["queued", "running"])) {
+        if (job.stage === "hosted_render") continue; // Its episode run owns recovery, independently of drama scheduling.
         const payload = store.jobPayload(job);
         const direct = Boolean(payload.directWrite);
         if (parkedOnly && !direct && (!job.task_id || job.status !== "running")) continue;

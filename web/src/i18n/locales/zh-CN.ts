@@ -1,7 +1,9 @@
+import { hostedEpisodeZh } from "../hosted-episode";
 import { generationGroupsZhCN } from "../generation-groups";
 import { workspaceNavigationZhCN } from "../workspace-navigation";
 
 export default {
+    hostedEpisode: hostedEpisodeZh,
     studioVoice: {
         sample: "声音样本",
         unbound: "不绑定样本",

@@ -106,13 +106,14 @@ test("回执缺字段或身份不符时重启只保留核对提示，手动回�
     }
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(requests, []);
+    const missingReceipt = /^ENGINE_VIDEO_STATUS_UNVERIFIED: 原执行引擎未返回可核实的提交回执；.*不会重新提交$/;
     for (const task of stores.tasks.list({ kind: "canvas-video" })) {
         assert.equal(task.status, "failed");
         assert.equal(task.result?.engineSubmissionPending, true);
-        assert.match(task.error || "", /引擎提交回执/);
+        assert.match(task.error || "", missingReceipt);
         assert.equal(stores.tasks.events(task.id).filter(event => event.type === "submission_unknown").length, 1);
         assert.throws(() => dispatcher.retry(task), /原执行引擎/);
-        await assert.rejects(dispatcher.reclaim(task.id), /引擎提交回执/);
+        await assert.rejects(dispatcher.reclaim(task.id), { code: "ENGINE_VIDEO_STATUS_UNVERIFIED", message: missingReceipt });
         assert.equal(stores.tasks.get(task.id)?.status, "failed");
         assert.equal(stores.tasks.events(task.id).filter(event => event.type === "engine_submitted").length, 1);
     }

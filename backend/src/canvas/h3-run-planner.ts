@@ -144,7 +144,8 @@ export class H3RunPlanner {
             if (previous && (previous.tailFrameContinuation || previous.videoContinuation)) {
                 const sourceKey = storyboardTargetKey(dependency.nodeId, previous.id);
                 if (planKeys.has(sourceKey)) predecessor.set(storyboardTargetKey(plan.nodeId, plan.segmentId), sourceKey);
-                else if (!this.clips.canWaitForTail(normalized.projectId, dependency.nodeId, previous)) {
+                else if (!(this.snapshot?.deferredPredecessor?.nodeId === dependency.nodeId && this.snapshot.deferredPredecessor.segmentId === previous.id)
+                    && !this.clips.canWaitForTail(normalized.projectId, dependency.nodeId, previous)) {
                     const archiveExists = (key: string) => this.clips.hasSelectedArchive({ resultStorageKey: key });
                     const problem = h3SourceMediaProblem(previous, archiveExists);
                     const name = String(previous.title || previous.id || dependency.sourceTargetId || "未绑定");
@@ -164,6 +165,19 @@ export class H3RunPlanner {
                     this.stores.settings.get("ai.config"), previous);
                 plan.audioSelectionHash = projection.audioSelectionHash;
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
+                if (this.snapshot?.hosted) {
+                    const digests: Record<string, string> = Object.create(null);
+                    // Effective voice overrides may point at an archive other than the authored asset.
+                    const panelIds = new Set(projection.composite?.panels.map(panel => panel.bindingId));
+                    for (const ref of [...projection.selected.imageRefs, ...projection.selected.videoRefs, ...projection.selected.audioRefs,
+                        ...projection.editableReferences.filter(ref => panelIds.has(ref.id))]) {
+                        const key = String(ref.storageKey || "");
+                        const digest = key && digestFor(key);
+                        if (!digest) throw new Error(`托管参考「${ref.label || ref.id || "媒体"}」缺少可核验的归档，请先保存素材`);
+                        digests[key] = digest;
+                    }
+                    plan.hostedReferenceDigests = digests;
+                }
                 for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }
             catch (error) {
@@ -363,7 +377,7 @@ export class H3RunPlanner {
     }
 
     /** Local terminal status frees the UI and queue, but does not authorize a duplicate engine POST. */
-    private unresolvedVideoSubmissions(projectId: string, requested: readonly H3Plan[]) {
+    unresolvedVideoSubmissions(projectId: string, requested: readonly H3Plan[]) {
         const held: RuntimeTask[] = [];
         for (let start = 0; start < requested.length; start += 250) {
             const group = requested.slice(start, start + 250);

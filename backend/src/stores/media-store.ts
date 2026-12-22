@@ -70,7 +70,7 @@ function immutableArchiveMedia(db: BackendDatabase, key: string, data: Buffer): 
 }
 
 /** 媒体 store：media_files 表 + runtime-media/{input,output,library} 文件系统。 */
-export function createMediaStore(db: BackendDatabase): MediaStore {
+export function createMediaStore(db: BackendDatabase, mediaDir = MEDIA_DIR): MediaStore {
     const kindFor = (mime: string, fileName = "") => mediaKindForMime(mime, fileName);
 
     return {
@@ -82,7 +82,7 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
             const { mimeType, extension } = archiveMediaFormat(name, data, options.mimeType);
             const storageKey = options.storageKey || `${kindFor(mimeType, name)}:${randomUUID()}`;
             const category = safeCategory(options.category);
-            const categoryDir = path.join(MEDIA_DIR, category);
+            const categoryDir = path.join(mediaDir, category);
             const preserveExisting = options.preserveExisting === true && Boolean(options.storageKey);
             const existing = preserveExisting ? immutableArchiveMedia(db, storageKey, data) : null;
             if (existing) return existing;
@@ -122,7 +122,7 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
 
         async storeStream(source, options) {
             const name = path.basename(options.name || "media.bin");
-            const categoryDir = path.join(MEDIA_DIR, safeCategory(options.category));
+            const categoryDir = path.join(mediaDir, safeCategory(options.category));
             const tempPath = path.join(categoryDir, `.incoming-${randomUUID()}.tmp`);
             fs.mkdirSync(categoryDir, { recursive: true, mode: 0o700 });
             let bytes = 0;
@@ -204,14 +204,14 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
             if (!safeName || safeName.includes("..")) throw new Error("运行时媒体文件名无效");
             const id = cryptoStableId(`runtime-media:${safeName}`);
             const createdAt = new Date().toISOString();
-            const filePath = path.join(MEDIA_DIR, safeName);
+            const filePath = path.join(mediaDir, safeName);
             const sha256 = createHash("sha256").update(data).digest("hex");
             if (fs.existsSync(filePath) && fs.statSync(filePath).size === data.length
                 && createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") === sha256) {
                 db.upsertMediaFile({ storageKey: id, filePath, mimeType, bytes: data.length, width: null, height: null, durationMs: null, createdAt, sha256 });
                 return { id, name: safeName, path: filePath, size: data.length, bytes: data.length, mimeType, url: runtimeMediaUrl(safeName) };
             }
-            fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
             fs.writeFileSync(filePath, data, { mode: 0o600 });
             db.upsertMediaFile({ storageKey: id, filePath, mimeType, bytes: data.length, width: null, height: null, durationMs: null, createdAt, sha256 });
             return { id, name: safeName, path: filePath, size: data.length, bytes: data.length, mimeType, url: runtimeMediaUrl(safeName) };
@@ -234,7 +234,7 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
         readNamed(name: string): Buffer {
             const safeName = path.basename(name);
             if (!safeName || safeName.includes("..")) throw new Error("运行时媒体文件名无效");
-            return fs.readFileSync(path.join(MEDIA_DIR, safeName));
+            return fs.readFileSync(path.join(mediaDir, safeName));
         },
 
         url: (m) => `/media/${encodeURIComponent(m.storageKey)}`,

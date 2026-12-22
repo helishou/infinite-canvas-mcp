@@ -154,8 +154,9 @@ export class H3ChildSubmission {
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
-            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode, plan.numbering?.duration);
-            await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences]);
+            const wireParams = plan.hostedOutput ? { ...params, size: plan.hostedOutput.size } : params;
+            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, wireParams, runtimeTaskMode, plan.numbering?.duration);
+            await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences, ...imageRefs, ...videoRefs, ...audioRefs]);
             // Reference preparation and tail extraction can yield while the user cancels.
             this.hooks.assertActive(parent.id);
             const submission = {
@@ -178,7 +179,7 @@ export class H3ChildSubmission {
             };
             const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
             const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
-                workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
+                workflowReferenceCount: actualReferences.length, ...(plan.hostedOutput ? { hostedMegapixels: plan.hostedOutput.megapixels } : {}), params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({
                 projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId,

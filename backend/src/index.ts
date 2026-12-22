@@ -61,6 +61,7 @@ import { EpisodeProductionRunner } from "./drama/production-runner.js";
 import { PipelineStore } from "./drama/pipeline-store.js";
 import { DramaPipeline } from "./drama/pipeline.js";
 import { renderCommit } from "./drama/pipeline/render-commit.js";
+import { createHostedRender } from "./drama/pipeline/hosted-render.js";
 import { readCheckpoint } from "./drama/media-recovery.js";
 import { resolveDramaTextModel } from "./drama/outline-proposal.js";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
@@ -324,9 +325,15 @@ async function startBackendHttpServer() {
     tasks: runtime.tasks,
     events: runtime.events,
   });
+  const hostedOwnsFinal = (episodeId: string, taskId?: string, parentId?: string) =>
+    episodeProduction.listBatches(episodeId).some(batch => batch.hosted && (
+      ["pending", "running", "paused", "awaiting_review"].includes(batch.status)
+      || (!!taskId && batch.hosted.clips.some(clip => clip.taskId === taskId || clip.childTaskId === taskId
+          || (!!parentId && clip.taskId === parentId)))
+    ));
   runtime.events.subscribe((event) => {
     if (event.type !== "task.completed") return;
-    const task = event.payload as { kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
+    const task = event.payload as { id?: string; kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
     if (!task) return;
     const kind = String(task.kind || "");
     if (kind !== "canvas-h3-run" && kind !== "canvas-video") return;
@@ -335,6 +342,7 @@ async function startBackendHttpServer() {
     if (!projectId) return;
     const episode = runtime.db.getDramaEpisodeByCanvasId(projectId);
     if (!episode) return;
+    if (hostedOwnsFinal(episode.id, String(task.id || event.entityId || ""), String(task.params?.parentTaskId || ""))) return;
     void finalComposer.recomposeIfStale(episode.id).catch((error) =>
       logger.warn("成片自动重合成失败（不阻断生成）", { episodeId: episode.id, error: error instanceof Error ? error.message : String(error) }),
     );
@@ -342,6 +350,7 @@ async function startBackendHttpServer() {
   // 手动兜底入口：前端「合成成品」或诊断可显式触发（默认只在确实过期时动手，force=true 强制）。
   app.post("/drama/episodes/:episodeId/final/recompose", async (req, res) => {
     try {
+      if (hostedOwnsFinal(req.params.episodeId)) { res.status(409).json({ ok: false, error: "整集托管正在运行或等待恢复；本次成片由托管批次统一合成。" }); return; }
       const result = await finalComposer.recomposeIfStale(req.params.episodeId, { force: (req.body as Record<string, unknown> | undefined)?.force === true });
       res.json({ ok: result.status !== "failed", ...result });
     } catch (error) {
@@ -668,7 +677,10 @@ async function startBackendHttpServer() {
     ...(devReload ? { reload: { activeTask: devActiveTaskRunning(), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
   markStartupStage("hermesSetup");
-  const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration);
+  const pipelineStore = new PipelineStore();
+  const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration, {
+    scheduleHostedRender: createHostedRender(runtime.db, episodeProduction, pipelineStore, videoConcat),
+  });
   registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents,
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   // 视频生成前只读体检：GET/POST /drama/episodes/:episodeId/prerun（不创建任务、不写库）。
@@ -686,7 +698,6 @@ async function startBackendHttpServer() {
   registerAssetSpecRoutes(app, runtime.db);
   // 全自动流水线：独立 store + 编排器，HTTP 自调用复用现成生成/编译/op 能力。
   markStartupStage("productionRoutes");
-  const pipelineStore = new PipelineStore();
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),

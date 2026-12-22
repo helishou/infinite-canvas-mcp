@@ -1,3 +1,6 @@
+import { recordHostedRunNotice, publishHostedRunNotice, readHostedRunNotices } from "./hosted-run-notices.js";
+import { recordTake as recordHostedTake } from "./clip-video-versions.js";
+import { hostedClipPlan, type HostedEpisode, type HostedSnapshot } from "./hosted-episode.js";
 import { summarizeBatchPreflight } from "@basketikun/canvas-agent/generation-contract";
 import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { singleSourceStorageBlockers } from "./director-storage-inspection.js";
@@ -171,8 +174,9 @@ export type DirectorStorageRollbackResult =
     };
 export type ProductionTargetOccupancy = { targetId: string; status: string; runId?: string; taskIds: string[]; tasks: Array<{ taskId: string; status: string }>; nextAction: NonNullable<ProductionDiagnostic["nextAction"]> };
 const readinessStampBootId = crypto.randomUUID();
-export type ProductionRun = { episodeId: string; version: number; runId?: string; targets?: string[]; engine?: Record<string, unknown> | null; settings?: Record<string, unknown>; executionSnapshot?: CanvasExecutionSnapshot | null; status: string; plan: ProductionImpact; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; updatedAt: string };
+export type ProductionRun = { hosted?: HostedEpisode; episodeId: string; version: number; runId?: string; targets?: string[]; engine?: Record<string, unknown> | null; settings?: Record<string, unknown>; executionSnapshot?: CanvasExecutionSnapshot | null; status: string; plan: ProductionImpact; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; updatedAt: string };
 export type ProductionBatch = {
+    hosted?: HostedEpisode;
     runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string;
     targets: string[]; plan: ProductionImpact; engine: Record<string, unknown> | null; settings: Record<string, unknown>;
     executionSnapshot?: CanvasExecutionSnapshot | null; submitted: ProductionRun["submitted"]; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string;
@@ -227,7 +231,7 @@ function stripLegacySharedAssetPointers(director?: DirectorProduction) {
     if (!director) return;
     for (const asset of Object.values(director.assets) as Array<Record<string, any>>) delete asset.sharedSource;
 }
-const batchRequestHash = (input: DirectorRunStart) => fingerprint({ idempotencyKey: input.idempotencyKey, workId: input.workId, expectedRevision: input.expectedRevision, version: input.version, targets: input.targets, scope: input.scope, inputBasis: input.inputBasis, expectedCanvasRevision: input.expectedCanvasRevision, expectedPlanHash: input.expectedPlanHash });
+const batchRequestHash = (input: DirectorRunStart) => fingerprint({ idempotencyKey: input.idempotencyKey, workId: input.workId, expectedRevision: input.expectedRevision, version: input.version, targets: input.targets, scope: input.scope, inputBasis: input.inputBasis, expectedCanvasRevision: input.expectedCanvasRevision, expectedPlanHash: input.expectedPlanHash, ...(input.scope === "episode_clips" ? { forceRegenerate: Boolean(input.forceRegenerate), autoRender: Boolean(input.autoRender), videoSettings: input.videoSettings } : {}) });
 const promptHashBytes = (file: string) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 function clipAudioRuntime(segmentBindings: any[], canvasInput: Record<string, any> | undefined) {
     const enabled = canvasInput?.audioDrive === true;
@@ -3203,9 +3207,18 @@ export class EpisodeProductionService {
         // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
         const director = current.draft.director;
         if (!director) throw new Error("生产对象缺少导演登记信息");
+        const whole = input.scope === "episode_clips";
+        if (whole) {
+            if (this.projectScope || input.inputBasis !== "canvas" || input.targets.length) throw new Error("整集托管仅允许本集当前画布的完整稳定 Clip 范围");
+            const source = director.source.segments;
+            const ids = Array.isArray(source) ? source.map(s => String(record(s).id || "").trim()) : [];
+            if (!ids.length || ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error("整集托管需要不重复的正式 Clip ID");
+            if (director.workflow.mediaProductionMode === "prompt_only") throw new Error("当前仅提示词模式未开启媒体生成");
+            input = {...input, targets: ids.map(id => "segment:" + id)};
+        }
         // 生成前先把源稿已具备、画布尚未绑定的参考图补到 Clip 上（画布权威 + 自动补缺）。
         // Read-only inspection and submission of an already inspected plan must not rewrite its inputs.
-        if (!preview && !input.expectedPlanHash) {
+        if (!whole && !preview && !input.expectedPlanHash) {
             try { this.autoBindClipReferences(id, input.targets); } catch { /* 补绑失败不阻断生成，制作台侧检验会暴露差异 */ }
             try { this.pushSharedAssetMetadata(id); } catch { /* 共享节点不可写时保留制作稿，审计会报漂移 */ }
         }
@@ -3221,13 +3234,15 @@ export class EpisodeProductionService {
                         tool: "production_get_readiness", input: { kind: this.ownerKind, id, view: "identity_suggestions", targetIds: [targetId] } } } : {}),
             }));
         });
-        if (missingMedia.length) throw new ProductionValidationError(missingMedia);
+        if (whole) {
+            for (const item of missingMedia) if (item.targetId) executionSnapshot.blockedTargets.push({targetId:item.targetId,code:item.code,message:item.message});
+        } else if (missingMedia.length) throw new ProductionValidationError(missingMedia);
         if (input.expectedPlanHash && input.expectedPlanHash !== executionSnapshot.planHash) throw new Error("生成预检已过期，请刷新当前输入");
         for (const batch of this.listBatches(id)) if (["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.some(target => input.targets.includes(target))) {
             throw new ProductionValidationError([{ code: "TARGET_OCCUPIED", path: "targets", message: `目标已由运行 ${batch.runId} 占用`, severity: "error", blockingRun: { runId: batch.runId, status: batch.status, taskIds: batch.submitted.map(item => item.taskId) } }]);
         }
-        if (!preview && !executionSnapshot.targets.length) throw new ProductionValidationError(executionSnapshot.blockedTargets.map(item => ({ ...item, path: "targets", severity: "error" as const })));
-        const selectedTargets = executionSnapshot.targets.map(target => target.id);
+        if (!preview && !whole && !executionSnapshot.targets.length) throw new ProductionValidationError(executionSnapshot.blockedTargets.map(item => ({ ...item, path: "targets", severity: "error" as const })));
+        const selectedTargets = whole ? input.targets : executionSnapshot.targets.map(target => target.id);
         const plan: ProductionImpact = { changedSceneIds: [], affectedShotIds: [], imageShotIds: [], clipGroupIds: [], missingAssetNodeIds: [], assetIds: [] };
         for (const target of selectedTargets) {
             if (target.startsWith("segment:")) plan.clipGroupIds.push(target.slice(8));
@@ -3244,7 +3259,10 @@ export class EpisodeProductionService {
             nextDraft.director!.workflow.currentWork = { ...(sameWork || {}), workId: input.workId, module: targetKind === "segment" ? "model" : "assets", action: "produce", targetKind, targetId,
                 runId: input.runId, inputRevision: current.revision + 1, sourceHash: director.sourceHash };
         }
-        return { selectedTargets, plan, workflow: director.workflow, runSettings: current.draft.settings, nextDraft, director, executionSnapshot };
+        const hosted = whole ? hostedClipPlan(id,selectedTargets.map(s=>s.slice(8)),executionSnapshot,director.boundaries.map(b=>({from:b.from,to:b.to,tailFrame:Boolean(b.tailFrame),videoContinuation:Boolean(b.videoContinuation)})),{
+            forceRegenerate: input.forceRegenerate === true, autoRender: input.autoRender === true, videoSettings: input.videoSettings
+        }) : undefined;
+        return { selectedTargets, plan, workflow: director.workflow, runSettings: {...current.draft.settings,...(hosted?{hosted}:{})}, nextDraft, director, executionSnapshot };
     }
 
     private batchCandidate(episodeId: string, current: ProductionRecord, input: DirectorRunStart, preview = false) {
@@ -3368,6 +3386,7 @@ export class EpisodeProductionService {
     }
 
     startBatch(episodeId: string, raw: unknown): ProductionBatch | Promise<ProductionBatch> {
+        if (this.projectScope && record(raw).scope === "episode_clips") throw new Error("整集托管必须选择分集");
         const linked = this.linked(episodeId); if (linked) return linked.service.startBatch(linked.id, raw);
         const input = directorRunStartSchema.parse(raw);
         const requestHash = batchRequestHash(input);
@@ -3407,7 +3426,9 @@ export class EpisodeProductionService {
                 .run(input.runId, episodeId, input.idempotencyKey, requestHash, input.version, current.revision, JSON.stringify(selectedTargets), JSON.stringify(plan), JSON.stringify(director.engine), JSON.stringify({ ...runSettings, workflow: { ...workflow, runScope: input.scope, currentWorkId: input.workId } }), now, now, executionSnapshot ? JSON.stringify(executionSnapshot) : null);
             const created = this.getBatch(episodeId, input.runId);
             if (!created) throw new Error("生产批次未被当前制作对象持久化");
+            const notice=recordHostedRunNotice(this.db.db,null,created);
             this.db.db.exec("COMMIT");
+            publishHostedRunNotice(this.events,notice);
             this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: productionRevision, publishedVersion: input.version, runId: input.runId, status: created!.status } });
             return created!;
         } catch (error) { try { this.db.db.exec("ROLLBACK"); } catch { /* Preserve the original failure after a completed transaction. */ } throw error; }
@@ -3486,7 +3507,7 @@ export class EpisodeProductionService {
 
     batchForRun(episodeId: string, runId: string): ProductionRun | null {
         const batch = this.getBatch(episodeId, runId);
-        return batch ? { episodeId, version: batch.version, runId, targets: batch.targets, engine: batch.engine, settings: batch.settings, executionSnapshot: batch.executionSnapshot, status: batch.status, plan: batch.plan, submitted: batch.submitted, error: batch.error, updatedAt: batch.updatedAt } : null;
+        return batch ? { episodeId, hosted:batch.hosted, version: batch.version, runId, targets: batch.targets, engine: batch.engine, settings: batch.settings, executionSnapshot: batch.executionSnapshot, status: batch.status, plan: batch.plan, submitted: batch.submitted, error: batch.error, updatedAt: batch.updatedAt } : null;
     }
 
     updateBatch(run: ProductionRun, patch: Partial<Pick<ProductionBatch, "status" | "error" | "pauseRequested">> = {}): void {
@@ -3521,6 +3542,84 @@ export class EpisodeProductionService {
         } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
     }
 
+    /** All runner/control writes compare the persisted state inside the SQLite writer lock. */
+    hostedRunNotices(id:string,runId:string,after=0) {
+        if(this.projectScope||!this.getBatch(id,runId)?.hosted)throw new Error("找不到分集托管运行");
+        return readHostedRunNotices(this.db.db,id,runId,after);
+    }
+    mutateHosted(id:string,runId:string,mutate:(hosted:HostedEpisode,batch:ProductionBatch,snapshot:HostedSnapshot)=>boolean,writeSnapshot=false):ProductionBatch {
+        if(this.projectScope) throw new Error("仅分集可托管");
+        this.db.db.exec("BEGIN IMMEDIATE");
+        try {
+            const batch=this.getBatch(id,runId);
+            if(!batch?.hosted || !batch.executionSnapshot) throw new Error("找不到分集托管运行");
+            const oldStatus=batch.status, previous=batch.hosted.clips.map(c=>c.status);
+            const changed=mutate(batch.hosted,batch,batch.executionSnapshot as HostedSnapshot);
+            if(changed) {
+                for(const [index,c] of batch.hosted.clips.entries()) if(c.status==="succeeded"&&previous[index]!=="succeeded"&&c.storageKey&&c.taskId)
+                    recordHostedTake(this.db,{episodeId:id,ownerId:c.targetId,segmentId:c.segmentId,taskId:c.taskId,storageKey:c.storageKey,kind:"video",durationMs:this.db.getMediaFile(c.storageKey)?.durationMs});
+                batch.settings.hosted=batch.hosted;
+                this.prepare("UPDATE episode_production_batches SET status=?,error=?,pause_requested=?,settings_json=?,submitted_json=?,updated_at=? WHERE episode_id=? AND run_id=?")
+                    .run(batch.status,batch.error,Number(batch.pauseRequested),JSON.stringify(batch.settings),JSON.stringify(batch.submitted),new Date().toISOString(),id,runId);
+                if(writeSnapshot) this.prepare("UPDATE episode_production_batches SET execution_snapshot_json=? WHERE episode_id=? AND run_id=?")
+                    .run(JSON.stringify(batch.executionSnapshot),id,runId);
+            }
+            const notice=changed?recordHostedRunNotice(this.db.db,null,batch):undefined;
+            this.db.db.exec("COMMIT");
+            publishHostedRunNotice(this.events,notice);
+            if(changed) this.events?.publish({type:"drama-production.updated",entityId:id,payload:{revision:batch.sourceRevision,runId,status:batch.status,
+                ...(oldStatus!==batch.status?{previousStatus:oldStatus}:{}),changedTargetIds:batch.hosted.clips.filter((c,i)=>c.status!==previous[i]).map(c=>c.targetId)}});
+            return batch;
+        } catch(e){try{this.db.db.exec("ROLLBACK");}catch{}throw e;}
+    }
+
+    cancelBatch(id:string,runId:string):ProductionBatch {
+        return this.mutateHosted(id,runId,(h,b)=>{
+            if(h.cancelled || ["succeeded","failed","cancelled"].includes(b.status)) return false;
+            h.cancelled=true;b.pauseRequested=false;
+            for(const c of h.clips)if(c.status==="waiting"||c.status==="queued"||c.status==="blocked"&&!c.taskId){c.status="cancelled";c.reason="已取消尚未提交的段";}
+            b.status=h.clips.some(c=>c.status==="running")?"running":"cancelled";return true;
+        });
+    }
+    retryHostedRender(id:string,runId:string,operationId:string):ProductionBatch {
+        if(!operationId) throw new Error("重新合成需要操作 ID");
+        return this.mutateHosted(id,runId,(h,b)=>{
+            const key="op:"+operationId, seen=h.retryOperations?.[key];if(seen===":render")return false;
+            if(seen||h.cancelled||!h.autoRender||h.composition?.status!=="failed"||!h.clips.every(c=>c.status==="succeeded"&&c.storageKey&&c.taskId)) throw new Error("只能重试本轮已确认失败的独立合成");
+            (h.retryOperations??={})[key]=":render";h.retryComposition=true;b.status="pending";b.error=null;return true;
+        });
+    }
+    /** A pruned parent is never resubmitted. A ready, original per-Clip take can still be verified independently. */
+    hostedOriginalTake(id:string,runId:string,targetId:string,taskId:string) {
+        const batch=this.getBatch(id,runId), owned=batch?.hosted?.clips.find(c=>c.targetId===targetId&&c.taskId===taskId);
+        if(!owned||!batch?.submitted.some(s=>s.kind==="h3"&&s.id==="segment:"+targetId&&s.taskId===taskId&&s.nodeId===owned.nodeId&&s.segmentId===owned.segmentId))return;
+        const take=this.db.db.prepare("SELECT DISTINCT storage_key FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND source_task_id=? AND kind='video' AND source='take' AND status='ready'").all(id,targetId,taskId);
+        if(take.length!==1)return;
+        const key=String(take[0].storage_key),m=this.db.getMediaFile(key),file=m&&fs.statSync(m.filePath,{throwIfNoEntry:false});
+        if(!file?.isFile()||file.size<=0||m?.bytes!==file.size||!m.mimeType.startsWith("video/"))return;
+        return {storageKey:key,actualWidth:m.width||undefined,actualHeight:m.height||undefined};
+    }
+    private hostedTaskActive(taskId:string):boolean {
+        return this.db.db.prepare("SELECT id FROM tasks WHERE status IN ('running','queued','awaiting_confirmation')").all()
+            .some(row=>{const t=this.db.getTask(String(row.id));return t?.id===taskId||t?.parentTaskId===taskId||t?.input.parentTaskId===taskId;});
+    }
+    retryHostedClip(id:string,runId:string,targetId:string,operationId:string):ProductionBatch {
+        if(!targetId||!operationId) throw new Error("单段重试需要明确的段和操作 ID");
+        return this.mutateHosted(id,runId,(h,b)=>{
+            const key="op:"+operationId, seen=h.retryOperations?.[key];
+            if(seen===targetId)return false;
+            const c=h.clips.find(c=>c.targetId===targetId);
+            if(this.listBatches(id).some(other=>other.runId!==runId&&["pending","running","paused","awaiting_review"].includes(other.status)&&other.targets.includes("segment:"+targetId)))throw new Error("已有其他生产批次占用该段");
+            if(seen || h.cancelled || !c?.retryable || c.status!=="blocked" || c.uncertain
+                || h.clips.some(n=>n.predecessorTargetId===targetId&&n.dependency==="motion") || c.dependency==="motion" || c.taskId&&this.hostedTaskActive(c.taskId)) throw new Error("当前段没有可安全独立重试的明确失败回执");
+            if(c.taskId) (c.history??=[]).push(c.taskId);
+            Object.assign(c,{taskId:undefined,reason:undefined,retryable:false,status:"queued",attempt:(c.attempt||1)+1});
+            (h.retryOperations??={})[key]=targetId;
+            for(const d of h.clips) if(d.status==="blocked" && !d.taskId && d.reason?.startsWith("本轮前序")) {d.status="waiting";delete d.reason;}
+            b.status="pending";b.error=null;return true;
+        });
+    }
+
     batchPauseRequested(episodeId: string, runId: string): boolean {
         const batch = this.getBatch(episodeId, runId);
         return !batch || batch.pauseRequested || batch.status === "paused";
@@ -3530,6 +3629,10 @@ export class EpisodeProductionService {
         const linked = this.linked(episodeId); if (linked) return linked.service.pauseBatch(linked.id, runId);
         const batch = this.getBatch(episodeId, runId);
         if (!batch) throw new Error(`找不到生产运行 ${runId}`);
+        if(batch.hosted) return this.mutateHosted(episodeId,runId,(h,b)=>{
+            if(h.cancelled||!["pending","running"].includes(b.status)||b.pauseRequested)return false;
+            b.pauseRequested=true;b.status="paused";return true;
+        });
         if (["succeeded", "failed"].includes(batch.status)) throw new Error(`生产运行已结束：${batch.status}`);
         const pending = batch.status === "pending";
         this.prepare("UPDATE episode_production_batches SET status=?, pause_requested=?, updated_at=? WHERE episode_id=? AND run_id=?")
@@ -3541,6 +3644,11 @@ export class EpisodeProductionService {
         const linked = this.linked(episodeId); if (linked) return linked.service.resumeBatch(linked.id, runId);
         const batch = this.getBatch(episodeId, runId);
         if (!batch) throw new Error(`找不到生产运行 ${runId}`);
+        if(batch.hosted) return this.mutateHosted(episodeId,runId,(h,b)=>{
+            if(h.cancelled||!b.pauseRequested||b.status!=="paused")return false;
+            if(this.get(episodeId).archivedAt)throw new ProductionArchivedError(episodeId);
+            b.pauseRequested=false;b.status="pending";return true;
+        });
         if (batch.settings.parallelScenes && batch.status === "running" && batch.pauseRequested) {
             this.prepare("UPDATE episode_production_batches SET pause_requested=0, updated_at=? WHERE episode_id=? AND run_id=?").run(new Date().toISOString(), episodeId, runId);
             return this.getBatch(episodeId, runId)!;
@@ -3592,7 +3700,7 @@ export class EpisodeProductionService {
     }
 
     pendingBatches() {
-        return this.prepare("SELECT episode_id AS owner_id, run_id FROM episode_production_batches WHERE status IN ('pending','running') ORDER BY updated_at").all()
+        return this.prepare("SELECT episode_id AS owner_id, run_id FROM episode_production_batches WHERE status IN ('pending','running') OR (status='paused' AND EXISTS(SELECT 1 FROM json_each(settings_json,'$.hosted.clips') WHERE json_extract(value,'$.status')='running')) ORDER BY updated_at").all()
               .flatMap(row => { const item = row as { owner_id: string; run_id: string }; if (this.linked(item.owner_id)) return []; const batch = this.getBatch(item.owner_id, item.run_id); return batch ? [batch] : []; });
     }
 
@@ -5029,12 +5137,13 @@ export class EpisodeProductionService {
     }
 
     private batchFromRow(row: Record<string, any>): ProductionBatch {
-        return {
+        const settings = JSON.parse(String(row.settings_json));
+        return { ...(settings.hosted ? {hosted:settings.hosted as HostedEpisode} : {}),
             runId: String(row.run_id), episodeId: String(row.scene_id || row.episode_id || row.project_id), version: Number(row.version),
             sourceRevision: Number(row.source_revision), idempotencyKey: String(row.idempotency_key), status: String(row.status),
             targets: JSON.parse(String(row.targets_json)) as string[], plan: JSON.parse(String(row.plan_json)) as ProductionImpact,
             engine: row.engine_json ? JSON.parse(String(row.engine_json)) as Record<string, unknown> : null,
-            settings: JSON.parse(String(row.settings_json)) as Record<string, unknown>,
+            settings,
             executionSnapshot: row.execution_snapshot_json ? JSON.parse(String(row.execution_snapshot_json)) : null,
             submitted: JSON.parse(String(row.submitted_json)) as ProductionRun["submitted"], error: row.error === null ? null : String(row.error),
             pauseRequested: Boolean(row.pause_requested), createdAt: String(row.created_at), updatedAt: String(row.updated_at),

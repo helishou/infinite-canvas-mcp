@@ -125,6 +125,17 @@ export class EngineRequestError extends Error {
     }
 }
 
+const engineCancelMessages = {
+    awaiting_receipt: "网关已登记取消，等待原 Tela 回执",
+    awaiting_state: "正在核实原 Tela 任务状态",
+    sending: "网关正在取消原排队任务",
+    confirmed: "Tela 已确认取消原任务",
+    running_not_interruptible: "Tela 已开始运行，不支持中断；画布已停止，原任务仍在引擎执行",
+    already_terminal: "原任务已结束；结果仅保留在原任务历史",
+    unconfirmed: "远端取消未得到确认",
+    gateway_cancelled: "网关任务已取消，未提供 Tela 删除回执",
+} as const;
+
 export class CanvasEngineClient {
     constructor(
         private readonly baseUrl: string,
@@ -365,8 +376,28 @@ export class CanvasEngineClient {
         return body.status;
     }
 
+    /** Read or send cancellation for exactly one gateway job. A gateway status alone
+     * cannot establish that Tela deleted its upstream job. Never follow redirects. */
+    async cancellationReceipt(taskId: string, send = false) {
+        const body = await this.request<{ id?: string; status?: string; remoteCancellation?: Record<string,unknown> }>(
+            `/v1/tasks/${encodeURIComponent(taskId)}${send ? "/cancel" : ""}`,
+            { method: send ? "POST" : "GET", redirect: "error", cache: "no-store", ...(send ? {headers:{"x-canvas-cancel-once":"1"}} : {}) });
+        if (body?.id !== taskId || !["queued","pending","running","in_progress","succeeded","completed","failed","cancelled","canceled"].includes(body.status ?? "")) {
+            throw new EngineRequestError("取消回执与原引擎任务不符", 502, taskId);
+        }
+        const remote = body.remoteCancellation;
+        const known = remote?.provider === "tela" && typeof remote.state === "string" && remote.state !== "gateway_cancelled"
+            && Object.hasOwn(engineCancelMessages, remote.state);
+        const state = known ? remote!.state as keyof typeof engineCancelMessages
+            : ["cancelled","canceled"].includes(body.status!) ? "gateway_cancelled"
+            : ["succeeded","completed","failed"].includes(body.status!) ? "already_terminal" : "unconfirmed";
+        return { state, message: engineCancelMessages[state], gatewayStatus:body.status!, gatewayRecorded:known,
+            ...(known && typeof remote!.taskId === "string" ? {providerTaskId:remote!.taskId} : {}) };
+    }
+
     async cancel(taskId: string): Promise<void> {
-        await this.request(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }).catch(() => undefined);
+        // Legacy best-effort image callers have no durable cancellation outbox.
+        await this.request(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST", redirect: "error" }).catch(() => undefined);
     }
 
     /** 失败/取消后按 clientId 接回引擎里仍在执行的同一次 prompt（不重新提交）。 */

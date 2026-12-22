@@ -50,6 +50,7 @@ import { BackendApiError, backendMediaUrl } from "@/services/backend-api";
 import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/comfyui";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
+import { StudioHostedEpisodeQueue } from "./studio-hosted-episode-queue";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -1897,7 +1898,7 @@ function DramaStudioInner() {
         ? (queueDetail.stage === "prompts" ? "prompt" : queueDetail.stage === "video" ? "video" : undefined)
         : undefined;
 
-    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue") => {
+    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue" | "hosted") => {
         const episodeId = item.episodeId;
         const episode = episodes.find(candidate => candidate.id === episodeId);
         if (!episodeId || !episode || episode.archived) return void message.warning("该分集已删除或归档，只保留历史失败记录");
@@ -1928,7 +1929,7 @@ function DramaStudioInner() {
                 if (origin === "queue") return setQueueDetail(current => current && { ...current, segmentUnavailable: true });
                 return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
             }
-            if (origin === "queue") { setQueueDetail(null); setQueueOpen(false); }
+            if (origin === "queue" || origin === "hosted") { setQueueDetail(null); setQueueOpen(false); }
             setInboxSegmentFocus(target);
             setEpisodeRailOpen(false);
             openEpisodeWorkspace(episodeId, "shots");
@@ -2387,7 +2388,7 @@ function DramaStudioInner() {
                     } : {}),
                 };
             }),
-            ...batches.map((b) => ({
+            ...batches.filter(b => !b.hosted).map((b) => ({
                 id: b.runId, title: `批次 v${b.version} · ${b.targets?.length || 0} 目标`,
                 error: b.error || "", status: (b.status || "").toLowerCase(), episodeId: b.episodeId,
                 // 批次没有「提示词」：plan 是编排器内部计划，塞进 prompt 会让详情标题与内容不符（影策 job-detail 的提示词是真发出去的 prompt）。
@@ -3730,6 +3731,9 @@ function DramaStudioInner() {
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
             <div className="relative shrink-0 border-t border-border bg-card" data-studio-queue-bar>
+                {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
+                    scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
+                    expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">

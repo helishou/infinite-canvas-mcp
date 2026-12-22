@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { productionSourceFieldsSchema, assertProductionSourceFields } from "./production-source-fields.js";
-import { canonicalProduction, activeProductionEditSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
+import { directorRunStartFields, validateDirectorRunScope, hostedRunSummary, canonicalProduction, activeProductionEditSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
 import { productionReadQuery, productionSourceSectionSchema, productionWriteReceipt } from "./production-read.js";
 import { productionOwnerPath } from "./production-owner.js";
 import { planStoryboardWriteOps } from "./chapter-storyboard.js";
@@ -13,7 +13,7 @@ const owner = { kind: z.enum(["episode", "canvas"]), id: z.string().min(1) };
 const identity = z.object(owner).strict();
 const stage = z.enum(["script", "shots", "director"]);
 const run = identity.extend({ runId: z.string().min(1) });
-const batchRead = run.extend({ view: z.enum(["summary", "full"]).default("summary") });
+const batchRead = run.extend({ view: z.enum(["summary", "full"]).default("summary"), afterEvent: z.number().int().nonnegative().optional() });
 const version = identity.extend({ version: z.number().int().min(1) });
 const runRead = version.extend({ view: z.enum(["summary", "full"]).default("summary") });
 const readSnapshot = { snapshot: z.enum(["draft", "published"]).default("draft"), ifRevision: z.number().int().nonnegative().optional() };
@@ -114,11 +114,10 @@ export const productionToolSchemas = {
     production_get_artifact: artifactRead,
     production_get_workbench: workbenchRead,
     production_get_readiness: identity.extend({ source: z.enum(["draft", "published"]).optional(), snapshot: z.enum(["draft", "published"]).optional().describe("与 source 同义；其他制作读取统一使用该名称，二者二选一，省略均为 draft"), view: z.enum(["summary", "targets", "identity_suggestions"]).default("summary"), targetIds: z.array(z.string().min(1)).min(1).optional().describe("只返回指定目标；使用 readiness 的完整目标 ID，如 segment:CLIP1"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
-    production_start_run: identity.extend({ runId: z.string().min(1), idempotencyKey: z.string().min(1), workId: z.string().min(1).optional(),
-        expectedRevision: z.number().int().nonnegative(), version: z.number().int().nonnegative().optional(), inputBasis: z.enum(["canvas", "published"]).optional(),
-        expectedCanvasRevision: z.number().int().nonnegative().optional(), expectedPlanHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-        targets: z.array(z.string().min(1)).min(1), scope: z.enum(["selected", "all_ready"]).optional() }),
+    production_start_run: identity.extend({...directorRunStartFields,version:directorRunStartFields.version.removeDefault().optional(),inputBasis:directorRunStartFields.inputBasis.removeDefault().optional(),scope:directorRunStartFields.scope.removeDefault().optional()}),
     production_get_batch: batchRead, production_pause_run: run, production_resume_run: run,
+    production_cancel_run: run.extend({kind:z.literal("episode")}),
+    production_retry_run_step: run.extend({kind:z.literal("episode"),step:z.discriminatedUnion("kind",[z.object({kind:z.literal("clip"),targetId:z.string().min(1)}).strict(),z.object({kind:z.literal("composition")}).strict()]),operationId:z.string().min(1)}),
     production_retire_run: run.extend({ reason: z.string().trim().min(8).max(400) }),
     production_list_versions: identity,
     production_get_version: version.extend(readSnapshot).strict(),
@@ -148,10 +147,12 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_get_artifact: "按 targetId 分块读取正式编译提示词及引用绑定；Picture 编号对应本产物引用列表。Clip 应用时若画布参考顺序不同，Backend 按绑定身份同步重编号。使用 cursor 读完并核对 sha256。",
     production_get_workbench: "读取单个 Subject、Shot 或 Clip 工作台。优先按用户当前页面编号定位：clip_workbench + clipNumber；shot_workbench + clipNumber + shotInClip，或 shotNumber（全片镜号）。编号从 1 开始，严禁从稳定 ID 后缀或 H3 节点 index 猜编号。已解析目标后沿用返回的稳定 ID。targetId、targetName（页面显示名称）与编号参数三选一；名称命中多个目标时会要求改用稳定 ID。默认返回 32 KiB 内容块及完整性摘要；用 cursor 续读到 nextCursor=null。核对单镜姿势时用 shot_workbench；Shot/Clip 默认只返回正文核心（Shot/Segment）。需要连续性和解析上下文时传 includeContext=true，需要画布 Prompt、导演基线、参考与运行状态时传 includeRuntime=true。两者都传 true 可读取完整工作台。audio_bindings 是导演源稿正式音频绑定，audioRuntime 是 H3 画布设置的只读映射；映射依来源节点和 storageKey 确认，H3 referenceBindingId 与 authoredBindingId 不可互换。Subject 草稿返回 entityNodeSource 时，用真实 projectId/nodeId 定位实体节点。检查状态优先用 production_get_artifact_index。",
     production_get_readiness: "默认读取制作就绪摘要、目标总数和状态计数；有阻塞时 firstBlockedTarget 优先给出受阻 Segment 的准确目标 ID 与首要缺项。缺正式 H3 落点时先按提示 production_prepare_targets，回读绑定后再写正文；source 与 snapshot 同义（二选一，省略为 draft）。view='targets' 分页读取目标级 blocker/warning，默认每页 20 条、最多 50 条，用 cursor 续读。view=identity_suggestions 只读 draft 的可应用身份图建议，支持游标；targetIds 可限定为准备修复或刚修复的完整目标 ID（例如 segment:CLIP1）。选中建议原样传给 production_edit 的 apply_director_identity_picture_suggestions。需要先预演时，用 production_preflight(action=edit) 提交同一份 request。",
-    production_start_run: "按 kind/id 启动已有授权的制作运行；inputBasis 默认 canvas，冻结当前有效画布输入，显式 published 核验指定发布稿。Backend 在提交边界执行一次权威预检并返回 ready/blocked 目标，输入未变化时不要先重复调用 production_preflight。默认返回紧凑批次回执；完整冻结快照用 production_get_batch({ view: \"full\" }) 按需读取。保留 runId/idempotencyKey 与版本边界；保存、审核和发布不授权生成。",
+    production_start_run: "整集托管：kind=episode、scope=episode_clips、inputBasis=canvas、targets=[]，本地调度至完成或受阻，普通状态变化无需 LLM 轮询。前端/宿主可订阅 receipt 的 eventStream，断线用 afterEvent 恢复。按 kind/id 启动已有授权的制作运行；inputBasis 默认 canvas，冻结当前有效画布输入，显式 published 核验指定发布稿。Backend 在提交边界执行一次权威预检并返回 ready/blocked 目标，输入未变化时不要先重复调用 production_preflight。默认返回紧凑批次回执；完整冻结快照用 production_get_batch({ view: \"full\" }) 按需读取。保留 runId/idempotencyKey 与版本边界；保存、审核和发布不授权生成。",
     production_get_batch: "按 kind/id/runId 读取固定生产范围、状态与任务 ID。默认返回紧凑摘要；传 view: \"full\" 读取完整执行快照、逐目标诊断与运行参数。",
     production_pause_run: "先用 production_get_batch 按原 kind/id/runId 核对批次；已结束的批次不能暂停。在途任务会完成后停在边界，不取消已提交任务。",
     production_resume_run: "先用 production_get_batch 核对状态；仅继续可恢复的原 kind/id/runId，复用原快照和任务，不自动重生成失败任务。",
+    production_cancel_run: "取消原整集运行尚未提交的段，不删除已完成结果或假定在途任务终止。",
+    production_retry_run_step: "只重试原批次一个可恢复的失败步骤（clip 需正式 targetId；composition 只合片）。同一次点击复用 operationId；不重做成功段。",
     production_retire_run: "结束已暂停或待审核的 kind/id/runId，释放其未执行目标；必须提供原因。仅当批次没有在途或状态未知的任务时接受，已完成任务和媒体保留。",
     production_list_versions: "列出 kind/id 的历史发布版本。",
     production_get_version: "只读取 kind/id/version 历史摘要。snapshot 默认 draft；三个 production_get_version_* 详情工具默认 published，需要同一版本口径时显式传相同 snapshot。历史源稿、产物目录、单个提示词和工作台内容使用对应的 production_get_version_* 工具。",
@@ -172,7 +173,9 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
 };
 
 export function productionToolRequest(name: ProductionToolName, raw: unknown) {
-    const parsed = productionToolSchemas[name].parse(raw);
+    const parsed = name === "production_start_run"
+        ? productionToolSchemas.production_start_run.superRefine(validateDirectorRunScope).parse(raw)
+        : productionToolSchemas[name].parse(raw);
     const { kind, id, ...input } = parsed as typeof parsed & Record<string, any>;
     const base = productionOwnerPath({ kind, id });
     const get = (path: string) => ({ method: "GET" as const, path });
@@ -191,7 +194,16 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         }
         case "production_preflight": return post(base + "/preflight", { action: input.action, request: input.request });
         case "production_start_run": return post(base + "/runs", input);
-        case "production_get_batch": return get(`${base}/batches/${encodeURIComponent(input.runId)}${input.view === "full" ? "?view=inputs" : ""}`);
+        case "production_get_batch": {
+            const query = new URLSearchParams();
+            if (input.view === "full") query.set("view","inputs");
+            if (input.afterEvent !== undefined) query.set("afterEvent",String(input.afterEvent));
+            return get(`${base}/batches/${encodeURIComponent(input.runId)}${query.size ? "?"+query : ""}`);
+        }
+        case "production_cancel_run": return post(`${base}/batches/${encodeURIComponent(input.runId)}/cancel`, {});
+        case "production_retry_run_step": return input.step.kind==="clip"
+            ? post(`${base}/batches/${encodeURIComponent(input.runId)}/retry-clip`, {targetId:input.step.targetId,operationId:input.operationId})
+            : post(`${base}/batches/${encodeURIComponent(input.runId)}/retry-render`, {operationId:input.operationId});
         case "production_pause_run": return post(`${base}/batches/${encodeURIComponent(input.runId)}/pause`, {});
         case "production_resume_run": return post(`${base}/batches/${encodeURIComponent(input.runId)}/resume`, {});
         case "production_retire_run": return post(`${base}/batches/${encodeURIComponent(input.runId)}/retire`, { reason: input.reason });
@@ -301,6 +313,8 @@ function productionBatchSummary(value: unknown): unknown {
             idempotencyKey: batch.idempotencyKey,
             status: batch.status,
             targets: batch.targets,
+            ...(batch.eventStream ? {eventStream:batch.eventStream} : {}),
+            ...(batch.hosted ? {hosted:hostedRunSummary(batch.hosted)} : {}),
             submitted: Array.isArray(batch.submitted) ? batch.submitted.map((item: Record<string, any>) => ({
                 kind: item.kind, id: item.id, taskId: item.taskId, status: item.status,
             })) : batch.submitted,
@@ -574,6 +588,6 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     // 此前漏登记导致把后端完整响应（写镜实测一次 239,651 字符）原样交给模型。
     const projected = ["production_edit", "production_patch_shot_inputs", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard", "production_prepare_targets"].includes(name)
         ? productionWriteReceipt(result, { tool: name, input: raw as Record<string, any> }) : result;
-    if (name === "production_start_run" || (["production_get_batch", "production_get_run"].includes(name) && (raw as Record<string, any>)?.view !== "full")) return productionBatchSummary(projected);
+    if (["production_start_run","production_pause_run","production_resume_run","production_cancel_run","production_retry_run_step"].includes(name) || (["production_get_batch", "production_get_run"].includes(name) && (raw as Record<string, any>)?.view !== "full")) return productionBatchSummary(projected);
     return projected;
 }
