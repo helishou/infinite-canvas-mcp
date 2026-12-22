@@ -54,8 +54,11 @@ export class DirectImageBackend {
         if (!this.supports(request.model)) throw new Error(`当前 MCP 没有图片模型 provider：${request.model}`);
         const existing = clientTaskId ? this.tasks.get(clientTaskId) : null;
         if (existing) {
-            // Backend 重启后内存中的 controller 消失；同一个持久 task 重新绑定本次请求即可恢复执行。
-            if (["queued", "running"].includes(existing.status) && !this.controllers.has(existing.id)) this.startTask(existing, request, hooks);
+            // The local child identity is not an upstream idempotency key.
+            if (!this.controllers.has(existing.id)) {
+                if (existing.status === "queued") this.startTask(existing, request, hooks);
+                else if (existing.status === "running") this.fail(existing.id, new Error("图片请求已中断，未找到原响应，未自动重跑"));
+            }
             return existing;
         }
         const task = clientTaskId
@@ -106,6 +109,7 @@ export class DirectImageBackend {
             for (let index = 0; index < images.length; index++) {
                 const image = images[index];
                 const dimensions = await sharp(image.data).metadata().catch(() => ({ width: undefined, height: undefined }));
+                if (signal?.aborted || this.tasks.get(task.id)?.status !== "running") return;
                 const stored = this.media.store(image.data, {
                     name: `gpt-image-2-${task.id}-${index + 1}.png`,
                     mimeType: image.mimeType,

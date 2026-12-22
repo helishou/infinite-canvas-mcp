@@ -30,7 +30,7 @@ export class DirectAudioBackend {
     run(input: DirectAudioInput, clientTaskId?: string, taskParams: Record<string, unknown> = {}) {
         const existing = clientTaskId ? this.tasks.get(clientTaskId) : null;
         if (existing) {
-            if (["queued", "running"].includes(existing.status) && !this.controllers.has(existing.id)) this.start(existing);
+            this.resume(existing.id);
             return existing;
         }
         const task = this.tasks.create(clientTaskId || `audio:${modelOptionName(input.model)}`, "direct-audio", stripInput(input), {
@@ -45,6 +45,19 @@ export class DirectAudioBackend {
     resume(id: string) {
         const task = this.tasks.get(id);
         if (!task || task.kind !== "direct-audio" || !["queued", "running"].includes(task.status) || this.controllers.has(id)) return;
+        if (task.parentTaskId && task.id === `audio-child-${task.parentTaskId}`) {
+            const parent = this.tasks.get(task.parentTaskId);
+            if (!parent || parent.kind !== "canvas-audio" || !["queued","running"].includes(parent.status)) {
+                this.cancel(id);
+                return;
+            }
+        }
+        // A synchronous speech POST has no queryable upstream receipt. A queued row
+        // precedes dispatch; a running row may already have been billed.
+        if (task.status === "running") {
+            this.fail(id, new Error("音频请求已中断，未找到可取回的原响应；旧任务已结束，未自动重跑"));
+            return;
+        }
         this.start(task);
     }
 
@@ -87,7 +100,9 @@ export class DirectAudioBackend {
         });
         if (!response.ok) throw new Error(`音频生成失败（HTTP ${response.status}）：${await response.text()}`);
         const mimeType = response.headers.get("content-type")?.split(";", 1)[0] || mimeForFormat(payload.response_format);
-        const stored = this.media.store(Buffer.from(await response.arrayBuffer()), { name: `audio-${task.id}${extensionForFormat(payload.response_format)}`, mimeType, category: "output" });
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (signal.aborted || this.tasks.get(task.id)?.status !== "running") return;
+        const stored = this.media.store(bytes, { name: `audio-${task.id}${extensionForFormat(payload.response_format)}`, mimeType, category: "output" });
         const result = { media: [{ url: this.media.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, bytes: stored.bytes }], format: payload.response_format };
         this.update(task.id, { status: "succeeded", progress: 1, result });
         this.tasks.addEvent(task.id, "result", result);

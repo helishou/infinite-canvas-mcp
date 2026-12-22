@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import crypto from "node:crypto";
 import sharp from "sharp";
 import { imageSlotStatus, imageSourceStatus } from "./image-result-slots.js";
@@ -12,7 +13,7 @@ import { prepareCanvasGenerationTarget } from "./generation-target.js";
 import { commandFingerprint } from "./collaboration.js";
 import { generationSettingsSnapshot, workflowGenerationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { ImageInputMedia, prepareFrozenReferences } from "./image-input-media.js";
-import { ImageProviders } from "./image-providers.js";
+import { ImageProviders, mediaFromTask } from "./image-providers.js";
 import {
   CanvasImagePlanner, executionImageInputs,
   type CanvasImageExecutionPlan, type CanvasImageGenerationInput, type CanvasImageGenerationResult,
@@ -250,13 +251,53 @@ export class CanvasImageDispatcher {
       !["queued", "running"].includes(task.status)
     )
       return;
+    const current = this.stores.tasks.get(task.id);
+    if (current?.status !== task.status || current.kind !== task.kind) return;
     const input = task.input as CanvasImageGenerationInput;
+    const log = this.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
     let plan: CanvasImageExecutionPlan;
     try {
-      const project = this.canvasTarget(input);
+      const paidRecovery = task.status === "running" && task.executor !== "local-style-transfer";
+      const project = paidRecovery ? (input.projectId ? this.stores.projects.get(input.projectId) : null) : this.canvasTarget(input);
       const node = project && (project.nodes as Array<Record<string, unknown>>).find((node) => node.id === input.nodeId);
-      if (project && (node?.metadata as Record<string, unknown> | undefined)?.runtimeTaskId !== task.id) throw new Error("图片任务已失去节点绑定，不恢复旧任务");
+      const meta = node?.metadata as Record<string, unknown> | undefined;
+      if (paidRecovery) {
+        // Restart only reads this attempt's archived output. An in-process ID for a
+        // synchronous image POST is not a provider receipt and cannot deduplicate a new POST.
+        const child = this.stores.tasks.get(`image-child-${task.id}`);
+        const archived = mediaFromTask(task);
+        const owned = child?.parentTaskId === task.id && child.kind.startsWith("image:");
+        const media = archived.length ? archived : owned && child.status === "succeeded" ? mediaFromTask(child) : [];
+        if (!media.length) throw new Error(owned && child.error ? child.error : "图片请求已中断，未找到原任务的成图回执；旧任务已结束，未自动重跑");
+        for (const item of media) {
+          const file = item.storageKey && this.stores.media.meta(item.storageKey);
+          if (!file || !file.mimeType.startsWith("image/") || !file.bytes || statSync(file.filePath, {throwIfNoEntry: false})?.size !== file.bytes)
+            throw new Error("原图片回执的本地文件不可用；已保留记录，未自动重跑");
+          item.url = this.stores.media.url(file);
+        }
+        const receipt = task.result?.actualSubmission as {seed?: number} | undefined;
+        const result = {taskId: task.id, media, seed: receipt?.seed,
+          ...(task.result?.partialError ? { failure: new Error(String(task.result.partialError)) } : {})};
+        const hooks = input.projectId && input.nodeId && meta?.runtimeTaskId === task.id ? this.canvasHooks(input) : undefined;
+        if (project && !hooks && input.nodeId) {
+          const ops = imageSourceStatus(project, input.nodeId, input.sourceNodeId, task.id, "success");
+          if (ops.length) this.stores.projects.applyOperations(input.projectId!, Number(project.revision || 0), ops, {
+            runtimeWrite: true, source: {clientId: `task:${task.id}`, kind: "task", label: "回收原图片任务"},
+          });
+        }
+        // Unbound/superseded nodes must not be rewritten; the original result remains in history.
+        void this.finish(task, result, hooks, log?.id || null, Date.parse(task.createdAt)).catch(err => {
+          if (this.stores.tasks.get(task.id)?.status !== "running") return;
+          const message = err instanceof Error ? err.message : String(err);
+          const failed = this.stores.tasks.update(task.id, {status: "failed", error: message});
+          if (input.projectId && input.nodeId) this.stores.projects.markCanvasImageTaskFailed(failed, {projectId:input.projectId, nodeId:input.nodeId}, message);
+        });
+        return;
+      }
+      if (project && meta?.runtimeTaskId !== task.id) throw new Error("图片任务已失去节点绑定，不恢复旧任务");
       plan = this.planner.plan(input);
+      if (task.status === "running" && plan.executor !== "local-style-transfer")
+        throw new Error("原本地风格迁移执行器已变化；保留记录，未启动收费渠道");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.stores.tasks.update(task.id, {
@@ -266,7 +307,6 @@ export class CanvasImageDispatcher {
       if (input.projectId && input.nodeId) this.stores.projects.markCanvasImageTaskFailed(task, { projectId: input.projectId, nodeId: input.nodeId }, message);
       return;
     }
-    const log = this.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
     this.enqueue(plan, task, log?.id || null, Date.parse(task.createdAt) || Date.now());
   }
 
@@ -322,10 +362,6 @@ export class CanvasImageDispatcher {
     if (!beginChannelTask(this.stores.tasks, task, { progress: 0.02 })) return;
     const result = await this.dispatch(plan, task.id);
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
-    // 引擎回传的实际 seed 写进任务结果与日志 actualSubmission（沿用 db.writeBackH3Task 的回写范式），
-    // 前端「实际提交配置」据此显示 Seed；seed=0 合法，用 ?? 不用 ||。
-    const actualSubmission = typeof result.seed === "number" && Number.isFinite(result.seed) ? { seed: result.seed } : undefined;
-    const taskResult = { media: result.media, ...(actualSubmission ? { actualSubmission } : {}) };
     // 画幅验收已移除：工作流输出尺寸由工作流自身决定，不再按请求比例判失败，仅回填真实宽高。
     if (plan.executor === "comfy-workflow") {
       for (const media of result.media) {
@@ -340,6 +376,16 @@ export class CanvasImageDispatcher {
       }
     }
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
+    await this.finish(task, result, hooks, logId, startedAt);
+  }
+
+  private async finish(task: RuntimeTask, result: CanvasImageGenerationResult, hooks: DispatcherHooks | undefined, logId: string | null, startedAt: number) {
+    // 引擎回传的实际 seed 写进任务结果与日志 actualSubmission（沿用 db.writeBackH3Task 的回写范式），
+    // 前端「实际提交配置」据此显示 Seed；seed=0 合法，用 ?? 不用 ||。
+    const actualSubmission = typeof result.seed === "number" && Number.isFinite(result.seed) ? { seed: result.seed } : undefined;
+    const taskResult = { media: result.media, ...(actualSubmission ? { actualSubmission } : {}) };
+    // Persist the local output before either user-facing writeback or notification.
+    this.stores.tasks.update(task.id, {result: {...taskResult, ...(result.failure ? {partialError: result.failure.message} : {})}});
     await hooks?.onCompleted?.(result, { ...task, status: "succeeded", progress: 1, result: taskResult });
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
     if (result.failure) {

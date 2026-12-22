@@ -562,7 +562,7 @@ async function startBackendHttpServer() {
   });
   // 画布文本任务打通导演 agent：模型选到 hermes 渠道时由它执行（structured 单轮，
   // 输出若是对象取 text/demand 字段，否则原样返回字符串）。
-  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId }) => {
+  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId, recoverOnly }) => {
     // 会话复用（对齐影策 applyJob）：把 taskId → {threadId, turnId} 持久化到 runtime_settings。
     // 重启/重载/recovery 触发同 taskId 重跑时，直接从原 Hermes 会话取回已完成回合的结果，
     // 不再重新提交 LLM。映射存库不存内存，避免进程重启丢失。
@@ -600,6 +600,7 @@ async function startBackendHttpServer() {
         // 原回合没有完整结果（被取消/仍在进行/session 失效）——落到下方重新生成。
       }
     }
+    if (recoverOnly) throw new Error("原 Hermes 回合没有可取回的文本；旧任务已结束，未自动重跑");
     // 导演 agent（Hermes structured）强制 JSON 输出；把回答包进 {text} 字段，
     // 既给模型一个明确的落点，也避免它回显 schema。
     // 模型偶发用散文回话（不按 JSON）：带逐次加强的纠正前缀重试（最多 3 次），
