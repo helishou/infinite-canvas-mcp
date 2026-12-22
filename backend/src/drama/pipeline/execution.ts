@@ -1,4 +1,5 @@
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../../engine-contract/runner-correction.js";
+import { archivedVideoFailure } from "./video-submission.js";
 import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD } from "./stages.js";
@@ -118,7 +119,7 @@ type Outcome =
     | { action: "dependency" | "failed"; message: string; delay?: number };
 
 export function classifyFailure(message: string, attempt: number): Outcome {
-    if (message.includes("TASK_HISTORY_PRUNED") || /^TASK_CANCEL(?:L)?ED:/.test(message)) return { action: "failed", message };
+    if (archivedVideoFailure(message) || message.includes("TASK_HISTORY_PRUNED") || /^TASK_CANCEL(?:L)?ED:/.test(message)) return { action: "failed", message };
     if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }
@@ -252,7 +253,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     if (store.commitCurrentJob(current, () => {
         if (job.kind === "segment_video") {
             if (retireVideoSubmission) {
-                if (!runnerCorrection) store.markRunning(job.id, null);
+                if (!runnerCorrection && !(outcome.action === "failed" && archivedVideoFailure(outcome.message))) store.markRunning(job.id, null);
                 store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
                     ...(runnerCorrection ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),

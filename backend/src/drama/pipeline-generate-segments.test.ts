@@ -754,8 +754,9 @@ test("批量预检失败不留下半批作业", async () => {
     } finally { f.close(); }
 });
 
-for (const reload of [false, true]) for (const correction of [false, true]) {
-    test(`潜空间连续组局部失败按真实 Clip 回执收敛，不重派成功成员（reload=${reload}, runner verdict=${correction}）`, async () => {
+for (const reload of [false, true]) for (const variant of ["ordinary", "runner", "archived"]) {
+    const correction = variant === "runner", archived = variant === "archived";
+    test(`潜空间连续组局部失败按真实 Clip 回执收敛，不重派成功成员（reload=${reload}, verdict=${variant}）`, async () => {
         const f = fixture();
         const canvasSegments = ["a", "b", "c", "out"].map((suffix, index) => ({
             id: `canvas-seg-${suffix}`, prompt: "test", motionContextEnabled: index < 2,
@@ -787,6 +788,7 @@ for (const reload of [false, true]) for (const correction of [false, true]) {
             }
             if (method === "GET" && url === `/tasks/${command.idempotencyKey}`) return {
                 task: h3Task(command, "failed", { error: "last member failed", result: { media: [{ storageKey: "video:b" }],
+                    ...(archived ? { phase: "submission_archived_unverified", submissionReviewArchivedClip: { nodeId: "node-1", segmentId: "canvas-seg-c" } } : {}),
                     clipFailures: [{ nodeId: correction ? "node-1" : "wrong-node", segmentId: "canvas-seg-c",
                         code: "comfy_missing_required_node", message: "missing Foo" }] } }),
                 events: [event("b"), event("c", "foreign-node"), event("out"), event("a")],
@@ -814,7 +816,23 @@ for (const reload of [false, true]) for (const correction of [false, true]) {
             assert.equal(f.store.job(key)?.status, "succeeded");
             assert.equal(f.store.job(targetKey("seg-b"))?.status, "succeeded");
             const peer = f.store.job(targetKey("seg-c"))!;
-            assert.equal(peer.status, correction ? "failed" : "queued");
+            assert.equal(peer.status, correction || archived ? "failed" : "queued");
+            if (archived) {
+                assert.match(peer.error!, /ENGINE_VIDEO_RECEIPT_ARCHIVED/);
+                assert.ok(peer.attempts_json.includes(command.idempotencyKey));
+                // Even a new automatically queued group head must exclude this archived member.
+                const archivedJob = f.store.job(peer.id)!;
+                assert.ok(f.store.requeueForRetry(key));
+                let allowed: string[] = [];
+                (f.pipeline as any).request = async (method: string, url: string, body?: typeof command) => {
+                    if (url === "/drama/episodes/ep1") return { canvas };
+                    if (method === "POST" && url === "/canvas/generation") { allowed = body!.segmentIds; return { taskId: body!.idempotencyKey }; }
+                    throw new Error("fixture stops at the engine boundary");
+                };
+                await executeVideo(f, key);
+                assert.deepEqual(allowed, ["canvas-seg-a", "canvas-seg-b"]);
+                assert.deepEqual(f.store.job(peer.id), archivedJob);
+            }
             assert.equal(f.store.jobPayload(peer).runnerCorrection, correction ? "comfy_missing_required_node" : undefined);
             assert.equal(f.store.job(targetKey("seg-out"))?.status, "queued");
             assert.deepEqual(takes.map(({ ownerId, storageKey, taskId }) => [ownerId, storageKey, taskId]), [
@@ -1237,6 +1255,59 @@ test("budget reconciliation adds external spend and releases only the external r
         assert.equal(pauses.length, 1);
     } finally { f.close(); }
 });
+
+for (const reload of [false, true]) for (const marker of ["error", "phase"]) {
+    test(`archived engine receipt closes one attempt without automatic retry (restart=${reload}, marker=${marker})`, async () => {
+        const f = fixture(), key = seedSegmentVideoJob(f.store, { status: "queued" });
+        const old = snapshot("seg-a", "canvas-seg-a", "original-archived-parent");
+        const id = old.command.idempotencyKey;
+        const parent = h3Task(old.command, "failed", marker === "error"
+            ? { error: "ENGINE_VIDEO_RECEIPT_ARCHIVED: fetch failed" }
+            : { error: "ENGINE_VIDEO_STATUS_UNVERIFIED", result: { phase: "submission_archived_unverified" } });
+        let posts = 0;
+        try {
+            f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+            f.store.setJobRecovery(key, { videoSubmission: old });
+            stubProduction(f.pipeline, segments);
+            const service = f.pipeline as any;
+            const original = service.request;
+            service.request = async (method: string, url: string) => {
+                if (method === "POST" && url === "/canvas/generation") { posts++; assert.fail("old paid submission was replayed"); }
+                if (url === "/tasks/" + id) return { task: parent };
+                return original(method, url);
+            };
+            if (reload) {
+                assert.ok(f.store.claimById(key));
+                f.store.markRunning(key, id);
+                f.store.setJobRecovery(key, { submissionReviewForTaskId: id });
+                await service.reconcileRunningJobs("d1");
+                await service.reconcileRunningJobs("d1");
+            } else await executeVideo(f, key);
+            const archived = f.store.job(key)!;
+            assert.equal(archived.status, "failed", JSON.stringify(archived));
+            assert.equal(archived.task_id, id);
+            assert.match(archived.error!, /ENGINE_VIDEO_RECEIPT_ARCHIVED/);
+            assert.match(archived.attempts_json, /original-archived-parent/);
+            assert.equal(f.store.jobPayload(archived).videoSubmission, undefined);
+            assert.equal(f.store.jobPayload(archived).submissionReviewForTaskId, undefined);
+            assert.deepEqual(f.store.pendingRetries(), []);
+            assert.equal(f.store.claimById(key), undefined);
+            assert.equal(f.pipeline.retryFailed("d1").requeued, 0);
+            assert.equal(f.pipeline.recoverStaleBlockers({ olderThanMs: 0 }), 0);
+            assert.equal((f.pipeline.status("d1").jobCounts as any).retryableFailed, 0);
+            assert.equal((await service.fanoutSegmentJobs("ep1", "d1", { payload_json: "{}" }, "segment_video")).archived, 1);
+            assert.deepEqual(f.store.job(key), archived, "repeat fanout must not revive the archived attempt");
+            assert.equal(f.store.job(targetKey("seg-b"))?.status, "queued", "independent Clip can still be scheduled");
+            if (reload) assert.equal(f.pipeline.retryJobManually("d1", key).ok, true);
+            else assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-a"])).created, 1);
+            const next = f.store.job(key)!;
+            assert.equal(next.status, "queued");
+            assert.equal(next.task_id, null, "explicit generation starts a fresh attempt");
+            assert.equal(next.attempts_json, archived.attempts_json, "history retains the original task id");
+            assert.equal(posts, 0);
+        } finally { f.close(); }
+    });
+}
 
 for (const reload of [false, true]) {
     test(`runner verdict: an exact Clip missing a node stays failed until explicit retry (restart=${reload})`, async () => {

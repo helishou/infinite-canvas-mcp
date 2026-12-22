@@ -10,6 +10,7 @@ import { PipelineStore, type JobRow } from "./pipeline-store.js";
 import { EpisodeProductionService } from "./production.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { createStores } from "../stores/index.js";
+import { recoverTasks } from "./pipeline/recovery.js";
 import { readSegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 
 const clip = (id: string, patch: Record<string, unknown> = {}) => ({ id: `h3-${id}`, prompt: "saved prompt", productionClipProjection: { targetId: id }, ...patch });
@@ -255,12 +256,25 @@ test("restart closes abandoned direct-write display rows by the saved target, on
     seed("saved", "source");
     seed("empty", "dependent", "pruned-text-task");
     seed("old-id", "deleted");
+    // Task-center display rows can reach running before their writer receipt disappears.
+    // Keep them running during the baseline check instead of pretending they were never started.
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "add_node", id: "saved-extra", nodeType: "minimax-h3",
+        title: "Saved prompt", position: { x: 0, y: 0 }, metadata: { segments: [clip("middle")] } }]);
+    seed("running-ready", "middle", "lost-ready-writer");
+    raw.prepare("UPDATE drama_pipeline_jobs SET status='running',task_id=? WHERE id=?").run("lost-ready-writer", "running-ready");
+    seed("missing-running", "tail", "lost-running-writer");
+    raw.prepare("UPDATE drama_pipeline_jobs SET status='running',task_id=? WHERE id=?").run("lost-running-writer", "missing-running");
+    raw.prepare("UPDATE episode_segment_prompt_states SET prompt_status='running' WHERE segment_id IN ('tail','middle')").run();
     // Active task center ownership exists even if a legacy row lost its receipt.
     const task = db.createTask("real-text", "canvas-text", { projectId: "canvas", segmentId: "unrelated" }, {});
     const writing = store.listJobs("drama").find(j => j.task_id === task.id)!;
     raw.prepare("UPDATE drama_pipeline_jobs SET task_id=NULL WHERE id=?").run(writing.id);
     enqueue("waiting", "segment_video", 99, "unrelated");
     assert.equal(reason("waiting"), "等待本段视频提示词完成");
+    // A historical running display row can coexist with the new writer for this same target.
+    enqueue("saved-running", "segment_prompt", 0, "unrelated");
+    store.setJobRecovery("saved-running", { directWrite: true });
+    raw.prepare("UPDATE drama_pipeline_jobs SET status='running',task_id=? WHERE id=?").run("lost-saved-writer", "saved-running");
     const receipt = db.getTask(task.id);
     const beforeActive = store.job(writing.id);
     const service = new EpisodeProductionService(db);
@@ -277,8 +291,19 @@ test("restart closes abandoned direct-write display rows by the saved target, on
         if (path.includes("/production")) return { production: service.getForRead(owner.id) };
         assert.fail("unexpected request: " + path);
     };
+    const ports = internals.recoveryPorts();
+    await recoverTasks("drama", { ...ports, readTask: async (id: string) => {
+        if (id === "lost-running-writer" || id === "lost-ready-writer") throw new Error("HTTP 404 observer offline");
+        return ports.readTask(id);
+    } });
+    assert.equal(store.job("missing-running")?.status, "running", "remote 404 is not an authoritative absence");
+    assert.equal(store.job("running-ready")?.status, "running", "even saved text cannot substitute for proof the old task is gone");
     await internals.reconcileRunningJobs("drama");
     assert.equal(store.job("saved")?.status, "succeeded");
+    assert.equal(store.job("running-ready")?.status, "succeeded", "the formal saved prompt releases the lost display row without calling the writer");
+    assert.equal(store.job("missing-running")?.status, "failed", "a lost task with no matching saved Clip cannot remain running forever");
+    assert.match(store.job("missing-running")!.error!, /DIRECT_WRITE_NOT_COMMITTED/);
+    assert.equal(store.job("saved-running")?.status, "running", "a newer writer on this target remains authoritative");
     for (const id of ["empty", "old-id"]) {
         assert.equal(store.job(id)?.status, "failed");
         assert.match(store.job(id)?.error || "", /DIRECT_WRITE_NOT_COMMITTED/);

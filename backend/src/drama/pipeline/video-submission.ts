@@ -2,6 +2,19 @@ import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js"
 import type { JobRow } from "../pipeline-store.js";
 import { normalizeWorkflowEngineUrl, sameWorkflowPin, workflowPinFor, type WorkflowRevisionPin, type WorkflowRevisionPins } from "../../canvas/workflow-revision-pin.js";
 
+import { VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE } from "../../canvas/video-submission-recovery.js";
+
+/** An archived receipt is a finished local attempt; the engine outcome is still unknown. */
+export function archivedVideoFailure(error: unknown): boolean {
+    return typeof error === "string" && (error === VIDEO_RECEIPT_ARCHIVED || error.startsWith(VIDEO_RECEIPT_ARCHIVED + ":"));
+}
+
+export function archivedParentFailure(taskId: string, task: { id?: unknown; kind?: unknown; status?: unknown; error?: unknown; result?: unknown }) {
+    if (task.status !== "failed" || task.kind !== "canvas-h3-run" || task.id !== taskId
+        || (record(task.result).phase !== VIDEO_RECEIPT_ARCHIVED_PHASE && !archivedVideoFailure(task.error))) return;
+    return `${VIDEO_RECEIPT_ARCHIVED}: 原任务 ${taskId} 的引擎回执无法核实，已归档；未自动重提，可在本段重新生成`;
+}
+
 type Member = { targetId: string; canvasSegmentId: string };
 export type VideoSubmission = {
     targetId?: string;

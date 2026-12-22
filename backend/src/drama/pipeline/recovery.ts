@@ -3,7 +3,7 @@ import type { PromptInput } from "./prompt-input.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
-import { runnerCorrection, readVideoSubmission, standaloneVideoOutput } from "./video-submission.js";
+import { archivedParentFailure, archivedVideoFailure, runnerCorrection, readVideoSubmission, standaloneVideoOutput } from "./video-submission.js";
 import { MAX_ATTEMPTS } from "./stages.js";
 import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 
@@ -68,6 +68,8 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
     if (job.kind === "render" && observation.state === "failed"
         && (payload.renderInput as Payload | undefined)?.taskId !== taskId) return { action: "ignore" };
     const videoSubmission = job.kind === "segment_video" ? readVideoSubmission(payload) : undefined;
+    const archived = ["segment_video", "video"].includes(job.kind) && archivedParentFailure(taskId, observation.task);
+    if (archived) return { action: "fail", message: archived, retry: false };
     const correction = videoSubmission && runnerCorrection(videoSubmission, observation.task);
     if (correction) return { action: "fail", message: correction, retry: false, correction: true };
     if ((job.kind === "segment_video" || job.kind === "render") && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
@@ -169,13 +171,13 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
         const submission = job.kind === "segment_video" ? payload.videoSubmission as { command?: { idempotencyKey?: string } } | undefined : undefined;
         const pendingTaskId = !job.task_id ? submission?.command?.idempotencyKey : undefined;
         const taskId = String(job.task_id || pendingTaskId || (direct ? payload.recoveryTaskId : "") || "");
-        const checkDirect = direct && job.status === "queued" && ports.readPromptInput;
+        const checkDirect = direct && (job.status === "queued" || job.task_id) && ports.readPromptInput;
         if (!taskId && !checkDirect && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
         const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
         // A display row has no executor of its own. Reconcile only once no real
         // writer remains. A transient read failure/HTTP 404 is not that proof.
-        if (checkDirect && (!taskId || observation.state === "succeeded" || observation.state === "failed"
-            || (observation.state === "missing" && observation.authoritative))) {
+        if (checkDirect && ((observation.state === "missing" && observation.authoritative)
+            || (job.status === "queued" && (!taskId || observation.state === "succeeded" || observation.state === "failed")))) {
             const receipt = "task" in observation ? observation.task : undefined;
             const id = String(payload.segmentId || "");
             if (!job.episode_id || !id || (receipt && (receipt.id !== taskId || (receipt.segmentId && receipt.segmentId !== id)
@@ -252,7 +254,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                     if (error instanceof StaleClaimError || error instanceof TaskObservationPending) continue;
                     throw error;
                 }
-                if (reconciled?.ambiguous && !(plan.action === "fail" && plan.correction)) {
+                if (reconciled?.ambiguous && !(plan.action === "fail" && (plan.correction || archivedVideoFailure(plan.message)))) {
                     plan = { action: "fail", message: "SEGMENT_VIDEO_GROUP_RECEIPT_MISSING: 连续组已产生结果，但组首没有可核对的成片回执，未重提", retry: false };
                 } else if (reconciled?.result) {
                     videoResult = reconciled.result;
@@ -313,7 +315,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
-                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction ? taskId : null);
+                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction || archivedVideoFailure(plan.message) ? taskId : null);
                 if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
                     ...(plan.correction ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),
