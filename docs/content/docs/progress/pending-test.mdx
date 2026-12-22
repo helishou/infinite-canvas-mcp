@@ -5,7 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
-- Select a Clip with a pending engine receipt together with a dependent tail and independent cuts. Preflight should identify the exact original task and let you submit only the eligible cuts. Reclaiming the original receipt must not generate another video.
+- Select a Clip with a pending engine receipt together with a dependent tail and independent cuts. Preflight should identify the exact original task and let you submit only the eligible cuts. After three inconclusive automatic checks the local hold should be archived as unverified and the Clip released. Check the original ID via MCP: an active hold should offer a status read, and an archived receipt must never trigger automatic generation or be treated as proof the engine did not run.
 
 - In draft production readiness, take `identityPictureSuggestions` for the intended Clips from the summary’s `nextIdentityPictureRead` (or use `view: identity_suggestions` directly). Preview the exact request with `production_preflight(action: edit)`; verify no revision, media task or write receipt is created and the preview distinguishes bound and unmaterialized Clips. Pass them unchanged as `suggestions` in one `production_edit` operation of type `apply_director_identity_picture_suggestions`. The verified identities should be added alongside the existing references without reordering them or replacing the Clip text. An ambiguous identity, competing coupled outfit, stale selection, or missing archive must not be auto-applied. Follow the write receipt’s `nextRead` to verify only the affected Clips and any remaining blockers.
 

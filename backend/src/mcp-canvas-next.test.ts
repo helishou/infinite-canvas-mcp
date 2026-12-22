@@ -82,6 +82,13 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
         status: "success", resultStorageKey: "video:a", parentTaskId: parent.id, runtimeTaskId: "child-completed",
     })]));
     archive("next-parent-pending", "clip-1", 0);
+    for (const [projectId, error] of [["next-receipt", "ENGINE_VIDEO_STATUS_UNVERIFIED: missing receipt"],
+        ["next-archived-receipt", "ENGINE_VIDEO_RECEIPT_ARCHIVED: released; ENGINE_VIDEO_STATUS_UNVERIFIED previously"]]) {
+        const taskId = projectId + "-task";
+        db.createTask(taskId, "canvas-h3-run", { projectId, nodeId: "h3" }, {});
+        db.updateTask(taskId, { status: "failed", error });
+        db.createCanvasProject(projectWith(projectId, [clip("one", { runtimeTaskId: taskId, status: "error" })]));
+    }
     const mixedFailed = db.createTask("next-known-failure", "canvas-h3-run", { projectId: "next-mixed", nodeId: "h3" }, {});
     db.updateTask(mixedFailed.id, { status: "failed", progress: 1, error: "Error: spawn ffprobe ENOENT" });
     const mixedRunning = db.createTask("next-active", "canvas-h3-run", { projectId: "next-mixed", nodeId: "h3" }, {});
@@ -241,6 +248,14 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     const target = await next("next-target");
     assert.equal(target.nextAction.tool, "h3_preview_run");
     assert.deepEqual(target.nextAction.args, { projectId: "next-target", nodeId: "h3-second", segmentId: "to-generate", runFromCurrent: false });
+    const uncertain = await next("next-receipt");
+    assert.equal(uncertain.nextAction.tool, "canvas_task_status");
+    assert.deepEqual(uncertain.nextAction.args, { taskId: "next-receipt-task" });
+    assert.deepEqual(uncertain.blockers.find((b: any) => b.code === "ENGINE_VIDEO_STATUS_UNVERIFIED").fix.input, uncertain.nextAction.args);
+    const closed = await next("next-archived-receipt");
+    assert.equal(closed.nextAction, null, "no automatic submit or recovery of archived requests");
+    assert.equal(closed.blockers[0].code, "ENGINE_VIDEO_RECEIPT_ARCHIVED");
+    assert.match(closed.blockers[0].fix.summary, /明确要求/);
     const mixed = await next("next-mixed");
     assert.equal(mixed.nextAction.tool, "canvas_wait_tasks");
     assert.deepEqual(mixed.nextAction.args.taskIds, [mixedRunning.id]);

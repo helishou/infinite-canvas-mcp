@@ -3261,15 +3261,18 @@ function toCanvasTask(task: {
     ...(result.specification && typeof result.specification === "object" ? { specification: result.specification } : {}),
     // P7a：失败任务带上结构化分级。调用方读到 status=failed 时先看 scope，
     // 别再把「ffprobe 缺失」当成「内容不合规」去改提示词重提。
-    ...(task.status === "failed" ? failureOfTask(task.error) : {}),
+    ...(task.status === "failed" || (task.status === "cancelled" && result.submissionReviewDisposition === "archived_unverified")
+      ? failureOfTask(task.error, task.id) : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
 }
 
 /** 任务失败的分级回执。识别不出原因时给 TASK_FAILED/transient，不臆断为内容问题。 */
-function failureOfTask(error: string | null | undefined) {
+function failureOfTask(error: string | null | undefined, taskId: string) {
   const failure = taskFailureDisposition(error);
+  if (failure?.code === "ENGINE_VIDEO_STATUS_UNVERIFIED" && failure.fix && taskId)
+    return { failure: { ...failure, fix: { ...failure.fix, input: { taskId } } } };
   return failure ? { failure } : {};
 }
 
@@ -3720,6 +3723,8 @@ async function buildCanvasNext(
       tool: "h3_preview_run", args: { projectId, nodeId: ready.nodeId, segmentId: ready.segmentId, runFromCurrent: false },
       why: "从这个 Clip 开始预检，核对预检返回的实际范围（潜空间续写可能纳入连续组）；只提交已获准的范围，并使用对应 planHash 与稳定幂等键",
     };
+    const unresolved = failed.find(clip => clip.failure?.code === "ENGINE_VIDEO_STATUS_UNVERIFIED" && clip.taskId && !missing.has(clip.taskId));
+    if (unresolved) return { tool: "canvas_task_status", args: { taskId: unresolved.taskId }, why: "查看该原任务的自动回执核对状态，不重新提交生成" };
     const needsReview = clips.find(clip => clip.outputState === "unverified" && !missing.has(clip.taskId));
     if (needsReview) return { tool: "h3_get_clip", args: { projectId, nodeId: needsReview.nodeId, segmentId: needsReview.segmentId, include: ["result"] },
       why: "已选视频有归档，但与当前输入的对应关系待核对；先查回执，不要把待核对等同于必须重生成" };
@@ -4512,7 +4517,7 @@ function classifyToolError(
     ? `${productionDiagnostics.length > 1 ? `共 ${productionDiagnostics.length} 处问题；` : ""}${String(editFailure.message)}`
     : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
-  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW"].includes(backendError.code || "") ? backendError.code : undefined;
+  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED"].includes(backendError.code || "") ? backendError.code : undefined;
   const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH", "SERVICE_UNAVAILABLE"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
@@ -4593,6 +4598,12 @@ function classifyToolError(
       ? { tool: toolName.startsWith("h3_") ? "h3_get_task" : "canvas_task_status", input: { taskId: String(input.taskId || "") }, action: "任务已到终态，取消不会改变结果；查询终态即可。" }
     : productionRunNotFound || productionRunEnded || productionRunNotResumable
       ? { tool: "production_get_batch", input: { kind: String(input.kind || "episode"), id: String(input.id || ""), runId: String(input.runId || "") }, action: "先核对原批次状态；已结束或不存在的 runId 不能暂停/继续，也不要创建替代 runId。" }
+    : domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED"
+      ? (backendError.taskId
+          ? { tool: "canvas_task_status", input: { taskId: backendError.taskId }, action: "查看该原任务的自动回执核对状态，不修改输入或另发生成请求。" }
+          : { action: "原视频回执未核实；等待原任务自动核对，不猜任务号或重提生成。" })
+    : domainCode === "ENGINE_VIDEO_RECEIPT_ARCHIVED"
+      ? { action: "原回执已归档并释放该段；远端是否执行仍未知。只有用户明确要求另生成一次时才新建任务。" }
     : domainCode === "REFERENCE_INVALID"
     ? { tool: "h3_get_clip_references", input: { projectId: String(mcpInputProjectId(input, state) || ""), nodeId: String(input.nodeId || ""), segmentId: String(input.segmentId || "") } }
     : domainCode === "SOURCE_FIELDS_UNSUPPORTED"
@@ -4657,7 +4668,7 @@ function classifyToolError(
           : authFailure
             ? { action: "检查 Backend 地址、Token 和权限后再重试" }
             : { action: "检查 errorContext 后修正输入或连接；不要重复提交完全相同的失败请求" };
-  const recoverable = (domainCode === "READ_CURSOR_EXPIRED" && productionNextActions.length > 0) || backendError.code === "SOURCE_FIELDS_UNSUPPORTED" || Boolean(compactOperation) || productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
+  const recoverable = domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" || (domainCode === "READ_CURSOR_EXPIRED" && productionNextActions.length > 0) || backendError.code === "SOURCE_FIELDS_UNSUPPORTED" || Boolean(compactOperation) || productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
   const issueSource = error && typeof error === "object" ? (error as Record<string, unknown>).issues || productionDiagnostics : undefined;
   const issues = Array.isArray(issueSource) ? issueSource.map((issue) => {
     const item = recordOf(issue);
@@ -4665,7 +4676,7 @@ function classifyToolError(
       // 写操作定位信息：第几个操作、哪个字段、多了哪些键。调用方据此一次改对。
       ...(typeof item.opIndex === "number" ? { opIndex: item.opIndex } : {}), ...(typeof item.opType === "string" ? { opType: item.opType } : {}), ...(typeof item.fieldPath === "string" ? { fieldPath: item.fieldPath } : {}), ...(Array.isArray(item.unexpectedKeys) ? { unexpectedKeys: item.unexpectedKeys.filter((key) => typeof key === "string") } : {}) };
   }) : [];
-  const retryPolicy = commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
+  const retryPolicy = domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" ? "observe_original" : domainCode === "ENGINE_VIDEO_RECEIPT_ARCHIVED" ? "explicit_new_generation_only" : commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
   const availableAction = "tool" in suggestedAction && typeof suggestedAction.tool === "string" && !isToolInProfile(state.profile, suggestedAction.tool)
     ? { action: `恢复入口 ${suggestedAction.tool} 不在当前 ${state.profile} 工具集；需要该操作时新建 /mcp?profile=full 连接并沿原身份恢复。` } : suggestedAction;
   // P7a：统一分级。scope/doNotRetry/fix 由 error-taxonomy 单点判定，
@@ -4678,7 +4689,7 @@ function classifyToolError(
     scope: disposition.scope,
     doNotRetry: disposition.doNotRetry,
     ...(disposition.retryClass ? { retryClass: disposition.retryClass } : {}),
-    ...(disposition.fix ? { fix: disposition.fix } : {}),
+    ...(disposition.fix ? { fix: { ...disposition.fix, ...(domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" && backendError.taskId ? { input: { taskId: backendError.taskId } } : {}) } } : {}),
     retryPolicy,
     issues,
     handlerInvoked: typeof recordOf(error).handlerInvoked === "boolean" ? recordOf(error).handlerInvoked as boolean : undefined,

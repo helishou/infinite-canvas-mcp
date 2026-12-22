@@ -5,7 +5,7 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 # 待测试
 
-- 在制作台同时选择引擎回执待核实的段、依赖它的接续段和独立段。体检须给出原任务编号，并允许只提交通过的独立段。回捞时不得另发生成请求。
+- 在制作台同时选择引擎回执待核实的段、依赖它的接续段和独立段。体检须给出原任务编号，并允许只提交通过的独立段。后台三次核对仍无有效回执时，应按“未核实”归档并释放该段。通过 MCP 读原任务：核对中应给出按原编号查状态的入口；归档后不得自动重发，也不能视为引擎没执行。
 
 - 从 草稿就绪摘要的 `nextIdentityPictureRead`（或直接用 `view: identity_suggestions`）中选择目标 Clip 的 `identityPictureSuggestions`，原样放入单条 `production_edit` 的 `apply_director_identity_picture_suggestions` 操作（字段 `suggestions`）。可先用 `production_preflight(action: edit)` 原样预演，核对哪些段会补画布参考、哪些尚无落点，且预演不增加版本、不建任务或回执。身份图应追加到现有参考，不替换衣装、不重排图号、不重写 Clip 正文。身份有歧义、另一张图会带入竞争衣装、已有选图变化或媒体未归档时，不自动写入。用写入回执的 `nextRead` 仅回查此次修改的 Clip 及剩余阻塞。
 
