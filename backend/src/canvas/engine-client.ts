@@ -391,7 +391,10 @@ export class CanvasEngineClient {
         const state = known ? remote!.state as keyof typeof engineCancelMessages
             : ["cancelled","canceled"].includes(body.status!) ? "gateway_cancelled"
             : ["succeeded","completed","failed"].includes(body.status!) ? "already_terminal" : "unconfirmed";
-        return { state, message: engineCancelMessages[state], gatewayStatus:body.status!, gatewayRecorded:known,
+        const mechanism = known && state === "confirmed" && (remote?.mechanism === "native_delete" || remote?.mechanism === "managed_process_exit") ? remote.mechanism : undefined;
+        const message = mechanism === "managed_process_exit" ? "原任务的受管 Tela 进程已退出，端口已释放"
+            : known && typeof remote?.message === "string" && remote.message.length > 0 && remote.message.length <= 240 ? remote.message : engineCancelMessages[state];
+        return { state, message, ...(mechanism ? {mechanism} : {}), gatewayStatus:body.status!, gatewayRecorded:known,
             ...(known && typeof remote!.taskId === "string" ? {providerTaskId:remote!.taskId} : {}) };
     }
 

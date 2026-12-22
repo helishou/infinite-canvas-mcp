@@ -64,7 +64,57 @@ test("real Canvas HTTP → real gateway SQLite → original mocked Tela",async t
             assert.equal(stores.tasks.get(local)?.result?.media,undefined);
         }
     }
-    assert.deepEqual(trace.filter(x=>x.startsWith("DELETE ")),["DELETE /v1/videos/native-1"]);
+    assert.deepEqual(trace.filter(x=>x.startsWith("DELETE ")),["DELETE /v1/videos/native-1","DELETE /v1/videos/native-2"]);
     assert.equal(trace.filter(x=>x==="POST /v1/videos").length,2);
     console.log("two original fixture submissions; "+trace.join(", "));
+});
+test("Canvas can stop a running video before its dedicated Tela process exits", {skip:process.platform==="win32"}, async t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"canvas-private-tela-"));
+    const keys=["COMFYUI2API_LAUNCH_TELA_EXE","COMFYUI2API_LAUNCH_TELA_ARGS","COMFYUI2API_LAUNCH_ON_DEMAND","COMFYUI2API_TELA_SHARED","COMFYUI2API_TELA_API_KEY","TELA_API_KEY"];
+    const before=keys.map(k=>[k,process.env[k]] as const);
+    const start=async(s:http.Server)=>{s.listen(0,"127.0.0.1");await once(s,"listening");return "http://127.0.0.1:"+(s.address() as {port:number}).port;};
+    const stop=(s:http.Server)=>new Promise<void>(r=>{s.close(()=>r());s.closeAllConnections();});
+    const address=async()=>{const s=http.createServer();const url=await start(s);await stop(s);return url;};
+    const tela=await address(),comfy=await address(),exe=path.join(dir,"tela");
+    fs.symlinkSync(process.execPath,exe);
+    fs.writeFileSync(path.join(dir,"serve"),`const http=require("node:http"),fs=require("node:fs");
+let submitted=false;const path="trace";
+const record=x=>fs.appendFileSync(path,x+"\\n");
+const s=http.createServer((q,r)=>{
+ const json=(code,body)=>r.writeHead(code,{"content-type":"application/json"}).end(JSON.stringify(body));
+ if(q.url==="/health")return json(200,{ok:true,ready:true,jobs_queued:0,jobs_in_progress:submitted?1:0});
+ if(q.headers.authorization!=="Bearer "+process.env.TELA_API_KEY)return json(401,{});
+ record(q.method+" "+q.url);
+ if(q.method==="POST"&&q.url==="/v1/videos"){q.resume();submitted=true;return json(202,{id:"native-running"});}
+ if(q.url!=="/v1/videos/native-running")return json(404,{});
+ if(q.method==="DELETE")return json(409,{error:{message:"cannot delete while in_progress"}});
+ return json(200,{id:"native-running",status:"in_progress"});});
+s.listen(Number(process.argv[process.argv.indexOf("--listen")+1].split(":").at(-1)),"127.0.0.1");
+process.on("SIGTERM",()=>{record("TERM");const timer=setInterval(()=>{if(fs.existsSync("allow-exit")){clearInterval(timer);record("EXIT");process.exit(0);}},10);});
+setInterval(()=>{if(fs.existsSync("cleanup"))process.exit(0);},50);`);
+    for(const k of keys)delete process.env[k];
+    process.env.COMFYUI2API_LAUNCH_TELA_EXE=exe;process.env.COMFYUI2API_LAUNCH_ON_DEMAND="1";
+    const gateway=createEngine({dirs:{dataDir:path.join(dir,"gw")},comfyUrl:comfy,tela:{url:tela}});
+    const gw=createEngineServer(gateway,{token:"gw-fixture"}),url=await start(gw);
+    const db=new BackendDatabase(path.join(dir,"canvas.sqlite")),stores=createStores(db),events=new BackendEventBus();
+    stores.settings.set("ai.config",{channels:[{id:"ch1",kind:"api",baseUrl:url,apiKey:"gw-fixture",models:[{name:"tela-h3",capability:"video"}]}]});
+    const dispatcher=new CanvasVideoDispatcher(stores,{getConfig:()=>({fields:[]})} as never,{} as never);
+    const app=express();app.use(express.json());registerTaskLifecycleHttpRoutes(app,{db,stores,events,deps:{cancelTask:task=>dispatcher.cancel(task.id)}});
+    const canvas=http.createServer(app),base=await start(canvas);
+    t.after(async()=>{fs.writeFileSync(path.join(dir,"cleanup"),"1");await stop(canvas);await stop(gw);gateway.close();await sleep(80);db.close();for(const [k,v] of before){if(v===undefined)delete process.env[k];else process.env[k]=v;}fs.rmSync(dir,{force:true,recursive:true});});
+    const trace=()=>fs.existsSync(path.join(dir,"trace"))?fs.readFileSync(path.join(dir,"trace"),"utf8").trim().split("\n"):[];
+    const wait=async(f:()=>boolean)=>{for(let i=0;i<600;i++){if(f())return;await sleep(20);}assert.fail(JSON.stringify(trace()));};
+    const id=dispatcher.start({model:"ch1::tela-h3",prompt:"sole running fixture",seconds:"4",size:"864x480",clientTaskId:"local-managed"}).taskId;
+    await wait(()=>trace().includes("POST /v1/videos")&&stores.tasks.events(id).some(x=>x.type==="engine_submitted"));
+    const response=await fetch(base+canvasTaskActionPath(id,"cancel"),{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
+    assert.equal((await response.json()).task.status,"cancelled");
+    await wait(()=>trace().includes("TERM"));
+    assert.ok(!trace().includes("EXIT"),"local stop does not wait for native process exit");
+    fs.writeFileSync(path.join(dir,"allow-exit"),"1");
+    await wait(()=>stores.tasks.events(id).some(e=>e.payload.mechanism==="managed_process_exit"&&e.payload.state==="confirmed"));
+    assert.ok(trace().includes("EXIT"));
+    assert.deepEqual(trace().filter(x=>x.startsWith("DELETE")),["DELETE /v1/videos/native-running"]);
+    assert.equal(trace().filter(x=>x==="POST /v1/videos").length,1);
+    assert.equal(stores.tasks.get(id)?.status,"cancelled");
+    assert.equal(stores.tasks.get(id)?.result?.media,undefined);
 });
