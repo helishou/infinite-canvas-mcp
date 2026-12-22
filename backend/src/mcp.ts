@@ -3269,7 +3269,7 @@ function toCanvasTask(task: {
 }
 
 /** 任务失败的分级回执。识别不出原因时给 TASK_FAILED/transient，不臆断为内容问题。 */
-function failureOfTask(error: string | null | undefined, taskId: string) {
+function failureOfTask(error: string | null | undefined, taskId?: string) {
   const failure = taskFailureDisposition(error);
   if (failure?.code === "ENGINE_VIDEO_STATUS_UNVERIFIED" && failure.fix && taskId)
     return { failure: { ...failure, fix: { ...failure.fix, input: { taskId } } } };
