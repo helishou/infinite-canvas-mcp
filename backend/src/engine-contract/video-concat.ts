@@ -255,7 +255,7 @@ export class VideoConcatBackend {
         let ownedOutput = "";
         try {
             const verification = task.params.verification as VerifiedSequence | undefined;
-            const key = verification ? "video:hosted-final-" + crypto.createHash("sha256").update(task.id).digest("hex") : undefined;
+            const key = verification ? "video:verified-final-" + crypto.createHash("sha256").update(task.id).digest("hex") : undefined;
             const prior = key ? this.media?.meta(key) : null;
             if (prior) {
                 const checkpoint = task.params.verifiedArchive as {sha256?: string; proof?: ReturnType<typeof verifySequenceOutput>} | undefined;

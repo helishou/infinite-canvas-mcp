@@ -1,4 +1,3 @@
-import { HOSTED_RUN_NOTICE_SCHEMA } from "./drama/hosted-run-notices.js";
 import { cleanWrittenPrompt, formalClipScheduleIssue, renderWriterClipSchedule, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
@@ -231,7 +230,6 @@ export class BackendDatabase {
         this.db.exec(DRAMA_OPERATION_RECEIPTS_DDL);
         this.db.exec(DRAMA_EPISODE_PLANNING_DDL);
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
-        this.db.exec(HOSTED_RUN_NOTICE_SCHEMA);
         this.db.exec(H3_TAIL_FRAME_DDL);
         this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
         this.ensureDirectorSourceMigrationsPrimaryKey();
@@ -2533,8 +2531,8 @@ export class BackendDatabase {
         }
     }
 
-    /** 成片真列为空的老数据回退到制作稿 JSON（不迁移、不写回，避免双真值）。 */
-    private finalFromProduction(episodeId: string): { resource: string; stale: boolean; srt: string } {
+    /** 制作台播放和下载采用的合成资源。仅做投影，不改历史成片。 */
+    finalFromProduction(episodeId: string): { resource: string; stale: boolean; srt: string } {
         try {
             const production = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
             const doc = JSON.parse(String(production?.draft_json || "{}")) as { director?: { workflow?: { finalResource?: Record<string, unknown> } } };

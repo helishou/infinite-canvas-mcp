@@ -45,11 +45,7 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(!names.has("production_diagnose_clips"));
         assert.ok(!names.has("production_compile"));
         assert.ok(!names.has("production_apply_compilation"));
-        // These hosted-run writes are scoped to the production and full profiles.
-        for (const name of ["production_cancel_run", "production_retry_run_step"]) {
-            assert.equal(names.has(name), profile === "production" || profile === "full", `${profile}: ${name}`);
-        }
-        const expectedCounts = { full: 162, canvas: 79, h3: 75, production: 97, diagnostics: 49 } as const;
+        const expectedCounts = { full: 160, canvas: 79, h3: 75, production: 95, diagnostics: 49 } as const;
         assert.equal(tools.length, expectedCounts[profile], `${profile} catalog size`);
         if (profile === "full") {
             const imageOps = await client.callTool({ name: "canvas_image_ops", arguments: { op: "colors", storageKey: "image:fixture" } });

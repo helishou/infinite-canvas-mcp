@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { fetchBackendDramaEpisode, fetchBackendGenerationLogs, fetchBackendProject, fetchEpisodeProduction } from "@/services/backend-api";
+import { fetchBackendDramaEpisode, fetchBackendGenerationLogs, fetchBackendProject, fetchDramaEpisodeRunProgress, fetchEpisodeProduction } from "@/services/backend-api";
 
 export type StudioScope = readonly [backendUrl: string, dramaId: string | null];
 const ownerKey = ([backendUrl, dramaId]: StudioScope) => ["drama-studio", backendUrl, dramaId] as const;
@@ -11,6 +11,12 @@ export const studioEpisodeKey = (scope: StudioScope, episodeId: string | null, r
 export const studioProductionQuery = (scope: StudioScope, episodeId: string | null) => queryOptions({
     queryKey: studioEpisodeKey(scope, episodeId, "production"),
     queryFn: async ({ signal }) => (await fetchEpisodeProduction(episodeId!, signal)).production,
+});
+
+/** 整集后台生成（流水线 segment_video + render）的本轮进度；没有登记过整集运行时为 null。 */
+export const studioEpisodeRunQuery = (scope: StudioScope, episodeId: string | null) => queryOptions({
+    queryKey: studioEpisodeKey(scope, episodeId, "episode-run"),
+    queryFn: async ({ signal }) => (await fetchDramaEpisodeRunProgress(scope[1]!, episodeId!, { signal })).progress ?? null,
 });
 
 /** Clip cards, episode asset imagery and looks select from one confirmed canvas response. */

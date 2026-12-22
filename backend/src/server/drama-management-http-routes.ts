@@ -301,18 +301,22 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     const canvasView = req.query.canvasView === undefined ? "full" : String(req.query.canvasView);
     if (canvasView !== "ref" && canvasView !== "full")
       return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "canvasView 必须是 ref 或 full" });
-    const episode = db.getDramaEpisode(req.params.episodeId);
-    if (!episode)
+    const saved = db.getDramaEpisode(req.params.episodeId);
+    if (!saved)
       return void res.status(404).json({ ok: false, error: "分集不存在" });
+    const cut = db.finalFromProduction(saved.id);
+    const finalResource = cut.resource || saved.finalResource;
+    const episode = { ...saved, finalResource, finalDurationMs: finalResource ? db.getMediaFile(finalResource)?.durationMs ?? null : null,
+      ...(cut.resource && cut.resource !== saved.finalResource ? { finalStale: true, subtitleSrt: cut.srt } : {}) };
+    if (view === "summary") {
+      const { fullPlot: _fullPlot, sourceText: _sourceText, ...summary } = episode;
+      return void res.json({ ok: true, episode: summary });
+    }
     // 制作台段卡与画布面板/生成准备读同一份派生视图：分镜关键帧 + 人工排序/启停即时生效，
     // 不再把画布上那份可能停在旧编译的副本当真值。ref 视图没有节点正文，无需派生。
     const readCanvas = episode.canvasId && canvasView === "full"
       ? withDerivedStoryboardTracks(db, episode.canvasId, db.getCanvasProject(episode.canvasId)).project ?? null
       : (episode.canvasId ? db.getCanvasProject(episode.canvasId) : null);
-    if (view === "summary") {
-      const { fullPlot: _fullPlot, sourceText: _sourceText, ...summary } = episode;
-      return void res.json({ ok: true, episode: summary });
-    }
     if (req.query.plotChunkBytes !== undefined) {
       const chunkBytes = Number(req.query.plotChunkBytes);
       if (!Number.isInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > 65536)

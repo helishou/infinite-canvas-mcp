@@ -1,4 +1,3 @@
-import { runHostedEpisode, type HostedExecutionPorts } from "./hosted-episode-execution.js";
 import { prepareClipStructure } from "./prepare-clip-structure.js";
 import { sourceClipTiming } from "./clip-timing.js";
 import crypto from "node:crypto";
@@ -59,7 +58,7 @@ const mediaKey = (node: Record<string, unknown>, preferredStorageKey?: string) =
 export class EpisodeProductionRunner {
     private static productionH3Lane: Promise<void> = Promise.resolve();
     private readonly running = new Set<string>();
-    constructor(private readonly service: EpisodeProductionService, private readonly stores: Stores, private readonly generation: CanvasGenerationService, private readonly hostedPorts:HostedExecutionPorts = {}) {}
+    constructor(private readonly service: EpisodeProductionService, private readonly stores: Stores, private readonly generation: CanvasGenerationService) {}
 
     private withProductionH3Lane<T>(operation: () => Promise<T>): Promise<T> {
         const previous = EpisodeProductionRunner.productionH3Lane;
@@ -625,14 +624,12 @@ export class EpisodeProductionRunner {
         const key = `${episodeId}:run:${runId}`;
         if (this.running.has(key)) return;
         const run = this.service.batchForRun(episodeId, runId);
-        if (!run || (!["pending", "running"].includes(run.status) && !(run.hosted?.clips.some(c=>c.status==="running")&&run.status==="paused"))) return;
+        if (!run || (!["pending", "running"].includes(run.status))) return;
         this.running.add(key);
-        try { if(run.hosted) await runHostedEpisode(this.service,this.stores,this.generation,episodeId,runId,this.hostedPorts); else await this.execute(episodeId, run.version, run); }
+        try { await this.execute(episodeId, run.version, run); }
         catch (error) {
             const latest = this.service.batchForRun(episodeId, runId);
-            if (latest?.hosted) {
-                this.service.mutateHosted(episodeId,runId,(h,b)=>{if(h.cancelled||b.pauseRequested||b.status==="succeeded")return false;b.status="failed";b.error=error instanceof Error?error.message:String(error);return true;});
-            } else if (latest) {
+            if (latest) {
                 const paused = this.service.batchPauseRequested(episodeId, runId);
                 this.service.updateRun({ ...latest, status: paused ? "paused" : (error as { code?: string })?.code === "SHARED_ASSET_UPDATE" ? "awaiting_review" : "failed", error: error instanceof Error ? error.message : String(error) });
             }

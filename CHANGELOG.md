@@ -2,9 +2,13 @@
 
 
 ## Unreleased
-- [新增] 整集托管可按需向常驻 Hermes 路由投递阻塞和待验收事件；保留原投递编号，网关离线不影响画布任务。
-- [修复] 制作台矮屏下将队列和整集托管收在同一入口，键盘缩短可用高度后仍可编辑并触摸保存。
-- [新增 / Added] [整集托管 / Hosted episode runs](docs/episode-hosting.md)：按正式 Clip 冻结输入，依赖就绪后自动派发；可暂停、续跑或取消余段，同轮验收原片后自动合成。Start once from Studio or MCP, resume from saved receipts, and verify original clips before final composition.
+- [修复] ComfyUI mock 视频任务按真实工作流任务同口径记录 kind=workflow、解析到的工作流名与执行平台 comfyui，任务列表不再只剩 “video”。
+- [修复] Windows 上本地引擎不再以 detached 方式启动，避免引擎及其自定义节点调用控制台子进程（nvidia-smi、powershell、ffmpeg）时反复弹出可见窗口。
+- [新增] 整集后台生成按剧目画幅换算分辨率（缺省读剧目设置，可随单次登记传入 aspectRatio），分镜列表显示本轮完成/生成中/等待/失败与首个失败；未起过流水线的剧目整集跑完回到未开始。
+- [调整] 全选分段后可在原制作队列后台生成并自动合成整集，分集详情按播放器片源显示实际时长。
+- [修复] 调试 mock 模式照常走 ComfyUI 按需拉起与事件链，只跳过真实 GPU 推理，拉起失败如实报错而非伪造成功。
+- [修复] 调试 mock 模式在 Tela 分支不拉起也不接触引擎，直接建任务用假视频产物收尾（零内存/显存占用），不再以 mock_mode_enabled 拒绝也不真启动引擎。
+- [修复] 调试 mock 模式按请求分辨率与秒数合成视频/音频假产物（缺 ffmpeg 才退静态素材并如实写实际规格），任务回执与媒体元数据同请求一致。
 - [调整] H3 正文直传扩展：场景色卡与无字幕/水印/Logo 约束前移到撰写期，停止编译期自动补写 Subject↔Picture 引用；加入保存正文与提交正文不变式断言。
 - [调整] H3 尾帧连续性与视觉风格模板改在撰写期写进可见正文，生成链路只读直传，不再运行时追加或反推改写。
 - [新增] 制作台提交预览静态检测对白重复次数；提供只读存量提示词特征扫描脚本 `scripts/audit-h3-legacy-prompts.mjs`。

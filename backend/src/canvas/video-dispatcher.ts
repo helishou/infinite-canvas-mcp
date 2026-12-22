@@ -77,8 +77,6 @@ export type CanvasVideoGenerationInput = {
     sourceClipTiming?: boolean;
     resolution?: string;
     runTarget?: "local" | "cloud" | "hybrid";
-    /** Server-owned H3 geometry. Never inferred from a workflow field preset. */
-    hostedMegapixels?: number;
     width?: number;
     height?: number;
     params?: Record<string, unknown>;
@@ -1209,8 +1207,6 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
         }
         // The gateway applies workflow-specific fields after mapping OpenAI size.
         // Do not let a saved first-pass pixel budget silently override the frozen dimensions.
-        const mp = fieldIds("megapixels")[0];
-        if (mp && input.hostedMegapixels !== undefined) values[mp] = input.hostedMegapixels;
         for (const role of ["size_option", "aspect_ratio"]) {
             for (const id of fieldIds(role)) delete values[id];
         }

@@ -1,9 +1,7 @@
-import { hostedEpisodeEn } from "../hosted-episode";
 import { generationGroupsEnUS } from "../generation-groups";
 import { workspaceNavigationEnUS } from "../workspace-navigation";
 
 export default {
-    hostedEpisode: hostedEpisodeEn,
     studioVoice: {
         sample: "Voice sample",
         unbound: "No sample",
@@ -1365,6 +1363,19 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         replay: "Replay",
     },
     studioLayout: {
+        episodeGenerate: "Generate and assemble episode",
+        episodeDone: "Episode {{episode}} is ready to review.",
+        episodeBlocked: "A job failed in episode {{episode}}. See the production queue for details.",
+        cutDuration: "Full cut · {{seconds}} s",
+        plannedDuration: "Current storyboard · {{seconds}} s · {{count}} segments",
+        episodeRegenerate: "Regenerate and assemble episode",
+        episodeQueued: "Queued {{count}} segments. The episode will be assembled when all are ready.",
+        episodeRunProgress: "Background episode run · {{done}}/{{total}} done · {{running}} running · {{queued}} waiting · {{failed}} failed",
+        episodeRunComposed: "Episode assembled · {{done}}/{{total}} segments",
+        episodeRunComposing: "Assembling episode",
+        episodeRunWaiting: "Waiting to assemble",
+        episodeRunDone: "Episode complete",
+        episodeRunBlocked: "Episode blocked",
         shotContinuity: "Shot continuity",
         finalSeekShot: "Jump to shot {{shot}}",
         finalMissingVideo: "No video yet",

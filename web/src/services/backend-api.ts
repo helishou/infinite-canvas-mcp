@@ -1009,18 +1009,7 @@ export function submitProductionSceneAction(target: ProductionTarget, command: P
 export function startProductionSceneWork(target: ProductionTarget, input: { expectedRevision: number; sceneIds: string[]; generateMedia: boolean; model?: string; effort?: string }, operationId = nanoid()) { const { expectedRevision, ...fields } = input; return submitProductionSceneAction(target, { action: "start", ...fields }, expectedRevision, operationId); }
 export function actProductionSceneWork(target: ProductionTarget, action: "pause" | "resume", workId: string, expectedRevision: number, operationId = nanoid()) { return submitProductionSceneAction(target, { action, workId }, expectedRevision, operationId); }
 export function reviewProductionSceneWork(target: ProductionTarget, input: { expectedRevision: number; workId?: string; assetIds?: string[]; inputHash: string; verdict: "approved" | "rejected"; evidence: string }, operationId = nanoid()) { const { expectedRevision, ...fields } = input; return submitProductionSceneAction(target, { action: "review", ...fields }, expectedRevision, operationId); }
-export type EpisodeHostedVideoSettings = { model?: string; resolution?: "480p" | "720p" | "900p" | "1080p"; aspectRatio?: "16:9" | "9:16" };
-export type EpisodeHostedClip = {
-    targetId: string; nodeId?: string; segmentId?: string; status: string; taskId?: string; reason?: string; storageKey?: string;
-    predecessorTargetId?: string; dependency?: "tail" | "motion"; retryable?: boolean; uncertain?: boolean;
-    targetMetadata?: { model?: string; size?: string; width?: number; height?: number; finalWidth?: number; finalHeight?: number };
-    actualRequestSize?: { size?: string; width?: number; height?: number }; actualModel?: string; actualWidth?: number; actualHeight?: number;
-};
-export type EpisodeHostedPlan = {
-    clips: EpisodeHostedClip[]; forceRegenerate: boolean; autoRender: boolean; cancelled?: boolean; videoSettings?: EpisodeHostedVideoSettings;
-    composition?: { status: string; jobId?: string; taskId?: string; storageKey?: string; error?: string };
-};
-export type ProductionBatch = { hosted?: EpisodeHostedPlan; executionSnapshot?: { warnings?: Array<{ targetId: string; code: string; message: string }>; inputBasis: "canvas" | "published"; canvasRevision: number; planHash: string } | null; runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string; targets: string[]; plan: NonNullable<EpisodeProduction["impact"]>; engine: Record<string, unknown> | null; settings: Record<string, unknown>; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string };
+export type ProductionBatch = { executionSnapshot?: { warnings?: Array<{ targetId: string; code: string; message: string }>; inputBasis: "canvas" | "published"; canvasRevision: number; planHash: string } | null; runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string; targets: string[]; plan: NonNullable<EpisodeProduction["impact"]>; engine: Record<string, unknown> | null; settings: Record<string, unknown>; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string };
 export function fetchProductionReadiness(target: ProductionTarget, options?: { runId?: string; refreshKey?: string | symbol }) {
     const path = `${productionPath(target)}/readiness${options?.runId ? `?runId=${encodeURIComponent(options.runId)}` : ""}`;
     return sharedGet<{ ok: boolean; readiness: ProductionReadiness }>(path, undefined, options?.refreshKey);
@@ -1071,13 +1060,6 @@ export function checkProductionContinuity(target: ProductionTarget, input: { exp
     return request<{ ok: boolean; check: { status: "succeeded"; verdict: string; report: Record<string, any>; revision: number; replayed?: boolean; mediaSubmitted: false } }>("POST", `${productionPath(target)}/continuity/check`, input);
 }
 export function fetchProductionBatches(target: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; runs: ProductionBatch[] }>(`${productionPath(target)}/batches`, signal); }
-export function startProductionRun(target: ProductionTarget, input: { inputBasis?: "canvas" | "published"; expectedCanvasRevision?: number; expectedPlanHash?: string; runId: string; idempotencyKey: string; workId?: string; expectedRevision: number; version: number; targets: string[]; scope?: "selected" | "all_ready" | "episode_clips"; forceRegenerate?: boolean; autoRender?: boolean; videoSettings?: EpisodeHostedVideoSettings }) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/runs`, input); }
-export function fetchProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch | null }>("GET", `${productionPath(target)}/batches/${encodeURIComponent(runId)}`); }
-export function pauseProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/pause`, {}); }
-export function resumeProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/resume`, {}); }
-export function cancelProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/cancel`, {}); }
-export function retryHostedProductionClip(target: ProductionTarget, runId: string, targetId: string, operationId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/retry-clip`, { targetId, operationId }); }
-export function retryHostedEpisodeRender(target: ProductionTarget, runId: string, operationId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/retry-render`, { operationId }); }
 export function retireProductionBatch(target: ProductionTarget, runId: string, reason: string) { return request<{ ok: boolean; run: ProductionBatch; mediaSubmitted: false }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/retire`, { reason }); }
 export function exportEpisodeProductionMarkdown(episodeId: ProductionTarget, stage: "script" | "shots" | "director", version?: number) { return request<{ ok: boolean; fileName: string; markdown: string }>("GET", `${productionPath(episodeId)}/export?stage=${stage}${version ? `&version=${version}` : ""}`); }
 
@@ -1681,6 +1663,23 @@ export function approveDramaPipelineEpisode(dramaId: string, episodeId: string) 
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId });
 }
 /** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
+export function generateDramaPipelineEpisode(dramaId: string, episodeId: string, delivery: {
+    operationId: string; resolution?: string; aspectRatio?: "16:9" | "9:16"; model?: string; forceRegenerate: boolean;
+}) {
+    return request<{ ok: boolean; requested: number; renderJobId: string; replayed?: boolean }>(
+        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, delivery });
+}
+/** 整集后台生成进度：只读本轮登记的段作业计数、合成状态与首个失败；没有整集运行返回 null。 */
+export type DramaEpisodeRunProgress = {
+    operationId: string; episodeId: string; total: number; counts: Record<string, number>;
+    render: string; taskId?: string | null;
+    firstFailure?: { jobId: string; segmentId?: string; retryVersion?: number; message?: string };
+};
+export function fetchDramaEpisodeRunProgress(dramaId: string, episodeId: string, options?: { signal?: AbortSignal }) {
+    return request<{ ok: boolean; progress: DramaEpisodeRunProgress | null }>("GET",
+        `/drama/${encodeURIComponent(dramaId)}/pipeline/status?view=episode_progress&episodeId=${encodeURIComponent(episodeId)}`, undefined, options);
+}
+
 export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[], options?: { signal?: AbortSignal }) {
     return request<{ ok: boolean; requested: number; created: number; reused: number }>(
         "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds }, options);

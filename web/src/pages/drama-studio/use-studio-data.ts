@@ -33,8 +33,6 @@ import {
     backendMediaUrl,
     applyBackendCanvasOperations,
     editEpisodeProduction,
-    pauseProductionBatch,
-    resumeProductionBatch,
     type DramaEpisode,
     type DramaSourceFormat,
     type DramaStageReport,
@@ -1194,8 +1192,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
             return BUSY.has(String(data.status || "").toLowerCase()) || BUSY.has(String(meta.generation_status || "").toLowerCase());
         });
-        const batchesBusy = (batchesQuery.data || []).some((batch) => BUSY.has(String(batch.status || "").toLowerCase())
-            || batch.hosted?.clips.some(c => c.status === "running"));
+        const batchesBusy = (batchesQuery.data || []).some((batch) => BUSY.has(String(batch.status || "").toLowerCase()));
         // 同源轮询：段提示词撰写中（后端 promptStatus queued/running 或画布 canvas-text 日志进行中）也必须算忙碌，
         // 否则段卡转圈时底部停表，刷新对账永远等不到后端真值。刚提交时日志还没到，由 pollActive 页面级开关兜底。
         const logsBusy = (logsQuery.data || []).some((log) => ["queued", "running", "pending"].includes(String(log.status || "").toLowerCase())
@@ -1850,13 +1847,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return "此版本只留存了视频，未保存提示词或分镜快照";
     };
 
-    const toggleBatch = async (runId: string, action: "pause" | "resume") => {
-        if (!episodeId) return;
-        if (action === "pause") await pauseProductionBatch(episodeId, runId);
-        else await resumeProductionBatch(episodeId, runId);
-        await refreshStudioQueries(queryClient, scope, { episodeId, dramaResources: [] });
-    };
-
     /** 首屏/详情加载门控：React Query v5 中 enabled=false（未连接/无 id）的 query 也处于 isPending，
      *  所以只有「真正启用」的 query 才算未就绪，避免断线时永久 loading。
      *  episodes[]/assets/inbox 等派生在数据未到时仍是空数组（保持调用方类型不变），
@@ -1902,7 +1892,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         detailLoading: detailPending,
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,
-        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode, toggleBatch,
+        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode,
         listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels: fetchStudioClipVideoModels, setSegmentVideoModels: saveStudioClipVideoModels,
     };
 }

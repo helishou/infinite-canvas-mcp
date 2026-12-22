@@ -170,19 +170,6 @@ export class H3RunPlanner {
                     this.stores.settings.get("ai.config"), previous);
                 plan.audioSelectionHash = projection.audioSelectionHash;
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
-                if (this.snapshot?.hosted) {
-                    const digests: Record<string, string> = Object.create(null);
-                    // Effective voice overrides may point at an archive other than the authored asset.
-                    const panelIds = new Set(projection.composite?.panels.map(panel => panel.bindingId));
-                    for (const ref of [...projection.selected.imageRefs, ...projection.selected.videoRefs, ...projection.selected.audioRefs,
-                        ...projection.editableReferences.filter(ref => panelIds.has(ref.id))]) {
-                        const key = String(ref.storageKey || "");
-                        const digest = key && digestFor(key);
-                        if (!digest) throw new Error(`托管参考「${ref.label || ref.id || "媒体"}」缺少可核验的归档，请先保存素材`);
-                        digests[key] = digest;
-                    }
-                    plan.hostedReferenceDigests = digests;
-                }
                 for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }
             catch (error) {

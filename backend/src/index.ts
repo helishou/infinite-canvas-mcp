@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { startHostedHermes } from "./drama/hosted-hermes.js";
 import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 import { DirectorSubagents, registerDirectorSubagentRoutes } from "./drama/director-subagents.js";
 import fs from "node:fs";
@@ -62,7 +61,6 @@ import { EpisodeProductionRunner } from "./drama/production-runner.js";
 import { PipelineStore } from "./drama/pipeline-store.js";
 import { DramaPipeline } from "./drama/pipeline.js";
 import { renderCommit } from "./drama/pipeline/render-commit.js";
-import { createHostedRender } from "./drama/pipeline/hosted-render.js";
 import { readCheckpoint } from "./drama/media-recovery.js";
 import { resolveDramaTextModel } from "./drama/outline-proposal.js";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
@@ -136,7 +134,6 @@ async function startBackendHttpServer() {
   applyNetworkSettings(config, stores.settings.get(NETWORK_SETTINGS_KEY));
   markStartupStage("databaseAndStores");
   const events = new BackendEventBus();
-  const hostedHermes = startHostedHermes(db.db, events, {log: (status, details) => logger.warn("hosted-hermes " + status, details)});
   const writeBackStandaloneH3Task = async (
     task: import("./db.js").RuntimeTask,
   ) => {
@@ -319,6 +316,7 @@ async function startBackendHttpServer() {
   // 成片自动重合成（影策 finalStale 真链路）：复用 VideoConcatBackend 这个后端合成引擎。
   // 触发点选 canvas-h3-run 父任务 task.completed —— 段视频已全部回写、父任务刚转 succeeded，
   // 比「按段写回」更可靠（不会在批量生成的中间态反复合成），且一次批量只触发一次。
+  const pipelineStore = new PipelineStore();
   const finalComposer = new FinalComposer({
     db: runtime.db,
     production: episodeProduction,
@@ -327,12 +325,6 @@ async function startBackendHttpServer() {
     tasks: runtime.tasks,
     events: runtime.events,
   });
-  const hostedOwnsFinal = (episodeId: string, taskId?: string, parentId?: string) =>
-    episodeProduction.listBatches(episodeId).some(batch => batch.hosted && (
-      ["pending", "running", "paused", "awaiting_review"].includes(batch.status)
-      || (!!taskId && batch.hosted.clips.some(clip => clip.taskId === taskId || clip.childTaskId === taskId
-          || (!!parentId && clip.taskId === parentId)))
-    ));
   runtime.events.subscribe((event) => {
     if (event.type !== "task.completed") return;
     const task = event.payload as { id?: string; kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
@@ -344,7 +336,7 @@ async function startBackendHttpServer() {
     if (!projectId) return;
     const episode = runtime.db.getDramaEpisodeByCanvasId(projectId);
     if (!episode) return;
-    if (hostedOwnsFinal(episode.id, String(task.id || event.entityId || ""), String(task.params?.parentTaskId || ""))) return;
+    if (pipelineStore.episodeRenderPending(episode.id)) return;
     void finalComposer.recomposeIfStale(episode.id).catch((error) =>
       logger.warn("成片自动重合成失败（不阻断生成）", { episodeId: episode.id, error: error instanceof Error ? error.message : String(error) }),
     );
@@ -352,7 +344,7 @@ async function startBackendHttpServer() {
   // 手动兜底入口：前端「合成成品」或诊断可显式触发（默认只在确实过期时动手，force=true 强制）。
   app.post("/drama/episodes/:episodeId/final/recompose", async (req, res) => {
     try {
-      if (hostedOwnsFinal(req.params.episodeId)) { res.status(409).json({ ok: false, error: "整集托管正在运行或等待恢复；本次成片由托管批次统一合成。" }); return; }
+      if (pipelineStore.episodeRenderPending(req.params.episodeId)) return void res.status(409).json({ ok: false, error: "本集已在流水线排队合成" });
       const result = await finalComposer.recomposeIfStale(req.params.episodeId, { force: (req.body as Record<string, unknown> | undefined)?.force === true });
       res.json({ ok: result.status !== "failed", ...result });
     } catch (error) {
@@ -679,10 +671,7 @@ async function startBackendHttpServer() {
     ...(devReload ? { reload: { activeTask: devActiveTaskRunning(), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
   markStartupStage("hermesSetup");
-  const pipelineStore = new PipelineStore();
-  const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration, {
-    scheduleHostedRender: createHostedRender(runtime.db, episodeProduction, pipelineStore, videoConcat),
-  });
+  const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration);
   registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents,
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   // 视频生成前只读体检：GET/POST /drama/episodes/:episodeId/prerun（不创建任务、不写库）。
@@ -706,6 +695,8 @@ async function startBackendHttpServer() {
     startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
       canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),
     commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),
+    concat: videoConcat,
+    events: runtime.events,
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,
     // 剧目文字步骤默认走导演引擎当前模型（改编/拆镜本就是导演任务），
@@ -1017,7 +1008,6 @@ async function startBackendHttpServer() {
   const shutdown = (signal: string) => {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
-    hostedHermes.stop();
     stopRuntimeMonitor();
     nonvideoBacklog.stop();
     stopH3OrphanSweep();
@@ -1051,7 +1041,6 @@ async function startBackendHttpServer() {
   // tsx --watch 默认用 SIGINT 重启：Express 5 异步关闭、可能不触发 SIGINT 监听器，
   // 补一个 beforeExit 走同样收尾，避免每次热重载都卡到 10s 兜底才退。
   process.on("beforeExit", () => {
-    hostedHermes.stop();
     db.close();
   });
 

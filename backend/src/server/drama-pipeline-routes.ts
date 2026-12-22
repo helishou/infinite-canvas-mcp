@@ -179,6 +179,9 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
+            if (req.query.view === "episode_progress" && typeof req.query.episodeId === "string") {
+                return void res.json({ ok: true, progress: pipeline.episodeProgress(dramaId, req.query.episodeId) });
+            }
             // A single owner-scoped snapshot filters live jobs and the previous async projection.
             const activeEpisodeIds = db?.activeEpisodeIds(dramaId);
             const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, activeEpisodeIds });
@@ -257,12 +260,18 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
 
     // 手动逐段生成（影策 segments/generate）：服务端统一校验审阅/模型/预算闸门后入队，前端不再直连画布绕过。
     router.post("/drama/:dramaId/pipeline/segments/generate", async (req, res) => {
-        const parsed = z.object({
+        const parsed = z.union([z.object({
             episodeId: z.string().min(1),
             segmentIds: z.array(z.string().min(1)).min(1),
-        }).strict().safeParse(req.body || {});
-        if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 与 segmentIds 必填" });
+        }).strict(), z.object({
+            episodeId: z.string().min(1),
+            delivery: z.object({ operationId: z.string().uuid(), model: z.string().trim().min(1).optional(),
+                resolution: z.enum(["480p","720p","900p","1080p"]).optional(), aspectRatio: z.enum(["16:9","9:16"]).optional(),
+                forceRegenerate: z.boolean().default(false) }).strict(),
+        }).strict()]).safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "请指定分集，并提供段列表或完整的整集生成参数" });
         try {
+            if ("delivery" in parsed.data) return void res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery) });
             res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, parsed.data.segmentIds) });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });

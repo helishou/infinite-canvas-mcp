@@ -1,9 +1,7 @@
-import { hostedEpisodeZh } from "../hosted-episode";
 import { generationGroupsZhCN } from "../generation-groups";
 import { workspaceNavigationZhCN } from "../workspace-navigation";
 
 export default {
-    hostedEpisode: hostedEpisodeZh,
     studioVoice: {
         sample: "声音样本",
         unbound: "不绑定样本",
@@ -1368,6 +1366,19 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         replay: "重播",
     },
     studioLayout: {
+        episodeGenerate: "后台生成并合成整集",
+        episodeDone: "第 {{episode}} 集已合成，可在成片页回看",
+        episodeBlocked: "第 {{episode}} 集有任务失败，请在制作队列查看原因",
+        cutDuration: "整集成片 {{seconds}} 秒",
+        plannedDuration: "当前分镜计划 {{seconds}} 秒 · {{count}} 个剧情段",
+        episodeRegenerate: "后台重生成并合成整集",
+        episodeQueued: "已在制作队列登记 {{count}} 段，全部完成后自动合成",
+        episodeRunProgress: "后台生成整集 · 完成 {{done}}/{{total}} · 生成中 {{running}} · 等待 {{queued}} · 失败 {{failed}}",
+        episodeRunComposed: "整集已合成 · {{done}}/{{total}} 段",
+        episodeRunComposing: "正在合成整集",
+        episodeRunWaiting: "等待合成",
+        episodeRunDone: "整集已完成",
+        episodeRunBlocked: "整集受阻",
         shotContinuity: "本镜连续性",
         finalSeekShot: "跳转到第 {{shot}} 镜",
         finalMissingVideo: "尚无视频",

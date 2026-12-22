@@ -260,7 +260,70 @@ export class PipelineStore {
      * HTTP 对账返回后再加写锁。只允许同步写入，状态、重试时间、attempt 记录与事件共同提交。
      * 一旦换任务、撤回、暂停或直写已收敛，旧结果整批丢弃。
      */
+    episodeReceipt(operationId: string, hash: string) {
+        const row = this.db.prepare("SELECT scope, request_hash, receipt_json FROM drama_operation_receipts WHERE operation_id=?")
+            .get(operationId) as { scope: string; request_hash: string; receipt_json: string } | undefined;
+        if (!row) return;
+        if (row.scope !== "pipeline.episode" || row.request_hash !== hash) throw new Error("本次操作编号已用于其他请求");
+        return { ...JSON.parse(row.receipt_json), replayed: true };
+    }
+
+    admitEpisode(operationId: string, hash: string, apply: () => Record<string, unknown>) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const prior = this.episodeReceipt(operationId, hash);
+            const result = prior ?? apply();
+            if (!prior) this.db.prepare("INSERT INTO drama_operation_receipts(operation_id,scope,request_hash,receipt_json,created_at) VALUES (?,'pipeline.episode',?,?,?)")
+                .run(operationId, hash, JSON.stringify(result), new Date().toISOString());
+            this.db.exec("COMMIT");
+            return result;
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    episodeOwner(dramaId: string, episodeId: string) {
+        return this.db.prepare("SELECT episode_number,canvas_id FROM drama_episodes WHERE id=? AND drama_id=?")
+            .get(episodeId, dramaId) as { episode_number: number; canvas_id: string } | undefined;
+    }
+
+    episodeRenderPending(episodeId: string) {
+        return !!this.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND stage='render' AND status IN ('queued','running') AND json_type(payload_json,'$.episodeRun')='object'").get(episodeId);
+    }
+
+    scopedRenders(dramaId: string) {
+        return this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND stage='render' AND json_extract(payload_json,'$.episodeOnly')=1 ORDER BY created_at")
+            .all(dramaId) as JobRow[];
+    }
+
+    finishEpisodeScope(dramaId: string) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const rows = this.scopedRenders(dramaId);
+            if (rows.length && this.get(dramaId)?.status === "running" && rows.every(row => row.status !== "queued" && row.status !== "running")) {
+                const prior = this.jobPayload(rows[0]);
+                for (const row of rows) this.setJobRecovery(row.id, { episodeOnly: undefined });
+                if (typeof prior.previousStatus !== "string") {
+                    // 剧目此前从未起过流水线（draft）：整集跑完回到未开始，不冒充整部已完成。
+                    this.db.prepare("DELETE FROM drama_pipelines WHERE drama_id=?").run(dramaId);
+                } else {
+                    this.setStatus(dramaId, prior.previousStatus === "paused" ? "paused" : "completed",
+                        typeof prior.previousPause === "string" ? prior.previousPause : null);
+                }
+            }
+            this.db.exec("COMMIT");
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     commitCurrentJob(observed: JobRow, apply: () => boolean): boolean {
+        if (this.db.isTransaction) {
+            if (!this.isCurrentJob(observed) || !apply()) throw new Error("作业已变化，整集入队已回滚");
+            return true;
+        }
         this.db.exec("BEGIN IMMEDIATE");
         try {
             const accepted = this.isCurrentJob(observed) && apply();
@@ -524,8 +587,12 @@ export class PipelineStore {
     /** 显式重拆/重排产生新输入，与失败后仅重试原成片写回不同。 */
     private resetPayload(job: JobRow, scriptPatch?: Record<string, unknown>) {
         const payload = this.jobPayload(job);
+        delete payload.episodeRun;
+        delete payload.episodeOnly;
+        delete payload.renderTargets;
         if (job.kind === "render") {
             delete payload.renderSubmissionPending;
+            delete payload.renderKey;
             delete payload.renderInput;
             delete payload.renderRecoveryTaskId;
             delete payload.renderRecoveryStorageKey;

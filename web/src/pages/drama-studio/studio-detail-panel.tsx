@@ -1,7 +1,8 @@
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
+import { generateDramaPipelineEpisode } from "@/services/backend-api";
 import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
+import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioEpisodeKey, studioEpisodeRunQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
@@ -13,7 +14,7 @@ import {
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
-import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
+import type { DramaEpisodeRunProgress, EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
@@ -2595,6 +2596,34 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
+/** 整集后台生成进度条：只展示流水线本轮登记的段作业计数、合成状态与首个失败。 */
+function EpisodeRunBanner({ progress }: { progress: DramaEpisodeRunProgress }) {
+    const { t } = useTranslation();
+    const counts = progress.counts ?? {};
+    const done = Number(counts.succeeded ?? 0), failed = Number(counts.failed ?? 0);
+    const running = Number(counts.running ?? 0), queued = Number(counts.queued ?? 0);
+    const render = String(progress.render || "queued");
+    const composed = render === "succeeded", composeFailed = render === "failed";
+    const badge = composeFailed || failed > 0 ? t("studioLayout.episodeRunBlocked")
+        : composed ? t("studioLayout.episodeRunDone")
+        : render === "running" ? t("studioLayout.episodeRunComposing") : t("studioLayout.episodeRunWaiting");
+    const text = composed ? t("studioLayout.episodeRunComposed", { done, total: progress.total })
+        : t("studioLayout.episodeRunProgress", { done, total: progress.total, running, queued, failed });
+    return (
+        <div className="mb-3 rounded-lg border border-border bg-card px-3 py-2 text-[11px]" data-studio-episode-run role="status">
+            <div className="flex flex-wrap items-center gap-2">
+                <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium",
+                    composeFailed || failed > 0 ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                        : composed ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-foreground/5 text-foreground")}>{badge}</span>
+                <span className="text-foreground tabular-nums">{text}</span>
+            </div>
+            {progress.firstFailure?.message ? (
+                <div className="mt-1 truncate text-muted-foreground" data-studio-episode-run-failure title={progress.firstFailure.message}>{progress.firstFailure.message}</div>
+            ) : null}
+        </div>
+    );
+}
+
 function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
@@ -2721,6 +2750,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         ...studioEpisodeCanvasQuery(studioScope, ep.id, ep.canvasId ?? null),
         // The workbench already owns fetching and refreshing this query. Here we observe its raw fields.
         enabled: false,
+    });
+    // 整集后台生成（流水线里本轮登记的段作业 + 合成作业）的只读进度：有运行 3s 刷新，无运行 15s 探测一次。
+    const episodeRunProgress = useQuery({
+        ...studioEpisodeRunQuery(dramaId ? studioScope : [backendUrl, null], dramaId ? ep.id : null),
+        enabled: Boolean(dramaId),
+        refetchInterval: (query) => (query.state.data ? 3000 : 15000),
     });
     const panelSnapshot = useMemo(() => {
         if (!editingSegmentId || !panelCanvas.data) return { target: null, error: "" };
@@ -2928,6 +2963,30 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const batchSkipped = selected.size - toGenerate.length;
     const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
     const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, includeCompleted, batchSettingsRevision, [...selected].sort()]);
+    const episodeRequest = useRef<{ intent: string; operationId: string; busy: boolean } | null>(null);
+    const enqueueEpisode = async () => {
+        if (!dramaId || episodeRequest.current?.busy || batchGenerating || toGenerate.length !== cards.length) return;
+        const req = episodeRequest.current?.intent === batchIntent ? episodeRequest.current
+            : { intent: batchIntent, operationId: crypto.randomUUID(), busy: false };
+        episodeRequest.current = req;
+        req.busy = true;
+        setBatchGenerating(true);
+        try {
+            const result = await generateDramaPipelineEpisode(dramaId, ep.id, {
+                operationId: req.operationId, resolution: batchVideoResolution || undefined, forceRegenerate: includeCompleted,
+            });
+            episodeRequest.current = null;
+            message.success(t("studioLayout.episodeQueued", { count: result.requested }));
+            void studioClient.invalidateQueries({ queryKey: studioEpisodeKey(studioScope, ep.id, "episode-run") });
+            void onChanged?.();
+        } catch (error) {
+            if (error instanceof BackendApiError && error.status === 400) episodeRequest.current = null;
+            message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+            req.busy = false;
+            setBatchGenerating(false);
+        }
+    };
     const batchScope = JSON.stringify([batchIntent, production?.revision,
         toGenerate.map(card => [card.id, segmentVideoModels[card.id]]), config.videoModel]);
     const batchScopeRef = useRef(batchScope);
@@ -4040,6 +4099,13 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     <ChevronRight aria-hidden className="size-3 rotate-90" />
                                 </button>
                             </Dropdown>
+                            {dramaId && cards.length > 0 && selected.size === cards.length && (
+                                <button type="button" disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || !!batchSkipped}
+                                    className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-border px-2 text-[11px] hover:bg-muted disabled:opacity-50"
+                                    onClick={() => void enqueueEpisode()}>
+                                    <Film className="size-3" />{t(includeCompleted ? "studioLayout.episodeRegenerate" : "studioLayout.episodeGenerate")}
+                                </button>
+                            )}
                             <Tooltip title={batchSkipped ? `${batchSkipped} 段提示词未就绪或正在生成，会跳过` : undefined}>
                                 <button type="button" onClick={confirmBatchGeneration} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
                                     title={paused ? "已暂停：提交前会先恢复制作" : undefined}
@@ -4118,6 +4184,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），
                 所以滚动容器放在外层，网格与提示同属滚动内容，不再是固定底栏。 */}
             <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-1 pt-3" data-studio-board-list>
+                {episodeRunProgress.data ? <EpisodeRunBanner progress={episodeRunProgress.data} /> : null}
                 {prerunReport && prerunBannerView ? (
                     <div className="mb-3 rounded-lg border border-border bg-card px-3 py-2" data-studio-prerun-report>
                         <div className="flex items-center gap-2">
@@ -6125,7 +6192,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>
                         ) : null}
-                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段</div>
+                        {previewFinal && previewDuration > 0 && <div className="mt-2 text-muted-foreground">{t("studioLayout.cutDuration", { seconds: Math.round(previewDuration) })}</div>}
+                        <div className="mt-2 text-muted-foreground">{t("studioLayout.plannedDuration", { seconds: Math.round(totalSec), count: segments.length })}</div>
                         {segments.length > 0 && <div className="mt-1 text-muted-foreground" data-studio-final-readiness>{[
                             t("studioLayout.finalReadyCount", { ready: readiness.ready, total: segments.length }),
                             readiness.unverified > 0 && t("studioLayout.finalUnverifiedCount", { count: readiness.unverified }),

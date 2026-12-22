@@ -1,4 +1,6 @@
 import { statSync } from "node:fs";
+import { dramaVideoResolutionToH3, dramaVideoPixels } from "@basketikun/canvas-agent/drama/video-resolution";
+import type { EpisodeVideoRequest } from "../pipeline.js";
 import { isDeepStrictEqual } from "node:util";
 import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
@@ -11,7 +13,6 @@ import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import type { EpisodeProductionService } from "../production.js";
 import { isLegacyTaskObservationError } from "./execution.js";
 
-import { assertHostedInputs, hostedSelectionProject, type HostedIntent } from "./hosted-render-proof.js";
 
 export const RENDER_INPUT_VERSION = 1;
 
@@ -27,14 +28,32 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             throw new Error("RENDER_OWNER_MISMATCH: 分集或画布归属不一致");
         }
         const current = production.get(episodeId);
-        const hosted = store.jobPayload(job).hostedRender as HostedIntent | undefined;
-        const view = hostedSelectionProject(db, production, episodeId, db.getCanvasProject(episode.canvas_id), current.draft.director?.sourceHash, hosted);
-        const selection = resolveCurrentFinalSelection(episodeId, current, view, planner);
+        const selection = resolveCurrentFinalSelection(episodeId, current, db.getCanvasProject(episode.canvas_id), planner);
         if (selection.reason || !selection.clips.length) {
             throw new Error(`RENDER_SEGMENTS_NOT_READY: 正式分段缺少可核验的当前视频（${selection.reason || "no-videos"}），暂不合成`);
         }
-        if (hosted) assertHostedInputs(db, production, episodeId, episode.canvas_id, hosted, selection.clips);
-        return { version: RENDER_INPUT_VERSION, canvasId: episode.canvas_id, revision: current.revision,
+        const payload = store.jobPayload(job);
+        const plan = payload.episodeRun as EpisodeVideoRequest & { canvasId: string; sourceHash?: string } | undefined;
+        let verification;
+        if (plan) {
+            if (episode.canvas_id !== plan.canvasId || (plan.sourceHash && plan.sourceHash !== current.draft.director?.sourceHash)
+                || !isDeepStrictEqual(payload.renderTargets, selection.clips.map(c => c.targetId))) throw new Error("整集生成后分镜或画布已变化，请核对本集");
+            const nativeFrames = selection.clips.map(clip => {
+                const file = db.getMediaFile(clip.storageKey);
+                if (!file?.width || !file.height) throw new Error("缺少原片尺寸，无法核实交付规格");
+                return { width: file.width, height: file.height };
+            });
+            const horizontal = nativeFrames[0].width >= nativeFrames[0].height;
+            const tier = plan.resolution && dramaVideoResolutionToH3(plan.resolution, horizontal ? "16:9" : "9:16");
+            if (tier) {
+                const expected = dramaVideoPixels(tier.aspectRatio, tier.megapixels);
+                if (!expected || nativeFrames.some(f => f.width !== expected.width || f.height !== expected.height))
+                    throw new Error("段视频与指定分辨率不一致，未合成");
+                const short = tier.shortSide, long = Math.round(short * 8 / 9) * 2;
+                verification = { nativeFrames, frame: horizontal ? { width: long, height: short } : { width: short, height: long } };
+            } else verification = { nativeFrames };
+        }
+        return { version: RENDER_INPUT_VERSION, canvasId: episode.canvas_id, revision: current.revision, ...(verification ? {verification} : {}),
             previousFinal: episode.final_resource || "", clips: selection.clips };
     }
 
@@ -55,8 +74,6 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             || !storageKey || (payload.renderRecoveryStorageKey && (payload.renderRecoveryTaskId !== taskId
                 || payload.renderRecoveryStorageKey !== storageKey))) throw new Error("合成任务与成片凭证不一致");
 
-        const hosted = payload.hostedRender as HostedIntent | undefined;
-        const measured = task.result?.technicalVerification as {sha256?: string; hasAudio?: boolean; width?: number; height?: number; durationMs?: number; sourceMedia?: unknown[]} | undefined;
         const operationId = "pipeline-render-" + taskId;
         const prior = current.draft.director?.workflow.finalResource as Record<string, unknown> | undefined;
         const committed = prior?.taskId === taskId && prior?.storageKey === storageKey
@@ -75,12 +92,6 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             if (!file?.isFile() || !archived?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== archived.bytes) {
                 throw new Error("成片未完整归档，无法写回");
             }
-            if (hosted && (!measured?.sha256 || measured.sha256 !== archived.sha256 || measured.hasAudio !== true
-                || measured.width !== archived.width || measured.height !== archived.height || measured.durationMs !== archived.durationMs
-                || !Array.isArray(measured.sourceMedia) || measured.sourceMedia.length !== hosted.clips.length
-                || (hosted.format && (measured.width !== hosted.format.width || measured.height !== hosted.format.height)))) {
-                throw new Error("整集输出缺少归档校验和或实测音画规格");
-            }
         };
         // Old receipts can finish bookkeeping for an already committed final.
         // Never retrofit a snapshot for a task that has not been adopted.
@@ -98,8 +109,7 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         // switching between takes that share the same archived bytes.
         const verify = (snapshot: ReturnType<EpisodeProductionService["get"]>) => {
             const canvasId = verifyOwner(input.previousFinal);
-            const view = hostedSelectionProject(db, production, episodeId, db.getCanvasProject(canvasId), snapshot.draft.director?.sourceHash, hosted);
-            const selection = resolveCurrentFinalSelection(episodeId, snapshot, view, planner);
+            const selection = resolveCurrentFinalSelection(episodeId, snapshot, db.getCanvasProject(canvasId), planner);
             const liveTask = db.getTask(taskId);
             if (liveTask?.kind !== "video-concat" || liveTask.status !== "succeeded" || liveTask.params.layout !== "sequence"
                 || (liveTask.result?.media as Record<string, unknown> | undefined)?.storageKey !== storageKey) {
@@ -113,7 +123,6 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
                 throw new Error("分段顺序、时长或所选视频版本已变更，保留当前结果");
             }
             verifyArchive();
-            if (hosted) assertHostedInputs(db, production, episodeId, canvasId, hosted, selection.clips);
             return selection.clips.length;
         };
         const videos = verify(current);
@@ -121,11 +130,11 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
         const selected = input.clips as SelectedRenderClip[];
         const manifest = finalClipManifest(selected);
-        const clipManifest = hosted ? { ...manifest, clips: manifest.clips.map((clip,i) => ({
-            ...clip, sourceTaskId: selected[i].sourceTaskId, runTaskId: hosted.clips[i].sourceTaskId,
-        })) } : manifest;
-        const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt, clipManifest,
-            ...(hosted ? { runId: hosted.runId, technicalVerification: measured, durationSec: measured!.durationMs! / 1000 } : {}) };
+        const proof = task.result?.technicalVerification as {durationMs?: number; sha256?: string; hasAudio?: boolean} | undefined;
+        if (payload.episodeRun && (!proof?.durationMs || !proof.hasAudio || !proof.sha256 || proof.sha256 !== db.getMediaFile(storageKey)?.sha256
+            || !isDeepStrictEqual(input.verification, task.params.verification))) throw new Error("合成文件与交付校验记录不符");
+        const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt, clipManifest: manifest,
+            ...(proof?.durationMs ? {durationSec: proof.durationMs / 1000, technicalVerification: proof} : {}) };
         await production.edit(episodeId, {
             operationId, expectedRevision: current.revision,
             ops: [{ type: "set_director_workflow", patch: { finalResource } }],

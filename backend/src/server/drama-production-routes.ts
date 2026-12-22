@@ -1,4 +1,3 @@
-import { parseHostedCursor, streamHostedRunEvents } from "./hosted-run-events.js";
 import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
 import { bindingDiagnosisPage } from "../drama/binding-diagnosis-page.js";
@@ -8,7 +7,7 @@ import { ZodError } from "zod";
 import { EpisodeProductionService, ProductionConflictError, type ProductionRecord } from "../drama/production.js";
 import { importWorkAssets } from "../drama/import-work-assets.js";
 import { JianyingRevisionConflictError, JianyingZipWriter, writeJianyingExport, type SubtitleCalibration } from "../drama/jianying-export.js";
-import { hostedRunSummary, resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
+import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionRunner } from "../drama/production-runner.js";
 import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
 import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionContractQuerySchema, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
@@ -63,11 +62,9 @@ export function includeClipRefreshesByDefault(view: unknown, requested: unknown)
 
 function batchReceipt(batch: ReturnType<EpisodeProductionService["getBatch"]>) {
     if (!batch) return batch;
-    const {hosted:_privateHosted,...settings}=batch.settings??{};
-    const view = batch.hosted ? {...batch,settings,hosted:hostedRunSummary(batch.hosted),eventStream:`/drama/episodes/${encodeURIComponent(batch.episodeId)}/production/batches/${encodeURIComponent(batch.runId)}/events`} : batch;
-    if (!batch.executionSnapshot) return view;
+    if (!batch.executionSnapshot) return batch;
     const snapshot = batch.executionSnapshot;
-    return { ...view, executionSnapshot: { schemaVersion: snapshot.schemaVersion, inputBasis: snapshot.inputBasis, canvasId: snapshot.canvasId,
+    return { ...batch, executionSnapshot: { schemaVersion: snapshot.schemaVersion, inputBasis: snapshot.inputBasis, canvasId: snapshot.canvasId,
         canvasRevision: snapshot.canvasRevision, planHash: snapshot.planHash, targets: snapshot.targets.map(({ id, nodeId, segmentId, inputHash, dependencies }) => ({ id, nodeId, segmentId, inputHash, dependencies })), blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings } };
 }
 
@@ -1039,7 +1036,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     router.post<Record<string, string>>(`${base}/runs`, async (req, res) => {
         try {
-            if (req.body?.scope === "episode_clips" && !base.startsWith("/drama/episodes/")) return res.status(400).json({ok:false,code:"INVALID_INPUT",error:"整集托管必须使用分集入口"});
             const run = await service.startBatch(req.params.episodeId, req.body);
             res.json({ ok: true, run: batchReceipt(run) });
             if (run.status === "pending") void runner?.runBatch(req.params.episodeId, run.runId);
@@ -1051,38 +1047,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     router.get<Record<string, string>>(`${base}/batches/:runId`, (req, res) => {
         try {
             const batch=service.getBatch(req.params.episodeId,req.params.runId);
-            const noticePage=req.query.afterEvent!==undefined ? service.hostedRunNotices(req.params.episodeId,req.params.runId,parseHostedCursor(req.query.afterEvent)) : undefined;
-            res.json({ok:true,run:req.query.view === "inputs" ? batch : batchReceipt(batch),...(noticePage?{noticePage}:{})});
+            res.json({ok:true,run:req.query.view === "inputs" ? batch : batchReceipt(batch)});
         } catch (error) { handle(res,error); }
     });
-    if (base.startsWith("/drama/episodes/")) {
-        router.get<Record<string,string>>(`${base}/batches/:runId/events`,(req,res)=>{
-            try {
-                const {episodeId,runId}=req.params;
-                const after=parseHostedCursor(req.get("Last-Event-ID") || req.query.after);
-                const read=(cursor:number)=>service.hostedRunNotices(episodeId,runId,cursor);
-                if(req.get("accept")?.includes("text/event-stream")) {
-                    if(!events) return res.status(503).json({ok:false,error:"实时事件通道不可用；可按游标恢复"});
-                    return streamHostedRunEvents(req,res,events,episodeId,runId,read,after);
-                }
-                res.json({ok:true,...read(after)});
-            } catch(error){ handle(res,error); }
-        });
-        router.post<Record<string,string>>(`${base}/batches/:runId/cancel`,(req,res)=>{
-            try { z.object({}).strict().parse(req.body??{});res.json({ok:true,run:batchReceipt(service.cancelBatch(req.params.episodeId,req.params.runId))}); }
-            catch(error){handle(res,error);}
-        });
-        for (const step of ["clip","render"] as const) router.post<Record<string,string>>(`${base}/batches/:runId/retry-${step}`,(req,res)=>{
-            try {
-                const operation=z.object({operationId:z.string().min(1)});
-                const run=step==="clip" ? (()=>{const p=operation.extend({targetId:z.string().min(1)}).strict().parse(req.body);
-                    return service.retryHostedClip(req.params.episodeId,req.params.runId,p.targetId,p.operationId);})() :
-                    service.retryHostedRender(req.params.episodeId,req.params.runId,operation.strict().parse(req.body).operationId);
-                res.json({ok:true,run:batchReceipt(run)});
-                if(run.status==="pending")void runner?.runBatch(req.params.episodeId,run.runId);
-            } catch(error){handle(res,error);}
-        });
-    }
     router.post<Record<string, string>>(`${base}/batches/:runId/retire`, (req, res) => {
         try {
             const input = z.object({ reason: z.string().trim().min(8) }).strict().parse(req.body);

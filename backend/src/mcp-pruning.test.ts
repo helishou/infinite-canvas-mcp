@@ -124,8 +124,7 @@ test("MCP exposes only current tools and retired names are unavailable", async t
         "canvas_set_active_project", "canvas_diagnose_project", "canvas_fix_diagnostics",
         "drama_create_project", "drama_delete_project", "production_initialize_from_current_demand",
     ]);
-    for (const name of ["production_cancel_run","production_retry_run_step"]) assert.ok(names.has(name),name);
-    assert.equal(expected.size, 162, "review the full first-party contract baseline when its size changes");
+    assert.equal(expected.size, 160, "review the full first-party contract baseline when its size changes");
     assert.deepEqual(names, expected);
     for (const name of ["production_list_scenes", "production_get_scene_production", "production_get_scene_version", "production_edit_scene_production", "production_start_scene_work"]) {
         assert.ok(!names.has(name), `retired scene tool leaked into the catalog: ${name}`);

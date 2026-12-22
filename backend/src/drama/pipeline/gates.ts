@@ -151,7 +151,7 @@ export class QueueIndex {
         const state = this.progress(episodeOf(job, this.payload(job)));
         // An episode-level fanout receipt says nothing about this Clip. Its
         // current formal inputs below are the prerequisite for an identified run.
-        if (job.stage === "segment_video") return;
+        if (job.stage === "segment_video" || (job.stage === "render" && this.payload(job).episodeRun)) return;
         return (STAGE_REQUIRES[job.stage] || []).find(name => !state?.stages.has(name));
     }
 
@@ -174,6 +174,15 @@ export class QueueIndex {
         if (job.stage === "segment_video") return this.videoBlock(job);
         if (job.stage === "render") {
             const state = this.progress(episodeOf(job, this.payload(job)));
+            const { renderTargets, episodeRun } = this.payload(job);
+            if (episodeRun && Array.isArray(renderTargets)) {
+                const pending = renderTargets.filter(id => {
+                    const video = state?.videoJobsById.get(id);
+                    return !video || video.status !== "succeeded"
+                        || (this.payload(video).episodeRun as { operationId?: string } | undefined)?.operationId !== (episodeRun as { operationId: string }).operationId;
+                });
+                return pending.length ? block("upstream", `等待本轮 ${pending.length} 段视频完成`) : undefined;
+            }
             if (state?.pendingVideos) return block("upstream", `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`);
         }
     }
@@ -288,6 +297,6 @@ export class QueueIndex {
             return "等待审阅";
         }
         const target = job.stage === "assets" ? "assets" : job.stage === "render" ? "all" : undefined;
-        if (target && mediaHeld(pipeline.media_mode, gates.released, target)) return "等待媒体放行";
+        if (target && !(job.stage === "render" && payload.episodeRun) && mediaHeld(pipeline.media_mode, gates.released, target)) return "等待媒体放行";
     }
 }

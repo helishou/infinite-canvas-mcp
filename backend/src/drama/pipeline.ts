@@ -535,7 +535,13 @@ export type StudioSegmentQueueReader = {
         readVideoDependencies?: () => SegmentVideoDependencies; readPromptInputs?: () => PromptInputs };
 };
 
+export type EpisodeVideoRequest = {
+    operationId: string; model?: string; resolution?: DramaVideoResolutionTier; aspectRatio?: DramaVideoAspectRatio; forceRegenerate: boolean;
+};
+
 export type DramaPipelineOptions = {
+    events?: import("../events.js").BackendEventBus;
+    concat?: Pick<import("../engine-contract/video-concat.js").VideoConcatBackend, "run">;
     store: PipelineStore;
     token: string;
     baseUrl?: string;
@@ -896,12 +902,16 @@ export class DramaPipeline {
     private readonly restoringResults = new Map<string, JobRow>();
     private readonly segmentQueueReader?: StudioSegmentQueueReader;
     private readonly commitRender?: DramaPipelineOptions["commitRender"];
+    private readonly concat?: DramaPipelineOptions["concat"];
+    private readonly events?: DramaPipelineOptions["events"];
     private readonly startPinnedSegmentVideo?: DramaPipelineOptions["startPinnedSegmentVideo"];
 
     constructor(options: DramaPipelineOptions) {
         this.store = options.store;
         this.segmentQueueReader = options.segmentQueueReader;
         this.commitRender = options.commitRender;
+        this.concat = options.concat;
+        this.events = options.events;
         this.startPinnedSegmentVideo = options.startPinnedSegmentVideo;
         this.token = options.token;
         this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
@@ -1399,9 +1409,15 @@ export class DramaPipeline {
                     const recovered = this.store.recoverStaleRunning(pipeline.drama_id, STALE_JOB_TTL_MS);
                     if (recovered) this.store.log(pipeline.drama_id, `回收 ${recovered} 个超时僵尸作业重新排队`, "warn");
                     this.startupRecovered.add(pipeline.drama_id);
-                    await this.plan(pipeline.drama_id, pipeline);
+                    const scoped = this.store.scopedRenders(pipeline.drama_id);
+                    const pending = scoped.filter(j => j.status === "queued" || j.status === "running");
+                    if (scoped.length && !pending.length) {
+                        this.store.finishEpisodeScope(pipeline.drama_id);
+                        continue;
+                    }
+                    if (!pending.length) await this.plan(pipeline.drama_id, pipeline);
                     if (!renew()) continue;
-                    this.dispatch(pipeline);
+                    this.dispatch(pipeline, pending.length ? new Set(pending.map(j => (this.store.jobPayload(j).episodeRun as EpisodeVideoRequest).operationId)) : undefined);
                     this.store.touch(pipeline.drama_id);
                 } catch (error) {
                     this.store.log(pipeline.drama_id, `tick 失败：${errText(error)}`, "error");
@@ -1526,17 +1542,27 @@ export class DramaPipeline {
         }
     }
 
-    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[]): Promise<Record<string, unknown>> {
+    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest): Promise<Record<string, unknown>> {
+        const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate])).digest("hex");
+        const replay = delivery && this.store.episodeReceipt(delivery.operationId, hash);
+        if (replay) return replay;
+        const owner = delivery && this.store.episodeOwner(dramaId, episodeId);
+        if (delivery && !owner?.canvas_id) throw new Error("该集不属于本剧目或没有绑定画布");
         const wasPaused = this.store.get(dramaId)?.status === "paused" || this.isPaused(dramaId);
         // Capture duplicate intent before the first await, including asynchronous production reads.
         const knownJobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
         const production = (await this.getProduction(episodeId)).production as any;
         const source = (production?.draft?.director?.source || production?.source || {}) as Record<string, any>;
         const segments = Array.isArray(source.segments) ? source.segments : [];
-        const episodeNumber = Number((production?.draft?.director?.source as any)?.episodeNumber
+        const episodeNumber = Number(owner?.episode_number || (production?.draft?.director?.source as any)?.episodeNumber
             || this.store.listJobs(dramaId).find(job => job.episode_id === episodeId)
             && Number(this.store.jobPayload(this.store.listJobs(dramaId).find(job => job.episode_id === episodeId)!).episodeNumber || 0) || 0);
         if (!segments.length) throw new Error("GENERATE_SEGMENTS_NO_SEGMENTS: 本集还没有拆镜段");
+        if (delivery) {
+            if (production.archivedAt) throw new Error("已归档分集不能生成");
+            segmentIds = segments.map((s: { id: string }) => s.id);
+            if (segmentIds.some(id => !id) || new Set(segmentIds).size !== segments.length) throw new Error("制作段身份缺失或重复");
+        }
 
         // 影策 sample 闸门：样片未批准时非第1集不得生成；every 模式逐集需 approve。
         const approvals = new Set(this.store.approvalTargets(dramaId, "approve"));
@@ -1606,14 +1632,58 @@ export class DramaPipeline {
         // or changing any jobs. Generate explicitly resumes an existing pause
         // or completed run; a newer pause requested during preflight wins.
         const current = this.store.get(dramaId);
-        if (!current) throw new Error("NO_PIPELINE_TO_RESUME: 还没有开始制作，请先点「开始制作」");
-        if (!wasPaused && (current.status === "paused" || this.isPaused(dramaId))) {
+        if (!current && !delivery) throw new Error("NO_PIPELINE_TO_RESUME: 还没有开始制作，请先点「开始制作」");
+        if (!wasPaused && (current?.status === "paused" || this.isPaused(dramaId))) {
             throw new Error("GENERATE_SEGMENTS_PIPELINE_PAUSED: 预检期间流水线已暂停，请重新发起生成");
         }
         if (this.optionsOf(dramaId).acceptingWork === false) {
             throw new Error("GENERATE_SEGMENTS_PIPELINE_DRAINING: 当前正在排空，恢复派发后才能生成");
         }
         if (this.budgetHeld(dramaId)) throw new Error("GENERATE_SEGMENTS_BUDGET_EXCEEDED: 预算已耗尽");
+        if (delivery && owner) {
+            const targets = prepared.map(t => t.segmentId);
+            const result = this.store.admitEpisode(delivery.operationId, hash, () => {
+                if (this.store.episodeOwner(dramaId, episodeId)?.canvas_id !== owner.canvas_id)
+                    throw new Error("分集画布已变更");
+                const jobs = this.store.listJobs(dramaId).filter(row => row.episode_id === episodeId);
+                const videos = videoJobsByTarget(jobs.filter(j => j.kind === "segment_video"), j => this.store.jobPayload(j));
+                const renderId = `${dramaId}:${episodeId}:render`;
+                const render = this.store.job(renderId);
+                if (render && (render.status === "running" || this.store.jobPayload(render).renderSubmissionPending
+                    || (render.status === "queued" && (this.store.jobPayload(render).episodeRun || this.store.jobPayload(render).renderInput))))
+                    throw new Error("本集已有生成或合成任务，请在原队列中继续");
+                const plan = { ...delivery, canvasId: owner.canvas_id, sourceHash: production.draft?.director?.sourceHash };
+                for (const target of prepared) {
+                    const prior = videos.get(target.segmentId);
+                    if (prior && (prior.status === "running" || (prior.status !== "succeeded" && (this.store.jobPayload(prior).videoSubmission || prior.task_id && prior.status === "queued"))))
+                        throw new Error(`第 ${target.index + 1} 段已有在途任务或待核对回执，请在原队列中继续`);
+                    this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, videos, delivery.forceRegenerate);
+                    const id = prior?.id ?? `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(target.segmentId)}`;
+                    if (this.store.job(id)?.status !== "queued") throw new Error("存在尚未恢复的段任务");
+                    this.store.setJobRecovery(id, { episodeRun: plan, manualForceRegenerate: delivery.forceRegenerate,
+                        canvasSegmentId: target.canvasSegmentId, segmentIndex: target.index, episodeNumber,
+                        expectedWorkflowRevisions: undefined, recoveryTaskId: undefined, retryAfter: undefined });
+                }
+                const live = this.store.get(dramaId);
+                if (live?.revision !== current?.revision) throw new Error("制作状态已变化，请重新提交");
+                const scope = this.store.scopedRenders(dramaId)[0];
+                const previous = scope && this.store.jobPayload(scope);
+                const episodeOnly = !!previous || live?.status !== "running";
+                const payload = { episodeId, episodeNumber, episodeRun: plan, renderTargets: targets,
+                    episodeOnly, previousStatus: previous?.previousStatus ?? live?.status, previousPause: previous?.previousPause ?? live?.pause_reason };
+                if (render) {
+                    this.store.resetJobsForEpisodeStages(dramaId, episodeId, ["render"]);
+                    this.store.setJobRecovery(renderId, payload);
+                } else if (!this.store.enqueue({ id: renderId, dramaId, episodeId, kind: "render", stage: "render",
+                    dedupeKey: renderId, label: `第${episodeNumber}集 · 合成成片`, payload })) throw new Error("合成作业登记失败");
+                if (!live) this.store.upsert({ dramaId, status: "running" });
+                else if (live.status !== "running") this.store.setStatus(dramaId, "running", null);
+                return { operationId: delivery.operationId, episodeId, requested: targets.length, renderJobId: renderId };
+            });
+            if (!result.replayed) this.paused.delete(dramaId);
+            this.wake(dramaId);
+            return result;
+        }
         this.requestDramaWork(dramaId);
 
         let created = 0, reused = 0, manualSkippedRunning = 0;
@@ -1704,7 +1774,7 @@ export class DramaPipeline {
     }
 
     /** A scheduling pass reads jobs once; only a successful SQLite claim authorizes execution. */
-    private dispatch(pipeline: PipelineRow): void {
+    private dispatch(pipeline: PipelineRow, episodeScope?: Set<string>): void {
         const dramaId = pipeline.drama_id;
         if (this.optionsOf(dramaId).acceptingWork === false || this.isPaused(dramaId) || this.store.get(dramaId)?.status !== "running") return;
         const approvals = new Set(this.store.approvalTargets(dramaId, "approve"));
@@ -1718,7 +1788,8 @@ export class DramaPipeline {
         let claims = 0;
         for (const next of queue.jobs) {
             if (claims >= MAX_JOBS_PER_TICK || this.effectiveActive() >= this.globalLimit || this.budgetHeld(dramaId)) break;
-            if (next.stage === "hosted_render" || next.status !== "queued" || queue.payload(next).directWrite) continue;
+            if (next.status !== "queued" || queue.payload(next).directWrite) continue;
+            if (episodeScope && !episodeScope.has((queue.payload(next).episodeRun as EpisodeVideoRequest | undefined)?.operationId ?? "")) continue;
             const pool = POOL_OF_KIND[next.kind as JobKind];
             if (!pool || this.poolRunning[pool] >= this.poolLimitOf(dramaId, pool)) continue;
             const episodeId = episodeOf(next, queue.payload(next));
@@ -1755,6 +1826,19 @@ export class DramaPipeline {
     }
 
     /** 令牌、池计数和预留均属于本次领取；提前取消、熔断和正常完成共用一个收尾出口。 */
+    private notifyEpisodeJob(job: JobRow) {
+        if (!this.events || !job.episode_id) return;
+        const payload = this.store.jobPayload(job);
+        const plan = payload.episodeRun as EpisodeVideoRequest | undefined;
+        if (!plan) return;
+        const row = this.store.job(job.id);
+        if (!row || (row.status !== "failed" && !(row.kind === "render" && row.status === "succeeded"))) return;
+        this.events.publish({ type: row.status === "failed" ? "production.run.blocked" : "production.run.completed",
+            entityId: job.episode_id, operationId: plan.operationId,
+            payload: { dramaId: row.drama_id, episodeId: job.episode_id, jobId: row.id, segmentId: payload.segmentId,
+                taskId: row.task_id, status: row.status } });
+    }
+
     private launchJob(pipeline: PipelineRow, job: JobRow, hold?: BudgetHold): void {
         const pool = POOL_OF_KIND[job.kind as JobKind] || "text";
         this.poolRunning[pool]++;
@@ -1769,6 +1853,7 @@ export class DramaPipeline {
                 if (retryAt === undefined) this.retryAt.delete(job.id);
                 else this.retryAt.set(job.id, retryAt);
                 this.wake(pipeline.drama_id);
+                this.notifyEpisodeJob(job);
             },
         }).finally(() => {
             hold?.release();
@@ -1843,6 +1928,7 @@ export class DramaPipeline {
             afterCommit: (job, retryAt) => {
                 if (retryAt !== undefined) this.retryAt.set(job.id, retryAt);
                 this.wake(job.drama_id);
+                this.notifyEpisodeJob(job);
             },
         };
     }
@@ -3809,20 +3895,27 @@ export class DramaPipeline {
             // 出片前预检：提示词为空 / 有无法解析的参考绑定时退回 queued 等上游，不空跑一次付费生成。
             const issue = currentIssue ?? segmentVideoPreflight(canvasSegment);
             if (issue) throw Object.assign(new Error(`${issue.code}: ${issue.message}`), { code: issue.code });
-            const videoOpts = this.optionsOf(dramaId);
+            const plan = payload.episodeRun as EpisodeVideoRequest & { canvasId: string; sourceHash?: string } | undefined;
+            if (plan && (plan.canvasId !== canvas.id || payload.canvasSegmentId !== canvasSegment.id
+                || (plan.sourceHash && (await this.getProduction(episodeId)).production?.draft?.director?.sourceHash !== plan.sourceHash)))
+                throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 整集入队后制作输入已变化，未提交");
+            const videoOpts = plan ? { videoModel: plan.model, referenceLimit: undefined } : this.optionsOf(dramaId);
             const params: Record<string, unknown> = {};
             const model = String(videoOpts.videoModel || "").trim();
             // 模型走 Clip 保存值（与画布同一数据源），不再作为请求覆盖参数下发。
             if (model) {
                 const applied = await this.applyVideoModelToSegments(String(canvas.id),
                     [{ nodeId: String(h3Node.id), segmentIds: [canvasSegmentId] }],
-                    model, videoOpts.referenceLimit, { onlyWhenEmpty: true });
+                    model, videoOpts.referenceLimit, { onlyWhenEmpty: !plan });
                 // 段上已有手选模型（如「爱屋导演台·转标准H3流」）时 applied=0：h3-run 会读该段自己的模型。
                 if (!applied) this.store.log(dramaId, `段 ${canvasSegmentId} 已有手选视频模型，保留段级选择（剧目默认 ${model}）`);
             } else if (videoOpts.referenceLimit !== undefined) {
                 params.referenceLimit = videoOpts.referenceLimit;
             }
-            Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
+            if (plan?.resolution) {
+                const aspect = String(plan.aspectRatio || (await this.getProduction(episodeId)).production?.draft?.settings?.videoAspectRatio || "").trim();
+                Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, { videoResolution: plan.resolution, videoAspectRatio: aspect as DramaVideoAspectRatio }));
+            } else if (!plan) Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
             // Native Motion Context must keep its existing grouped execution: a
             // standalone downstream task cannot assume a compatible latent receipt.
             const clips = h3Node.metadata.segments as Array<Record<string, any>>;
@@ -3989,7 +4082,7 @@ export class DramaPipeline {
         if (storageKey) await this.recordTakeVersion(episodeId, segmentId, "video", storageKey, taskId, durationMs, taskId);
         if (!this.store.isCurrentJob(bound)) throw new StaleClaimError();
         if (dramaId) this.chargeGeneration(dramaId, "video", task);
-        return { segmentId, nodeId: command.nodeId, taskId, status: task?.status, durationMs };
+        return { segmentId, nodeId: command.nodeId, taskId, status: task?.status, durationMs, storageKey };
     }
 
     /** Each member is attributed by its own terminal event, never by media array position. */
@@ -4147,22 +4240,26 @@ export class DramaPipeline {
             if (renderRules) this.store.log(job.drama_id, `剪辑与合成长期规则：${renderRules}`, "info");
             await this.assertNotPaused(job.drama_id);
             const renderInput = this.commitRender.readInputs(job);
-            // POST 不支持幂等键。先保存确切的片段/版本和提交哨兵，结果未知时不重提。
+            // 本地合成先冻结幂等键，进程退出后可按原键接回任务。旧 HTTP 入口仍用提交哨兵。
+            const renderKey = renderInput.verification ? String(payload.renderKey || randomUUID()) : undefined;
+            if (renderKey && !this.concat) throw new Error("未接入合成执行器");
             if (!this.store.commitCurrentJob(job, () => {
-                this.store.setJobRecovery(job.id, { renderSubmissionPending: true, renderInput, recoveryTaskId: undefined });
+                this.store.setJobRecovery(job.id, { renderSubmissionPending: renderKey ? undefined : true, renderKey, renderInput, recoveryTaskId: undefined });
                 return true;
             })) throw new StaleClaimError();
             const submitting = this.store.job(job.id)!;
             try {
-                const started = await this.request("POST", "/agent/video-concat/tasks", {
-                    videos: renderInput.clips.map(clip => clip.storageKey),
-                    durations: renderInput.clips.map(clip => clip.duration),
-                    layout: "sequence",
-                    longEdge: "auto",
-                });
-                taskId = String(started?.task?.id || started?.taskId || "");
+                const videos = renderInput.clips.map(clip => clip.storageKey);
+                const durations = renderInput.clips.map(clip => clip.duration);
+                if (renderInput.verification && renderKey && this.concat) {
+                    taskId = (await this.concat.run(videos, "", "auto", renderKey, undefined, "sequence", durations, renderInput.verification)).id;
+                } else {
+                    const started = await this.request("POST", "/agent/video-concat/tasks", { videos, durations, layout: "sequence", longEdge: "auto" });
+                    taskId = String(started?.task?.id || started?.taskId || "");
+                }
             } catch (error) {
                 if (!this.store.isCurrentJob(submitting)) throw new StaleClaimError();
+                if (renderKey) throw error;
                 if (/^HTTP (400|401|403|404|422)\b/.test(errText(error))) {
                     this.store.setJobRecovery(job.id, { renderSubmissionPending: undefined, renderInput: undefined });
                     throw error;
@@ -4174,6 +4271,7 @@ export class DramaPipeline {
                 this.store.markRunning(job.id, taskId);
                 this.store.setJobRecovery(job.id, {
                     renderSubmissionPending: undefined,
+                    renderKey: undefined,
                     renderInput: { ...renderInput, taskId },
                 });
                 return true;
@@ -4824,6 +4922,22 @@ export class DramaPipeline {
         this.store.log(dramaId, `人工取消排队作业 ${job.stage}/${job.kind} (${job.id})`, "warn", job.episode_id, job.id);
         this.wake(dramaId);
         return { ok: true, jobId: job.id, canceled, message: canceled ? "已取消排队作业" : "作业已不在排队状态" };
+    }
+
+    episodeProgress(dramaId: string, episodeId: string) {
+        const render = this.store.job(`${dramaId}:${episodeId}:render`);
+        if (!render || render.drama_id !== dramaId || render.episode_id !== episodeId || !this.store.episodeOwner(dramaId, episodeId)) return null;
+        const {episodeRun, renderTargets} = this.store.jobPayload(render);
+        if (!episodeRun || !Array.isArray(renderTargets)) return null;
+        const {operationId} = episodeRun as EpisodeVideoRequest;
+        const jobs = this.store.listEpisodeSegmentJobs(dramaId, episodeId).filter(j =>
+            j.kind === "segment_video" && (this.store.jobPayload(j).episodeRun as EpisodeVideoRequest | undefined)?.operationId === operationId);
+        const counts: Record<string, number> = {};
+        for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1;
+        const failed = [...jobs, render].find(j => j.status === "failed");
+        return { operationId, episodeId, total: renderTargets.length, counts, render: render.status,
+            taskId: render.task_id, ...(failed ? { firstFailure: { jobId: failed.id, segmentId: this.store.jobPayload(failed).segmentId,
+                retryVersion: retryVersion(failed), message: failed.error?.slice(0, 240) } } : {}) };
     }
 
     status(dramaId: string, options: { activeEpisodeIds?: ReadonlySet<string>; excludeMissingEpisodes?: boolean; excludeEpisodeIds?: ReadonlySet<string> } = {}): Record<string, unknown> {
