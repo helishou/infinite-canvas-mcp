@@ -3419,7 +3419,7 @@ export class BackendDatabase {
             AND ((status='failed' AND kind='canvas-h3-run' AND json_type(result_json, '$.submissionReviewChildTaskId')='text')
               OR (kind='canvas-video' AND (json_extract(result_json, '$.engineSubmissionPending')=1
                   OR error LIKE '%ENGINE_VIDEO_STATUS_UNVERIFIED%'
-                  OR (status='cancelled' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.type IN ('engine_video_request','engine_submitted')))))) ORDER BY id LIMIT ?`).all(afterId, limit) as Array<{ id: string }>).map(row => row.id);
+                  OR (status='cancelled' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.type IN ('engine_video_request','engine_submitted','submission_unknown')))))) ORDER BY id LIMIT ?`).all(afterId, limit) as Array<{ id: string }>).map(row => row.id);
     }
 
     /** 启动恢复只读取最新候选；已结束任务仅限仍被 H3 画布绑定或日志未收口。 */
