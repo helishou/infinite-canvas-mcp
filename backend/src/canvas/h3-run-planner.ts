@@ -1,7 +1,7 @@
 import { REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue } from "@basketikun/canvas-agent/generation-contract";
 import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
-import { h3PreviousClip, h3SourceMediaProblem, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
+import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import type { CanvasProject, RuntimeTask } from "../db.js";
@@ -145,12 +145,17 @@ export class H3RunPlanner {
                 const sourceKey = storyboardTargetKey(dependency.nodeId, previous.id);
                 if (planKeys.has(sourceKey)) predecessor.set(storyboardTargetKey(plan.nodeId, plan.segmentId), sourceKey);
                 else if (!this.clips.canWaitForTail(normalized.projectId, dependency.nodeId, previous)) {
-                    const problem = h3SourceMediaProblem(previous, key => this.clips.hasSelectedArchive({ resultStorageKey: key }));
+                    const archiveExists = (key: string) => this.clips.hasSelectedArchive({ resultStorageKey: key });
+                    const problem = h3SourceMediaProblem(previous, archiveExists);
+                    const name = String(previous.title || previous.id || dependency.sourceTargetId || "未绑定");
                     if (problem) {
-                        const name = String(previous.title || previous.id || dependency.sourceTargetId || "未绑定");
                         diagnostics.push({ code: "H3_CONTINUITY_SOURCE_UNAVAILABLE", nodeId: plan.nodeId, segmentId: plan.segmentId,
                             message: `本段依赖上一段「${name}」：${problem}。请先核对该段，再复查本段。`,
                             ...(previous.id ? { rootCause: { code: "H3_CONTINUITY_SOURCE_UNAVAILABLE", nodeId: dependency.nodeId, segmentId: previous.id, message: problem } } : {}) });
+                    } else {
+                        const warning = h3SourceMediaWarning(previous, archiveExists);
+                        if (warning) warnings.push({ code: "H3_CONTINUITY_SOURCE_OUTDATED", nodeId: plan.nodeId, segmentId: plan.segmentId,
+                            message: `本段依赖上一段「${name}」：${warning}` });
                     }
                 }
             }
@@ -184,7 +189,7 @@ export class H3RunPlanner {
                 promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), subjectMap: projection?.subjectMap ?? [], referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, label: ref.label, usage: ref.usage, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
                 ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
-                    result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }
+                    result: previous.resultStorageKey || previous.result, sourceInputOutdated: previous.inputOutdated === true, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }
                 : undefined;
             return { segment, clip, continuation, submissionRefs };
         });

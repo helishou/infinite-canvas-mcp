@@ -168,9 +168,15 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
     for (const [index, segment] of input.segments.entries()) {
         let level: "ok" | "warning" | "error" = "ok";
         const issues: string[] = [];
-        const fail = (message: string) => { issues.push(truncateRunes(message, 160)); level = "error"; };
-        const warn = (message: string) => {
+        const seen = new Set<string>();
+        const recordIssue = (message: string) => {
+            if (seen.has(message)) return;
+            seen.add(message);
             issues.push(truncateRunes(message, 160));
+        };
+        const fail = (message: string) => { recordIssue(message); level = "error"; };
+        const warn = (message: string) => {
+            recordIssue(message);
             if (level === "ok") level = "warning";
         };
 

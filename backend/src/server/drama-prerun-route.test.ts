@@ -215,7 +215,25 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     await assertStaleBatch();
     assert.equal((db.getCanvasProject("canvas")!.nodes[0] as any).metadata.segments[0].referenceBindings[0].storageKey, "image:replacement");
 
-    // 只读证明：任务数 / 媒体数 / 制作稿行数完全不变；两次人为改稿不启动任务。
+    // Both legacy and exact execution preflight warn once for an available
+    // stale selected take, while missing archives remain a single hard error.
+    const setSelectedArchive = (key: string) => db.applyCanvasProjectOperations("canvas", undefined, [{
+        type: "update_h3_segment", ...preceding, patch: { status: "success", resultStorageKey: key, inputOutdated: true },
+    }], { runtimeWrite: true });
+    setSelectedArchive("video:done");
+    patchClip(following.nodeId, following.segmentId, { prompt: "独立动作。<Picture 1>" });
+    for (const options of [undefined, { skipCompleted: false }]) {
+        const result = await selected([following], true, options);
+        assert.equal(result.report.ok, true, JSON.stringify(result.report));
+        assert.equal(result.report.items[0].status, "warning");
+        assert.equal(result.report.items[0].issues.filter((m: string) => m.includes("选中成片已过期")).length, 1);
+        if (options) assert.match(result.report.planHash, /^[a-f0-9]{64}$/);
+    }
+    setSelectedArchive("video:missing");
+    const missing = await selected([following], true, { skipCompleted: false });
+    assert.equal(missing.report.ok, false);
+    assert.equal(missing.report.items[0].issues.filter((m: string) => m.includes("归档不存在")).length, 1);
+    // 只读证明：任务数 / 媒体数 / 制作稿行数完全不变；测试编辑不启动任务。
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM tasks").get(), before.tasks);
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM media_files").get(), before.media);
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM episode_productions").get(), before.drafts);

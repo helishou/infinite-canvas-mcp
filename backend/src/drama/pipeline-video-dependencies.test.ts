@@ -84,7 +84,7 @@ test("a manually selected but unverified formal history take cannot supply a pip
     Object.assign(take, { cacheFingerprint: "a".repeat(64) });
     assert.equal(read()?.previousReady, true);
     Object.assign(take, { inputOutdated: true });
-    assert.equal(read()?.previousReady, false);
+    assert.equal(read()?.previousReady, true, "a verified selected archive remains a media reference after editing");
 });
 
 test("valid predecessor media from a prior manual run satisfies continuation without a scheduler row", t => {
@@ -127,7 +127,7 @@ test("new exact manual take releases tail/video continuation without mutating th
     }
     const fresh = log(failedAt + 20);
     select(fresh.id, { inputOutdated: true });
-    assert.match(reason("dependent") || "", /等待第 1 段重试/);
+    assert.match(reason("dependent") || "", /等待调度提交/, "selected archived media remains usable after a source edit");
     select(fresh.id, { inputOutdated: false, tailFrameContinuation: false, videoContinuation: true });
     assert.match(reason("dependent") || "", /等待调度提交/);
     select(fresh.id, { tailFrameContinuation: true, videoContinuation: false });
