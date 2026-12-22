@@ -54,14 +54,16 @@ try {
 
     // The other node's running task is deliberately first in the old list response.
     await cards.nth(0).click();
-    await dialog.getByText("已完成的段保留", { exact: false }).waitFor();
-    await dialog.getByRole("button", { name: /停止生成|停止整批/ }).click();
+    await dialog.getByText("未开始的段不会再提交", { exact: false }).waitFor();
+    await dialog.getByText("已发送的引擎任务可能继续，但不会自动回写", { exact: false }).waitFor();
+    await dialog.getByRole("button", { name: "停止整批", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     assert.deepEqual(writes, ["/tasks/parent-A1/cancel"], "the first node's Clip must cancel only its proven batch");
 
     b = child("A2");
     await cards.nth(1).click();
-    await dialog.getByText("不影响其他段", { exact: false }).waitFor();
+    await dialog.getByText("画布立即停止", { exact: false }).waitFor();
+    await dialog.getByText("已发送的引擎任务可能继续，但不会自动回写", { exact: false }).waitFor();
     await dialog.getByRole("button", { name: "停止生成", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     assert.deepEqual(writes, ["/tasks/parent-A1/cancel", "/tasks/child-A2/cancel"]);
@@ -83,8 +85,12 @@ try {
 
     a = child("A1", "parent-A1"); pb = null;
     await cards.nth(0).click();
-    await dialog.getByText("已完成的段保留", { exact: false }).waitFor();
+    await dialog.getByText("未开始的段不会再提交", { exact: false }).waitFor();
+    await dialog.getByText("已发送的引擎任务可能继续，但不会自动回写", { exact: false }).waitFor();
+    // A completed child does not end a still-active batch. The race here is that
+    // the batch itself became terminal while the confirmation was open.
     a = { ...a, status: "succeeded" };
+    pa = { ...pa, status: "succeeded" };
     await dialog.getByRole("button", { name: "停止整批", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     assert.equal(writes.length, 2);
