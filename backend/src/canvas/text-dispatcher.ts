@@ -252,7 +252,7 @@ export class CanvasTextDispatcher {
         }
         const controller = new AbortController();
         this.controllers.set(task.id, controller);
-        void withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
+        return withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
             const failure = error instanceof Error ? error : new Error(String(error));
             const current = this.stores.tasks.get(task.id);
             if (current && current.status !== "cancelled" && current.status !== "failed") {

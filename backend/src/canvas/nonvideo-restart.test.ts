@@ -119,3 +119,21 @@ for (const type of ["image","audio"] as const) {
         assert.deepEqual(target,targetBefore); assert.equal(source.metadata.runtimeTaskId,undefined);
     });
 }
+
+test("startup selection racing an image callback cannot retire a locally owned live request",async t => {
+    const {stores,task,settle} = fixture(t,"image","queued");
+    let calls=0;
+    const image = new CanvasImageDispatcher({} as never,stores,{
+        supports:()=>true, run: (_input:unknown,_hooks:unknown,id:string) => {
+            calls++;
+            return stores.tasks.create(id,"image:gpt-image-2",{}, {parentTaskId:task.id});
+        },
+    } as never,{} as never);
+    const pending = image.resume(task);
+    await new Promise<void>(r=>setImmediate(r));
+    image.resume(stores.tasks.get(task.id)!);
+    assert.equal(stores.tasks.get(task.id)?.status,"running"); assert.equal(calls,1);
+    stores.tasks.update("image-child-"+task.id,{status:"succeeded",result:{images:[{url:"/m",mimeType:"image/png"}]}});
+    await pending;
+    assert.equal((await settle()).status,"succeeded");
+});

@@ -85,14 +85,14 @@ export class CanvasAudioDispatcher {
     }
 
     resume(task: RuntimeTask) {
-        if (task.kind !== "canvas-audio" || !["queued", "running"].includes(task.status)) return;
+        if (this.children.has(task.id) || task.kind !== "canvas-audio" || !["queued", "running"].includes(task.status)) return;
         const input = task.input as CanvasAudioGenerationInput;
         try {
             const project = this.target(input);
             const node = project && (project.nodes as Array<Record<string, any>>).find((item) => item.id === input.nodeId);
             if (project && node?.metadata?.runtimeTaskId !== task.id) throw new Error("音频任务已失去节点绑定，不恢复旧任务");
             const logId = this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0]?.id || null;
-            void withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
+            return withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
         } catch (error) { this.fail(task, input, error); }
     }
 

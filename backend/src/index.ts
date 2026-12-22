@@ -13,6 +13,7 @@ import { createLogger } from "./logger.js";
 import { createStores } from "./stores/index.js";
 import { registerComfyRoutes } from "./server/comfy-routes.js";
 import { BackendEventBus } from "./events.js";
+import { nonvideoStartupBacklog } from "./runtime/nonvideo-startup-backlog.js";
 import { createBackendRuntimeContext } from "./runtime/context.js";
 import { holdUnknownSubmission, submissionDecision, submissionDiagnostic } from "./engine-contract/submission-outcome.js";
 import { VideoConcatBackend } from "./engine-contract/video-concat.js";
@@ -817,6 +818,16 @@ async function startBackendHttpServer() {
   // 传空数组会让这些父任务被 SQL 排除；limit 太小会让僵尸任务永久漏检。
   const boundParents = [...boundH3ParentTaskIds(stores.projects.list())];
   const recoveryTasks = db.listStartupRecoveryTasks(boundParents, 100);
+  const nonvideoBacklog = nonvideoStartupBacklog(db, new Set(recoveryTasks.map(t => t.id)));
+  const resumeNonvideo = (task: (typeof recoveryTasks)[number]) => {
+    if (task.status !== "queued" && task.status !== "running") return;
+    switch (task.kind) {
+      case "canvas-image": return canvasImageDispatcher.resume(task);
+      case "canvas-text": return canvasTextDispatcher.resume(task);
+      case "canvas-audio": return canvasAudioDispatcher.resume(task);
+      case "direct-audio": return directAudio.resume(task.id);
+    }
+  };
   // 影策媒体恢复自动 requeue：进程重启后内存定时器丢失，扫描仍 failed 且有检查点的 task 重新挂调度。
   // 只重放回写，不新建任务、不重新生成、不扣费（checkpoint 内 attempts 防无限循环）。
   const recoveryScheduled = canvasH3Runner.reconcileRecovery();
@@ -855,16 +866,7 @@ async function startBackendHttpServer() {
         continue;
       }
     }
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-image"
-    )
-      canvasImageDispatcher.resume(task);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-text"
-    )
-      canvasTextDispatcher.resume(task);
+    void resumeNonvideo(task);
     if (
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-video"
@@ -874,11 +876,6 @@ async function startBackendHttpServer() {
       void canvasVideoDispatcher.restoreParked(task).catch((error) =>
         logger.warn("原视频请求启动核对失败", { taskId: task.id, error: error instanceof Error ? error.message : String(error) }),
       );
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-audio"
-    )
-      canvasAudioDispatcher.resume(task);
     if (task.kind === CANVAS_BROWSER_TASK_KIND && task.status === "running")
       canvasBrowserScriptDispatcher.resume(task);
     if (
@@ -886,11 +883,6 @@ async function startBackendHttpServer() {
       task.kind === "direct-video"
     )
       directVideo.resume(task.id);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "direct-audio"
-    )
-      directAudio.resume(task.id);
   }
   // ── 孤儿任务回收（防僵尸堆积）───────────────────────────────────
   // backend 重启（tsx --watch 源码热更、崩溃等）会杀掉内存中的执行循环，遗留
@@ -1004,6 +996,8 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
+  void nonvideoBacklog.run(resumeNonvideo, (taskId,error) =>
+    logger.warn("nonvideo-startup-recovery-failed", {taskId, ...describeError(error)}));
   const stopRuntimeMonitor = startRuntimeMonitor(withSlowDiagnostics(logger));
   // 运行期僵尸 H3 父任务巡检：子任务在启动收敛之后才超时失败时，父任务/画布段会
   // 永久停在 running/loading。定时收敛这类父任务，避免段卡「生成中」再也点不动。
@@ -1042,6 +1036,7 @@ async function startBackendHttpServer() {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
+    nonvideoBacklog.stop();
     stopH3OrphanSweep();
     tailFrameWorker.stop();
     releaseInstanceLock();

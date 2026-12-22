@@ -58,7 +58,7 @@ export class DirectAudioBackend {
             this.fail(id, new Error("音频请求已中断，未找到可取回的原响应；旧任务已结束，未自动重跑"));
             return;
         }
-        this.start(task);
+        return this.start(task);
     }
 
     retry(task: RuntimeTask) {
@@ -77,7 +77,7 @@ export class DirectAudioBackend {
     private start(task: RuntimeTask) {
         const controller = new AbortController();
         this.controllers.set(task.id, controller);
-        void this.execute(task, controller.signal).catch((error) => this.fail(task.id, error)).finally(() => this.controllers.delete(task.id));
+        return this.execute(task, controller.signal).catch((error) => this.fail(task.id, error)).finally(() => this.controllers.delete(task.id));
     }
 
     private async execute(task: RuntimeTask, signal: AbortSignal) {

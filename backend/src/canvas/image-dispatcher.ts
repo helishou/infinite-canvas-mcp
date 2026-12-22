@@ -72,6 +72,7 @@ function imageIntentFingerprint(input: CanvasImageGenerationInput) {
  * 前端按钮和 MCP 都只负责提交这个标准请求，模型差异留在这里处理。
  */
 export class CanvasImageDispatcher {
+  private readonly active = new Set<string>();
   private readonly inputs: ImageInputMedia;
   private readonly planner: CanvasImagePlanner;
   private readonly providers: ImageProviders;
@@ -252,7 +253,7 @@ export class CanvasImageDispatcher {
     )
       return;
     const current = this.stores.tasks.get(task.id);
-    if (current?.status !== task.status || current.kind !== task.kind) return;
+    if (this.active.has(task.id) || current?.status !== task.status || current.kind !== task.kind) return;
     const input = task.input as CanvasImageGenerationInput;
     const log = this.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
     let plan: CanvasImageExecutionPlan;
@@ -286,13 +287,12 @@ export class CanvasImageDispatcher {
           });
         }
         // Unbound/superseded nodes must not be rewritten; the original result remains in history.
-        void this.finish(task, result, hooks, log?.id || null, Date.parse(task.createdAt)).catch(err => {
+        return this.finish(task, result, hooks, log?.id || null, Date.parse(task.createdAt)).catch(err => {
           if (this.stores.tasks.get(task.id)?.status !== "running") return;
           const message = err instanceof Error ? err.message : String(err);
           const failed = this.stores.tasks.update(task.id, {status: "failed", error: message});
           if (input.projectId && input.nodeId) this.stores.projects.markCanvasImageTaskFailed(failed, {projectId:input.projectId, nodeId:input.nodeId}, message);
         });
-        return;
       }
       if (project && meta?.runtimeTaskId !== task.id) throw new Error("图片任务已失去节点绑定，不恢复旧任务");
       plan = this.planner.plan(input);
@@ -307,7 +307,7 @@ export class CanvasImageDispatcher {
       if (input.projectId && input.nodeId) this.stores.projects.markCanvasImageTaskFailed(task, { projectId: input.projectId, nodeId: input.nodeId }, message);
       return;
     }
-    this.enqueue(plan, task, log?.id || null, Date.parse(task.createdAt) || Date.now());
+    return this.enqueue(plan, task, log?.id || null, Date.parse(task.createdAt) || Date.now());
   }
 
   private enqueue(
@@ -323,7 +323,8 @@ export class CanvasImageDispatcher {
       (normalized.projectId && normalized.nodeId
         ? this.canvasHooks(normalized)
         : undefined);
-    void withChannelSlot(
+    this.active.add(task.id);
+    return withChannelSlot(
       this.stores, "image", channelIdOfModel(normalized.model),
       () => this.execute(plan, task, effectiveHooks, logId, startedAt),
       waitReasonHooks(this.stores, task.id, logId),
@@ -349,7 +350,7 @@ export class CanvasImageDispatcher {
         failure,
         this.stores.tasks.get(task.id) || task,
       );
-    });
+    }).finally(() => this.active.delete(task.id));
   }
 
   private async execute(
