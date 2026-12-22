@@ -412,6 +412,10 @@ export class CanvasH3Runner {
             child = intended;
             task = this.update(task.id, { result: { ...task.result, currentChildTaskId: child.id, currentChildKind: child.kind } });
         }
+        if (child && archivedVideoReceipt(child)) {
+            await this.adoptReconciledVideo(task, child);
+            return true;
+        }
         if (child?.status !== "succeeded" && child && this.isHeldVideoChild(child)) {
             this.parkForVideoReconciliation(task, child);
             return true;
@@ -945,6 +949,10 @@ export class CanvasH3Runner {
                 this.assertActive(task.id);
                 task = this.stores.tasks.get(task.id)!;
                 this.currentChildren.delete(task.id);
+                if (archivedVideoReceipt(child)) {
+                    await this.adoptReconciledVideo(task, child);
+                    return;
+                }
                 if (this.isHeldVideoChild(child)) {
                     this.parkForVideoReconciliation(task, child);
                     return;

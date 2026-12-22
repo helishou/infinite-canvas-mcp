@@ -116,6 +116,8 @@ function engineJobId(value: unknown): string | undefined {
     return id && id !== "." && id !== ".." ? id : undefined;
 }
 
+export const TELA_OBSERVATION_ARCHIVED = "tela_observation_archived";
+
 export class EngineRequestError extends Error {
     constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId), readonly code?: string) {
         super(message);
@@ -290,7 +292,7 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE | typeof TELA_OBSERVATION_ARCHIVED }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
@@ -324,11 +326,10 @@ export class CanvasEngineClient {
             // 老代码只认内部词 succeeded，会一直等到超时（节点永远停在 loading）。
             if (["succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
                 const normalized = status === "completed" ? "succeeded" : status === "canceled" ? "cancelled" : status;
-                const missingNode = status === "failed" && body.error && typeof body.error === "object"
-                    && "code" in body.error && body.error.code === MISSING_RUNNER_NODE;
-                if (missingNode && body.id !== taskId) throw new EngineRequestError("引擎未标明缺少节点的原视频任务", 502, taskId);
-                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error),
-                    ...(missingNode ? { errorCode: MISSING_RUNNER_NODE } : {}) };
+                const code = status === "failed" && body.error && typeof body.error === "object" && "code" in body.error ? body.error.code : undefined;
+                const errorCode = code === MISSING_RUNNER_NODE || code === TELA_OBSERVATION_ARCHIVED ? code : undefined;
+                if (errorCode && body.id !== taskId) throw new EngineRequestError("引擎错误回执未标明原视频任务", 502, taskId);
+                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error), ...(errorCode ? { errorCode } : {}) };
             }
             if (options.singleObservation) return { status, media: [] };
             await delay(pollMs, undefined, { signal });

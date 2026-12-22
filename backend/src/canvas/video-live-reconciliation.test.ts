@@ -20,7 +20,7 @@ async function until(check: () => boolean) {
     assert.fail("timed out waiting for expected receipt state");
 }
 
-for (const mode of ["late-success", "not-submitted", "unverifiable", "running", "foreign-job"] as const) {
+for (const mode of ["late-success", "not-submitted", "unverifiable", "running", "foreign-job", "gateway-archived", "parked-gateway-archived"] as const) {
     test(`live receipt sweep: ${mode} without restart or duplicate POST`, async t => {
         const data = mkdtempSync(join(tmpdir(), "h3-live-"));
         const db = new BackendDatabase(join(data, "tasks.sqlite")), stores = createStores(db);
@@ -34,11 +34,13 @@ for (const mode of ["late-success", "not-submitted", "unverifiable", "running", 
             if (req.method === "POST" && url === "/v1/videos/pinned") {
                 req.resume(); jobs++;
                 requestId = String(req.headers["x-canvas-video-request-id"]);
+                if (mode === "gateway-archived") { jobState = "gateway-archived"; return json({ id: "original", workflow_revision: revision }, 202); }
                 return json({ error: "lost response" }, 503);
             }
             if (url === "/v1/video-submissions/" + requestId) return json({ object: "canvas.video_submission.v1", request_id: requestId,
                 model: "custom/video.json", workflow_revision: revision, outcome,
                 ...(outcome === "accepted" ? { task_id: "original" } : {}) });
+            if (url === "/v1/videos/original" && jobState === "gateway-archived") return json({ id: "original", status: "failed", error: { code: "tela_observation_archived", message: "operator offline" } });
             if (url === "/v1/videos/original") return json({ id: jobState === "foreign" ? "different-job" : "original", status: jobState === "foreign" ? "completed" : jobState,
                 media: [{ url: base + "/media.mp4", mime_type: "video/mp4" }] });
             if (url === "/media.mp4") { res.writeHead(200, { "content-type": "video/mp4" }); return res.end(mp4); }
@@ -57,6 +59,16 @@ for (const mode of ["late-success", "not-submitted", "unverifiable", "running", 
         stores.settings.set("plugin:minimax-h3:defaults:v1", { selectedVideoModel: "test::custom/video.json", selectedVideoModelEnabled: true });
         db.createCanvasProject({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [{ id: "s", mode: "t2v", prompt: "bell in wind", duration: 4 }] } }], connections: [] });
         runner.start({ projectId: "p", nodeId: "n", segmentId: "s" }, "parent");
+        if (mode === "gateway-archived") {
+            await until(() => parent().result?.phase === VIDEO_RECEIPT_ARCHIVED_PHASE);
+            assert.equal(clip().runtimeTaskId, "");
+            assert.equal(child().result?.submissionReviewDisposition, "archived_unverified");
+            const events = stores.tasks.events(child().id);
+            assert.equal(events.some(e => e.type === "submission_not_submitted" || e.type === "engine_terminal_observed"), false);
+            assert.ok(events.some(e => e.type === "submission_review_archived" && e.payload.engineTaskId === "original" && e.payload.code === "tela_observation_archived"));
+            assert.equal(calls.filter(c => c.startsWith("POST ")).length, 1);
+            return;
+        }
         await until(() => parent().result?.phase === "awaiting_submission_reconciliation");
         const before = calls.length;
         if (mode === "foreign-job") { outcome = "accepted"; jobState = "foreign"; }
@@ -70,6 +82,15 @@ for (const mode of ["late-success", "not-submitted", "unverifiable", "running", 
             assert.equal(child().status, "running");
             assert.ok(!child().result?.submissionReviewAttempts);
             jobState = "completed";
+        }
+        if (mode === "parked-gateway-archived") {
+            outcome = "accepted"; jobState = "gateway-archived";
+            await until(() => parent().result?.phase === VIDEO_RECEIPT_ARCHIVED_PHASE);
+            assert.equal(clip().runtimeTaskId, "");
+            assert.ok(stores.tasks.events(child().id).some(e => e.type === "submission_review_archived" && e.payload.code === "tela_observation_archived"));
+            assert.equal(stores.tasks.events(child().id).some(e => e.type === "engine_terminal_observed"), false);
+            assert.equal(jobs, 1);
+            return;
         }
         if (mode === "not-submitted") outcome = "not_submitted";
         if (mode === "unverifiable" || mode === "foreign-job") {

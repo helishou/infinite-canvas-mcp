@@ -20,7 +20,7 @@ import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds,
 import { readSubmission, writeSubmission } from "../engine-contract/submission-outcome.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
-import { CanvasEngineClient, EngineRequestError, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
+import { CanvasEngineClient, EngineRequestError, TELA_OBSERVATION_ARCHIVED, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
@@ -32,11 +32,16 @@ class EngineVideoCancelled extends Error {
     constructor(readonly taskId: string) { super("执行引擎已取消原视频任务"); }
 }
 
+class GatewayObservationArchived extends Error {
+    constructor(readonly engineTaskId: string) { super("原引擎已停止核对 Tela 回执，上游是否完成仍未知"); }
+}
+
 type EngineVideoObservation = Awaited<ReturnType<CanvasEngineClient["waitVideo"]>>;
 
 async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, signal: AbortSignal, telaReceiptClient?: CanvasEngineClient, requireTaskId = false, terminal?: EngineVideoObservation) {
     try {
         const observed = terminal ?? await engine.waitVideo(taskId, { signal, requireTaskId });
+        if (observed.errorCode === TELA_OBSERVATION_ARCHIVED) throw new GatewayObservationArchived(taskId);
         if (observed.status === "cancelled") throw new EngineVideoCancelled(taskId);
         // The gateway's video compatibility route reports cancelled Tela jobs as failed.
         if (observed.status === "failed" && telaReceiptClient) {
@@ -323,15 +328,21 @@ export class CanvasVideoDispatcher {
                 this.stores.tasks.update(task.id, { result: review });
                 return null;
             }
-            const message = `${VIDEO_RECEIPT_ARCHIVED}: 自动核对 3 次仍无有效回执，已归档并释放本段；原请求是否执行未知，没有重新提交`;
-            const archived = this.stores.tasks.update(task.id, { status: stoppedOnly ? "cancelled" : "failed", error: message,
-                result: { ...review, engineSubmissionPending: undefined, submissionReviewDisposition: "archived_unverified" } });
-            this.stores.tasks.addEvent(task.id, "submission_review_archived", { attempts, outcome: "unknown", reason: error.message });
-            if (!stoppedOnly) this.projectFailure(archived, message);
-            return archived;
+            return this.archiveUnverified(live, "自动核对 3 次仍无有效回执", { attempts, reason: error.message });
         } finally {
             this.reconciling.delete(task.id);
         }
+    }
+
+    private archiveUnverified(task: RuntimeTask, reason: string, evidence: { attempts?: number; reason?: string; engineTaskId?: string; code?: string }) {
+        if (archivedVideoReceipt(task) && task.status !== "running") return task;
+        const message = `${VIDEO_RECEIPT_ARCHIVED}: ${reason}，已归档并释放本段；原请求结果未知，没有重新提交`;
+        const archived = this.stores.tasks.update(task.id, { status: task.status === "cancelled" ? "cancelled" : "failed", error: message,
+            result: { ...task.result, ...(evidence.attempts ? { submissionReviewAttempts: evidence.attempts } : {}),
+                engineSubmissionPending: undefined, submissionReviewDisposition: "archived_unverified" } });
+        this.stores.tasks.addEvent(task.id, "submission_review_archived", { ...evidence, outcome: "unknown" });
+        if (archived.status !== "cancelled") this.projectFailure(archived, message);
+        return archived;
     }
 
     private async recoverOriginal(task: RuntimeTask, useLegacyReclaim = false, requireTaskId = false, stoppedOnly = false): Promise<RuntimeTask> {
@@ -376,6 +387,9 @@ export class CanvasVideoDispatcher {
             }
         }
         const latest = this.stores.tasks.get(id)!;
+        if (terminal?.errorCode === TELA_OBSERVATION_ARCHIVED) {
+            return this.archiveUnverified(latest, new GatewayObservationArchived(engineTaskId).message, { engineTaskId, code: terminal.errorCode });
+        }
         if (stoppedOnly) {
             if (latest.status !== "cancelled") return latest;
             if (!terminal) return latest.result?.submissionReviewAttempts
@@ -994,6 +1008,10 @@ export class CanvasVideoDispatcher {
     private fail(task: RuntimeTask, input: CanvasVideoGenerationInput, error: unknown, logId?: string | null, startedAt?: number) {
         const current = this.stores.tasks.get(task.id);
         if (!current || current.status === "cancelled") return;
+        if (error instanceof GatewayObservationArchived) {
+            this.archiveUnverified(current, error.message, { engineTaskId: error.engineTaskId, code: TELA_OBSERVATION_ARCHIVED });
+            return;
+        }
         if (error instanceof EngineVideoCancelled) {
             if (["queued", "running"].includes(current.status)) {
                 this.stores.tasks.addEvent(task.id, "engine_cancel_confirmed", { engineTaskId: error.taskId });
