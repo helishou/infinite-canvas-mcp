@@ -9,6 +9,7 @@ import { ModelScriptEditor } from "./model-script-editor";
 import { ModelSelectModal } from "./model-select-modal";
 
 type ScriptTarget = { name: string; capability: ModelCapability; value: string };
+type EngineCatalogItem = { id?: string; title?: string; driver?: string };
 
 export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind = false }: { open: boolean; channel: ModelChannel | null; onSave: (channel: ModelChannel) => void; onClose: () => void; lockKind?: boolean }) {
     const { t } = useTranslation();
@@ -19,6 +20,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
     const [testingModels, setTestingModels] = useState<string[]>([]);
     const [importingFavorites, setImportingFavorites] = useState(false);
     const [extraText, setExtraText] = useState("");
+    const [engineCatalog, setEngineCatalog] = useState<EngineCatalogItem[]>([]);
     const apiFormatOptions: Array<{ label: string; value: ApiCallFormat }> = [
         { label: "OpenAI", value: "openai" },
         { label: "OpenAI Chat", value: "openai-chat" },
@@ -58,8 +60,25 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
         return () => { cancelled = true; };
     }, [open, channel]);
 
+    // 本地 OpenAI 引擎渠道：拉 /v1/models 拿到 Tela 预设清单，供每个视频模型直接选执行版本。
+    useEffect(() => {
+        if (!open || !channel || channel.apiFormat !== "openai" || (channel.kind !== "local" && channel.kind !== "comfyui")) {
+            setEngineCatalog([]);
+            return;
+        }
+        let cancelled = false;
+        const base = channel.baseUrl.replace(/\/v1\/?$/, "").replace(/\/+$/, "");
+        void fetch(`${base}/v1/models`, { headers: channel.apiKey ? { authorization: `Bearer ${channel.apiKey}` } : {} })
+            .then((res) => res.ok ? res.json() : { data: [] as EngineCatalogItem[] })
+            .then((json: { data?: EngineCatalogItem[] }) => { if (!cancelled) setEngineCatalog(json.data ?? []); })
+            .catch(() => { if (!cancelled) setEngineCatalog([]); });
+        return () => { cancelled = true; };
+    }, [open, channel]);
+
     if (!draft) return null;
 
+    const telaPresets = engineCatalog.filter((item) => item.driver === "tela" && item.id);
+    const isEngineChannel = draft.apiFormat === "openai" && (draft.kind === "local" || draft.kind === "comfyui");
     const patch = (value: Partial<ModelChannel>) => setDraft((current) => (current ? { ...current, ...value } : current));
     const setModels = (models: ChannelModel[]) => patch({ models });
 
@@ -110,6 +129,7 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
     };
 
     const setCapability = (name: string, capability: ModelCapability) => setModels(draft.models.map((model) => (model.name === name ? { ...model, capability } : model)));
+    const setEngineModel = (name: string, engineModel: string) => setModels(draft.models.map((model) => (model.name === name ? { ...model, engineModel: engineModel || undefined } : model)));
     const setMaxAudios = (name: string, value: number | null) => setModels(draft.models.map((model) => (model.name === name
         ? { ...model, ...(value === null || !Number.isSafeInteger(value) || value < 0 ? { maxAudios: undefined } : { maxAudios: value }) } : model)));
     const setSupportsImages = (name: string, value: "auto" | "yes" | "no") => setModels(draft.models.map((model) => (model.name === name ? { ...model, supportsImages: value === "auto" ? undefined : value === "yes" } : model)));
@@ -310,6 +330,21 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
                                         </Tooltip>
                                     )}
                                     <Segmented size="small" value={model.capability} options={isCodex ? capabilityOptions.filter(option => option.value === "text") : capabilityOptions} onChange={(value) => setCapability(model.name, value as ModelCapability)} />
+                                    {!isCodex && isEngineChannel && model.capability === "video" && telaPresets.length ? (
+                                        <Tooltip title="这个模型提交到引擎时走哪个版本：ComfyUI 工作流（由引擎场景路由决定）或 Tela 预设。">
+                                            <Select
+                                                aria-label={`${model.name} 执行版本`}
+                                                size="small"
+                                                style={{ width: 200 }}
+                                                value={model.engineModel || ""}
+                                                options={[
+                                                    { value: "", label: "ComfyUI 版" },
+                                                    { label: "Tela 版", options: telaPresets.map(item => ({ value: item.id!, label: (item.title || item.id!).replace(/ · Tela$/, "") })) },
+                                                ]}
+                                                onChange={(value) => setEngineModel(model.name, value)}
+                                            />
+                                        </Tooltip>
+                                    ) : null}
                                     {!isCodex && model.capability === "video" && (
                                         <Tooltip title="单段参考音色上限（影策 MaxAudios）。引擎 /v1/models 暴露真实槽位数时自动填入；本地 H3 原生工作流无该声明时留空按 3 回落。0 = 不提交参考音色。">
                                             <InputNumber aria-label={`${model.name} 参考音色上限`} size="small" min={0} max={9} precision={0} value={model.maxAudios} placeholder="默认3"
