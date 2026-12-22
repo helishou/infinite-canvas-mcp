@@ -65,13 +65,21 @@ try {
             return route.fulfill({json});
         });
         await page.goto(url,{waitUntil:"commit"});
-        const start=page.locator("[data-hosted-start]");await start.waitFor({timeout:120000});await start.click();
+        const press = el => mobile ? el.tap() : el.click();
+        const start=page.locator("[data-hosted-start]");
+        if (mobile) {
+            await page.setViewportSize({width:320,height:288});
+            const toggle=page.getByRole("button",{name:"队列与整集托管"});
+            await toggle.waitFor({timeout:120000}); await toggle.tap();
+        }
+        await start.waitFor({timeout:120000});await press(start);
+        if (mobile) await page.setViewportSize({width:390,height:844});
         const dialog=page.getByRole("dialog");
         await dialog.getByLabel("已有成片").selectOption("true");
         const models=dialog.getByLabel("视频模型");assert.equal(await models.locator('option[value="__local_video_concat__"]').count(),0);
         await models.selectOption({index:1});model=await models.inputValue();assert.ok(model);
         await dialog.getByLabel("分辨率").selectOption("1080p");await dialog.getByLabel("画幅").selectOption("16:9");
-        await dialog.getByRole("button",{name:"开始托管"}).click();
+        await press(dialog.getByRole("button",{name:"开始托管"}));
         const detail=page.locator("[data-hosted-run]"),clip=i=>detail.locator('[data-hosted-target="target'+i+'"]');
         await detail.waitFor();await dialog.waitFor({state:"hidden"});
         assert.deepEqual(await detail.locator("[data-hosted-target]").evaluateAll(ls=>ls.map(el=>el.getAttribute("data-hosted-target"))),rows.map(c=>c.targetId));
@@ -93,7 +101,7 @@ try {
             await button.click();await button.waitFor({state:"hidden"});
         };
         await tryTwice(clip(5).getByRole("button",{name:"重试此段"}));
-        await detail.locator('[data-hosted-control="cancel"]').click();await page.getByRole("dialog").getByRole("button",{name:"取消剩余"}).click();
+        await press(detail.locator('[data-hosted-control="cancel"]'));await press(page.getByRole("dialog").getByRole("button",{name:"取消剩余"}));
         await page.waitForFunction(()=>document.querySelector("[data-hosted-summary]")?.textContent.includes("等待已提交段收尾"));
         assert.equal(await detail.locator("[data-hosted-control]").count(),0);
         assert.match(await clip(3).locator("[data-hosted-row-status]").innerText(),/运行中/);

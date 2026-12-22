@@ -148,6 +148,16 @@ async function checkTouchSettings(page, theme) {
         await page.keyboard.press("ControlOrMeta+a");
         await page.keyboard.insertText(tag);
         assert.equal(await hook.inputValue(), tag);
+        if (width === 320) {
+            // Deliberately open the short queue with the keyboard-sized viewport still active.
+            const queue = page.getByRole("button", { name: "队列与整集托管" });
+            await queue.tap();
+            await page.locator("[data-hosted-start]").waitFor();
+            assert.ok(await save.evaluate(el => {
+                const r = el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            }), tag + " queue must leave the sticky Save reachable");
+        }
         const box = await save.boundingBox();
         const sent = page.waitForResponse("**/drama/demo/pipeline/options?*");
         await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);

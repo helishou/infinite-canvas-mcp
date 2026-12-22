@@ -1,4 +1,4 @@
-import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -589,6 +589,17 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     ].join("\u0003");
 }
 
+// A keyboard can reduce the visual viewport without resizing the layout viewport.
+// Only switch queue layout when the short-height threshold is crossed.
+function shortStudioViewport() {
+    const view = window.visualViewport;
+    return Math.min(window.innerHeight, view?.scale === 1 ? view.height : Infinity) <= 384;
+}
+function subscribeStudioViewport(read: () => void) {
+    window.addEventListener("resize", read);
+    window.visualViewport?.addEventListener("resize", read);
+    return () => { window.removeEventListener("resize", read); window.visualViewport?.removeEventListener("resize", read); };
+}
 function DramaStudioInner() {
     const queryClient = useQueryClient();
     const navigate = useNavigate();
@@ -802,6 +813,7 @@ function DramaStudioInner() {
             ? `预算已耗尽（${reason.slice("budget_exceeded:".length).replace("/", " / ")} 微积分）；请在设置中提高预算后继续制作。`
             : reason;
     const [queueOpen, setQueueOpen] = useState(false);
+    const shortQueue = useSyncExternalStore(subscribeStudioViewport, shortStudioViewport, () => false);
     const [queueFocusEpisode, setQueueFocusEpisode] = useState<string | null>(null);
     const [queueFilter, setQueueFilter] = useState<"all" | "active" | "failed">("all");
     type QueueJob = {
@@ -2844,6 +2856,15 @@ function DramaStudioInner() {
         );
     };
 
+    const queueToggle = (
+        <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
+            aria-expanded={queueOpen} aria-controls="studio-queue-content"
+            className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
+            {queueOpen ? "收起队列" : shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : "展开队列"}
+            <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
+        </button>
+    );
+
     return (
         /* 影策全局 button 是 cursor:pointer、disabled 是 not-allowed；本地 Tailwind preflight 默认 default，
            整页按钮「看不出能点」。在制作台作用域一次性对齐，不改全局样式表。 */
@@ -3731,6 +3752,12 @@ function DramaStudioInner() {
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
             <div className="relative shrink-0 border-t border-border bg-card" data-studio-queue-bar>
+                {shortQueue && <div className="flex h-10 items-center gap-2 px-2 pr-28 text-xs" data-studio-short-queue>
+                    {queueToggle}
+                </div>}
+                <div id="studio-queue-content" className={shortQueue ? (queueOpen
+                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-hosted-clips]]:max-h-none [&_[data-studio-queue-list]]:max-h-none"
+                    : "hidden") : undefined}>
                 {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
                     scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
                     expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
@@ -3859,13 +3886,9 @@ function DramaStudioInner() {
                                 </span>
                             );
                         })()}
-                        <button type="button" onClick={() => setQueueOpen((o) => !o)} data-studio-queue-toggle
-                            aria-expanded={queueOpen} aria-controls="studio-queue-panel"
-                            className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
-                            {queueOpen ? "收起队列" : "展开队列"}
-                            <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
-                        </button>
+                        {!shortQueue && queueToggle}
                     </div>
+                </div>
                 </div>
             </div>
 

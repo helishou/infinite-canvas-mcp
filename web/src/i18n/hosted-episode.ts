@@ -1,5 +1,5 @@
 export const hostedEpisodeZh = {
-    history: "切换本集托管记录", runDate: "{{date}} · {{status}}", warning: "提醒（不阻断）", finalFormat: "计划成片", sent: "引擎实发", draining: "已取消剩余，等待已提交段收尾", retryRender: "只重试合成", blockedBy: "前序：{{clip}}",
+    openQueue: "队列与整集托管", history: "切换本集托管记录", runDate: "{{date}} · {{status}}", warning: "提醒（不阻断）", finalFormat: "计划成片", sent: "引擎实发", draining: "已取消剩余，等待已提交段收尾", retryRender: "只重试合成", blockedBy: "前序：{{clip}}",
     start: "托管整集", manage: "本集托管进度", title: "托管第 {{no}} 集", ep: "第 {{no}} 集",
     intro: "由后台按画布的 Clip 顺序生成。关掉页面后仍继续，回来可在任务队列查看。",
     strategy: "已有成片", reuse: "复用符合当前输入的成片", force: "全部重新生成（包括已有成片）",
@@ -17,7 +17,7 @@ export const hostedEpisodeZh = {
         awaiting_review: "待核对", failed: "失败", succeeded: "已就绪", completed: "已完成", cancelled: "已取消", composing: "合成中" },
 };
 export const hostedEpisodeEn = {
-    history: "Choose an episode run", runDate: "{{date}} · {{status}}", warning: "Warning (non-blocking)", finalFormat: "Planned output", sent: "Engine request", draining: "Remaining cancelled; submitted tasks finishing", retryRender: "Retry composition only", blockedBy: "Predecessor: {{clip}}",
+    openQueue: "Queue and episode runs", history: "Choose an episode run", runDate: "{{date}} · {{status}}", warning: "Warning (non-blocking)", finalFormat: "Planned output", sent: "Engine request", draining: "Remaining cancelled; submitted tasks finishing", retryRender: "Retry composition only", blockedBy: "Predecessor: {{clip}}",
     start: "Host episode", manage: "Episode run progress", title: "Host episode {{no}}", ep: "Episode {{no}}",
     intro: "The backend runs Clips in canvas order, even after you close this page. Return to the queue to see progress.",
     strategy: "Existing outputs", reuse: "Reuse outputs that match the current inputs", force: "Regenerate all Clips, including finished ones",

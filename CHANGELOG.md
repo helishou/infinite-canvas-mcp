@@ -2,6 +2,7 @@
 
 
 ## Unreleased
+- [修复] 制作台矮屏下将队列和整集托管收在同一入口，键盘缩短可用高度后仍可编辑并触摸保存。
 - [新增 / Added] [整集托管 / Hosted episode runs](docs/episode-hosting.md)：按正式 Clip 冻结输入，依赖就绪后自动派发；可暂停、续跑或取消余段，同轮验收原片后自动合成。Start once from Studio or MCP, resume from saved receipts, and verify original clips before final composition.
 - [调整] H3 正文直传扩展：场景色卡与无字幕/水印/Logo 约束前移到撰写期，停止编译期自动补写 Subject↔Picture 引用；加入保存正文与提交正文不变式断言。
 - [调整] H3 尾帧连续性与视觉风格模板改在撰写期写进可见正文，生成链路只读直传，不再运行时追加或反推改写。
