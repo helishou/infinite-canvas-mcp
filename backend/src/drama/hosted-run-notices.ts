@@ -12,6 +12,7 @@ CREATE INDEX IF NOT EXISTS hosted_run_notices_by_run ON hosted_run_notices(episo
 
 type Batch = {episodeId:string;runId:string;status:string;hosted?:{clips:readonly {targetId:string; status:string}[];composition?:{status:string;taskId?:string;storageKey?:string}}};
 export type HostedRunNotice = {cursor:number;episodeId:string;runId:string;type:"blocked"|"completed";createdAt:string;
+    hermesGateway?:{state:"pending"|"accepted"|"duplicate"|"ignored";attempts:number;httpStatus?:number};
     clipCounts:Record<string,number>;blockedTargetIds:string[];composition?:{status:string;taskId?:string;storageKey?:string}};
 const phaseOf = (batch: Batch) => batch.status === "succeeded" ? "completed" : batch.status === "failed" || batch.status === "awaiting_review" ? "blocked" : "";
 /** Call inside the batch transaction: never notify for a rolled-back change, even on a crash. */
@@ -36,7 +37,14 @@ export function publishHostedRunNotice(events:BackendEventBus|undefined, notice:
 }
 export function readHostedRunNotices(db:DatabaseSync,episodeId:string,runId:string,after=0) {
     if (!Number.isSafeInteger(after)||after<0) throw new Error("事件游标必须是非负整数");
-    const rows=db.prepare("SELECT cursor,phase,payload,created_at FROM hosted_run_notices WHERE episode_id=? AND run_id=? AND cursor>? ORDER BY cursor LIMIT 101").all(episodeId,runId,after);
-    const events=rows.slice(0,100).map(row=>({episodeId,runId,cursor:Number(row.cursor),type:String(row.phase),createdAt:String(row.created_at),...JSON.parse(String(row.payload))}) as HostedRunNotice);
+    const enabled=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_hermes_deliveries'").get();
+    const projection=enabled ? ",d.state AS hermes_state,d.attempts,d.http_status" : "";
+    const join=enabled ? `LEFT JOIN hosted_hermes_bridge h ON h.singleton=1 AND h.active=1
+        LEFT JOIN hosted_hermes_deliveries d ON d.stream=h.stream AND d.notice_cursor=n.cursor` : "";
+    const rows=db.prepare(`SELECT n.cursor,n.phase,n.payload,n.created_at ${projection} FROM hosted_run_notices n ${join}
+        WHERE n.episode_id=? AND n.run_id=? AND n.cursor>? ORDER BY n.cursor LIMIT 101`).all(episodeId,runId,after);
+    const events=rows.slice(0,100).map(row=>({episodeId,runId,cursor:Number(row.cursor),type:String(row.phase),createdAt:String(row.created_at),
+        ...JSON.parse(String(row.payload)),...(row.hermes_state ? {hermesGateway:{state:row.hermes_state,attempts:Number(row.attempts),
+            ...(row.http_status?{httpStatus:Number(row.http_status)}:{})}}:{})}) as HostedRunNotice);
     return {events,cursor:events.at(-1)?.cursor??after,hasMore:rows.length>100};
 }
