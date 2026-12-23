@@ -14,7 +14,7 @@ try {
     await vite.listen();
     const origin="http://127.0.0.1:"+vite.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:process.env.CHROMIUM_TEST_ARGS?.split(" ").filter(Boolean)});
-    const cases=[[2047,893,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
+    const cases=[[2048,893,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
     for (const [width,height,theme] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
         const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,reducedMotion:"reduce",
             permissions:["clipboard-read","clipboard-write"]});
@@ -35,7 +35,7 @@ try {
             if(p==="/drama/projects/demo/episodes") json.episodes=episodes;
             if(p.endsWith("/pipeline/resume")) {writes.push(p);paused=false;}
             if(p.endsWith("/pipeline/status")) Object.assign(json,{pipelineState:paused?"paused":"running",pause:{paused,reason:"manual"},jobs:[],
-                segmentJobs:jobRows,jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
+                segmentJobs:jobRows,pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
             const ep=episodes.find(e=>p==="/drama/episodes/"+e.id||p.startsWith("/drama/episodes/"+e.id+"/"));
             if(ep){
                 const counts=ep.id==="A"?[4,4,...Array(12).fill(3)]:[1];
@@ -51,6 +51,9 @@ try {
             }
             if(p.endsWith("/batches"))json.runs=[];
             if(req.method()==="POST" && !p.startsWith("/canvas/draft-sessions/") && !p.endsWith("/pipeline/resume")) writes.push(p);
+            if(p.endsWith("/pipeline/status") && page.url().includes("episodeId=B")){
+                json.jobCounts.running=2;json.jobCounts.queued=0;delete json.budget;delete json.pipeline;
+            }
             await r.fulfill({json});
         });
         const goto=id=>page.goto(origin+"/tests/studio-refresh.html?dramaId=demo&episodeId="+id+"&workspace=shots&theme="+theme,{waitUntil:"commit"});
@@ -64,10 +67,26 @@ try {
         assert.equal(await page.locator("[data-studio-episode-header] [data-studio-progress]").count(),1);
         assert.equal(await page.locator("[data-studio-board-list] [data-studio-progress]").count(),0);
         assert.doesNotMatch(await board.innerText(),/14\/14|视频|已过期/);
-        assert.doesNotMatch(await footer.innerText(),/运行中|等待中|已完成|失败作业|33/);
+        const wide=width>=1280;
+        const totals=footer.locator("[data-studio-global-counts]");
+        if(wide){
+            assert.match(await totals.innerText(),/等待中\s*4/);assert.match(await totals.innerText(),/已完成\s*33/);
+            assert.doesNotMatch(await totals.innerText(),/运行中/);
+            assert.match(await footer.locator("[data-studio-global-failures]").innerText(),/失败作业\s*10/);
+            assert.equal(await footer.locator("[data-studio-last-tick] time").getAttribute("datetime"),"2026-12-23T05:17:21Z");
+            assert.match(await footer.locator("[data-studio-budget]").innerText(),/120.*800.*已冻结\s*9/s);
+        }else assert.doesNotMatch(await footer.innerText(),/运行中|等待中|已完成|失败作业|33|已冻结|上次调度/);
         const first=page.locator("[data-studio-segment-board] [data-segment]").first(); await first.waitFor(); await page.evaluate(()=>document.fonts.ready);
         const firstRect=await first.boundingBox(),footRect=await page.locator("[data-studio-queue-bar]").boundingBox();
         console.log("GEOMETRY", JSON.stringify({width,height,firstCardY:firstRect.y,footerTop:footRect.y,visibleBoardHeight:footRect.y-firstRect.y}));
+        if(wide){
+            assert.ok(footRect.height<=40,"desktop footer remains a single compact line");
+            assert.ok((await totals.boundingBox()).x>width*.18,"do not stack all counters at the far left");
+            assert.ok((await footer.locator("[data-studio-budget]").boundingBox()).x>width*.60,"keep budget near the right");
+            for(const el of [totals,footer.locator("[data-studio-global-failures]"),footer.locator("[data-studio-last-tick]"),footer.locator("[data-studio-budget]")]){
+                const box=await el.boundingBox(); assert.ok(box && box.y>=footRect.y && box.y+box.height<=height && box.x+box.width<width);
+            }
+        }
         for(const el of [board, first, footer]) {const box=await el.boundingBox();assert.ok(box.x>=-1 && box.x+box.width<=width+1); }
         if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"studio-status-"+width+".png")});
         const toggle=board.locator("[data-studio-progress-toggle]"); await press(toggle);
@@ -89,14 +108,18 @@ try {
         await press(dialog.getByRole("button",{name:"复制详情"}));
         assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/Full engine diagnostic/);
         await page.keyboard.press("Escape");await dialog.waitFor({state:"hidden"});
-        await press(page.locator("[data-studio-queue-toggle]"));
+        if(!wide) await press(page.locator("[data-studio-queue-toggle]"));
         const failures=footer.locator("[data-studio-global-failures]");
         await press(failures);assert.equal(await page.getByRole("tab",{name:"失败",exact:true}).getAttribute("aria-selected"),"true");
         const retry=footer.getByRole("button",{name:"重试 10 个作业"});
         await press(retry);await page.getByRole("dialog").getByRole("button",{name:"确认重新排队"}).waitFor();
         await page.keyboard.press("Escape");
         await goto("B");await board.waitFor({timeout:240000});await page.locator('[data-segment="c0"]').waitFor();
-        assert.equal(await issue.count(),0);assert.doesNotMatch(await footer.innerText(),/失败作业\s*10/);
+        assert.equal(await issue.count(),0);
+        if(wide){
+            assert.match(await footer.innerText(),/失败作业\s*10/);assert.match(await totals.innerText(),/运行中\s*2/);
+            assert.doesNotMatch(await totals.innerText(),/等待中/);assert.equal(await footer.locator("[data-studio-budget],[data-studio-last-tick]").count(),0);
+        }else assert.doesNotMatch(await footer.innerText(),/失败作业\s*10/);
         await press(page.locator("[data-studio-queue-toggle]"));assert.match(await footer.innerText(),/失败作业\s*10/);await press(page.locator("[data-studio-queue-toggle]"));
         if(phone) await press(page.locator('button[aria-controls="studio-controls"]'));
         await press(page.getByRole("button",{name:"继续制作",exact:true}));await page.waitForFunction(()=>document.querySelector('[data-studio-capsule]')?.getAttribute('data-studio-capsule')!=="paused");
