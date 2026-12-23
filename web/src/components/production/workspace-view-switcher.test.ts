@@ -32,8 +32,10 @@ test("the switcher is the single production/canvas entry point", () => {
     const studio = read("../../pages/drama-studio/index.tsx");
     assert.equal((studio.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
     assert.match(studio, /mode=\{canvasHost\?\.visible \? "canvas" : "production"\}/, "切换器未接画布模式");
-    assert.match(studio, /if \(next === "canvas"\) openInCanvas\(\); else canvasHost\?\.collapse\?\.\(\);/, "画布切回制作台未接收起画布");
-    assert.match(studio, /studioAnchor/, "Studio reserves its switcher layout slot");
+    assert.ok(studio.includes('if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.();'), '画布切回制作台未接收起画布');
+    assert.ok(!studio.includes("studioAnchor"), "切换器不再内嵌标题栏，制作台与画布共用顶部居中悬浮胶囊");
+    const component = read("./workspace-view-switcher.tsx");
+    assert.match(component, /fixed left-1\/2 top-3 z-\[950\] flex -translate-x-1\/2/, "切换器固定悬浮在顶部居中");
 
     const workbench = read("../../pages/drama/workbench-canvas.tsx");
     assert.ok(!workbench.includes("PanelBottomClose"), "old overlay close button must be gone");

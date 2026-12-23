@@ -2923,8 +2923,8 @@ function DramaStudioInner() {
                         >
                             <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
                         </button>
+                        {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
-                            studioAnchor
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
@@ -3261,8 +3261,11 @@ function DramaStudioInner() {
                     </div>
                 </aside> : null}
 
+                {/* 右栏：详情 + 底部队列栏。侧栏独立撑满高度，队列展开只压右栏，
+                    不再把分集列表和添加按钮顶上跳。 */}
+                <div className="flex min-h-0 flex-1 flex-col">
                 {/* 右栏：详情 */}
-                <section className={cn("flex min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
+                <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
                     {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4">
                         <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
@@ -3730,7 +3733,6 @@ function DramaStudioInner() {
                         /></Suspense>
                     )}
                 </section>
-            </div>
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
@@ -3870,6 +3872,8 @@ function DramaStudioInner() {
                         })()}
                     </div>}
                 </div>
+                </div>
+            </div>
                 </div>
             </div>
 

@@ -1,28 +1,29 @@
-/* Give the actual toggle one permanent footer cell. Growing lists, retry actions
-   and async counts can reflow above/beside it, never change its hit target. */
+/* Give the actual toggle one permanent footer cell at the bottom-right corner.
+   Growing lists, retry actions and async counts can reflow above/beside it,
+   never change its hit target. */
 .studio-queue-bar {
     display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    grid-template-areas: "hosted hosted" "toggle stats";
+    grid-template-columns: minmax(0, 1fr) max-content;
+    grid-template-areas: "hosted hosted" "stats toggle";
 }
 .studio-queue-bar #studio-queue-content { display: contents; }
 .studio-queue-anchor {
     grid-area: toggle; align-self: end; display: flex; align-items: center;
-    height: 40px; padding-inline-start: 8px;
+    height: 40px; padding-inline-end: 8px;
 }
 .studio-queue-bar [data-hosted-episode] { grid-area: hosted; }
 .studio-queue-bar [data-studio-queue-panel] { grid-area: jobs; }
 .studio-queue-bar [data-studio-global-queue-summary] { grid-area: stats; }
 .studio-queue-bar[data-open="true"] {
-    grid-template-areas: "hosted hosted" "jobs jobs" "stats stats" "toggle .";
+    grid-template-areas: "hosted hosted" "jobs jobs" "stats stats" ". toggle";
 }
 @media (min-width: 768px) {
-    .studio-queue-anchor { height: 36px; padding-inline-start: 16px; }
+    .studio-queue-anchor { height: 36px; padding-inline-end: 16px; }
 }
 @media (min-width: 1280px) {
     .studio-queue-bar {
-        grid-template-columns: max-content max-content minmax(0, 1fr);
-        grid-template-areas: "toggle hosted stats";
+        grid-template-columns: max-content minmax(0, 1fr) max-content;
+        grid-template-areas: "hosted stats toggle";
     }
     .studio-queue-bar[data-open="false"] [data-studio-global-counts] { margin-inline: auto; }
     .studio-queue-bar[data-open="false"] [data-studio-queue-context] { margin-inline-start: auto; }
@@ -30,12 +31,12 @@
         border-block-end: 0; border-inline-end: 1px solid var(--border);
     }
     .studio-queue-bar[data-open="true"] {
-        grid-template-areas: "hosted hosted hosted" "jobs jobs jobs" "toggle stats stats";
+        grid-template-areas: "hosted hosted hosted" "jobs jobs jobs" "stats stats toggle";
     }
 }
 /* Keep the same bottom anchor even when the on-screen keyboard leaves
    room for only one scrollable strip of controls. */
-.studio-queue-bar[data-short="true"] { grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: "details details" "toggle ."; }
+.studio-queue-bar[data-short="true"] { grid-template-columns: minmax(0, 1fr) max-content; grid-template-areas: "details details" ". toggle"; }
 .studio-queue-bar[data-short="true"] #studio-queue-content {
     display: block; grid-area: details; max-height: min(20dvh, 76px); overflow-y: auto; overscroll-behavior: contain;
 }
