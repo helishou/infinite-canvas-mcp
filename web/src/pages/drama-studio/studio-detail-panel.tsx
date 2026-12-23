@@ -4,6 +4,7 @@ import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-quer
 import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
+import { StudioEpisodeIssues, type EpisodeIssue } from "./studio-episode-issues";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
@@ -1269,19 +1270,6 @@ function screenplayData(source: Source): { scenes: ScreenplayScene[] } {
     return { scenes };
 }
 
-function ErrorBanner({ error, failed }: { error: string; failed: number }) {
-    if (!error && !failed) return null;
-    return (
-        <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-[11px] text-rose-700 dark:border-rose-500/20 dark:bg-rose-500/10 dark:text-rose-300" data-studio-error-banner>
-            <div className="flex items-center gap-2 font-medium">
-                <AlertCircle className="size-3.5 shrink-0" /> 本集遇到问题
-                <span className="ml-auto font-normal opacity-70">{failed ? `${failed} 次失败 · ` : ""}可在底部队列「全部重试」</span>
-            </div>
-            {error ? <p className="mt-1 truncate opacity-80" title={error}>{error}</p> : null}
-        </div>
-    );
-}
-
 /** 景别下拉：canvas-agent 真实七档词表（code 写回，中文 label 仅展示）。 */
 const SHOT_FRAMINGS: Array<{ code: string; label: string }> = [
     { code: "EWS", label: "大远景" }, { code: "WS", label: "远景" },
@@ -1568,11 +1556,8 @@ const rememberSourceSnapshot = (key: string, snapshot: SourceSnapshot) => {
     }
 };
 
-function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, rescripting, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: { ep: StudioEpisode; production: EpisodeProduction | undefined; dramaId?: string | null; failure?: { error: string; failed: number } | null; onRescript: () => void; onChanged?: () => void; rescripting?: boolean; /** 影策 detail.scriptJob：本集 script 作业存在才显示「改编过程」。 */ scriptProcessJob?: { id: string; label: string } | null; onOpenScriptProcess?: (jobId: string) => void; onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void }) {
+function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChanged, rescripting, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: { ep: StudioEpisode; production: EpisodeProduction | undefined; dramaId?: string | null; episodeError: string; onRescript: () => void; onChanged?: () => void; rescripting?: boolean; /** 影策 detail.scriptJob：本集 script 作业存在才显示「改编过程」。 */ scriptProcessJob?: { id: string; label: string } | null; onOpenScriptProcess?: (jobId: string) => void; onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void }) {
     const { message, modal } = App.useApp();
-    // 影策 script-view 的错误横幅来自流水线作业真值，不只 generation_logs；本地由页面合成后传入。
-    const episodeError = failure?.error || ep.error || "";
-    const failureCount = failure?.failed ?? ep.jobs.failed;
     // 原文栏显隐（影策 script-view.tsx:80,126-135 sourceOpen；纯 UI，不影响原文真值）。
     const { t } = useTranslation();
     // 和剧集列表共用 lg 断点：宽屏并排看，单栏默认先看剧本，旋转屏幕时重新选择合适的布局。
@@ -1863,7 +1848,6 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
         <div className={cn("grid min-h-0 flex-1 grid-cols-1 grid-rows-1 gap-3 p-2 lg:p-3", sourceOpen && "lg:grid-cols-[minmax(0,1fr)_minmax(300px,0.75fr)]")} data-studio-panel="script">
             {/* 左：本集梗概 + 钩子/悬念 + 分镜规则 + 状态 */}
             <div className={cn("min-w-0 space-y-3 overflow-y-auto [overflow-wrap:anywhere] lg:pr-1", sourceOpen && "max-lg:hidden")}>
-                <ErrorBanner error={episodeError} failed={failureCount} />
 
                 <section className="rounded-lg border border-border bg-card/60 p-3 lg:p-4" data-studio-script-synopsis>
                     <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold">
@@ -1996,7 +1980,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                         </div>
                         <div className="text-sm font-medium">{episodeError ? "本集改编未完成" : rescripting ? "正在编写剧本与分镜" : "本集剧本尚未编写"}</div>
                         <p className="mt-1.5 max-w-xs text-[11px] leading-5 text-muted-foreground">
-                            {episodeError ? "改编失败，原因见上方提示；可重新改编本集，或在底部队列重试。" : rescripting ? "剧本按场次切分，每场列出镜头与台词；右侧可以先读本集对应的小说原文。" : "改编完成后这里会按场次列出镜头与台词；右侧可以先读本集对应的小说原文。"}
+                            {episodeError ? "改编失败，原因见「本集异常」；可重新改编本集，或在底部队列重试。" : rescripting ? "剧本按场次切分，每场列出镜头与台词；右侧可以先读本集对应的小说原文。" : "改编完成后这里会按场次列出镜头与台词；右侧可以先读本集对应的小说原文。"}
                         </p>
                         <button type="button" onClick={confirmRescript} disabled={rescripting} className="mt-4 flex h-8 items-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition hover:opacity-90 disabled:opacity-60">
                             {rescripting ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
@@ -2570,7 +2554,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             id: segId, index: idx, title,
             // 模式标签以画布段真实 taskMode 为准：拆镜/绑定会更新画布段，source.segment.mode 可能过时（T2VA）。
             prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, cardThumbnails, submittedThumbnails, hasVideo,
-            firstShot: first, state,
+            firstShot: first, state, waitingToSubmit: (str(segState?.videoStatus) || videoStatus).toLowerCase() === "queued" && !["queued", "running"].includes(promptDisplayStatus),
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
             // 影策 segment-dialog.tsx:399 promptText 六态（custom 优先），facts 区显示，不再只有「已就绪/未就绪」。
@@ -2595,8 +2579,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
-    ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
+function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
+    ep: StudioEpisode; issues: EpisodeIssue[]; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
@@ -2660,6 +2644,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [matrix, setMatrix] = useState(false);
     const [showBoundaries, setShowBoundaries] = useState(false);
     const canAdjustBoundaries = (segments.length > 1 || segments.some(segment => Array.isArray(segment.shot_ids) && segment.shot_ids.length > 1)) && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
+    // Use the current cards' resolved state (including live task receipts), not a second queue query.
+    const activity = useMemo(() => cards.reduce((totals, card) => {
+        if (card.state.tone === "blocked" || card.state.tone === "busy" && card.waitingToSubmit) totals.waiting++;
+        else if (card.state.tone === "busy") totals.running++;
+        else if (card.state.tone === "stale") totals.stale++;
+        return totals;
+    }, { waiting: 0, running: 0, stale: 0 }), [cards]);
+    const episodeIssues = useMemo(() => [
+        ...issues, ...cards.filter(c => c.state.tone === "failed").map(c => ({reason: c.state.detail || c.state.label, segment: c.index + 1})),
+    ], [issues, cards]);
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
@@ -3981,7 +3975,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
             {/* 顶部工具条（对齐影策 .drama-board-toolbar：单行统计 + 双进度 + 顺序提示） */}
-            <div className="sticky top-0 z-10 flex min-h-12 shrink-0 items-center border-b border-border bg-background/85 px-5 py-2 backdrop-blur" data-studio-progress>
+            <div className="sticky top-0 z-10 flex min-h-12 shrink-0 items-center border-b border-border bg-background/85 px-2 py-1.5 backdrop-blur md:px-5 md:py-2" data-studio-progress>
                 <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-2">
                     {selected.size ? (
                         <>
@@ -4084,21 +4078,28 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         会退化成背景色、看起来像没渲染。 */}
                     <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`提示词 ${promptReady}/${segments.length}`}>
                         <span className="shrink-0">提示词</span>
-                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full bg-muted">
+                        <span className="h-1 hidden w-[72px] shrink-0 overflow-hidden rounded-full bg-muted md:block">
                             <span className="block h-full rounded-full bg-emerald-500 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (promptReady / segments.length) * 100 : 0}%` }} />
                         </span>
                         <span className="font-semibold text-foreground tabular-nums">{promptReady}/{segments.length}</span>
                     </div>
                     <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`视频 ${videoReady}/${segments.length}`}>
                         <span className="shrink-0">视频</span>
-                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full bg-muted">
+                        <span className="h-1 hidden w-[72px] shrink-0 overflow-hidden rounded-full bg-muted md:block">
                             <span className="block h-full rounded-full bg-emerald-500 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (videoReady / segments.length) * 100 : 0}%` }} />
                         </span>
                         <span className="font-semibold text-foreground tabular-nums">{videoReady}/{segments.length}</span>
                     </div>
-                    <span className="shrink-0 text-[11px] text-muted-foreground/80">开启尾帧承接的段需等待上一段；其他段可独立生成</span>
+                    <Tooltip trigger={["hover", "focus", "click"]} title={t("studioLayout.tailOrderHint")}>
+                        <button type="button" aria-label={t("studioLayout.tailOrderHint")} className="rounded p-1 text-muted-foreground hover:text-foreground"><Info className="size-3.5" /></button>
+                    </Tooltip>
                         </>
                     )}
+                    {!selected.size && (Object.keys(activity) as (keyof typeof activity)[]).filter(key => activity[key] > 0).map(key =>
+                        <span key={key} data-studio-episode-count={key} className="text-[11px] tabular-nums text-muted-foreground">
+                            {t(`studioLayout.clipActivity.${key}`, { count: activity[key] })}
+                        </span>)}
+                    <StudioEpisodeIssues key={ep.id} issues={episodeIssues} />
                     {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries
                         aria-expanded={showBoundaries} onClick={() => setShowBoundaries(value => !value)}
                         className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
@@ -6197,7 +6198,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
+export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
     tab: DetailTab;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
@@ -6207,8 +6208,7 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     clipFailureByTarget?: Readonly<Record<string, string>>;
     legacyClipHistory?: StudioLegacyClipHistory[];
     dramaId?: string | null;
-    /** 本集失败真值（含 pipeline 作业失败），驱动剧本页错误条与集标题行行内横幅。 */
-    failure?: { error: string; failed: number } | null;
+    issues?: EpisodeIssue[];
     /** 资产真名表（assetId / 节点 id → 名称），来自项目资产真值；参考图绑定里没带 name 时用它兜底。 */
     assetNames?: Readonly<Record<string, string>>;
     onRescript: () => void;
@@ -6244,7 +6244,7 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     onOpenShotContinuity?: (shotId: string) => void;
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
-    if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} failure={failure} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
+    if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
+    if (tab === "shots") return <ShotsPanel issues={issues} ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

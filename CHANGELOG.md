@@ -2,6 +2,7 @@
 
 
 ## Unreleased
+- [优化] 制作台分镜进度行可查看并复制本集异常；暂停说明按需显示，全剧失败作业在队列内集中重试。
 - [新增] 整集托管可按需向常驻 Hermes 路由投递阻塞和待验收事件；保留原投递编号，网关离线不影响画布任务。
 - [修复] 制作台矮屏下将队列和整集托管收在同一入口，键盘缩短可用高度后仍可编辑并触摸保存。
 - [新增 / Added] [整集托管 / Hosted episode runs](docs/episode-hosting.md)：按正式 Clip 冻结输入，依赖就绪后自动派发；可暂停、续跑或取消余段，同轮验收原片后自动合成。Start once from Studio or MCP, resume from saved receipts, and verify original clips before final composition.

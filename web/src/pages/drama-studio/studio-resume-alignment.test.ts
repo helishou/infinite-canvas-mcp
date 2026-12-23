@@ -37,7 +37,7 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     assert.doesNotMatch(source, /disabled=\{paused\}\n/);
 
     // 恢复失败、内容编辑不自动继续的边界写进横幅。
-    assert.match(source, /模型或预算不可用时会提示并保持暂停；只改内容不会自动继续/);
+    assert.match(source, /const pauseExplanation = pauseReasonLabel\(backendPauseReason\) \|\| t\("studioLayout.pauseExplanation"\)/);
 });
 
 test("严格对齐：三态文案、剩余产出入口、后端 requestDramaWork 与待处理暂停分组", () => {
