@@ -1462,6 +1462,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         pending: "Missing references", review: "Check names and descriptions first. Generated references are locked for use in video segments.",
     },
     workspaceViewSwitcher: {
+        studioShort: "Studio",
+        canvasShort: "Canvas",
         group: "Switch between production desk and canvas",
         canvas: "Canvas view",
         production: "Production desk view",

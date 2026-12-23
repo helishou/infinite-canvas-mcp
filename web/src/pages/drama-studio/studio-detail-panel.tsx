@@ -3746,6 +3746,10 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
         };
         const onKey = (event: KeyboardEvent) => {
             const el = event.target as HTMLElement | null;
+            // Native controls outside the storyboard own their keystrokes, including
+            // Enter/Space on the queue and workspace switcher. Body-level shortcuts
+            // remain available before a card is focused.
+            if (event.defaultPrevented || el && el !== document.body && el !== document.documentElement && !cardsRef.current?.contains(el)) return;
             // 对齐影策 use-studio.ts isTypingTarget：只有真正吃键的输入类目标（含 antd 弹层）才让开；
             // 卡内的按钮（标题/封面/镜头行）不作为屏蔽条件，否则点过按钮后快捷键就全失效。
             if (el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)
