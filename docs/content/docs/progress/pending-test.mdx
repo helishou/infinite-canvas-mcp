@@ -9,8 +9,10 @@ description: Implemented changes that still need manual verification
 - With an explicitly configured Hermes gateway, verify only blocked/completed hosted runs emit signed webhooks. Reconnect after a lost response: the delivery ID must be unchanged. Gateway acceptance is not a model result.
 - In Studio settings at a keyboard-sized viewport, edit the opening hook and tap Save. Open Queue and episode runs: hosted actions remain available and the queue does not cover Save.
 
-- In a non-production episode, authorize the full run once, leave Studio and reopen it. Verify stable Clip IDs, pauses and selective retries, recovery after backend restart, exact predecessor media, effective engine model/native sizes, and measured delivery size. A stopped client can replay notices after reconnect. A mock engine or software encoder does not validate a paid provider, GPU behavior or a physical mobile device.
-- Use one H3 look across three shots or a character group with a wardrobe description. Check that submission adds no clothing instructions, preserves authored cues and dialogue, and still flags missing look references.
+- Cancel a video job with only an unknown submission event. Verify that the original receipt is checked automatically. After three inconclusive checks, the job should be archived and the clip released without resubmission.
+
+- Select a Clip with a pending engine receipt together with a dependent tail and independent cuts. Preflight should identify the exact original task and let you submit only the eligible cuts. Reclaiming the original receipt must not generate another video.
+
 
 - Cancel a video job with only an unknown submission event. Verify that the original receipt is checked automatically. After three inconclusive checks, the job should be archived and the clip released without resubmission.
 
