@@ -168,7 +168,14 @@ export class CanvasVideoDispatcher {
         const project = prepared.project;
         const targetNode = project && (project.nodes as Array<Record<string, any>>).find((node) => node.id === input.nodeId);
         const targetSize = targetNode || { width: 340, height: 190 };
+        const binding = recordOf(input.params?.canvasBinding);
+        const boundNodes = binding.segmentId && !input.params?.parentTaskId
+            ? this.stores.projects.get(String(binding.projectId || input.projectId || ""))?.nodes : undefined;
+        const boundNode = Array.isArray(boundNodes) ? boundNodes.find(n => n.id === binding.nodeId) : undefined;
+        const boundSegments = recordOf(recordOf(boundNode).metadata).segments;
+        const historyClip = Array.isArray(boundSegments) ? boundSegments.find(s => s.id === binding.segmentId) : undefined;
         const task = this.stores.tasks.create(taskId, "canvas-video", input, {
+            ...(historyClip ? { historySelectionAtStart: String(historyClip.historySelectionId || "") } : {}),
             projectId: input.projectId, nodeId: input.nodeId, executor: plan.kind, model: input.model,
             ...(plan.workflow ? { workflow: plan.workflow } : {}),
             ...(input.runTarget ? { runTarget: input.runTarget } : {}),

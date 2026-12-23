@@ -1,4 +1,7 @@
 import { compileReferenceSubmission, observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
+import { createLogger } from "../logger.js";
+import { registerGenerationLogHttpRoutes } from "../server/generation-log-http-routes.js";
+import { registerCanvasProjectHttpRoutes } from "../server/canvas-project-http-routes.js";
 import { archiveClipShots } from "./history-clip-inputs.js";
 import { H3RunPlanner, h3SegmentCompleted } from "../canvas/h3-run-planner.js";
 import { h3SourceMediaProblem } from "../canvas/h3-boundary-source.js";
@@ -961,7 +964,7 @@ test("history selection rolls back canvas, production and receipts when a later 
     assert.equal(f.db.getCanvasOperationReceipt(f.projectId, "failed-select:result:asset:ROLE").committed, false);
 });
 
-test("history selection rejects mismatched tasks and Clips, active generation and stale canvas revisions", async t => {
+test("history selection rejects mismatched owners and stale revisions but tolerates stale busy badges", async t => {
     const f = await historyFixture(t), image = f.result("asset", "ROLE", "image:valid");
     const select = (op: Record<string, unknown>) => f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, ops: [op] });
     await assertThrowsOrRejects(() => select({ ...image, storageKey: "image:forged" }), /不一致/);
@@ -970,7 +973,7 @@ test("history selection rejects mismatched tasks and Clips, active generation an
     await assertThrowsOrRejects(() => select({ ...video, targetId: "seg2" }), /Clip/);
     const nodeId = video.nodeId;
     f.db.applyCanvasProjectOperations(f.projectId, Number(f.db.getCanvasProject(f.projectId)!.revision), [{ type: "update_h3_segment", nodeId, segmentId: f.episode.get("ep").draft.clipGroups[0].segmentId, patch: { status: "loading" } }], { runtimeWrite: true });
-    await assertThrowsOrRejects(() => select({ ...video, canvasRevision: Number(f.db.getCanvasProject(f.projectId)!.revision) }), /正在生成/);
+    await select({ ...video, canvasRevision: Number(f.db.getCanvasProject(f.projectId)!.revision) });
 });
 
 test("history selection restores the exact Clip without changing authored timing or continuity", async t => {
@@ -1051,6 +1054,78 @@ test("HTTP: selection, replay and publish follow the exact take even when severa
     assert.deepEqual(source.segments, before.draft.director!.source.segments);
 });
 
+for (const finalStatus of ["succeeded", "failed", "cancelled"] as const) test(`HTTP: picking an old take during generation survives a late ${finalStatus} receipt and replay`, async t => {
+    const f = await historyFixture(t);
+    const take = f.result("segment", "seg2", "video:historical");
+    const group = f.episode.get("ep").draft.clipGroups[1], nodeId = take.nodeId, segmentId = group.segmentId!;
+    const get = () => f.db.getCanvasProject(f.projectId)!;
+    const clips = () => (get().nodes as any[]).find(n => n.id === nodeId).metadata.segments as any[];
+    const live = () => clips().find(s => s.id === segmentId)!;
+    const siblingId = "other-clip-in-this-node";
+    const sibling = { id: siblingId, status: "loading", progress: 0.5, runtimeTaskId: "other-child", parentTaskId: "other-job", prompt: "other input" };
+    f.db.applyCanvasProjectOperations(f.projectId, Number(get().revision), [
+        { type: "add_h3_segment", nodeId, segment: sibling },
+        { type: "update_node", id: nodeId, metadata: { status: "loading", runtimeTaskId: "other-job" } },
+    ], { runtimeWrite: true });
+    const authoredPrompt = "integrated_multimodal_description:\n[Shot 1] An old shot.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A";
+    const original = structuredClone(f.episode.get("ep").draft.director!.source) as Record<string, any>;
+    const shot = original.shots.find((s: any) => s.id === "s2");
+    Object.assign(shot, { duration_frames: 168, visual: "original action", camera: "original camera", utterance_refs: [{ utteranceId: "original-line", role: "speaker", localStartFrame: 0, localEndFrame: 96, textStart: 0, textEnd: 4 }] });
+    original.utterances = [...(original.utterances || []), { id: "original-line", speakerName: "旁白", text: "原版对白", start: { shotId: "s2", localFrame: 0 }, end: { shotId: "s2", localFrame: 96 } }];
+    f.db.updateGenerationLog(take.generationLogId, { params: { submission: { authoredPrompt, shotSnapshot: archiveClipShots(original, group) } } });
+    const app = express(); app.use(express.json()); registerDramaProductionRoutes(app, f.episode);
+    registerCanvasProjectHttpRoutes(app, { db: f.db, stores: f.stores, events: f.events, getSelectionRealtime: () => undefined, logger: createLogger("history-regression") });
+    registerGenerationLogHttpRoutes(app, { db: f.db, stores: f.stores, events: f.events });
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const receiptOrigin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const receiptUrl = (id: string, seg = segmentId) => receiptOrigin + "/generation-logs/" + encodeURIComponent(id)
+        + "/selection-receipt?" + new URLSearchParams({ projectId: f.projectId, nodeId, segmentId: seg, storageKey: take.storageKey });
+    assert.equal((await (await fetch(receiptUrl(take.generationLogId))).json()).exists, true);
+    assert.equal((await (await fetch(receiptUrl("pruned"))).json()).exists, false);
+    assert.equal((await fetch(receiptUrl(take.generationLogId, siblingId))).status, 409);
+    const setCurrent = async () => {
+        const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/ep/production/ops`,
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ operationId: crypto.randomUUID(),
+                expectedRevision: f.episode.get("ep").revision, ops: [{ ...take, canvasRevision: Number(get().revision) }] }) });
+        assert.equal(response.status, 200, await response.text());
+    };
+    await setCurrent(); // another Clip running does not lock this target
+    const siblingBefore = structuredClone(clips().find(s => s.id === siblingId));
+    const parent = f.db.createTask("actual-parent", "canvas-h3-run", { runPlan: { project: { nodes: get().nodes } } }, {});
+    const binding = { projectId: f.projectId, nodeId, segmentId, generationLogId: "late-log" };
+    const child = f.db.createTask("actual-child", "canvas-video", { prompt: "in-flight input", params: { canvasInputHash: "original-hash" } },
+        { parentTaskId: parent.id, canvasBinding: binding });
+    f.db.updateTask(child.id, { status: "running" });
+    f.db.applyCanvasProjectOperations(f.projectId, Number(get().revision), [{ type: "update_h3_segment", nodeId, segmentId,
+        patch: { status: "loading", runtimeTaskId: child.id, parentTaskId: parent.id, prompt: "in-flight input" } }], { runtimeWrite: true });
+    await setCurrent();
+    assert.equal(live().runtimeTaskId, child.id); assert.equal(live().status, "loading");
+    assert.equal(f.db.getTask(child.id)!.input.prompt, "in-flight input");
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const production = (await (await fetch(origin + "/drama/episodes/ep/production")).json()).production;
+    const canvas = (await (await fetch(origin + "/canvas/projects/" + f.projectId)).json()).project;
+    const selectedClip = canvas.nodes.find((n: any) => n.id === nodeId).metadata.segments.find((s: any) => s.id === segmentId);
+    assert.equal(selectedClip.prompt, authoredPrompt);
+    assert.equal(selectedClip.storyboardShots.find((s: any) => s.id === "s2").duration, 7);
+    const restoredShot = production.draft.director.source.shots.find((s: any) => s.id === "s2");
+    assert.equal(restoredShot.visual, "original action"); assert.equal(restoredShot.camera, "original camera");
+    assert.deepEqual(restoredShot.utterance_refs, shot.utterance_refs);
+    assert.ok(production.draft.director.source.utterances.some((u: any) => u.text === "原版对白"));
+
+    const media = { url: "/media/video%3Alate", storageKey: "video:late", mimeType: "video/mp4" };
+    const finished = f.db.updateTask(child.id, { status: finalStatus, progress: 1 });
+    for (let n = 0; n < 2; n++) {
+        const writer = n === 0 ? f.db : new BackendDatabase(path.join(f.directory, "db.sqlite"));
+        try { assert.ok(writer.writeBackH3Task(writer.getTask(finished.id)!, binding, finalStatus === "succeeded" ? media : null)); }
+        finally { if (writer !== f.db) writer.close(); }
+        assert.equal(live().resultStorageKey, take.storageKey); assert.equal(live().generationLogId, take.generationLogId);
+        assert.equal(live().prompt, authoredPrompt); assert.equal(live().status, "success"); assert.equal(live().runtimeTaskId, "");
+        assert.equal(live().duration, 7); assert.equal(live().inputOutdated, false);
+        assert.deepEqual(clips().find(s => s.id === siblingId), siblingBefore);
+        assert.equal(live().results.filter((r: any) => r.taskId === child.id).length, finalStatus === "succeeded" ? 1 : 0);
+    }
+});
 test("Studio restores a matching take without requiring generation, but does not certify altered settings", async t => {
     const f = await historyFixture(t), op = f.result("segment", "seg2", "video:freshness-history");
     const baseline = f.episode.get("ep"), group = baseline.draft.clipGroups[1];
@@ -1407,7 +1482,7 @@ test("Studio HTTP restores the exact legacy unnumbered H3 take and rejects confl
         const restored = current().draft.clipGroups.find(g => g.id === op.targetId)?.selectedResult;
         assert.equal(restored?.generationLogId, op.generationLogId); assert.equal(restored?.taskId, parentId);
         const incomplete = body.production.writeDiagnostics?.some((warning: any) => warning.code === "HISTORY_INPUT_SNAPSHOT_INCOMPLETE") === true;
-        assert.equal(incomplete, variant === "no-shot-text");
+        assert.equal(incomplete, true, "legacy v1 content and timing-only archives cannot attest complete shot/dialogue restoration");
     }
 });
 

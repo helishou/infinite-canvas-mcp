@@ -15,6 +15,7 @@ import {
     fetchProductionBatches,
     fetchBackendAssets,
     fetchBackendGenerationLogs,
+    findHistoricalSelectionReceipt,
     fetchClipVideosCurrent,
     BackendApiError, fetchVersionCompareVersions, fetchDramaVersionDurations, type StudioVersionDuration,
     type ClipVideoTruth, type SelectedClipOutputState, type SelectedClipOutputReviewReason,
@@ -1824,11 +1825,16 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
         // Once the formal operation is attempted, a rejected or lost response
         // cannot authorize a second independent canvas write.
-        if (!version.canvasKept) {
+        // The visible page is bounded. A retained log ID can still have the full
+        // original take further back in history; check it before using video-only restore.
+        const formalLogId = version.canvasKept ? version.retainedLogId && (await findHistoricalSelectionReceipt(version.retainedLogId,
+            { projectId: target.canvasId, nodeId: target.nodeId, segmentId: target.canvasSegmentId, storageKey: version.storageKey })).exists
+            ? version.retainedLogId : undefined : version.id;
+        if (formalLogId) {
             const prod = (await fetchEpisodeProduction(episodeId)).production;
             const receipt = await editEpisodeProduction(episodeId, Number(prod?.revision || 0), [{
                 type: "select_director_result", targetKind: "segment", targetId: segmentId,
-                nodeId: target.nodeId, generationLogId: version.id, storageKey: version.storageKey,
+                nodeId: target.nodeId, generationLogId: formalLogId, storageKey: version.storageKey,
                 canvasRevision: Number(target.project.revision || 0),
             }]);
             await refreshEpisode(episodeId);

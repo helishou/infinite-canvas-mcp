@@ -1426,6 +1426,10 @@ export type BackendGenerationLog = {
     waitReason?: string;
 };
 
+export function findHistoricalSelectionReceipt(id: string, scope: { projectId: string; nodeId: string; segmentId: string; storageKey: string }) {
+    return request<{ ok: boolean; exists: boolean }>("GET", `/generation-logs/${encodeURIComponent(id)}/selection-receipt?${new URLSearchParams(scope)}`);
+}
+
 export function fetchBackendGenerationLogs(options: { projectId?: string; dramaId?: string; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: string; from?: string; to?: string; limit?: number; offset?: number; summary?: boolean; mediaDuration?: boolean } = {}, signal?: AbortSignal) {
     const params = new URLSearchParams();
     // dramaId：按剧目过滤（后端解析分集画布后按 project_id IN (...) 匹配），避免跨剧目混入生成记录。

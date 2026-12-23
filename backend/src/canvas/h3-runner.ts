@@ -9,7 +9,7 @@ import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { Stores } from "../stores/types.js";
-import { writeBackH3Task } from "./h3-task-writeback.js";
+import { writeBackH3Task, manualSelectionWins, selectionAtStart } from "./h3-task-writeback.js";
 import { createLogger } from "../logger.js";
 import { h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
@@ -354,13 +354,14 @@ export class CanvasH3Runner {
         // A released Clip also belongs to the current selection, not the old decision.
         if (!project || clip?.runtimeTaskId !== task.id || (clip.parentTaskId && clip.parentTaskId !== task.id)
             || clip.firstPassFingerprint !== pending.firstPassFingerprint || clip.firstPassResult !== pending.firstPassResult) return;
+        const keepSelection = manualSelectionWins(clip, selectionAtStart(task, pending.nodeId, pending.segmentId));
         const previous = pending.previousOutput;
         this.stores.projects.applyOperations(projectId, Number(project.revision || 0), [{
             type: "update_h3_segment", nodeId: pending.nodeId, segmentId: pending.segmentId,
             expectedFields: { runtimeTaskId: task.id, parentTaskId: clip.parentTaskId, firstPassFingerprint: pending.firstPassFingerprint, firstPassResult: pending.firstPassResult },
             patch: {
-                result: previous.result || "", resultStorageKey: previous.resultStorageKey || "", cacheFingerprint: previous.cacheFingerprint || "",
-                firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "", runtimeTaskId: "", parentTaskId: "", status: "cancelled",
+                ...(keepSelection ? {} : { result: previous.result || "", resultStorageKey: previous.resultStorageKey || "", cacheFingerprint: previous.cacheFingerprint || "" }),
+                firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "", runtimeTaskId: "", parentTaskId: "", status: keepSelection ? "success" : "cancelled",
             },
         }], { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "H3 放弃一采" } });
     }
@@ -881,7 +882,8 @@ export class CanvasH3Runner {
                     // keep_first_pass 决议已持久化，节点投影与 completed 事件可安全重放。
                     const keptFingerprint = pending.outputFingerprint || pending.firstPassFingerprint;
                     effectiveFingerprints.set(key, keptFingerprint);
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "", cacheFingerprint: keptFingerprint, firstPassReady: false, status: "success", runtimeTaskId: "", parentTaskId: "" });
+                    const keepSelection = manualSelectionWins(this.segmentFor(input.projectId, plan), selectionAtStart(task, plan.nodeId, plan.segmentId));
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { ...(keepSelection ? {} : { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "", cacheFingerprint: keptFingerprint }), firstPassReady: false, status: "success", runtimeTaskId: "", parentTaskId: "" });
                     const output = { url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, mimeType: "video/mp4" };
                     task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: keptFingerprint } })!;
                     if (!task) throw new Error("H3 保留一采决议冲突");
@@ -992,7 +994,12 @@ export class CanvasH3Runner {
                     const correction = child.status === "failed" && child.kind === "canvas-video" && child.result?.engineFailureCode === MISSING_RUNNER_NODE;
                     failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), { segmentId: plan.segmentId, message });
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message, ...(correction ? { code: MISSING_RUNNER_NODE } : {}) });
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: correction ? "validation" : classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
+                    const live = this.segmentFor(input.projectId, plan);
+                    if ((!live.runtimeTaskId || live.runtimeTaskId === child.id) && (!live.parentTaskId || live.parentTaskId === task.id)) {
+                        const keepSelection = manualSelectionWins(live, selectionAtStart(task, plan.nodeId, plan.segmentId));
+                        this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { ...(keepSelection ? { status: "success", progress: 1, errorDetails: "", failureLayer: "" }
+                            : { status: "error", errorDetails: message, failureLayer: correction ? "validation" : classifyH3Failure(message) }), runtimeTaskId: "", parentTaskId: "" });
+                    }
                     continue;
                 }
                 const settled = await this.settleSuccessfulClip(task, plan, planIndex, plans.length, child, output, cache, completedOutput(), confirmation, secondPass);
@@ -1077,12 +1084,15 @@ export class CanvasH3Runner {
         const completedFingerprint = h3ConfirmationKind(cache.segment, cache.params) && !secondPass ? "" : cache.outputFingerprint;
         // Same bytes can belong to two different generations. During replay, only the
         // exact child receipt can stand in for the CAS that already released the Clip.
-        const alreadyWritten = (!replay || (!segment.runtimeTaskId && !segment.parentTaskId && selectedH3Take(segment)?.taskId === child.id)) && String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
-        if (replay && !alreadyWritten && (segment.runtimeTaskId !== child.id || segment.parentTaskId && segment.parentTaskId !== task.id)) return null;
+        const historyOnly = manualSelectionWins(segment, selectionAtStart(task, plan.nodeId, plan.segmentId));
+        const archived = historyOnly && Array.isArray(segment.results) && segment.results.some(r => r.taskId === child.id
+            && r.generationLogId === recordOf(child.params.canvasBinding).generationLogId && r.storageKey === output.storageKey);
+        const alreadyWritten = archived || !historyOnly && (!replay || (!segment.runtimeTaskId && !segment.parentTaskId && selectedH3Take(segment)?.taskId === child.id)) && String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
+        if (replay && !historyOnly && !alreadyWritten && (segment.runtimeTaskId !== child.id || segment.parentTaskId && segment.parentTaskId !== task.id)) return null;
         if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: completedFingerprint, firstPassReady: false })) {
             return null;
         }
-        if (alreadyWritten && (segment.cacheFingerprint !== completedFingerprint || segment.firstPassReady !== false)) {
+        if (!historyOnly && alreadyWritten && (segment.cacheFingerprint !== completedFingerprint || segment.firstPassReady !== false)) {
             this.patchSegment(projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: completedFingerprint, firstPassReady: false });
         }
         const media = [...previousMedia, output];
@@ -1179,7 +1189,8 @@ export class CanvasH3Runner {
             patch: {
                 status: "awaiting_confirmation", parentTaskId: task.id, runtimeTaskId: task.id, firstPassReady: true,
                 firstPassResult: pending.firstPassResult, firstPassStorageKey: pending.firstPassStorageKey || "", firstPassFingerprint: pending.firstPassFingerprint,
-                result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "",
+                ...(manualSelectionWins(segment, selectionAtStart(task, pending.nodeId, pending.segmentId)) ? {}
+                    : { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "" }),
             },
         }];
         // 顶层由 Clip 状态聚合，不能作为单段确认归属；另一任务占据顶层时，
@@ -1216,7 +1227,7 @@ export class CanvasH3Runner {
                 && (segment.parentTaskId || segment.status === "awaiting_confirmation" && segment.runtimeTaskId));
             const operations: CanvasOperation[] = owned.map((segment) => ({
                 type: "update_h3_segment", nodeId: String(node.id), segmentId: String(segment.id),
-                patch: { status, progress: task.progress, ...(heldChildId && segment.runtimeTaskId === heldChildId
+                patch: { status: manualSelectionWins(segment, selectionAtStart(task, String(node.id), String(segment.id))) && !heldChildId ? "success" : status, progress: task.progress, ...(heldChildId && segment.runtimeTaskId === heldChildId
                     ? status === "cancelled" ? { runtimeTaskId: "", parentTaskId: "", recoverableVideoTaskId: heldChildId }
                         : { runtimeTaskId: heldChildId, parentTaskId: task.id } : { runtimeTaskId: "", parentTaskId: "", recoverableVideoTaskId: "" }),
                     ...(status === "error" || heldChildId && segment.runtimeTaskId === heldChildId

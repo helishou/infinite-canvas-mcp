@@ -1,6 +1,6 @@
 import { REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue } from "@basketikun/canvas-agent/generation-contract";
-import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
@@ -470,12 +470,13 @@ export class H3RunPlanner {
                     if (historical) states.push({ nodeId: id, segmentId, state: "history_only" });
                     return;
                 }
+                const restoredTake = !!segment.historySelectionId && selectedH3Take(segment)?.source === "restore";
                 const media = this.stores.media.meta(segment.resultStorageKey);
                 if (!media?.mimeType.startsWith("video/") || !this.clips.hasSelectedArchive(segment)) {
                     states.push({ nodeId: id, segmentId, state: "archive_missing" });
                 } else if (segment.inputOutdated === true || staleInputs.has(storyboardTargetKey(id, segmentId))) {
                     states.push({ nodeId: id, segmentId, state: "outdated" });
-                } else if (segment.firstPassReady === true || ["loading", "queued", "running", "error", "failed", "cancelled", "awaiting_confirmation"].includes(String(segment.status))) {
+                } else if (!restoredTake && (segment.firstPassReady === true || ["loading", "queued", "running", "error", "failed", "cancelled", "awaiting_confirmation"].includes(String(segment.status)))) {
                     states.push({ nodeId: id, segmentId, state: "history_only" });
                 } else {
                     const target = storyboardTargetKey(id, segmentId);
@@ -483,9 +484,9 @@ export class H3RunPlanner {
                         timingMissing.has(target) ? "missing_timing"
                         : scheduleIssues.has(target) ? "schedule_issue"
                         : !segment.prompt?.trim() ? "missing_prompt"
-                        : segment.status !== "success" ? "incomplete_status"
+                        : !restoredTake && segment.status !== "success" ? "incomplete_status"
                         : !segment.cacheFingerprint ? "missing_fingerprint"
-                        : !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true) ? "input_comparison_unavailable"
+                        : !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, restoredTake ? { ...segment, firstPassReady: false } : segment, true) ? "input_comparison_unavailable"
                         : undefined;
                     states.push(reviewReason ? { nodeId: id, segmentId, state: "unverified", reviewReason } : { nodeId: id, segmentId, state: "current" });
                 }

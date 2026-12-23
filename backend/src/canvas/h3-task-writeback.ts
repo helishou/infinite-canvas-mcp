@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { Stores } from "../stores/types.js";
@@ -59,13 +60,23 @@ export function h3ResultHistory(clip: Record<string, unknown>, next: Record<stri
     return prepend ? [result, ...kept] : [...kept, result];
 }
 
+/** The frozen run and the selected take are independent. Never compare by bytes or timestamps. */
+export function selectionAtStart(task: RuntimeTask | null | undefined, nodeId: string, segmentId: string): string {
+    const plan = task?.input?.runPlan as { project?: { nodes?: Array<{ id?: string; metadata?: { segments?: Array<{ id?: string; historySelectionId?: string }> } }> } } | undefined;
+    return String(plan?.project?.nodes?.find(n => n.id === nodeId)?.metadata?.segments?.find(s => s.id === segmentId)?.historySelectionId || "");
+}
+export function manualSelectionWins(segment: Record<string, unknown>, original: string): boolean {
+    return Boolean(segment.historySelectionId && segment.resultStorageKey && segment.historySelectionId !== original);
+}
 /** Common runtime patch for verified restores; do not infer a task from the node's live state. */
 export function restoredH3Output(clip: Record<string, unknown>, output: Record<string, unknown>) {
     const url = `/media/${encodeURIComponent(String(output.storageKey))}`;
+    const hasOwner = Boolean(clip.runtimeTaskId || clip.parentTaskId);
     return {
+        historySelectionId: randomUUID(), cacheFingerprint: "",
         result: url, resultStorageKey: output.storageKey, generationLogId: output.generationLogId || "",
         results: h3ResultHistory(clip, { ...output, url, source: "restore" }, true),
-        status: "success", progress: 1, runtimeTaskId: "", parentTaskId: "", errorDetails: "", cacheFingerprint: "",
-        firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "",
+        ...(hasOwner ? {} : { status: "success", progress: 1, runtimeTaskId: "", parentTaskId: "", errorDetails: "",
+            firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "" }),
     };
 }

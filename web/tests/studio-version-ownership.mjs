@@ -6,8 +6,8 @@ const source = {
 };
 const currentKey = id => "video:" + id;
 const nodes = ["A1", "A2"].map(id => ({
-    id: "node-" + id, type: "minimax-h3:video", metadata: { segments: [{
-        id: "same-local-id", status: "success", duration: 2, prompt: "镜头准备好",
+    id: "node-" + id, type: "minimax-h3:video", metadata: { ...(id === "A2" ? { status: "loading", runtimeTaskId: "in-flight-parent" } : {}), segments: [{
+        id: "same-local-id", status: id === "A2" ? "loading" : "success", ...(id === "A2" ? { parentTaskId: "in-flight-parent", runtimeTaskId: "in-flight-child" } : {}), duration: 2, prompt: "镜头准备好",
         productionClipProjection: { targetId: id }, resultStorageKey: currentKey(id),
         results: [{ storageKey: currentKey(id) }, ...(id === "A1" ? [{ storageKey: "video:kept-no-log" }] : [])],
     }] },
@@ -93,6 +93,21 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         return route.fallback();
     });
     await page.goto(origin + "/tests/studio-version-ownership.html?dramaId=demo&episodeId=ep0&theme=" + theme, { waitUntil: "commit" });
+    if (process.argv.includes("--active-history")) {
+        page.setDefaultTimeout(120_000);
+        await page.getByRole("button", { name: "分镜", exact: true }).click();
+        await page.getByRole("button", { name: "打开第 2 段", exact: true }).click();
+        const row = page.locator('[data-studio-version="log-A2-later"]');
+        await row.getByRole("button", { name: "设为当前", exact: true }).click();
+        await page.locator(".ant-popconfirm").getByRole("button", { name: "设为当前", exact: true }).click();
+        await row.getByText("当前", { exact: true }).waitFor();
+        assert.equal(restores.length, 1);
+        assert.equal(restores[0].ops[0].generationLogId, "log-A2-later");
+        await page.waitForFunction(text => [...document.querySelectorAll("[data-studio-seg-prompt-input]")].some(el =>
+            el.textContent === text || el.value === text), restoredPrompt);
+        console.log("Studio: selected archived version during generation; one formal POST, current badge and original prompt read back.");
+        return;
+    }
     await page.locator('[data-studio-panel="script"]').waitFor({ timeout: 60_000 });
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const open = async (n, id) => {
