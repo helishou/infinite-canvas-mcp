@@ -51,7 +51,7 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
-
+import { StudioHostedEpisodeQueue } from "./studio-hosted-episode-queue";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -688,7 +688,7 @@ function DramaStudioInner() {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
         sourceChapterTruth, firstSampleReady,
-        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
+        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
     } = data;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
@@ -709,20 +709,6 @@ function DramaStudioInner() {
     }, [pipelineOwner, dramaId, episodes.length]);
 
     const { t } = useTranslation();
-    useEffect(() => {
-        const onEpisodeResult = (event: Event) => {
-            const { type, payload } = (event as CustomEvent).detail ?? {};
-            if (!dramaId || payload?.dramaId !== dramaId || !["production.run.completed", "production.run.blocked"].includes(type)) return;
-            const episode = episodes.find(ep => ep.id === payload.episodeId);
-            if (!episode) return;
-            const completed = type === "production.run.completed";
-            message.open({ type: completed ? "success" : "warning", key: payload.jobId,
-                content: t(completed ? "studioLayout.episodeDone" : "studioLayout.episodeBlocked", { episode: episode.no }) });
-            void refreshAll().catch(() => undefined);
-        };
-        window.addEventListener("backend-event", onEpisodeResult);
-        return () => window.removeEventListener("backend-event", onEpisodeResult);
-    }, [dramaId, episodes, message, refreshAll, t]);
     const [controlsOpen, setControlsOpen] = useState(false);
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
@@ -829,6 +815,7 @@ function DramaStudioInner() {
             : reason;
     const pauseExplanation = pauseReasonLabel(backendPauseReason) || t("studioLayout.pauseExplanation");
     const [queueOpen, setQueueOpen] = useState(false);
+    const [shotToolbarHost, setShotToolbarHost] = useState<HTMLDivElement | null>(null);
     const shortQueue = useSyncExternalStore(subscribeStudioViewport, shortStudioViewport, () => false);
     const [queueFocusEpisode, setQueueFocusEpisode] = useState<string | null>(null);
     const [queueFilter, setQueueFilter] = useState<"all" | "active" | "failed">("all");
@@ -1926,7 +1913,7 @@ function DramaStudioInner() {
         ? (queueDetail.stage === "prompts" ? "prompt" : queueDetail.stage === "video" ? "video" : undefined)
         : undefined;
 
-    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue") => {
+    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue" | "hosted") => {
         const episodeId = item.episodeId;
         const episode = episodes.find(candidate => candidate.id === episodeId);
         if (!episodeId || !episode || episode.archived) return void message.warning("该分集已删除或归档，只保留历史失败记录");
@@ -1957,7 +1944,7 @@ function DramaStudioInner() {
                 if (origin === "queue") return setQueueDetail(current => current && { ...current, segmentUnavailable: true });
                 return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
             }
-            if (origin === "queue") { setQueueDetail(null); setQueueOpen(false); }
+            if (origin === "queue" || origin === "hosted") { setQueueDetail(null); setQueueOpen(false); }
             setInboxSegmentFocus(target);
             setEpisodeRailOpen(false);
             openEpisodeWorkspace(episodeId, "shots");
@@ -2164,12 +2151,14 @@ function DramaStudioInner() {
         });
     };
 
-    const changePipeline = async (action: PipelineRequest["action"]) => {
+    const changePipeline = async (action: PipelineRequest["action"], includeBatch = false) => {
         if (!dramaId || cannotToggle) return;
         const owner = pipelineOwner;
         setRequest({ owner, action, state: "submitting" });
         pipelineReadVersion.current++;
         try {
+            const running = includeBatch && batches.find(b => ["running", "checking", "compiling", "applying"].includes((b.status || "").toLowerCase()));
+            if (running && action !== "开始制作") await toggleBatch(running.runId, action === "暂停" ? "pause" : "resume");
             if (activePipelineOwner.current !== owner) return;
             const result = action === "开始制作" ? await startDramaPipeline(dramaId, pipelineOpts)
                 : action === "暂停" ? await pauseDramaPipeline(dramaId) : await resumeDramaPipeline(dramaId);
@@ -2198,7 +2187,7 @@ function DramaStudioInner() {
         // POST 成功、回读失败：保留“已受理”，不能误报“开始制作失败”或允许重复启动。
         await readPipeline();
     };
-    const handleTogglePause = () => changePipeline(runLabel);
+    const handleTogglePause = () => changePipeline(runLabel, true);
 
     /** 影策语义：暂停不是硬闸门。点生成/重试时先把全局暂停转回运行（对应暂停横幅里那句
      *  「重新改编、生成视频或重试会自动继续制作」），失败则抛出由调用方就地提示。 */
@@ -2411,7 +2400,7 @@ function DramaStudioInner() {
                     } : {}),
                 };
             }),
-            ...batches.map((b) => ({
+            ...batches.filter(b => !b.hosted).map((b) => ({
                 id: b.runId, title: `批次 v${b.version} · ${b.targets?.length || 0} 目标`,
                 error: b.error || "", status: (b.status || "").toLowerCase(), episodeId: b.episodeId,
                 // 批次没有「提示词」：plan 是编排器内部计划，塞进 prompt 会让详情标题与内容不符（影策 job-detail 的提示词是真发出去的 prompt）。
@@ -2870,9 +2859,9 @@ function DramaStudioInner() {
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content"
-            className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
-            {queueOpen ? t("studioLayout.closeQueue") : t("studioLayout.dramaQueue")}
-
+            className="flex h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 hover:bg-foreground/5 hover:text-foreground md:h-8">
+            {!queueOpen && (retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued))) && <span aria-label={retryCount ? t("studioLayout.queueHasFailure") : t("studioLayout.queueActive")} className={cn("size-2 shrink-0 rounded-full", retryCount ? "bg-rose-500" : "bg-sky-500")} />}
+            {queueOpen ? t("studioLayout.closeQueue") : shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue")}
             <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
         </button>
     );
@@ -3269,7 +3258,7 @@ function DramaStudioInner() {
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
-                    {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-2 py-2 lg:gap-y-2 lg:px-5">
+                    {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4">
                         <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
                                 onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
@@ -3277,7 +3266,7 @@ function DramaStudioInner() {
                                 <List className="hidden size-4 min-[375px]:block" /> {t("studioLayout.episodes")}
                             </button>
                             <span className="col-start-2 row-start-1 shrink-0 text-xs text-muted-foreground max-[375px]:text-[11px]">
-                                {current ? `第 ${current.no} 集 · ${headStageLabel(current, { reviewing, rendering })}` : "未选择剧集"}
+                                {current ? (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? headStageLabel(current, { reviewing, rendering }) : `第 ${current.no} 集 · ${headStageLabel(current, { reviewing, rendering })}`) : "未选择剧集"}
                             </span>
                             {/* 影策 detail.tsx:602-633 的 eyebrow（集号·阶段）与标题是两行；本地并排在同一行，
                                 用极细分隔线断开，避免「第1集·排队中 第1集·标题」读起来像连成一串。 */}
@@ -3318,14 +3307,13 @@ function DramaStudioInner() {
                                     <Pencil className="size-3.5" />
                                 </button>
                             ) : null}
-                            {/* 影策 detail.tsx:635-639：镜头数 + 时长（formatDuration）；场次/段数影策不显示，本地也不再堆。 */}
-                            <span
-                                className="col-start-3 row-start-1 whitespace-nowrap text-right text-[11px] text-muted-foreground"
-                                title="镜头数与预计时长（来自真实制作稿）"
-                            >
-                                {shots.length} 镜{headDurationSec > 0 ? ` · ${Math.floor(headDurationSec / 60)}分${String(Math.round(headDurationSec % 60)).padStart(2, "0")}秒` : ""}
-                            </span>
-                            {current ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
+                            {/* Shot count lives on the single storyboard control; duration is shown once beside the title. */}
+                            {(headDurationSec > 0 || activeStudioTab !== "shots") && <span className="col-start-3 row-start-1 whitespace-nowrap text-right text-[11px] text-muted-foreground">
+                                {activeStudioTab !== "shots" && <>{shots.length} 镜{headDurationSec > 0 && " · "}</>}
+                                {headDurationSec > 0 && `${Math.floor(headDurationSec / 60)}:${String(Math.round(headDurationSec) % 60).padStart(2, "0")}`}
+                            </span>}
+                            {current && activeStudioTab !== "shots" ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
+                            {activeStudioTab === "shots" && <div ref={setShotToolbarHost} data-studio-shot-toolbar-slot className="col-span-full min-w-0 empty:hidden lg:ml-1 lg:flex-1" />}
                             {activeStudioTab !== "shots" && <StudioEpisodeIssues key={current?.id} issues={currentIssues} />}
                         </div>
                         {/* 右组：分页 + 「…」+ 主操作。shrink-0 保证按钮自身不被压缩；整组放不下时由外层
@@ -3492,6 +3480,7 @@ function DramaStudioInner() {
                                     clipFailureByTarget={clipFailureByTarget}
                                     dramaId={dramaId}
                                     issues={currentIssues}
+                                    shotToolbarHost={shotToolbarHost}
                                     composing={composingIds.has(current.id)}
                                     paused={paused}
                                     onAutoResume={resumeIfPaused}
@@ -3744,9 +3733,11 @@ function DramaStudioInner() {
                     {queueToggle}
                 </div>}
                 <div id="studio-queue-content" data-expanded={queueOpen} className={shortQueue ? (queueOpen
-                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-studio-queue-list]]:max-h-none"
-                    : "hidden") : undefined}>
-
+                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-hosted-clips]]:max-h-none [&_[data-studio-queue-list]]:max-h-none"
+                    : "hidden") : !queueOpen ? "xl:flex xl:items-center xl:[&>[data-hosted-episode]]:shrink-0 xl:[&>[data-hosted-episode]]:border-b-0 xl:[&>[data-hosted-episode]]:border-r xl:[&>[data-studio-global-queue-summary]]:flex-1" : undefined}>
+                {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
+                    scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
+                    expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">
@@ -3821,8 +3812,9 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className="flex min-h-[48px] flex-wrap items-center gap-x-1 gap-y-1 py-1 pl-2 pr-28 text-xs tabular-nums md:gap-x-4 md:pl-4">
-                    {(() => {
+                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-12 py-1" : "min-h-10 md:min-h-8")}>
+                    {!queueOpen && !shortQueue && queueToggle}
+                    {queueOpen && (() => {
                         if (!bottom || progress.state === "unavailable") return (
                             <span className="text-muted-foreground">{progress.state === "unavailable" ? "队列状态暂不可用" : "尚未获取队列记录"}</span>
                         );
@@ -3841,7 +3833,7 @@ function DramaStudioInner() {
                         jobCounts.failed 是按行计数（含同段两行失败时计2），失败页签按段去重后计1——
                         故待重试直接取 errorInbox.length（已按 jobId/段去重、与 failures 页签逐行对应），
                         不再 jobCounts.failed + errorInbox 双计（2026-12-12 实证双计成「待重试5 vs 页签7」）。 */}
-                    {retryCount > 0 ? (
+                    {queueOpen && retryCount > 0 ? (
                         <>
                             <button type="button" data-studio-global-failures className="inline-flex min-h-8 items-center gap-1 rounded px-1 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
                                 onClick={() => { setQueueFilter("failed"); setQueueOpen(true); }} aria-label={t("studioLayout.openQueueFailures", { count: retryCount })}>
@@ -3857,7 +3849,7 @@ function DramaStudioInner() {
                             </button>}
                         </>
                     ) : null}
-                    <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 text-muted-foreground md:gap-4">
+                    {queueOpen && <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 text-muted-foreground md:gap-4">
                         {(() => {
                             const b = pipeline?.budget;
                             if (!b) return null;
@@ -3876,7 +3868,7 @@ function DramaStudioInner() {
                             );
                         })()}
                         {!shortQueue && queueToggle}
-                    </div>
+                    </div>}
                 </div>
                 </div>
             </div>

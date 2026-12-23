@@ -1,8 +1,8 @@
+import { createPortal } from "react-dom";
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
-import { generateDramaPipelineEpisode } from "@/services/backend-api";
 import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioEpisodeKey, studioEpisodeRunQuery, studioSharedCanvasQuery } from "./studio-queries";
+import { refreshStudioClipInputs, refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import { StudioEpisodeIssues, type EpisodeIssue } from "./studio-episode-issues";
@@ -13,9 +13,9 @@ import {
     AlertCircle, LoaderCircle, Loader2, Check, Eye, Info, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
     ArrowUpToLine, ArrowDownToLine, ArrowUp, ArrowDown, RotateCcw, Wrench,
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
-    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
+    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown,
 } from "lucide-react";
-import type { DramaEpisodeRunProgress, EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
+import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
@@ -2580,9 +2580,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
-    ep: StudioEpisode; issues: EpisodeIssue[]; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
-
+function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
+    ep: StudioEpisode; issues: EpisodeIssue[]; shotToolbarHost?: HTMLElement | null; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
@@ -2639,7 +2638,7 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
         setPromptWritingById((prev) => { let next = prev; for (const s of segs) { const id = str(s.id); const ps = str((s.state as any)?.promptStatus || "").toLowerCase(); if (id && prev[id] && ["failed", "ready"].includes(ps) && next === prev) { next = { ...prev }; } if (id && next !== prev && next[id] && ["failed", "ready"].includes(ps)) delete (next as any)[id]; } return next; });
         setPromptWriteErrorsById((prev) => { let next: any = prev; for (const s of segs) { const id = str(s.id); const ps = str((s.state as any)?.promptStatus || "").toLowerCase(); if (id && prev[id] && ["failed", "ready"].includes(ps)) { if (next === prev) next = { ...prev }; delete next[id]; } } return next; });
     }, [production]);
-    const { cards, shots, segments, totalSec, promptReady, videoReady, fps } = useMemo(() => boardData(production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById), [production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById]);
+    const { cards, shots, segments, promptReady, videoReady, fps } = useMemo(() => boardData(production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById), [production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById]);
     /** 段弹窗镜头正文高亮用的设定名（角色/场景/道具真名，长度≥2，长名优先）。 */
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
@@ -2717,12 +2716,6 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
         ...studioEpisodeCanvasQuery(studioScope, ep.id, ep.canvasId ?? null),
         // The workbench already owns fetching and refreshing this query. Here we observe its raw fields.
         enabled: false,
-    });
-    // 整集后台生成（流水线里本轮登记的段作业 + 合成作业）的只读进度：有运行 3s 刷新，无运行 15s 探测一次。
-    const episodeRunProgress = useQuery({
-        ...studioEpisodeRunQuery(dramaId ? studioScope : [backendUrl, null], dramaId ? ep.id : null),
-        enabled: Boolean(dramaId),
-        refetchInterval: (query) => (query.state.data ? 3000 : 15000),
     });
     const panelSnapshot = useMemo(() => {
         if (!editingSegmentId || !panelCanvas.data) return { target: null, error: "" };
@@ -2930,30 +2923,6 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
     const batchSkipped = selected.size - toGenerate.length;
     const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
     const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, includeCompleted, batchSettingsRevision, [...selected].sort()]);
-    const episodeRequest = useRef<{ intent: string; operationId: string; busy: boolean } | null>(null);
-    const enqueueEpisode = async () => {
-        if (!dramaId || episodeRequest.current?.busy || batchGenerating || toGenerate.length !== cards.length) return;
-        const req = episodeRequest.current?.intent === batchIntent ? episodeRequest.current
-            : { intent: batchIntent, operationId: crypto.randomUUID(), busy: false };
-        episodeRequest.current = req;
-        req.busy = true;
-        setBatchGenerating(true);
-        try {
-            const result = await generateDramaPipelineEpisode(dramaId, ep.id, {
-                operationId: req.operationId, resolution: batchVideoResolution || undefined, forceRegenerate: includeCompleted,
-            });
-            episodeRequest.current = null;
-            message.success(t("studioLayout.episodeQueued", { count: result.requested }));
-            void studioClient.invalidateQueries({ queryKey: studioEpisodeKey(studioScope, ep.id, "episode-run") });
-            void onChanged?.();
-        } catch (error) {
-            if (error instanceof BackendApiError && error.status === 400) episodeRequest.current = null;
-            message.error(error instanceof Error ? error.message : String(error));
-        } finally {
-            req.busy = false;
-            setBatchGenerating(false);
-        }
-    };
     const batchScope = JSON.stringify([batchIntent, production?.revision,
         toGenerate.map(card => [card.id, segmentVideoModels[card.id]]), config.videoModel]);
     const batchScopeRef = useRef(batchScope);
@@ -4004,11 +3973,9 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
     const [boardW, boardH] = boardAspect.split("/").map(Number);
     const boardLandscape = !boardW || !boardH ? true : boardW >= boardH;
 
-    return (
-        <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
-            {/* 顶部工具条（对齐影策 .drama-board-toolbar：单行统计 + 双进度 + 顺序提示） */}
-            <div className="sticky top-0 z-10 flex min-h-12 shrink-0 items-center border-b border-border bg-background/85 px-2 py-1.5 backdrop-blur md:px-5 md:py-2" data-studio-progress>
-                <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-2">
+    const toolbar = (
+            <div className={cn("min-w-0 shrink-0", selected.size ? "border-b border-border px-2 py-1 md:px-4" : "")} data-studio-progress>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     {selected.size ? (
                         <>
                             {/* 影策 .drama-board-toolbar.is-selecting：选中后工具条整体换成批量动作，不再另放底浮条。 */}
@@ -4066,13 +4033,6 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
                                     <ChevronRight aria-hidden className="size-3 rotate-90" />
                                 </button>
                             </Dropdown>
-                            {dramaId && cards.length > 0 && selected.size === cards.length && (
-                                <button type="button" disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || !!batchSkipped}
-                                    className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-border px-2 text-[11px] hover:bg-muted disabled:opacity-50"
-                                    onClick={() => void enqueueEpisode()}>
-                                    <Film className="size-3" />{t(includeCompleted ? "studioLayout.episodeRegenerate" : "studioLayout.episodeGenerate")}
-                                </button>
-                            )}
                             <Tooltip title={batchSkipped ? `${batchSkipped} 段提示词未就绪或正在生成，会跳过` : undefined}>
                                 <button type="button" onClick={confirmBatchGeneration} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
                                     title={paused ? "已暂停：提交前会先恢复制作" : undefined}
@@ -4105,51 +4065,43 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
                         </>
                     ) : (
                         <>
-                    <div className="flex shrink-0 items-baseline gap-1 text-[11px] text-muted-foreground">
-                        <span className="font-semibold text-foreground">{segments.length}</span> 段
-                        <span className="text-muted-foreground/40">·</span>
-                        <span className="font-semibold text-foreground">{shots.length}</span> 镜
-                        <span className="text-muted-foreground/40">·</span>
-                        <span className="font-semibold text-foreground">{formatSec(totalSec)}</span> 时长
-                    </div>
-                    {/* 进度条：文案 → 条 → 数字。提示词与视频同为成功绿填充（本页口径：写齐提示词=就绪，同视频一样满格），
-                        轨道用 bg-muted 这种调色板类：bg-foreground/<数字> 这类主题色透明度类在 dev 不一定生成规则，
-                        会退化成背景色、看起来像没渲染。 */}
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`提示词 ${promptReady}/${segments.length}`}>
-                        <span className="shrink-0">提示词</span>
-                        <span className="h-1 hidden w-[72px] shrink-0 overflow-hidden rounded-full bg-muted md:block">
-                            <span className="block h-full rounded-full bg-emerald-500 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (promptReady / segments.length) * 100 : 0}%` }} />
-                        </span>
-                        <span className="font-semibold text-foreground tabular-nums">{promptReady}/{segments.length}</span>
-                    </div>
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`视频 ${videoReady}/${segments.length}`}>
-                        <span className="shrink-0">视频</span>
-                        <span className="h-1 hidden w-[72px] shrink-0 overflow-hidden rounded-full bg-muted md:block">
-                            <span className="block h-full rounded-full bg-emerald-500 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (videoReady / segments.length) * 100 : 0}%` }} />
-                        </span>
-                        <span className="font-semibold text-foreground tabular-nums">{videoReady}/{segments.length}</span>
-                    </div>
-                    <Tooltip trigger={["hover", "focus", "click"]} title={t("studioLayout.tailOrderHint")}>
-                        <button type="button" aria-label={t("studioLayout.tailOrderHint")} className="rounded p-1 text-muted-foreground hover:text-foreground"><Info className="size-3.5" /></button>
-                    </Tooltip>
+                            <Popover trigger={["click"]} placement="bottomLeft" content={
+                                <div data-studio-progress-details className="max-w-[min(72vw,22rem)] space-y-2 text-xs">
+                                    <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 tabular-nums">
+                                        <dt>{t("studioLayout.promptReady")}</dt><dd>{promptReady}/{segments.length}</dd>
+                                        <dt>{t("studioLayout.currentVideos")}</dt><dd>{videoReady}/{segments.length}</dd>
+                                        <dt>{t("studioLayout.playableVideos")}</dt><dd>{cards.filter(c => c.videoUrl).length}/{segments.length}</dd>
+                                    </dl>
+                                    {(Object.keys(activity) as (keyof typeof activity)[]).some(key => activity[key] > 0) && <div className="flex flex-wrap gap-x-2 text-muted-foreground">
+                                        {(Object.keys(activity) as (keyof typeof activity)[]).filter(key => activity[key] > 0).map(key => <span key={key} data-studio-episode-count={key}>{t(`studioLayout.clipActivity.${key}`, { count: activity[key] })}</span>)}
+                                    </div>}
+                                    {!!batchOutcomeByTarget.size && <p>{t("studioLayout.lastBatchReceipt", { count: batchOutcomeByTarget.size })}</p>}
+                                    <p className="text-muted-foreground">{t("studioLayout.tailOrderHint")}</p>
+                                </div>
+                            }>
+                                <button type="button" data-studio-progress-toggle aria-label={t("studioLayout.showEpisodeProgress")}
+                                    className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded px-1 text-xs tabular-nums hover:bg-muted lg:min-h-8">
+                                    {t("studioLayout.boardCounts", { segments: segments.length, shots: shots.length })}<ChevronDown className="size-3 text-muted-foreground" />
+                                </button>
+                            </Popover>
                         </>
                     )}
-                    {!selected.size && (Object.keys(activity) as (keyof typeof activity)[]).filter(key => activity[key] > 0).map(key =>
-                        <span key={key} data-studio-episode-count={key} className="text-[11px] tabular-nums text-muted-foreground">
-                            {t(`studioLayout.clipActivity.${key}`, { count: activity[key] })}
-                        </span>)}
                     <StudioEpisodeIssues key={ep.id} issues={episodeIssues} />
                     {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries
                         aria-expanded={showBoundaries} onClick={() => setShowBoundaries(value => !value)}
                         className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
                         {t("director.atomic.adjustBoundary")}
                     </button>}
-                    <button type="button" aria-label="切换矩阵视图" onClick={() => setMatrix(v => !v)} className="ml-auto rounded p-1 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" title={matrix ? "列表视图" : "矩阵视图"}>
+                    <button type="button" aria-label="切换矩阵视图" onClick={() => setMatrix(v => !v)} className="rounded p-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" title={matrix ? "列表视图" : "矩阵视图"}>
                         <Film className="size-4" />
                     </button>
                 </div>
             </div>
 
+    );
+    return (
+        <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
+            {shotToolbarHost && !selected.size ? createPortal(toolbar, shotToolbarHost) : toolbar}
             {production && canAdjustBoundaries && !selected.size && showBoundaries &&
                 <StudioClipBoundaries key={ep.id} episodeId={ep.id} revision={production.revision} shots={shots} segments={segments}
                     fps={fps} readOnly={Boolean(production.archivedAt)} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy
@@ -4157,8 +4109,7 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
             {/* 剧情段卡片列表（对齐影策 .drama-sg 卡片：320/400px 自动填充网格）。
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），
                 所以滚动容器放在外层，网格与提示同属滚动内容，不再是固定底栏。 */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-1 pt-3" data-studio-board-list>
-                {episodeRunProgress.data ? <EpisodeRunBanner progress={episodeRunProgress.data} /> : null}
+            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-1 pt-2 md:px-4" data-studio-board-list>
                 {prerunReport && prerunBannerView ? (
                     <div className="mb-3 rounded-lg border border-border bg-card px-3 py-2" data-studio-prerun-report>
                         <div className="flex items-center gap-2">
@@ -4221,7 +4172,7 @@ function ShotsPanel({ ep, issues, production, inboxSegmentFocus, onInboxSegmentF
                     </div>
                 ) : null}
 
-            <div ref={cardsRef} role="listbox" data-studio-segment-board aria-multiselectable aria-label="剧情段" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${boardLandscape ? 400 : 320}px, 1fr))` }} className="grid content-start items-stretch gap-2" aria-busy={modelsLoading}>
+            <div ref={cardsRef} role="listbox" data-studio-segment-board aria-multiselectable aria-label="剧情段" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${boardLandscape ? 400 : 320}px), 1fr))` }} className="grid content-start items-stretch gap-2" aria-busy={modelsLoading}>
                 {cards.map((c) => {
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
                     const videoStatusNorm = String(c.videoStatus || "").toLowerCase();
@@ -6166,8 +6117,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>
                         ) : null}
-                        {previewFinal && previewDuration > 0 && <div className="mt-2 text-muted-foreground">{t("studioLayout.cutDuration", { seconds: Math.round(previewDuration) })}</div>}
-                        <div className="mt-2 text-muted-foreground">{t("studioLayout.plannedDuration", { seconds: Math.round(totalSec), count: segments.length })}</div>
+                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段</div>
                         {segments.length > 0 && <div className="mt-1 text-muted-foreground" data-studio-final-readiness>{[
                             t("studioLayout.finalReadyCount", { ready: readiness.ready, total: segments.length }),
                             readiness.unverified > 0 && t("studioLayout.finalUnverifiedCount", { count: readiness.unverified }),
@@ -6239,8 +6189,9 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
+export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
     tab: DetailTab;
+    shotToolbarHost?: HTMLElement | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     episode: StudioEpisode;
@@ -6286,6 +6237,6 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel issues={issues} ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
+    if (tab === "shots") return <ShotsPanel issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }
