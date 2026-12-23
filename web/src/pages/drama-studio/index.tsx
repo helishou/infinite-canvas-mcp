@@ -1,4 +1,5 @@
 import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
+import "./studio-queue-bar.css";
 import { useTranslation } from "react-i18next";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -2860,13 +2861,15 @@ function DramaStudioInner() {
     // read the same backend snapshot both collapsed and expanded.
     const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
     const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
+    const queueLabel = shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue");
+    const queueActive = retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued));
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
-            aria-expanded={queueOpen} aria-controls="studio-queue-content"
-            className="flex h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 hover:bg-foreground/5 hover:text-foreground md:h-8">
-            {!queueOpen && (retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued))) && <span aria-label={retryCount ? t("studioLayout.queueHasFailure") : t("studioLayout.queueActive")} className={cn("size-2 shrink-0 rounded-full", retryCount ? "bg-rose-500" : "bg-sky-500")} />}
-            {queueOpen ? t("studioLayout.closeQueue") : shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue")}
-            <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
+            aria-expanded={queueOpen} aria-controls="studio-queue-content" aria-label={queueOpen ? t("studioLayout.closeQueue") : queueLabel}
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
+            <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : retryCount ? "bg-rose-500" : "bg-sky-500")} />
+            {queueLabel}
+            <ChevronDown aria-hidden="true" className={cn("size-3.5", !queueOpen && "rotate-180")} />
         </button>
     );
 
@@ -2922,7 +2925,7 @@ function DramaStudioInner() {
                             <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
                         </button>
                         <WorkspaceViewSwitcher
-                            inline={!canvasHost?.visible}
+                            studioAnchor
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
@@ -3732,13 +3735,9 @@ function DramaStudioInner() {
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
-            <div className="relative shrink-0 border-t border-border bg-card" data-studio-queue-bar>
-                {shortQueue && <div className="flex h-10 items-center gap-2 px-2 pr-28 text-xs" data-studio-short-queue>
-                    {queueToggle}
-                </div>}
-                <div id="studio-queue-content" data-expanded={queueOpen} className={shortQueue ? (queueOpen
-                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-hosted-clips]]:max-h-none [&_[data-studio-queue-list]]:max-h-none"
-                    : "hidden") : !queueOpen ? "xl:flex xl:items-center xl:[&>[data-hosted-episode]]:shrink-0 xl:[&>[data-hosted-episode]]:border-b-0 xl:[&>[data-hosted-episode]]:border-r xl:[&>[data-studio-global-queue-summary]]:flex-1" : undefined}>
+            <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>
+                <div className="studio-queue-anchor" data-studio-short-queue={shortQueue || undefined}>{queueToggle}</div>
+                <div id="studio-queue-content" data-expanded={queueOpen}>
                 {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
                     scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
                     expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
@@ -3816,8 +3815,7 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-12 py-1" : "min-h-10 md:min-h-8 xl:flex-nowrap xl:justify-between xl:gap-5")}>
-                    {!queueOpen && !shortQueue && queueToggle}
+                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-9 py-1" : "min-h-8 xl:flex-nowrap xl:justify-between xl:gap-5")}>
                     {(!shortQueue || queueOpen) && (() => {
                         if (!bottom || progress.state === "unavailable") return (
                             <span data-studio-queue-unavailable className={cn("text-muted-foreground", !queueOpen && "hidden xl:inline")}>{t(progress.state === "unavailable" ? "studioLayout.queueUnavailable" : "studioLayout.queueNoData")}</span>
@@ -3874,7 +3872,6 @@ function DramaStudioInner() {
                                 </span>
                             );
                         })()}
-                        {queueOpen && !shortQueue && queueToggle}
                     </div>}
                 </div>
                 </div>

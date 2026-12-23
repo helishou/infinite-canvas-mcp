@@ -23,7 +23,7 @@ try {
         const press=async el=>{await el.scrollIntoViewIfNeeded(); const b=await el.boundingBox(); assert.ok(b && b.width && b.height); const x=b.x+b.width/2,y=b.y+b.height/2; if(phone) await page.touchscreen.tap(x,y); else await page.mouse.click(x,y);};
         const episodes=["A","B"].map((id,n)=>({id,canvasId:"canvas"+id,dramaId:"demo",episodeNumber:n+1,title:"测试集 "+id,fullPlot:"分镜正文"}));
         const error="TASK_FAILED: H3SLAAttention · unexpected node input\nFull engine diagnostic";
-        let paused=true;
+        let paused=true, emptyQueue=false, longBudget=false;
         const jobRows=Array.from({length:10},(_,i)=>({id:"seg:A:c"+i+":video",jobId:"job"+i,retryVersion:"rev"+i,episodeId:"A",
             segmentId:"c"+i,stage:"segment_video",label:"第 "+(i+1)+" 段",status:"failed",error}));
         await page.routeWebSocket("**/*",ws=>ws.url().startsWith(origin.replace("http:","ws:")+"/?")?ws.connectToServer():ws.close());
@@ -54,9 +54,11 @@ try {
             if(p.endsWith("/pipeline/status") && page.url().includes("episodeId=B")){
                 json.jobCounts.running=2;json.jobCounts.queued=0;delete json.budget;delete json.pipeline;
             }
+            if(longBudget && p.endsWith("/pipeline/status")) json.budget={limitMicrocredits:9876543210,spentMicrocredits:12345678,heldMicrocredits:123456};
+            if(emptyQueue && p.endsWith("/pipeline/status")) Object.assign(json,{segmentJobs:[],jobs:[],jobCounts:{running:0,queued:0,succeeded:0,failed:0,retryableFailed:0},pipeline:{},budget:undefined});
             await r.fulfill({json});
         });
-        const goto=id=>page.goto(origin+"/tests/studio-refresh.html?dramaId=demo&episodeId="+id+"&workspace=shots&theme="+theme,{waitUntil:"commit"});
+        const goto=id=>page.goto(origin+"/tests/studio-refresh.html?testViewSwitcher=1&dramaId=demo&episodeId="+id+"&workspace=shots&theme="+theme,{waitUntil:"commit"});
         await goto("A");
         const issue=page.locator("[data-studio-episode-issues]"), board=page.locator("[data-studio-progress]"), footer=page.locator("[data-studio-global-queue-summary]");
         await issue.waitFor({timeout:240000}).catch(async(e)=>{console.log("URL",page.url(),"body",(await page.locator("body").innerText()).slice(0,3500),"requests",reads.slice(-20));throw e;});
@@ -89,6 +91,49 @@ try {
         }
         for(const el of [board, first, footer]) {const box=await el.boundingBox();assert.ok(box.x>=-1 && box.x+box.width<=width+1); }
         if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"studio-status-"+width+".png")});
+        const queue=page.locator("[data-studio-queue-toggle]"), q0=await queue.boundingBox();
+        const original=await queue.elementHandle(); await queue.focus();
+        const samePoint=async()=>{const x=q0.x+q0.width/2,y=q0.y+q0.height/2; if(phone)await page.touchscreen.tap(x,y);else await page.mouse.click(x,y);};
+        for(const open of [true,false,true,false]){
+            await samePoint();assert.equal(await queue.getAttribute("aria-expanded"),String(open));
+            assert.deepEqual(await queue.boundingBox(),q0,"expand/collapse must not change hit rectangle");
+            assert.ok(await queue.evaluate((el,initial)=>el===initial,original),"preserve the focused DOM button");
+            if(open && process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-open-"+width+".png")});
+        }
+        await queue.focus(); for(const key of ["Enter","Space"]) {await page.keyboard.press(key);assert.ok(await queue.evaluate(el=>document.activeElement===el),key+" moved focus: "+await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,600)));}
+        assert.equal(await queue.getAttribute("aria-expanded"),"false");
+        // Same mounted episode, driven by the existing production polling interval.
+        if(width===2048){
+            longBudget=true;
+            await footer.locator("[data-studio-budget]").filter({hasText:"9876543210"}).waitFor({timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            emptyQueue=true;
+            await footer.locator("[data-studio-budget]").waitFor({state:"detached",timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            emptyQueue=false;longBudget=false;
+            await footer.locator("[data-studio-budget]").filter({hasText:"800"}).waitFor({timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            await first.focus();await page.keyboard.press("Enter");await page.getByRole("dialog").waitFor();await page.keyboard.press("Escape");await page.getByRole("dialog").waitFor({state:"hidden"});
+            console.log("Live counts/budget changes preserve the same anchor; Enter on a shot still opens its editor.");
+        }
+        const studio=page.getByTestId("workspace-view-production"), canvas=page.getByTestId("workspace-view-canvas");
+        const s0=await studio.boundingBox(), c0=await canvas.boundingBox();
+        if(wide){assert.equal(await studio.innerText(),"制作台");assert.equal(await canvas.innerText(),"画布");}
+        await canvas.focus(); await page.keyboard.press("Enter");await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:120000}).catch(async error=>{
+            console.error("Canvas after keyboard switch:",await page.locator("[data-workbench-canvas]:visible").allTextContents(),await canvas.getAttribute("aria-pressed"),await page.locator('[role="dialog"]:visible').allTextContents(),reads.slice(-16));throw error;
+        });
+        assert.deepEqual(await studio.boundingBox(),s0);assert.deepEqual(await canvas.boundingBox(),c0);
+        assert.equal(await canvas.getAttribute("aria-pressed"),"true");
+        assert.ok(await canvas.evaluate(el=>el===document.activeElement),"keyboard focus follows the active control in the canvas dialog");
+        const surface=page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]");
+        const firstCanvasButton=surface.locator("button:visible").first();
+        await firstCanvasButton.waitFor();
+        const topbar=await surface.boundingBox();
+        const reachable=await firstCanvasButton.evaluate(el=>{const b=el.getBoundingClientRect();return el.contains(document.elementFromPoint(b.left+b.width/2,b.top+b.height/2));});
+        assert.ok(reachable,"first canvas action remains reachable");
+        assert.ok(topbar.y>=c0.y+c0.height,"canvas controls must have their own unobstructed row");
+        if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"canvas-switch-"+width+".png")});
+        await page.keyboard.press("Shift+Tab");assert.ok(await studio.evaluate(el=>el===document.activeElement));await page.keyboard.press("Enter");
+        await page.locator("[data-workbench-canvas]:visible").waitFor({state:"hidden"});
+        assert.equal(await studio.getAttribute("aria-pressed"),"true");assert.deepEqual(await studio.boundingBox(),s0);
+        console.log("STABLE CONTROLS",JSON.stringify({width,height,queue:q0,studio:s0,canvas:c0,canvasToolsTop:topbar.y}));
         const toggle=board.locator("[data-studio-progress-toggle]"); await press(toggle);
         const details=page.locator("[data-studio-progress-details]:visible"); await details.waitFor();
         assert.match(await details.locator('[data-studio-episode-count="waiting"]').innerText(),/3/);
@@ -125,6 +170,12 @@ try {
         await press(page.getByRole("button",{name:"继续制作",exact:true}));await page.waitForFunction(()=>document.querySelector('[data-studio-capsule]')?.getAttribute('data-studio-capsule')!=="paused");
         assert.deepEqual(writes.filter(p=>p.includes("/pipeline/")),["/drama/demo/pipeline/resume"]);
         assert.deepEqual(writes.filter(p=>/generate|retry-job|\/runs$/.test(p)),[]);assert.deepEqual(errors,[]);
+        emptyQueue=true;await goto("B");await board.waitFor();await queue.waitFor();
+        const emptyBox=await queue.boundingBox();await press(queue);assert.deepEqual(await queue.boundingBox(),emptyBox);await press(queue);
+        if(phone) {
+            await page.setViewportSize({width,height:350});await page.locator('[data-studio-queue-bar][data-short="true"]').waitFor();
+            const shortBox=await queue.boundingBox();await press(queue);assert.deepEqual(await queue.boundingBox(),shortBox);await press(queue);
+        }
         await ctx.close();console.log(width+"×"+height+" "+theme+": grouped episode details, scoped failure queue, copy, retry review, pause/resume, switch episode OK");
     }
 } finally {await browser?.close();await vite.close();if(!process.env.STUDIO_VITE_CACHE) await rm(cacheDir,{recursive:true,force:true});}

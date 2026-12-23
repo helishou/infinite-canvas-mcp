@@ -19,6 +19,12 @@ useBackendStore.setState({ connected: true });
 if (location.pathname.endsWith("/studio-version-ownership.html")) useCanvasStore.setState({
     hydrated: true, folders: [{ id: "demo", name: "Studio Demo", isDrama: true, createdAt: "2026-01-01" }],
 });
+if (new URLSearchParams(location.search).has("testViewSwitcher")) useCanvasStore.setState({
+    hydrated: true,
+    projects: ["canvasA", "canvasB"].map(id => ({ id, title: id, revision: 1, createdAt: "", updatedAt: "",
+        nodes: [], connections: [], chatSessions: [], activeChatId: null, backgroundMode: "lines", showImageInfo: false,
+        globalPrompt: "", viewport: { x: 0, y: 0, k: 1 } })),
+});
 createRoot(document.getElementById("root")!).render(
     <StrictMode>
         <QueryClientProvider client={client}>
