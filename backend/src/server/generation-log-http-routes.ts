@@ -9,6 +9,16 @@ export function registerGenerationLogHttpRoutes(app: Express, { db, stores, even
   events: BackendEventBus;
   stores: Pick<Stores, "logs">;
 }) {
+  // A history page can be truncated. Only a missing receipt permits the separate
+  // canvas-only restore; a foreign/failed receipt is never treated as missing.
+  app.get("/generation-logs/:id/selection-receipt", (req, res) => {
+    const log = db.getGenerationLog(req.params.id);
+    if (!log) return void res.json({ ok: true, exists: false });
+    if (log.projectId !== req.query.projectId || log.nodeId !== req.query.nodeId || log.segmentId !== req.query.segmentId
+        || log.status !== "success" || !log.runtimeTaskId || !log.outputs.some(out => out.storageKey === req.query.storageKey))
+      return void res.status(409).json({ ok: false, error: "此历史任务的对象、成片或成功回执与所选版本不符" });
+    res.json({ ok: true, exists: true });
+  });
   app.get("/generation-logs", (req, res) => {
     const projectId = req.query.projectId as string | undefined;
     // dramaId：按剧目过滤。生成日志只带画布 project_id，所以先把该剧分集画布解析成 projectIds，在存储层做 IN 过滤（不先截断再内存过滤）。

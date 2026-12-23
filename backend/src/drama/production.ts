@@ -30,7 +30,7 @@ import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
-import { archiveClipShots, archiveFrozenClipTiming, restoreArchivedClipShots } from "./history-clip-inputs.js";
+import { archiveClipShots, archiveFrozenClipTiming, archivedClipShotsAreComplete, restoreArchivedClipShots } from "./history-clip-inputs.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
@@ -75,7 +75,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { createStores } from "../stores/index.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { segmentLookBaselines } from "./shot-outfits.js";
-import { derivedStoryboardTracks } from "./storyboard-track.js";
+import { derivedStoryboardTracks, deriveStoryboardTrack } from "./storyboard-track.js";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
@@ -5473,7 +5473,7 @@ export class EpisodeProductionService {
         if (output.sha256 && output.sha256 !== sha256) throw new Error("历史归档媒体摘要不一致");
         const metadata = record(node.metadata);
         const active = String(metadata.runtimeTaskId || "");
-        if (["queued", "loading", "awaiting_confirmation"].includes(String(metadata.status)) || active && ["queued", "running", "awaiting_confirmation"].includes(this.db.getTask(active)?.status || "")) throw new Error("节点正在生成，不能替换活动结果");
+        if (op.targetKind !== "segment" && (["queued", "loading", "awaiting_confirmation"].includes(String(metadata.status)) || active && ["queued", "running", "awaiting_confirmation"].includes(this.db.getTask(active)?.status || ""))) throw new Error("节点正在生成，不能替换活动结果");
         const selectedResult = { generationLogId: log.id, taskId, sourceVersion: Number(binding.version), sourceHash: String(binding.source_hash) };
         let staleInput = binding.source_hash !== director.sourceHash;
         let operations: Array<Record<string, unknown> & { type: string }>;
@@ -5483,10 +5483,10 @@ export class EpisodeProductionService {
             const targets = JSON.parse(String(binding.targets_json)) as Array<{ targetId: string; segmentId?: string }>;
             if (!group || group.nodeId !== op.nodeId || log.segmentId !== group.segmentId || !targets.some(target => target.targetId === op.targetId && target.segmentId === group.segmentId)) throw new Error("历史视频不属于这个正式 Clip");
             const clip = (Array.isArray(metadata.segments) ? metadata.segments as Record<string, unknown>[] : []).find(clip => clip.id === group.segmentId);
-            if (!clip || ["queued", "loading", "awaiting_confirmation"].includes(String(clip.status))) throw new Error("Clip 正在生成，不能替换活动结果");
+            if (!clip) throw new Error("找不到当前正式 Clip");
             if (!String(media.mimeType).startsWith("video/")) throw new Error("Clip 历史结果必须是视频");
             const active = selectedH3Take(clip);
-            const alreadyActive = clip.status === "success" && clip.resultStorageKey === op.storageKey
+            const alreadyActive = (clip.status === "success" || (clip.historySelectionId && active?.source === "restore")) && clip.resultStorageKey === op.storageKey
                 && active?.generationLogId === log.id && active.taskId === task.id;
             const submission = saved;
             const frozen = frozenTake && frozenTake.sourceHash === binding.source_hash ? frozenTake : undefined;
@@ -5498,27 +5498,66 @@ export class EpisodeProductionService {
             // It identifies the archive, but cannot prove the restored Clip is stale.
             staleInput = false;
             const priorSourceHash = director.sourceHash;
+            // Recover shots independently of the prompt; losing one archive must not discard the other.
+            const candidates: unknown[] = [submission.shotSnapshot, frozen?.shots].filter(Boolean);
+            // V1 receipts captured only a subset of the shot row. Prefer an exact-hash publication
+            // (even for a direct-canvas take, which has no production version number).
+            const sourceHash = String(submission.shotSnapshotSourceHash || submission.sourceHash || frozen?.sourceHash
+                || (binding.version > 0 ? binding.source_hash : "") || "");
+            if (!candidates.some(archivedClipShotsAreComplete) && sourceHash) {
+                const version = this.prepare(`SELECT snapshot_json FROM episode_production_versions WHERE episode_id=?
+                    AND json_extract(snapshot_json,'$.director.sourceHash')=?
+                    ORDER BY (version=?) DESC, version DESC LIMIT 1`)
+                    .get(episodeId, sourceHash, selectedResult.sourceVersion) as { snapshot_json: string } | undefined;
+                if (version) {
+                    const source = record(record(record(JSON.parse(version.snapshot_json)).director).source);
+                    const richer = archiveClipShots(source, group);
+                    // A whole-episode hash alone is insufficient if the receipt contradicts the
+                    // publication. Compare every historical cut and field the older receipt proves.
+                    if (richer && candidates.every(value => {
+                        const prior = record(value);
+                        return !Array.isArray(prior.shots) || prior.shots.length === richer.shots.length && prior.shots.every((shot: any, i: number) => {
+                            const formal = clipRows(source.shots).find(s => s.id === richer.shots[i].id);
+                            return formal && shot?.id === formal.id && shot.frames === richer.shots[i].frames
+                                && Object.entries(record(shot.content)).every(([key, v]) => fingerprint(formal[key]) === fingerprint(v));
+                        });
+                    })) candidates.push(richer);
+                }
+            }
+            if (frozen) candidates.push(archiveFrozenClipTiming(op.targetId, frozen.clip, director.source));
+            let restored: ReturnType<typeof restoreArchivedClipShots>;
+            for (const shots of candidates.filter(Boolean).sort((a, b) => Number(archivedClipShotsAreComplete(b)) - Number(archivedClipShotsAreComplete(a)))) {
+                restored = restoreArchivedClipShots(director.source, group, shots);
+                if (restored) break;
+            }
+            if (restored) {
+                restoredShots = restored.full;
+                director.source = restored.source;
+                director.sourceHash = directorHash(director.source);
+                patch.duration = restored.timing.duration;
+                patch.sourceShotId = restored.timing.shots.map(s => s.id).join("~");
+                const ids = restored.timing.shots.map(s => s.id);
+                const frozenSlots = Array.isArray(frozen?.clip.storyboardShots) ? clipRows(frozen.clip.storyboardShots) : [];
+                const sameFrozenCuts = frozenSlots.length === ids.length && frozenSlots.every((s, i) => s.id === ids[i] && s.duration === restored.timing.shots[i].duration);
+                // Preserve a frozen panel only when its binding still denotes the exact
+                // same picture; otherwise derive from the restored formal shot. Do not
+                // attach today's unrelated keyframe merely because the shot ID survived.
+                const liveRefs = clipRows(clip.referenceBindings), archivedRefs = clipRows(frozen?.clip.referenceBindings);
+                const usableSlots = sameFrozenCuts ? frozenSlots.map(slot => {
+                    const key = slot.referenceBindingId;
+                    const before = archivedRefs.find(ref => ref.id === key), now = liveRefs.find(ref => ref.id === key);
+                    return key && (!before?.storageKey || before.storageKey !== now?.storageKey) ? { id: slot.id, duration: slot.duration } : slot;
+                }) : undefined;
+                if (restored.full) {
+                    const formal = deriveStoryboardTrack(draft, { shotIds: ids }, { ...clip, storyboardShots: [] });
+                    patch.storyboardShots = timedStoryboardSlots(restored.timing, usableSlots ?? formal?.storyboardShots);
+                    // Only apply the formal projection when there is no exact frozen panel set.
+                    if (!usableSlots && formal) patch.referenceBindings = formal.referenceBindings;
+                } else {
+                    patch.storyboardShots = timedStoryboardSlots(restored.timing, usableSlots ?? clip.storyboardShots);
+                }
+            }
             if (typeof archivedPrompt === "string" && archivedPrompt.trim()) {
-                let shots: unknown = submission.shotSnapshot ?? frozen?.shots;
-                // Older logs did not store Shot rows. Only use a publication if the
-                // actual submitted source hash matches, never the latest publication.
-                const logSourceHash = submission.sourceHash;
-                if (!shots && typeof logSourceHash === "string" && logSourceHash && selectedResult.sourceVersion > 0) {
-                    const version = this.prepare("SELECT snapshot_json FROM episode_production_versions WHERE episode_id=? AND version=?")
-                        .get(episodeId, selectedResult.sourceVersion) as { snapshot_json: string } | undefined;
-                    const archivedDirector = version && record(record(JSON.parse(version.snapshot_json)).director);
-                    if (archivedDirector && archivedDirector.sourceHash === logSourceHash)
-                        shots = archiveClipShots(record(archivedDirector.source), group);
-                }
-                if (!shots && frozen) shots = archiveFrozenClipTiming(op.targetId, frozen.clip, director.source);
-                const restored = restoreArchivedClipShots(director.source, group, shots);
-                if (restored) {
-                    restoredShots = restored.full;
-                    director.source = restored.source;
-                    director.sourceHash = directorHash(director.source);
-                    patch.duration = restored.timing.duration;
-                    patch.storyboardShots = timedStoryboardSlots(restored.timing, clip.storyboardShots);
-                }
                 patch.prompt = archivedPrompt;
                 patch.promptCustom = true;
                 // A historical Picture label is not authority for a current reference.
@@ -5540,8 +5579,8 @@ export class EpisodeProductionService {
             }
             if ((!restoredShots || !patch.prompt) && !selectionDiagnostic) selectionDiagnostic = {
                 code: "HISTORY_INPUT_SNAPSHOT_INCOMPLETE", severity: "warning", path: "request.ops", targetId: op.targetId,
-                message: !patch.prompt ? "此版本没有保存原始提示词，已切换视频并保留现有编辑内容"
-                    : "已恢复原始提示词；此版本的分镜快照不完整或镜头已重新分组，无法完整恢复分镜",
+                message: [!patch.prompt ? "此版本未留存原始提示词，当前提示词保持不变" : "已恢复原始提示词",
+                    restoredShots ? "已恢复原始分镜" : restored?.warning || "此版本的分镜快照不完整或镜头已重新分组，无法完整恢复分镜"].join("；"),
             };
             // Video evidence and current outfit ownership are independent. No
             // history restore rewrites current selectors or references; refresh
@@ -5599,7 +5638,7 @@ export class EpisodeProductionService {
                 expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status, prompt: clip.prompt },
                 patch: { ...selection, ...patch, inputOutdated: staleInput },
             }];
-            if (patch.storyboardShots) projectDirector(draft);
+            if (restored) { group.shotIds = restored.timing.shots.map(s => s.id); projectDirector(draft); }
             const writtenGroup = draft.clipGroups.find(row => row.id === group.id) ?? group;
             Object.assign(writtenGroup, { selectedResult, inputOutdated: staleInput });
             if (patch.promptSourceHash && typeof patch.prompt === "string")

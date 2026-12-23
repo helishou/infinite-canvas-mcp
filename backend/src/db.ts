@@ -39,7 +39,7 @@ import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, ty
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import * as Y from "yjs";
 import { textSuggestionInputSchema, type CanvasTextSuggestion } from "@basketikun/canvas-agent/schemas";
-import { h3ResultHistory, restoredH3Output } from "./canvas/h3-task-writeback.js";
+import { h3ResultHistory, restoredH3Output, selectionAtStart, manualSelectionWins } from "./canvas/h3-task-writeback.js";
 import { H3_RUNTIME_SEGMENT_FIELDS, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
@@ -764,17 +764,16 @@ export class BackendDatabase {
         const segmentId = String(operation.segmentId || "");
         const requestedKey = String(operation.storageKey || "");
         const log = operation.generationLogId ? this.getGenerationLog(String(operation.generationLogId)) : null;
-        const logUsable = Boolean(log && log.projectId === projectId && log.nodeId === nodeId);
+        if (log && (log.projectId !== projectId || log.nodeId !== nodeId || (log.segmentId && log.segmentId !== segmentId) || log.status !== "success"))
+            throw new Error("历史输出不属于当前 H3 节点、Clip 或未成功");
+        const logUsable = Boolean(log);
         // 没有可用日志时仍可切换：H3 节点自己留存的结果（clip.results[]）是画布内生成/恢复的成品清单，
         // 生成日志被裁剪、或画布直接生成时只有这里还留着；下面按 storageKey 从本 Clip 的留存里定位。
         if (!logUsable && !requestedKey) throw new Error("历史输出不属于当前 H3 节点");
         const node = (Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : []).find((item) => String(item.id) === nodeId);
         if (!isH3CanvasNode(node)) throw new Error("找不到目标 H3 节点");
-        const activeTaskId = String(recordOf(node!.metadata).runtimeTaskId || "");
-        if (activeTaskId && ["queued", "running", "awaiting_confirmation"].includes(this.getTask(activeTaskId)?.status || "")) throw new Error("H3 节点正在运行，不能还原历史输出");
         const segment = (Array.isArray(recordOf(node!.metadata).segments) ? recordOf(node!.metadata).segments as Array<Record<string, unknown>> : []).find((item) => String(item.id) === segmentId);
         if (!segment) throw new Error("找不到目标 Clip");
-        if (["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || ""))) throw new Error("Clip 正在运行，不能还原历史输出");
         const settings = recordOf(operation.settings);
         if (Object.keys(settings).some((key) => key === "id" || H3_RUNTIME_SEGMENT_FIELDS.includes(key as typeof H3_RUNTIME_SEGMENT_FIELDS[number]))) throw new Error("历史参数包含后台运行字段");
         let storageKey = "";
@@ -1469,28 +1468,45 @@ export class BackendDatabase {
         const segments = Array.isArray(metadata.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
         const index = segments.findIndex((segment) => String(segment.id || "") === binding.segmentId);
         const currentTaskId = index >= 0 ? String(segments[index].runtimeTaskId || "") : "";
-        if (index < 0 || (currentTaskId && currentTaskId !== task.id)) return null;
+        if (index < 0) return null;
+        const original = task.params?.parentTaskId
+            ? selectionAtStart(this.getTask(String(task.params.parentTaskId)), binding.nodeId, binding.segmentId)
+            : String(task.params?.historySelectionAtStart || "");
+        const historyOnly = manualSelectionWins(segments[index], original);
+        const exactReceipt = (Array.isArray(segments[index].results) ? segments[index].results as Array<Record<string, unknown>> : [])
+            .some(t => t.taskId === task.id && t.generationLogId === binding.generationLogId && t.storageKey === output?.storageKey);
+        if (historyOnly && currentTaskId !== task.id) {
+            // Detached/replaced/replayed task: at most append its exact receipt. Do not
+            // release the newer owner or publish its media as the node's active output.
+            if (exactReceipt || !output || task.status !== "succeeded") return { project, log, operations: [] };
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId: binding.nodeId, segmentId: binding.segmentId,
+                expectedFields: { historySelectionId: segments[index].historySelectionId, runtimeTaskId: segments[index].runtimeTaskId },
+                patch: { results: h3ResultHistory(segments[index], { ...output, taskId: task.id, generationLogId: binding.generationLogId, name: `Clip ${index + 1}` }) } }];
+            this.applyCanvasProjectOperations(binding.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "H3 历史结果" } });
+            return { project: this.getCanvasProject(binding.projectId)!, log, operations };
+        }
+        if (currentTaskId && currentTaskId !== task.id) return null;
         const frozenHash = recordOf(recordOf(task.input).params).canvasControlHash || recordOf(recordOf(task.input).params).canvasInputHash;
         const defaults = this.canvasEditorDefaults(binding.projectId);
         let inputOutdated = false;
-        if (frozenHash) {
+        if (frozenHash && !historyOnly) {
             try { inputOutdated = frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults)); }
             catch { inputOutdated = true; }
         }
-        const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
+        const terminalStatus = historyOnly || task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
             // A failed/unselected attempt cannot make the older selected take current.
             inputOutdated: inputOutdated || segments[index].inputOutdated === true,
             status: terminalStatus,
-            progress: task.progress,
+            progress: historyOnly ? 1 : task.progress,
             runtimeTaskId: "",
             parentTaskId: "",
-            ...(task.error ? { errorDetails: task.error } : {}),
+            ...(historyOnly ? { errorDetails: "", failureLayer: "" } : task.error ? { errorDetails: task.error } : {}),
         };
         if (output) {
-            const select = task.status === "succeeded" && !inputOutdated &&
+            const select = !historyOnly && task.status === "succeeded" && !inputOutdated &&
                 (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
             if (select) {
                 segmentPatch.inputOutdated = false;
