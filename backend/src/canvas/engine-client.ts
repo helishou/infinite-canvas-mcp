@@ -133,7 +133,7 @@ const engineCancelMessages = {
     running_not_interruptible: "Tela 已开始运行，不支持中断；画布已停止，原任务仍在引擎执行",
     already_terminal: "原任务已结束；结果仅保留在原任务历史",
     unconfirmed: "远端取消未得到确认",
-    gateway_cancelled: "网关任务已取消，未提供 Tela 删除回执",
+    gateway_cancelled: "网关任务已取消，未提供上游停止回执",
 } as const;
 
 export class CanvasEngineClient {

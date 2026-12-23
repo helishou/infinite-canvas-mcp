@@ -479,11 +479,11 @@ test("a local stop is immediate; only the original Tela receipt receives a cance
     const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
     const { db, stores, dispatcher } = makeDispatcher(base);
     try {
-        for (const mode of ["tela-no-receipt", "tela-with-receipt", "comfy"]) {
+        for (const mode of ["tela-no-receipt", "tela-with-receipt", "unsubmitted"]) {
             stores.tasks.create(mode, "canvas-video", { model: "ch1::tela-h3" }, {});
             stores.tasks.update(mode, { status: "running" });
             if (mode.startsWith("tela")) stores.tasks.addEvent(mode, "tela_submission_started", {});
-            if (mode !== "tela-no-receipt") stores.tasks.addEvent(mode, "engine_submitted", { engineTaskId: "engine-video-1", baseUrl: base, model: "ch1::tela-h3" });
+            if (mode === "tela-with-receipt") stores.tasks.addEvent(mode, "engine_submitted", { engineTaskId: "engine-video-1", baseUrl: base, model: "ch1::tela-h3" });
             assert.equal(dispatcher.cancel(mode).status, "cancelled");
             assert.equal(dispatcher.cancel(mode).status, "cancelled");
             assert.equal(stores.tasks.events(mode).filter(e => e.type === "engine_cancel_confirmed").length, 0);
@@ -522,7 +522,7 @@ test("Tela video compatibility failure is reconciled against the original cancel
     } finally { db.close(); await fake.close(); }
 });
 
-test("cancelling during Tela POST forwards the late original receipt without importing media", async () => {
+for (const driver of ["tela", "comfyui"]) test(`cancelling during ${driver} POST forwards the late original receipt without importing media`, async () => {
     const requests: string[] = [];
     let finishPost!: () => void;
     let postStarted!: () => void;
@@ -531,7 +531,7 @@ test("cancelling during Tela POST forwards the late original receipt without imp
         requests.push(`${req.method} ${req.url}`);
         res.setHeader("content-type", "application/json");
         if (req.url?.startsWith("/v1/models/")) {
-            res.end(JSON.stringify({ id: "tela-h3", driver: "tela", fields: [], output_nodes: ["9"] }));
+            res.end(JSON.stringify({ id: "tela-h3", driver, fields: [], output_nodes: ["9"] }));
         } else if (req.url === "/v1/videos" && req.method === "POST") {
             finishPost = () => res.end(JSON.stringify({ id: "late-tela-id", status: "queued" }));
             postStarted();
@@ -569,7 +569,7 @@ test("cancelling during Tela POST forwards the late original receipt without imp
     }
 });
 
-test("a restarted cancelled outbox resolves only the original request UUID and keeps the late result in history",async()=>{
+for (const driver of ["tela", "comfyui"]) test(`a restarted ${driver} cancellation resolves only the original request UUID and keeps the late result in history`,async()=>{
     const requestId="d3a99924-f405-43a2-8f3e-971eff04787f", routes:string[]=[];
     const server=http.createServer((req,res)=>{
         routes.push(req.method+" "+req.url);
@@ -585,7 +585,7 @@ test("a restarted cancelled outbox resolves only the original request UUID and k
     const id="cancelled-original";
     try{
         stores.tasks.create(id,"canvas-video",{model:"ch1::tela-h3"},{}); stores.tasks.update(id,{status:"running"});
-        stores.tasks.addEvent(id,"tela_submission_started",{});
+        if(driver==="tela") stores.tasks.addEvent(id,"tela_submission_started",{});
         stores.tasks.addEvent(id,"engine_video_request",{requestId,baseUrl:url,channelId:"ch1",canvasModel:"ch1::tela-h3",model:"tela-h3"});
         assert.equal(dispatcher.cancel(id).status,"cancelled");
         const afterRestart=new CanvasVideoDispatcher(stores,{} as never,{} as never);
@@ -598,4 +598,45 @@ test("a restarted cancelled outbox resolves only the original request UUID and k
         assert.equal(stores.tasks.get(id)?.result?.media,undefined);
         assert.ok(!stores.tasks.listParkedVideoReviewIds("",8).includes(id));
     }finally{db.close();server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));}
+});
+
+test("workflow cancellation survives an unavailable gateway, restart, duplicate clicks and a lost response", async () => {
+    const id = "workflow-video", other = "unrelated-video", remoteId = "original-workflow";
+    const calls: string[] = [];
+    let attempts = 0, release!: () => void;
+    const server = http.createServer((req,res) => {
+        calls.push(req.method+" "+req.url);
+        const reply = (status: number, body:object) => res.writeHead(status,{"content-type":"application/json"}).end(JSON.stringify(body));
+        if(req.url==="/v1/tasks/"+remoteId+"/cancel" && req.method==="POST"){
+            ++attempts;
+            if(attempts===1) {release=()=>reply(503,{}); return;}
+            return reply(200,{id:remoteId,status:"cancelled"});
+        }
+        if(req.url==="/v1/tasks/"+remoteId && req.method==="GET") return reply(200,{id:remoteId,status:attempts>1?"cancelled":"running"});
+        reply(404,{});
+    });
+    await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
+    const base="http://127.0.0.1:"+(server.address() as {port:number}).port;
+    const {db,stores,dispatcher}=makeDispatcher(base);
+    try {
+        for(const taskId of [id,other]){
+            stores.tasks.create(taskId,"canvas-video",{model:"ch1::custom/pipe.json"},{});
+            stores.tasks.update(taskId,{status:"running"});
+            stores.tasks.addEvent(taskId,"engine_submitted",{engineTaskId:taskId===id?remoteId:"keep-running",model:"ch1::custom/pipe.json",baseUrl:base});
+        }
+        assert.equal(dispatcher.cancel(id).status,"cancelled");
+        assert.equal(dispatcher.cancel(id).status,"cancelled");
+        await untilCancel(()=>!!release); // local stop returned before the remote response
+        release();
+        await untilCancel(()=>stores.tasks.events(id).some(e=>e.type==="remote_cancel_observed" && e.payload.state==="unconfirmed"));
+        assert.ok(stores.tasks.listParkedVideoReviewIds("",8).includes(id));
+        const restarted=new CanvasVideoDispatcher(stores,{} as never,{} as never);
+        await restarted.restoreParked(stores.tasks.get(id)!,true);
+        await restarted.restoreParked(stores.tasks.get(id)!,true);
+        assert.equal(stores.tasks.get(id)?.status,"cancelled");
+        assert.equal(stores.tasks.get(id)?.result?.originalEngineStatus,"cancelled");
+        assert.equal(stores.tasks.get(other)?.status,"running");
+        assert.ok(!stores.tasks.listParkedVideoReviewIds("",8).includes(id));
+        assert.deepEqual(calls,["POST /v1/tasks/"+remoteId+"/cancel","GET /v1/tasks/"+remoteId,"POST /v1/tasks/"+remoteId+"/cancel"]);
+    } finally { server.closeAllConnections(); await new Promise<void>(r=>server.close(()=>r()));db.close(); }
 });

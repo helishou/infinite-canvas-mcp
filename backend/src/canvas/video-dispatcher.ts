@@ -498,10 +498,14 @@ export class CanvasVideoDispatcher {
         const task = this.stores.tasks.get(id);
         if (task?.status === "cancelled") return task;
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
-        const tela = this.isTelaSubmission(id);
-        const cancelled = this.finishCancellation(task, tela);
-        if (tela) {
-            const events = this.stores.tasks.events(id);
+        // Routing is determined by the original submission, not the provider label.
+        // Both ordinary workflows and Tela POST to the gateway and have the same
+        // task-scoped cancel endpoint. Pre-submit/direct jobs must stay local.
+        const events = this.stores.tasks.events(id);
+        const dispatch = events.findLast(e => ["engine_submitted", "engine_video_request", "tela_submission_started", "submission_not_submitted"].includes(e.type));
+        const forward = !!dispatch && dispatch.type !== "submission_not_submitted";
+        const cancelled = this.finishCancellation(task, forward);
+        if (forward) {
             if (this.engineReceipt(task, events)) void this.forwardEngineCancel(id).catch(() => {});
             else if (!events.some(e => e.type === "engine_video_request")) {
                 // A legacy intent without either identity can never be looked up safely.
@@ -570,7 +574,7 @@ export class CanvasVideoDispatcher {
                 write("sending","正在向原网关转达取消",{engineTaskId,sent:true});
                 receipt = await engine.cancellationReceipt(engineTaskId, true);
             }
-            const meta = {...receipt,engineTaskId,sent:true,gatewayAcknowledged:true,misses:0};
+            const meta = {...receipt,engineTaskId,sent:true,gatewayAcknowledged:receipt.gatewayRecorded || terminal(receipt.gatewayStatus),misses:0};
             if (receipt.state === "unconfirmed" && !terminal(receipt.gatewayStatus) && !receipt.gatewayRecorded) {
                 miss(receipt.message,meta); return;
             }
@@ -598,9 +602,9 @@ export class CanvasVideoDispatcher {
     private finishCancellation(task: RuntimeTask, forward = false) {
         const id = task.id;
         // The stop and the outbox intent are one SQLite update: a process restart
-        // cannot leave a cancelled Tela task with its original cancellation forgotten.
+        // cannot leave a cancelled gateway task with its original cancellation forgotten.
         let cancelled = forward ? this.stores.tasks.update(id, { status: "cancelled", result: { ...task.result,
-            remoteCancellation: {state:"awaiting_receipt", message:"画布已停止，正在向原 Tela 任务转达取消", sent:false, misses:0},
+            remoteCancellation: {state:"awaiting_receipt", message:"画布已停止，正在向原引擎任务转达取消", sent:false, misses:0},
             engineSubmissionPending: undefined } }) : this.stores.tasks.cancel(id);
         if (forward) this.stores.tasks.addEvent(id, "cancelled", {taskId:id});
         if (videoSubmissionNeedsReconciliation(cancelled, this.stores.tasks.events(id))) {
