@@ -582,9 +582,9 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     ].join("\u0001")).join("\u0002");
     return [
         status.pipelineState, status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
-        status.pipeline?.pause_reason, status.pipeline?.revision,
+        status.pipeline?.pause_reason, status.pipeline?.revision, status.pipeline?.last_tick_at,
         (status.approvals || []).join(","), (status.releasedMedia || []).join(","), status.sampleMode,
-        status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.exceeded,
+        status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.heldMicrocredits, status.budget?.exceeded,
         pause?.paused, pause?.reason, jobs, (status as any).jobCounts ? JSON.stringify((status as any).jobCounts) : "",
         segmentJobs, inbox,
     ].join("\u0003");
@@ -2856,6 +2856,10 @@ function DramaStudioInner() {
         );
     };
 
+    // Do not invent a heartbeat from the time the browser last polled. The queue and budget
+    // read the same backend snapshot both collapsed and expanded.
+    const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
+    const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content"
@@ -3812,20 +3816,21 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-12 py-1" : "min-h-10 md:min-h-8")}>
+                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-12 py-1" : "min-h-10 md:min-h-8 xl:flex-nowrap xl:justify-between xl:gap-5")}>
                     {!queueOpen && !shortQueue && queueToggle}
-                    {queueOpen && (() => {
+                    {(!shortQueue || queueOpen) && (() => {
                         if (!bottom || progress.state === "unavailable") return (
-                            <span className="text-muted-foreground">{progress.state === "unavailable" ? "队列状态暂不可用" : "尚未获取队列记录"}</span>
+                            <span data-studio-queue-unavailable className={cn("text-muted-foreground", !queueOpen && "hidden xl:inline")}>{t(progress.state === "unavailable" ? "studioLayout.queueUnavailable" : "studioLayout.queueNoData")}</span>
                         );
                         const running = bottom.running;
                         const queued = bottom.queued;
                         const done = bottom.succeeded;
                         return (
-                            <div className="flex items-center gap-2 max-md:[&>span]:gap-1 md:gap-4">
-                                <span className={cn("flex items-center gap-2 text-muted-foreground max-md:[&>svg]:hidden max-md:[&>span]:hidden", !queueOpen && !running && "max-md:hidden")}>{running > 0 ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-3.5 rounded-full bg-muted-foreground/40" />} 运行中 <b className="font-semibold text-foreground">{running}</b></span>
-                                <span className="flex items-center gap-2 text-muted-foreground">{t("studioLayout.queueWaiting")} <b className="font-semibold text-foreground">{queued}</b></span>
-                                <span className={cn("flex items-center gap-2 text-muted-foreground", !queueOpen && (running > 0 || queued > 0 || retryCount > 0) && "max-md:hidden")}> 已完成 <b className="font-semibold text-foreground">{done}</b></span>
+                            <div data-studio-global-counts className={cn("items-center gap-2 text-muted-foreground md:gap-4", queueOpen ? "flex flex-wrap" : "hidden shrink-0 xl:flex")}>
+                                {(queueOpen || running > 0) && <span className="inline-flex items-center gap-1.5"><i aria-hidden className="size-1.5 rounded-full bg-emerald-500" />{t("studioLayout.queueRunning")} <b className="font-semibold text-foreground">{running}</b></span>}
+                                {(queueOpen || queued > 0) && <span className="inline-flex items-center gap-1.5"><i aria-hidden className="size-1.5 rounded-full bg-amber-500" />{t("studioLayout.queueWaiting")} <b className="font-semibold text-foreground">{queued}</b></span>}
+                                {(queueOpen || done > 0) && <span className="inline-flex items-center gap-1.5"><i aria-hidden className="size-1.5 rounded-full bg-muted-foreground/60" />{t("studioLayout.queueDone")} <b className="font-semibold text-foreground">{done}</b></span>}
+                                {!queueOpen && !running && !queued && !done && !retryCount && <span>{t("studioLayout.queueQuiet")}</span>}
                             </div>
                         );
                     })()}
@@ -3833,9 +3838,9 @@ function DramaStudioInner() {
                         jobCounts.failed 是按行计数（含同段两行失败时计2），失败页签按段去重后计1——
                         故待重试直接取 errorInbox.length（已按 jobId/段去重、与 failures 页签逐行对应），
                         不再 jobCounts.failed + errorInbox 双计（2026-12-12 实证双计成「待重试5 vs 页签7」）。 */}
-                    {queueOpen && retryCount > 0 ? (
+                    {retryCount > 0 && (queueOpen || !shortQueue && hasCurrentQueue) ? (
                         <>
-                            <button type="button" data-studio-global-failures className="inline-flex min-h-8 items-center gap-1 rounded px-1 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                            <button type="button" data-studio-global-failures className={cn("min-h-8 shrink-0 items-center gap-1 rounded px-1 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300", queueOpen ? "inline-flex" : "hidden xl:inline-flex")}
                                 onClick={() => { setQueueFilter("failed"); setQueueOpen(true); }} aria-label={t("studioLayout.openQueueFailures", { count: retryCount })}>
                                 <CircleAlert className="size-3.5" />{t("studioLayout.failedJobs")} <b className="font-semibold">{retryCount}</b>
                             </button>
@@ -3849,25 +3854,27 @@ function DramaStudioInner() {
                             </button>}
                         </>
                     ) : null}
-                    {queueOpen && <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 text-muted-foreground md:gap-4">
+                    {(!shortQueue || queueOpen) && <div data-studio-queue-context className={cn("min-w-0 items-center justify-end gap-2 text-muted-foreground md:gap-4", queueOpen ? "ml-auto flex flex-wrap" : "hidden whitespace-nowrap empty:hidden xl:flex")}>
+                        {!queueOpen && hasCurrentQueue && lastQueueTick !== "—" && <span data-studio-last-tick>{t("studioLayout.queueLastTick")} <time dateTime={pipeline?.pipeline?.last_tick_at || undefined} className="font-medium text-foreground">{lastQueueTick}</time></span>}
                         {(() => {
                             const b = pipeline?.budget;
-                            if (!b) return null;
+                            if (!b || !queueOpen && !hasCurrentQueue) return null;
                             const limit = Number(b.limitMicrocredits || 0);
                             const spent = Number(b.spentMicrocredits || 0);
                             // 影策 queue-bar.tsx:53-62 预算栏含「· 冻结 {held}」：派发预留的冻结额（committed=spent+held）。
                             const held = Number(b.heldMicrocredits || 0);
+                            if (!queueOpen && !limit && !spent && !held) return null;
                             const usage = limit > 0 ? Math.min(1, (spent + held) / limit) : 0;
                             return (
-                                <span className="flex flex-wrap items-center gap-1 text-muted-foreground" title="运行期预算（后端 status.budget 真值；冻结=已派发预留）">
+                                <span data-studio-budget className={cn("flex items-center gap-1", queueOpen && "flex-wrap")} title={t("studioLayout.queueBudgetTip")}>
                                     {limit > 0 ? <span className="inline-block h-1.5 w-12 overflow-hidden rounded-full bg-muted"><span className={cn("block h-full rounded-full", usage >= 0.9 ? "bg-rose-500" : "bg-emerald-500")} style={{ width: `${Math.max(usage * 100, spent + held ? 3 : 0)}%` }} /></span> : null}
-                                    已用 <b className="font-semibold text-foreground">{spent}</b> 积分
-                                    {limit > 0 ? <> / {limit} 积分</> : <> · 不限预算</>}
-                                    {held > 0 ? <> · 冻结 <b className="font-semibold text-foreground">{held}</b></> : null}
+                                    {t("studioLayout.queueSpent")} <b className="font-semibold text-foreground">{spent}</b> {t("studioLayout.queueCredits")}
+                                    {limit > 0 ? <> / {limit} {t("studioLayout.queueCredits")}</> : queueOpen && <> · {t("studioLayout.queueNoCap")}</>}
+                                    {held > 0 ? <> · {t("studioLayout.queueHeld")} <b className="font-semibold text-foreground">{held}</b></> : null}
                                 </span>
                             );
                         })()}
-                        {!shortQueue && queueToggle}
+                        {queueOpen && !shortQueue && queueToggle}
                     </div>}
                 </div>
                 </div>
