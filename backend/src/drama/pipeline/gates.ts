@@ -277,17 +277,17 @@ export class QueueIndex {
                 edge = dependencies.get(edge.previousSegmentId);
             }
         }
-        if (exact?.status === "failed") {
-            const failedAt = Date.parse(exact.finished_at || exact.updated_at);
-            const recoveredAt = dependency.previousReady ? dependency.previousCompletionTime?.() : undefined;
-            // Keep the failure in history, but stop blocking when a newer
-            // manual take was actually committed and selected on this Clip.
-            if (recoveredAt === undefined || !(recoveredAt > failedAt)) {
+        if (!dependency.previousReady) {
+            // A failed retry does not invalidate the take it failed to replace: when the
+            // predecessor still has a selected archived take, `previousReady` above is true
+            // and this Clip proceeds with that take. Only a predecessor without any usable
+            // output waits for its retry.
+            if (exact?.status === "failed") {
                 if (String(this.payload(exact).canvasSegmentId || "") === dependency.previousCanvasSegmentId) onFailedPredecessor?.(exact);
                 return block("upstream", `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`);
             }
+            return block("upstream", waiting);
         }
-        if (!dependency.previousReady) return block("upstream", waiting);
     }
 
     permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {

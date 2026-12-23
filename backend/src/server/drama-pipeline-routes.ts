@@ -180,7 +180,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
             if (req.query.view === "episode_progress" && typeof req.query.episodeId === "string") {
-                return void res.json({ ok: true, progress: pipeline.episodeProgress(dramaId, req.query.episodeId) });
+                return void res.json({ ok: true, progress: await pipeline.episodeProgress(dramaId, String(req.query.episodeId)) });
             }
             // A single owner-scoped snapshot filters live jobs and the previous async projection.
             const activeEpisodeIds = db?.activeEpisodeIds(dramaId);

@@ -58,6 +58,9 @@ test("dispatch and status follow same-node saved edges, not episode indexes, whi
         store.succeed(`p-${target}`, {});
         enqueue(target, "segment_video", i, target, target === "dependent" ? 9 : target === "unrelated" ? 2 : 1);
     }
+    // 这一轮上一段没有留下任何选中成片（旧成片已被清掉）：重拍失败时接续段只能等它重试。
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
+        patch: { result: "" } }], { runtimeWrite: true });
     store.fail("source", "no output for this run");
     assert.match(reason("dependent") || "", /等待第 3 段重试/);
     assert.match(reason("unrelated") || "", /等待调度提交/);
@@ -76,16 +79,16 @@ test("dispatch and status follow same-node saved edges, not episode indexes, whi
     assert.deepEqual(launched, ["unrelated", "dependent", "source"], "removing the edge does not reorder the remaining ready jobs");
 });
 
-test("a manually selected but unverified formal history take cannot supply a pipeline tail frame", () => {
+test("a restored history take and an edited take both still supply a pipeline tail frame", () => {
     const key = "video:archived", log = "historical-log";
     const take = clip("source", { tailFrameContinuation: true, result: "/old.mp4", resultStorageKey: key,
         generationLogId: log, results: [{ source: "restore", generationLogId: log, storageKey: key, productionSelection: { generationLogId: log } }] });
     const read = () => readSegmentVideoDependencies([node("scene", [take, clip("dependent")])], owner, {}, () => false).get("dependent");
-    assert.equal(read()?.previousReady, false);
-    Object.assign(take, { cacheFingerprint: "a".repeat(64) });
-    assert.equal(read()?.previousReady, true);
+    assert.equal(read()?.previousReady, true, "a take restored from an older version is still archived media");
     Object.assign(take, { inputOutdated: true });
-    assert.equal(read()?.previousReady, true, "a verified selected archive remains a media reference after editing");
+    assert.equal(read()?.previousReady, true, "editing the prompt does not invalidate the archived take");
+    Object.assign(take, { result: "", resultStorageKey: "" });
+    assert.equal(read()?.previousReady, false, "without any selected take the dependent waits");
 });
 
 test("valid predecessor media from a prior manual run satisfies continuation without a scheduler row", t => {
@@ -101,41 +104,42 @@ test("valid predecessor media from a prior manual run satisfies continuation wit
     assert.match(reason("dependent") || "", /上一画布 Clip.*尾帧/);
 });
 
-test("new exact manual take releases tail/video continuation without mutating the failed scheduler row", t => {
+test("a failed retry does not invalidate the predecessor's archived take, while a live run still blocks the dependent", t => {
     const { db, store, pipeline, row, enqueue, reason } = fixture(t);
     for (const [i, id] of ["source", "dependent"].entries()) {
         enqueue(`prompt-${id}`, "segment_prompt", i, id);
         store.succeed(`prompt-${id}`, {});
         enqueue(id, "segment_video", i, id);
     }
+    // 上一段这一轮没有留下选中成片：重拍失败时接续段只能等它重试。
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
+        patch: { result: "" } }], { runtimeWrite: true });
     store.fail("source", "old scheduler failure");
     const failedRow = store.job("source")!;
     const failedAt = Date.parse(failedRow.finished_at!);
+    assert.match(reason("dependent") || "", /等待第 1 段重试/);
     const media = createStores(db).media.store(Buffer.from("test media; no provider"), { name: "manual.mp4", mimeType: "video/mp4", category: "output" });
-    const log = (time: number, clipId = "h3-source", key = media.storageKey) => db.createGenerationLog({
-        projectId: "canvas", nodeId: "scene", segmentId: clipId, platform: "fixture", status: "success", source: "pipeline",
+    const log = (time: number) => db.createGenerationLog({
+        projectId: "canvas", nodeId: "scene", segmentId: "h3-source", platform: "fixture", status: "success", source: "pipeline",
         runtimeTaskId: "manual-task", references: [], inputCounts: {}, params: {},
         startedAt: new Date(time - 1).toISOString(), finishedAt: new Date(time).toISOString(), durationMs: 1,
-        outputs: [{ storageKey: key, mimeType: "video/mp4" }],
+        outputs: [{ storageKey: media.storageKey, mimeType: "video/mp4" }],
     });
     const select = (logId: string, options: Record<string, unknown> = {}) => db.applyCanvasProjectOperations("canvas", undefined, [
         { type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
             patch: { generationLogId: logId, resultStorageKey: media.storageKey, result: `/media/${encodeURIComponent(media.storageKey)}`, ...options } },
     ], { runtimeWrite: true });
-    for (const rejected of [log(failedAt - 10), log(failedAt + 10, "h3-unrelated"), log(failedAt + 10, "h3-source", "wrong-media")]) {
-        select(rejected.id);
-        assert.match(reason("dependent") || "", /等待第 1 段重试/);
-    }
-    const fresh = log(failedAt + 20);
-    select(fresh.id, { inputOutdated: true });
-    assert.match(reason("dependent") || "", /等待调度提交/, "selected archived media remains usable after a source edit");
-    select(fresh.id, { inputOutdated: false, tailFrameContinuation: false, videoContinuation: true });
+    // 选回一个旧版本成片（日志早于这次失败，提示词也改过 → 过期）：文件还在就能接续，不再等上一段重试。
+    const older = log(failedAt - 10);
+    select(older.id, { inputOutdated: true });
+    assert.match(reason("dependent") || "", /等待调度提交/, "an outdated archived take remains usable after the predecessor retry failed");
+    select(older.id, { inputOutdated: false, tailFrameContinuation: false, videoContinuation: true });
     assert.match(reason("dependent") || "", /等待调度提交/);
-    select(fresh.id, { tailFrameContinuation: true, videoContinuation: false });
+    select(older.id, { tailFrameContinuation: true, videoContinuation: false });
     const active = db.createTask("active-h3", "canvas-h3-run", { projectId: "canvas", nodeId: "scene" }, {});
-    select(fresh.id, { parentTaskId: active.id });
-    assert.match(reason("dependent") || "", /等待第 1 段视频完成/, "a fresh take cannot bypass a live run");
-    select(fresh.id, { parentTaskId: "" });
+    select(older.id, { parentTaskId: active.id });
+    assert.match(reason("dependent") || "", /等待第 1 段视频完成/, "a live run still blocks its dependent");
+    select(older.id, { parentTaskId: "" });
     const launched: string[] = [];
     const internals = pipeline as unknown as { dispatch(row: unknown): void; launchJob(row: unknown, job: JobRow): void };
     t.mock.method(internals, "launchJob", (_row: unknown, job: JobRow) => { launched.push(job.id); });

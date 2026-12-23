@@ -80,8 +80,11 @@ export function unverifiedFormalHistoryTake(segment: Record<string, unknown>) {
 export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
     if (!previous.id) return "未找到唯一的前置 Clip 绑定";
     if (previous.firstPassReady === true || previous.status === "awaiting_confirmation") return "上一段只有待确认的一采结果";
-    if (unverifiedFormalHistoryTake(previous)) return "上一段选中的历史视频尚未核实生成输入";
-    if (["queued", "loading", "running", "error", "failed", "cancelled"].includes(String(previous.status))) return "上一段本轮尚未成功收片";
+    // Only a predecessor still rendering in this run has to finish first. Everything
+    // else is usable as long as its selected take is archived: an outdated take (the
+    // prompt/params were edited afterwards), a take restored from an older version,
+    // or one left over from a failed retry all keep real media bytes.
+    if (["queued", "loading", "running"].includes(String(previous.status))) return "上一段本轮尚未成功收片";
     const key = previous.resultStorageKey || mediaStorageKey(String(previous.result || ""));
     if (key && !archiveExists(key)) return "上一段的选中视频归档不存在";
     if (!previous.result && !key) return "上一段尚无选中成片";
@@ -90,9 +93,14 @@ export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: s
     if (previous.inputOutdated === true && !key) return "上一段的选中成片已过期且没有可核验的归档";
 }
 
+const FAILED_SOURCE_STATUSES = ["error", "failed", "cancelled"];
+
 /** An available selected take can be used intentionally even if its original
  * input differs from today's edit. This does not mark the source current. */
 export function h3SourceMediaWarning(previous: H3Segment, archiveExists: (key: string) => boolean): string | undefined {
-    if (previous.inputOutdated === true && !h3SourceMediaProblem(previous, archiveExists))
-        return "上一段的选中成片已过期，本次仍使用该选中成片接续；建议核对画面连续性。";
+    if (h3SourceMediaProblem(previous, archiveExists)) return undefined;
+    if (previous.inputOutdated === true) return "上一段的选中成片已过期，本次仍使用该选中成片接续；建议核对画面连续性。";
+    if (unverifiedFormalHistoryTake(previous)) return "上一段选中的是历史版本视频，本次仍使用该选中成片接续；建议核对画面连续性。";
+    if (FAILED_SOURCE_STATUSES.includes(String(previous.status)))
+        return "上一段上一次生成没有成功，本次仍使用它已有的选中成片接续；建议核对画面连续性。";
 }

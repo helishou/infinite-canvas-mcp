@@ -47,12 +47,15 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
         const previousCanvasSegmentId = String(previous.id || "");
         const previousTarget = targets.get(previousSegmentId);
         const ownsPrevious = !previousSegmentId || (previousTarget?.nodeId === sourceNodeId && previousTarget?.clip.id === previous.id);
-        // A selected archived take remains usable as a media reference even
-        // when its prompt was subsequently edited. Native latent resume still
-        // needs exact current inputs, and the planner verifies archive existence.
-        const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId)
-            && (previous.inputOutdated !== true || (!motion && Boolean(previous.resultStorageKey)))
-            && !unverifiedFormalHistoryTake(previous) && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
+        // An archived selected take is a usable media reference for tail frame and
+        // video continuation whatever its editorial freshness: an edited prompt,
+        // a failed retry or a take restored from an older version leave real media
+        // bytes behind. Native latent resume (Motion Context) still needs the exact
+        // current inputs, so it keeps the strict test. The planner verifies that the
+        // referenced archive actually exists.
+        const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId) && previous.firstPassReady !== true
+            && Boolean(previous.resultStorageKey || previous.result)
+            && (motion ? previous.inputOutdated !== true && !unverifiedFormalHistoryTake(previous) : true);
         const previousActive = [previous.runtimeTaskId, previous.runtimeRunId, previous.parentTaskId]
             .some(id => typeof id === "string" && id !== "" && isTaskActive(id));
         const logId = typeof previous.generationLogId === "string" ? previous.generationLogId : "";

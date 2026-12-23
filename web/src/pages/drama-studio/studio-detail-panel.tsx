@@ -2596,24 +2596,26 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-/** 整集后台生成进度条：只展示流水线本轮登记的段作业计数、合成状态与首个失败。 */
+/** 本集视频进度条：按当前正式段汇总完成/生成中/等待/失败/过期计数、合成状态与首个失败。 */
 function EpisodeRunBanner({ progress }: { progress: DramaEpisodeRunProgress }) {
     const { t } = useTranslation();
     const counts = progress.counts ?? {};
     const done = Number(counts.succeeded ?? 0), failed = Number(counts.failed ?? 0);
-    const running = Number(counts.running ?? 0), queued = Number(counts.queued ?? 0);
+    const running = Number(counts.running ?? 0), queued = Number(counts.queued ?? 0), stale = Number(counts.stale ?? 0);
     const render = String(progress.render || "queued");
     const composed = render === "succeeded", composeFailed = render === "failed";
-    const badge = composeFailed || failed > 0 ? t("studioLayout.episodeRunBlocked")
+    // 过期视频和失败一样要人处理：成片是旧的，不能冒充「整集已完成」。
+    const needsAttention = composeFailed || failed > 0 || stale > 0;
+    const badge = needsAttention ? t("studioLayout.episodeRunBlocked")
         : composed ? t("studioLayout.episodeRunDone")
         : render === "running" ? t("studioLayout.episodeRunComposing") : t("studioLayout.episodeRunWaiting");
-    const text = composed ? t("studioLayout.episodeRunComposed", { done, total: progress.total })
-        : t("studioLayout.episodeRunProgress", { done, total: progress.total, running, queued, failed });
+    const text = composed && !needsAttention ? t("studioLayout.episodeRunComposed", { done, total: progress.total })
+        : t("studioLayout.episodeRunProgress", { done, total: progress.total, running, queued, failed, stale });
     return (
         <div className="mb-3 rounded-lg border border-border bg-card px-3 py-2 text-[11px]" data-studio-episode-run role="status">
             <div className="flex flex-wrap items-center gap-2">
                 <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium",
-                    composeFailed || failed > 0 ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                    needsAttention ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
                         : composed ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-foreground/5 text-foreground")}>{badge}</span>
                 <span className="text-foreground tabular-nums">{text}</span>
             </div>

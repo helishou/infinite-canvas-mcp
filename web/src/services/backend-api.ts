@@ -1671,9 +1671,11 @@ export function generateDramaPipelineEpisode(dramaId: string, episodeId: string,
 }
 /** 整集后台生成进度：只读本轮登记的段作业计数、合成状态与首个失败；没有整集运行返回 null。 */
 export type DramaEpisodeRunProgress = {
-    operationId: string; episodeId: string; total: number; counts: Record<string, number>;
+    /** 有整集登记批次时带它的编号；普通流水线/手动逐段生成的进度没有这个字段。 */
+    operationId?: string; source?: "episode_run" | "episode";
+    episodeId: string; total: number; counts: Record<string, number>;
     render: string; taskId?: string | null;
-    firstFailure?: { jobId: string; segmentId?: string; retryVersion?: number; message?: string };
+    firstFailure?: { jobId: string; segmentId?: string; retryVersion?: string; message?: string };
 };
 export function fetchDramaEpisodeRunProgress(dramaId: string, episodeId: string, options?: { signal?: AbortSignal }) {
     return request<{ ok: boolean; progress: DramaEpisodeRunProgress | null }>("GET",

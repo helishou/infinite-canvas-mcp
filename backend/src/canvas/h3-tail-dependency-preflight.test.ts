@@ -49,7 +49,7 @@ test("formal source wins over a wrong physical neighbor and reversed node order 
     const result = planner.preview(request, undefined, { project, stale: [], missingTiming: [], scheduleIssues: new Map(), dialogueWarnings: new Map() });
     assert.deepEqual(result.readyTargets.map(row => row.segmentId), ["source", "consumer"]);
 });
-test("single Clip preflight warns on a stale selected archive but rejects first-pass, failed and missing sources", t => {
+test("single Clip preflight uses an outdated or previously failed archive with a warning, rejects only first-pass and missing archives", t => {
     const { db, stores, planner } = fixture(t, [node("n", [clip("source", { tailFrameContinuation: true }), clip("next")])]);
     const selected = stores.media.store(Buffer.from("local fixture output"), { name: "a.mp4", mimeType: "video/mp4", category: "output" });
     const set = (patch: Record<string, unknown>) => db.applyCanvasProjectOperations("p", undefined,
@@ -62,13 +62,29 @@ test("single Clip preflight warns on a stale selected archive but rejects first-
     assert.deepEqual(stale.diagnostics, []);
     assert.equal(stale.warnings.filter(issue => issue.code === "H3_CONTINUITY_SOURCE_OUTDATED").length, 1);
     assert.equal(planner.prepare(request, () => {}).blockedPlans.length, 0);
-    for (const [patch, reason] of [[{ firstPassReady: true }, /一采/], [{ status: "error" }, /尚未成功/],
+    for (const [patch, reason] of [[{ firstPassReady: true }, /一采/],
         [{ inputOutdated: true, resultStorageKey: "video:missing" }, /归档不存在/]] as const) {
         set(patch);
         const issue = planner.preview(request).diagnostics.find(issue => issue.code === "H3_CONTINUITY_SOURCE_UNAVAILABLE")!;
         assert.ok(issue);
         assert.equal(issue.rootCause?.segmentId, "source");
         assert.match(issue.message, reason);
+    }
+    // 上一段上一次重拍失败（status error）但选中成片归档还在：只提醒，不阻断；改了提示词的过期成片同理。
+    for (const patch of [{ status: "error", inputOutdated: true }, { status: "failed" }, { status: "cancelled" }]) {
+        set(patch);
+        const afterFail = planner.preview(request);
+        assert.equal(afterFail.ready, true, JSON.stringify(afterFail.diagnostics));
+        assert.deepEqual(afterFail.diagnostics, []);
+        assert.equal(afterFail.warnings.filter(issue => issue.code === "H3_CONTINUITY_SOURCE_OUTDATED").length, 1);
+        assert.equal(planner.prepare(request, () => {}).blockedPlans.length, 0);
+    }
+    // 还在本轮生成中的上一段仍要等它收片。
+    for (const status of ["queued", "loading", "running"]) {
+        set({ status });
+        const running = planner.preview(request).diagnostics.find(issue => issue.code === "H3_CONTINUITY_SOURCE_UNAVAILABLE")!;
+        assert.ok(running, status);
+        assert.match(running.message, /尚未成功收片/);
     }
     set({});
     assert.deepEqual(planner.preview(request).readyTargets.map(row => row.segmentId), ["next"]);

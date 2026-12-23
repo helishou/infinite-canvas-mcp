@@ -831,6 +831,22 @@ export function h3VideoModelPatch(model: string, referenceLimit: number | undefi
     };
 }
 
+const EPISODE_VIDEO_BUSY_STATUSES = new Set(["queued", "running", "loading", "pending", "generating", "compiling", "applying", "awaiting_confirmation"]);
+const EPISODE_VIDEO_DONE_STATUSES = new Set(["ready", "success", "succeeded", "completed"]);
+/** 与段级队列同一映射：段级作业状态 / 制作稿视频状态 → 队列展示状态（过期即 stale）。 */
+function episodeVideoStatus(raw: string): string {
+    const value = raw.trim().toLowerCase();
+    if (!value) return "";
+    if (["canceled", "cancelled"].includes(value)) return "canceled";
+    if (["failed", "error"].includes(value)) return "failed";
+    // 与段级队列同口径：只有归档证据、从未提交过的段不占状态。
+    if (["unverified", "history_only", "archive_missing"].includes(value)) return "";
+    if (EPISODE_VIDEO_BUSY_STATUSES.has(value)) return value === "queued" ? "queued" : "running";
+    if (EPISODE_VIDEO_DONE_STATUSES.has(value)) return "succeeded";
+    return "stale";
+}
+
+
 export class DramaPipeline {
     private readonly store: PipelineStore;
     private readonly token: string;
@@ -1649,9 +1665,25 @@ export class DramaPipeline {
                 const videos = videoJobsByTarget(jobs.filter(j => j.kind === "segment_video"), j => this.store.jobPayload(j));
                 const renderId = `${dramaId}:${episodeId}:render`;
                 const render = this.store.job(renderId);
-                if (render && (render.status === "running" || this.store.jobPayload(render).renderSubmissionPending
-                    || (render.status === "queued" && (this.store.jobPayload(render).episodeRun || this.store.jobPayload(render).renderInput))))
-                    throw new Error("本集已有生成或合成任务，请在原队列中继续");
+                const renderPayload = render ? this.store.jobPayload(render) : {};
+                const previousRun = renderPayload.episodeRun as EpisodeVideoRequest | undefined;
+                const previousTargets = Array.isArray(renderPayload.renderTargets) ? renderPayload.renderTargets as string[] : [];
+                // 上一轮整集是不是已经注定跑不完：它计划里的段有终态失败/取消（或者根本没有作业）。
+                // 合成闸门要求每段都以同一 operationId 成功，这种局再等也过不去，允许新登记接管原队列。
+                const previousDoomed = Boolean(previousRun) && previousTargets.some(target => {
+                    const job = videos.get(target);
+                    return !job || job.status === "failed" || job.status === "canceled";
+                });
+                const previousRunning = previousRun
+                    ? [...videos.values()].filter(job => (this.store.jobPayload(job).episodeRun as EpisodeVideoRequest | undefined)?.operationId === previousRun.operationId && job.status === "running")
+                    : [];
+                const supersede = Boolean(render && render.status === "queued" && !renderPayload.renderSubmissionPending && previousRun && previousDoomed);
+                if (render && (render.status === "running" || renderPayload.renderSubmissionPending
+                    || (render.status === "queued" && (renderPayload.episodeRun || renderPayload.renderInput)))) {
+                    if (supersede && previousRunning.length) throw new Error(`上一轮整集还有 ${previousRunning.length} 段在生成中（${previousRunning.map(job => `第 ${Number(this.store.jobPayload(job).segmentIndex || 0) + 1} 段`).join("、")}），等它结束或先取消后再重新登记`);
+                    if (!supersede) throw new Error("本集已有生成或合成任务，请在原队列中继续");
+                }
+                if (previousDoomed && previousRun) this.store.log(dramaId, `上一轮整集登记 ${previousRun.operationId} 已有段终态失败，被新的登记 ${delivery.operationId} 接管：失败段复活、合成作业重置`, "warn", episodeId);
                 const plan = { ...delivery, canvasId: owner.canvas_id, sourceHash: production.draft?.director?.sourceHash };
                 for (const target of prepared) {
                     const prior = videos.get(target.segmentId);
@@ -4924,20 +4956,43 @@ export class DramaPipeline {
         return { ok: true, jobId: job.id, canceled, message: canceled ? "已取消排队作业" : "作业已不在排队状态" };
     }
 
-    episodeProgress(dramaId: string, episodeId: string) {
-        const render = this.store.job(`${dramaId}:${episodeId}:render`);
-        if (!render || render.drama_id !== dramaId || render.episode_id !== episodeId || !this.store.episodeOwner(dramaId, episodeId)) return null;
-        const {episodeRun, renderTargets} = this.store.jobPayload(render);
-        if (!episodeRun || !Array.isArray(renderTargets)) return null;
-        const {operationId} = episodeRun as EpisodeVideoRequest;
-        const jobs = this.store.listEpisodeSegmentJobs(dramaId, episodeId).filter(j =>
-            j.kind === "segment_video" && (this.store.jobPayload(j).episodeRun as EpisodeVideoRequest | undefined)?.operationId === operationId);
+    /**
+     * 本集视频进度：按当前正式分镜段逐段汇总 —— 有段级真作业读作业状态，还没提交过的段读
+     * 制作稿里已保存的视频状态（过期即 stale），和段级队列同一套映射。整集登记批次在册时
+     * 带上它的 operationId。读不到本集制作稿或没有正式段时返回 null（没东西可看，不是 0 段）。
+     */
+    async episodeProgress(dramaId: string, episodeId: string) {
+        if (!this.store.episodeOwner(dramaId, episodeId)) return null;
+        let segments: Array<Record<string, any>> = [];
+        try {
+            const production = (await this.getProduction(episodeId)).production as Record<string, any>;
+            const source = production?.draft?.director?.source || production?.source || {};
+            segments = Array.isArray(source.segments) ? source.segments : [];
+        } catch { return null; }
+        if (!segments.length) return null;
+        const jobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
         const counts: Record<string, number> = {};
-        for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1;
-        const failed = [...jobs, render].find(j => j.status === "failed");
-        return { operationId, episodeId, total: renderTargets.length, counts, render: render.status,
-            taskId: render.task_id, ...(failed ? { firstFailure: { jobId: failed.id, segmentId: this.store.jobPayload(failed).segmentId,
-                retryVersion: retryVersion(failed), message: failed.error?.slice(0, 240) } } : {}) };
+        let failure: { jobId: string; segmentId: string; retryVersion: string; message: string } | undefined;
+        for (const segment of segments) {
+            const segmentId = String(segment?.id || "");
+            const job = segmentId ? jobs.get(segmentId) : undefined;
+            const rawStatus = job ? String(job.status || "") : String((segment?.state as Record<string, any> | undefined)?.videoStatus || "");
+            const status = episodeVideoStatus(rawStatus);
+            if (!status) continue;
+            counts[status] = (counts[status] ?? 0) + 1;
+            if (status === "failed" && job && !failure) failure = { jobId: job.id, segmentId, retryVersion: retryVersion(job), message: String(job.error || "").slice(0, 240) };
+        }
+        const render = this.store.job(`${dramaId}:${episodeId}:render`);
+        const payload = render ? this.store.jobPayload(render) : {};
+        const episodeRun = payload.episodeRun as EpisodeVideoRequest | undefined;
+        const registered = Boolean(episodeRun?.operationId && Array.isArray(payload.renderTargets));
+        if (!failure && render?.status === "failed") failure = { jobId: render.id, segmentId: "", retryVersion: retryVersion(render), message: String(render.error || "").slice(0, 240) };
+        return {
+            ...(registered ? { operationId: episodeRun!.operationId, source: "episode_run" as const } : { source: "episode" as const }),
+            episodeId, total: segments.length, counts,
+            render: render?.status ?? "none", taskId: render?.task_id ?? null,
+            ...(failure ? { firstFailure: failure } : {}),
+        };
     }
 
     status(dramaId: string, options: { activeEpisodeIds?: ReadonlySet<string>; excludeMissingEpisodes?: boolean; excludeEpisodeIds?: ReadonlySet<string> } = {}): Record<string, unknown> {

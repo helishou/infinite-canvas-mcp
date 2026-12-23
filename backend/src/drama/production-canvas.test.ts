@@ -1127,7 +1127,7 @@ test("Studio restores a matching take without requiring generation, but does not
     assert.equal(await status(), "unverified");
     assert.match(mismatch.writeDiagnostics[0].message, /没有通过该版本的输入核对/);
     assert.equal(h3SegmentCompleted(active()), false, "manual selection is not proof for skip-completed");
-    assert.match(h3SourceMediaProblem(active(), () => true)!, /尚未核实/, "unverified take cannot be used for continuation");
+    assert.equal(h3SourceMediaProblem(active(), () => true), undefined, "a restored take is still archived media that a dependent Clip can continue from");
 
     patch({ seed: 123, noiseSeed: 123 });
     const archived = f.db.getGenerationLog(op.generationLogId)!;

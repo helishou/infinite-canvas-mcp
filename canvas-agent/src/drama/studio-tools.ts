@@ -22,7 +22,7 @@ const pipelineControl = z.discriminatedUnion("action", [
 ]);
 
 export const studioToolSchemas = {
-    drama_pipeline_status: z.object({ dramaId, view: z.literal("episode_progress").optional().describe("与 episodeId 一起读取整集生成计数、合成状态和首个失败，不返回日志"), episodeId: z.string().trim().min(1).optional().describe("只返回该集作业、段明细和段摘要；流水线总体计数仍为整部剧目"), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional(),
+    drama_pipeline_status: z.object({ dramaId, view: z.literal("episode_progress").optional().describe("与 episodeId 一起读取本集视频进度：按当前正式段汇总完成/生成中/等待/失败/过期计数、合成状态和首个失败；有整集登记批次时带 operationId，不返回日志"), episodeId: z.string().trim().min(1).optional().describe("只返回该集作业、段明细和段摘要；流水线总体计数仍为整部剧目"), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional(),
         // 段级明细（每集每段的提示词/视频记录）默认只给数量与状态分布；需要逐段时显式打开。
         segmentJobs: z.boolean().default(false).describe("是否返回段级明细（每集每段的提示词/视频记录）。默认 false 只回 segmentJobsSummary 的数量与状态分布；需要逐段核对时显式传 true，返回体会明显变大") }).strict(),
     drama_pipeline_control: z.object({ dramaId, control: pipelineControl }).strict(),

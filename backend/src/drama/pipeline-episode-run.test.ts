@@ -208,7 +208,7 @@ test("整集进度：返回本轮计数与首个失败", async () => {
     stubProduction(f.pipeline);
     try {
         await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
-        const before = f.pipeline.episodeProgress(DRAMA, EPISODE)!;
+        const before = (await f.pipeline.episodeProgress(DRAMA, EPISODE))!;
         assert.equal(before.operationId, OP);
         assert.equal(before.total, 3);
         assert.deepEqual(before.counts, { queued: 3 });
@@ -216,11 +216,11 @@ test("整集进度：返回本轮计数与首个失败", async () => {
         const jobs = videoJobs(f.store);
         f.store.succeed(jobs[0].id, {});
         f.store.fail(jobs[1].id, "EXAMPLE_FAIL");
-        const after = f.pipeline.episodeProgress(DRAMA, EPISODE)!;
+        const after = (await f.pipeline.episodeProgress(DRAMA, EPISODE))!;
         assert.deepEqual(after.counts, { succeeded: 1, failed: 1, queued: 1 });
         assert.equal(after.firstFailure?.segmentId, "seg-b");
         assert.match(String(after.firstFailure?.message), /EXAMPLE_FAIL/);
-        assert.equal(f.pipeline.episodeProgress("other-drama", EPISODE), null);
+        assert.equal(await f.pipeline.episodeProgress("other-drama", EPISODE), null);
     } finally { f.close(); }
 });
 
@@ -383,7 +383,7 @@ test("带任务重启：已完成段不重复生成，在途任务按原任务�
         assert.deepEqual(dispatch(), [renderId], "全部段收敛后才领取合成，已完成的段不会再领");
         assert.equal(store.job(renderId)!.status, "running");
 
-        const progress = pipeline.episodeProgress(DRAMA, EPISODE)!;
+        const progress = (await pipeline.episodeProgress(DRAMA, EPISODE))!;
         assert.deepEqual(progress.counts, { succeeded: 4 });
         assert.equal(progress.render, "running");
         // 每段自始至终只领取过一次，任务号仍是重启前后的那几个。
@@ -426,4 +426,97 @@ test("重启后重放同一整集登记：返回持久化原回执，不重复�
         await assert.rejects(() => pipeline.generateSegments(DRAMA, EPISODE, [], delivery({ resolution: "720p" })), /已用于其他请求/);
         assert.deepEqual(store.listJobs(DRAMA), jobs);
     } finally { cleanup(); }
+});
+
+test("没登记整集批次也报本集进度：按当前正式段汇总段作业与已保存的视频状态", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments.map((segment, index) => ({ ...segment, state: { videoStatus: index === 2 ? "stale" : "ready" } })));
+    try {
+        // 普通流水线 / 手动逐段建的段作业：没有 episodeRun 的 operationId。
+        const enqueue = (segmentId: string, index: number) => {
+            const id = `${DRAMA}:${EPISODE}:segment_video:target:${encodeURIComponent(segmentId)}`;
+            assert.equal(f.store.enqueue({ id, dramaId: DRAMA, episodeId: EPISODE, kind: "segment_video", stage: "segment_video", dedupeKey: id,
+                payload: { episodeId: EPISODE, segmentIndex: index, segmentId, canvasSegmentId: `canvas-${segmentId}` } }), true);
+            return id;
+        };
+        const a = enqueue("seg-a", 0), b = enqueue("seg-b", 1);
+        f.store.succeed(a, {});
+        f.store.fail(b, "ENGINE_VIDEO_STATUS_UNVERIFIED");
+        const progress = (await f.pipeline.episodeProgress(DRAMA, EPISODE))!;
+        assert.equal(progress.source, "episode", "没有整集登记批次");
+        assert.equal(progress.operationId, undefined, "不冒充任何整集批次编号");
+        assert.equal(progress.total, 3);
+        assert.deepEqual(progress.counts, { succeeded: 1, failed: 1, stale: 1 });
+        assert.equal(progress.render, "none");
+        assert.equal(progress.taskId, null);
+        assert.equal(progress.firstFailure?.segmentId, "seg-b");
+        assert.match(String(progress.firstFailure?.message), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+        assert.equal(await f.pipeline.episodeProgress(DRAMA, "unknown-episode"), null);
+    } finally { f.close(); }
+});
+
+test("整集跑完后再有段过期：进度按当前段状态报过期，不假装全成功", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        for (const job of videoJobs(f.store)) f.store.succeed(job.id, {});
+        f.store.succeed(`${DRAMA}:${EPISODE}:render`, {});
+        // 重拆后第 1 段换了新段 id、旧成片在制作稿里已过期：总段数仍按当前正式段。
+        const replaced = [
+            { ...segments[0], id: "seg-new", state: { videoStatus: "stale" } },
+            { ...segments[1], state: { videoStatus: "ready" } },
+            { ...segments[2], state: { videoStatus: "ready" } },
+        ];
+        stubProduction(f.pipeline, replaced);
+        const progress = (await f.pipeline.episodeProgress(DRAMA, EPISODE))!;
+        assert.equal(progress.source, "episode_run");
+        assert.equal(progress.operationId, OP);
+        assert.equal(progress.total, 3);
+        assert.deepEqual(progress.counts, { succeeded: 2, stale: 1 });
+        assert.equal(progress.render, "succeeded");
+    } finally { f.close(); }
+});
+
+test("上一轮整集有段终态失败且没有段在跑：新登记接管原队列，失败段复活、合成重置", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const first = videoJobs(f.store);
+        f.store.fail(first[0].id, "TASK_FAILED: boom");
+        f.store.markRunning(f.store.claimById(first[1].id)!.id, "task-running");
+        f.store.succeed(first[1].id, {}); // 模拟唯一在途段已经跑完
+        const second = await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery({ operationId: OP2 }));
+        assert.equal(second.requested, 3, "上一轮死局被新登记接管");
+        const jobs = videoJobs(f.store);
+        assert.deepEqual(jobs.map(job => job.status), ["queued", "queued", "queued"], "终态失败的段被复活，其余复用队列行");
+        for (const job of jobs) {
+            const payload = f.store.jobPayload(job);
+            assert.equal(payload.episodeRun.operationId, OP2);
+            assert.equal(job.attempt, 0, "重试次数清零");
+            assert.equal(job.error, null);
+            assert.equal(job.task_id, null);
+        }
+        const render = f.store.job(`${DRAMA}:${EPISODE}:render`)!;
+        assert.equal(render.status, "queued");
+        const renderPayload = f.store.jobPayload(render);
+        assert.equal(renderPayload.episodeRun.operationId, OP2);
+        assert.deepEqual(renderPayload.renderTargets, ["seg-a", "seg-b", "seg-c"]);
+    } finally { f.close(); }
+});
+
+test("上一轮还有段在生成中：即便已有段终态失败也不接管，直接点名在跑的段", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const jobs = videoJobs(f.store);
+        f.store.fail(jobs[0].id, "TASK_FAILED: boom");
+        f.store.markRunning(f.store.claimById(jobs[1].id)!.id, "task-2");
+        await assert.rejects(() => f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery({ operationId: OP2 })), /上一轮整集还有 1 段在生成中（第 2 段）/);
+        assert.equal(f.store.jobPayload(f.store.job(jobs[1].id)!).episodeRun.operationId, OP, "不接管在跑的段");
+        assert.equal(f.store.job(jobs[1].id)!.status, "running");
+        assert.equal(f.store.jobPayload(f.store.job(`${DRAMA}:${EPISODE}:render`)!).episodeRun.operationId, OP);
+    } finally { f.close(); }
 });
