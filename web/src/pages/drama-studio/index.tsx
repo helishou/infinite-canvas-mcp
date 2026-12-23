@@ -52,7 +52,6 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
-import { StudioHostedEpisodeQueue } from "./studio-hosted-episode-queue";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -689,7 +688,7 @@ function DramaStudioInner() {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
         sourceChapterTruth, firstSampleReady,
-        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
+        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
     } = data;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
@@ -2159,7 +2158,7 @@ function DramaStudioInner() {
         pipelineReadVersion.current++;
         try {
             const running = includeBatch && batches.find(b => ["running", "checking", "compiling", "applying"].includes((b.status || "").toLowerCase()));
-            if (running && action !== "开始制作") await toggleBatch(running.runId, action === "暂停" ? "pause" : "resume");
+            if (running && action !== "开始制作") { /* hosted toggle removed with hosted-episode feature */ }
             if (activePipelineOwner.current !== owner) return;
             const result = action === "开始制作" ? await startDramaPipeline(dramaId, pipelineOpts)
                 : action === "暂停" ? await pauseDramaPipeline(dramaId) : await resumeDramaPipeline(dramaId);
@@ -2401,7 +2400,7 @@ function DramaStudioInner() {
                     } : {}),
                 };
             }),
-            ...batches.filter(b => !b.hosted).map((b) => ({
+            ...batches.map((b) => ({
                 id: b.runId, title: `批次 v${b.version} · ${b.targets?.length || 0} 目标`,
                 error: b.error || "", status: (b.status || "").toLowerCase(), episodeId: b.episodeId,
                 // 批次没有「提示词」：plan 是编排器内部计划，塞进 prompt 会让详情标题与内容不符（影策 job-detail 的提示词是真发出去的 prompt）。
@@ -3738,9 +3737,6 @@ function DramaStudioInner() {
             <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>
                 <div className="studio-queue-anchor" data-studio-short-queue={shortQueue || undefined}>{queueToggle}</div>
                 <div id="studio-queue-content" data-expanded={queueOpen}>
-                {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
-                    scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
-                    expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">
