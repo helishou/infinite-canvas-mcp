@@ -1366,21 +1366,6 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         replay: "重播",
     },
     studioLayout: {
-<<<<<<< HEAD
-        episodeGenerate: "后台生成并合成整集",
-        episodeDone: "第 {{episode}} 集已合成，可在成片页回看",
-        episodeBlocked: "第 {{episode}} 集有任务失败，请在制作队列查看原因",
-        cutDuration: "整集成片 {{seconds}} 秒",
-        plannedDuration: "当前分镜计划 {{seconds}} 秒 · {{count}} 个剧情段",
-        episodeRegenerate: "后台重生成并合成整集",
-        episodeQueued: "已在制作队列登记 {{count}} 段，全部完成后自动合成",
-        episodeRunProgress: "本集视频 · 完成 {{done}}/{{total}} · 生成中 {{running}} · 等待 {{queued}} · 失败 {{failed}} · 过期 {{stale}}",
-        episodeRunComposed: "整集已合成 · {{done}}/{{total}} 段",
-        episodeRunComposing: "正在合成整集",
-        episodeRunWaiting: "等待合成",
-        episodeRunDone: "整集已完成",
-        episodeRunBlocked: "需处理",
-=======
         clipActivity: { waiting: "等待 {{count}}", running: "进行中 {{count}}", stale: "已过期 {{count}}" },
         episodeIssues: "本集异常",
         failedSegments: "{{count}} 段失败",
@@ -1399,7 +1384,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         openQueueFailures: "查看全剧 {{count}} 个失败作业",
         retryQueueJobs: "重试 {{count}} 个作业",
         tailOrderHint: "开启尾帧承接的段需等待上一段；其他段可独立生成",
->>>>>>> bdb23d93647a2e870b724dea4bb028d152594c7d
+
         shotContinuity: "本镜连续性",
         finalSeekShot: "跳转到第 {{shot}} 镜",
         finalMissingVideo: "尚无视频",

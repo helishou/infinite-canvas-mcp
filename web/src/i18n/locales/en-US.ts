@@ -1363,21 +1363,6 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         replay: "Replay",
     },
     studioLayout: {
-<<<<<<< HEAD
-        episodeGenerate: "Generate and assemble episode",
-        episodeDone: "Episode {{episode}} is ready to review.",
-        episodeBlocked: "A job failed in episode {{episode}}. See the production queue for details.",
-        cutDuration: "Full cut · {{seconds}} s",
-        plannedDuration: "Current storyboard · {{seconds}} s · {{count}} segments",
-        episodeRegenerate: "Regenerate and assemble episode",
-        episodeQueued: "Queued {{count}} segments. The episode will be assembled when all are ready.",
-        episodeRunProgress: "Episode videos · {{done}}/{{total}} done · {{running}} running · {{queued}} waiting · {{failed}} failed · {{stale}} stale",
-        episodeRunComposed: "Episode assembled · {{done}}/{{total}} segments",
-        episodeRunComposing: "Assembling episode",
-        episodeRunWaiting: "Waiting to assemble",
-        episodeRunDone: "Episode complete",
-        episodeRunBlocked: "Needs attention",
-=======
         clipActivity: { waiting: "{{count}} waiting", running: "{{count}} active", stale: "{{count}} outdated" },
         episodeIssues: "Episode issues",
         failedSegments: "{{count}} failed clips",
@@ -1396,7 +1381,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         openQueueFailures: "Show {{count}} failed jobs across the project",
         retryQueueJobs: "Retry {{count}} jobs",
         tailOrderHint: "Clips that use the previous tail frame must wait for it. Other clips can run independently.",
->>>>>>> bdb23d93647a2e870b724dea4bb028d152594c7d
+
         shotContinuity: "Shot continuity",
         finalSeekShot: "Jump to shot {{shot}}",
         finalMissingVideo: "No video yet",
