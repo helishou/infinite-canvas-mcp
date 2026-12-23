@@ -51,7 +51,6 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
-import { StudioHostedEpisodeQueue } from "./studio-hosted-episode-queue";
 
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
@@ -2872,7 +2871,7 @@ function DramaStudioInner() {
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content"
             className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
-            {queueOpen ? t("studioLayout.closeQueue") : shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue")}
+            {queueOpen ? t("studioLayout.closeQueue") : t("studioLayout.dramaQueue")}
 
             <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
         </button>
@@ -3745,11 +3744,8 @@ function DramaStudioInner() {
                     {queueToggle}
                 </div>}
                 <div id="studio-queue-content" data-expanded={queueOpen} className={shortQueue ? (queueOpen
-                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-hosted-clips]]:max-h-none [&_[data-studio-queue-list]]:max-h-none"
-                    : "hidden") : !queueOpen ? "xl:flex xl:items-center xl:[&>[data-hosted-episode]]:shrink-0 xl:[&>[data-hosted-episode]]:border-b-0 xl:[&>[data-hosted-episode]]:border-r xl:[&>[data-studio-global-queue-summary]]:flex-1" : undefined}>
-                {current && !current.archived && dramaId && <StudioHostedEpisodeQueue key={JSON.stringify([backendUrl, dramaId, current.id])}
-                    scope={[backendUrl, dramaId]} episode={current} production={production} batches={batches} batchesRead={data.batchesRead}
-                    expanded={queueOpen} openQueue={() => setQueueOpen(true)} openClip={item => void openStudioSegment(item, "hosted")} />}
+                    ? "max-h-[min(20dvh,76px)] overflow-y-auto overscroll-contain [&_[data-studio-queue-list]]:max-h-none"
+                    : "hidden") : undefined}>
 
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
