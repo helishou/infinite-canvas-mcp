@@ -1,6 +1,6 @@
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { hasH3WorkflowOutputOverride } from "./h3-run-input.js";
-import { dramaVideoPixels, dramaVideoResolutionToH3, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, dramaVideoPixels, dramaVideoResolutionToH3, isDramaVideoResolutionTier, parseVideoPixelSize, savedH3ResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
 import { capAudioReferences, effectiveAudioLimit, resolveModelMaxAudios } from "./model-audio-capability.js";
 import { estimateH3Dimensions } from "./h3-params.js";
@@ -167,14 +167,20 @@ export function h3VideoSettings(
     // 所以在这里按共享换算得到 H3 对齐尺寸，直接决定真正写入工作流字段的 width/height。
     const ignoreDramaSize = params.dramaResolutionFallback === true && hasH3WorkflowOutputOverride(params);
     const requestedResolution = ignoreDramaSize ? "" : String(params.resolution ?? "").trim();
+    const savedTier = savedH3ResolutionTier(params.selectedVideoModelFieldValues, String(params.selectedVideoModel || ""));
+    const tierIntent = typeof savedTier === "string"
+        ? (isDramaVideoResolutionTier(requestedResolution) ? requestedResolution : savedTier)
+        : savedTier === null && !requestedResolution ? null : undefined;
     const resolutionTier = requestedResolution ? dramaVideoResolutionToH3(requestedResolution, params.aspectRatio) : null;
     const resolutionDims = resolutionTier ? dramaVideoPixels(resolutionTier.aspectRatio, resolutionTier.megapixels) : null;
     const pixelSize = ignoreDramaSize ? null : parseVideoPixelSize(params.size);
     // A named user tier is authoritative. A numeric resolution next to an
     // already resolved size (Studio pipeline) is a label, not a second tier.
     const requestedSize = (/p$/i.test(requestedResolution) ? resolutionDims : pixelSize) || resolutionDims || pixelSize;
-    const sizeDims = requestedSize || estimateH3Dimensions(params);
-    const selectedVideoParams = {
+    const sizeDims = tierIntent !== undefined ? null : requestedSize || estimateH3Dimensions(params);
+    const selectedVideoParams: { [H3_WORKFLOW_RESOLUTION_TIER]?: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier | null;
+        [H3_WORKFLOW_RESOLUTION_RATIO]?: unknown; width?: number; height?: number; size?: string; resolution?: string;
+        mode: string; taskMode: string; duration: number; selectedVideoModelFieldValues: unknown } = {
         mode: runtimeTaskMode, taskMode: runtimeTaskMode, duration: selectedVideoDuration,
         selectedVideoModelFieldValues: params.selectedVideoModelFieldValues,
         // 自选视频模型工作流只认 width/height（不认 aspectRatio/megapixels），缺了就
@@ -182,9 +188,12 @@ export function h3VideoSettings(
         ...(sizeDims ? { width: sizeDims.width, height: sizeDims.height } : {}),
         // size/resolution 非 H3_PARAM_KEYS，随请求下发到自选模型工作流
         // （video-dispatcher 的 workflowValues → engine.createVideo）供日志与标准字段映射使用。
-        ...(requestedSize ? { size: `${requestedSize.width}x${requestedSize.height}` }
+        ...(tierIntent !== undefined ? { [H3_WORKFLOW_RESOLUTION_TIER]: tierIntent,
+            [H3_WORKFLOW_RESOLUTION_RATIO]: params.aspectRatio,
+            ...(typeof tierIntent === "string" ? { resolution: tierIntent } : {}) }
+            : requestedSize ? { size: `${requestedSize.width}x${requestedSize.height}` }
             : !ignoreDramaSize && params.size !== undefined ? { size: String(params.size) } : {}),
-        ...(!ignoreDramaSize && params.resolution !== undefined ? { resolution: requestedResolution } : {}),
+        ...(tierIntent === undefined && !ignoreDramaSize && params.resolution !== undefined ? { resolution: requestedResolution } : {}),
     };
     const runTarget: CanvasVideoGenerationInput["runTarget"] = requestedEngine === "auto" ? "hybrid" : requestedEngine === "runninghub" ? "cloud" : "local";
     return { seconds: String(selectedVideoDuration), params: selectedVideoParams, runTarget };

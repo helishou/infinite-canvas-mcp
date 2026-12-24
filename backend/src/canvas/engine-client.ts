@@ -155,7 +155,10 @@ export class CanvasEngineClient {
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
         timer.unref?.();
         try {
-            const response = await fetch(`${this.baseUrl}${path}`, {
+            // The API model channel can be configured with either the gateway root
+            // or its OpenAI /v1 prefix. Gateway-specific /api routes share that root.
+            const root = this.baseUrl.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+            const response = await fetch(`${root}${path}`, {
                 ...init,
                 signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
                 headers: {

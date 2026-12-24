@@ -7,6 +7,8 @@ import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../c
  */
 import fs from "node:fs";
 import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
+import { h3VideoSettings } from "../canvas/h3-video-request.js";
+import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { projectH3Submission } from "../canvas/h3-child-submission.js";
 import { extractParams, type H3Segment } from "../canvas/h3-run-input.js";
@@ -208,6 +210,12 @@ async function buildVideoPrerunReport(
                     media: mediaState(storageKey, assetStatus, resolveMedia),
                 });
             }
+            let resolutionIntent: PrerunSegment["resolutionIntent"];
+            try {
+                const settings = h3VideoSettings(raw as H3Segment, metadata, params, taskMode ?? "ref2va");
+                const tier = settings.params[H3_WORKFLOW_RESOLUTION_TIER];
+                if (isDramaVideoResolutionTier(tier)) resolutionIntent = { tier, aspectRatio: settings.params[H3_WORKFLOW_RESOLUTION_RATIO] };
+            } catch { /* Formal timing diagnostics are emitted by the shared planner. */ }
             segments.push({
                 nodeId,
                 segmentId: segmentId || `${nodeId}:${index}`,
@@ -215,7 +223,7 @@ async function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount,
+                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent,
                 title: text(raw.title || node.title),
                 prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),
@@ -244,7 +252,7 @@ async function buildVideoPrerunReport(
         for (const clip of execution.clips) {
             const planned = clip.submissionVideo;
             const row = byTarget.get(clipKey(clip.nodeId, clip.segmentId));
-            if (!row || !planned?.width || !planned.height) continue;
+            if (!row || !planned || (!row.resolutionIntent && (!planned.width || !planned.height))) continue;
             const segment = nodes.get(clip.nodeId)?.find(candidate => candidate.id === clip.segmentId);
             const key = text(segment?.resultStorageKey);
             const tx = segment?.generationLogId ? stores.logs.get(text(segment.generationLogId)) : null;
@@ -254,7 +262,8 @@ async function buildVideoPrerunReport(
             const previous: PrerunVideoGeometry["previous"] = prior?.mimeType.startsWith("video/") && prior.width && prior.height
                 ? { width: prior.width, height: prior.height, durationMs: prior.durationMs } : null;
             row.videoGeometry = {
-                requested: { width: planned.width, height: planned.height, mode: planned.mode, seconds: planned.durationSeconds },
+                requested: { width: planned.width ?? null, height: planned.height ?? null, mode: planned.mode, seconds: planned.durationSeconds,
+                    ...(row.resolutionIntent ? { tier: row.resolutionIntent.tier } : {}) },
                 previous,
             };
         }

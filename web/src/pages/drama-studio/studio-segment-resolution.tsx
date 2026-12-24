@@ -50,14 +50,14 @@ export function StudioSegmentResolution({ backendUrl, episodeId, targetId, reloa
                 分辨率
                 <select aria-label="本段分辨率" value={value} onChange={event => void change(event.target.value)}
                     className="max-w-[210px] bg-transparent outline-none disabled:opacity-60"
-                    disabled={disabled || pending || !data || (!data.explicit && !data.options.length)}>
+                    disabled={disabled || pending || !data || data.editable === false || (!data.explicit && !data.options.length)}>
                     <option value="">{pending ? "保存中…" : data ? follow : state?.error ? "读取失败" : "读取中…"}</option>
                     {data?.explicit && !data.tier && <option value="custom" disabled>自定义{knownSize ? ` · ${knownSize}` : ""}</option>}
-                    {data?.options.map(option => <option key={option.tier} value={option.tier}>{option.tier} · {option.width} × {option.height}</option>)}
+                    {data?.options.map(option => <option key={option.tier} value={option.tier}>{option.tier}{option.width && option.height ? ` · ${option.width} × ${option.height}` : " · 待核对"}</option>)}
                 </select>
             </label>
             {reason && <span className="text-[10px] text-muted-foreground">{reason}</span>}
-            {state?.error && <button type="button" className="text-primary" onClick={() => setReload(n => n + 1)}>重试</button>}
+            {(state?.error || data?.capability === "unverified") && <button type="button" className="text-primary" onClick={() => setReload(n => n + 1)}>重新核对</button>}
             {writeError && <span role="alert" className="text-[10px] text-rose-500">{writeError}</span>}
         </div>
     );

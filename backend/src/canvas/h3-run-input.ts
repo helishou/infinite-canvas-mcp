@@ -1,4 +1,4 @@
-import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_EXPLICIT_WORKFLOW_SIZE, savedH3ResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { modelOptionName } from "./model-workflow.js";
 import type { RuntimeTask } from "../db.js";
 import type { H3ProductionRequirements, Stores } from "../stores/types.js";
@@ -171,5 +171,7 @@ export function hasH3WorkflowOutputOverride(params: Record<string, unknown>) {
     if (!model) return false;
     const workflow = modelOptionName(model);
     const values = recordOf(params.selectedVideoModelFieldValues);
-    return recordOf(values[`${model}::${workflow}`] ?? values[workflow] ?? values[model])[H3_EXPLICIT_WORKFLOW_SIZE] === true;
+    const tier = savedH3ResolutionTier(values, model);
+    return typeof tier === "string" || (tier !== null
+        && recordOf(values[`${model}::${workflow}`] ?? values[workflow] ?? values[model])[H3_EXPLICIT_WORKFLOW_SIZE] === true);
 }

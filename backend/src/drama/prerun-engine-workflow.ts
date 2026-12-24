@@ -3,6 +3,8 @@ import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
 import { builtinWorkflowName, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
 import { telaRequestSettings } from "../canvas/tela-video-input.js";
 import type { PrerunSegment, PrerunEngineCheck } from "./video-prerun.js";
+import { resolveEngineTierSize } from "../canvas/engine-video-resolution.js";
+import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 
 /** Inspect the same configured engine/model as video dispatch. No prompt, credentials, reference media,
  * or graph is returned in diagnostics. Never use a generation POST (including dry_run) for discovery. */
@@ -23,6 +25,11 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
         }
         const target = resolveVideoEngineTarget(aiConfig, model);
         if (!target) {
+            if (segment.resolutionIntent) {
+                probe.status = "incompatible";
+                fail(`当前模型没有可核对的 ${segment.resolutionIntent.tier} 分辨率能力，请选择支持的模型或跟随默认`);
+                return;
+            }
             const direct = findChannelModel(aiConfig, model);
             if (usesWorkflowExecutor(aiConfig, model)) {
                 const resolved = resolveWorkflowBindingForModel(aiConfig, model, counts.images + counts.videos + counts.audios);
@@ -65,11 +72,27 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             probe.status = "unverified";
             warn("引擎只返回模型标识，未提供可核验的视频工作流描述");
         }
+        if (segment.resolutionIntent) {
+            const { tier, aspectRatio } = segment.resolutionIntent;
+            const size = resolveEngineTierSize(info, tier, aspectRatio, videoCapabilitiesOf(aiConfig, model).videoResolutions);
+            if (!size) {
+                probe.status = "incompatible";
+                fail(`当前工作流不支持已选分辨率 ${tier}，请选择支持的档位或更换模型`);
+                return;
+            }
+            const previous = segment.videoGeometry?.previous ?? null;
+            segment.videoGeometry = {
+                requested: { width: size.width, height: size.height, tier,
+                    mode: segment.videoGeometry?.requested.mode ?? segment.taskMode ?? "ref2va",
+                    seconds: segment.videoGeometry?.requested.seconds ?? Number(segment.duration) },
+                previous,
+            };
+        }
         if (info.driver === "tela") {
             // Native inputs are ordered media, not ComfyUI field IDs. This read does
             // not verify the upstream Tela worker or its loaded checkpoint.
             const requested = segment.videoGeometry?.requested;
-            if (requested) {
+            if (requested?.width && requested.height) {
                 try { telaRequestSettings({ seconds: requested.seconds }, `${requested.width}x${requested.height}`); }
                 catch (error) { probe.status = "incompatible"; fail((error as Error).message); }
             }

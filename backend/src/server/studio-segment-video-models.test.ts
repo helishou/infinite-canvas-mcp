@@ -11,6 +11,8 @@ import test, { type TestContext } from "node:test";
 import express from "express";
 import { createLogger } from "../logger.js";
 import { registerCanvasProjectHttpRoutes } from "./canvas-project-http-routes.js";
+import { H3_WORKFLOW_RESOLUTION_TIER } from "@basketikun/canvas-agent/drama/video-resolution";
+import { collectVideoPrerunReport } from "./drama-prerun-routes.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
@@ -417,6 +419,7 @@ test("Studio resolution writes only the owned H3 workflow's agreed width/height,
     assert.equal(clip("bound").resultStorageKey, "previous");
     assert.equal(clip("bound").inputOutdated, true);
     assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video::video"].saved_seed, 123);
+    assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video"][H3_WORKFLOW_RESOLUTION_TIER], "1080p");
     assert.equal((await post(before.revision, "900p")).status, 409);
     assert.equal((await post(saved.revision, null)).status, 200);
     const cleared = await get();
@@ -489,4 +492,69 @@ test("批量含未绑定唯一 Clip 的段时报该段原因，不误报画布�
     }) });
     assert.equal(saved.status, 400);
     assert.match(await saved.text(), /唯一/);
+});
+
+test("offline and on-demand gateway: single 900p and batch 1080p persist intent before checking capabilities", async t => {
+    const { db, production, clip, stores, service } = await fixture(t, true, {
+        resultStorageKey: "previous", results: [{ storageKey: "previous" }],
+        selectedVideoModel: "fixture::video", selectedVideoModelEnabled: true,
+        selectedVideoModelFieldValues: { "fixture::video::alias-resolved": { saved_seed: 321, w: 480, h: 864 } },
+        h3ParameterOverrides: ["aspectRatio", "selectedVideoModel", "selectedVideoModelEnabled", "selectedVideoModelFieldValues"],
+    }, [], false, ["second"]);
+    const provider = express();
+    let offline = true, supportedHeight = 4096, submits = 0;
+    provider.get("/v1/models/alias-resolved", (req, res) => {
+        assert.equal(req.query.video_workflow_plan, "1"); assert.equal(req.query.reference_count, "0");
+        if (offline) return void res.status(503).json({ error: "gateway temporarily unavailable" });
+        res.json({ id: "actual-workflow", capability: "video", fields: [
+            { id: "w", type: "number", min: 0, max: 4096, step: 32, default: 864 },
+            { id: "h", type: "number", min: 0, max: supportedHeight, step: 32, default: 480 },
+        ], standard_params: { roles: [{ role: "width", field: "w", bound: true }, { role: "height", field: "h", bound: true }] },
+            media_inputs: { images: [], videos: [], audios: [] } });
+    });
+    provider.post("/v1/videos", (_, res) => { submits++; res.status(500).end(); });
+    const server = provider.listen(0, "127.0.0.1"); await once(server, "listening");
+    t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+    db.setSetting("ai.config", { videoModel: "fixture::video", channels: [{
+        id: "fixture", kind: "api", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+        models: [{ name: "video", engineModel: "alias-resolved", capability: "video" }],
+    }] });
+    const endpoint = production + "/segment-video-resolution";
+    const get = async(target = "bound") => await (await fetch(endpoint + "?targetId=" + target)).json() as any;
+    const save = (body: any) => fetch(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        expectedCanvasRevision: db.getCanvasProjectRevision("canvas"), operationId: "size-" + Math.random(), ...body,
+    }) });
+    const before = await get();
+    assert.equal(before.effective, null); assert.equal(before.capability, "unverified");
+    assert.deepEqual(before.options.map((o: any) => [o.tier, o.width, o.height]),
+        [["480p", null, null], ["720p", null, null], ["900p", null, null], ["1080p", null, null]]);
+    assert.equal((await save({ targetId: "bound", model: "fixture::video", tier: "900p" })).status, 200);
+    assert.equal((await get()).tier, "900p"); assert.equal((await get()).effective, null);
+    assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video::alias-resolved"].saved_seed, 321);
+    assert.equal(clip("bound").resultStorageKey, "previous");
+    assert.deepEqual(clip("bound").results, [{ storageKey: "previous" }]);
+    const target = { nodeId: "h3", segmentId: "physical-bound" };
+    const blocked = await collectVideoPrerunReport(service, "ep", { targets: [target], execution: { forceRegenerate: true } });
+    assert.equal(blocked.items[0].status, "error");
+    assert.match(blocked.items[0].issues!.join(" "), /未能核验目标执行引擎/);
+    assert.equal(blocked.items[0].videoGeometry?.requested.width, null);
+    const batch = await save({ targetIds: ["bound", "second"], tier: "1080p" });
+    assert.equal(batch.status, 200);
+    assert.deepEqual((await batch.json() as any).pending, ["bound", "second"]);
+    assert.equal((await get("second")).tier, "1080p");
+    offline = false;
+    assert.deepEqual((await get()).effective, { width: 1088, height: 1920 });
+    assert.deepEqual((await get("second")).effective, { width: 1920, height: 1088 });
+    const ready = await collectVideoPrerunReport(service, "ep", { targets: [target, { nodeId: "h3", segmentId: "physical-second" }], execution: { forceRegenerate: true } });
+    assert.deepEqual(ready.items.map(row => [row.videoGeometry?.requested.width, row.videoGeometry?.requested.height]),
+        [[1088, 1920], [1920, 1088]]);
+    supportedHeight = 1200;
+    const unsupported = await collectVideoPrerunReport(service, "ep", { targets: [target, { nodeId: "h3", segmentId: "physical-second" }], execution: { forceRegenerate: true } });
+    assert.match(unsupported.items[0].issues!.join(" "), /不支持已选分辨率 1080p/);
+    assert.equal(unsupported.items[0].videoGeometry?.requested.width, null);
+    assert.equal(unsupported.items[1].videoGeometry?.requested.width, 1920);
+    offline = true;
+    assert.equal((await save({ targetId: "bound", model: "fixture::video", tier: null })).status, 200);
+    assert.equal((await get()).explicit, false);
+    assert.equal(submits, 0); assert.equal(stores.tasks.list().length, 0);
 });

@@ -2862,7 +2862,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     // 批量提交的当前阶段：体检 → 解析目标 → 写模型 → 提交。只显示「提交中 1/23」会让人以为卡死。
     const [batchPhase, setBatchPhase] = useState("");
     const batchAbortRef = useRef<AbortController | null>(null);
-    // 影策 storyboard.tsx:373-377 batchFallback：所选批量模型不支持该分辨率档时明示降级，避免静默出片。
+    // 已登记能力不匹配时提醒，实际逐段预检验证；不允许静默降档。
     const batchFallback = useMemo(() => {
         const model = batchVideoModel || config.videoModel;
         const registered = modelVideoCapabilitiesOf(config, model).videoResolutions;
@@ -3022,7 +3022,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                     tier: batchVideoResolution as DramaVideoResolutionTier,
                 });
                 assertCurrent();
-                if (saved.fallback.length) message.warning(`${saved.fallback.length} 段的模型不支持 ${batchVideoResolution}，将沿用模型默认分辨率`);
+                if (saved.pending?.length) message.info(`${saved.pending.length} 段已保存 ${batchVideoResolution}，尺寸能力将在生成预检核对`);
+                if (saved.fallback.length) throw new Error("后端未保存所有选择的档位，请更新后端再生成；未提交视频");
             }
             setBatchPhase(`体检中…（${targetsForReview.length} 段）`);
             const review = await reviewStudioBatchPrerun(ep.id, targetsForReview,
@@ -4061,7 +4062,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                             </Tooltip>
                             {batchFallback ? (
                                 <span className="w-full text-[10px] leading-relaxed text-amber-600 dark:text-amber-400" data-studio-segment-resolution-fallback>
-                                    所选模型不支持 {batchVideoResolution}，将按模型默认档出片。
+                                    所选模型可能不支持 {batchVideoResolution}，生成前按各段工作流核对，不自动降档。
                                 </span>
                             ) : null}
                             <Dropdown trigger={["click"]} disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
@@ -4180,7 +4181,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                         </div>
                                         {item.videoGeometry ? (
                                             <p className="mt-0.5 text-muted-foreground tabular-nums" data-studio-prerun-video-geometry>
-                                                本次提交 {item.videoGeometry.requested.width}×{item.videoGeometry.requested.height} · {item.videoGeometry.requested.seconds} 秒
+                                                {item.videoGeometry.requested.width && item.videoGeometry.requested.height
+                                                    ? `本次提交 ${item.videoGeometry.requested.width}×${item.videoGeometry.requested.height}`
+                                                    : `${item.videoGeometry.requested.tier ?? "分辨率"} · 尺寸待核对`} · {item.videoGeometry.requested.seconds} 秒
                                                 {item.videoGeometry.previous ? ` · 上版实测 ${item.videoGeometry.previous.width}×${item.videoGeometry.previous.height}` : ""}
                                             </p>
                                         ) : null}

@@ -1,4 +1,4 @@
-import { H3_EXPLICIT_WORKFLOW_SIZE, isH3AlternateOutputSizeField } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER, savedH3ResolutionTier, h3TierGridSize, isH3AlternateOutputSizeField } from "@basketikun/canvas-agent/drama/video-resolution";
 import { estimateH3Dimensions, resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { H3_VIDEO_RATIOS, h3AspectRatioOption } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { useDefaultParams } from "../services/h3-defaults";
@@ -100,6 +100,17 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         ? `direct:${String(segment.selectedVideoModel || "")}`
         : selectedVideoModelSchema?.workflow ? `${String(segment.selectedVideoModel || "")}::${selectedVideoModelSchema.workflow}` : "";
     const allSelectedModelValues = segment.selectedVideoModelFieldValues || {};
+    const savedTier = savedH3ResolutionTier(allSelectedModelValues, model);
+    // Size edits in Canvas replace the same saved Studio tier; unrelated parameters do not.
+    const withoutTier = () => {
+        const result = { ...allSelectedModelValues };
+        if (result[model] && Object.hasOwn(result[model], H3_WORKFLOW_RESOLUTION_TIER)) {
+            const fields = { ...result[model] };
+            delete fields[H3_WORKFLOW_RESOLUTION_TIER];
+            result[model] = fields;
+        }
+        return result;
+    };
     const selectedModelValues = selectedModelSchemaKey
         ? allSelectedModelValues[selectedModelSchemaKey] ?? allSelectedModelValues[String(selectedVideoModelSchema?.workflow || "")] ?? allSelectedModelValues[model] ?? {}
         : {};
@@ -107,6 +118,8 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         !item.isPrompt && item.id.toLowerCase() !== "prompt" && !["image", "video", "audio"].includes(item.type));
     const defaultSelectedModelFieldValue = (item: CanvasVideoModelField) => {
         if (durationLocked && ["duration", "seconds"].includes(item.id)) return segment.duration;
+        if (savedTier === null && (item.id === dimensionFields?.width.id || item.id === dimensionFields?.height.id))
+            return selectedVideoModelSchema?.defaultValues?.[item.id] ?? item.default;
         if (Object.prototype.hasOwnProperty.call(selectedModelValues, item.id)) return selectedModelValues[item.id];
         if (["duration", "seconds"].includes(item.id)) return segment.duration ?? selectedVideoModelSchema?.defaultValues?.[item.id] ?? item.default;
         if (["mode", "taskMode"].includes(item.id)) return segment.taskMode || segment.mode || item.default;
@@ -114,9 +127,10 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     };
     const patchSelectedModelField = (item: CanvasVideoModelField, value: unknown) => {
         const next = { ...selectedModelValues, [item.id]: value };
-        if (isH3AlternateOutputSizeField(item)) delete next[H3_EXPLICIT_WORKFLOW_SIZE];
+        const sizeEdit = isH3AlternateOutputSizeField(item) || [dimensionFields?.width.id, dimensionFields?.height.id].includes(item.id);
+        if (sizeEdit) { delete next[H3_EXPLICIT_WORKFLOW_SIZE]; delete next[H3_WORKFLOW_RESOLUTION_TIER]; }
         patch({
-            selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: next },
+            selectedVideoModelFieldValues: { ...(sizeEdit ? withoutTier() : allSelectedModelValues), [selectedModelSchemaKey]: next },
             ...(!durationLocked && ["duration", "seconds"].includes(item.id) && Number.isFinite(Number(value)) ? { duration: Number(value) } : {}),
         });
     };
@@ -148,8 +162,11 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const compatibleBatch = schemas.length > 0 && (dimensionFields
         ? schemas.every(schema => h3ModelDimensionFields(schema) && schema?.workflow)
         : schemas.every(sameFallbackModel));
-    const presetWidth = numFieldValue(dimensionFields?.width) ?? nodeSize?.width;
-    const presetHeight = numFieldValue(dimensionFields?.height) ?? nodeSize?.height;
+    const tierGrid = savedTier ? h3TierGridSize(savedTier, nodeAspect) : null;
+    const verifiedTierSize = tierGrid && dimensionFields
+        ? resolveH3WorkflowSizes(schemas, tierGrid, undefined, nodeAspect, "quality")?.actual : undefined;
+    const presetWidth = savedTier ? verifiedTierSize?.width : numFieldValue(dimensionFields?.width) ?? nodeSize?.width;
+    const presetHeight = savedTier ? verifiedTierSize?.height : numFieldValue(dimensionFields?.height) ?? nodeSize?.height;
 
     const planSize = (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
         if (!compatibleBatch || !sizeEditable) return null;
@@ -172,12 +189,12 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const writePresetSize = async (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
         const plan = planSize(size, kind);
         if (!plan) throw new Error("当前工作流不支持该尺寸");
-        if ("fallback" in plan) patch(plan.fallback);
+        if ("fallback" in plan) patch({ ...plan.fallback, selectedVideoModelFieldValues: withoutTier() });
         else {
             if (metadata.h3SettingsScope === "global") patch({ selectedVideoModelFieldValues: plan.modelFields }, true);
             else patch({
                 ...(!resolved.params.selectedVideoModel || !resolved.params.selectedVideoModelEnabled ? { selectedVideoModel: model, selectedVideoModelEnabled: true } : {}),
-                selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: { ...selectedModelValues, ...plan.modelFields[selectedModelSchemaKey] } },
+                selectedVideoModelFieldValues: { ...withoutTier(), [selectedModelSchemaKey]: { ...selectedModelValues, ...plan.modelFields[selectedModelSchemaKey] } },
             });
         }
         await ctx.flush?.();
@@ -194,7 +211,7 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         height={presetHeight}
         seconds={presetSeconds}
         secondsMax={15}
-        showSize={sizeEditable && compatibleBatch}
+        showSize={sizeEditable && compatibleBatch && (!savedTier || Boolean(verifiedTierSize))}
         applyCurrentToAll={metadata.h3SettingsScope === "global"}
         resolveSize={(size, kind) => planSize(size, kind)?.actual ?? null}
         showSeconds={!durationLocked}
@@ -204,6 +221,7 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const selectedVideoModelPanel = <section className="nfh3-section nfh3-selected-model-parameters" data-section="selected-model-parameters">
         <div className="nfh3-section-head"><b>{h3Label(locale, "selectedVideoModelParameters")}</b><small>{String(segment.selectedVideoModel || "")}</small></div>
         <div className="nfh3-section-body">
+            {savedTier ? <div className="nfh3-hint">{savedTier} · {verifiedTierSize ? `${verifiedTierSize.width}×${verifiedTierSize.height}` : "已保存档位，实际尺寸待生成前核对"}</div> : null}
             {selectedVideoModelLoading ? <div className="nfh3-hint">{h3Label(locale, "selectedVideoModelLoading")}</div> : null}
             {selectedVideoModelError ? <div className="nfh3-hint" role="alert">{selectedVideoModelError}</div> : null}
             {selectedVideoModelSchema?.error ? <div className="nfh3-hint" role="alert">{h3Label(locale, "selectedVideoModelModeWarning")} {selectedVideoModelSchema.error}</div> : null}

@@ -42,7 +42,7 @@ export type PrerunReference = {
 };
 
 export type PrerunVideoGeometry = {
-    requested: { width: number; height: number; mode: string; seconds: number };
+    requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string };
     previous: { width: number; height: number; durationMs: number | null } | null;
 };
 
@@ -64,6 +64,7 @@ export type PrerunSegment = {
     inputWarnings?: string[];
     dialogueWarnings?: DialogueAwareWarning[];
     videoGeometry?: PrerunVideoGeometry;
+    resolutionIntent?: { tier: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier; aspectRatio: unknown };
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
     taskMode?: string;

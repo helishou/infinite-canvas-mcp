@@ -766,7 +766,8 @@ type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolut
 type StudioResolutionDimensions = { width: number; height: number };
 export type StudioClipVideoResolution = {
     revision: number | null; model: string; aspectRatio: string; explicit: boolean; tier: StudioResolutionTier | null;
-    effective: StudioResolutionDimensions | null; options: Array<StudioResolutionDimensions & { tier: StudioResolutionTier }>; reason?: string;
+    effective: StudioResolutionDimensions | null; options: Array<{ width: number | null; height: number | null; tier: StudioResolutionTier }>;
+    reason?: string; capability?: "verified" | "unverified" | "unsupported"; editable?: boolean;
 };
 const studioResolutionPath = (episodeId: string) => `${productionPath(episodeId)}/segment-video-resolution`;
 export function fetchStudioClipVideoResolution(episodeId: string, targetId: string, signal?: AbortSignal) {
@@ -775,12 +776,12 @@ export function fetchStudioClipVideoResolution(episodeId: string, targetId: stri
 export function saveStudioClipVideoResolution(episodeId: string, input: {
     targetId: string; model: string; expectedCanvasRevision: number; tier: StudioResolutionTier | null;
 }) {
-    return request<{ ok: boolean; mediaSubmitted: false }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
+    return request<{ ok: boolean; mediaSubmitted: false; pending?: boolean }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
 }
 export function saveStudioClipVideoResolutions(episodeId: string, input: {
     targetIds: string[]; expectedCanvasRevision: number; tier: StudioResolutionTier;
 }) {
-    return request<{ ok: boolean; mediaSubmitted: false; applied: string[]; fallback: string[] }>("POST", studioResolutionPath(episodeId),
+    return request<{ ok: boolean; mediaSubmitted: false; applied: string[]; fallback: string[]; pending?: string[] }>("POST", studioResolutionPath(episodeId),
         { ...input, operationId: nanoid() });
 }
 export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
@@ -957,7 +958,7 @@ export type VideoPrerunItem = {
     targetId?: string;
     episodeId?: string;
     referenceCount?: number;
-    videoGeometry?: { requested: { width: number; height: number; mode: string; seconds: number }; previous: { width: number; height: number; durationMs: number | null } | null };
+    videoGeometry?: { requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string }; previous: { width: number; height: number; durationMs: number | null } | null };
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];

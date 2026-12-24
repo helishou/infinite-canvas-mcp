@@ -114,7 +114,8 @@ try {
     app.use(express.json());
     registerDramaProductionRoutes(app, service);
     const slots = ["picture1", "picture2", "picture3", "picture4", "picture5"];
-    app.get("/v1/models/test", (_, res) => res.json({
+    let modelOffline = false;
+    app.get("/v1/models/test", (_, res) => modelOffline ? res.status(503).json({ error: "offline" }) : res.json({
         id: "test", fields: [
             { id: "prompt", type: "text", isPrompt: true },
             { id: "video_w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
@@ -348,13 +349,32 @@ try {
     const resolution = page.getByRole("combobox", { name: "本段分辨率" });
     await resolution.waitFor({ timeout: 10000 });
     await resolution.locator("option", { hasText: "1080p · 1088 × 1920" }).waitFor({ state: "attached" });
+    // Simulate the original failing endpoint: capability disappears between opening
+    // the settings and POST. A tier must persist without guessing pixel dimensions.
+    modelOffline = true;
+    const offlineWrite = page.waitForResponse(response => response.url().includes(resolutionPath) && response.request().method() === "POST");
+    await resolution.selectOption("900p");
+    assert.equal((await offlineWrite).status(), 200);
+    await resolution.locator("option", { hasText: "900p · 待核对" }).waitFor({ state: "attached" });
+    assert.equal(await resolution.inputValue(), "900p");
+    const offlineSize = await resolutionRead();
+    assert.equal(offlineSize.tier, "900p");
+    assert.equal(offlineSize.effective, null);
+    assert.equal(submitted.length, 0);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "900p");
+    modelOffline = false;
+    await page.getByRole("button", { name: "重新核对" }).click();
+    await resolution.locator("option", { hasText: "900p · 896 × 1600" }).waitFor({ state: "attached" });
     const oldSize = await resolutionRead();
-    assert.deepEqual(oldSize.effective, { width: 480, height: 864 });
+    assert.deepEqual(oldSize.effective, { width: 896, height: 1600 });
     const updated = page.waitForResponse(response => response.url().includes(resolutionPath) && response.request().method() === "POST");
     await resolution.selectOption("1080p");
     assert.equal((await updated).status(), 200);
     await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
-    assert.equal(resolutionWrites, 1);
+    assert.equal(resolutionWrites, 2);
     assert.equal(submitted.length, 0, "changing settings never starts a model job");
     const newSize = await resolutionRead();
     assert.deepEqual(newSize.effective, { width: 1088, height: 1920 });
@@ -366,9 +386,6 @@ try {
     assert.deepEqual((await resolutionRead(cases[1].id)).effective, { width: 480, height: 864 });
     const stale = await resolutionWrite(oldSize.revision, "720p");
     assert.equal(stale.status, 409);
-    await page.reload();
-    await page.getByRole("button", { name: "分镜", exact: true }).click();
-    await page.locator("[data-studio-open-segment-title]").first().click();
     await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
     console.log("Studio 1080p selection saves to the real H3 width/height fields and survives a reload; neighboring Clip stays at 480.");
     const assets = page.locator("[data-studio-segment-assets]");

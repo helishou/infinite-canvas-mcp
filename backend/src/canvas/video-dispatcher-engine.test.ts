@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 
-import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER } from "@basketikun/canvas-agent/drama/video-resolution";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { CanvasVideoDispatcher } from "./video-dispatcher.js";
@@ -659,4 +659,44 @@ test("workflow cancellation survives an unavailable gateway, restart, duplicate 
         assert.ok(!stores.tasks.listParkedVideoReviewIds("",8).includes(id));
         assert.deepEqual(calls,["POST /v1/tasks/"+remoteId+"/cancel","GET /v1/tasks/"+remoteId,"POST /v1/tasks/"+remoteId+"/cancel"]);
     } finally { server.closeAllConnections(); await new Promise<void>(r=>server.close(()=>r()));db.close(); }
+});
+
+test("offline saved tier resolves against the actual aliased model and never falls back at HTTP dispatch", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const descriptor = { fields: [
+        { id: "canvas_w", input: "width", type: "number", min: 0, max: 4096, step: 32 },
+        { id: "canvas_h", input: "height", type: "number", min: 0, max: 4096, step: 32 },
+    ], standard_params: { roles: [{ role: "width", field: "canvas_w", bound: true }, { role: "height", field: "canvas_h", bound: true }] } };
+    const fake = await startFakeEngine(seen, descriptor);
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model = "ch1::video";
+        stores.settings.set("ai.config", { channels: [{ id: "ch1", kind: "api", baseUrl: fake.url, apiKey: "t0ken",
+            models: [{ name: "video", engineModel: "custom/pipe.json", capability: "video" }] }] });
+        const { h3VideoSettings } = await import("./h3-video-request.js");
+        const run = (tier: "900p" | "1080p", aspectRatio: string, batch = false) => {
+            const saved = { [model]: { [H3_WORKFLOW_RESOLUTION_TIER]: tier },
+                [model + "::custom/pipe.json"]: { canvas_w: 864, canvas_h: 480, steps: 19 } };
+            const fields = h3VideoSettings({ id: "s", duration: 5 }, {}, {
+                selectedVideoModel: model, selectedVideoModelFieldValues: saved, aspectRatio,
+                ...(batch ? { resolution: tier } : { dramaResolutionFallback: true, resolution: "480", size: "864x480" }),
+            }, "t2v");
+            return (dispatcher as any).dispatchVideoViaEngine({
+                kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+                input: { model, prompt: "Synthetic", seconds: fields.seconds, params: { ...fields.params, canvasBinding: { segmentId: "s" } } },
+            }, "canvas-video-parent");
+        };
+        for (const [tier, ratio, width, height] of [["900p", "16:9", 1600, 896], ["900p", "9:16", 896, 1600],
+            ["1080p", "16:9", 1920, 1088], ["1080p", "9:16", 1088, 1920]] as const) {
+            await run(tier, ratio, tier === "1080p");
+            const body = seen.at(-1)!;
+            assert.equal(body.size, width + "x" + height);
+            const fields = body.fields as any;
+            assert.deepEqual([fields.canvas_w, fields.canvas_h, fields.steps], [width, height, 19]);
+            assert.equal(fields[H3_WORKFLOW_RESOLUTION_TIER], undefined);
+        }
+        descriptor.fields[1].max = 1024;
+        await assert.rejects(run("1080p", "9:16"), /不支持已选分辨率 1080p/);
+        assert.equal(seen.length, 4, "incompatible dimensions must fail before POST, without sending 480p");
+    } finally { db.close(); await fake.close(); }
 });

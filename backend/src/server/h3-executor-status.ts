@@ -34,7 +34,8 @@ export function h3StatusTarget(stores: Stores, scope?: { projectId: string; node
 
 /** Driver and local readiness come from the exact gateway used for dispatch. Do not follow any URL in its response. */
 export async function probeH3VideoExecutor(target: EngineTarget, model: string): Promise<H3ExecutorStatus | undefined> {
-    const get = (pathname: string) => fetch(`${target.baseUrl}${pathname}`, {
+    const root = target.baseUrl.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+    const get = (pathname: string) => fetch(`${root}${pathname}`, {
         headers: target.token ? { Authorization: `Bearer ${target.token}` } : {},
         signal: AbortSignal.timeout(3000), cache: "no-store", redirect: "error",
     });

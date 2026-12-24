@@ -1109,7 +1109,7 @@ export async function fetchChannelModelItems(channel: ModelChannel): Promise<Cha
  * 服务端会在详情里带上 `fields`（工作流字段）——本地引擎用它把「自定义参数」暴露给画布；
  * 普通 OpenAI 服务没有这些扩展字段，返回空数组，界面自然只显示常用参数。
  */
-export async function fetchChannelModelDetail(selectedModel: string): Promise<{ fields: WorkflowField[]; standardParams: import("@/lib/model-standard-params").ModelStandardParams | null; maxAudios?: number }> {
+export async function fetchChannelModelDetail(selectedModel: string, videoPlan = false): Promise<{ fields: WorkflowField[]; standardParams: import("@/lib/model-standard-params").ModelStandardParams | null; maxAudios?: number }> {
     const { config } = useConfigStore.getState();
     const channel = resolveModelChannel(config, selectedModel);
     if (!channel?.baseUrl) return { fields: [], standardParams: null };
@@ -1122,16 +1122,17 @@ export async function fetchChannelModelDetail(selectedModel: string): Promise<{ 
             baseUrl: channel.baseUrl,
             apiKey: channel.apiKey,
             model,
+            ...(videoPlan ? { videoWorkflowPlan: true } : {}),
         });
         return { fields: response.fields || [], standardParams: response.standardParams ?? null, ...(Number.isSafeInteger(response.maxAudios) && Number(response.maxAudios) >= 0 ? { maxAudios: Number(response.maxAudios) } : {}) };
     }
     // A configured alias can name a native preset not exposed as a separate
     // catalogue row. Its exact detail endpoint is the authority.
-    if (declaredModel === model) {
+    if (!videoPlan && declaredModel === model) {
         const detail = await fetchChannelModels(channel);
         if (!detail.includes(model)) return { fields: [], standardParams: null };
     }
-    const response = await fetch(`${channel.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "")}/v1/models/${encodeURIComponent(model)}`, {
+    const response = await fetch(`${channel.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "")}/v1/models/${encodeURIComponent(model)}${videoPlan ? "?video_workflow_plan=1&reference_count=0" : ""}`, {
         headers: channel.apiKey ? { authorization: `Bearer ${channel.apiKey}` } : {},
     });
     if (!response.ok) return { fields: [], standardParams: null };

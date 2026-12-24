@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { projectTelaPictures, telaRequestSettings } from "./tela-video-input.js";
-import { H3_EXPLICIT_WORKFLOW_SIZE, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
 import type { CanvasProject, RuntimeTask, RuntimeTaskEvent, WorkflowConfig, WorkflowField } from "../db.js";
@@ -21,6 +21,9 @@ import { readSubmission, writeSubmission } from "../engine-contract/submission-o
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
 import { CanvasEngineClient, EngineRequestError, TELA_OBSERVATION_ARCHIVED, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
+import { engineVideoFieldIds, resolveEngineTierSize } from "./engine-video-resolution.js";
+import { videoCapabilitiesOf } from "./model-video-capability.js";
+export { engineVideoFieldIds } from "./engine-video-resolution.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
@@ -123,6 +126,12 @@ export class CanvasVideoDispatcher {
         }
         delete params.selectedVideoModelFieldValues;
         delete params[H3_EXPLICIT_WORKFLOW_SIZE];
+        delete params[H3_WORKFLOW_RESOLUTION_TIER];
+        delete params[H3_WORKFLOW_RESOLUTION_RATIO];
+        if (isDramaVideoResolutionTier(plan.input.params?.[H3_WORKFLOW_RESOLUTION_TIER])) {
+            for (const id of ["width", "height", "size"]) delete params[id];
+            params.resolution = plan.input.params![H3_WORKFLOW_RESOLUTION_TIER];
+        }
         // 时长注入的实际解析结果进生成日志，便于核对「制作台秒 → 哪个节点输入 → 最终值」。
         // 只有本地自定义工作流分支会注入时长；RunningHub 走 node::input 字段桥，暂不适配。
         const durationTarget = plan.kind === "workflow" ? parseWorkflowDurationTarget(workflowConfig?.durationTarget) : null;
@@ -799,7 +808,8 @@ export class CanvasVideoDispatcher {
         // request sends no separate uploads/images, so the engine route count is zero.
         let info: EngineModelInfo;
         try {
-            info = await engine.modelInfo(workflowName, pin ? { referenceCount: 0 } : undefined);
+            info = await engine.modelInfo(workflowName, pin || isDramaVideoResolutionTier(plan.input.params?.[H3_WORKFLOW_RESOLUTION_TIER])
+                ? { referenceCount: 0 } : undefined);
         } catch (error) {
             if (pin && error instanceof EngineRequestError && [400, 404, 409, 422].includes(error.status)) {
                 throw workflowRevisionChanged("引擎不再提供本次已核对的工作流");
@@ -841,7 +851,8 @@ export class CanvasVideoDispatcher {
         // OpenAI seconds is translated by the engine before it overlays custom
         // fields. Do not let an old Clip preset override that mapped value.
         if (plan.input.sourceClipTiming) applySourceSeconds(info, values, Number(plan.input.seconds));
-        const output = engineVideoOutput(plan.input, info, values, isH3);
+        const output = engineVideoOutput(plan.input, info, values, isH3,
+            videoCapabilitiesOf(this.stores.settings.get("ai.config"), plan.input.model).videoResolutions);
         const projection = tela ? projectTelaPictures(plan.input.references || [], plan.input.prompt,
             String(values.taskMode ?? values.mode ?? ""), mapH3PromptOutsideDialogue) : null;
         const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined) : null;
@@ -991,6 +1002,9 @@ export class CanvasVideoDispatcher {
             }
             if (lifted.seconds === undefined && input.params?.duration !== undefined) lifted.seconds = String(input.params.duration);
             return { input: lifted, kind: "engine", engine: engineTarget };
+        }
+        if (isDramaVideoResolutionTier(input.params?.[H3_WORKFLOW_RESOLUTION_TIER])) {
+            throw new Error("当前视频模型没有可核对的分辨率能力，未提交视频。请选择支持的模型或跟随默认");
         }
         if (usesWorkflowExecutor(config, input.model)) {
             const resolved = resolveWorkflowBindingForModel(config, input.model, Number.isSafeInteger(input.workflowReferenceCount) ? Number(input.workflowReferenceCount) : (input.references || []).length);
@@ -1168,11 +1182,7 @@ function recordOf(value: unknown): Record<string, unknown> { return value && typ
 export function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
     return recordOf(configured[`${model}::${workflow}`] ?? configured[workflow] ?? configured[model]);
 }
-export function engineVideoFieldIds(info: EngineModelInfo, role: string) {
-    const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
-    const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
-    return [...new Set([...declared, ...fields])];
-}
+
 
 function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknown>, seconds: number) {
     const durationId = engineVideoFieldIds(info, "duration")[0];
@@ -1193,15 +1203,28 @@ function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknow
 /** Workflow fields are applied after OpenAI size by the engine. Resolve
  * geometry once so an H3 tier cannot be overwritten by stale field values.
  * Ordinary video generation keeps its explicitly configured field precedence. */
-function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean) {
+function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean, registered?: string[]) {
     const fieldIds = (role: string) => engineVideoFieldIds(info, role);
     const widths = fieldIds("width"), heights = fieldIds("height");
+    const tier = isH3 ? input.params?.[H3_WORKFLOW_RESOLUTION_TIER] : undefined;
+    delete values[H3_WORKFLOW_RESOLUTION_TIER];
+    delete values[H3_WORKFLOW_RESOLUTION_RATIO];
+    const accepted = isDramaVideoResolutionTier(tier)
+        ? resolveEngineTierSize(info, tier, input.params?.[H3_WORKFLOW_RESOLUTION_RATIO], registered) : null;
+    if (typeof tier === "string" && !accepted) throw new Error(`当前工作流不支持已选分辨率 ${tier}，未提交视频。请选择支持的档位或更换模型`);
+    if (tier === null) {
+        // The user cleared a saved tier while offline. Remove its stale mapped dimensions
+        // now that the actual field IDs are known; other model parameters remain intact.
+        for (const id of [...widths, ...heights, ...fieldIds("size_option"), "width", "height", "size"]) delete values[id];
+        delete values[H3_EXPLICIT_WORKFLOW_SIZE];
+    }
     const width = Number(values[widths[0]] ?? values.width), height = Number(values[heights[0]] ?? values.height);
     const mapped = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? { width, height } : null;
     const selectedInCanvas = values[H3_EXPLICIT_WORKFLOW_SIZE] === true;
     delete values[H3_EXPLICIT_WORKFLOW_SIZE]; // Internal H3 preference, never sent to an engine.
     const explicit = isH3
-        ? parseVideoPixelSize(input.size ?? input.params?.size) ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
+        ? (accepted ? { width: accepted.width, height: accepted.height } : null)
+            ?? parseVideoPixelSize(input.size ?? input.params?.size) ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
         : null;
     if (explicit) {
         for (const [ids, axis] of [[widths, "width"], [heights, "height"]] as const) {
@@ -1224,7 +1247,8 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
         const gate = info.fields.find(field => field.type === "boolean"
             && /custom|自定义|手动|manual/i.test(`${field.id} ${field.input} ${field.name}`)
             && /resolution|分辨率|尺寸|size/i.test(`${field.id} ${field.input} ${field.name}`));
-        if (gate) values[gate.id] = true;
+        if (gate) values[gate.id] = !accepted?.sizeOption;
+        if (accepted?.sizeOption) values[accepted.sizeOption.id] = accepted.sizeOption.value;
         // Some workflows call a provider-owned dropdown "size"; the top-level
         // OpenAI size may map it, but a raw pixel string is not its domain value.
         if (info.fields.some(field => field.id === "size")) delete values.size;

@@ -327,9 +327,9 @@ export function usePluginHost(params: PluginHostParams) {
                 let engineFields: CanvasVideoModelField[] = [];
                 let presetFieldIds: { width?: string; height?: string; seconds?: string } | undefined;
                 try {
-                    let detail = await fetchChannelModelDetail(model);
+                    let detail = await fetchChannelModelDetail(model, true);
                     if (!detail.fields.length && bareModelName && bareModelName !== model) {
-                        detail = await fetchChannelModelDetail(bareModelName);
+                        detail = await fetchChannelModelDetail(bareModelName, true);
                     }
                     if (Array.isArray(detail.fields) && detail.fields.length) {
                         engineFields = detail.fields as CanvasVideoModelField[];
