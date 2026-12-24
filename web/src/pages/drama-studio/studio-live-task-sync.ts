@@ -36,6 +36,9 @@ export function projectStudioTaskEvent(
     const tasks = cache.tasks.slice();
     const index = tasks.findIndex((item) => text(item.id) === id);
     const previousStatus = index >= 0 ? text(tasks[index].status).toLowerCase() : "";
+    const terminal = ["cancelled", "succeeded", "failed"];
+    if (index >= 0 && terminal.includes(previousStatus) && !terminal.includes(status.toLowerCase())
+        && text(tasks[index].updatedAt) >= text(payload.updatedAt)) return { next: cache, changed: false };
     const changed = index < 0
         || eventType === "task.created" || eventType === "task.completed" || eventType === "task.failed"
         || status.toLowerCase() !== previousStatus;

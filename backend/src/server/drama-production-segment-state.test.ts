@@ -815,3 +815,27 @@ test("Studio settles model text with frame-owned headers while retaining the ori
     assert.equal(clipOf(db, "clip-1").prompt, canonical);
     assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
 });
+
+test("current H3 batch only marks pending members waiting and never revives completed siblings", t => {
+    const {db,service}=fixture(t);
+    const plans=[{nodeId:"h3",segmentId:"clip-1"},{nodeId:"h3",segmentId:"clip-2"}];
+    db.createTask("batch-current","canvas-h3-run",{projectId:"canvas",runPlan:{plans}},{});
+    db.updateTask("batch-current",{status:"running",result:{plans}});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_node",id:"h3",metadata:{runtimeTaskId:"batch-current"}}],{runtimeWrite:true});
+    const view=()=>readSegmentStateRuntime(service,"ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution?.status,"queued");
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.createTask("child-current","canvas-video",{projectId:"canvas",nodeId:"h3",segmentId:"clip-1"},{parentTaskId:"batch-current"});
+    db.updateTask("child-current",{status:"running"});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"clip-1",patch:{runtimeTaskId:"child-current",parentTaskId:"batch-current",status:"loading"}}],{runtimeWrite:true});
+    assert.equal(view()["E01-SEG01"].execution?.status,"running");
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.addTaskEvent("batch-current","clip_completed",{nodeId:"h3",segmentId:"clip-1",childTaskId:"child-current"});
+    db.updateTask("batch-current",{result:{plans,confirmation:{cursor:1}}});
+    db.updateTask("child-current",{status:"succeeded"});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"clip-1",patch:{runtimeTaskId:"",parentTaskId:"",status:"success"}}],{runtimeWrite:true});
+    assert.equal(view()["E01-SEG01"].execution,undefined);
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.updateTask("batch-current",{status:"cancelled"});
+    assert.equal(view()["E01-SEG02"].execution,undefined);
+});

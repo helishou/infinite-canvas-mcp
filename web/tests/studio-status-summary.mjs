@@ -35,6 +35,11 @@ try {
         let paused=true, emptyQueue=false, longBudget=false, mixedQueue=false, auditQueue=false;
         const jobRows=Array.from({length:10},(_,i)=>({id:"seg:A:c"+i+":video",jobId:"job"+i,retryVersion:"rev"+i,episodeId:"A",
             segmentId:"c"+i,stage:"segment_video",label:"第 "+(i+1)+" 段",status:"failed",error}));
+        // Real queued jobs own these physical Clips. A bare cached "queued"
+        // status with no current receipt or scheduler job is not live work.
+        const waitingRows=Array.from({length:3},(_,i)=>({id:"seg:A:c"+(10+i)+":video",jobId:"waiting-"+i,
+            episodeId:"A",segmentId:"c"+(10+i),stage:"segment_video",status:"queued",
+            canvasProjectId:"canvasA",canvasNodeId:"h3",canvasSegmentId:"physical"+(10+i)}));
         const auditFailed = { id:"script-failed", stage:"script", status:"failed", episodeId:"A", error:"改编失败", retryVersion:"rv1" };
         const auditScripts=[{ id:"script-running", stage:"script", status:"running", episodeId:"A", label:"正在改编" },
             { id:"script-queued", stage:"script", status:"queued", episodeId:"B", label:"等待改编" },
@@ -69,7 +74,7 @@ try {
             ];
             if(p.endsWith("/pipeline/resume")) {writes.push(p);paused=false;}
             if(p.endsWith("/pipeline/status")) Object.assign(json,{pipelineState:paused?"paused":"running",pause:{paused,reason:"manual"},jobs:[],
-                segmentJobs:mixedQueue?[...jobRows,...mixedRows]:jobRows,pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
+                segmentJobs:mixedQueue?[...jobRows,...mixedRows]:[...jobRows,...waitingRows],pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
             const ep=episodes.find(e=>p==="/drama/episodes/"+e.id||p.startsWith("/drama/episodes/"+e.id+"/"));
             if(ep){
                 const counts=ep.id==="A"?[4,4,...Array(12).fill(3)]:[1];
@@ -81,7 +86,8 @@ try {
                     ledger:{contract_version:2},fps_num:24,fps_den:1,scenes:[],shots:Array.from({length:from(counts.length)},(_,i)=>shotAt(i)),segments}}}};
                 if(p==="/drama/episodes/"+ep.id) Object.assign(json,{episode:ep,canvas:{id:ep.canvasId,revision:1,nodes:[{id:"h3",type:"minimax-h3:video",metadata:{segments:
                     segments.map((s,i)=>({id:"physical"+i,productionClipProjection:{targetId:s.id},prompt:"分镜 "+i,
-                        status:s.state.videoStatus||"none",resultStorageKey:s.state.selectedVideo?.storageKey,errorDetails:s.state.videoError}))}}]}});
+                        status:s.state.videoStatus||"none",resultStorageKey:s.state.selectedVideo?.storageKey,errorDetails:s.state.videoError,
+                        ...(mixedQueue&&ep.id==="A"&&i===10?{runtimeTaskId:"live-11"}:mixedQueue&&ep.id==="A"&&i===12?{runtimeTaskId:"live-13"}:{})}))}}]}});
             }
             if(p.endsWith("/batches"))json.runs=auditQueue ? [
                 {runId:"batch-independent",episodeId:"A",version:1,targets:["segment:c8"],submitted:[],status:"failed",error:"批次写入失败"},
@@ -338,10 +344,10 @@ try {
             await checkTitle("seg:B:c0:video","第2集 · 第1段 · 视频");
             await checkTitle("seg:A:retired:video","第1集 · 原第13段 · 视频");
             await checkTitle("canvas:parent-only","第1集 · H3 视频批次");
-            await checkTitle("canvas:missing","第1集 · 段号未知 · 视频");
+            assert.equal(await rows.locator('[data-studio-queue-row="canvas:missing"]').count(),0,"detached foreign node task does not appear as a current Clip");
             const failTitles=await rows.locator("[title]").evaluateAll(els=>els.filter(e=>e.matches("[data-studio-queue-row]")).map(e=>e.title));
             assert.ok(failTitles.includes("第1集 · 第1段 · 视频"),"state-derived failure has the same formal number");
-            assert.equal(await page.locator("[data-studio-queue-row]").count(),17);
+            assert.equal(await page.locator("[data-studio-queue-row]").count(),16);
             if(process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-mixed-labels-"+width+".png")});
             mixedQueue=false;
             // New snapshot: formal script failures (including duplicate inbox data), a duplicate

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
     buildClipTaskIndex,
+    resolveCurrentClipTask, scopeClipTaskIndex, currentStudioVideoJob,
     findLatestClipTask,
     resolveEffectiveClipStatus,
     supplementalCanvasQueue,
@@ -130,4 +131,38 @@ test("H3 首采等待人工选择不算生成，渠道等待按本子任务自�
     const rows = supplementalCanvasQueue(idx, []);
     assert.deepEqual(rows.map(item => [item.taskId, item.status, item.waitKind]), [["slot", "queued", "channel"], ["choose", "queued", "input"]]);
     assert.equal(rows[0].waitReason, "等待视频渠道并发空位");
+});
+
+test("current attachment and cancellation beat a later updated historical child", () => {
+    const { nodeId, id, projectId } = { nodeId: "node", id: "clip", projectId: "canvas" };
+    const current = { nodeId, id, projectId, attachedTaskId: "child", attachedParentId: "parent" };
+    const tasks = [
+        { id: "child", projectId, nodeId, segmentId: id, parentTaskId: "parent", kind: "canvas-video", status: "running", updatedAt: "2026-01-01" },
+        { id: "late", projectId, nodeId, segmentId: id, kind: "canvas-video", status: "running", updatedAt: "2026-01-02" },
+        { id: "parent", projectId, kind: "canvas-h3-run", status: "running" },
+    ];
+    const index = buildClipTaskIndex(tasks);
+    const live = resolveCurrentClipTask(index, current, true)!;
+    assert.equal(live.taskId, "child");
+    assert.equal(live.status, "running");
+    assert.equal(resolveCurrentClipTask(index, { nodeId,id,projectId }, true), undefined);
+    assert.equal(resolveCurrentClipTask(index, { ...current, nodeId: "other" }, true), undefined);
+    const queue = scopeClipTaskIndex(index, [{ id,nodeId,canvasTaskId:live.taskId,canvasTaskStatus:live.status,canvasTaskParentId:live.parentTaskId }]);
+    assert.deepEqual(supplementalCanvasQueue(queue, []).map(job => job.taskId), ["child"]);
+    assert.deepEqual(supplementalCanvasQueue(queue, [{runtimeTaskId:"parent"}]), []);
+    tasks[2].status = "cancelled";
+    const cancelled = resolveCurrentClipTask(buildClipTaskIndex(tasks), current, true);
+    assert.equal(cancelled?.status, "cancelled");
+});
+
+test("formal job must match episode, production target, project and physical Clip; retired receipt never resurrects", () => {
+    const clip = { episodeId: "ep", targetId: "segment", projectId: "canvas", nodeId: "node", id: "clip" };
+    const row = { jobId:"job", episodeId:"ep", segmentId:"segment", stage:"video", status:"queued",
+        canvasProjectId:"canvas", canvasNodeId:"node", canvasSegmentId:"clip", stopVersion:"v", waitKind:"channel", waitReason:"等待渠道" };
+    assert.equal(currentStudioVideoJob([row], clip)?.status,"queued");
+    for (const other of [{episodeId:"other"},{projectId:"other"},{targetId:"other"},{nodeId:"other"},{id:"other"}])
+        assert.equal(currentStudioVideoJob([row], {...clip,...other}), undefined);
+    assert.equal(currentStudioVideoJob([{...row,runtimeTaskId:"old"}], {...clip,terminalTaskIds:["old"]}), undefined);
+    assert.equal(currentStudioVideoJob([{...row,runtimeTaskId:"parent"}], {...clip,canvasTaskId:"child",canvasTaskParentId:"parent",canvasTaskStatus:"running"})?.status,"running");
+    assert.equal(currentStudioVideoJob([{...row,runtimeTaskId:"old"}], {...clip,canvasTaskId:"child",canvasTaskStatus:"running"}),undefined);
 });

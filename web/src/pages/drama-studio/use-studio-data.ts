@@ -47,7 +47,7 @@ import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-versi
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { waitForStudioPromptTask } from "./studio-prompt-task";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertStudioPromptBaseline, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
-import { BUSY_CLIP_STATUSES, buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
+import { buildClipTaskIndex, resolveCurrentClipTask, currentStudioVideoJob, scopeClipTaskIndex, projectStudioQueueRows, resolveEffectiveClipStatus, type ClipTaskIndex, type StudioVideoQueueJob } from "./studio-clip-task-state";
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
@@ -217,6 +217,16 @@ export type StudioClipMedia = {
     tailFrameAnchorKey?: string;
     /** 该 canvas clip 最新子任务的终态/活动态（单一派生源，见 studio-clip-task-state）。 */
     canvasTaskStatus?: string;
+    canvasTaskWaitReason?: string;
+    attachedTaskId?: string;
+    attachedParentId?: string;
+    serverTaskId?: string;
+    serverParentId?: string;
+    serverStatus?: string;
+    serverWaitReason?: string;
+    pipelineVideoJob?: StudioVideoQueueJob;
+    projectId?: string;
+    episodeId?: string;
     canvasTaskId?: string;
     canvasTaskParentId?: string;
     /** 本次任务表是否完整拉到（complete 后 loading 残留才可降级）。 */
@@ -244,6 +254,8 @@ export type StudioSegmentState = {
     videoReprocessable?: boolean;
     /** 后端派生的视频阶段（对齐影策 videoStatus：queued/loading/running/ready/stale/failed）。无真值缺省。 */
     videoStatus?: string;
+    videoTaskId?: string;
+    videoParentTaskId?: string;
     selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
@@ -696,7 +708,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     const h3Segments = studioClipHistoryRows(canvas?.nodes, episodeId);
     const { byTarget, ambiguous } = studioLiveClipIndex(canvas?.nodes, episodeId, draft);
     const sourceSegments = (draft as { director?: { source?: { segments?: Array<{ id: string; state?: StudioSegmentState }> } } })?.director?.source?.segments;
-    const evidenceByTarget = new Map((Array.isArray(sourceSegments) ? sourceSegments : []).map(row => [row.id, row.state?.selectedVideo]));
+    const stateByTarget = new Map((Array.isArray(sourceSegments) ? sourceSegments : []).map(row => [row.id, row.state]));
     const previousByNode = new Map<Record<string, unknown>, Map<unknown, string>>();
     for (const { node, clip: s, nodeId, segmentId, targetId } of byTarget.values()) {
         const meta = (node.metadata || {}) as Record<string, unknown>;
@@ -720,7 +732,8 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
         const key = String(s.resultStorageKey || "");
         const results = Array.isArray(s.results) ? s.results : [];
         // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
-        const evidence = evidenceByTarget.get(targetId);
+        const state = stateByTarget.get(targetId);
+        const evidence = state?.selectedVideo;
         const matchingEvidence = evidence && evidence.canvasRevision === Number(canvas?.revision || 0)
             && evidence.nodeId === nodeId && evidence.segmentId === segmentId && evidence.storageKey === key ? evidence : undefined;
         const outputState = matchingEvidence?.state ?? (key ? (s.inputOutdated ? "outdated" : "unverified") : results.length ? "history_only" : "none");
@@ -737,7 +750,12 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
+            projectId: String(canvas?.id || ""), episodeId,
+            attachedTaskId: String(s.runtimeTaskId || s.runtimeRunId || "") || undefined,
+            attachedParentId: String(s.parentTaskId || "") || undefined,
             canvasTaskParentId: String(s.parentTaskId || "") || undefined,
+            ...(matchingEvidence ? { serverTaskId: state?.videoTaskId, serverParentId: state?.videoParentTaskId,
+                serverStatus: state?.videoStatus, serverWaitReason: state?.waitReason } : {}),
             inputOutdated: Boolean(s.inputOutdated),
             generationLogId: String(r.generationLogId || s.generationLogId || "") || undefined,
             errorDetails: effectiveError || undefined,
@@ -756,7 +774,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     return { clips: out, errorsByTarget, h3Segments, ambiguous, physicalIdCounts: studioPhysicalClipIdCounts(canvas?.nodes) };
 }
 
-export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean }) {
+export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
     const queryClient = useQueryClient();
     const backendUrl = useBackendStore((state) => state.url);
     const connected = useBackendStore((state) => state.connected);
@@ -832,7 +850,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             return { tasks, complete: false };
         },
     });
-    const clipTaskIndex: ClipTaskIndex | null = useMemo(
+    const rawClipTaskIndex: ClipTaskIndex | null = useMemo(
         () => (canvasTasksQuery.data ? buildClipTaskIndex(canvasTasksQuery.data.tasks as Array<{ id: string; kind?: string; status?: string; nodeId?: string; segmentId?: string; parentTaskId?: string; updatedAt?: string; createdAt?: string }>) : null),
         [canvasTasksQuery.data],
     );
@@ -932,7 +950,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             }
         }
         const clips = clipMediaQuery.data?.clips || [];
-        const counts = clipMediaQuery.data?.physicalIdCounts;
         return clips.map((clip) => {
             const exact = clip.generationLogId ? byId.get(clip.generationLogId) : undefined;
             const log = clip.generationLogId
@@ -940,18 +957,22 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     && exact?.outputs?.some(output => output.storageKey === clip.storageKey) ? exact : undefined
                 : byLocation.get(outputLocation(clip.nodeId, clip.id, clip.storageKey));
             const generatedAt = log ? String(log.finishedAt || log.startedAt || "") : "";
-            // A local Clip id can repeat in other nodes. Older node-less rows are safe only for a unique Clip.
-            const entry = findLatestClipTask(clipTaskIndex, clip.nodeId, clip.id, counts?.get(clip.id) === 1);
-            const parent = clip.canvasTaskParentId && clipTaskIndex?.activeParents.find(task => task.taskId === clip.canvasTaskParentId);
-            const useParent = parent && (!entry || entry.parentTaskId !== parent.taskId || !BUSY_CLIP_STATUSES.has(entry.status));
-            const withTask = useParent
-                ? { ...clip, canvasTaskStatus: parent.status, canvasTaskId: parent.taskId, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true }
-                : entry
-                ? { ...clip, canvasTaskStatus: entry.status, canvasTaskId: entry.taskId, canvasTaskParentId: entry.parentTaskId, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true }
-                : { ...clip, canvasTaskLookupComplete: canvasTasksQuery.data?.complete === true };
-            return generatedAt ? { ...withTask, generatedAt } : withTask;
+            const complete = canvasTasksQuery.data?.complete === true;
+            const entry = resolveCurrentClipTask(rawClipTaskIndex, clip, complete);
+            const withTask = { ...clip, canvasTaskStatus: entry?.status, canvasTaskId: entry?.taskId,
+                canvasTaskParentId: entry?.parentTaskId, canvasTaskWaitReason: entry?.waitReason, canvasTaskLookupComplete: complete };
+            const terminalTaskIds = (options?.segmentJobs || []).flatMap(row => {
+                if (row.episodeId !== clip.episodeId || row.segmentId !== clip.targetId || typeof row.runtimeTaskId !== "string") return [];
+                const task = rawClipTaskIndex?.byTaskId.get(row.runtimeTaskId);
+                return task && ["succeeded","cancelled","failed"].includes(String(task.status)) ? [row.runtimeTaskId] : [];
+            });
+            const pipelineVideoJob = currentStudioVideoJob(options?.segmentJobs || [], { ...withTask, terminalTaskIds });
+            return { ...withTask, pipelineVideoJob, ...(generatedAt ? { generatedAt } : {}) };
         });
-    }, [clipMediaQuery.data, logsQuery.data, clipTaskIndex, canvasTasksQuery.data, currentCanvasId]);
+    }, [clipMediaQuery.data, logsQuery.data, rawClipTaskIndex, canvasTasksQuery.data, currentCanvasId, options?.segmentJobs]);
+    const clipTaskIndex = useMemo(() => scopeClipTaskIndex(rawClipTaskIndex, clipMedia), [rawClipTaskIndex, clipMedia]);
+    const currentSegmentJobs = useMemo(() => projectStudioQueueRows(options?.segmentJobs, clipMedia, rawClipTaskIndex),
+        [options?.segmentJobs, clipMedia, rawClipTaskIndex]);
 
     /** 画布 H3 节点级失败原因，按段 targetId 关联（失败段可能无成片，不在 clipMedia 里）。 */
     const ambiguousClipTargets = clipMediaQuery.data?.ambiguous;
@@ -1076,7 +1097,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 const status = clip
                     ? resolveEffectiveClipStatus({
                         clipStatus: String((clip as { status?: string }).status || "") || rawStatus,
-                        taskStatus: String((clip as { canvasTaskStatus?: string }).canvasTaskStatus || ""),
+                        taskStatus: String((clip as StudioClipMedia).pipelineVideoJob?.status || (clip as StudioClipMedia).canvasTaskStatus || ""),
                         inputOutdated: Boolean((clip as { inputOutdated?: boolean }).inputOutdated),
                         hasVideo: Boolean(String((clip as { storageKey?: string }).storageKey || "").startsWith("video:")),
                         taskLookupComplete: Boolean((clip as { canvasTaskLookupComplete?: boolean }).canvasTaskLookupComplete),
@@ -1919,7 +1940,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         batchesRead: batchesQuery.isError ? "error" as const : batchesQuery.isSuccess ? "ready" as const : "pending" as const,
-        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex, segmentFailureStates, prodByEpisodeId,
+        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex, currentSegmentJobs, segmentFailureStates, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,

@@ -1,7 +1,7 @@
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
 import { retryVersion, type PipelineRow, type JobRow } from "../pipeline-store.js";
 import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
-import { archivedVideoFailure } from "./video-submission.js";
+import { archivedVideoFailure, readVideoSubmission } from "./video-submission.js";
 import { segmentStopVersion } from "./segment-stop.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
 import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
@@ -243,9 +243,20 @@ export function projectQueueStatus(input: StatusInput) {
         if (!job.stage.startsWith("segment_")) jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common });
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {
             const kind = job.kind === "segment_video" ? "video" : "prompts";
-            const segmentId = String(queue.payload(job).segmentId || "");
+            const payload = queue.payload(job);
+            const segmentId = String(payload.segmentId || "");
+            const submission = kind === "video" ? readVideoSubmission(payload) : undefined;
+            const binding = kind === "video" && job.episode_id && ["running", "queued"].includes(job.status)
+                && (!payload.episodeId || payload.episodeId === job.episode_id) ? queue.currentPromptInput(job.episode_id, segmentId) : undefined;
+            const exact = binding && binding.nodeId && binding.clipId
+                && (!payload.canvasSegmentId || payload.canvasSegmentId === binding.clipId)
+                && (!payload.videoSubmission || submission && submission.command.projectId === binding.projectId
+                    && submission.command.nodeId === binding.nodeId && submission.command.segmentId === binding.clipId
+                    && (!job.task_id || submission.command.idempotencyKey === job.task_id));
             segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId,
-                stopVersion: segmentStopVersion(job, queue.payload(job)) });
+                ...(exact && binding ? { canvasProjectId: binding.projectId, canvasNodeId: binding.nodeId, canvasSegmentId: binding.clipId,
+                    ...(submission?.groupMembers ? { sharedVideoParent: true } : {}) } : {}),
+                stopVersion: segmentStopVersion(job, payload) });
         }
     }
     const inbox = inboxOf(queue, pipeline, gates, failures);

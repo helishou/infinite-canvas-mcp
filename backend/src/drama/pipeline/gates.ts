@@ -207,13 +207,19 @@ export class QueueIndex {
         return blocker?.id === failed.id;
     }
 
-    private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): DependencyBlock | undefined {
-        if (!id) return block("input", "该历史作业没有制作段身份，请在当前 Clip 重新发起生成");
+    currentPromptInput(episodeId: string, id: string) {
+        if (!id) return;
         if (!this.promptInputs.has(episodeId)) {
             let inputs: PromptInputs | undefined;
             try { inputs = this.readPromptInputs?.(episodeId); } catch { /* unavailable is not empty */ }
             this.promptInputs.set(episodeId, inputs);
         }
+        return this.promptInputs.get(episodeId)?.get(id);
+    }
+
+    private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): DependencyBlock | undefined {
+        if (!id) return block("input", "该历史作业没有制作段身份，请在当前 Clip 重新发起生成");
+        this.currentPromptInput(episodeId, id);
         const inputs = this.promptInputs.get(episodeId);
         if (!inputs) return block("verification", "无法核对本段当前制作稿与画布，请刷新后重试");
         const input = inputs.get(id);

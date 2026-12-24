@@ -495,3 +495,20 @@ test("空画布正文不能被成功状态或历史编译快照冒充为可生�
         assert.equal(board.cards[1].state.label, "待生成视频");
     }
 });
+
+test("current exact video task outranks stale production state and preserves the previous playable archive", () => {
+    const production = { draft:{director:{source:{
+        shots:[{id:"shot",duration_frames:24}], segments:[{id:"seg",shot_ids:["shot"],state:{videoStatus:"stale",promptStatus:"failed"}}],
+    }}}} as any;
+    const clip = {id:"clip",nodeId:"node",targetId:"seg",title:"test",duration:1,prompt:"p",storageKey:"video:old",outputState:"outdated",status:"success",inputOutdated:true,canvasTaskId:"new",canvasTaskStatus:"running"} as any;
+    const running = boardData(production,[clip]).cards[0];
+    assert.equal(running.videoStatus,"running");
+    assert.equal(running.state.label,"生成视频中");
+    assert.match(running.videoUrl,/video%3Aold|video:old/);
+    const waiting=boardData(production,[{...clip,canvasTaskStatus:"queued",canvasTaskWaitReason:"等待渠道"}]).cards[0];
+    assert.equal(waiting.videoStatus,"queued");
+    assert.equal(waiting.state.label,"等待渠道");
+    const stale=boardData(production,[{...clip,canvasTaskStatus:"succeeded",canvasTaskId:"new"}]).cards[0];
+    assert.equal(stale.videoStatus,"stale");
+    assert.notEqual(stale.state.tone,"busy");
+});

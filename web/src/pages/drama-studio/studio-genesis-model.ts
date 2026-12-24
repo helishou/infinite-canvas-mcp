@@ -46,7 +46,7 @@ export function studioCanvasQueue(pipeline: DramaPipelineStatus | null, clips?: 
 }
 
 // 与页脚共用同一口径：正式作业 + 尚未计入的画布任务。旧后端没有 jobCounts 时才从作业明细计数。
-export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips?: ClipTaskIndex | null) {
+export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips?: ClipTaskIndex | null, original?: DramaPipelineStatus | null) {
     const additional = studioCanvasQueue(pipeline, clips);
     if (!additional.length && (!pipeline?.ok || (!pipeline.jobCounts && !pipeline.jobs && !pipeline.segmentJobs))) return null;
     const jobs = [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])];
@@ -54,14 +54,24 @@ export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips
     const queued = jobs.filter(job => job.status === "queued");
     // Keep backend totals when history/scope truncates the list. Only a counted real
     // job can move from the running bucket; derived segment history has no jobId.
+    const delta = { running: 0, queued: 0, succeeded: 0 };
+    if (pipeline?.jobCounts && original?.segmentJobs) {
+        const byJob = new Map((pipeline.segmentJobs || []).filter(row => row.jobId).map(row => [row.jobId,row]));
+        for (const row of original.segmentJobs) {
+            const current = byJob.get(row.jobId);
+            if (!row.jobId || !current || current.status === row.status) continue;
+            if (row.status === "running" || row.status === "queued" || row.status === "succeeded") delta[row.status]--;
+            if (current.status === "running" || current.status === "queued" || current.status === "succeeded") delta[current.status]++;
+        }
+    }
     const observed = (pipeline?.jobCounts ? [
         ...(pipeline.jobs || []), ...(pipeline.segmentJobs || []).filter(job => job.jobId),
     ] : jobs).filter(job => job.status === "running" && studioQueueWaitKind(job)).length;
-    const waiting = Math.min(pipeline?.jobCounts?.running ?? running.length, observed);
+    const waiting = Math.min(Math.max(0, (pipeline?.jobCounts?.running ?? running.length) + delta.running), observed);
     return {
-        running: (pipeline?.jobCounts?.running ?? running.length) - waiting + additional.filter(job => job.status === "running").length,
-        queued: (pipeline?.jobCounts?.queued ?? queued.length) + waiting + additional.filter(job => job.status === "queued").length,
-        succeeded: pipeline?.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length,
+        running: Math.max(0, (pipeline?.jobCounts?.running ?? running.length) + delta.running - waiting) + additional.filter(job => job.status === "running").length,
+        queued: Math.max(0, (pipeline?.jobCounts?.queued ?? queued.length) + delta.queued) + waiting + additional.filter(job => job.status === "queued").length,
+        succeeded: Math.max(0, (pipeline?.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length) + delta.succeeded),
     };
 }
 

@@ -580,6 +580,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
         job.id, job.jobId, job.stopVersion, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
+        job.canvasProjectId, job.canvasNodeId, job.canvasSegmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
         job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail,
@@ -682,7 +683,7 @@ function DramaStudioInner() {
             return s === "running" || s === "queued";
         });
 
-    const data = useStudioData(dramaId, query.get("episodeId"), { pollActive: pipelinePollActive });
+    const data = useStudioData(dramaId, query.get("episodeId"), { pollActive: pipelinePollActive, segmentJobs: pipeline?.segmentJobs });
     // 参考图绑定里常有空的 name（历史数据只存 <Picture N>）：把资产真名整理成表，传给段弹窗做兜底。
     const detailAssetNames = useMemo(() => {
         const out: Record<string, string> = {};
@@ -699,7 +700,7 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, prodByEpisodeId,
+        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, currentSegmentJobs, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
     } = data;
@@ -1579,7 +1580,8 @@ function DramaStudioInner() {
         const clip = clipMedia.find((item) => item.targetId === segmentId);
         if (!clip?.nodeId) return void message.warning("没有找到该段对应的画布节点，请先在画布中打开本集");
         // 在途去重：重复点击直接返回，不发第二次请求、不弹第二次 toast（按钮 disabled 只是表象，渲染未落定时 ref 才是真闸门）。
-        if (generatingSegmentRef.current.has(segmentId)) return;
+        if (generatingSegmentRef.current.has(segmentId) || clip.pipelineVideoJob
+            || ["running", "queued", "awaiting_confirmation"].includes(String(clip.canvasTaskStatus))) return;
         generatingSegmentRef.current.add(segmentId);
         setGeneratingSegmentIds((prev) => new Set(prev).add(segmentId));
         try {
@@ -1597,7 +1599,7 @@ function DramaStudioInner() {
             const GENERATE_SEGMENTS_TIMEOUT_MS = 60_000;
             const result = await generateDramaPipelineSegments(dramaId, episodeId, [segmentId], { signal: AbortSignal.timeout(GENERATE_SEGMENTS_TIMEOUT_MS) });
             message.success(result.created ? "已提交本段视频生成，可在队列中查看进度" : "该段已在队列中");
-            await refreshAll();
+            await Promise.allSettled([refreshAll(), readPipeline()]);
         } catch (error) {
             const raw = error as Error;
             const text = raw?.name === "TimeoutError" ? "请求超时（60 秒无回执），请稍后重试；若队列中已有本段会自动复用" : raw?.message;
@@ -2280,7 +2282,8 @@ function DramaStudioInner() {
     const completed = counts["已完成"];
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
-    const bottom = useMemo(() => studioProgressCounts(pipeline, clipTaskIndex), [pipeline, clipTaskIndex]);
+    const queuePipeline = useMemo(() => pipeline ? { ...pipeline, segmentJobs: currentSegmentJobs } : null, [pipeline, currentSegmentJobs]);
+    const bottom = useMemo(() => studioProgressCounts(queuePipeline, clipTaskIndex, pipeline), [queuePipeline, clipTaskIndex, pipeline]);
     const progress = deriveStudioProgress({
         pipeline, counts: bottom, request: pipelineRequest, unavailable: !connected || pipelineReadFailed,
         pauseReason: pauseReasonLabel(backendPauseReason), awaitingMedia, completed: pipelineAllDone,
@@ -2346,7 +2349,7 @@ function DramaStudioInner() {
     const selectedQueueId = queueDetail?.id;
     const queueBaseRows = useMemo<QueueJob[]>(() => {
         // 每行只显示本作业的等待原因；同集/同阶段不是同一次运行。
-        const segmentRows = Array.isArray(pipeline?.segmentJobs) ? pipeline.segmentJobs : [];
+        const segmentRows = currentSegmentJobs;
         const liveJobs = new Set([...(pipeline?.jobs || []).filter(j => !String(j.stage || "").startsWith("segment_")).map(j => j.id), ...segmentRows.map(j => j.jobId)].filter(Boolean));
         const queueJobs: QueueJob[] = [
             // Preserve formal failures even if a partial status response omitted their job row.
@@ -2463,7 +2466,7 @@ function DramaStudioInner() {
         // 三个页签都是同一批流水线作业，只是过滤状态不同；按 id 去重后按状态桶+真实时间排序。
         const clipsByTask = new Map(clipMedia.filter(clip => clip.canvasTaskId)
             .map(clip => [clip.canvasTaskId, clip]));
-        for (const task of studioCanvasQueue(pipeline, clipTaskIndex)) {
+        for (const task of studioCanvasQueue(queuePipeline, clipTaskIndex)) {
             const clip = clipsByTask.get(task.taskId);
             const titleClip = task.kind === "video" ? resolveQueueClip(clipMedia, task) : undefined;
             queueJobs.push({
@@ -2479,7 +2482,7 @@ function DramaStudioInner() {
             });
         }
         return studioQueueProjection(queueJobs);
-    }, [errorInbox, formalRecoveryItems, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+    }, [errorInbox, formalRecoveryItems, batches, pipeline, queuePipeline, currentSegmentJobs, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
     const retryCount = useMemo(() => queueBaseRows.filter(row => studioQueueMatches(row, "failed")).length, [queueBaseRows]);
     const unlistedFailureCount = unlistedStudioFailures(pipeline?.jobCounts?.failed, queueBaseRows.filter(row => studioQueueMatches(row, "failed")));
     const queueRows = useMemo(() => !queueOpen && !selectedQueueId ? [] : queueBaseRows.map(j => ({
@@ -3643,7 +3646,7 @@ function DramaStudioInner() {
                                         setAssetsInitialSub("library");
                                         setTopTab("项目资产");
                                     }}
-                                    onChanged={() => void refreshAll()}
+                                    onChanged={() => void Promise.allSettled([refreshAll(), readPipeline()])}
                                 />
                             )}
                         </>

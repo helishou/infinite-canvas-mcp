@@ -3551,8 +3551,9 @@ export class BackendDatabase {
             : `SELECT id AS task_id FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
         const rows = this.db.prepare(`WITH page AS MATERIALIZED (${page})
             SELECT id, kind, status, progress, error, created_at, updated_at, project_id, node_id, segment_id, model, result_json,
-            CASE WHEN typeof(params_json) = 'blob' THEN json_extract(stored_json_text(params_json), '$.parentTaskId')
-                WHEN json_valid(params_json) THEN json_extract(params_json, '$.parentTaskId') END AS parent_task_id,
+            CASE WHEN typeof(params_json) = 'blob' THEN json_extract(stored_json_text(params_json), '$.parentTaskId', '$.waitReason')
+                WHEN json_valid(params_json) THEN json_extract(params_json, '$.parentTaskId', '$.waitReason')
+                ELSE '[null,null]' END AS params_summary_json,
             CASE WHEN typeof(input_json) = 'blob' THEN json_extract(stored_json_text(input_json), '$.projectId', '$.scope')
                 WHEN json_valid(input_json) THEN json_extract(input_json, '$.projectId', '$.scope')
                 ELSE '[null,null]' END AS input_summary_json
@@ -3561,6 +3562,7 @@ export class BackendDatabase {
             .all(...(exact ? [JSON.stringify(exact)] : [...values, limit, offset])) as Array<Record<string, unknown>>;
         return rows.map((row) => {
             const [projectId, scope] = JSON.parse(String(row.input_summary_json)) as unknown[];
+            const [parentTaskId, waitReason] = JSON.parse(String(row.params_summary_json)) as unknown[];
             const inputScope = typeof scope === "string" && scope ? scope : undefined;
             const inputProjectId = typeof projectId === "string" && projectId ? projectId : undefined;
             const result = row.result_json ? parseJsonObject(row.result_json) : null;
@@ -3582,13 +3584,12 @@ export class BackendDatabase {
                 nodeId: String(row.node_id || "") || undefined,
                 segmentId: String(row.segment_id || "") || undefined,
                 model: String(row.model || "") || undefined,
-                parentTaskId: String(row.parent_task_id || "") || undefined,
+                parentTaskId: String(parentTaskId || "") || undefined,
                 executor: kind.startsWith("comfyui:") ? "comfy" : kind,
-                // 只回传路由所需的两个标量，prompt/params 等大字段不入响应体。
-                // RuntimeTask 的 input/params/result 必填：摘要里是空值占位（不是缺失数据），
-                // 完整原文仍从 listTasks / getTask 获取。
+                // Only routing identifiers and the current channel wait, not prompt/params blobs.
+                // An explicitly empty wait clears older channel-wait evidence.
                 input: inputProjectId || inputScope ? { ...(inputProjectId ? { projectId: inputProjectId } : {}), ...(inputScope ? { scope: inputScope } : {}) } : {},
-                params: {},
+                params: typeof waitReason === "string" ? { waitReason } : {},
                 result: texts.length ? { texts } : null,
                 outputs,
                 error: row.error ? String(row.error) : null,

@@ -16,7 +16,7 @@ import {
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -593,6 +593,8 @@ export function segmentCardState(input: {
     videoReprocessable?: StudioSegmentState["videoReprocessable"];
     /** state.videoStatus：有真值时覆盖画布段 status，失败原因取 state.videoError（无则不编造）。 */
     stateVideoStatus?: StudioSegmentState["videoStatus"];
+    /** Exact current video job/receipt, already matched to this Clip. */
+    currentVideoExecution?: boolean;
     videoError?: StudioSegmentState["videoError"];
     request?: StudioSegmentState["request"];
 }): SegmentCardState {
@@ -603,12 +605,19 @@ export function segmentCardState(input: {
     const promptError = str(input.promptError).trim();
     // 视频阶段：后端 state 优先，画布 H3 段 status 兜底（兼容历史数据与未落地字段）。
     const stateVideoStatus = str(input.stateVideoStatus).toLowerCase();
-    const videoStatus = stateVideoStatus || str(input.videoStatus).toLowerCase();
+    const videoStatus = (input.currentVideoExecution ? str(input.videoStatus).toLowerCase() : stateVideoStatus) || str(input.videoStatus).toLowerCase();
     // 失败原因：画布 errorDetails → state.videoError → 仅画布态可说明「详见生成日志」；state 失败无原因则不带 detail。
     const failureDetail = str(input.errorDetails).trim() || str(input.videoError).trim()
         || (stateVideoStatus ? "" : `画布 H3 段 status=${videoStatus}；未记录具体原因，详见生成日志。`);
     // request.firstFramePending 是后端真值：生成中但首帧还在等上一段，显示 blocked 而不是「生成视频中」。
     const firstFramePending = input.request?.firstFramePending === true;
+    // The current video receipt outranks old content and prompt state, so
+    // every action and badge reflects the task that can actually be stopped.
+    if (input.currentVideoExecution && BUSY_VIDEO_STATUSES.has(videoStatus)) {
+        if (videoStatus === "queued" && waitReason) return { tone: "blocked", label: videoWaitLabel(waitReason), detail: waitReason };
+        if (videoStatus === "queued") return { tone: "busy", label: "排队提交中" };
+        return { tone: "busy", label: "生成视频中" };
+    }
     // 影策优先级 1：提示词撰写失败是提示词阶段终态，先于「无提示词」与视频态。
     if (promptStatus === "failed") return { tone: "failed", label: "提示词撰写失败", ...(promptError ? { detail: promptError } : {}) };
     // 影策优先级 2：视频失败（error/failed）；videoReprocessable 真值时成片已在库，重试只重做后处理。
@@ -2383,13 +2392,21 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const effectiveVideoStatus = clip
             ? resolveEffectiveClipStatus({
                 clipStatus: rawClipStatus,
-                taskStatus: str(clip.canvasTaskStatus),
+                taskStatus: clip.pipelineVideoJob?.status || str(clip.canvasTaskStatus),
                 inputOutdated: videoInputOutdated,
                 hasVideo: clip.outputState === "current",
                 taskLookupComplete: clip.canvasTaskLookupComplete === true,
             })
             : rawClipStatus;
-        const videoStatus = effectiveVideoStatus;
+        const currentVideoExecution = Boolean(clip?.pipelineVideoJob || clip?.canvasTaskId);
+        const backendVideoStatus = str((seg.state as StudioSegmentState | undefined)?.videoStatus);
+        const verifiedTaskState = currentVideoExecution || Boolean(clip?.canvasTaskLookupComplete && (BUSY_VIDEO_STATUSES.has(backendVideoStatus)
+            || effectiveVideoStatus === "cancelled"));
+        // Backend state is a separate read and can lag a current task's transition.
+        // A complete disambiguated task read retires stale busy; terminal states
+        // still depend on verified media, never on task success alone.
+        const videoStatus = verifiedTaskState ? effectiveVideoStatus
+            : str(backendVideoStatus || effectiveVideoStatus);
         // 画布 H3 节点级失败原因是本地真值，命名与 state.videoError 区分开，避免两处失败原因混淆。
         const clipError = str(clip?.errorDetails).trim() || str(clipFailureByTarget[segId]).trim();
         const videoDuration = Number(clip?.duration || 0) || sec;
@@ -2514,13 +2531,15 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, outputState: clip?.outputState ?? (videoUrl ? "unverified" : "none"), outputReviewReason: clip?.outputReviewReason, inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
             promptStatus: effectivePromptStatus,
             promptError: localWriteError && !localWrite ? localWriteError : localWrite ? undefined : settledServerWrite === "failed" ? str(segState?.promptError) || undefined : segState?.promptError,
-            waitReason: localWrite === "queued" ? PROMPT_WRITE_WAIT : localWrite ? undefined : segState?.waitReason,
+            waitReason: currentVideoExecution ? (clip?.pipelineVideoJob?.waitReason || clip?.canvasTaskWaitReason)
+                : localWrite === "queued" ? PROMPT_WRITE_WAIT : localWrite ? undefined : segState?.waitReason,
             upstreamStage: localWrite ? undefined : segState?.upstreamStage,
             references: stateRefs,
             custom: segState?.custom,
             videoReprocessable: segState?.videoReprocessable,
             // state 新字段有真值时优先于画布段 status；失败原因保留两条真值来源，互不覆盖。
-            stateVideoStatus: segState?.videoStatus,
+            stateVideoStatus: verifiedTaskState ? undefined : segState?.videoStatus,
+            currentVideoExecution,
             videoError: segState?.videoError,
             request: segState?.request,
         });
@@ -2546,7 +2565,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             id: segId, index: idx, title,
             // 模式标签以画布段真实 taskMode 为准：拆镜/绑定会更新画布段，source.segment.mode 可能过时（T2VA）。
             prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, cardThumbnails, submittedThumbnails, hasVideo,
-            firstShot: first, state, waitingToSubmit: (str(segState?.videoStatus) || videoStatus).toLowerCase() === "queued" && !["queued", "running"].includes(promptDisplayStatus),
+            firstShot: first, state, waitingToSubmit: videoStatus.toLowerCase() === "queued",
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
             // 影策 segment-dialog.tsx:399 promptText 六态（custom 优先），facts 区显示，不再只有「已就绪/未就绪」。
@@ -2931,7 +2950,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     // residual loading 已被派生降级，stale（需重新生成）绝不进 busy——它业务上就是要重拍。
     const isVideoBusyCard = (c: { videoStatus?: string; state?: { tone?: string } }) => {
         const status = String(c.videoStatus || "").toLowerCase();
-        return status !== "stale" && BUSY_VIDEO_STATUSES.has(status) && (c.state?.tone === "busy" || c.state?.tone === "blocked");
+        return BUSY_VIDEO_STATUSES.has(status);
     };
     const toGenerate = cards.filter((c) => selected.has(c.id) && Boolean(c.prompt) && !isVideoBusyCard(c));
     // 影策 storyboard.tsx:60-62,260,401：批量重写只提交 writable 段（排除排队/撰写中），按钮计数同源。
@@ -3152,6 +3171,28 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     };
     const handleCancelSegmentGeneration = async (card: { id: string; index: number }) => {
         if (!ep.canvasId || cancellingSegment) return;
+        const job = clipMedia.find(clip => clip.targetId === card.id)?.pipelineVideoJob;
+        if (job?.jobId && job.stopVersion && dramaId) {
+            const owner = backendUrl;
+            setCancellingSegment(card.id);
+            modal.confirm({
+                title: `停止第 ${ep.no} 集第 ${card.index + 1} 段的生成？`,
+                content: "停止当前调度作业，本段之前的视频保留。",
+                okText: "停止生成", cancelText: "继续生成", okButtonProps: { danger: true },
+                afterClose: () => setCancellingSegment(null),
+                onOk: async () => {
+                    if (useBackendStore.getState().url !== owner) return;
+                    try {
+                        const receipt = await cancelDramaPipelineJob(dramaId, job.jobId, job.stopVersion);
+                        if (receipt.canceled) toastOnce("cancel-success", "success", "已停止本段生成");
+                        else toastOnce("cancel-unconfirmed", "warning", receipt.message || "作业已变化，请刷新");
+                    } catch (error) {
+                        toastOnce("cancel-unconfirmed", "warning", (error as Error).message);
+                    } finally { onChanged?.(); }
+                },
+            });
+            return;
+        }
         const intent = studioClipStopIntent(ep.canvasId, card.id, production?.draft?.clipGroups, clipMedia);
         const unconfirmed = () => toastOnce("cancel-unconfirmed", "warning", "无法确认本段正在执行的任务。请刷新，或到画布任务中心核对后再停止");
         if (!intent) { unconfirmed(); return; }
@@ -4238,7 +4279,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                 {cards.map((c) => {
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
                     const videoStatusNorm = String(c.videoStatus || "").toLowerCase();
-                    const videoBusy = (c.state.tone === "busy" || c.state.tone === "blocked") && BUSY_VIDEO_STATUSES.has(videoStatusNorm) && videoStatusNorm !== "stale";
+                    const videoBusy = isVideoBusyCard(c);
                     // 提交在途（还没入队）：按钮「提交中…」disabled，与已入队 videoBusy 的停止生成分开，避免止不住的假忙碌。
                     const submittingSegment = Boolean(generatingSegmentIds?.has(c.id)) && !videoBusy;
                     // The latest attempt status and the selected playable archive are independent.
@@ -4320,7 +4361,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                             {/* 出片 loading：影策生成中的封面只留深色占位 + 转圈，不压文字（文字在状态位「生成中」）。
                                 绝对定位遮罩不改变封面/卡片尺寸，避免轮询时重排。 */}
                             {videoBusy ? (
-                                <span className="absolute inset-0 z-10 grid place-items-center bg-muted/70" data-studio-segment-video-busy aria-busy="true" role="status" aria-label={videoBusyLabel}>
+                                <span className={cn("absolute inset-0 z-10 grid place-items-center", hasCover ? "bg-black/20" : "bg-muted/70")} data-studio-segment-video-busy aria-busy="true" role="status" aria-label={videoBusyLabel}>
                                     <LoaderCircle className="size-4 animate-spin text-muted-foreground" />
                                 </span>
                             ) : null}

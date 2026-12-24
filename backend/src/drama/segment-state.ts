@@ -267,7 +267,13 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
 /** 画布段 status → 规范化视频态；空 / idle / 未列举的态不下发。 */
 function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | undefined {
     if (!clip) return undefined;
-    if ((!clip.execution?.status || clip.execution.status === "succeeded") && clip.inputOutdated === true) return "stale";
+    const execution = clip.execution?.status;
+    if (execution === "queued" || execution === "awaiting_confirmation") return "queued";
+    if (execution === "running") return "running";
+    if (execution === "cancelled") return "cancelled";
+    if (execution === "failed") return "failed";
+    if (clip.status === "cancelled" && execution !== "succeeded") return "cancelled";
+    if ((!execution || execution === "succeeded") && clip.inputOutdated === true) return "stale";
     if (clip.selectedVideo && !["error", "failed", "loading", "running", "queued", "awaiting_confirmation", "cancelled"].includes(String(clip.status))) {
         const state = clip.selectedVideo.state;
         return state === "current" ? "ready" : state === "outdated" ? "stale" : state === "none" ? undefined : state;

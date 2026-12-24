@@ -38,7 +38,7 @@ test("状态栏统计与队列同源，改编 job 计入运行中", () => {
     assert.deepEqual(studioProgressCounts({ ok: true, jobs }), { running: 1, queued: 1, succeeded: 0 });
     assert.deepEqual(studioProgressCounts({ ok: true, jobs, jobCounts: { running: 2, queued: 3, succeeded: 4, failed: 1 } }),
         { running: 2, queued: 3, succeeded: 4 }, "有正式计数时优先使用后端同口径统计");
-    assert.match(index, /const bottom = useMemo\(\(\) => studioProgressCounts\(pipeline, clipTaskIndex\)/);
+    assert.match(index, /const bottom = useMemo\(\(\) => studioProgressCounts\(queuePipeline, clipTaskIndex, pipeline\)/);
     // Actual footer and active-tab agreement is exercised in studio-status-summary.mjs (CI real route).
 });
 
