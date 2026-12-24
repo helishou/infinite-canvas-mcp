@@ -491,6 +491,10 @@ export class PipelineStore {
         return rows.map((row) => ({ id: row.id, dramaId: row.drama_id, updatedAt: row.updated_at, error: String(row.error || "") }));
     }
 
+    episodeCanvas(dramaId: string, episodeId: string): string {
+        return String(this.db.prepare("SELECT canvas_id FROM drama_episodes WHERE drama_id=? AND id=?").get(dramaId, episodeId)?.canvas_id || "");
+    }
+
     /** 任务当前状态（占用任务是否还在跑）；查不到返回空串。 */
     taskStatus(taskId: string): string {
         if (!taskId) return "";

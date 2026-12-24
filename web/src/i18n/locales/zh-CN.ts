@@ -1455,6 +1455,8 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         finalPlannedShots: "全 {{count}} 镜；点击有视频的分镜可切段并跳转",
         assetTargetUnavailable: "无法在本集中唯一定位该资产，请从资产库选择设定。",
         queueClip: "定位到本段", queuePrompt: "查看本段提示词", queueEpisode: "查看本集分镜",
+        queueStopQueued: "取消排队", queueStopRunning: "停止作业", queueStopAccepted: "已受理停止请求",
+        queueStopChanged: "作业状态已变化，请重新打开当前作业查看。", queueStopUnknown: "未收到停止回执，请先核对作业状态。",
         queueEvidence: "原因", queueWaiting: "等待中",
         queueWait: { resource: "等资源", upstream: "等上游", input: "需处理", verification: "待核验", restoring: "恢复中", retry: "等重试", dispatch: "待调度", channel: "等渠道", paused: "已暂停" },
         queueClipUnavailable: "当前制作稿中无法唯一定位该段，只能查看本集分镜。",

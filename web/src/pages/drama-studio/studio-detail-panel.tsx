@@ -2642,7 +2642,6 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     /** 段弹窗镜头正文高亮用的设定名（角色/场景/道具真名，长度≥2，长名优先）。 */
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
-    const [matrix, setMatrix] = useState(false);
     const [showBoundaries, setShowBoundaries] = useState(false);
     const canAdjustBoundaries = (segments.length > 1 || segments.some(segment => Array.isArray(segment.shot_ids) && segment.shot_ids.length > 1)) && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     // Use the current cards' resolved state (including live task receipts), not a second queue query.
@@ -4096,9 +4095,6 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                         className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
                         {t("director.atomic.adjustBoundary")}
                     </button>}
-                    <button type="button" aria-label="切换矩阵视图" onClick={() => setMatrix(v => !v)} className="rounded p-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" title={matrix ? "列表视图" : "矩阵视图"}>
-                        <Film className="size-4" />
-                    </button>
                 </div>
             </div>
 
@@ -4358,7 +4354,6 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                                     <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">{chipLabel}</em>
                                                     {missingLabel ? <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-rose-500" aria-hidden data-studio-segment-ref-missing /> : null}
                                                 </span>
-                                                {matrix ? <span className="truncate text-[11px] text-foreground/45">{t.name}</span> : null}
                                                 {/* 影策 SegmentInputs：原因写在缩略图 tooltip + 角标上，每个参考图仍是紧凑独立项；
                                                     不把长文案塞进 inline-flex chip，避免把后面的「图 2/图 3」挤到一边。 */}
                                                 {missingLabel ? <span className="sr-only" data-studio-segment-ref-reason>{missingLabel}</span> : null}

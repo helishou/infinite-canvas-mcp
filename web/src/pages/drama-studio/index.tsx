@@ -574,7 +574,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
+        job.id, job.jobId, job.stopVersion, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
@@ -823,6 +823,7 @@ function DramaStudioInner() {
         id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
         createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
         runtimeTaskId?: string; waitKind?: string; waitReason?: string; stage?: string; attempt?: number;
+        jobId?: string; stopVersion?: string;
         /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
         model?: string;
         workflow?: string;
@@ -2270,26 +2271,6 @@ function DramaStudioInner() {
         });
     };
 
-    /** 人工取消单条排队作业：只取消这一条，不恢复暂停中的流水线；成功后关详情并刷新队列。 */
-    const handleCancelQueuedJob = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        const rawId = queueDetail?.id.startsWith("pipeline:") ? queueDetail.id.slice("pipeline:".length) : "";
-        if (!rawId) return;
-        setBusy("cancel-job");
-        try {
-            const res = await cancelDramaPipelineJob(dramaId, rawId);
-            await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s)).catch(() => undefined);
-            await refreshAll();
-            if (res?.canceled) message.success(res.message || "已取消排队作业");
-            else message.warning(res?.message || "作业已不在排队状态");
-            setQueueDetail(null);
-        } catch (error) {
-            message.error(`取消排队失败：${(error as Error).message}`);
-        } finally {
-            setBusy(null);
-        }
-    };
-
     const completed = counts["已完成"];
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
@@ -2446,11 +2427,13 @@ function DramaStudioInner() {
             }),
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
-            // 所以详情弹窗点开就有内容，不再全是「—」。只读、不进作业表。
+            // 日志字段只供展示；停止操作只认当前作业的 jobId 与 stopVersion。
             ...segmentRows.map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),
+                        jobId: typeof j.jobId === "string" ? j.jobId : undefined,
+                        stopVersion: typeof j.stopVersion === "string" && /^[0-9a-f]{64}$/i.test(j.stopVersion) ? j.stopVersion : undefined,
                         title: String(j.label || "段任务"),
                         error: j.error ? String(j.error) : "",
                         status: String(j.status || "").toLowerCase(),
@@ -2501,9 +2484,41 @@ function DramaStudioInner() {
         });
     }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
 
+    const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
+    const cancelInFlight = useRef(false);
+    const selectedSegment = Boolean(queueDetail?.id.startsWith("seg:"));
+    const activeSegment = selectedSegment && (currentQueueDetail?.status === "queued" || currentQueueDetail?.status === "running");
+    // A seg: row identifies a slot, not an attempt. Never retarget an already-open detail to a replacement.
+    const stopTarget: { jobId: string; stopVersion?: string } | undefined =
+        activeSegment && queueDetail?.jobId && queueDetail.stopVersion && currentQueueDetail?.jobId === queueDetail.jobId
+            && currentQueueDetail.stopVersion === queueDetail.stopVersion ? { jobId: queueDetail.jobId, stopVersion: queueDetail.stopVersion }
+        : currentQueueDetail?.status === "queued" && currentQueueDetail.id.startsWith("pipeline:")
+            ? { jobId: currentQueueDetail.id.slice("pipeline:".length) } : undefined;
+    const handleStopQueueJob = async () => {
+        if (!dramaId || !stopTarget?.jobId || busy || cancelInFlight.current || useBackendStore.getState().url !== backendUrl) return;
+        cancelInFlight.current = true;
+        setBusy("cancel-job");
+        try {
+            const result = await cancelDramaPipelineJob(dramaId, stopTarget.jobId, stopTarget.stopVersion);
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (result.canceled) message.success(result.message || t("studioLayout.queueStopAccepted"));
+            else message.warning(result.message || t("studioLayout.queueStopChanged"));
+            setQueueDetail(null);
+        } catch (error) {
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (error instanceof BackendApiError && error.status === 409) message.warning(t("studioLayout.queueStopChanged"));
+            else if (error instanceof BackendApiError && error.status === 0) message.warning(t("studioLayout.queueStopUnknown"));
+            else message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+            if (activePipelineOwner.current === pipelineOwner) await Promise.allSettled([readPipeline(), refreshAll()]);
+            cancelInFlight.current = false;
+            setBusy(current => current === "cancel-job" ? null : current);
+        }
+    };
+
     // The detail may stay open while a wait clears, including after its row leaves the active tab.
     useEffect(() => {
-        const fresh = selectedQueueId && queueRows.find(row => row.id === selectedQueueId);
+        const fresh = currentQueueDetail;
         if (fresh) setQueueDetail(previous => {
             if (previous?.id !== fresh.id) return previous;
             // The hook can return a new empty batches array each render. Do not
@@ -2511,9 +2526,9 @@ function DramaStudioInner() {
             if (previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
                 && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
                 && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
-            return { ...fresh, segmentUnavailable: previous.segmentUnavailable };
+            return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };
         });
-    }, [queueRows, selectedQueueId]);
+    }, [currentQueueDetail]);
 
     const filteredQueue = useMemo(() => {
         if (!queueOpen) return [];
@@ -2865,7 +2880,7 @@ function DramaStudioInner() {
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content" aria-label={queueOpen ? t("studioLayout.closeQueue") : queueLabel}
-            className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
+            className="inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
             <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : retryCount ? "bg-rose-500" : "bg-sky-500")} />
             {queueLabel}
             <ChevronDown aria-hidden="true" className={cn("size-3.5", !queueOpen && "rotate-180")} />
@@ -2879,10 +2894,10 @@ function DramaStudioInner() {
             data-drama-studio="shell"
             className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground [&_button:not(:disabled)]:cursor-pointer [&_button:disabled]:cursor-not-allowed [&_summary]:cursor-pointer"
         >
-            {/* 画布隐藏时，视图切换器参与标题栏排版，避免遮住导航或进度。 */}
+            {/* 浮动切换器与标题同行，但不占画布高度。 */}
             <div className="shrink-0 border-b border-border bg-card" data-studio-header>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1.5 md:gap-y-2 md:px-4 md:py-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-1 md:min-w-[240px] md:gap-2">
+                <div className="studio-command-header">
+                    <div className="studio-title-controls flex min-w-0 items-center gap-1 md:gap-2">
                         <button
                             type="button"
                             aria-label="返回"
@@ -2928,10 +2943,10 @@ function DramaStudioInner() {
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
-                        <button type="button" aria-controls="studio-controls" aria-expanded={controlsOpen}
+                        <button type="button" aria-controls="studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
                             onClick={() => setControlsOpen(open => !open)}
                             className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
-                            {paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
+                            {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
                         </button>
                     </div>
                     {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
@@ -2955,7 +2970,7 @@ function DramaStudioInner() {
                             onWritten={() => { void refreshAll(); }}
                         /></Suspense> : null}
                     </Modal>
-                    <nav className="flex w-full items-center justify-between gap-0.5 md:w-auto xl:order-2" aria-label="制作台视图">
+                    <nav className="studio-nav-controls flex items-center gap-0.5" aria-label="制作台视图">
                         {TOP_TABS.map((tab) => {
                             const Icon = TOP_TAB_ICONS[tab];
                             const active = topTab === tab;
@@ -2984,7 +2999,7 @@ function DramaStudioInner() {
                     </nav>
 
                     <div id="studio-controls" className={cn("md:contents", controlsOpen ? "contents" : "hidden")}>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2 md:order-1 md:max-w-[34%] xl:max-w-[19%]">
+                        <div className="studio-progress-controls flex min-w-0 flex-wrap items-center gap-2">
                             {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
                             {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
                             {(urlDramaId && !currentFolder) || episodeListLoading ? (
@@ -3017,7 +3032,7 @@ function DramaStudioInner() {
                                 </>
                             )}
                         </div>
-                        <div className="flex w-full flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:order-3 md:ml-auto md:w-auto md:[&>button]:min-h-8">
+                        <div className="studio-action-controls flex flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:[&>button]:min-h-8">
                             {/* 影策同款四个动作，顺序与影策一致；本地特有入口全部收进右侧「…」菜单，不再占主行。 */}
                             <Dropdown menu={assetPackMenu} trigger={["click"]} placement="bottomRight">
                                 <button
@@ -3813,7 +3828,7 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-9 py-1" : "min-h-8 xl:flex-nowrap xl:justify-between xl:gap-5")}>
+                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-8 py-0.5" : "min-h-8")}>
                     {(!shortQueue || queueOpen) && (() => {
                         if (!bottom || progress.state === "unavailable") return (
                             <span data-studio-queue-unavailable className={cn("text-muted-foreground", !queueOpen && "hidden xl:inline")}>{t(progress.state === "unavailable" ? "studioLayout.queueUnavailable" : "studioLayout.queueNoData")}</span>
@@ -3841,7 +3856,7 @@ function DramaStudioInner() {
                                 <CircleAlert className="size-3.5" />{t("studioLayout.failedJobs")} <b className="font-semibold">{retryCount}</b>
                             </button>
                             {queueOpen && <button
-                                type="button"
+                                type="button" data-studio-queue-retry
                                 onClick={handleRetryAll}
                                 disabled={Boolean(busy) || bulkRetryableCount === 0}
                                 className="inline-flex h-6 items-center rounded px-1.5 font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60"
@@ -3851,7 +3866,7 @@ function DramaStudioInner() {
                         </>
                     ) : null}
                     {(!shortQueue || queueOpen) && <div data-studio-queue-context className={cn("min-w-0 items-center justify-end gap-2 text-muted-foreground md:gap-4", queueOpen ? "ml-auto flex flex-wrap" : "hidden whitespace-nowrap empty:hidden xl:flex")}>
-                        {!queueOpen && hasCurrentQueue && lastQueueTick !== "—" && <span data-studio-last-tick>{t("studioLayout.queueLastTick")} <time dateTime={pipeline?.pipeline?.last_tick_at || undefined} className="font-medium text-foreground">{lastQueueTick}</time></span>}
+                        {hasCurrentQueue && lastQueueTick !== "—" && <span data-studio-last-tick>{t("studioLayout.queueLastTick")} <time dateTime={pipeline?.pipeline?.last_tick_at || undefined} className="font-medium text-foreground">{lastQueueTick}</time></span>}
                         {(() => {
                             const b = pipeline?.budget;
                             if (!b || !queueOpen && !hasCurrentQueue) return null;
@@ -4086,13 +4101,13 @@ function DramaStudioInner() {
                                             : queueSegmentStep === "video" ? t("studioLayout.queueClip") : t("studioLayout.queueEpisode")}
                                     </button>
                                 ) : null}
-                                {String(queueDetail.status || "").toLowerCase() === "queued" && queueDetail.id.startsWith("pipeline:") ? (
-                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleCancelQueuedJob()}
-                                        className="flex items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50"
+                                {stopTarget?.jobId ? (
+                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleStopQueueJob()}
+                                        className="flex min-h-11 items-center gap-1 rounded border border-rose-500/40 px-2 text-xs text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50 md:min-h-7"
                                         data-studio-queue-cancel>
-                                        <XCircle className="size-3" /> 取消排队
+                                        <XCircle className="size-3" /> {t(currentQueueDetail?.status === "running" ? "studioLayout.queueStopRunning" : "studioLayout.queueStopQueued")}
                                     </button>
-                                ) : null}
+                                ) : (!currentQueueDetail || activeSegment) && queueDetail.stopVersion ? <span role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueStopChanged")}</span> : null}
                             </div>
                         </div>
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}

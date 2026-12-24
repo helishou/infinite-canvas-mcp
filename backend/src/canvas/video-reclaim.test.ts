@@ -266,11 +266,15 @@ test("重启按最新回执接回原视频并归档，影像只写回原绑定�
     assert.equal(db.readCanvasChanges("p", 0).commits.filter(commit => commit.operationId === `video-task-result:${id}`).length, 1);
 });
 
-test("cancel after restart stops only the exact owned H3 child locally without contacting the engine", async t => {
+test("cancel after restart stops the exact owned H3 child and contacts only its pinned gateway", async t => {
     const { db, stores, dispatcher } = fixture();
     t.after(() => db.close());
     stores.settings.set("ai.config", configured);
-    const requests = mockEngine(t);
+    const requests: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        requests.push(`${init?.method || "GET"} ${url}`);
+        return Response.json({ id: "original-ours", status: "cancelled" });
+    });
     const make = (parentId: string, boundParentId: string, originalUrl = baseUrl) => {
         const id = parentId + "-child";
         const plan = { nodeId: "n", segmentId: "s" };
@@ -291,17 +295,17 @@ test("cancel after restart stops only the exact owned H3 child locally without c
     for (const id of ["ours", "foreign", "moved"]) assert.equal((await runner.cancel(id)).status, "cancelled");
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(stores.tasks.get(ours)!.status, "cancelled");
-    assert.equal(stores.tasks.get(ours)?.result?.engineSubmissionPending, true);
+    assert.equal(stores.tasks.get(ours)?.result?.submissionReviewDisposition, "released_cancelled");
     const clip = (stores.projects.get("p")!.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments[0];
     assert.equal(clip.status, "cancelled");
     assert.equal(clip.runtimeTaskId, "");
     assert.equal(clip.parentTaskId, "");
-    assert.equal(clip.recoverableVideoTaskId, ours);
+    assert.ok(!clip.recoverableVideoTaskId);
     assert.equal(clip.resultStorageKey, "previous.mp4");
-    assert.throws(() => dispatcher.retry(stores.tasks.get(ours)!), /原执行引擎/);
+    await dispatcher.reclaim(ours);
     assert.equal(stores.tasks.get(foreign)!.status, "running");
     assert.equal(stores.tasks.get(moved)!.status, "cancelled");
-    assert.deepEqual(requests, []);
+    assert.deepEqual(requests, [`POST ${baseUrl}/v1/tasks/original-ours/cancel`]);
 });
 
 test("an orphan H3 parent restarts original receipt observation without executing a new video", async t => {

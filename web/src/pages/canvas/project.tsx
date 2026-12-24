@@ -288,16 +288,19 @@ export default function CanvasPage() {
     const location = useLocation();
     const { t } = useTranslation();
     const [retry, setRetry] = useState(0);
+    // The route owns the page identity; a connection refresh only rechecks its owner.
+    // Dropping a mounted surface on backend-connected interrupts its realtime handshake,
+    // local selection and editor state, even when the project has not changed.
+    const entryKey = JSON.stringify([id, location.search, location.hash]);
     const [entry, setEntry] = useState<{ key: string; destination?: { pathname: string; search: string; hash: string }; error?: string; unreachable?: boolean } | null>(null);
 
     useEffect(() => {
-        if (!id) { setEntry({ key: "" }); return; }
-        // 后端未连接时不探测归属、不跳转制作台：原地保留画布页，断联原因由顶部横幅说明；
-        // 用 getState 而非订阅，重连后也不自动补跳，用户停留原页面，手动刷新才走正常入口。
-        if (!useBackendStore.getState().connected) { setEntry({ key: JSON.stringify([id, location.search, location.hash, retry]) }); return; }
+        if (!id) { setEntry({ key: entryKey }); return; }
+        // Offline routes can still open a local draft. Reconnect checks ownership without
+        // blanking an already open free canvas; confirmed production routes still redirect.
+        if (!useBackendStore.getState().connected) { setEntry({ key: entryKey }); return; }
         let active = true;
-        const key = JSON.stringify([id, location.search, location.hash, retry]);
-        setEntry(null);
+        const key = entryKey;
         void fetchProductionCanvasContext(id).then(({ context }) => {
             if (!active) return;
             if (!["episode", "shared-assets", "scene"].includes(context.role)) {
@@ -325,7 +328,7 @@ export default function CanvasPage() {
             if (active) setEntry({ key, error: error instanceof Error ? error.message : String(error), unreachable: isBackendAvailabilityError(error) });
         });
         return () => { active = false; };
-    }, [id, location.hash, location.search, retry]);
+    }, [id, location.hash, location.search, entryKey, retry]);
 
     useEffect(() => {
         const retryEntry = () => setRetry(value => value + 1);
@@ -337,7 +340,6 @@ export default function CanvasPage() {
         };
     }, []);
 
-    const entryKey = JSON.stringify([id, location.search, location.hash, retry]);
     if (!entry || entry.key !== entryKey) return <CanvasRefreshShell />;
     // 后端不可达时不跳转、也不把画布换成错误页：原地保留画布页（读不到就由 CanvasSurface 自己的失败态兜底），
     // 断联原因由顶部横幅说明。只有确定性错误（404/401、缺少剧目归属等）才提示读取失败。
@@ -470,6 +472,16 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
     const loadedProjectIdRef = useRef<string | null>(null);
     const [projectLoadError, setProjectLoadError] = useState("");
     const [projectLoadAttempt, setProjectLoadAttempt] = useState(0);
+    useEffect(() => {
+        if (projectLoaded) return;
+        const retryLoad = () => setProjectLoadAttempt(attempt => attempt + 1);
+        window.addEventListener("backend-connected", retryLoad);
+        window.addEventListener("backend-retry", retryLoad);
+        return () => {
+            window.removeEventListener("backend-connected", retryLoad);
+            window.removeEventListener("backend-retry", retryLoad);
+        };
+    }, [projectLoaded]);
     const [toolbarNodeId, setToolbarNodeId] = useState<string | null>(null);
     const [nodeImageSettingsOpen, setNodeImageSettingsOpen] = useState(false);
     const [dialogNodeId, setDialogNodeId] = useState<string | null>(null);
