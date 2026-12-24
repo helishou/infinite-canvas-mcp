@@ -1,6 +1,3 @@
-/* Center the switch on the viewport in both views. Only the pill is interactive;
-   the dialog portal has no layout box, so the underlying canvas keeps its origin. */
-.studio-floating-switch { top: max(4px, env(safe-area-inset-top)); }
 /* Reserve only the actual centered switch slot. Content groups receive their
    intrinsic width, not four equal fractional tracks that wrap only the final
    two buttons. Keep the outer navigation out of this layout entirely. */

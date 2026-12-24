@@ -136,7 +136,7 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
                     const href = link.getAttribute("href");
                     if (href?.startsWith("/")) { event.preventDefault(); event.stopPropagation(); canvasNavigate(href); }
                 }} className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background outline-none sm:rounded-xl sm:border sm:border-border">
-                    {storageKey === "drama-studio" && <div data-studio-floating-host className="contents" />}
+                    <div data-workspace-floating-host data-studio-floating-host={storageKey === "drama-studio" ? "" : undefined} className="contents" />
                     <ConfigProvider getPopupContainer={() => panel.current || document.body}><div className="min-h-0 flex-1"><Suspense fallback={<p className="p-6 text-sm text-muted-foreground">{t("director.atomic.loading")}</p>}><CanvasSurface key={host.projectId} projectId={host.projectId} /></Suspense></div></ConfigProvider>
                 </div>
             </div>

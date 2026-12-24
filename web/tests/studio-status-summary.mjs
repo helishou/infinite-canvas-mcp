@@ -16,9 +16,9 @@ try {
     const origin="http://127.0.0.1:"+vite.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:process.env.CHROMIUM_TEST_ARGS?.split(" ").filter(Boolean)});
     const realRoute = Boolean(productionBuild || process.argv.includes("--real-route"));
-    const cases=[[2048,998,"dark"],[1600,900,"light"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
-    for (const [width,height,theme] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
-        const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,reducedMotion:"reduce",
+    const cases=[[2048,998,"dark",1],[1600,900,"light",1],[1440,900,"light",1],[1280,720,"light",1.25],[1152,720,"dark",1.25],[320,568,"light",1],[390,844,"dark",2]];
+    for (const [width,height,theme,deviceScaleFactor] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
+        const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,deviceScaleFactor,reducedMotion:"reduce",
             permissions:["clipboard-read","clipboard-write"]});
         await ctx.addInitScript(({theme})=>{
             if(location.protocol!=="http:")return;
@@ -48,6 +48,10 @@ try {
                 lease:{active:true,owned:true,expiresAt:Date.now()+60000}};
             if(p==="/config")json.token="fixture";
             if(p==="/canvas/projects")json.projects=projects;
+            if(p==="/generation-logs" && u.searchParams.get("limit")==="60") json.logs=[{
+                id:"home-output",projectId:"canvasA",status:"success",kind:"image",model:"fixture",
+                prompt:"Home output",createdAt:"2026-01-01T00:00:00Z", outputs:[{mimeType:"image/png",url:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lWZkAAAAASUVORK5CYII="}]
+            }];
             for (const project of projects) if(p==="/canvas/projects/"+project.id)json.project=project;
             if(p==="/drama/projects/demo/episodes") json.episodes=episodes;
             const canvasEpisode=episodes.find(e=>p.startsWith("/canvas/projects/"+e.canvasId+"/"));
@@ -186,6 +190,20 @@ try {
             console.log("Live counts/budget changes preserve the same anchor; Enter on a shot still opens its editor.");
         }
         const studio=page.getByTestId("workspace-view-production"), canvas=page.getByTestId("workspace-view-canvas");
+        const switchMetrics = () => page.getByTestId("workspace-view-switcher").evaluate(group => {
+            const rect = node => { const {x,y,width,height}=node.getBoundingClientRect(); return {x,y,width,height}; };
+            const geometry = node => {
+                const css = getComputedStyle(node);
+                return {rect:rect(node), fontSize:css.fontSize, lineHeight:css.lineHeight, fontWeight:css.fontWeight,
+                    padding:css.padding,borderWidth:css.borderWidth,gap:css.gap,alignItems:css.alignItems,justifyContent:css.justifyContent};
+            };
+            return {pill:rect(group), buttons:[...group.querySelectorAll("button")].map(button => ({
+                ...geometry(button), icon:rect(button.querySelector("svg")),
+                label:button.querySelector("span") ? geometry(button.querySelector("span")) : null,
+                text:button.textContent, visible:button.getClientRects().length>0,
+            }))};
+        });
+        const metrics0=await switchMetrics();
         const s0=await studio.boundingBox(), c0=await canvas.boundingBox();
         if(realRoute){
             await page.locator("[data-workspace-header]").waitFor();
@@ -218,6 +236,9 @@ try {
             console.error("Canvas after keyboard switch:",await page.locator("[data-workbench-canvas]:visible").allTextContents(),await canvas.getAttribute("aria-pressed"),await page.locator('[role="dialog"]:visible').allTextContents(),reads.slice(-16));throw error;
         });
         assert.deepEqual(await studio.boundingBox(),s0);assert.deepEqual(await canvas.boundingBox(),c0);
+        const canvasMetrics=await switchMetrics();
+        console.log("SWITCH GEOMETRY",JSON.stringify({width,height,deviceScaleFactor,before:metrics0,after:canvasMetrics}));
+        assert.deepEqual(canvasMetrics,metrics0,"only pressed styling may change; switcher typography, icons and hitboxes stay fixed");
         assert.equal(await canvas.getAttribute("aria-pressed"),"true");
         assert.ok(await canvas.evaluate(el=>el===document.activeElement),"keyboard focus follows the active control in the canvas dialog");
         const surface=page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]");
@@ -236,6 +257,13 @@ try {
         await page.keyboard.press("Shift+Tab");assert.ok(await studio.evaluate(el=>el===document.activeElement));await page.keyboard.press("Enter");
         await page.locator("[data-workbench-canvas]:visible").waitFor({state:"hidden"});
         assert.equal(await studio.getAttribute("aria-pressed"),"true");assert.deepEqual(await studio.boundingBox(),s0);
+        assert.deepEqual(await switchMetrics(),metrics0,"return switch is geometrically identical");
+        await press(canvas);
+        await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:30000});
+        assert.deepEqual(await switchMetrics(),metrics0,"opening an already-mounted canvas preserves the switch");
+        await press(studio);
+        await page.locator("[data-workbench-canvas]:visible").waitFor({state:"hidden"});
+        assert.deepEqual(await switchMetrics(),metrics0);
         console.log("STABLE CONTROLS",JSON.stringify({width,height,queue:q0,studio:s0,canvas:c0,canvasToolsTop:topbar.y}));
         const toggle=board.locator("[data-studio-progress-toggle]"); await press(toggle);
         const details=page.locator("[data-studio-progress-details]:visible"); await details.waitFor();
@@ -305,6 +333,25 @@ try {
         if(phone) {
             await page.setViewportSize({width,height:350});await page.locator('[data-studio-queue-bar][data-short="true"]').waitFor();
             const shortBox=await queue.boundingBox();await press(queue);assert.deepEqual(await queue.boundingBox(),shortBox);await press(queue);
+        }
+        if (realRoute && (width === 1440 || width === 390)) {
+            if (phone) await page.setViewportSize({width,height});
+            await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
+            await page.getByTestId("creative-launch-pad").waitFor();
+            assert.equal(await page.getByTestId("workspace-view-switcher").count(), 0, "neutral homepage should not have a switcher");
+            const tile = page.locator('section[aria-label="最近生成"] button.ch-output-card').first();
+            await tile.waitFor({ timeout: 30000 });
+            await press(tile);
+            await press(page.getByRole("button", {name:"打开来源画布",exact:true}));
+            await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({ timeout: 30000 });
+            const homeMetrics = await switchMetrics();
+            assert.deepEqual(homeMetrics, metrics0, "canvas reached from the homepage uses the same geometry and labels as Studio");
+            await press(page.getByTestId("workspace-view-production"));
+            await page.waitForURL(url => url.pathname === "/drama-studio");
+            await page.locator("[data-drama-studio]").waitFor();
+            await page.locator("[data-workbench-canvas]:visible").waitFor({state:"hidden"});
+            assert.deepEqual(await switchMetrics(), metrics0, "homepage canvas can switch directly to production without visual drift");
+            console.log("HOME SWITCH GEOMETRY", width, JSON.stringify(homeMetrics.pill));
         }
         await ctx.close();console.log(width+"×"+height+" "+theme+": grouped episode details, scoped failure queue, copy, retry review, pause/resume, switch episode OK");
     }

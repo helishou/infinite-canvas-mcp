@@ -89,7 +89,7 @@
    AppTopNav. Keep transient canvas tools clear of that floating pill, with no
    layout spacer or offset on the interaction surface. Standalone Studio keeps
    its original top-edge control. */
-[data-workbench-canvas]:has([data-studio-floating-host]) :is(.canvas-selection-actions,.canvas-mode-notice) { top:max(68px,var(--studio-switch-bottom,0px)); }
+[data-workbench-canvas][data-workspace-view-switch-active] :is(.canvas-selection-actions,.canvas-mode-notice) { top:max(68px,var(--studio-switch-bottom,0px)); }
 body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar { padding-inline-end:12px; }
 @media(max-width:767px) {
     body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar {

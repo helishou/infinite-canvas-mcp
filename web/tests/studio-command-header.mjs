@@ -89,7 +89,7 @@ try {
                     const hit=n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
                     return !hit||r.x<0||r.right>innerWidth+1||n.scrollHeight>n.clientHeight+2?[{name,r,hit,scrollHeight:n.scrollHeight,clientHeight:n.clientHeight}]:[];
                 });
-                const switcher=rect(el.querySelector('[data-testid="workspace-view-switcher"]'));
+                const switcher=rect(document.querySelector('[data-testid="workspace-view-switcher"]'));
                 const actionRects=[...el.querySelectorAll('.studio-action-controls button')].filter(visible).map(rect);
                 const mainNavRects=[...el.querySelectorAll('.studio-nav-controls button')].filter(visible).map(rect);
                 return {issues,header:rect(el),switcher,actionRects,mainNavRects};
