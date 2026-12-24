@@ -1004,7 +1004,10 @@ async function startBackendHttpServer() {
   // 已移到模块顶部（import 之后、首个 await 之前）：注册在这里太晚，
   // 启动阶段的失败会直接打穿进程且不留栈。见文件开头 describeError/process.on。
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
@@ -1013,14 +1016,22 @@ async function startBackendHttpServer() {
     tailFrameWorker.stop();
     releaseInstanceLock();
     canvasRealtime.close();
-    void mcpHttp.closeAll().finally(() => {
+    const pipelineDrain = dramaPipeline.stop();
+    // Keep the stores and loopback HTTP available until the scheduler and
+    // receipt observers have released their leases. The existing 10s process
+    // deadline still bounds shutdown if an external request cannot return.
+    void Promise.all([mcpHttp.closeAll(), pipelineDrain]).then(() => {
       logger.info("backend-shutdown-stage", { stage: "mcp", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
       drainHttpConnections();
       server.close(() => {
+        pipelineStore.close();
         db.close();
         logger.info("backend-shutdown-stage", { stage: "closed", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
         process.exit(0);
       });
+    }).catch((error) => {
+      logger.error("backend-shutdown-stage", { stage: "cleanup-failed", error: describeError(error) });
+      process.exit(1);
     });
     setTimeout(() => {
       logger.warn("backend-shutdown-stage", { stage: "forced-exit", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
@@ -1040,7 +1051,7 @@ async function startBackendHttpServer() {
   // tsx --watch 默认用 SIGINT 重启：Express 5 异步关闭、可能不触发 SIGINT 监听器，
   // 补一个 beforeExit 走同样收尾，避免每次热重载都卡到 10s 兜底才退。
   process.on("beforeExit", () => {
-    db.close();
+    if (!shuttingDown) db.close();
   });
 
   function readVersion() {

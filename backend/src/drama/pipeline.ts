@@ -870,6 +870,10 @@ export class DramaPipeline {
     private timer: ReturnType<typeof setInterval> | null = null;
     /** stop() 后不再派发或唤醒，避免测试/关闭后的迟到 tick 访问已关闭的 DB。 */
     private stopped = false;
+    /** Background tasks borrow the store until their final CAS/log/lease cleanup completes. */
+    private readonly background = new Set<Promise<void>>();
+    private shutdownDrain?: Promise<void>;
+    private readonly shutdownFailures: unknown[] = [];
     private wakeTimer: ReturnType<typeof setTimeout> | null = null;
     private readonly leases = new Map<string, number>();
     /** 跨实例租约持有者身份：进程 PID + 随机串，释放时按 token CAS 防误删别人的租约。 */
@@ -1264,6 +1268,7 @@ export class DramaPipeline {
     /** 外部预算对账（影策 Charged+Held）：日志成本真值 + 画布在途冻结，排除本流水线 task；tick 内限速调用。 */
     private readonly budgetReconcileAt = new Map<string, number>();
     private async reconcileExternalBudget(dramaId: string, force = false): Promise<void> {
+        if (this.stopped) return;
         const now = Date.now();
         if (!force && now - (this.budgetReconcileAt.get(dramaId) || 0) < REVIEW_RECONCILE_COOLDOWN_MS) return;
         if (!force) this.budgetReconcileAt.set(dramaId, now);
@@ -1280,12 +1285,15 @@ export class DramaPipeline {
         } catch (error) {
             this.store.log(dramaId, `外部花费汇总失败（预算仅按本流水线计）：${errText(error)}`, "warn");
         }
+        if (this.stopped) return;
         try {
             const listed = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`);
+            if (this.stopped) return;
             const canvasIds = rowsOf(listed?.episodes).map(ep => String(ep?.canvasId || "")).filter(Boolean);
             const ownTasks = new Set(this.store.listJobs(dramaId).map(job => String(job.task_id || "")).filter(Boolean));
             let held = 0;
             for (const canvasId of new Set(canvasIds)) {
+                if (this.stopped) return;
                 const res = await this.request("GET", `/tasks?projectId=${encodeURIComponent(canvasId)}&status=running&summary=true&limit=500`);
                 held += sumExternalHeld(rowsOf(res?.tasks), ownTasks);
             }
@@ -1298,7 +1306,7 @@ export class DramaPipeline {
         }
         // In-flight reservations limit dispatch, but do not cancel work or stop
         // polling: their release may make more budget available.
-        if (this.budgetState.get(dramaId) === state
+        if (!this.stopped && this.budgetState.get(dramaId) === state
             && budgetReached(budgetTotals(state).spent, this.budgetLimitOf(dramaId)) && !state.exceeded) {
             state.exceeded = true;
             this.store.log(dramaId, "预算对账：实际花费已达上限，暂停派发", "warn");
@@ -1336,7 +1344,7 @@ export class DramaPipeline {
         // 参考图模型按资产类型批量写入各集制作稿（真实落点：canvas-inputs.ts 按 imageModelsByKind 取模型）。
         // 不阻塞 start 返回：后台逐集 CAS 写入，失败只记日志。
         if (opts?.options?.imageModelsByKind && Object.keys(opts.options.imageModelsByKind).length) {
-            void this.applyImageModels(dramaId, opts.options.imageModelsByKind);
+            this.backgroundWork("image model propagation", this.applyImageModels(dramaId, opts.options.imageModelsByKind));
         }
         try {
             await this.plan(dramaId);
@@ -1347,9 +1355,22 @@ export class DramaPipeline {
         return { dramaId, status: row.status, reviewMode: row.review_mode, mediaMode: row.media_mode, queued: this.store.listJobs(dramaId, ["queued"]).length };
     }
 
+    private backgroundWork(label: string | undefined, work: Promise<unknown>): void {
+        // Timer/event callers have no awaiter. Preserve unexpected failures in
+        // diagnostics; stop() also rejects if a background cleanup fails.
+        // An unlabeled execution body is already handled by its owner claim.
+        const pending = work.then(() => undefined, error => {
+            if (!label) return;
+            console.error(`[drama-pipeline] ${label} failed:`, error);
+            if (this.stopped) this.shutdownFailures.push(error);
+        });
+        this.background.add(pending);
+        void pending.then(() => { this.background.delete(pending); });
+    }
+
     startLoop(): void {
-        if (this.timer) return;
-        this.timer = setInterval(() => { void this.tick(); }, TICK_MS);
+        if (this.timer || this.stopped) return;
+        this.timer = setInterval(() => { this.backgroundWork("tick", this.tick()); }, TICK_MS);
         // 巡检自愈：引擎掉线/重启造成的环境性失败会把整条段级链卡在「排队中」，
         // 每 5 分钟扫一次，环境恢复后自动接着跑，不用等人工点重试。
         this.recoverTimer = setInterval(() => {
@@ -1359,12 +1380,27 @@ export class DramaPipeline {
         this.wake();
     }
 
-    stop(): void {
+    /**
+     * Stop new dispatch synchronously. Await the returned drain before closing
+     * stores or their dependent services. A live generation is not canceled:
+     * its exact receipt still gets its normal final writeback.
+     */
+    stop(): Promise<void> {
+        if (this.shutdownDrain) return this.shutdownDrain;
         this.stopped = true;
         if (this.timer) { clearInterval(this.timer); this.timer = null; }
         if (this.wakeTimer) { clearTimeout(this.wakeTimer); this.wakeTimer = null; }
         if (this.recoverTimer) { clearInterval(this.recoverTimer); this.recoverTimer = null; }
         this.leases.clear(); // Active passes release their own token in finally.
+        this.wakePending = false;
+        this.shutdownDrain = this.drainBackground();
+        return this.shutdownDrain;
+    }
+
+    private async drainBackground(): Promise<void> {
+        // A settling scheduler/job may register its own receipt cleanup.
+        while (this.background.size) await Promise.all(this.background);
+        if (this.shutdownFailures.length) throw new AggregateError(this.shutdownFailures, "drama pipeline cleanup failed");
     }
 
     /** Wake clears only the polling throttle, never a database lease. */
@@ -1374,7 +1410,7 @@ export class DramaPipeline {
         else this.leases.clear();
         if (this.ticking) { this.wakePending = true; return; }
         if (this.wakeTimer) clearTimeout(this.wakeTimer);
-        this.wakeTimer = setTimeout(() => { this.wakeTimer = null; void this.tick(); }, 0);
+        this.wakeTimer = setTimeout(() => { this.wakeTimer = null; this.backgroundWork("wake", this.tick()); }, 0);
     }
 
     /**
@@ -1383,6 +1419,7 @@ export class DramaPipeline {
      * 只有仍在本流水线队列里的 task 才唤醒；无关任务不产生多余 tick。
      */
     wakeForTask(taskId: string): boolean {
+        if (this.stopped) return false;
         const job = this.store.jobByTaskId(String(taskId || ""));
         if (!job?.drama_id) return false;
         this.wake(job.drama_id);
@@ -1401,8 +1438,8 @@ export class DramaPipeline {
             for (const pipeline of this.store.running()) {
                 if (this.stopped) break;
                 // 持久化 reviewApproval → 审批闸门的对账（限速；HTTP 未就绪时下一 tick 重试）。
-                void this.reconcileReviewApprovals(pipeline.drama_id);
-                void this.reconcileExternalBudget(pipeline.drama_id);
+                this.backgroundWork("review reconciliation", this.reconcileReviewApprovals(pipeline.drama_id));
+                this.backgroundWork("budget reconciliation", this.reconcileExternalBudget(pipeline.drama_id));
                 const last = this.leases.get(pipeline.drama_id) || 0;
                 // The lease TTL limits expensive planning and receipt scans, not
                 // dispatch of an already admitted durable queue. Free capacity
@@ -1467,7 +1504,7 @@ export class DramaPipeline {
                 this.wakePending = false;
                 if (!this.stopped) {
                     if (this.wakeTimer) clearTimeout(this.wakeTimer);
-                    this.wakeTimer = setTimeout(() => { this.wakeTimer = null; void this.tick(); }, 0);
+                    this.wakeTimer = setTimeout(() => { this.wakeTimer = null; this.backgroundWork("wake", this.tick()); }, 0);
                 }
             }
         }
@@ -1963,9 +2000,15 @@ export class DramaPipeline {
         this.active++;
         const runToken = randomUUID();
         this.runTokens.set(job.id, runToken);
-        void executeClaim(job, {
+        this.backgroundWork("job execution", executeClaim(job, {
             store: this.store,
-            execute: () => this.reservations.run(hold, () => this.execute(job)),
+            execute: () => {
+                const executing = this.reservations.run(hold, () => this.execute(job));
+                // The claim watchdog races the execution. Its return does not
+                // prove the underlying executor has stopped touching the store.
+                this.backgroundWork(undefined, executing);
+                return executing;
+            },
             ownsClaim: () => this.runTokens.get(job.id) === runToken,
             afterCommit: retryAt => {
                 if (retryAt === undefined) this.retryAt.delete(job.id);
@@ -1979,7 +2022,7 @@ export class DramaPipeline {
             // Another tick or stop may already have rebuilt counts; subtracting
             // an obsolete slot would undercount someone else's active claim.
             this.refreshPipelineOccupancy();
-        });
+        }));
     }
 
     private recoveryPorts(): RecoveryPorts {
@@ -2131,9 +2174,9 @@ export class DramaPipeline {
         for (const dramaId of this.store.parkedReceiptDramaIds()) {
             if (this.parkedReceiptScans.has(dramaId)) continue;
             this.parkedReceiptScans.add(dramaId);
-            void recoverTasks(dramaId, this.recoveryPorts(), true)
+            this.backgroundWork("parked receipt reconciliation", recoverTasks(dramaId, this.recoveryPorts(), true)
                 .catch(error => this.store.log(dramaId, `非运行流水线原任务核对失败：${errText(error)}`, "warn"))
-                .finally(() => this.parkedReceiptScans.delete(dramaId));
+                .finally(() => this.parkedReceiptScans.delete(dramaId)));
         }
     }
 
@@ -4180,7 +4223,7 @@ export class DramaPipeline {
             const latest = this.store.job(job.id);
             if (latest && jobAttempts(latest.attempts_json).some(a => a.stoppedTaskId === taskId)
                 && stopVideoReceipt(submitting, this.store.jobPayload(submitting))) {
-                void this.deliverSegmentStop(submitting, this.store.jobPayload(submitting), taskId, submission);
+                this.backgroundWork("segment stop receipt", this.deliverSegmentStop(submitting, this.store.jobPayload(submitting), taskId, submission));
             }
             throw new StaleClaimError();
         }
@@ -4533,7 +4576,7 @@ export class DramaPipeline {
             // the old response into the new attempt (or start another writer).
             if (claim && started.taskId === taskId) {
                 const scoped = { ...claim, task_id: taskId };
-                void this.deliverSegmentStop(scoped, this.store.jobPayload(claim), taskId, undefined, "", taskId);
+                this.backgroundWork("segment stop receipt", this.deliverSegmentStop(scoped, this.store.jobPayload(claim), taskId, undefined, "", taskId));
             }
             throw error;
         }
@@ -4642,6 +4685,10 @@ export class DramaPipeline {
         const observe = job?.kind === "segment_video" || job?.kind === "render";
         const deadline = Date.now() + TASK_TIMEOUT_MS;
         while (Date.now() < deadline) {
+            // Process shutdown is not a cancellation or a failed submission.
+            // A bound video/render job can be observed again after restart
+            // with its exact task ID; don't wait for the engine to finish.
+            if (observe && this.stopped && this.runTokens.has(job!.id)) throw new TaskObservationPending(taskId);
             if (job?.id && job.kind === "segment_video" && this.store.job(job.id)?.status === "canceled") throw new StaleClaimError();
             // 暂停不再中断已派发作业的等待（影策：暂停后任务照常完成并回写）。
             let task: Record<string, any>;
@@ -4690,6 +4737,7 @@ export class DramaPipeline {
      * - reviewApproval 对象缺失 → 不动（API 直接 approve 的老数据没有该字段，缺字段不等于撤销）。
      */
     private async reconcileReviewApprovals(dramaId: string): Promise<void> {
+        if (this.stopped) return;
         const now = Date.now();
         const last = this.reviewReconcileAt.get(dramaId) || 0;
         if (now - last < REVIEW_RECONCILE_COOLDOWN_MS) return;
@@ -4700,10 +4748,12 @@ export class DramaPipeline {
             let synced = 0;
             let revoked = 0;
             for (const ep of episodes) {
+                if (this.stopped) return;
                 const episodeId = String(ep?.id || "");
                 if (!episodeId) continue;
                 try {
                     const prod = await this.getProduction(episodeId);
+                    if (this.stopped) return;
                     const approval = prod?.production?.draft?.director?.workflow?.reviewApproval as
                         | { approvedAt?: string; approved?: boolean; revokedAt?: string } | undefined;
                     if (!approval) continue; // 老数据/API 直接 approve 没有该字段，不能当作撤销
@@ -5103,7 +5153,7 @@ export class DramaPipeline {
         this.retryAt.delete(jobId);
         this.store.log(dramaId, "已停止本段作业", "info", job.episode_id, jobId);
         this.wake(dramaId);
-        if (taskId) void this.deliverSegmentStop(job, data, taskId, video, directProject);
+        if (taskId) this.backgroundWork("segment stop receipt", this.deliverSegmentStop(job, data, taskId, video, directProject));
         return { ok: true, jobId, canceled: true, message: taskId ? "已停止本段调度，后台按原任务核对停止" : "已停止本段作业" };
     }
 
@@ -5774,8 +5824,9 @@ export class DramaPipeline {
             catch (error) {
                 last = error;
                 const message = error instanceof Error ? error.message : String(error);
-                if (!/HTTP 503|fetch failed|socket hang up|BACKEND_RELOADING|aborted|timeout/i.test(message) || index === attempts - 1) break;
+                if (this.stopped || !/HTTP 503|fetch failed|socket hang up|BACKEND_RELOADING|aborted|timeout/i.test(message) || index === attempts - 1) break;
                 await this.sleep(1000 * (index + 1));
+                if (this.stopped) break;
             }
         }
         if (!idempotent && last instanceof Error && /fetch failed|socket hang up|HTTP 503/i.test(last.message)) {

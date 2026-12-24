@@ -49,6 +49,7 @@ interface Fixture {
     state: {
         generationCalls: number; generationPrompts: string[]; ops: Op[];
         episodeReads: number; revision: number; expectedRevisions: number[];
+        beforeReply?: (url: string) => Promise<void>;
     };
     close: () => Promise<void>;
 }
@@ -104,8 +105,9 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c) => chunks.push(Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
             const url = String(req.url || "").split("?")[0];
+            if (state.beforeReply) await state.beforeReply(url);
             const body = Buffer.concat(chunks).toString("utf8");
             res.setHeader("Content-Type", "application/json");
             const send = (data: unknown, status = 200) => { res.statusCode = status; res.end(JSON.stringify(data)); };
@@ -160,7 +162,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     return {
         p, state,
         close: async () => {
-            p.stop();
+            await p.stop();
             store.close();
             await new Promise<void>((resolve) => server.close(() => resolve()));
             fs.rmSync(dir, { recursive: true, force: true });
@@ -360,4 +362,77 @@ test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不
         assert.equal(byId("j-video").attempt, 5, "视频作业 attempt 不被重置");
         assert.equal(byId("j-render").status, "failed", "渲染作业同样不被唤醒");
     } finally { await f.close(); }
+});
+
+
+test("stop waits until real in-flight scheduler reads and their SQLite cleanup finish", async () => {
+    const f = await fixture();
+    let enterBudget!: () => void, releaseBudget!: () => void;
+    const budgetEntered = new Promise<void>(resolve => { enterBudget = resolve; });
+    const budgetBlocked = new Promise<void>(resolve => { releaseBudget = resolve; });
+    let enterListing!: () => void, releaseListing!: () => void;
+    const listingEntered = new Promise<void>(resolve => { enterListing = resolve; });
+    const listingBlocked = new Promise<void>(resolve => { releaseListing = resolve; });
+    f.state.beforeReply = async url => {
+        if (url === "/generation-logs") { enterBudget(); await budgetBlocked; }
+        if (url === `/drama/projects/${DRAMA}/episodes`) { enterListing(); await listingBlocked; }
+    };
+    f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+    f.p.wake(DRAMA);
+    try {
+        await Promise.all([budgetEntered, listingEntered]);
+        let closed = false;
+        const stopping = Promise.resolve(f.p.stop()).then(() => { closed = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "stop must not signal safe DB closure while the scheduler owns a lease or an HTTP read");
+        releaseListing();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "independent budget reconciliation also owns the database until its cleanup");
+        releaseBudget();
+        await stopping;
+        assert.equal(f.p.store.get(DRAMA)?.lease_token, null, "the active scheduler releases its precise lease before close");
+        assert.equal(f.state.generationCalls, 0, "shutdown does not start new generation work");
+    } finally {
+        releaseListing();
+        releaseBudget();
+        await f.close();
+    }
+});
+
+test("shutdown returns a bound video to exact receipt observation without waiting for remote generation", async () => {
+    const f = await fixture();
+    try {
+        f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+        f.p.store.enqueue({ id: "job-video", dramaId: DRAMA, episodeId: EP, kind: "segment_video", stage: "segment_video", dedupeKey: "shutdown-video" });
+        const job = f.p.store.claimById("job-video")!;
+        const p = f.p as any;
+        let entered!: () => void;
+        const polling = new Promise<void>(resolve => { entered = resolve; });
+        let unblock!: () => void;
+        const blocked = new Promise<void>(resolve => { unblock = resolve; });
+        p.request = async (method: string, url: string) => {
+            assert.equal(method, "GET");
+            assert.equal(url, "/tasks/original-remote");
+            entered();
+            await blocked;
+            return { task: { id: "original-remote", status: "running" } };
+        };
+        p.execute = async () => {
+            f.p.store.markRunning(job.id, "original-remote");
+            return p.waitTask("original-remote", false, DRAMA, f.p.store.job(job.id));
+        };
+        // No generation is submitted: this is the original bound remote receipt.
+        p.launchJob(f.p.store.get(DRAMA), job);
+        await polling;
+        const stopped = f.p.stop();
+        unblock();
+        await stopped;
+        assert.equal(f.p.store.job(job.id)?.status, "running");
+        assert.equal(f.p.store.job(job.id)?.task_id, "original-remote");
+        assert.equal(f.p.store.jobPayload(f.p.store.job(job.id)!).awaitingObservationForTaskId, "original-remote");
+        assert.equal(f.p.wakeForTask("original-remote"), false, "stopped pipeline does not read or wake the store");
+        assert.equal(f.state.generationCalls, 0);
+    } finally {
+        await f.close();
+    }
 });
