@@ -5772,7 +5772,15 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         });
         return { ...counts, blockers };
     }, [segments, slots]);
-    const composeReady = segments.length > 0 && readiness.ready === segments.length;
+    // 合成门槛（用户裁定 2026-12-24）：每段都有选定的成片视频即允许合成；
+    // 未核实/已过期只是输入漂移提示，列在下方供参考，不再禁掉按钮。
+    // 「有视频」= 该段有选定 clip 且归档不缺失。
+    const hasVideoEverywhere = segments.length > 0 && segments.every((_, i) => {
+        const clip = slots[i];
+        return Boolean(clip) && clip?.outputState !== "archive_missing";
+    });
+    const allCurrent = readiness.ready === segments.length;
+    const composeReady = hasVideoEverywhere;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
     const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);
     const playerKey = previewFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview) : "";
@@ -6166,9 +6174,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground" data-studio-final-status>
                             {finalResource?.storageKey
                                 ? [t(finalStale ? "studioLayout.finalPreviousAvailable" : "studioLayout.finalComposed"), finalResource.at && new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false })].filter(Boolean).join(" · ")
-                                : composeReady
+                                : composeReady && allCurrent
                                     ? t("studioLayout.finalReadyToCompose")
-                                    : t("studioLayout.finalWaitingToCompose")}
+                                    : composeReady
+                                        ? t("studioLayout.finalMixedToCompose", { count: readiness.blockers.length })
+                                        : t("studioLayout.finalWaitingToCompose")}
                         </div>
                         {finalStale ? (
                             <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300" role="status" data-studio-final-stale>
@@ -6197,7 +6207,6 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {t("studioLayout.finalPreviewSegment", { segment: nextPlayableClip + 1 })} <ChevronRight className="size-3" aria-hidden />
                             </button>
                         )}
-                        <div className="mt-1 text-muted-foreground">对白与音效来自视频模型</div>
                     </div>
                     <StudioCutpointReview projectId={ep.canvasId} source={source} slots={slots} shots={cutpointShots} revision={production?.revision}
                         boundaries={(production?.draft?.director as Record<string, unknown> | undefined)?.boundaries}
@@ -6205,9 +6214,9 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         reviews={cutpointReviews} onSaveReview={saveCutpointReview} />
                     {/* 操作按钮 2×2 紧凑排布：给下方全宽分镜表让出可视高度。 */}
                     <div className="grid grid-cols-2 gap-2">
-                        {/* 影策 final-view.tsx:97-106：disabled=每段 ready、loading=合成中、title 说明原因。 */}
+                        {/* 影策 final-view.tsx:97-106：disabled=仅缺视频的段（未核实/已过期不再禁用）、loading=合成中、title 说明原因。 */}
                         <button type="button" onClick={() => onCompose(clips)} disabled={!composeReady || rendering}
-                            title={composeReady ? (rendering ? "正在合成成片" : "按各段视频实测时长重新拼接成片") : "所有剧情段视频就绪后才能合成"}
+                            title={composeReady ? (rendering ? "正在合成成片" : allCurrent ? "按各段视频实测时长重新拼接成片" : `按各段当前选定视频拼接；${readiness.blockers.length} 段与当前输入不完全一致（见下方）`) : "每个剧情段都有成片后就能合成"}
                             data-studio-compose
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] transition hover:bg-muted disabled:opacity-50">
                             {rendering ? <LoaderCircle className="size-3.5 animate-spin" /> : <Film className="size-3.5" />} {rendering ? "合成中…" : "合成成品"}
