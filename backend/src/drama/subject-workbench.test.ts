@@ -1056,13 +1056,16 @@ test("HTTP MCP draft readiness offers exact identity repairs and applies two sel
     const targets = readiness.targets.filter(target => target.kind === "segment");
     const suggestions = [...firstPage.targets, ...secondPage.targets]
         .flatMap((target: typeof targets[number]) => target.identityPictureSuggestions ?? []);
-    const generationPreview = (await call("production_preflight", {
-        action: "generate", request: { runId: "refuses-missing-identity", idempotencyKey: "refuses-missing-identity", expectedRevision: initial.revision,
-            inputBasis: "canvas", targets: ["segment:C1"] },
-    })).preflight;
+    const blockedRequest = { runId: "refuses-missing-identity", idempotencyKey: "refuses-missing-identity", expectedRevision: initial.revision,
+        inputBasis: "canvas", targets: ["segment:C1"] };
+    const generationPreview = (await call("production_preflight", { action: "generate", request: blockedRequest })).preflight;
     assert.equal(generationPreview.generationReady, false);
+    assert.equal(generationPreview.batch.status, "blocked");
     assert.ok(generationPreview.nextActions.some((action: any) => action.tool === "production_get_readiness"
         && action.input.view === "identity_suggestions" && action.input.targetIds.join(",") === "segment:C1"));
+    assert.throws(() => service.startBatch("ep", { ...blockedRequest, expectedPlanHash: generationPreview.planHash }),
+        error => (error as any).diagnostics?.some((item: any) => item.code === "PRODUCTION_MEDIA_DEPENDENCY" && item.targetId === "segment:C1"));
+    assert.equal(service.listBatches("ep").length, 0);
     assert.deepEqual(suggestions.map(item => [item.segmentId, item.shotId, item.subjectId, item.pictureBindingId, item.expectedPictureBindingIds]),
         [["C1", "S1", "P", "P_ID", ["P_OUTFIT"]], ["C2", "S2", "P", "P_ID", ["P_OUTFIT"]]]);
     assert.equal(targets.find(target => target.targetId === "C1")?.status, "blocked");

@@ -2216,7 +2216,9 @@ export class EpisodeProductionService {
                     const snapshot = checked.executionSnapshot;
                     const readyTargets = snapshot.targets.map(target => target.id);
                     const batch = summarizeBatchPreflight(readyTargets.length, new Set(snapshot.blockedTargets.map(item => item.targetId)).size);
-                    return { ...result, batch, valid: batch.status === "ready", generationReady: batch.status === "ready", engine: null, readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision };
+                    const diagnostics: ProductionDiagnostic[] = "executionDiagnostics" in checked ? checked.executionDiagnostics || [] : [];
+                    return { ...result, batch, valid: batch.status === "ready", generationReady: batch.status === "ready", engine: null, readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision,
+                        diagnostics, nextActions: diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []) };
                 }
                 candidate = current.published!;
             }
@@ -3212,20 +3214,52 @@ export class EpisodeProductionService {
         const executionSnapshot = this.canvasExecution(id, input.targets, input.expectedCanvasRevision);
         const draftReadiness = this.formalWorkflowReadiness(id, "draft");
         const readinessById = new Map(draftReadiness.targets.map(target => [target.id, target]));
+        const capturedById = new Map(executionSnapshot.targets.map(target => [target.id, target]));
         const missingMedia: ProductionDiagnostic[] = input.targets.flatMap(targetId => {
             const target = readinessById.get(targetId);
-            return productionMediaDependencyBlockers(target).map(message => ({
+            const identityChecks = target?.diagnostics?.filter(check => !check.passed && check.gate === "subject_identity") || [];
+            const messages = new Set([...productionMediaDependencyBlockers(target), ...identityChecks.map(check => check.detail)]);
+            return [...messages].filter(message => {
+                // A missing asset is not permanently blocked if the same frozen
+                // plan can generate it and supplies the exact dependency receipt.
+                const assetId = /^依赖资产 (.+) 的媒体未就绪$/.exec(message)?.[1];
+                if (!assetId) return true;
+                const dependency = "asset:" + assetId;
+                return !capturedById.has(dependency) || !capturedById.get(targetId)?.dependencies.some(row => row.targetId === dependency);
+            }).map(message => ({
                 code: "PRODUCTION_MEDIA_DEPENDENCY", path: "targets", targetId, message, severity: "error" as const, blockingActions: ["generate"],
-                ...(target?.identityPictureSuggestions?.length && target.diagnostics?.some(check => check.gate === "subject_identity" && check.detail === message)
+                ...(target?.identityPictureSuggestions?.length && identityChecks.some(check => check.detail === message)
                     ? { nextAction: { action: "correct_source" as const, message: "读取当前受阻 Clip 的身份图建议，核对后批量补绑。",
                         tool: "production_get_readiness", input: { kind: this.ownerKind, id, view: "identity_suggestions", targetIds: [targetId] } } } : {}),
             }));
         });
+        // Make the readiness diagnostics authoritative for the same frozen
+        // execution plan that both preview and submission use.
+        const blocked = new Set(missingMedia.map(item => item.targetId));
+        const extra = missingMedia.map(({ targetId, code, message }) => ({ targetId: targetId!, code, message }));
+        let propagated = true;
+        while (propagated) {
+            propagated = false;
+            for (const target of executionSnapshot.targets) {
+                if (!blocked.has(target.id) && target.dependencies.some(dep => blocked.has(dep.targetId))) {
+                    blocked.add(target.id); propagated = true;
+                    extra.push({ targetId: target.id, code: "DEPENDENCY_BLOCKED", message: "本批次前置目标不可执行" });
+                }
+            }
+        }
+        if (extra.length) {
+            executionSnapshot.targets = executionSnapshot.targets.filter(target => !blocked.has(target.id));
+            executionSnapshot.blockedTargets.push(...extra);
+            executionSnapshot.planHash = inputHash({ canvasRevision: executionSnapshot.canvasRevision, defaults: executionSnapshot.defaults, targets: executionSnapshot.targets, blockedTargets: executionSnapshot.blockedTargets });
+        }
+        const executionDiagnostics: ProductionDiagnostic[] = [...missingMedia,
+            ...executionSnapshot.blockedTargets.filter(item => !missingMedia.some(diagnostic => diagnostic.targetId === item.targetId && diagnostic.code === item.code && diagnostic.message === item.message))
+                .map(item => ({ ...item, path: "targets", severity: "error" as const, blockingActions: ["generate" as const] }))];
         if (input.expectedPlanHash && input.expectedPlanHash !== executionSnapshot.planHash) throw new Error("生成预检已过期，请刷新当前输入");
         for (const batch of this.listBatches(id)) if (["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.some(target => input.targets.includes(target))) {
             throw new ProductionValidationError([{ code: "TARGET_OCCUPIED", path: "targets", message: `目标已由运行 ${batch.runId} 占用`, severity: "error", blockingRun: { runId: batch.runId, status: batch.status, taskIds: batch.submitted.map(item => item.taskId) } }]);
         }
-        if (!preview && !executionSnapshot.targets.length) throw new ProductionValidationError(executionSnapshot.blockedTargets.map(item => ({ ...item, path: "targets", severity: "error" as const })));
+        if (!preview && !executionSnapshot.targets.length) throw new ProductionValidationError(executionDiagnostics);
         const selectedTargets = executionSnapshot.targets.map(target => target.id);
         const plan: ProductionImpact = { changedSceneIds: [], affectedShotIds: [], imageShotIds: [], clipGroupIds: [], missingAssetNodeIds: [], assetIds: [] };
         for (const target of selectedTargets) {
@@ -3243,7 +3277,7 @@ export class EpisodeProductionService {
             nextDraft.director!.workflow.currentWork = { ...(sameWork || {}), workId: input.workId, module: targetKind === "segment" ? "model" : "assets", action: "produce", targetKind, targetId,
                 runId: input.runId, inputRevision: current.revision + 1, sourceHash: director.sourceHash };
         }
-        return { selectedTargets, plan, workflow: director.workflow, runSettings: {...current.draft.settings}, nextDraft, director, executionSnapshot };
+        return { selectedTargets, plan, workflow: director.workflow, runSettings: {...current.draft.settings}, nextDraft, director, executionSnapshot, executionDiagnostics };
     }
 
     private batchCandidate(episodeId: string, current: ProductionRecord, input: DirectorRunStart, preview = false) {

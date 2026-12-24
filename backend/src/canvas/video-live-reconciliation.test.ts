@@ -66,7 +66,8 @@ for (const mode of ["late-success", "not-submitted", "unverifiable", "running", 
             const events = stores.tasks.events(child().id);
             assert.equal(events.some(e => e.type === "submission_not_submitted" || e.type === "engine_terminal_observed"), false);
             assert.ok(events.some(e => e.type === "submission_review_archived" && e.payload.engineTaskId === "original" && e.payload.code === "tela_observation_archived"));
-            assert.equal(calls.filter(c => c.startsWith("POST ")).length, 1);
+            assert.deepEqual(calls.filter(c => c.startsWith("POST ")), ["POST /api/local-engines/calls/batch-hold", "POST /v1/videos/pinned"]);
+            assert.equal(jobs, 1);
             return;
         }
         await until(() => parent().result?.phase === "awaiting_submission_reconciliation");

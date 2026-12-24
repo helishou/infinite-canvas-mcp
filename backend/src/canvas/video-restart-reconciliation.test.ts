@@ -209,7 +209,7 @@ if (process.env.TEST_H3_RESTART_ROLE) {
             const final = await childOutput(launch("restart"));
             assert.equal(final.originals, 1);
             assert.deepEqual(calls.filter(call => call.startsWith("POST ")), [
-                "POST /v1/videos/pinned", ...(variant === "cancelled" ? ["POST /v1/tasks/original-video/cancel"] : []),
+                "POST /api/local-engines/calls/batch-hold", "POST /v1/videos/pinned", ...(variant === "cancelled" ? ["POST /v1/tasks/original-video/cancel"] : []),
             ]);
             const recoveryCalls = calls.slice(beforeRestart);
             if (variant === "cancelled" || variant === "missing") {
