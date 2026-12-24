@@ -9,6 +9,7 @@ import type { BackendEventBus, CanvasEventSource } from "../events.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
 import type { CanvasRealtimeHub } from "../canvas/realtime-hub.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { confirmSelectedH3Output, SelectedOutputConfirmError } from "../canvas/h3-output-confirm.js";
 import { diagnoseH3Clips } from "../canvas/h3-diagnose.js";
 import { syncCharacterAssetsForProject } from "../canvas/character-asset-on-open.js";
 import { MAX_TOOL_OUTPUT_BYTES } from "../mcp-payload-limit.js";
@@ -25,6 +26,17 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
 }) {
   // ── Canvas projects ──────────────────────────────────────────────────
   registerVideoShotDetectionRoute(app, stores);
+  app.post("/canvas/projects/:id/selected-output/confirm", (req, res) => {
+    try {
+      res.json(confirmSelectedH3Output(db, stores, req.params.id, req.body));
+    } catch (error) {
+      if (error instanceof SelectedOutputConfirmError) {
+        return void res.status(error.status).json({ ok: false, code: error.code, error: error.message, ...error.details });
+      }
+      logger.warn("确认已选视频失败", { projectId: req.params.id, error: error instanceof Error ? error.message : String(error) });
+      res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
   app.get("/canvas/projects", (req, res) => {
     // v7: 画布表无 folder_id 列，过滤改用 ?episodeId=xxx；不传 = 返回全部。
     // 旧的 ?folderId=xxx 参数已废弃，前端通过 /drama 页面用 episodeId 过滤即可。

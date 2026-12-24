@@ -26,6 +26,14 @@ export type H3SelectedOutputReviewReason = "missing_timing" | "schedule_issue" |
 export type H3SelectedOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only";
 type BlockedClip = { nodeId: string; segmentId: string; clipNumber: number; reason: string };
 
+/** 用户确认证据：只对该存储键与当时现行输入指纹同时成立时有效（输入变了自然失效）。 */
+function selectedOutputConfirmation(segment: Record<string, unknown>) {
+    const value = recordOf(segment.outputConfirmation);
+    const storageKey = typeof value.storageKey === "string" ? value.storageKey : "";
+    const fingerprint = typeof value.fingerprint === "string" ? value.fingerprint : "";
+    return storageKey && fingerprint ? { storageKey, fingerprint } : null;
+}
+
 /**
  * 「这一段可以跳过吗」的唯一判定：有归档成片，且输入没有过期。
  *
@@ -480,7 +488,7 @@ export class H3RunPlanner {
                     states.push({ nodeId: id, segmentId, state: "history_only" });
                 } else {
                     const target = storyboardTargetKey(id, segmentId);
-                    const reviewReason: H3SelectedOutputReviewReason | undefined =
+                    let reviewReason: H3SelectedOutputReviewReason | undefined =
                         timingMissing.has(target) ? "missing_timing"
                         : scheduleIssues.has(target) ? "schedule_issue"
                         : !segment.prompt?.trim() ? "missing_prompt"
@@ -488,11 +496,41 @@ export class H3RunPlanner {
                         : !segment.cacheFingerprint ? "missing_fingerprint"
                         : !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, restoredTake ? { ...segment, firstPassReady: false } : segment, true) ? "input_comparison_unavailable"
                         : undefined;
+                    // 用户看完视频手动确认后，只要仍是同一存储键且现行输入指纹一致，就按当前成片计入。
+                    // 之后改提示词/参考/参数会改变指纹，确认自然失效，不会放行过期输入。
+                    if (reviewReason) {
+                        const confirmation = selectedOutputConfirmation(segment as Record<string, unknown>);
+                        if (confirmation && confirmation.storageKey === String(segment.resultStorageKey || "")) {
+                            try {
+                                const current = snapshot.cacheState(input, { nodeId: id, segmentId, segmentIndex } as H3Plan, {}, new Map());
+                                if (current.fingerprint === confirmation.fingerprint) reviewReason = undefined;
+                            } catch { /* keep unverified */ }
+                        }
+                    }
                     states.push(reviewReason ? { nodeId: id, segmentId, state: "unverified", reviewReason } : { nodeId: id, segmentId, state: "current" });
                 }
             });
         }
         return states;
+    }
+
+    /** 可被用户播放确认的已选视频：返回绑定确认所需存储键与现行输入指纹。 */
+    confirmableOutput(project: CanvasProject, nodeId: string, segmentId: string): { storageKey: string; fingerprint: string } | null {
+        const { project: derived } = this.projectWithDerivedStoryboard(project.id, project);
+        if (!derived) return null;
+        const node = ((derived.nodes ?? []) as Array<Record<string, unknown>>).find(item => String(recordOf(item).id || "") === nodeId);
+        const metadata = recordOf(node?.metadata);
+        if (!node || !String(recordOf(node).type || "").includes("minimax") || metadata.productionArchiveLabel || !Array.isArray(metadata.segments)) return null;
+        const segments = metadata.segments as H3Segment[];
+        const segmentIndex = segments.findIndex(item => String(item.id || "") === segmentId);
+        const segment = segments[segmentIndex];
+        const storageKey = typeof segment?.resultStorageKey === "string" ? segment.resultStorageKey : "";
+        if (!segment || !storageKey) return null;
+        try {
+            const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
+            const current = snapshot.cacheState({ projectId: project.id, requireMatchingOutput: true }, { nodeId, segmentId, segmentIndex } as H3Plan, {}, new Map());
+            return { storageKey, fingerprint: current.fingerprint };
+        } catch { return null; }
     }
 
     /** The same explicit selection drives preview, execution, and the active-task guard. */

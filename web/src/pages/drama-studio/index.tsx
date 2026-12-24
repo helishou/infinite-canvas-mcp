@@ -2311,26 +2311,29 @@ function DramaStudioInner() {
     // 底部队列失败项：覆盖 inbox 全部真实失败 kind（cast_failed 参考图 / segment_failed 段视频 /
     // episode_error 分集错误 / job_failed 任务失败），排除 stage_gap（规划缺口非生成失败）。
     // 之前只取 episode_error|job_failed，漏掉 cast_failed（如缺主图1参考图）→ 队列显示「无失败任务」但「待重试6」。
-    // 底部「待重试」与失败页签单一真值：只认 drama_pipeline_jobs 失败作业（jobCounts.failed 同源）。
+    // 底部「待重试」与失败页签单一真值：作业失败取 pipeline，单独提交的段失败取当前段卡状态。
     // generation_logs 派生的历史失败（无段归属的预设下线日志等）只留待处理页卡片，不进队列失败页签、
     // 不进待重试计数——否则失败页签数能大于 jobCounts.failed（2026-12-12 实证：待重试5 vs 作业 failed=1）。
-    // 段级失败同样走 segmentJobs 真作业行（后端 inbox segment_failed 同口径去重后由 pipeline jobFailed 合并）。
+    // 单独提交失败没有流水线作业行；保留 state 派生的 logOnly 段失败，流水线段行按段和操作去重。
     const errorInbox = useMemo(() => inbox.filter((item) => {
-        if (item.kind === "stage_gap" || item.kind === "segment_failed") return false;
+        if (item.kind === "stage_gap") return false;
+        if (item.kind === "segment_failed") return Boolean(item.logOnly && item.segmentId);
         if (item.kind === "job_failed") return true;
         return Boolean((item as { jobId?: string }).jobId);
     }), [inbox]);
-    // 待重试 = 失败页签行数（同口径去重）：集级作业失败（errorInbox）+ 段级真作业失败（segmentJobs，
-    // 同段双行只计视频行一条）。段级失败不在 errorInbox（后端 jobs 已剔除 segment_*），单独按段去重补计，
-    // 否则段视频失败行在页签里、待重试却不计（2026-12-12 实证）。
+    // 待重试 = 失败页签行数（集级作业 + 当前段失败），同一段的同类操作只计一次。
     const retryCount = useMemo(() => {
         const segRows = ((pipeline as unknown as { segmentJobs?: Array<Record<string, unknown>> })?.segmentJobs || []);
         const best = new Map<string, Record<string, unknown>>();
+        const segmentKey = (episodeId: unknown, segmentId: unknown, stage: unknown) =>
+            JSON.stringify([String(episodeId || ""), String(segmentId || ""), String(stage || "").toLowerCase().includes("prompt") ? "prompt" : "video"]);
+        const currentSegmentKeys = new Set(errorInbox.filter(item => item.kind === "segment_failed")
+            .map(item => segmentKey(item.episodeId, item.segmentId, item.segmentStep)));
         for (const row of segRows) {
             if (String(row.status || "").toLowerCase() !== "failed") continue;
-            const dk = `${String(row.episodeId || "")}::${String(row.segmentId || row.id || "")}`;
-            const prev = best.get(dk);
-            if (!prev || (String(row.kind || row.stage || "") === "video" && String(prev.kind || prev.stage || "") !== "video")) best.set(dk, row);
+            const dk = segmentKey(row.episodeId, row.segmentId || row.id, row.stage || row.kind);
+            if (currentSegmentKeys.has(dk)) continue;
+            best.set(dk, row);
         }
         return errorInbox.length + best.size;
     }, [errorInbox, pipeline]);
@@ -2366,9 +2369,14 @@ function DramaStudioInner() {
                     id: it.id, title: it.title, error: it.detail || "", prompt: undefined,
                     status: "failed", episodeId: it.episodeId,
                     kind: it.kind === "cast_failed" ? "参考图失败"
-                        : it.kind === "segment_failed" ? "段视频失败"
+                        : it.kind === "segment_failed" ? (it.segmentStep === "prompt" ? "段提示词失败" : "段视频失败")
                             : it.kind === "job_failed" ? "任务失败"
                                 : it.kind === "stage_gap" ? "阶段缺口" : "分集错误",
+                    ...(it.kind === "segment_failed" ? {
+                        stage: it.segmentStep === "prompt" ? "prompts" : "video",
+                        segmentId: it.segmentId,
+                        runtimeTaskId: it.runtimeTaskId,
+                    } : {}),
                     ...(job ? {
                         stage: String(job.stage || "") || undefined,
                         attempt: Number(job.attempt) || 0,
@@ -2428,7 +2436,12 @@ function DramaStudioInner() {
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
             // 日志字段只供展示；停止操作只认当前作业的 jobId 与 stopVersion。
-            ...segmentRows.map((j) => {
+            ...segmentRows.filter((j) => {
+                    if (String(j.status || "").toLowerCase() !== "failed") return true;
+                    const step = String(j.stage || "").toLowerCase().includes("prompt") ? "prompt" : "video";
+                    return !errorInbox.some(item => item.kind === "segment_failed" && item.episodeId === String(j.episodeId || "")
+                        && item.segmentId === String(j.segmentId || "") && (item.segmentStep || "video") === step);
+                }).map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),

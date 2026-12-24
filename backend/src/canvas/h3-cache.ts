@@ -61,7 +61,7 @@ export function h3ClipCacheFingerprintV1(input: {
     const dependency = h3ClipDependsOnPrevious(segment, params) ? String(previousFingerprint || "missing") : "independent";
     const segmentInputs = Object.fromEntries(Object.entries(segment).filter(([key]) => ![
         "result", "resultStorageKey", "results", "status", "progress", "runtimeTaskId", "errorDetails",
-        "cacheFingerprint", "firstPassFingerprint", "firstPassReady", "firstPassResult", "firstPassStorageKey", "autoAcceptConfirmation",
+        "cacheFingerprint", "firstPassFingerprint", "firstPassReady", "firstPassResult", "firstPassStorageKey", "autoAcceptConfirmation", "outputConfirmation",
     ].includes(key)));
     const fingerprintParams = Object.fromEntries(Object.entries(params).filter(([key]) => !["confirmSecondPass", "postGenerationOnly", "previousVideoAsReference", "autoAcceptConfirmation"].includes(key)));
     return stableH3Fingerprint({ version: 1, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency });

@@ -16,7 +16,7 @@ import {
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -657,7 +657,7 @@ export function segmentCardState(input: {
             input_comparison_unavailable: "有生成记录，但无法确认其中的提示词、参考图和生成设置与当前一致。",
             evidence_out_of_sync: "当前画布与读到的核验版本不一致。刷新制作台可重新读取同一版本。",
         };
-        return { tone: "review", label: "已选视频未核实", detail: (reason ? detailByReason[reason] : "暂未读到可用于核对的视频生成记录。") + " 视频仍可预览，暂不计入当前成片；无需仅因此重生成。" };
+        return { tone: "review", label: "已选视频未核实", detail: (reason ? detailByReason[reason] : "暂未读到可用于核对的视频生成记录。") + " 视频仍可预览，暂不计入当前成片；从头播放到结尾即确认使用此视频；无需仅因此重生成。" };
     }
     if (input.outputState === "history_only") return { tone: "idle", label: "仅有历史视频" };
     if (input.outputState === "archive_missing") return { tone: "blocked", label: "已选视频归档缺失" };
@@ -2602,6 +2602,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     const { message, modal } = App.useApp();
     // 同文案 toast 去重：停止链等幂等提示 3s 内只弹一条（防双击/重渲染重复叠弹）。
     const toastSeenRef = useRef<Map<string, number>>(new Map());
+    // 播放结束即确认：同一选中视频只发一次确认请求，防止 ended 重入。
+    const confirmingOutputRef = useRef<Set<string>>(new Set());
     const toastOnce = (key: string, kind: "warning" | "error" | "success" | "info", text: string) => {
         const now = Date.now();
         const seen = toastSeenRef.current.get(key) || 0;
@@ -2771,6 +2773,30 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
         }
     };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
+    /** 未核实视频播放到结尾即视为用户确认；服务端把当前输入指纹一起记下，之后改输入会自动失效。 */
+    const confirmPlayedOutput = async (card: { state: { label: string } }) => {
+        if (card.state.label !== "已选视频未核实") return;
+        const target = panelSnapshot.target;
+        const storageKey = str(target?.seg?.resultStorageKey);
+        if (!ep.canvasId || !target || !storageKey) return;
+        const key = `${target.nodeId}:${target.canvasSegmentId}:${storageKey}`;
+        if (confirmingOutputRef.current.has(key)) return;
+        confirmingOutputRef.current.add(key);
+        try {
+            const receipt = await confirmBackendH3Output(ep.canvasId, {
+                nodeId: target.nodeId, segmentId: target.canvasSegmentId, storageKey, expectedRevision: target.revision,
+            });
+            if (receipt.confirmed) message.success("视频已播放完，确认计入当前成片");
+            else if (receipt.alreadyCounted) message.info("该视频已核实并计入当前成片");
+            void panelCanvas.refetch();
+            refreshPanelSnapshot();
+            onChanged?.();
+        } catch (error) {
+            message.error(`确认视频失败：${(error as Error).message}`);
+        } finally {
+            confirmingOutputRef.current.delete(key);
+        }
+    };
     const [savingTailBoundary, setSavingTailBoundary] = useState(false);
     const tailBoundaryPending = useRef(false);
     const saveTailBoundary = async (boundary: NonNullable<(typeof cards)[number]["tailBoundary"]>, enabled: boolean) => {
@@ -5289,7 +5315,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                         <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[11px]", segmentPillToneClass(c.state.tone))}>{c.state.label}</span>
                                     </div>
                                     {c.videoUrl ? (
-                                        <video key={c.videoUrl} src={c.videoUrl} controls playsInline preload="metadata" className="aspect-video w-full rounded-md border border-border bg-black" data-studio-seg-player />
+                                        <video key={c.videoUrl} src={c.videoUrl} controls playsInline preload="metadata" onEnded={() => void confirmPlayedOutput(c)} className="aspect-video w-full rounded-md border border-border bg-black" data-studio-seg-player />
                                     ) : (
                                         <div className="flex aspect-video w-full flex-col items-center justify-center gap-1 rounded-md border border-border bg-muted/30 text-muted-foreground">
                                             <Film className="size-6" aria-hidden />
@@ -5303,7 +5329,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                 {c.state.tone === "review" && c.state.detail ? (
                                     <div className="flex gap-2 rounded-md border border-violet-500/25 bg-violet-500/[0.08] p-2 text-[11px] leading-relaxed text-violet-800 dark:text-violet-200" data-studio-seg-review>
                                         <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-                                        <p>{c.state.detail}</p>
+                                        <p className="min-w-0 flex-1">{c.state.detail}</p>
+                                        <button type="button" onClick={() => void confirmPlayedOutput(c)} className="h-6 shrink-0 self-start rounded border border-violet-500/40 px-2 text-[10px] font-medium text-violet-800 transition hover:bg-violet-500/15 dark:text-violet-200" data-studio-seg-confirm-output>确认使用此视频</button>
                                     </div>
                                 ) : null}
                                 {c.state.tone === "failed" && c.state.detail && !reprocessPreview?.reprocessable ? (

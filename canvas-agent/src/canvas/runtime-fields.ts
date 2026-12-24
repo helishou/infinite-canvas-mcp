@@ -16,7 +16,7 @@ export const H3_RUNTIME_NODE_FIELDS = [
 ] as const;
 export const H3_RUNTIME_SEGMENT_FIELDS = [
     "status", "progress", "runtimeTaskId", "parentTaskId", "recoverableVideoTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
-    "historySelectionId", "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin", "tailFrameAnchor", "referencePromptBaseline",
+    "historySelectionId", "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin", "tailFrameAnchor", "referencePromptBaseline", "outputConfirmation",
 ] as const;
 export const H3_LOCAL_VIEW_FIELDS = [
     "playhead", "selectedSegmentId", "h3PlaybackAll", "h3PlayRequest", "h3Scrubbing", "h3FocusRequest", "h3FocusHandled",

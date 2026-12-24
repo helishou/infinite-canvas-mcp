@@ -1505,6 +1505,13 @@ export function resolveBackendH3Confirmation(id: string, input: { action: "confi
     return request<{ ok: boolean; task: BackendRuntimeTask }>("POST", h3ConfirmationPath(id), input);
 }
 
+/** 用户播放完已选视频后确认计入当前成片（服务端绑定当前输入指纹，输入变化会自动失效）。 */
+export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number }) {
+    return request<{ ok: boolean; confirmed: boolean; alreadyCounted?: boolean; state: string; revision: number }>(
+        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/selected-output/confirm`, input,
+    );
+}
+
 export function fetchBackendTasks(options: { projectId?: string; nodeIds?: string[]; segmentIds?: string[]; scope?: "all" | "canvas" | "image" | "video"; status?: string; kind?: string; model?: string; taskId?: string; limit?: number; offset?: number; summary?: boolean } = {}, signal?: AbortSignal) {
     const params = new URLSearchParams();
     if (options.projectId) params.set("projectId", options.projectId);
