@@ -2888,7 +2888,7 @@ function DramaStudioInner() {
     // read the same backend snapshot both collapsed and expanded.
     const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
     const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
-    const queueLabel = shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue");
+    const queueLabel = t("studioLayout.dramaQueue");
     const queueActive = retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued));
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
@@ -2953,6 +2953,7 @@ function DramaStudioInner() {
                         </button>
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
+                            studioAnchor
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
@@ -3289,9 +3290,6 @@ function DramaStudioInner() {
                     </div>
                 </aside> : null}
 
-                {/* 右栏：详情 + 底部队列栏。侧栏独立撑满高度，队列展开只压右栏，
-                    不再把分集列表和添加按钮顶上跳。 */}
-                <div className="flex min-h-0 flex-1 flex-col">
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
@@ -3761,6 +3759,7 @@ function DramaStudioInner() {
                         /></Suspense>
                     )}
                 </section>
+            </div>
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
@@ -3900,8 +3899,6 @@ function DramaStudioInner() {
                         })()}
                     </div>}
                 </div>
-                </div>
-            </div>
                 </div>
             </div>
 

@@ -98,7 +98,7 @@ try {
         console.log("GEOMETRY", JSON.stringify({width,height,firstCardY:firstRect.y,footerTop:footRect.y,visibleBoardHeight:footRect.y-firstRect.y}));
         if(wide){
             assert.ok(footRect.height<=40,"desktop footer remains a single compact line");
-            assert.ok((await totals.boundingBox()).x>width*.18,"do not stack all counters at the far left");
+            assert.ok((await totals.boundingBox()).x>=8,"project counters start at the full-width footer inset");
             assert.ok((await footer.locator("[data-studio-budget]").boundingBox()).x>width*.60,"keep budget near the right");
             for(const el of [totals,footer.locator("[data-studio-global-failures]"),footer.locator("[data-studio-last-tick]"),footer.locator("[data-studio-budget]")]){
                 const box=await el.boundingBox(); assert.ok(box && box.y>=footRect.y && box.y+box.height<=height && box.x+box.width<width);
@@ -119,10 +119,10 @@ try {
             assert.ok(await queue.evaluate((el,initial)=>el===initial,original),"preserve the focused DOM button");
             if(open) {
                 const container=page.locator("[data-studio-queue-bar]"), queuePanel=page.locator("[data-studio-queue-panel]"), list=queuePanel.locator("[data-studio-queue-list]"), row=list.locator("[data-studio-queue-row]").first();
-                const [bar,panel,listBox,rowBox,rail,hosted]=await Promise.all([container,queuePanel,list,row,page.locator("#studio-episodes"),page.locator("[data-hosted-episode]")].map(el=>el.boundingBox()));
+                const [bar,panel,listBox,rowBox,rail]=await Promise.all([container,queuePanel,list,row,page.locator("#studio-episodes")].map(el=>el.boundingBox()));
                 // Check the content and actual row, not just the outer footer.
                 // A sidebar-width indentation can leave the outer footer looking full-width.
-                for(const [label,box,inset] of [["footer",bar,0],["panel",panel,0],["list",listBox,16],["row",rowBox,16],["hosted",hosted,0]]){
+                for(const [label,box,inset] of [["footer",bar,0],["panel",panel,0],["list",listBox,16],["row",rowBox,16]]){
                     assert.ok(box && box.x>=-1 && box.x<=inset+1 && box.x+box.width>=width-inset-1 && box.x+box.width<=width+1,
                         label+" must span the viewport: "+JSON.stringify(box));
                 }
@@ -156,20 +156,30 @@ try {
         const studio=page.getByTestId("workspace-view-production"), canvas=page.getByTestId("workspace-view-canvas");
         const s0=await studio.boundingBox(), c0=await canvas.boundingBox();
         if(realRoute){
-            await page.locator("[data-studio-route-nav]").waitFor();
+            await page.locator("[data-workspace-header]").waitFor();
             const hit = el=>el.evaluate(n=>{const b=n.getBoundingClientRect();return n.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));});
-            for(const item of [studio,canvas,...await page.locator("[data-studio-route-nav] :is(button,a):visible").all()]){
+            for(const item of [studio,canvas,...await page.locator("[data-workspace-header] :is(button,a):visible").all()]){
                 assert.ok(await hit(item),"actual top navigation action is covered: "+await item.evaluate(el=>el.outerHTML.slice(0,180)));
             }
             if(phone){
-                const menu=page.locator("[data-studio-route-nav] [aria-controls=workspace-navigation-drawer]");
+                const menu=page.locator("[data-workspace-header] [aria-controls=workspace-navigation-drawer]");
                 await menu.tap();const drawer=page.getByRole("dialog").filter({has:page.locator("a[href='/rules']")});
                 await drawer.waitFor();await drawer.locator("a[href='/rules']").waitFor();await drawer.locator(".ant-drawer-close").tap();await drawer.waitFor({state:"hidden"});
             }
         }
         assert.equal(await page.locator('[data-studio-episode-header] [aria-label="切换矩阵视图"]').count(),0);
         const sw=await page.getByTestId("workspace-view-switcher").boundingBox();
-        assert.ok(Math.abs(sw.x+sw.width/2-width/2)<=1 && sw.y<=12,"viewport-centered floating switcher");
+        const title=await page.locator(".studio-command-header").boundingBox();
+        assert.ok(Math.abs(sw.x+sw.width/2-width/2)<=1 && Math.abs(sw.y-title.y-5)<=1,"viewport-centered floating switcher in the existing Studio row");
+        if(realRoute){
+            const appNav=page.locator("[data-workspace-header]");
+            const navBox=await appNav.boundingBox();
+            assert.ok(sw.y>=navBox.y+navBox.height,"must not cover app navigation");
+            if(width>=1024){
+                const navLabels=await appNav.locator("nav[aria-label] a span:visible").allTextContents();
+                for(const label of ["项目","短剧制作","自由画布","资源库","工作流","技能","学习规则"]) assert.ok(navLabels.includes(label),"primary navigation label remains visible: "+label);
+            }
+        }
         if(phone){assert.ok(s0.height>=44 && c0.height>=44 && s0.width>=44 && c0.width>=44);}
         if(wide){assert.equal(await studio.innerText(),"制作台");assert.equal(await canvas.innerText(),"画布");}
         if(realRoute)await press(canvas);else {await canvas.focus();await page.keyboard.press("Enter");}await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:120000}).catch(async error=>{

@@ -85,24 +85,26 @@
   .canvas-create-popover button { min-width:44px; }
 }
 
-/* In Studio the switch occupies the middle of the existing top edge, not a
-   new header. On phones keep the menu on its left and task tools on its right;
-   title and lookup stay together immediately beneath them. */
-[data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar { padding-inline-end:12px; }
+/* The full application puts Studio’s control on the existing title row below
+   AppTopNav. Keep transient canvas tools clear of that floating pill, with no
+   layout spacer or offset on the interaction surface. Standalone Studio keeps
+   its original top-edge control. */
+[data-workbench-canvas]:has([data-studio-floating-host]) :is(.canvas-selection-actions,.canvas-mode-notice) { top:max(68px,var(--studio-switch-bottom,0px)); }
+body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar { padding-inline-end:12px; }
 @media(max-width:767px) {
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar {
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar {
         align-items:flex-start; padding:4px; gap:4px; min-height:50px;
     }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child {
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child {
         display:flex; flex-wrap:wrap; align-items:center; gap:2px;
     }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child > button:nth-child(-n+2) {
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child > button:nth-child(-n+2) {
         min-width:44px; min-height:44px; flex:none;
     }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child::after {
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child::after {
         content:""; order:1; flex-basis:100%; height:0;
     }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child > :nth-child(n+3) { order:2; }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:last-child { flex-wrap:wrap; justify-content:end; max-width:calc(50vw - 55px); }
-    [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:last-child button { min-width:44px; min-height:44px; }
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:first-child > :nth-child(n+3) { order:2; }
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:last-child { flex-wrap:wrap; justify-content:end; max-width:calc(50vw - 55px); }
+    body:not(:has([data-workspace-header])) [data-workbench-canvas]:has([data-studio-floating-host]) .canvas-topbar > div:last-child button { min-width:44px; min-height:44px; }
 }

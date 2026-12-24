@@ -1,6 +1,6 @@
 import { Tooltip } from "antd";
 import { PanelsTopLeft, Workflow } from "lucide-react";
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useWorkbenchCanvasOverlayTarget } from "@/lib/canvas/canvas-host";
@@ -19,10 +19,39 @@ export type WorkspaceViewSwitcherProps = {
 export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: WorkspaceViewSwitcherProps) {
     const { t } = useTranslation();
     const group = useRef<HTMLDivElement>(null);
+    const anchor = useRef<HTMLSpanElement>(null);
+    const [studioTop, setStudioTop] = useState<number | undefined>(undefined);
+    // Only position the pill against the existing title-row gap. Keep the app
+    // navigation intact and never use the offset to size the canvas.
+    useLayoutEffect(() => {
+        if (!studioAnchor || !anchor.current) return;
+        const el = anchor.current;
+        const commandRow = el.closest<HTMLElement>(".studio-command-header");
+        if (!commandRow) return;
+        const sync = () => setStudioTop(commandRow.getBoundingClientRect().top + 5);
+        sync();
+        const observer = new ResizeObserver(sync);
+        observer.observe(commandRow);
+        const shell = document.querySelector("[data-workspace-header]");
+        if (shell) observer.observe(shell);
+        observer.observe(document.documentElement);
+        const underlay = commandRow.closest("[data-workbench-underlay]");
+        if (underlay) observer.observe(underlay);
+        window.addEventListener("resize", sync);
+        return () => { observer.disconnect(); window.removeEventListener("resize", sync); };
+    }, [studioAnchor]);
     const focusNext = useRef<WorkspaceViewMode | null>(null);
     const overlay = useWorkbenchCanvasOverlayTarget();
     const onCanvas = studioAnchor && mode === "canvas";
     const header = onCanvas ? overlay?.querySelector<HTMLElement>("[data-studio-floating-host]") : null;
+    useLayoutEffect(() => {
+        if (!header || !overlay || studioTop === undefined || !group.current) return;
+        const sync = () => overlay.style.setProperty("--studio-switch-bottom", `${studioTop + (group.current?.offsetHeight || 0) + 6}px`);
+        sync();
+        const observer = new ResizeObserver(sync);
+        observer.observe(group.current);
+        return () => { observer.disconnect(); overlay.style.removeProperty("--studio-switch-bottom"); };
+    }, [header, overlay, studioTop]);
 
     useLayoutEffect(() => {
         if (focusNext.current !== mode || !group.current || onCanvas && !header) return;
@@ -37,6 +66,7 @@ export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: 
     const slotSize = "h-[50px] w-[100px] md:h-[38px] md:w-[10.5rem]";
     const content = (
         <div ref={group} role="group" aria-label={t("workspaceViewSwitcher.group")} data-testid="workspace-view-switcher"
+            style={studioAnchor ? { top: studioTop } : undefined}
             className={cn("flex items-center gap-1 rounded-full border border-border",
                 studioAnchor ? cn(slotSize, "studio-floating-switch fixed left-1/2 -translate-x-1/2 bg-card/95 p-0.5 shadow-sm backdrop-blur", onCanvas ? "z-[85]" : "z-[65]") : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl")}>
             {items.map(({ value, Icon, label, short }) => {
@@ -59,6 +89,9 @@ export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: 
             })}
         </div>
     );
-    if (studioAnchor) return onCanvas ? header && createPortal(content, header) : content;
+    if (studioAnchor) return <>
+        <span ref={anchor} className="contents" aria-hidden="true" />
+        {onCanvas ? header && createPortal(content, header) : content}
+    </>;
     return typeof document === "undefined" ? null : createPortal(content, document.body);
 }
