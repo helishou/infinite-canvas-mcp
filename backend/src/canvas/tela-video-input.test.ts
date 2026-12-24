@@ -38,10 +38,12 @@ test("Tela source timing wins and unsupported dimensions fail before submission"
 test("Tela preview is explicit opt-in with native mode, never inherits the Comfy default", () => {
     assert.equal(telaRequestSettings({ realtimePreviewEnabled: true }).options.preview, undefined);
     assert.equal(telaRequestSettings({}).options.preview, undefined);
-    for (const mode of [true, false, "off", "on", "auto", "linear", "vae", "on:fps=4", "auto:fps=8", "vae:fps=12"] as const) {
+    for (const mode of [true, false, "off", "on", "auto", "linear", "vae", "on:fps=4", "auto:fps=8", "vae:fps=12", "on:fps=full", "auto:fps=auto", "vae:fps=2.5", "vae:fps=.25"] as const) {
         assert.equal(telaRequestSettings({ preview: mode }).options.preview, mode);
     }
-    for (const invalid of ["banana", 1, "linear:fps=2", "vae:fps=0", "on:fps=-1"]) {
+    for (const [mode, expected] of [["1", true], ["none", false], ["true", true], ["false", false], ["0", false]] as const)
+        assert.equal(telaRequestSettings({ preview: mode }).options.preview, expected);
+    for (const invalid of ["banana", 1, "linear:fps=2", "vae:fps=0", "on:fps=-1", "on:fps=25", "vae:fps=2:fps=3", "https://example.invalid/decoder"]) {
         assert.throws(() => telaRequestSettings({ preview: invalid }), /预览模式无效/);
     }
 });

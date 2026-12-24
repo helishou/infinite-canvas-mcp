@@ -32,19 +32,20 @@ export function projectTelaPictures<T extends Picture>(refs: readonly T[], promp
     return { images, firstFrame, lastFrame, prompt: mapped, pictureMap };
 }
 
-export type TelaPreviewMode = boolean | "off" | "on" | "auto" | "linear" | "vae" | `${"on" | "auto" | "vae"}:fps=${number}`;
+export type TelaPreviewMode = boolean | "off" | "on" | "auto" | "linear" | "vae" | `${"on" | "auto" | "vae"}:fps=${number | "full" | "auto"}`;
 
 /** Only an explicit native model field opts in; H3/Comfy's own default
  * realtimePreviewEnabled is deliberately not used for Tela. */
 function telaPreviewMode(value: unknown): TelaPreviewMode | undefined {
-    if (value === undefined || value === "") return undefined;
+    if (value === undefined || value === null || value === "") return undefined;
     if (typeof value === "boolean") return value;
     if (typeof value === "string") {
         const mode = value.trim().toLowerCase();
-        if (mode === "true" || mode === "false") return mode === "true";
+        if (["true", "1"].includes(mode)) return true;
+        if (["false", "0", "none"].includes(mode)) return false;
         if (/^(off|on|auto|linear|vae)$/.test(mode)) return mode as TelaPreviewMode;
-        const rate = /^(on|auto|vae):fps=(\d+)$/.exec(mode);
-        if (rate && Number(rate[2]) > 0 && Number.isSafeInteger(Number(rate[2]))) return mode as TelaPreviewMode;
+        const rate = /^(on|auto|vae):fps=(full|auto|(?:\d+(?:\.\d+)?|\.\d+))$/.exec(mode);
+        if (rate && (["full", "auto"].includes(rate[2]) || Number(rate[2]) > 0 && Number(rate[2]) <= 24)) return mode as TelaPreviewMode;
     }
     throw new Error("Tela 生成中预览模式无效");
 }

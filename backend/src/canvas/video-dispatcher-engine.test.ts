@@ -439,7 +439,7 @@ test("Tela native preview mode from the saved model-specific field reaches the e
     const { db, dispatcher } = makeDispatcher(fake.url);
     try {
         const model = "ch1::Saved Alias";
-        for (const mode of [undefined, "off", "auto", "vae:fps=4", false, true]) {
+        for (const mode of [undefined, "off", "auto", "vae:fps=4", "vae:fps=2.5", "on:fps=full", "auto:fps=auto", false, true]) {
             await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, id: string) => Promise<unknown> })
                 .dispatchVideoViaEngine({
                     kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
@@ -449,7 +449,7 @@ test("Tela native preview mode from the saved model-specific field reaches the e
             assert.equal(seen.at(-1)?.preview, mode);
             assert.deepEqual(seen.at(-1)?.fields, {}, "native preview is a top-level API parameter");
         }
-        assert.equal(seen.length, 6, "one request for each explicit generation");
+        assert.equal(seen.length, 9, "one request for each explicit generation");
     } finally { db.close(); await fake.close(); }
 });
 
