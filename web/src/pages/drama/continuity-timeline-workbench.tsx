@@ -45,6 +45,11 @@ export function ContinuityTimelineWorkbench({ focusShotId, studioShotGrid, recor
     const [viewMode, setViewMode] = useState<"tracks" | "changes">("tracks");
     const [search, setSearch] = useState("");
     const [editingEventId, setEditingEventId] = useState<string>();
+    const previousDirty = useRef(dirty);
+    useEffect(() => {
+        if (previousDirty.current && !dirty) setEditingEventId(undefined);
+        previousDirty.current = dirty;
+    }, [dirty]);
     const [eventMenuOpen, setEventMenuOpen] = useState(false);
     const [locatorOpen, setLocatorOpen] = useState(false);
     const locatorTrigger = useRef<HTMLButtonElement>(null);
@@ -518,7 +523,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, studioShotGrid, recor
             <ChevronRight size={15} aria-hidden="true" />
         </button></li>)}</ul> : <p className="continuity-empty">{label(query ? "searchNoMatches" : "changesEmpty")}</p>}
     </div>;
-    return <section ref={workbenchRoot} className={`continuity-live-workbench ${compactEditor ? "" : "continuity-desktop-shots"}`} data-continuity-timeline>
+    return <section ref={workbenchRoot} className={`continuity-live-workbench ${compactEditor ? "" : "continuity-desktop-shots"}`} data-continuity-timeline data-continuity-editing={Boolean(changeDraft || dirty || event && editingEventId === event.id)}>
         {(!emptyDesktop || facts.length > 0) && <div className="continuity-live-toolbar">
             <div className="flex min-w-0 flex-wrap gap-2">
                 {(compactEditor || timelines.length > 1) && <Select disabled={Boolean(changeDraft)} size="small" aria-label={label("timeline")} value={timelineId || undefined} options={timelines.map(row => ({ value: String(row.id), label: display.timeline(String(row.id)) }))} onChange={value => { setInlinePoint(undefined); setTimelineFilter(value); setSceneFilter("all"); setSelection(undefined); }} style={{ minWidth: 135, maxWidth: 240 }} />}

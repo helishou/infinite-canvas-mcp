@@ -64,6 +64,12 @@
     .studio-queue-bar [data-studio-queue-context]{grid-area:context;justify-self:end;}
 }
 body:has([data-drama-studio="shell"]):not(:has([data-workbench-canvas]:not([hidden]))) [data-agent-launcher]:not([style*="left:"]) { bottom:calc(48px + env(safe-area-inset-bottom)); }
+/* A new or unsaved ledger edit takes priority over the utility button, even
+   if the user previously dragged the launcher over an input or Save. Do not
+   move either workspace control or change the saved launcher position.
+   Dialogs/drawers also take priority; the Director chat remains mounted. */
+body:has([data-studio-continuity] [data-continuity-editing="true"], [data-studio-continuity] [data-continuity-save-action]):not(:has([data-workbench-canvas]:not([hidden]))) [data-agent-launcher],
+body:has(.ant-modal-wrap:not(.ant-modal-hidden):not([style*="display: none"]), .ant-drawer-open) [data-agent-launcher] { visibility:hidden; }
 .studio-queue-bar[data-short="true"] { grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"details details" ". toggle"; }
 .studio-queue-bar[data-short="true"] #studio-queue-content { display:block; grid-area:details;max-height:min(20dvh,76px);overflow-y:auto;overscroll-behavior:contain; }
 .studio-queue-bar[data-short="true"][data-open="false"] #studio-queue-content { display:none; }

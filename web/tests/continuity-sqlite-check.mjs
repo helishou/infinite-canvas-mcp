@@ -93,17 +93,43 @@ try {
         await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 180000 });
         return tab;
     };
+    const launcher = tab => tab.locator("[data-agent-launcher]");
+    const anchors = async tab => {
+        const queue = await tab.locator("[data-studio-queue-toggle]").boundingBox();
+        const switcher = await tab.getByTestId("workspace-view-switcher").boundingBox();
+        const { width, height } = tab.viewportSize();
+        assert.ok(queue && width - queue.x - queue.width <= 16 && height - queue.y - queue.height <= 6);
+        assert.ok(switcher && Math.abs(switcher.x + switcher.width / 2 - width / 2) <= 1);
+        return { queue, switcher };
+    };
     // Users reach the same ledger from the new Studio's primary navigation.
     const emptyPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=empty&workspace=continuity");
     const emptyGrid = emptyPage.locator("[data-continuity-timeline]");
+    await emptyGrid.locator('[data-continuity-register="SUB_CUI:SH03"]').waitFor();
+    await launcher(emptyPage).waitFor({state: "visible"});
+    await emptyPage.waitForFunction(() => getComputedStyle(document.querySelector("[data-agent-launcher]")).bottom === "48px");
+    const initialLauncher = await launcher(emptyPage).boundingBox();
+    const firstAnchors = await anchors(emptyPage);
     await emptyGrid.locator('[data-continuity-register="SUB_CUI:SH03"]').click();
+    await launcher(emptyPage).waitFor({state: "hidden"});
+    assert.deepEqual(await anchors(emptyPage), firstAnchors);
     const observation = emptyGrid.locator("[data-continuity-observation]");
+    // Cancel first to prove the original launcher returns without a layout jump.
+    await emptyPage.getByRole("button", { name: "取消新增" }).click();
+    await launcher(emptyPage).waitFor({state: "visible"});
+    assert.deepEqual(await launcher(emptyPage).boundingBox(), initialLauncher);
+    assert.deepEqual(await anchors(emptyPage), firstAnchors);
+    await emptyGrid.locator('[data-continuity-register="SUB_CUI:SH03"]').click();
     await observation.getByRole("textbox", { name: "跟踪项" }).fill("衣装");
     await observation.getByRole("textbox", { name: "本镜确认的状态" }).fill("素白");
     await emptyPage.getByRole("button", { name: "确认这次变化" }).click();
     assert.deepEqual(service.get("empty").draft.director.source.ledger.facts, []);
+    await launcher(emptyPage).waitFor({state: "hidden"});
     await emptyPage.locator("[data-continuity-save-action]").click();
     await emptyPage.getByText("已保存账本", { exact: true }).waitFor();
+    await launcher(emptyPage).waitFor({state: "visible"});
+    assert.deepEqual(await launcher(emptyPage).boundingBox(), initialLauncher);
+    assert.deepEqual(await anchors(emptyPage), firstAnchors);
     const emptySaved = service.get("empty").draft.director.source.ledger;
     assert.equal(emptySaved.facts[0].object_id, "C_CUI");
     assert.equal(emptySaved.initial[0].value, "unknown");
@@ -155,7 +181,23 @@ try {
     await entryPage.locator('[data-continuity-add="F_GRIP:SH03"]').waitFor();
     assert.equal(await entryPage.locator('[data-continuity-add="F_GRIP:SH02"]').count(), 0);
     if (process.env.CONTINUITY_PROOF_DIR) await entryPage.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "new-studio-continuity.png"), animations: "disabled" });
-    await entryPage.setViewportSize({ width: 390, height: 844 });
+    for (const width of [320, 390]) {
+        await entryPage.setViewportSize({ width, height: 844 });
+        await launcher(entryPage).waitFor({state: "visible"});
+        const initial = await launcher(entryPage).boundingBox();
+        const fixed = await anchors(entryPage);
+        await entryPage.locator('[data-continuity-track="F_GRIP:SH01"]').click();
+        const drawer = entryPage.locator(".continuity-editor-drawer").getByRole("dialog");
+        await drawer.waitFor();
+        await launcher(entryPage).waitFor({state: "hidden"});
+        await drawer.locator("[data-continuity-add-here]").click();
+        await drawer.getByRole("button", {name: "取消新增"}).click();
+        await drawer.locator(".ant-drawer-close").click();
+        await drawer.waitFor({state: "hidden"});
+        await launcher(entryPage).waitFor({state: "visible"});
+        assert.deepEqual(await launcher(entryPage).boundingBox(), initial);
+        assert.deepEqual(await anchors(entryPage), fixed);
+    }
     for (const tab of await tabs.all()) {
         const box = await tab.boundingBox();
         assert.ok(box && box.x >= 0 && box.x + box.width <= 391, "tab must remain inside the mobile viewport");
@@ -300,6 +342,7 @@ try {
     await inline.getByRole("button", { name: "编辑此事件" }).click();
     await select(page, "变化后", released);
     const corrected = await write(3, ["events"]);
+    await launcher(page).waitFor({state: "visible"});
     assert.deepEqual(corrected.events, [{ ...event, after: "released", local_frame: event.local_frame }]);
     assert.deepEqual(corrected.coverage, created.coverage);
     console.log("PASS: correction preserves coverage");
