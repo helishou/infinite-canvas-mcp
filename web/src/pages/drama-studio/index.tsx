@@ -89,6 +89,7 @@ import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
 type DirectorWorkspace = "series" | "overview" | "story" | "assets" | "shots" | "continuity" | "clips" | "production" | "advanced";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { studioQueueWaitKind } from "./studio-queue-wait";
+import { resolveQueueClip, studioQueueTitle } from "./studio-queue-title";
 import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
@@ -686,7 +687,7 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
+        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
     } = data;
@@ -828,6 +829,9 @@ function DramaStudioInner() {
         model?: string;
         workflow?: string;
         segmentId?: string;
+        titleTargetId?: string;
+        isSegment?: boolean;
+        segmentTitle?: string;
         attempts?: QueueAttemptRecord[];
         inputs?: Array<Record<string, unknown>> | null;
         outputs?: Array<Record<string, unknown>> | null;
@@ -2375,6 +2379,8 @@ function DramaStudioInner() {
                     ...(it.kind === "segment_failed" ? {
                         stage: it.segmentStep === "prompt" ? "prompts" : "video",
                         segmentId: it.segmentId,
+                        titleTargetId: it.currentSegmentId,
+                        isSegment: true,
                         runtimeTaskId: it.runtimeTaskId,
                     } : {}),
                     ...(job ? {
@@ -2451,7 +2457,8 @@ function DramaStudioInner() {
                         error: j.error ? String(j.error) : "",
                         status: String(j.status || "").toLowerCase(),
                         episodeId: j.episodeId ? String(j.episodeId) : undefined,
-                        kind: stage === "video" ? "段视频" : "段提示词",
+                        kind: stage === "video" || stage === "segment_video" ? "段视频" : "段提示词",
+                        isSegment: true,
                         stage: stage || undefined,
                         waitKind: studioQueueWaitKind(j),
                         waitReason: j.waitReason ? String(j.waitReason) : undefined,
@@ -2478,6 +2485,7 @@ function DramaStudioInner() {
             .map(clip => [clip.canvasTaskId, clip]));
         for (const task of studioCanvasQueue(pipeline, clipTaskIndex)) {
             const clip = clipsByTask.get(task.taskId);
+            const titleClip = task.kind === "video" ? resolveQueueClip(clipMedia, task) : undefined;
             queueJobs.push({
                 id: `canvas:${task.taskId}`,
                 title: task.kind === "parent"
@@ -2486,6 +2494,7 @@ function DramaStudioInner() {
                 status: task.status, error: "", kind: task.kind === "parent" ? "H3 视频批次" : "段视频",
                 episodeId: current?.id, stage: task.kind === "video" ? "video" : undefined,
                 segmentId: clip?.targetId, runtimeTaskId: task.taskId,
+                isSegment: task.kind === "video", segmentTitle: titleClip?.title, titleTargetId: titleClip?.targetId,
                 waitKind: task.waitKind, waitReason: task.waitReason, createdAt: task.createdAt,
             });
         }
@@ -2494,8 +2503,12 @@ function DramaStudioInner() {
             if (seenQueueIds.has(j.id)) return false;
             seenQueueIds.add(j.id);
             return true;
-        });
-    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+        }).map(j => ({
+            ...j,
+            title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
+                j.episodeId ? prodByEpisodeId.get(j.episodeId) : undefined),
+        }));
+    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, prodByEpisodeId, clipTaskIndex, clipMedia, current?.id, current?.no]);
 
     const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
     const cancelInFlight = useRef(false);
@@ -2536,7 +2549,7 @@ function DramaStudioInner() {
             if (previous?.id !== fresh.id) return previous;
             // The hook can return a new empty batches array each render. Do not
             // synchronously republish an unchanged modal snapshot.
-            if (previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
+            if (previous.title === fresh.title && previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
                 && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
                 && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
             return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };

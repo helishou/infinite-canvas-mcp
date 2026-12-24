@@ -1919,7 +1919,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         batchesRead: batchesQuery.isError ? "error" as const : batchesQuery.isSuccess ? "ready" as const : "pending" as const,
-        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex, segmentFailureStates,
+        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex, segmentFailureStates, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,

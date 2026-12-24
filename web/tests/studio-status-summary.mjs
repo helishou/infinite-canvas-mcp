@@ -32,9 +32,14 @@ try {
         const projects=episodes.map(e=>({id:e.canvasId,title:e.title,revision:1,createdAt:"2026-01-01T00:00:00Z",updatedAt:"2026-01-01T00:00:00Z",
             nodes:[],connections:[],chatSessions:[],activeChatId:null,backgroundMode:"lines",showImageInfo:false,globalPrompt:"",viewport:{x:0,y:0,k:1}}));
         const error="TASK_FAILED: H3SLAAttention · unexpected node input\nFull engine diagnostic";
-        let paused=true, emptyQueue=false, longBudget=false;
+        let paused=true, emptyQueue=false, longBudget=false, mixedQueue=false;
         const jobRows=Array.from({length:10},(_,i)=>({id:"seg:A:c"+i+":video",jobId:"job"+i,retryVersion:"rev"+i,episodeId:"A",
             segmentId:"c"+i,stage:"segment_video",label:"第 "+(i+1)+" 段",status:"failed",error}));
+        const mixedRows=[
+            {id:"seg:A:c11:prompts",jobId:"prompt-12",episodeId:"A",segmentId:"c11",stage:"prompts",label:"第1集 · 段 2 · 视频提示词",status:"running"},
+            {id:"seg:B:c0:video",jobId:"b-history",episodeId:"B",segmentId:"c0",stage:"video",label:"第2集 · 段 99 · 视频",status:"succeeded"},
+            {id:"seg:A:retired:video",jobId:"old-video",episodeId:"A",segmentId:"retired",stage:"video",label:"第1集 · 段 13 · 视频",status:"succeeded"},
+        ];
         await page.routeWebSocket("**/*",ws=>ws.url().startsWith(origin.replace("http:","ws:")+"/?")?ws.connectToServer():ws.close());
         await page.route("**/*",async r=>{
             const req=r.request(),u=new URL(req.url()),p=u.pathname;
@@ -48,15 +53,21 @@ try {
             const canvasEpisode=episodes.find(e=>p.startsWith("/canvas/projects/"+e.canvasId+"/"));
             if(canvasEpisode && p.endsWith("/production-context")) json.context={role:"episode",owner:{kind:"episode",id:canvasEpisode.id},episodeId:canvasEpisode.id,dramaId:"demo",canvasId:canvasEpisode.canvasId};
             if(canvasEpisode && p.endsWith("/sync-character-assets")) Object.assign(json,{revision:1,operations:[],updated:0});
+            if(mixedQueue && p==="/tasks" && u.searchParams.get("projectId")==="canvasA") json.tasks=[
+                {id:"live-11",kind:"canvas-video",status:"running",nodeId:"h3",segmentId:"physical10",createdAt:"2026-12-24T09:00:00Z"},
+                {id:"live-13",kind:"canvas-video",status:"queued",nodeId:"h3",segmentId:"physical12",createdAt:"2026-12-24T09:01:00Z"},
+                {id:"parent-only",kind:"canvas-h3-run",status:"queued"},
+                {id:"missing",kind:"canvas-video",status:"queued",nodeId:"different",segmentId:"physical12"},
+            ];
             if(p.endsWith("/pipeline/resume")) {writes.push(p);paused=false;}
             if(p.endsWith("/pipeline/status")) Object.assign(json,{pipelineState:paused?"paused":"running",pause:{paused,reason:"manual"},jobs:[],
-                segmentJobs:jobRows,pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
+                segmentJobs:mixedQueue?[...jobRows,...mixedRows]:jobRows,pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
             const ep=episodes.find(e=>p==="/drama/episodes/"+e.id||p.startsWith("/drama/episodes/"+e.id+"/"));
             if(ep){
                 const counts=ep.id==="A"?[4,4,...Array(12).fill(3)]:[1];
                 const from=i=>counts.slice(0,i).reduce((a,n)=>a+n,0);
                 const shotAt=n=>({id:"shot"+n,duration_frames:72+(n===43?24:0),visual:"室内"});
-                const segments=Array.from({length:ep.id==="A"?14:1},(_,i)=>({id:"c"+i,title:"段 "+(i+1),shot_ids:Array.from({length:counts[i]},(_,j)=>shotAt(from(i)+j).id),mode:"T2VA",duration_frames:Array.from({length:counts[i]},(_,j)=>shotAt(from(i)+j).duration_frames).reduce((a,n)=>a+n,0),
+                const segments=Array.from({length:ep.id==="A"?14:1},(_,i)=>({id:"c"+i,title:mixedQueue&&ep.id==="A"&&i===10?"湿发贴颊":mixedQueue&&ep.id==="A"&&i===12?"小腹近景":"段 "+(i+1),shot_ids:Array.from({length:counts[i]},(_,j)=>shotAt(from(i)+j).id),mode:"T2VA",duration_frames:Array.from({length:counts[i]},(_,j)=>shotAt(from(i)+j).duration_frames).reduce((a,n)=>a+n,0),
                     state:ep.id==="B"?{}:i<10?{videoStatus:"failed",videoError:error}:i<13?{videoStatus:"queued"}:{videoStatus:"stale",selectedVideo:{state:"stale",canvasRevision:1,nodeId:"h3",segmentId:"physical13",storageKey:"video:mock"}}}));
                 if(p.endsWith("/production")) json.production={episodeId:ep.id,revision:1,draft:{director:{assets:{},source:{version:2,prompt_assembly:{version:2},
                     ledger:{contract_version:2},fps_num:24,fps_den:1,scenes:[],shots:Array.from({length:from(counts.length)},(_,i)=>shotAt(i)),segments}}}};
@@ -241,6 +252,27 @@ try {
         await press(page.getByRole("button",{name:"继续制作",exact:true}));await page.waitForFunction(()=>document.querySelector('[data-studio-capsule]')?.getAttribute('data-studio-capsule')!=="paused");
         assert.deepEqual(writes.filter(p=>p.includes("/pipeline/")),["/drama/demo/pipeline/resume"]);
         assert.deepEqual(writes.filter(p=>/generate|retry-job|\/runs$/.test(p)),[]);assert.deepEqual(errors,[]);
+        if(width===1440){
+            mixedQueue=true;
+            await goto("A");await board.waitFor();await press(queue);
+            const rows=page.locator("[data-studio-queue-list]");
+            const checkTitle=async(id,title)=>{
+                const row=rows.locator(`[data-studio-queue-row="${id}"]`);
+                await row.waitFor();await page.waitForFunction(({id,title})=>document.querySelector(`[data-studio-queue-row="${id}"]`)?.title===title,{id,title});
+            };
+            await checkTitle("canvas:live-11","第1集 · 第11段 · 湿发贴颊 · 视频");
+            await checkTitle("canvas:live-13","第1集 · 第13段 · 小腹近景 · 视频");
+            await checkTitle("seg:A:c11:prompts","第1集 · 第12段 · 提示词");
+            await checkTitle("seg:B:c0:video","第2集 · 第1段 · 视频");
+            await checkTitle("seg:A:retired:video","第1集 · 原第13段 · 视频");
+            await checkTitle("canvas:parent-only","第1集 · H3 视频批次");
+            await checkTitle("canvas:missing","第1集 · 段号未知 · 视频");
+            const failTitles=await rows.locator("[title]").evaluateAll(els=>els.filter(e=>e.matches("[data-studio-queue-row]")).map(e=>e.title));
+            assert.ok(failTitles.includes("第1集 · 第1段 · 视频"),"state-derived failure has the same formal number");
+            assert.equal(await page.locator("[data-studio-queue-row]").count(),17);
+            if(process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-mixed-labels-"+width+".png")});
+            mixedQueue=false;
+        }
         emptyQueue=true;await goto("B");await board.waitFor();await queue.waitFor();
         const emptyBox=await queue.boundingBox();await press(queue);assert.deepEqual(await queue.boundingBox(),emptyBox);await press(queue);
         if(phone) {
