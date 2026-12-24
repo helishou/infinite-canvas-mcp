@@ -11,35 +11,19 @@ export { WORKSPACE_VIEW_MODES, shouldSwitchWorkspace, type WorkspaceViewMode } f
 
 export type WorkspaceViewSwitcherProps = {
     mode: WorkspaceViewMode;
-    /** Maintain the Studio title row's layout slot even inside the modal canvas. */
+    /** Use Studio’s floating, labeled workspace control, including inside its canvas dialog. */
     studioAnchor?: boolean;
     onSelect: (mode: WorkspaceViewMode) => void;
 };
 
 export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: WorkspaceViewSwitcherProps) {
     const { t } = useTranslation();
-    const anchor = useRef<HTMLSpanElement>(null), group = useRef<HTMLDivElement>(null);
+    const group = useRef<HTMLDivElement>(null);
     const focusNext = useRef<WorkspaceViewMode | null>(null);
     const overlay = useWorkbenchCanvasOverlayTarget();
     const onCanvas = studioAnchor && mode === "canvas";
-    const header = onCanvas ? overlay?.querySelector<HTMLElement>("[data-studio-view-header]") : null;
+    const header = onCanvas ? overlay?.querySelector<HTMLElement>("[data-studio-floating-host]") : null;
 
-    useLayoutEffect(() => {
-        const slot = anchor.current, controls = group.current;
-        if (!onCanvas || !header || !slot || !controls) return;
-        const align = () => {
-            const rect = slot.getBoundingClientRect();
-            controls.style.left = rect.left + "px";
-            controls.style.top = rect.top + "px";
-            header.style.height = Math.max(0, rect.bottom + 4 - header.getBoundingClientRect().top) + "px";
-        };
-        align();
-        const observer = new ResizeObserver(align);
-        observer.observe(slot);
-        if (slot.parentElement) observer.observe(slot.parentElement);
-        window.addEventListener("resize", align);
-        return () => { observer.disconnect(); window.removeEventListener("resize", align); };
-    }, [onCanvas, header]);
     useLayoutEffect(() => {
         if (focusNext.current !== mode || !group.current || onCanvas && !header) return;
         group.current.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
@@ -50,11 +34,11 @@ export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: 
         { value: "production" as const, Icon: PanelsTopLeft, label: t("workspaceViewSwitcher.production"), short: t("workspaceViewSwitcher.studioShort") },
         { value: "canvas" as const, Icon: Workflow, label: t("workspaceViewSwitcher.canvas"), short: t("workspaceViewSwitcher.canvasShort") },
     ];
-    const slotSize = "h-11 w-[94px] md:h-[38px] md:w-[10.5rem]";
+    const slotSize = "h-[50px] w-[100px] md:h-[38px] md:w-[10.5rem]";
     const content = (
         <div ref={group} role="group" aria-label={t("workspaceViewSwitcher.group")} data-testid="workspace-view-switcher"
             className={cn("flex items-center gap-1 rounded-full border border-border",
-                studioAnchor ? cn(slotSize, "bg-muted p-0.5", onCanvas && "fixed z-[1]") : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl")}>
+                studioAnchor ? cn(slotSize, "studio-floating-switch fixed left-1/2 -translate-x-1/2 bg-card/95 p-0.5 shadow-sm backdrop-blur", onCanvas ? "z-[85]" : "z-40") : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl")}>
             {items.map(({ value, Icon, label, short }) => {
                 const active = mode === value;
                 const hint = t(active ? value === "canvas" ? "workspaceViewSwitcher.currentCanvas" : "workspaceViewSwitcher.currentProduction"
@@ -75,8 +59,6 @@ export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: 
             })}
         </div>
     );
-    if (studioAnchor) return <span ref={anchor} className={cn("inline-flex shrink-0", slotSize)}>
-        {onCanvas ? header && createPortal(content, header) : content}
-    </span>;
+    if (studioAnchor) return onCanvas ? header && createPortal(content, header) : content;
     return typeof document === "undefined" ? null : createPortal(content, document.body);
 }

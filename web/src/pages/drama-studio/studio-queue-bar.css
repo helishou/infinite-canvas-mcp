@@ -1,43 +1,70 @@
-/* Give the actual toggle one permanent footer cell. Growing lists, retry actions
-   and async counts can reflow above/beside it, never change its hit target. */
-.studio-queue-bar {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    grid-template-areas: "hosted hosted" "toggle stats";
+/* Center the switch on the viewport in both views. Only the pill is interactive;
+   the dialog portal has no layout box, so the underlying canvas keeps its origin. */
+.studio-floating-switch { top: max(4px, env(safe-area-inset-top)); }
+.studio-command-header {
+    display:grid; align-items:center; gap:4px 12px; padding:5px 12px;
+    grid-template-columns:minmax(0,1fr) 10.5rem minmax(0,1fr);
+    grid-template-areas:"title . actions" "progress nav nav";
 }
-.studio-queue-bar #studio-queue-content { display: contents; }
-.studio-queue-anchor {
-    grid-area: toggle; align-self: end; display: flex; align-items: center;
-    height: 40px; padding-inline-start: 8px;
-}
-.studio-queue-bar [data-hosted-episode] { grid-area: hosted; }
-.studio-queue-bar [data-studio-queue-panel] { grid-area: jobs; }
-.studio-queue-bar [data-studio-global-queue-summary] { grid-area: stats; }
-.studio-queue-bar[data-open="true"] {
-    grid-template-areas: "hosted hosted" "jobs jobs" "stats stats" "toggle .";
-}
-@media (min-width: 768px) {
-    .studio-queue-anchor { height: 36px; padding-inline-start: 16px; }
-}
-@media (min-width: 1280px) {
-    .studio-queue-bar {
-        grid-template-columns: max-content max-content minmax(0, 1fr);
-        grid-template-areas: "toggle hosted stats";
+.studio-title-controls { grid-area:title; }
+.studio-nav-controls { grid-area:nav; justify-self:end; }
+.studio-progress-controls { grid-area:progress; }
+.studio-action-controls { grid-area:actions; justify-self:end; justify-content:flex-end; }
+@media(min-width:1600px){
+    .studio-command-header {
+        grid-template-columns:minmax(220px,1fr) minmax(180px,1fr) 10.5rem minmax(220px,1fr) minmax(320px,1fr);
+        grid-template-areas:"title progress . nav actions"; min-height:48px;
     }
-    .studio-queue-bar[data-open="false"] [data-studio-global-counts] { margin-inline: auto; }
-    .studio-queue-bar[data-open="false"] [data-studio-queue-context] { margin-inline-start: auto; }
-    .studio-queue-bar[data-open="false"] [data-hosted-episode] {
-        border-block-end: 0; border-inline-end: 1px solid var(--border);
+}
+@media(max-width:767px){
+    .studio-command-header {
+        grid-template-columns:minmax(0,1fr) 100px minmax(0,1fr); gap:4px; padding:5px 4px;
+        grid-template-areas:"title . controls" "nav nav nav" "progress progress progress" "actions actions actions";
+        position:relative;
+    }
+    .studio-title-controls { display:contents; }
+    .studio-title-controls > [aria-controls="studio-controls"] { grid-area:controls; justify-self:end; }
+    .studio-title-controls > :is(button[aria-label="返回"], h1, div:has(> select)) { grid-area:title; align-self:center; }
+    .studio-title-controls > :is(h1,div:has(> select)) { margin-inline-start:38px; }
+    .studio-title-controls > button[aria-label="返回"] { justify-self:start; }
+    .studio-title-controls > [aria-label="新建短剧"] { grid-area:controls; justify-self:start; }
+    .studio-nav-controls { width:100%; }
+    .studio-action-controls { justify-self:start; justify-content:start; }
+    .studio-command-header:has(#studio-controls.hidden) { grid-template-areas:"title . controls" "nav nav nav"; }
+}
+/* The actual toggle owns one bottom-right cell in every state; detail rows grow
+   upward. In wide layouts the stats columns also have the same tracks either way. */
+.studio-queue-bar {
+    display:grid; grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"hosted hosted" "jobs jobs" "stats toggle";
+}
+.studio-queue-bar #studio-queue-content { display:contents; }
+.studio-queue-anchor { grid-area:toggle; align-self:end; display:flex; align-items:center; justify-self:end; padding-inline-end:max(4px,env(safe-area-inset-right)); }
+.studio-queue-bar [data-hosted-episode] { grid-area:hosted; }
+.studio-queue-bar [data-studio-queue-panel] { grid-area:jobs; }
+.studio-queue-bar [data-studio-global-queue-summary] { grid-area:stats; }
+@media(min-width:1280px){
+    .studio-queue-bar, .studio-queue-bar[data-open="true"] {
+        --hosted-track:clamp(210px,21vw,26rem);
+        grid-template-columns:var(--hosted-track) minmax(0,1fr) auto;
+        grid-template-areas:"jobs jobs jobs" "hosted stats toggle";
     }
     .studio-queue-bar[data-open="true"] {
-        grid-template-areas: "hosted hosted hosted" "jobs jobs jobs" "toggle stats stats";
+        grid-template-areas:"hosted hosted hosted" "jobs jobs jobs" ". stats toggle";
     }
+    .studio-queue-bar[data-open="false"] [data-hosted-episode] { border-block-end:0; border-inline-end:1px solid var(--border); }
+    .studio-queue-bar [data-studio-global-queue-summary] {
+        display:grid; align-items:center; gap:0 8px;
+        grid-template-columns:minmax(13rem,1fr) 7rem minmax(0,.65fr) minmax(max-content,1fr);
+        grid-template-areas:"counts failed retry context";
+    }
+    .studio-queue-bar [data-studio-global-counts],.studio-queue-bar [data-studio-queue-unavailable]{grid-area:counts;}
+    .studio-queue-bar [data-studio-global-failures]{grid-area:failed;justify-self:start;}
+    .studio-queue-bar [data-studio-queue-retry]{grid-area:retry;justify-self:start;}
+    .studio-queue-bar [data-studio-queue-context]{grid-area:context;justify-self:end;}
 }
-/* Keep the same bottom anchor even when the on-screen keyboard leaves
-   room for only one scrollable strip of controls. */
-.studio-queue-bar[data-short="true"] { grid-template-columns: max-content minmax(0, 1fr); grid-template-areas: "details details" "toggle ."; }
-.studio-queue-bar[data-short="true"] #studio-queue-content {
-    display: block; grid-area: details; max-height: min(20dvh, 76px); overflow-y: auto; overscroll-behavior: contain;
-}
-.studio-queue-bar[data-short="true"][data-open="false"] #studio-queue-content { display: none; }
-.studio-queue-bar[data-short="true"] :is([data-hosted-clips], [data-studio-queue-list]) { max-height: none; }
+body:has([data-drama-studio="shell"]):not(:has([data-workbench-canvas]:not([hidden]))) [data-agent-launcher]:not([style*="left:"]) { bottom:calc(48px + env(safe-area-inset-bottom)); }
+.studio-queue-bar[data-short="true"] { grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"details details" ". toggle"; }
+.studio-queue-bar[data-short="true"] #studio-queue-content { display:block; grid-area:details;max-height:min(20dvh,76px);overflow-y:auto;overscroll-behavior:contain; }
+.studio-queue-bar[data-short="true"][data-open="false"] #studio-queue-content { display:none; }
+.studio-queue-bar[data-short="true"] :is([data-hosted-clips],[data-studio-queue-list]){max-height:none;}

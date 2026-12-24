@@ -14,13 +14,13 @@ try {
     await vite.listen();
     const origin="http://127.0.0.1:"+vite.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:process.env.CHROMIUM_TEST_ARGS?.split(" ").filter(Boolean)});
-    const cases=[[2048,893,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
+    const cases=[[2048,998,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
     for (const [width,height,theme] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
         const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,reducedMotion:"reduce",
             permissions:["clipboard-read","clipboard-write"]});
         const page=await ctx.newPage(), errors=[], writes=[], reads=[];
         page.on("pageerror",e=>{errors.push(e.message);console.error(e.message)}); page.setDefaultTimeout(120000);
-        const press=async el=>{await el.scrollIntoViewIfNeeded(); const b=await el.boundingBox(); assert.ok(b && b.width && b.height); const x=b.x+b.width/2,y=b.y+b.height/2; if(phone) await page.touchscreen.tap(x,y); else await page.mouse.click(x,y);};
+        const press=el=>phone?el.tap():el.click();
         const episodes=["A","B"].map((id,n)=>({id,canvasId:"canvas"+id,dramaId:"demo",episodeNumber:n+1,title:"测试集 "+id,fullPlot:"分镜正文"}));
         const error="TASK_FAILED: H3SLAAttention · unexpected node input\nFull engine diagnostic";
         let paused=true, emptyQueue=false, longBudget=false;
@@ -33,6 +33,9 @@ try {
             reads.push(p);let json={ok:true,folders:[{id:"demo",name:"示例",isDrama:true}],assets:[],tasks:[],projects:[],versions:[],logs:[],
                 lease:{active:true,owned:true,expiresAt:Date.now()+60000}};
             if(p==="/drama/projects/demo/episodes") json.episodes=episodes;
+            const canvasEpisode=episodes.find(e=>p.startsWith("/canvas/projects/"+e.canvasId+"/"));
+            if(canvasEpisode && p.endsWith("/production-context")) json.context={role:"episode",owner:{kind:"episode",id:canvasEpisode.id},episodeId:canvasEpisode.id,dramaId:"demo",canvasId:canvasEpisode.canvasId};
+            if(canvasEpisode && p.endsWith("/sync-character-assets")) Object.assign(json,{revision:1,operations:[],updated:0});
             if(p.endsWith("/pipeline/resume")) {writes.push(p);paused=false;}
             if(p.endsWith("/pipeline/status")) Object.assign(json,{pipelineState:paused?"paused":"running",pause:{paused,reason:"manual"},jobs:[],
                 segmentJobs:jobRows,pipeline:{last_tick_at:"2026-12-23T05:17:21Z"},budget:{limitMicrocredits:800,spentMicrocredits:120,heldMicrocredits:9,exceeded:false},jobCounts:{running:0,queued:4,succeeded:33,failed:10,retryableFailed:10}});
@@ -92,10 +95,14 @@ try {
         for(const el of [board, first, footer]) {const box=await el.boundingBox();assert.ok(box.x>=-1 && box.x+box.width<=width+1); }
         if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"studio-status-"+width+".png")});
         const queue=page.locator("[data-studio-queue-toggle]"), q0=await queue.boundingBox();
+        assert.ok(width-q0.x-q0.width<=16 && height-q0.y-q0.height<=6,"queue toggle at viewport bottom right");
+        const failX=wide?(await footer.locator("[data-studio-global-failures]").boundingBox()).x:null;
+        const countsX=wide?(await totals.boundingBox()).x:null;
         const original=await queue.elementHandle(); await queue.focus();
         const samePoint=async()=>{const x=q0.x+q0.width/2,y=q0.y+q0.height/2; if(phone)await page.touchscreen.tap(x,y);else await page.mouse.click(x,y);};
         for(const open of [true,false,true,false]){
             await samePoint();assert.equal(await queue.getAttribute("aria-expanded"),String(open));
+            if(wide){assert.equal((await footer.locator("[data-studio-global-failures]").boundingBox()).x,failX);assert.equal((await totals.boundingBox()).x,countsX);}
             assert.deepEqual(await queue.boundingBox(),q0,"expand/collapse must not change hit rectangle");
             assert.ok(await queue.evaluate((el,initial)=>el===initial,original),"preserve the focused DOM button");
             if(open && process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-open-"+width+".png")});
@@ -115,6 +122,10 @@ try {
         }
         const studio=page.getByTestId("workspace-view-production"), canvas=page.getByTestId("workspace-view-canvas");
         const s0=await studio.boundingBox(), c0=await canvas.boundingBox();
+        assert.equal(await page.locator('[data-studio-episode-header] [aria-label="切换矩阵视图"]').count(),0);
+        const sw=await page.getByTestId("workspace-view-switcher").boundingBox();
+        assert.ok(Math.abs(sw.x+sw.width/2-width/2)<=1 && sw.y<=12,"viewport-centered floating switcher");
+        if(phone){assert.ok(s0.height>=44 && c0.height>=44 && s0.width>=44 && c0.width>=44);}
         if(wide){assert.equal(await studio.innerText(),"制作台");assert.equal(await canvas.innerText(),"画布");}
         await canvas.focus(); await page.keyboard.press("Enter");await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:120000}).catch(async error=>{
             console.error("Canvas after keyboard switch:",await page.locator("[data-workbench-canvas]:visible").allTextContents(),await canvas.getAttribute("aria-pressed"),await page.locator('[role="dialog"]:visible').allTextContents(),reads.slice(-16));throw error;
@@ -123,12 +134,17 @@ try {
         assert.equal(await canvas.getAttribute("aria-pressed"),"true");
         assert.ok(await canvas.evaluate(el=>el===document.activeElement),"keyboard focus follows the active control in the canvas dialog");
         const surface=page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]");
+        await surface.locator("[data-production-canvas-picker]").waitFor();
         const firstCanvasButton=surface.locator("button:visible").first();
         await firstCanvasButton.waitFor();
         const topbar=await surface.boundingBox();
         const reachable=await firstCanvasButton.evaluate(el=>{const b=el.getBoundingClientRect();return el.contains(document.elementFromPoint(b.left+b.width/2,b.top+b.height/2));});
         assert.ok(reachable,"first canvas action remains reachable");
-        assert.ok(topbar.y>=c0.y+c0.height,"canvas controls must have their own unobstructed row");
+        assert.ok(topbar.y<=1,"canvas must start at viewport top without a spacer");
+        for(const btn of await surface.locator("[data-canvas-topbar] button:visible").all()){
+            const hit=await btn.evaluate(el=>{const b=el.getBoundingClientRect();return b.width<=0||el.contains(document.elementFromPoint(b.left+b.width/2,b.top+b.height/2));});
+            assert.ok(hit,"canvas action is obscured: "+(await btn.getAttribute("aria-label")||await btn.textContent()));
+        }
         if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"canvas-switch-"+width+".png")});
         await page.keyboard.press("Shift+Tab");assert.ok(await studio.evaluate(el=>el===document.activeElement));await page.keyboard.press("Enter");
         await page.locator("[data-workbench-canvas]:visible").waitFor({state:"hidden"});

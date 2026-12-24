@@ -2866,7 +2866,7 @@ function DramaStudioInner() {
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content" aria-label={queueOpen ? t("studioLayout.closeQueue") : queueLabel}
-            className="inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
+            className="inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
             <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : retryCount ? "bg-rose-500" : "bg-sky-500")} />
             {queueLabel}
             <ChevronDown aria-hidden="true" className={cn("size-3.5", !queueOpen && "rotate-180")} />
@@ -2880,10 +2880,10 @@ function DramaStudioInner() {
             data-drama-studio="shell"
             className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground [&_button:not(:disabled)]:cursor-pointer [&_button:disabled]:cursor-not-allowed [&_summary]:cursor-pointer"
         >
-            {/* 画布隐藏时，视图切换器参与标题栏排版，避免遮住导航或进度。 */}
+            {/* 浮动切换器与标题同行，但不占画布高度。 */}
             <div className="shrink-0 border-b border-border bg-card" data-studio-header>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1.5 md:gap-y-2 md:px-4 md:py-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-1 md:min-w-[240px] md:gap-2">
+                <div className="studio-command-header">
+                    <div className="studio-title-controls flex min-w-0 items-center gap-1 md:gap-2">
                         <button
                             type="button"
                             aria-label="返回"
@@ -2929,10 +2929,10 @@ function DramaStudioInner() {
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
-                        <button type="button" aria-controls="studio-controls" aria-expanded={controlsOpen}
+                        <button type="button" aria-controls="studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
                             onClick={() => setControlsOpen(open => !open)}
                             className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
-                            {paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
+                            {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
                         </button>
                     </div>
                     {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
@@ -2956,7 +2956,7 @@ function DramaStudioInner() {
                             onWritten={() => { void refreshAll(); }}
                         /></Suspense> : null}
                     </Modal>
-                    <nav className="flex w-full items-center justify-between gap-0.5 md:w-auto xl:order-2" aria-label="制作台视图">
+                    <nav className="studio-nav-controls flex items-center gap-0.5" aria-label="制作台视图">
                         {TOP_TABS.map((tab) => {
                             const Icon = TOP_TAB_ICONS[tab];
                             const active = topTab === tab;
@@ -2985,7 +2985,7 @@ function DramaStudioInner() {
                     </nav>
 
                     <div id="studio-controls" className={cn("md:contents", controlsOpen ? "contents" : "hidden")}>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2 md:order-1 md:max-w-[34%] xl:max-w-[19%]">
+                        <div className="studio-progress-controls flex min-w-0 flex-wrap items-center gap-2">
                             {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
                             {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
                             {(urlDramaId && !currentFolder) || episodeListLoading ? (
@@ -3018,7 +3018,7 @@ function DramaStudioInner() {
                                 </>
                             )}
                         </div>
-                        <div className="flex w-full flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:order-3 md:ml-auto md:w-auto md:[&>button]:min-h-8">
+                        <div className="studio-action-controls flex flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:[&>button]:min-h-8">
                             {/* 影策同款四个动作，顺序与影策一致；本地特有入口全部收进右侧「…」菜单，不再占主行。 */}
                             <Dropdown menu={assetPackMenu} trigger={["click"]} placement="bottomRight">
                                 <button
@@ -3815,7 +3815,7 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 pr-28 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-9 py-1" : "min-h-8 xl:flex-nowrap xl:justify-between xl:gap-5")}>
+                <div data-studio-global-queue-summary aria-label={t("studioLayout.dramaQueue")} className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs tabular-nums md:pl-4", queueOpen ? "min-h-8 py-0.5" : "min-h-8")}>
                     {(!shortQueue || queueOpen) && (() => {
                         if (!bottom || progress.state === "unavailable") return (
                             <span data-studio-queue-unavailable className={cn("text-muted-foreground", !queueOpen && "hidden xl:inline")}>{t(progress.state === "unavailable" ? "studioLayout.queueUnavailable" : "studioLayout.queueNoData")}</span>
@@ -3843,7 +3843,7 @@ function DramaStudioInner() {
                                 <CircleAlert className="size-3.5" />{t("studioLayout.failedJobs")} <b className="font-semibold">{retryCount}</b>
                             </button>
                             {queueOpen && <button
-                                type="button"
+                                type="button" data-studio-queue-retry
                                 onClick={handleRetryAll}
                                 disabled={Boolean(busy) || bulkRetryableCount === 0}
                                 className="inline-flex h-6 items-center rounded px-1.5 font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60"
@@ -3853,7 +3853,7 @@ function DramaStudioInner() {
                         </>
                     ) : null}
                     {(!shortQueue || queueOpen) && <div data-studio-queue-context className={cn("min-w-0 items-center justify-end gap-2 text-muted-foreground md:gap-4", queueOpen ? "ml-auto flex flex-wrap" : "hidden whitespace-nowrap empty:hidden xl:flex")}>
-                        {!queueOpen && hasCurrentQueue && lastQueueTick !== "—" && <span data-studio-last-tick>{t("studioLayout.queueLastTick")} <time dateTime={pipeline?.pipeline?.last_tick_at || undefined} className="font-medium text-foreground">{lastQueueTick}</time></span>}
+                        {hasCurrentQueue && lastQueueTick !== "—" && <span data-studio-last-tick>{t("studioLayout.queueLastTick")} <time dateTime={pipeline?.pipeline?.last_tick_at || undefined} className="font-medium text-foreground">{lastQueueTick}</time></span>}
                         {(() => {
                             const b = pipeline?.budget;
                             if (!b || !queueOpen && !hasCurrentQueue) return null;
