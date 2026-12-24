@@ -105,6 +105,27 @@ try {
             if(wide){assert.equal((await footer.locator("[data-studio-global-failures]").boundingBox()).x,failX);assert.equal((await totals.boundingBox()).x,countsX);}
             assert.deepEqual(await queue.boundingBox(),q0,"expand/collapse must not change hit rectangle");
             assert.ok(await queue.evaluate((el,initial)=>el===initial,original),"preserve the focused DOM button");
+            if(open) {
+                const container=page.locator("[data-studio-queue-bar]"), queuePanel=page.locator("[data-studio-queue-panel]"), list=queuePanel.locator("[data-studio-queue-list]"), row=list.locator("[data-studio-queue-row]").first();
+                const [bar,panel,listBox,rowBox,rail,hosted]=await Promise.all([container,queuePanel,list,row,page.locator("#studio-episodes"),page.locator("[data-hosted-episode]")].map(el=>el.boundingBox()));
+                // Check the content and actual row, not just the outer footer.
+                // A sidebar-width indentation can leave the outer footer looking full-width.
+                for(const [label,box,inset] of [["footer",bar,0],["panel",panel,0],["list",listBox,16],["row",rowBox,16],["hosted",hosted,0]]){
+                    assert.ok(box && box.x>=-1 && box.x<=inset+1 && box.x+box.width>=width-inset-1 && box.x+box.width<=width+1,
+                        label+" must span the viewport: "+JSON.stringify(box));
+                }
+                if(rail)assert.ok(rail.y+rail.height<=bar.y+1,"expansion must shrink the episode rail rather than covering it");
+                const workArea=await page.locator("#studio-episodes").evaluate(el=>{
+                    const b=el.parentElement.getBoundingClientRect();
+                    return {top:b.top,bottom:b.bottom,height:b.height};
+                });
+                assert.ok(workArea.bottom<=bar.y+1,"the workspace must give the queue its own area, even on short screens");
+                if(wide)assert.ok((await first.boundingBox()).y<bar.y,"desktop board stays in view above the queue");
+                console.log("FULL WIDTH",width,JSON.stringify({panel,list:listBox,row:rowBox,footer:bar}));
+            }else{
+                assert.equal(await page.locator("[data-studio-queue-panel]").count(),0);
+                assert.deepEqual(await page.locator("[data-studio-queue-bar]").boundingBox(),footRect,"collapse restores the original allocation");
+            }
             if(open && process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-open-"+width+".png")});
         }
         await queue.focus(); for(const key of ["Enter","Space"]) {await page.keyboard.press(key);assert.ok(await queue.evaluate(el=>document.activeElement===el),key+" moved focus: "+await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,600)));}
