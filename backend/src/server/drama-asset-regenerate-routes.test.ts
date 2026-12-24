@@ -198,6 +198,7 @@ test("批量真出图：共享资产在共享画布源节点生成并 adopt 回�
     assert.equal(res.body.results[0].scope, "shared");
     assert.equal(res.body.results[0].storageKey, STORAGE_KEY);
     assert.equal(f.commands.length, 1);
+    assert.equal(f.commands[0].prompt, "古装女子正面半身");
     assert.equal(f.commands[0].projectId, SHARED_CANVAS, "提交目标是共享资产画布，不是分集画布");
     const imageWrites = f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY);
     assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[SHARED_CANVAS, NODE]],
@@ -232,6 +233,14 @@ test("按当前方案一键重做：默认 2.1/16:9、真实写回并标脏引�
   assert.ok(f.operations.some(op => op.type === "update_h3_segment" && op.patch?.inputOutdated === true));
   assert.equal(f.updates.length, 1, "draft 制作稿必须真写回");
   assert.deepEqual(f.transactions, ["BEGIN IMMEDIATE", "COMMIT"]);
+});
+
+test("分集资产显式正文不会混入项目画风，也不改空白或用户手写的风格行", async () => {
+  const f = fixture(), res = responseStub();
+  const prompt = "  第一行。\r\n全片统一画风：这是作者写下的。  ";
+  await register(f)[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: { prompt } }, res);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(f.commands[0].prompt, prompt);
 });
 
 test("显式 prompt / artStyle / size 覆盖，restyleSegments=false 不标脏", async () => {

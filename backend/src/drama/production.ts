@@ -3355,8 +3355,11 @@ export class EpisodeProductionService {
                     const sourceId = node.metadata?.productionImageInput?.sourceNodeId || node.id;
                     const source = nodes.find(node => node.id === sourceId) || node;
                     const manifest = compiledImageInput(director, artifact, source.id);
-                    node.metadata = { ...node.metadata, prompt: artifact.prompt, productionImageInput: manifest, productionImageProjection: undefined };
-                    source.metadata = { ...source.metadata, prompt: artifact.prompt, productionImageInput: manifest, productionImageProjection: undefined };
+                    for (const item of new Set([node, source])) {
+                        item.metadata = { ...item.metadata, prompt: artifact.prompt,
+                            ...(item.type === "config" && item.metadata?.smart ? { composerContent: artifact.prompt } : {}),
+                            productionImageInput: manifest, productionImageProjection: undefined };
+                    }
                     executionProject.connections = (executionProject.connections as any[]).filter(edge => edge.toNodeId !== source.id);
                     for (const [order, ref] of artifact.references.entries()) (executionProject.connections as any[]).push({ id: `published:${source.id}:${order}`, fromNodeId: ref.nodeId, toNodeId: source.id, order });
                 }

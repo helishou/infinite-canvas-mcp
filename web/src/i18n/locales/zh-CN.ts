@@ -342,7 +342,6 @@ export default {
         custom: "自定义", extra: "补充：卖点与差异点", sellingPoint: "卖点", differentiation: "差异点",
     },
     assetSpec: {
-        styleAppended: "出图时后端会按「选题 → 画风」再追加一句全片统一画风（这里只是骨架）。",
         nodeTitle: "设定卡", nodeSharedHint: "这是共享资产的副本，保存会直接写回资产库，三处同步。", nodeLocalHint: "这个节点还没接入共享资产，设定只存在节点上。", nodeReadyHint: "按该类型模板", 
         title: "资产设定", progress: "{{ready}}/{{total}} 已齐", empty: "这个剧目还没有角色 / 场景 / 道具资产，先在共享资产画布建资产。",
         kind: { character: "角色", scene: "场景", prop: "道具" },

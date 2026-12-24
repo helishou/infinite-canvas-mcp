@@ -341,7 +341,6 @@ export default {
         custom: "Custom", extra: "More: selling point and difference", sellingPoint: "Selling point", differentiation: "What sets it apart",
     },
     assetSpec: {
-        styleAppended: "When generating, the backend appends the series art style chosen in Topic — this preview is the skeleton only.",
         nodeTitle: "Spec card", nodeSharedHint: "This is a copy of a shared asset; saving writes back to the asset library.", nodeLocalHint: "This node is not linked to a shared asset; the spec stays on the node.", nodeReadyHint: "Built from this kind's template", 
         title: "Asset specs", progress: "{{ready}}/{{total}} complete", empty: "No character / scene / prop assets yet. Create them on the shared asset canvas first.",
         kind: { character: "Character", scene: "Scene", prop: "Prop" },

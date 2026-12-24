@@ -62,6 +62,13 @@ function fixture(t: test.TestContext, persisted = false) {
 
 test('unpublished edited Clip and image run from current saved input with unapproved references', t => {
     const f = fixture(t);
+    const project = f.project();
+    const original = (project.nodes as Record<string, any>[]).find(node => node.id === 'reference')!;
+    const scene = { ...original, type: 'scene', metadata: { sceneImage: { storageKey: 'ref' }, sceneColorCardPrompt: 'Unused palette notes', sceneColorPalette: ['#112233'] } };
+    const projected = { ...project, nodes: (project.nodes as Record<string, any>[]).map(node => node === original ? scene : node) };
+    const frozen = captureCanvasInputs(projected, f.data, ['asset:A'], {}, key => f.db.getMediaFile(key));
+    assert.equal(frozen.targets[0].command.prompt, 'My image prompt');
+    assert.deepEqual(frozen.targets[0].command.references?.map(ref => ref.storageKey), ['ref']);
     const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller prompt', model: 'stale caller model' });
     assert.equal(image.command.prompt, 'My image prompt');
     assert.equal(image.command.model, 'test-image');
@@ -72,6 +79,18 @@ test('unpublished edited Clip and image run from current saved input with unappr
     assert.equal(clip.context?.targets[0].targetId, 'G');
     assert.equal(f.stores.tasks.list().length, 0);
     assert.throws(() => f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', expectedCanvasRevision: 999 }), /版本/);
+});
+
+test('formal smart image generation reads the current prompt editor, not a stale prompt mirror', t => {
+    const f = fixture(t);
+    const prompt = '  A still photograph.\n  ';
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', patch: { type: 'config' },
+        metadata: { smart: true, generationMode: 'image', composerContent: prompt, prompt: 'Old image\n全片统一画风：an old style' } }]);
+    const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller text' });
+    assert.equal(image.command.prompt, prompt);
+    assert.deepEqual(image.command.references?.map(ref => ref.storageKey), ['ref']);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', metadata: { composerContent: '' } }]);
+    assert.equal(effectiveTargetInput(f.project(), 'image').prompt, '', 'clearing the editor must not revive old text');
 });
 
 test('three-way merge preserves manual prompt and atomic references while updating unrelated fields', () => {
