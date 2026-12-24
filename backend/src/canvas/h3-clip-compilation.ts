@@ -95,11 +95,10 @@ export function normalizePromptInvariant(prompt: string) {
 }
 
 /** 保存正文即最终正文：除引用编号映射、旧编译器说明清理和显式合图槽位说明外，任何文字改写直接拒绝。 */
-export function assertPromptBodyInvariant(saved: string, submitted: string, allowedAppends?: string | readonly string[]) {
-    const appends = allowedAppends === undefined ? [] : Array.isArray(allowedAppends) ? [...allowedAppends] : [allowedAppends];
+export function assertPromptBodyInvariant(saved: string, submitted: string, allowedCompositeDirective?: string) {
     const strip = (text: string) => {
         let cleaned = normalizePromptInvariant(String(text || "")).replace(LEGACY_QUICK_STORYBOARD_LINE, "");
-        for (const item of appends) cleaned = cleaned.replace(normalizePromptInvariant(item), "");
+        if (allowedCompositeDirective) cleaned = cleaned.replace(normalizePromptInvariant(allowedCompositeDirective), "");
         return cleaned.replace(/\s+/g, " ").trim();
     };
     const before = strip(saved);
@@ -110,25 +109,6 @@ export function assertPromptBodyInvariant(saved: string, submitted: string, allo
     const snippet = (after.slice(Math.max(0, at - 24), at + 48) || after.slice(0, 72)).replace(/\s+/g, " ").trim();
     throw Object.assign(new Error(`PROMPT_BODY_MUTATED: 提交正文相对保存正文出现非引用映射的文字改写（位置 ${at} 附近：「${snippet}」）；请检查撰写期正文与显式槽位说明`),
         { code: "PROMPT_BODY_MUTATED", position: at });
-}
-
-/** 尾帧接续说明三件套（subject_definitions 定义、retention 首状态约束、detailed_description 开场承接）。
- *  正文撰写期未写时由提交链按运行时尾帧图片槽位补回；恢复 79f7b2d3 merge 中误删的 appendTailFramePrompt。 */
-export function tailFramePromptLines(fromClip: string, tailImageOrdinal: number): string[] {
-    if (!Number.isInteger(tailImageOrdinal) || tailImageOrdinal < 1 || tailImageOrdinal > 9) throw new Error("无效的尾帧参考图片编号");
-    const picture = `<Picture ${tailImageOrdinal}>`;
-    return [
-        `${picture} is the ending frame from ${fromClip} and is a soft continuity reference, not a pixel-locked opening frame.`,
-        `${picture}: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of any ongoing interaction. The next shot may change camera position or framing while preserving this physical state.`,
-        `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard calls for a different pose, prop ownership, or action phase, show the transition after the opening rather than jumping directly to that state. Match physical blocking even if the camera cuts or reframes. Do not reset or repeat an action already completed in the preceding segment.`,
-    ];
-}
-
-export function appendTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
-    const [definition, retention, cue] = tailFramePromptLines(fromClip, tailImageOrdinal);
-    const withDefinition = appendToSection(prompt, "subject_definitions", definition);
-    const withRetention = appendToSection(withDefinition, "retention_analysis", retention);
-    return appendToSection(withRetention, "detailed_description", cue);
 }
 
 function appendToSection(prompt: string, section: string, line: string) {

@@ -190,7 +190,7 @@ async function buildVideoPrerunReport(
                 if (useTailFrame) inputWarnings.push("尾帧将作为 Ref2VA 运动参考提交，不会锁定首帧。请核对本段开场姿势、站位和持物。");
                 manifest = [...selected.imageRefs, ...selected.videoRefs, ...selected.audioRefs];
                 runtimeImageCount = useTailFrame ? 1 : 0;
-                projectedPrompt = authoredPrompt.trim() ? plan.promptFor(dependency.sourceClipNumber ?? index, useTailFrame ? selected.imageRefs.length + 1 : undefined) : authoredPrompt;
+                projectedPrompt = authoredPrompt.trim() ? plan.prompt : authoredPrompt;
                 if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
             } catch (error) { compilationIssues.push((error as Error).message); }
             for (const binding of manifest) {

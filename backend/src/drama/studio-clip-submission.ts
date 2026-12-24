@@ -41,7 +41,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);
     const { previous, sourceClipNumber } = h3PreviousClip(project, nodeId, segmentId, segments[index - 1]);
-    const { composite, selected, promptFor, editableReferences } = projectH3Submission({
+    const { composite, selected, prompt, editableReferences } = projectH3Submission({
         project, segment, defaults, sceneDigest: key => stores.media.meta(key)?.sha256 || undefined,
     }, params, stores.settings.get("ai.config"), previous);
 
@@ -61,5 +61,5 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: exactH3TailFrameKey(previous) });
     }
     const warnings = [...clipDialogueWarnings(source, targetId), ...dialogueRepeatWarnings(String(segment.prompt || ""), source, targetId)];
-    return { images, warnings, tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };
+    return { images, warnings, tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: prompt };
 }

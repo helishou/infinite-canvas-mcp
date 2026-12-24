@@ -92,7 +92,7 @@ test("queued sheet-enabled Clips retain their original slots; only new runs can 
         const submission = projectH3Submission(clip, { taskMode: "ref2va", styleTemplateId: null }, {});
         assert.equal(submission.editableReferences.length, 2);
         assert.equal(submission.selected.imageRefs.length, plan === old ? 2 : 1);
-        assert.equal(submission.promptFor(0), plan === old ? segment.prompt : "River <Picture 1> <Picture 1>");
+        assert.equal(submission.prompt, plan === old ? segment.prompt : "River <Picture 1> <Picture 1>");
     }
 });
 

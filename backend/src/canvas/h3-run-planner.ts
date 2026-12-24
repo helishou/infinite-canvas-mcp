@@ -190,7 +190,7 @@ export class H3RunPlanner {
             const { params, sources, policy } = effective;
             const media = projection?.selected;
             const submissionRefs = media ? [...media.imageRefs, ...media.videoRefs, ...media.audioRefs] : [];
-            const projectedPrompt = projection?.promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, projection.useTailFrame && media ? media.imageRefs.length + 1 : undefined);
+            const projectedPrompt = projection?.prompt;
             let submissionVideo;
             if (projection) {
                 try {

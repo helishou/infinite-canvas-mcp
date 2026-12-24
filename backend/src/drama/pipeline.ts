@@ -1066,8 +1066,8 @@ export class DramaPipeline {
     }
 
     /** 本剧目预算上限（0/不设/非法=不限）。 */
-    private budgetLimitOf(dramaId: string): number {
-        const raw = Number(this.optionsOf(dramaId).budgetMicrocredits ?? 0);
+    private budgetLimitOf(dramaId: string, options = this.optionsOf(dramaId)): number {
+        const raw = Number(options.budgetMicrocredits ?? 0);
         return Number.isFinite(raw) && raw > 0 ? raw : 0;
     }
 
@@ -1087,13 +1087,14 @@ export class DramaPipeline {
     }
 
     /** 本剧目预算快照（供 status 可观测；不落库，随进程重启/重新 start 归零）。 */
-    budgetOf(dramaId: string): { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits: number; exceeded: boolean } {
+    budgetOf(dramaId: string, options = this.optionsOf(dramaId)): { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits: number; exceeded: boolean } {
         const { spent, held } = budgetTotals(this.budgetState.get(dramaId));
+        const limit = this.budgetLimitOf(dramaId, options);
         return {
-            limitMicrocredits: this.budgetLimitOf(dramaId),
+            limitMicrocredits: limit,
             spentMicrocredits: spent,
             heldMicrocredits: held,
-            exceeded: this.budgetHeld(dramaId),
+            exceeded: budgetReached(spent + held, limit),
         };
     }
 
@@ -1229,8 +1230,8 @@ export class DramaPipeline {
     }
 
     /** 在制集并行窗口：设置项 drama.episodeWindow（可选）覆盖默认 12；>=1 生效。 */
-    private episodeWindowOf(dramaId: string): number {
-        const raw = this.optionsOf(dramaId).episodeWindow as unknown;
+    private episodeWindowOf(dramaId: string, options = this.optionsOf(dramaId)): number {
+        const raw = options.episodeWindow as unknown;
         const n = Number(raw || 0);
         return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_EPISODE_WINDOW;
     }
@@ -5210,8 +5211,8 @@ export class DramaPipeline {
             sampleApprovedFor(approved, allJobs, job => this.store.jobPayload(job)));
         const scope = dispatchScope(allJobs.filter(job => job.kind === "render"), job => this.store.jobPayload(job));
         const activeEpisodes = activeEpisodeIds(allJobs, job => this.store.jobPayload(job), episodeOf);
-        const episodeWindow = this.episodeWindowOf(dramaId);
-        const budget = this.budgetOf(dramaId);
+        const episodeWindow = this.episodeWindowOf(dramaId, runtime);
+        const budget = this.budgetOf(dramaId, runtime);
         return {
             pipeline, pipelineState: pipeline?.status ?? "draft",
             approvals, releasedMedia, sampleMode,
