@@ -109,7 +109,7 @@ test("pill 同 tone 同色：busy 蓝、blocked/stale 黄", () => {
 test("画布 Clip 活动态隐藏重复段级视频行，终态覆盖流水线残留状态", () => {
     const rows = [
         { segmentId: "prod-1", stage: "video", status: "running", runtimeTaskId: "old" },
-        { segmentId: "prod-2", stage: "video", status: "running", runtimeTaskId: "old-2" },
+        { segmentId: "prod-2", stage: "video", status: "running", runtimeTaskId: "old-2", error: "stale failure" },
         { segmentId: "prod-3", stage: "prompt", status: "running" },
     ];
     const result = reconcileSegmentVideoRows(rows, [
@@ -117,7 +117,7 @@ test("画布 Clip 活动态隐藏重复段级视频行，终态覆盖流水线�
         { targetId: "prod-2", canvasTaskId: "cancelled-task", canvasTaskStatus: "cancelled" },
     ]);
     assert.deepEqual(result, [
-        { segmentId: "prod-2", stage: "video", status: "cancelled", runtimeTaskId: "cancelled-task" },
+        { segmentId: "prod-2", stage: "video", status: "cancelled", runtimeTaskId: "cancelled-task", error: "" },
         rows[2],
     ]);
 });

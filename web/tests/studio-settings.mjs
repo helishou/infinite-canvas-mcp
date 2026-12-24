@@ -150,9 +150,15 @@ async function checkTouchSettings(page, theme) {
         assert.equal(await hook.inputValue(), tag);
         if (width === 320) {
             // Deliberately open the short queue with the keyboard-sized viewport still active.
-            const queue = page.getByRole("button", { name: "队列与整集托管" });
+            const queue = page.locator("[data-studio-queue-toggle]");
             await queue.tap();
-            await page.locator("[data-hosted-start]").waitFor();
+            assert.equal(await queue.getAttribute("aria-expanded"), "true", tag + " queue expands");
+            const panel = page.locator("[data-studio-queue-panel]");
+            await panel.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
+            assert.deepEqual(await panel.evaluate(el => {
+                const { x, width } = el.getBoundingClientRect();
+                return [x, width];
+            }), [0, width], tag + " full-width queue");
             assert.ok(await save.evaluate(el => {
                 const r = el.getBoundingClientRect();
                 return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));

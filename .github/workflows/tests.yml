@@ -80,7 +80,6 @@ jobs:
           node tests/studio-exact-cancel.mjs
           node tests/studio-queue-stop.mjs
           node tests/studio-status-summary.mjs --real-route
-          node tests/studio-episode-hosting.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs
           node tests/canvas-drag-release.mjs
