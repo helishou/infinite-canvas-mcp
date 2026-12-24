@@ -16,7 +16,7 @@ try {
     const origin="http://127.0.0.1:"+vite.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:process.env.CHROMIUM_TEST_ARGS?.split(" ").filter(Boolean)});
     const realRoute = Boolean(productionBuild || process.argv.includes("--real-route"));
-    const cases=[[2048,998,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
+    const cases=[[2048,998,"dark"],[1600,900,"light"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
     for (const [width,height,theme] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
         const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,reducedMotion:"reduce",
             permissions:["clipboard-read","clipboard-write"]});
@@ -80,7 +80,10 @@ try {
             if(p.endsWith("/pipeline/status") && page.url().includes("episodeId=B")){
                 json.jobCounts.running=2;json.jobCounts.queued=0;delete json.budget;delete json.pipeline;
             }
-            if(longBudget && p.endsWith("/pipeline/status")) json.budget={limitMicrocredits:9876543210,spentMicrocredits:12345678,heldMicrocredits:123456};
+            if(longBudget && p.endsWith("/pipeline/status")) {
+                json.budget={limitMicrocredits:9876543210,spentMicrocredits:12345678,heldMicrocredits:123456};
+                Object.assign(json.jobCounts,{running:12345,queued:67890,succeeded:123456});
+            }
             if(emptyQueue && p.endsWith("/pipeline/status")) Object.assign(json,{segmentJobs:[],jobs:[],jobCounts:{running:0,queued:0,succeeded:0,failed:0,retryableFailed:0},pipeline:{},budget:undefined});
             await r.fulfill({json});
         });
@@ -97,20 +100,19 @@ try {
         assert.doesNotMatch(await board.innerText(),/14\/14|视频|已过期/);
         const wide=width>=1280;
         const totals=footer.locator("[data-studio-global-counts]");
-        if(wide){
-            assert.match(await totals.innerText(),/等待中\s*4/);assert.match(await totals.innerText(),/已完成\s*33/);
-            assert.doesNotMatch(await totals.innerText(),/运行中/);
-            assert.match(await footer.locator("[data-studio-global-failures]").innerText(),/失败作业\s*10/);
-            assert.equal(await footer.locator("[data-studio-last-tick] time").getAttribute("datetime"),"2026-12-23T05:17:21Z");
-            assert.match(await footer.locator("[data-studio-budget]").innerText(),/120.*800.*已冻结\s*9/s);
-        }else assert.doesNotMatch(await footer.innerText(),/运行中|等待中|已完成|失败作业|33|已冻结|上次调度/);
+        assert.match(await totals.innerText(),/运行中\s*0/);
+        assert.match(await totals.innerText(),/等待中\s*4/);
+        assert.match(await totals.innerText(),/已完成\s*33/);
+        assert.match(await footer.locator("[data-studio-global-failures]").innerText(),/失败作业\s*10/);
+        assert.equal(await footer.locator("[data-studio-last-tick] time").getAttribute("datetime"),"2026-12-23T05:17:21Z");
+        assert.match(await footer.locator("[data-studio-budget]").innerText(),/120.*800.*已冻结\s*9/s);
         const first=page.locator("[data-studio-segment-board] [data-segment]").first(); await first.waitFor(); await page.evaluate(()=>document.fonts.ready);
         const firstRect=await first.boundingBox(),footRect=await page.locator("[data-studio-queue-bar]").boundingBox();
         console.log("GEOMETRY", JSON.stringify({width,height,firstCardY:firstRect.y,footerTop:footRect.y,visibleBoardHeight:footRect.y-firstRect.y}));
         if(wide){
             assert.ok(footRect.height<=40,"desktop footer remains a single compact line");
             assert.ok((await totals.boundingBox()).x>=8,"project counters start at the full-width footer inset");
-            assert.ok((await footer.locator("[data-studio-budget]").boundingBox()).x>width*.60,"keep budget near the right");
+            assert.ok((await footer.locator("[data-studio-budget]").boundingBox()).x>width*.55,"keep budget near the right");
             for(const el of [totals,footer.locator("[data-studio-global-failures]"),footer.locator("[data-studio-last-tick]"),footer.locator("[data-studio-budget]")]){
                 const box=await el.boundingBox(); assert.ok(box && box.y>=footRect.y && box.y+box.height<=height && box.x+box.width<width);
             }
@@ -119,13 +121,19 @@ try {
         if(process.env.STUDIO_SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"studio-status-"+width+".png")});
         const queue=page.locator("[data-studio-queue-toggle]"), q0=await queue.boundingBox();
         assert.ok(width-q0.x-q0.width<=16 && height-q0.y-q0.height<=6,"queue toggle at viewport bottom right");
-        const failX=wide?(await footer.locator("[data-studio-global-failures]").boundingBox()).x:null;
-        const countsX=wide?(await totals.boundingBox()).x:null;
+        const summarySnapshot=()=>footer.evaluate(el=>({html:el.innerHTML,text:el.innerText,scrollLeft:el.scrollLeft,
+            boxes:[el,...el.querySelectorAll('[data-studio-queue-count],[data-studio-global-failures],[data-studio-queue-retry],[data-studio-last-tick],[data-studio-budget]')].map(n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width,r.height]})}));
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),"footer must not cause horizontal page overflow");
+        const beforeSummary=await summarySnapshot();
+        const originalSummary=await footer.elementHandle();
+        const originalRetry=await footer.locator("[data-studio-queue-retry]").elementHandle();
         const original=await queue.elementHandle(); await queue.focus();
         const samePoint=async()=>{const x=q0.x+q0.width/2,y=q0.y+q0.height/2; if(phone)await page.touchscreen.tap(x,y);else await page.mouse.click(x,y);};
         for(const open of [true,false,true,false]){
             await samePoint();assert.equal(await queue.getAttribute("aria-expanded"),String(open));
-            if(wide){assert.equal((await footer.locator("[data-studio-global-failures]").boundingBox()).x,failX);assert.equal((await totals.boundingBox()).x,countsX);}
+            assert.deepEqual(await summarySnapshot(),beforeSummary,"opening or closing only changes the list and arrow");
+            assert.ok(await footer.evaluate((el,initial)=>el===initial,originalSummary),"summary DOM is persistent");
+            assert.ok(await footer.locator("[data-studio-queue-retry]").evaluate((el,initial)=>el===initial,originalRetry),"retry DOM is persistent");
             assert.deepEqual(await queue.boundingBox(),q0,"expand/collapse must not change hit rectangle");
             assert.ok(await queue.evaluate((el,initial)=>el===initial,original),"preserve the focused DOM button");
             if(open) {
@@ -151,16 +159,29 @@ try {
             }
             if(open && process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-open-"+width+".png")});
         }
+        if(phone){
+            await footer.evaluate(el=>{el.scrollLeft=el.scrollWidth;});
+            const scrolled=await summarySnapshot();assert.ok(scrolled.scrollLeft>0,"all mobile footer fields remain reachable");
+            await samePoint();assert.deepEqual(await summarySnapshot(),scrolled);
+            await samePoint();assert.deepEqual(await summarySnapshot(),scrolled);
+            await footer.evaluate(el=>{el.scrollLeft=0;});
+        }
         await queue.focus(); for(const key of ["Enter","Space"]) {await page.keyboard.press(key);assert.ok(await queue.evaluate(el=>document.activeElement===el),key+" moved focus: "+await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,600)));}
         assert.equal(await queue.getAttribute("aria-expanded"),"false");
         // Same mounted episode, driven by the existing production polling interval.
         if(width===2048){
+            const anchorBoxes=beforeSummary.boxes;
             longBudget=true;
             await footer.locator("[data-studio-budget]").filter({hasText:"9876543210"}).waitFor({timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            assert.match(await totals.innerText(),/运行中\s*12345/);
+            assert.deepEqual((await summarySnapshot()).boxes,anchorBoxes);
             emptyQueue=true;
-            await footer.locator("[data-studio-budget]").waitFor({state:"detached",timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            await footer.locator("[data-studio-budget]").filter({hasText:"已用 —"}).waitFor({timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            await footer.locator('[data-studio-queue-retry]:disabled').waitFor();
+            assert.deepEqual((await summarySnapshot()).boxes,anchorBoxes);
             emptyQueue=false;longBudget=false;
             await footer.locator("[data-studio-budget]").filter({hasText:"800"}).waitFor({timeout:45000});assert.deepEqual(await queue.boundingBox(),q0);
+            assert.deepEqual((await summarySnapshot()).boxes,anchorBoxes);
             await first.focus();await page.keyboard.press("Enter");await page.getByRole("dialog").waitFor();await page.keyboard.press("Escape");await page.getByRole("dialog").waitFor({state:"hidden"});
             console.log("Live counts/budget changes preserve the same anchor; Enter on a shot still opens its editor.");
         }
@@ -235,7 +256,12 @@ try {
         await press(dialog.getByRole("button",{name:"复制详情"}));
         assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/Full engine diagnostic/);
         await page.keyboard.press("Escape");await dialog.waitFor({state:"hidden"});
-        if(!wide) await press(page.locator("[data-studio-queue-toggle]"));
+        // Retry must work from the collapsed strip, including at touch widths.
+        const retryBeforeOpen=footer.getByRole("button",{name:"重试 10 个作业"});
+        if(await queue.getAttribute("aria-expanded")==="true")await press(queue);
+        await press(retryBeforeOpen);await page.getByRole("dialog").getByRole("button",{name:"确认重新排队"}).waitFor();
+        assert.equal(await queue.getAttribute("aria-expanded"),"false");
+        await page.keyboard.press("Escape");await page.getByRole("dialog").waitFor({state:"hidden"});
         const failures=footer.locator("[data-studio-global-failures]");
         await press(failures);assert.equal(await page.getByRole("tab",{name:"失败",exact:true}).getAttribute("aria-selected"),"true");
         const retry=footer.getByRole("button",{name:"重试 10 个作业"});
@@ -243,10 +269,11 @@ try {
         await page.keyboard.press("Escape");
         await goto("B");await board.waitFor({timeout:240000});await page.locator('[data-segment="c0"]').waitFor();
         assert.equal(await issue.count(),0);
-        if(wide){
-            assert.match(await footer.innerText(),/失败作业\s*10/);assert.match(await totals.innerText(),/运行中\s*2/);
-            assert.doesNotMatch(await totals.innerText(),/等待中/);assert.equal(await footer.locator("[data-studio-budget],[data-studio-last-tick]").count(),0);
-        }else assert.doesNotMatch(await footer.innerText(),/失败作业\s*10/);
+        assert.match(await footer.innerText(),/失败作业\s*10/);
+        assert.match(await totals.innerText(),/运行中\s*2/);
+        assert.match(await totals.innerText(),/等待中\s*0/);
+        assert.equal(await footer.locator("[data-studio-budget]").innerText(),"已用 —");
+        assert.match(await footer.locator("[data-studio-last-tick]").innerText(),/上次调度\s*—/);
         await press(page.locator("[data-studio-queue-toggle]"));assert.match(await footer.innerText(),/失败作业\s*10/);await press(page.locator("[data-studio-queue-toggle]"));
         if(phone) await press(page.locator('button[aria-controls~="studio-controls"]'));
         await press(page.getByRole("button",{name:"继续制作",exact:true}));await page.waitForFunction(()=>document.querySelector('[data-studio-capsule]')?.getAttribute('data-studio-capsule')!=="paused");
