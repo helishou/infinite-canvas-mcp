@@ -1,8 +1,8 @@
-import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import "./studio-queue-bar.css";
 import { useTranslation } from "react-i18next";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { App, Checkbox, Input } from "antd";
 import {
     ArrowLeft,
@@ -97,6 +97,7 @@ import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
+import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
@@ -610,7 +611,7 @@ function DramaStudioInner() {
     const navigate = useNavigate();
     const canvasHost = useWorkbenchCanvas();
     const { message, modal } = App.useApp();
-    const [query, setQuery] = useSearchParams();
+    const [query, updateQuery] = useStudioQueryNavigation();
     const folders = useCanvasStore((state) => state.folders);
     const hydrated = useCanvasStore((state) => state.hydrated);
 
@@ -732,11 +733,13 @@ function DramaStudioInner() {
     const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作"
         : requestedTab === "assets" ? "项目资产" : requestedTab === "settings" ? "设置" : requestedTab === "inbox" ? "待处理" : "制作";
     const setTopTab = (tab: TopTab, section?: string) => {
-        const params = studioNavigationParams(query);
-        if (tab === "制作") params.delete("studioTab");
-        else params.set("studioTab", tab === "设置" ? "settings" : tab === "项目资产" ? "assets" : "inbox");
-        if (section) params.set("studioSection", section); else params.delete("studioSection");
-        setQuery(params);
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            if (tab === "制作") params.delete("studioTab");
+            else params.set("studioTab", tab === "设置" ? "settings" : tab === "项目资产" ? "assets" : "inbox");
+            if (section) params.set("studioSection", section); else params.delete("studioSection");
+            return params;
+        });
     };
     const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
     const inboxNavigationRef = useRef(0);
@@ -1325,25 +1328,13 @@ function DramaStudioInner() {
         })();
     };
 
-    // 剧目切换：写回 URL，episodeId 清空让详情落到最新一集。
-    useEffect(() => {
-        if (!dramaId) return;
-        if (urlDramaId !== dramaId) {
-            const next = studioNavigationParams(query);
-            next.set("dramaId", dramaId);
-            next.delete("episodeId");
-            setQuery(next, { replace: true });
-        }
-    }, [dramaId, urlDramaId, query, setQuery]);
-
-    // 没有指定 episodeId 时，选中进度最靠前的一集（便于继续制作）。
-    useEffect(() => {
-        if (loading || episodes.length === 0 || query.get("episodeId")) return;
-        const focus = episodes.find((ep) => ep.status === "制作中") || episodes[episodes.length - 1];
-        const next = studioNavigationParams(query);
-        next.set("episodeId", focus.id);
-        setQuery(next, { replace: true });
-    }, [loading, episodes, query, setQuery]);
+    // Normalize initial defaults before input is painted, preserving newer tab/episode
+    // intents and using one owner-scoped replacement rather than two competing effects.
+    const focusEpisodeId = !loading && episodes.length
+        ? (episodes.find(ep => ep.status === "制作中") || episodes[episodes.length - 1]).id : undefined;
+    useLayoutEffect(() => {
+        updateQuery(current => defaultStudioSelection(current, urlDramaId, dramaId, focusEpisodeId), { replace: true });
+    }, [urlDramaId, dramaId, focusEpisodeId, query, updateQuery]);
 
     // 影策 awaitingMedia 的真实信号：手动放行模式未放行、script 已成功且 assets 仍 queued。
     // 只用它判「待生成」，避免把排队中/已拆镜未出片的集误计成待生成（左栏多一个分页）。
@@ -1525,26 +1516,33 @@ function DramaStudioInner() {
 
     const selectEpisode = (ep: StudioEpisode) => {
         setEpisodeRailOpen(false);
-        const next = studioNavigationParams(query);
-        next.set("episodeId", ep.id);
-        setQuery(next);
+        updateQuery(latest => {
+            const next = studioNavigationParams(latest);
+            next.set("episodeId", ep.id);
+            return next;
+        });
     };
 
     // [ / ] 上一集 / 下一集（对齐影策 detail.tsx:161-172）：输入框与修饰键不触发，边界不回绕。
-    // 依赖 query/setQuery 让监听闭包随 URL 更新；卸载时移除，避免热更新/切页后残留多个监听。
+    // 依赖 query/updateQuery 让监听闭包随 URL 更新；卸载时移除，避免热更新/切页后残留多个监听。
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             if (isTypingTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
             if (event.key !== "[" && event.key !== "]") return;
-            const activeId = selectedId || current?.id;
-            const idx = episodes.findIndex((ep) => ep.id === activeId);
-            if (idx < 0) return;
-            const neighbor = episodes[idx + (event.key === "]" ? 1 : -1)];
-            if (neighbor) selectEpisode(neighbor);
+            updateQuery(latest => {
+                if (latest.get("dramaId") !== dramaId) return null;
+                const idx = episodes.findIndex(ep => ep.id === latest.get("episodeId"));
+                const neighbor = idx < 0 ? undefined : episodes[idx + (event.key === "]" ? 1 : -1)];
+                if (!neighbor) return null;
+                const next = studioNavigationParams(latest);
+                next.set("episodeId", neighbor.id);
+                setEpisodeRailOpen(false);
+                return next;
+            });
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
-    }, [episodes, selectedId, current?.id, query, setQuery]);
+    }, [episodes, dramaId, updateQuery]);
 
     const openInCanvas = (target?: string | StudioCanvasTarget) => {
         if (!dramaId || !current) return;
@@ -1857,30 +1855,36 @@ function DramaStudioInner() {
     const openWorkspace = (next: DirectorWorkspace, focus?: { kind: "shot"; id: string }) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
-        const params = studioNavigationParams(query);
-        params.delete("studioTab"); params.delete("studioSection");
-        params.set("dramaId", dramaId);
-        params.set("episodeId", current.id);
-        params.set("workspace", next);
-        if (focus) params.set("target", focus.kind + ":" + focus.id);
-        setQuery(params);
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            params.delete("studioTab"); params.delete("studioSection");
+            params.set("dramaId", dramaId);
+            params.set("episodeId", current.id);
+            params.set("workspace", next);
+            if (focus) params.set("target", focus.kind + ":" + focus.id);
+            return params;
+        });
     };
 
     /** 从待处理卡片跳到某集的指定 workspace（制作=story，审阅=shots）。 */
     const openEpisodeWorkspace = (episodeId: string, next: DirectorWorkspace) => {
-        const params = studioNavigationParams(query);
-        params.delete("studioTab"); params.delete("studioSection");
-        params.set("episodeId", episodeId);
-        params.set("workspace", next);
-        setQuery(params);
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            params.delete("studioTab"); params.delete("studioSection");
+            params.set("episodeId", episodeId);
+            params.set("workspace", next);
+            return params;
+        });
     };
 
     /** 待处理 cast_failed：跳项目资产页并选中出错集（真实导航）。 */
     const openAssetsFor = (episodeId?: string) => {
-        const params = studioNavigationParams(query);
-        if (episodeId) params.set("episodeId", episodeId);
-        params.set("studioTab", "assets"); params.delete("studioSection");
-        setQuery(params);
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            if (episodeId) params.set("episodeId", episodeId);
+            params.set("studioTab", "assets"); params.delete("studioSection");
+            return params;
+        });
         setAssetsInitialSub("library");
         setAssetsInitialKind(undefined);
         setAssetsFocus(null);
@@ -2066,6 +2070,7 @@ function DramaStudioInner() {
         const chars = episodeSourceChars(cleanText);
         if (chars > EPISODE_SOURCE_CHARS)
             return void message.error(`本集原文 ${chars} 字，单集不超过 ${EPISODE_SOURCE_CHARS} 字，请拆成多集分别添加`);
+        const owner = pipelineOwner;
         const isAdd = draft.mode === "add";
         const title = episodeTitle.trim();
         const source = { sourceFormat: episodeFormat, sourceText: cleanText };
@@ -2078,10 +2083,12 @@ function DramaStudioInner() {
                 ? `已${isAdd ? "添加" : "插入"}第 ${created.episodeNumber} 集，原文已落库`
                 : `已${isAdd ? "添加" : "插入"}剧集`);
             setEpisodeDraft(null);
-            if (created) {
-                const next = studioNavigationParams(query);
-                next.set("episodeId", created.id);
-                setQuery(next);
+            if (created && activePipelineOwner.current === owner) {
+                updateQuery(latest => {
+                    const next = studioNavigationParams(latest);
+                    next.set("episodeId", created.id);
+                    return next;
+                });
             }
         } catch (error) {
             message.error(`${isAdd ? "添加" : "插入"}失败：${(error as Error).message}`);
@@ -2906,10 +2913,12 @@ function DramaStudioInner() {
                                 <select
                                     value={dramaId || ""}
                                     onChange={(e) => {
-                                        const next = studioNavigationParams(query);
-                                        next.set("dramaId", e.target.value);
-                                        next.delete("episodeId");
-                                        setQuery(next);
+                                        updateQuery(latest => {
+                                            const next = studioNavigationParams(latest);
+                                            next.set("dramaId", e.target.value);
+                                            next.delete("episodeId");
+                                            return next;
+                                        });
                                     }}
                                     className="h-10 w-full cursor-pointer appearance-none truncate rounded-md border border-transparent bg-transparent pr-5 text-base font-semibold transition-colors hover:bg-muted md:h-8"
                                     aria-label="切换剧目"
