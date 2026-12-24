@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer, preview } from "vite";
 import { createRequire } from "node:module";
 
 const dir=mkdtempSync(path.join(os.tmpdir(),"studio-live-video-"));
@@ -75,21 +75,30 @@ db.createTask("foreign","canvas-video",{projectId:"canvasB",nodeId:node,segmentI
 db.updateTask("foreign",{status:"running"});
 assert.equal((await read("/drama/episodes/A/production")).production.draft.director.source.segments[0].state.videoStatus,"running");
 let freezeProduction=true;
-const server=await createServer({root:path.resolve(import.meta.dirname,".."),server:{host:"127.0.0.1",port:0,hmr:false},optimizeDeps:{entries:["index.html"],include:["dayjs","zustand/react/shallow"]}});
-let browser;
+const webRoot=path.resolve(import.meta.dirname,"..");
+const production=process.argv.includes("--production");
+// CI already builds Web. Serve those actual production assets so a previous
+// canvas fixture's Vite dependency cache cannot trigger a mid-navigation reload.
+// Standalone development runs also use an isolated per-test optimization cache.
+const server=await (production
+    ? preview({root:webRoot,preview:{host:"127.0.0.1",port:0}})
+    : createServer({root:webRoot,cacheDir:path.join(dir,"vite"),server:{host:"127.0.0.1",port:0,hmr:false,watch:null},
+        optimizeDeps:{entries:["index.html"],include:["dayjs","zustand/react/shallow","antd/es/locale/en_US","antd/es/locale/zh_CN","dayjs/locale/zh-cn","@codemirror/lang-javascript","@uiw/react-codemirror"]}}));
+let browser,page;
+const errors=[],requests=[];
 try{
-    await server.listen();
+    if(!production) await server.listen();
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const origin="http://127.0.0.1:"+server.httpServer.address().port;
-    const page=await browser.newPage({viewport:{width:1800,height:1000}});
+    page=await browser.newPage({viewport:{width:1800,height:1000}});
     page.setDefaultTimeout(30000);
-    const errors=[];
     page.on("pageerror",e=>errors.push(e.message));
     await page.addInitScript(()=>sessionStorage.setItem("backend-connection",JSON.stringify({url:"http://127.0.0.1:17370",token:"fixture"})));
     await page.routeWebSocket("**/*",ws=>ws.url().startsWith(origin.replace("http:","ws:")+"/?")?ws.connectToServer():ws.close());
     await page.route("**/*",async route=>{
         const req=route.request(),url=new URL(req.url()),p=url.pathname;
         if(url.origin===origin&&req.method()==="GET"&&!/^\/(media|events|agent|api)\b/.test(p))return route.continue();
+        requests.push(req.method()+" "+p+url.search);
         if(p==="/drama/episodes/A/production"&&freezeProduction)return route.fulfill({json:frozen});
         if(/^\/drama\/episodes\/[^/]+\/production$/.test(p)||p==="/tasks"||p.startsWith("/tasks/")||p.startsWith("/drama/"+root+"/pipeline/status")||p.endsWith("/pipeline/cancel-job")){
             // Real authoritative HTTP routes, not response shims.
@@ -151,9 +160,16 @@ try{
     assert.equal(updates.filter(x=>/generate/.test(x.path)).length,0);
     console.log("PASS real Studio route + SQLite/HTTP: stale production snapshot vs live task, retained video, detached/foreign exclusion, one exact cancel, waiting job cancel, cross-episode reload");
 }catch(error){
-    console.log("BROWSER FAILURE",String(error));throw error;
+    console.error("BROWSER FAILURE",String(error),{
+        mode:production?"production":"development", url:page?.url(), errors, requests:requests.slice(-25),
+        cards:await page?.locator("[data-studio-segment-cover]").evaluateAll(covers=>covers.map(cover=>({
+            segment:cover.closest("[data-segment]")?.getAttribute("data-segment"), status:cover.getAttribute("data-studio-video-status"),
+        }))).catch(()=>[]),
+    });
+    throw error;
 }finally{
     await browser?.close();
-    await server.close();
+    if(production) await new Promise(resolve=>server.httpServer.close(resolve));
+    else await server.close();
     pipeline.stop();api.closeAllConnections();api.close();store.close();db.close();rmSync(dir,{force:true,recursive:true});
 }
