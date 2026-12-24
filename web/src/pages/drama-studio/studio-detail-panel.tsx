@@ -4039,7 +4039,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                     <Sparkles className="size-3 shrink-0" /><span className="truncate">{batchVideoModel ? modelLabel(batchVideoModel) : "视频模型：各段已选"}</span>
                                 </button>
                             </Dropdown>
-                            <Tooltip title="按标准档位下发本次出片；后端换算为对齐后的出片尺寸并写入实际工作流字段，不改动各段保存值">
+                            <Tooltip title="提交时保存到所选段的分辨率设置，并按模型要求对齐出片尺寸">
                                 <Dropdown
                                     trigger={["click"]}
                                     menu={{
