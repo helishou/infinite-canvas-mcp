@@ -7,11 +7,21 @@ export function summarizeBatchPreflight(readyCount: number, blockedCount: number
 }
 export type BatchPreflightSummary = ReturnType<typeof summarizeBatchPreflight>;
 
+/** Dialogue pacing diagnostics carry the exact authored line and current formal shot ordinals. */
+export type DialogueWarningDetails = {
+    utteranceId?: string; speakerSubjectId?: string; speakerName: string; text: string;
+    voiceover: boolean; delivery?: string; clipNumber?: number;
+    shots: Array<{ shotId: string; shotNumber?: number; shotInClip?: number }>;
+    startLocalFrame?: number; endLocalFrame?: number;
+    availableSeconds?: number; estimatedSeconds?: number; tailSeconds?: number;
+};
+export type DialogueAwareWarning = { code: string; message: string; dialogue?: DialogueWarningDetails };
+
 export type H3PreflightCause = { code: string; nodeId: string; segmentId: string; message: string; recoveryTaskId?: string };
-export type H3PreflightIssue = H3PreflightCause & { rootCause?: H3PreflightCause };
+export type H3PreflightIssue = H3PreflightCause & { rootCause?: H3PreflightCause; dialogue?: DialogueWarningDetails };
 
 export type H3ExecutionPreview = {
-    ready: boolean; batch: BatchPreflightSummary; reusedTargets?: Array<{ nodeId: string; segmentId: string }>; readyTargets?: Array<{ nodeId: string; segmentId: string }>; blockedTargets?: H3PreflightIssue[]; warnings?: Array<{ code: string; message: string }>; revision: number; planHash: string;
+    ready: boolean; batch: BatchPreflightSummary; reusedTargets?: Array<{ nodeId: string; segmentId: string }>; readyTargets?: Array<{ nodeId: string; segmentId: string }>; blockedTargets?: H3PreflightIssue[]; warnings?: DialogueAwareWarning[]; revision: number; planHash: string;
     clips: Array<{ nodeId: string; segmentId: string; savedRuntime: Record<string, unknown>; effectiveRuntime: Record<string, unknown>; parameterSources: Record<string, string>; policy: string;
         expectedDimensions: { firstPass: { width: number; height: number } | null; final: { width: number; height: number } | null }; promptHash: string; subjectMap?: H3SubmissionSubject[]; referenceMap: Array<Record<string, unknown>> }>;
     diagnostics: H3PreflightIssue[];

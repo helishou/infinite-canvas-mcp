@@ -8,7 +8,7 @@ import { canonicalProduction, productionImageModel, productionSceneEntries, type
 import { assertReferenceCompilation, productionImageInput, REFERENCE_PROMPT_IDENTITY_ISSUE } from '@basketikun/canvas-agent/reference-contract';
 import { resolveH3Runtime, h3StoryboardIssues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
 import { resolveCanvasImageReferencesByIds } from '../canvas/image-references.js';
-import type { CanvasGenerationCommand } from '@basketikun/canvas-agent/generation-contract';
+import type { CanvasGenerationCommand, DialogueAwareWarning } from '@basketikun/canvas-agent/generation-contract';
 import type { CanvasProject } from '../db.js';
 import { productionSceneIdsForShots } from './production-layout.js';
 
@@ -31,7 +31,7 @@ export type CanvasExecutionTarget = {
 export type CanvasExecutionSnapshot = {
     schemaVersion: 1; inputBasis: 'canvas' | 'published'; canvasId: string; canvasRevision: number; sourceHash: string;
     project: CanvasProject; defaults: Record<string, unknown>; targets: CanvasExecutionTarget[];
-    blockedTargets: Array<{ targetId: string; code: string; message: string }>; warnings: Array<{ targetId: string; code: string; message: string }>;
+    blockedTargets: Array<{ targetId: string; code: string; message: string }>; warnings: Array<{ targetId: string } & DialogueAwareWarning>;
     planHash: string;
 };
 

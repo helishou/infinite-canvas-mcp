@@ -1,5 +1,5 @@
 import { REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
-import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue } from "@basketikun/canvas-agent/generation-contract";
+import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue, type DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning, indexH3Boundaries, unverifiedFormalHistoryTake, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
@@ -835,9 +835,9 @@ export class H3RunPlanner {
      * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
      * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
      */
-    projectWithDerivedStoryboard(projectId: string, project = this.clips.getProject(projectId)): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[]; scheduleIssues: Map<string, { code: string; message: string }>; dialogueWarnings: Map<string, Array<{ code: string; message: string }>> } {
+    projectWithDerivedStoryboard(projectId: string, project = this.clips.getProject(projectId)): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[]; scheduleIssues: Map<string, { code: string; message: string }>; dialogueWarnings: Map<string, DialogueAwareWarning[]> } {
         const scheduleIssues = new Map<string, { code: string; message: string }>();
-        const dialogueWarnings = new Map<string, Array<{ code: string; message: string }>>();
+        const dialogueWarnings = new Map<string, DialogueAwareWarning[]>();
         if (!project) return { project: undefined, stale: [], missingTiming: [], scheduleIssues, dialogueWarnings };
         const resolve = this.stores.projects.getStoryboardTrackResolver?.(projectId);
         const stale: string[] = [], missingTiming: string[] = [];

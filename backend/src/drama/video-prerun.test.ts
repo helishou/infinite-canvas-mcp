@@ -238,3 +238,19 @@ test("剧目未设画幅：报告 notes 提示一次，不逐段刷警告", () =
     assert.equal(report.failed, 1);
     assert.deepEqual(report.items[0].issues, [message, "普通提醒"]);
 });
+
+test("structured dialogue warning is kept once, without truncation and without changing severity", () => {
+    const longLine = "还没结束的台词。".repeat(50);
+    const warning = { code: "DIALOGUE_WINDOW_TIGHT", message: `第1镜 · 林：时窗只有 4.50 秒，估算需 5.92 秒。原台词：「${longLine}」`,
+        dialogue: { utteranceId: "u1", speakerName: "林", voiceover: true, text: longLine, shots: [{ shotId: "s1", shotNumber: 1 }], availableSeconds: 4.5, estimatedSeconds: 5.92 } };
+    const report = planVideoPrerun({ segments: [segment({ dialogueWarnings: [warning, { ...warning }], inputWarnings: [warning.message, "其他提醒"] })] });
+    assert.equal(report.ok, true);
+    assert.equal(report.items[0].status, "warning");
+    assert.deepEqual(report.items[0].dialogueWarnings, [warning]);
+    assert.deepEqual(report.items[0].issues, ["其他提醒"]);
+    const red = planVideoPrerun({ segments: [segment({ dialogueWarnings: [warning], compilationIssues: ["提示词超长"] })] });
+    assert.equal(red.failed, 1);
+    assert.equal(red.items[0].status, "error");
+    assert.deepEqual(red.items[0].issues, ["提示词超长"]);
+    assert.deepEqual(red.items[0].dialogueWarnings, [warning]);
+});

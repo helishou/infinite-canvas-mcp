@@ -1,4 +1,4 @@
-import type { BatchPreflightSummary } from "../canvas/generation-contract.js";
+import type { BatchPreflightSummary, DialogueAwareWarning } from "../canvas/generation-contract.js";
 import { z } from "zod";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
 export { productionSceneEntries, productionScriptGroups } from "./production-directory.js";
@@ -1130,7 +1130,7 @@ export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | Diagno
 
 export type IdentityPicturePreview = { suggestionCount: number; shotCount: number; targetCount: number;
     updatedCanvasTargetCount: number; alreadyBoundCanvasTargetCount: number; sourceOnlyTargetCount: number };
-export type ProductionPreflight = { identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
+export type ProductionPreflight = { identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string } & DialogueAwareWarning>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 
 export type ProductionScene = z.infer<typeof productionSceneSchema>;

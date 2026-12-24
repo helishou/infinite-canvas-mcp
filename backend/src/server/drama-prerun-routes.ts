@@ -173,7 +173,8 @@ async function buildVideoPrerunReport(
             let manifest = list(raw.referenceBindings);
             const params = extractParams(raw as H3Segment, options.execution?.params ?? {}, metadata, defaults);
             const trackKey = storyboardTargetKey(nodeId, segmentId);
-            const inputWarnings = (dialogueWarnings.get(trackKey) || []).map(item => item.message);
+            const dialogue = dialogueWarnings.get(trackKey) || [];
+            const inputWarnings: string[] = [];
             if (dependencyWarning) inputWarnings.push(dependencyWarning);
             const schedule = scheduleIssues.get(trackKey);
             if (schedule) compilationIssues.push(schedule.message);
@@ -214,7 +215,7 @@ async function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues, inputWarnings, taskMode, runtimeImageCount,
+                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount,
                 title: text(raw.title || node.title),
                 prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),
@@ -260,7 +261,11 @@ async function buildVideoPrerunReport(
         for (const warning of execution.warnings) {
             const segment = byTarget.get(clipKey(warning.nodeId, warning.segmentId));
             if (!segment) throw new Error("PRERUN_TARGETS_INVALID: 执行计划与所选 Clip 不一致");
-            if (!segment.inputWarnings?.includes(warning.message)) segment.inputWarnings?.push(warning.message);
+            if (warning.dialogue) {
+                const list = segment.dialogueWarnings ??= [];
+                if (!list.some(row => row.code === warning.code && row.message === warning.message
+                    && row.dialogue?.utteranceId === warning.dialogue?.utteranceId)) list.push(warning);
+            } else if (!segment.inputWarnings?.includes(warning.message)) segment.inputWarnings?.push(warning.message);
         }
         for (const issue of execution.diagnostics) {
             const segment = byTarget.get(clipKey(issue.nodeId, issue.segmentId));

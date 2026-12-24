@@ -12,6 +12,8 @@
  *
  * 纯函数：不 import DB / fs / service，媒体就绪状态由调用方（路由层）注入，便于单测穷举分支。
  */
+import type { DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
+
 export const PRERUN_PROMPT_MAX_CHARS = 16000;
 /** H3 单段时长上限（秒）；超出只警告，不阻止生成。 */
 export const PRERUN_MAX_DURATION_SECONDS = 60;
@@ -60,6 +62,7 @@ export type PrerunSegment = {
     dependencyIssue?: string;
     compilationIssues?: string[];
     inputWarnings?: string[];
+    dialogueWarnings?: DialogueAwareWarning[];
     videoGeometry?: PrerunVideoGeometry;
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
@@ -96,6 +99,8 @@ export type PrerunItem = {
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
+    /** Exact original lines and internal locator IDs accompany shortened display issues. */
+    dialogueWarnings?: DialogueAwareWarning[];
     /** 影策 spec：模型 + 时长等可读规格。 */
     spec?: string;
     /** 影策 quote：本地无计价，标注跳过，不伪造数字。 */
@@ -168,9 +173,10 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
     for (const [index, segment] of input.segments.entries()) {
         let level: "ok" | "warning" | "error" = "ok";
         const issues: string[] = [];
+        const dialogueMessages = new Set(segment.dialogueWarnings?.map(row => row.message));
         const seen = new Set<string>();
         const recordIssue = (message: string) => {
-            if (seen.has(message)) return;
+            if (seen.has(message) || dialogueMessages.has(message)) return;
             seen.add(message);
             issues.push(truncateRunes(message, 160));
         };
@@ -183,6 +189,9 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         if (segment.dependencyIssue) fail(segment.dependencyIssue);
         segment.compilationIssues?.forEach(fail);
         segment.inputWarnings?.forEach(warn);
+        // Preserve the old warning level, even if another hard issue makes
+        // this entire segment red. Structured warnings render separately.
+        if (segment.dialogueWarnings?.length && level === "ok") level = "warning";
 
         const references = (Array.isArray(segment.references) ? segment.references : []).filter(ref => ref && ref.enabled !== false);
         const runtimeImageCount = segment.runtimeImageCount || 0;
@@ -267,6 +276,10 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
             status: level,
         };
         if (issues.length) item.issues = issues;
+        if (segment.dialogueWarnings?.length) {
+            const unique = new Map(segment.dialogueWarnings.map(row => [JSON.stringify([row.code, row.dialogue?.utteranceId, row.dialogue?.shots, row.message]), row]));
+            item.dialogueWarnings = [...unique.values()];
+        }
         if (spec) item.spec = spec;
         if (model) item.quote = "跳过：本地无计价准入，不产生费用";
         if (model || input.pricingSkipped) item.note = "本地无计价/准入试算，跳过；体检不创建任务、不扣费";

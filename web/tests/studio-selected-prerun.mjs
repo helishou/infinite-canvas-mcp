@@ -40,8 +40,14 @@ try {
     let resumes = 0;
     page.on("pageerror", error => errors.push(error.message));
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
+    const originalLine = "那扇门怎么还是打不开？".repeat(12);
+    const dialogueWarning = { code: "DIALOGUE_WINDOW_TIGHT",
+        message: `第7镜（本段第2镜） · 林舟（画外音/OS）：对白时窗只有 4.50 秒，估算需 5.92 秒（少 1.42 秒）。原台词：「${originalLine}」；请提前开口或调整正式时长`,
+        dialogue: { utteranceId: "UTT:test:7:1", speakerName: "林舟", voiceover: true, text: originalLine, clipNumber: 2,
+            shots: [{ shotId: "shot-7", shotNumber: 7, shotInClip: 2 }], availableSeconds: 4.5, estimatedSeconds: 5.92 }
+    };
     await page.route("**/*", async route => {
-        const request = route.request();
+            const request = route.request();
         const url = new URL(request.url());
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         const json = { ok: true, assets: [], episodes: [], tasks: [], projects: [], logs: [], versions: [], clipVideos: [],
@@ -58,6 +64,11 @@ try {
             const selected = payload.targets && !unsupportedScope ? new Set(payload.targets.map(key)) : null;
             const items = targets.map((target, i) => ({ ...target, index: i, targetId: source.segments[i].id,
                 title: source.segments[i].title, status: (i || predecessorRequired) ? "error" : "ok",
+                ...(i ? { dialogueWarnings: [dialogueWarning, {
+                    code: dialogueWarning.code, message: "第8镜（本段第3镜） · 苏：对白时窗只有 0.50 秒，估算需 1.10 秒。原台词：「别过去。」",
+                    dialogue: { ...dialogueWarning.dialogue, utteranceId: "UTT:short:1", speakerName: "苏", text: "别过去。",
+                        shots: [{ shotId: "shot-8", shotNumber: 8, shotInClip: 3 }], availableSeconds: .5, estimatedSeconds: 1.1 }
+                }] } : {}),
                 issues: i ? ["提示词里的 <Picture 4> 没有对应的参考连线"]
                     : predecessorRequired ? ["本段启用了尾帧续接，依赖上一段「门外」的已归档视频"] : [],
             })).filter(item => !selected || selected.has(key(item)));
@@ -106,6 +117,18 @@ try {
     await report.getByText(/<Picture 4>.*没有对应的参考连线/).first().waitFor();
     assert.deepEqual(preflights[1].targets, [targets[1]]);
     assert.match(await report.innerText(), /第 2 段/);
+    const shortTip = report.locator("[data-studio-prerun-dialogue] summary").filter({ hasText: "别过去。" });
+    await shortTip.waitFor();
+    assert.match(await shortTip.innerText(), /第8镜.*苏.*别过去。/);
+    const dialogueTip = report.locator("[data-studio-prerun-dialogue] details").filter({ hasText: "林舟" });
+    await dialogueTip.waitFor();
+    assert.equal(await dialogueTip.count(), 1);
+    assert.match(await dialogueTip.locator("summary").innerText(), /第7镜.*林舟.*4\.50 秒.*5\.92 秒.*1\.42 秒/);
+    assert.ok(!(await dialogueTip.locator("summary").innerText()).includes(originalLine));
+    await dialogueTip.locator("summary").click();
+    assert.ok((await dialogueTip.innerText()).includes(originalLine));
+    assert.ok((await dialogueTip.innerText()).includes("UTT:test:7:1"));
+
     assert.equal(submits.length, 1, "a selected broken target must still block generation");
 
     assert.equal(await page.locator("[data-studio-prerun-submit-passed]").count(), 0, "all blocks means no confirmation entry");

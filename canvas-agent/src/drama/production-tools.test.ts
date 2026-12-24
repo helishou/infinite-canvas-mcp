@@ -233,3 +233,17 @@ test("expired production GET chunks restart the exact tool, scope and historical
     await assert.rejects(executeProductionTool(api, "production_edit", { kind: "episode", id: "ep", operationId: "o", expectedRevision: 3, ops: [{ type: "set_settings", patch: { parallelScenes: false } }] }), err => err === error);
     assert.equal(calls.length, 2);
 });
+
+test("warning-only generation summary links directly to full readable dialogue warnings", async () => {
+    const warning = { targetId: "segment:C11", code: "DIALOGUE_WINDOW_TIGHT",
+        message: "第3镜 · 林舟：对白时窗只有 4.50 秒，估算需 5.92 秒。原台词：『门为什么打不开？』",
+        dialogue: { utteranceId: "UTT:3:1", text: "门为什么打不开？", speakerName: "林舟", voiceover: true, shots: [{ shotId: "s3", shotNumber: 3 }], availableSeconds: 4.5, estimatedSeconds: 5.92 } };
+    const transport = { get: async () => ({}), post: async () => ({ preflight: { valid: true, generationReady: true,
+        revision: 3, readyTargets: ["segment:C11"], blockedTargets: [], warnings: [warning], diagnostics: [] } }) };
+    const input = { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "summary" };
+    const summary: any = await executeProductionTool(transport, "production_preflight", input);
+    assert.equal(summary.preflight.counts.warnings, 1);
+    assert.equal(summary.preflight.nextRead.input.view, "targets");
+    const full: any = await executeProductionTool(transport, "production_preflight", summary.preflight.nextRead.input);
+    assert.deepEqual(full.preflight.items.find((row: any) => row.status === "warning"), { ...warning, status: "warning" });
+});

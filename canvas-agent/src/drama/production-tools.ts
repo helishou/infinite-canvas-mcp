@@ -247,7 +247,7 @@ function projectPreflight(response: any, input: { kind: string; id: string; acti
     const encode = (value: { offset?: number; chunkIndex?: number; byteOffset?: number }) => Buffer.from(JSON.stringify({ binding, ...value })).toString("base64url");
     if (input.view === "summary") {
         const { diagnostics = [], readyTargets = [], blockedTargets = [], warnings = [], ...meta } = source;
-        return { ...response, preflight: { ...meta, view: "summary", counts: { diagnostics: diagnostics.length, readyTargets: readyTargets.length, blockedTargets: blockedTargets.length, warnings: warnings.length }, nextRead: { tool: "production_preflight", input: { kind: input.kind, id: input.id, action: input.action, request: input.request, view: blockedTargets.length ? "targets" : "diagnostics", pageSize: 20 } } } };
+        return { ...response, preflight: { ...meta, view: "summary", counts: { diagnostics: diagnostics.length, readyTargets: readyTargets.length, blockedTargets: blockedTargets.length, warnings: warnings.length }, nextRead: { tool: "production_preflight", input: { kind: input.kind, id: input.id, action: input.action, request: input.request, view: blockedTargets.length || warnings.length ? "targets" : "diagnostics", pageSize: 20 } } } };
     }
     const list = input.view === "targets" ? [...(source.readyTargets || []).map((targetId: string) => ({ targetId, status: "ready" })), ...(source.blockedTargets || []).map((item: any) => ({ ...item, status: "blocked" })), ...(source.warnings || []).map((item: any) => ({ ...item, status: "warning" }))] : (source.diagnostics || []);
     const position = decode();

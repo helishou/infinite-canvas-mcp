@@ -1,10 +1,62 @@
+import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
+import type { DialogueWarningDetails } from "@basketikun/canvas-agent/generation-contract";
 import { sourceClipTiming } from "./clip-timing.js";
 
 type Row = Record<string, unknown>;
-type WindowWarning = { code: "DIALOGUE_WINDOW_TIGHT" | "DIALOGUE_CLIP_TAIL_TIGHT" | "DIALOGUE_CROSSES_CLIP" | "DIALOGUE_REPEATED"; message: string };
+export type WindowWarning = { code: "DIALOGUE_WINDOW_TIGHT" | "DIALOGUE_CLIP_TAIL_TIGHT" | "DIALOGUE_CROSSES_CLIP" | "DIALOGUE_REPEATED"; message: string; dialogue?: DialogueWarningDetails };
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.map(record) : [];
 const seconds = (value: number) => (value / 1000).toFixed(2);
+
+type Numbering = ReturnType<typeof productionNumbering>;
+const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+const positive = (value: number | null | undefined) => typeof value === "number" && value > 0 ? value : undefined;
+
+function speakerName(source: Row, line: Row) {
+    const speakerId = text(line.speakerSubjectId);
+    const subject = speakerId ? rows(source.subject_registry).find(row => row.id === speakerId) : undefined;
+    const entityId = text(record(subject?.entityRef).id);
+    const characters = rows(source.character_registry);
+    const character = characters.find(row => row.id === entityId) || characters.find(row => row.id === speakerId);
+    return text(character?.name) || text(character?.display_name) || text(subject?.display_name) || text(subject?.name)
+        || text(line.speakerName) || "说话人未登记";
+}
+
+function dialogueDetails(source: Row, line: Row, numbering: Numbering, shotIds: string[], targetId: string): DialogueWarningDetails {
+    const clip = numbering.clips.find(row => row.segmentId === targetId);
+    const start = record(line.start), end = record(line.end);
+    const startId = text(start.shotId), endId = text(end.shotId);
+    const startOrdinal = shotIds.indexOf(startId), endOrdinal = shotIds.indexOf(endId);
+    const first = numbering.shots.findIndex(row => row.shotId === startId), last = numbering.shots.findIndex(row => row.shotId === endId);
+    const ids = startOrdinal >= 0 && endOrdinal >= startOrdinal
+        ? shotIds.slice(startOrdinal, endOrdinal + 1)
+        : first >= 0 && last >= first ? numbering.shots.slice(first, last + 1).map(row => row.shotId)
+        : [...new Set([startId, endId].filter(Boolean))];
+    return {
+        ...(text(line.id) ? { utteranceId: text(line.id) } : {}),
+        ...(text(line.speakerSubjectId) ? { speakerSubjectId: text(line.speakerSubjectId) } : {}),
+        speakerName: speakerName(source, line), text: String(line.text), voiceover: line.voiceover === true,
+        ...(text(line.delivery) ? { delivery: text(line.delivery) } : {}),
+        ...(clip ? { clipNumber: clip.clipNumber } : {}),
+        shots: ids.map(shotId => ({ shotId,
+            shotNumber: positive(numbering.shots.find(row => row.shotId === shotId)?.shotNumber),
+            shotInClip: positive(clip?.shots.find(row => row.shotId === shotId)?.shotInClip),
+        })),
+        ...(typeof start.localFrame === "number" ? { startLocalFrame: start.localFrame } : {}),
+        ...(typeof end.localFrame === "number" ? { endLocalFrame: end.localFrame } : {}),
+    };
+}
+
+function dialogueLabel(dialogue: DialogueWarningDetails) {
+    const global = dialogue.shots.map(row => row.shotNumber);
+    const local = dialogue.shots.map(row => row.shotInClip);
+    const range = (numbers: Array<number | undefined>) => numbers.length && numbers.every(Boolean)
+        ? numbers.length > 1 ? `第${numbers[0]}–${numbers.at(-1)}镜` : `第${numbers[0]}镜` : "";
+    const globalLabel = range(global), localLabel = range(local);
+    const shotsLabel = globalLabel ? globalLabel + (localLabel && localLabel !== globalLabel ? `（本段${localLabel}）` : "")
+        : localLabel ? `本段${localLabel}` : "镜号未登记";
+    return `${shotsLabel} · ${dialogue.speakerName}${dialogue.voiceover ? "（画外音/OS）" : ""}`;
+}
 
 /** A pacing estimate, never a transcript check or reason to discard a manual edit. */
 export function clipDialogueWarnings(source: Row | undefined, targetId: string): WindowWarning[] {
@@ -21,22 +73,29 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
         cursor += frames;
         return [shot.id, { begin, frames }] as const;
     }));
+    const numbering = productionNumbering(source);
+    const shotIds = timing.shots.map(shot => shot.id);
     const warning: WindowWarning[] = [];
-    let latest: { id: string; end: number } | undefined;
+    const seenIds = new Set<string>();
+    let latest: { dialogue: DialogueWarningDetails; end: number } | undefined;
     for (const line of rows(source.utterances)) {
         if (typeof line.text !== "string" || !line.text.trim()) continue;
+        // A repeated reference to the same utterance ID is not a second line.
+        const lineId = text(line.id);
+        if (lineId && seenIds.has(lineId)) continue;
+        if (lineId) seenIds.add(lineId);
         const start = record(line.start), end = record(line.end);
         const a = slots.get(String(start.shotId ?? "")), b = slots.get(String(end.shotId ?? ""));
-        const id = String(line.id || "未编号对白");
+        const dialogue = dialogueDetails(source, line, numbering, shotIds, targetId);
         if (!a || !b) {
-            if (a || b) warning.push({ code: "DIALOGUE_CROSSES_CLIP", message: `对白 ${id} 跨越 Clip 边界；请保留整句或先调整正式镜头分组` });
+            if (a || b) warning.push({ code: "DIALOGUE_CROSSES_CLIP", dialogue, message: `${dialogueLabel(dialogue)}：对白「${dialogue.text}」跨越 Clip 边界；请保留整句或先调整正式镜头分组` });
             continue;
         }
         const from = start.localFrame, to = end.localFrame;
         if (typeof from !== "number" || typeof to !== "number" || !Number.isInteger(from) || !Number.isInteger(to) ||
             from < 0 || from >= a.frames || to < 0 || to > b.frames || b.begin + to <= a.begin + from) continue;
         const endFrame = b.begin + to;
-        if (!latest || latest.end < endFrame) latest = { id, end: endFrame };
+        if (!latest || latest.end < endFrame) latest = { dialogue, end: endFrame };
         const delivery = String(line.delivery || "");
         const relaxed = /缓慢|低语|轻声|迟疑|哽咽|停顿|slow|whisper|hesitat/i.test(delivery);
         const han = (line.text.match(/\p{Script=Han}/gu) || []).length;
@@ -46,10 +105,12 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
         const need = (han / (relaxed ? 3.2 : 4.5) + words / (relaxed ? 2.0 : 2.7)) * 1000 + pauses;
         const window = (endFrame - a.begin - from) * frameMs;
         if (need > window + frameMs) warning.push({ code: "DIALOGUE_WINDOW_TIGHT",
-            message: `对白 ${id} 在正式镜头中只有 ${seconds(window)} 秒，按台词长度和表演方式估算需 ${seconds(need)} 秒；请提前开口或调整正式时长` });
+            dialogue: { ...dialogue, availableSeconds: window / 1000, estimatedSeconds: need / 1000 },
+            message: `${dialogueLabel(dialogue)}：对白时窗只有 ${seconds(window)} 秒，估算需 ${seconds(need)} 秒（少 ${seconds(need - window)} 秒）。原台词：「${dialogue.text}」；请提前开口或调整正式时长` });
     }
     if (latest && (cursor - latest.end) * frameMs + frameMs < 500) warning.push({ code: "DIALOGUE_CLIP_TAIL_TIGHT",
-        message: `末句 ${latest.id} 说完到 Clip 结尾只剩 ${seconds((cursor - latest.end) * frameMs)} 秒；建议在原镜内留至少 0.50 秒收尾，不另加镜头` });
+        dialogue: { ...latest.dialogue, tailSeconds: (cursor - latest.end) * frameMs / 1000 },
+        message: `${dialogueLabel(latest.dialogue)}：末句说完到 Clip 结尾只剩 ${seconds((cursor - latest.end) * frameMs)} 秒。原台词：「${latest.dialogue.text}」；建议在原镜内留至少 0.50 秒收尾，不另加镜头` });
     return warning;
 }
 

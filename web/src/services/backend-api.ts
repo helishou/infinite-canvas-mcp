@@ -5,7 +5,7 @@ import { getBackendTokenShared } from "@/lib/backend-token";
 import { backendConnection } from "@/lib/backend-connection";
 import { coalesceInFlightRequest } from "@/lib/in-flight-request";
 import { nanoid } from "nanoid";
-import type { CanvasGenerationCommand, CanvasGenerationStartResult, CanvasLoopPrepare } from "@basketikun/canvas-agent/generation-contract";
+import type { CanvasGenerationCommand, CanvasGenerationStartResult, CanvasLoopPrepare, DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
 import { CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
 import { ensureCanvasDraftLease } from "@/lib/canvas/canvas-draft-session";
 import { browserOperationName, watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
@@ -754,7 +754,7 @@ export type StudioSubmissionImage = { ordinal: number; label: string; storageKey
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
 }, signal: AbortSignal) {
-    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string; warnings?: Array<{ code: string; message: string }>; tailFrameConstraint?: "soft_reference" | "none" }>(
+    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string; warnings?: DialogueAwareWarning[]; tailFrameConstraint?: "soft_reference" | "none" }>(
         "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
 }
 type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier;
@@ -956,6 +956,7 @@ export type VideoPrerunItem = {
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
+    dialogueWarnings?: DialogueAwareWarning[];
     spec?: string;
     quote?: string;
     note?: string;

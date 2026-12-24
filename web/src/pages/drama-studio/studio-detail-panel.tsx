@@ -4193,6 +4193,21 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                         {item.issues?.length ? (
                                             <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
                                         ) : null}
+                                        {item.dialogueWarnings?.length ? (
+                                            <div className="mt-1 grid gap-1 text-amber-600 dark:text-amber-300/90" data-studio-prerun-dialogue>
+                                                {item.dialogueWarnings.map((warning, i) => {
+                                                    const dialogue = warning.dialogue;
+                                                    if (!dialogue) return <p className="break-words" key={i}>{warning.message}</p>;
+                                                    const long = [...dialogue.text].length > 72;
+                                                    const summary = long ? warning.message.replace(dialogue.text, [...dialogue.text].slice(0, 72).join("") + "…") : warning.message;
+                                                    return <details key={`${warning.code}:${dialogue.utteranceId || i}:${i}`} className="min-w-0">
+                                                        <summary className={cn("break-words whitespace-pre-wrap", long && "cursor-pointer")}>{summary}</summary>
+                                                        {long ? <p className="mt-1 whitespace-pre-wrap break-words">原台词：{dialogue.text}</p> : null}
+                                                        <p className="break-all text-[10px] text-muted-foreground/80">定位：{dialogue.shots.map(shot => `镜头 ${shot.shotId}`).join(" / ")}{dialogue.utteranceId ? ` · 对白 ${dialogue.utteranceId}` : ""}</p>
+                                                    </details>;
+                                                })}
+                                            </div>
+                                        ) : null}
                                     </div>
                                 );
                             })}

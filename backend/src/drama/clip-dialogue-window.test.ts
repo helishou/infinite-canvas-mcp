@@ -44,3 +44,37 @@ test("静态检查拦截正文中同一句对白超出剧本预期次数", () =>
     const clean = "detailed_description:\n<Subject 1> says: <d>[Chinese] 既然知罪，就把龙宫财宝还给百姓</d>\n";
     assert.deepEqual(dialogueRepeatWarnings(clean, s, "clip-1"), []);
 });
+
+test("formal ordinals, coupled speaker and the original long line survive warnings without exposing internal ids as text", () => {
+    const utterance = { ...line("UTT:opaque:1", "我还没有想到为什么这扇门永远打不开。".repeat(9), shot("c", 10), shot("c", 60), "轻声"),
+        speakerSubjectId: "SUB_X", voiceover: true };
+    const s = { ...source(utterance, utterance), shots: [{ id: "c", story_order: 20, duration_frames: 100 }, { id: "a", story_order: 10, duration_frames: 100 }, { id: "b", story_order: 15, duration_frames: 100 }],
+        subject_registry: [{ id: "SUB_X", entityRef: { id: "X", kind: "character" } }], character_registry: [{ id: "X", name: "林舟" }] };
+    const warnings = clipDialogueWarnings(s, "clip-2");
+    assert.equal(warnings.length, 1);
+    const warning = warnings[0], detail = warning.dialogue!;
+    assert.match(warning.message, /第3镜（本段第1镜） · 林舟（画外音\/OS）/);
+    assert.match(warning.message, /时窗只有 2\.00 秒，估算需/);
+    assert.ok(warning.message.includes(utterance.text));
+    assert.ok(!warning.message.includes(utterance.id));
+    assert.equal(detail.utteranceId, utterance.id);
+    assert.deepEqual(detail.shots, [{ shotId: "c", shotNumber: 3, shotInClip: 1 }]);
+    assert.equal(detail.clipNumber, 2);
+    assert.equal(detail.availableSeconds, 2);
+    assert.ok(detail.estimatedSeconds! > 2 && detail.estimatedSeconds! < 180);
+});
+
+test("one shared sentence spanning two shots is one warning, different utterance IDs are not collapsed", () => {
+    const first = { ...line("same1", "为什么还没有打开门？", shot("a", 98), shot("b", 8)), speakerName: "甲" };
+    const second = { ...line("same2", first.text, shot("b", 20), shot("b", 28)), speakerSubjectId: "unresolved" };
+    const s = source(first, second);
+    const warnings = clipDialogueWarnings(s, "clip-1");
+    assert.equal(warnings.length, 2);
+    assert.deepEqual(warnings.map(row => row.dialogue!.utteranceId), ["same1", "same2"]);
+    assert.deepEqual(warnings[0].dialogue!.shots.map(row => row.shotNumber), [1, 2]);
+    assert.match(warnings[0].message, /第1–2镜 · 甲/);
+    assert.match(warnings[1].message, /第2镜 · 说话人未登记/);
+    assert.equal(warnings[1].dialogue!.speakerSubjectId, "unresolved");
+    assert.equal(warnings[1].dialogue!.text, first.text);
+    assert.doesNotMatch(warnings[1].message, /unresolved/);
+});
