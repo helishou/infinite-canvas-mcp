@@ -520,3 +520,35 @@ test("上一轮还有段在生成中：即便已有段终态失败也不接管�
         assert.equal(f.store.jobPayload(f.store.job(`${DRAMA}:${EPISODE}:render`)!).episodeRun.operationId, OP);
     } finally { f.close(); }
 });
+
+test("手动逐段重试旧整集段作业：清掉过期整集计划，按当前制作输入重新提交", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const job = videoJobs(f.store)[0];
+        f.store.fail(job.id, "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 整集入队后制作输入已变化，未提交");
+        const revived = await f.pipeline.generateSegments(DRAMA, EPISODE, ["seg-a"]);
+        assert.equal(revived.created, 1);
+        const row = f.store.job(job.id)!;
+        const payload = f.store.jobPayload(row);
+        assert.equal(row.status, "queued");
+        assert.equal(payload.manualForceRegenerate, true);
+        assert.equal(payload.episodeRun, undefined, "旧的整集入队快照不得继续约束手动重拍");
+        assert.equal(payload.retryAfter, undefined);
+    } finally { f.close(); }
+});
+
+test("人工重试失败的整集段作业也清掉过期整集计划", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const job = videoJobs(f.store)[0];
+        f.store.fail(job.id, "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 整集入队后制作输入已变化，未提交");
+        f.pipeline.retryJobManually(DRAMA, job.id);
+        const payload = f.store.jobPayload(f.store.job(job.id)!);
+        assert.equal(payload.episodeRun, undefined);
+        assert.equal(payload.retryAfter, undefined);
+    } finally { f.close(); }
+});

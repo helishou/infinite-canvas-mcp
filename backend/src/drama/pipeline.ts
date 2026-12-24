@@ -1736,7 +1736,7 @@ export class DramaPipeline {
                     this.store.setJobRecovery(cancelled.row.id, {
                         segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
                         manualForceRegenerate: true, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
-                        recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
+                        episodeRun: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
                         awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
                     });
                     return this.store.requeueForRetry(cancelled.row.id);
@@ -1775,7 +1775,8 @@ export class DramaPipeline {
                 // Frozen work must recover with the original input and force flag.
                 if (!existing.task_id && !prior.videoSubmission) this.store.commitCurrentJob(existing, () => {
                     this.store.setJobRecovery(existing.id, { ...patch, ...(canvasSegmentId ? { canvasSegmentId } : {}),
-                        ...(manual ? { manualForceRegenerate: true, expectedWorkflowRevisions: undefined }
+                        ...(manual ? { manualForceRegenerate: true, expectedWorkflowRevisions: undefined,
+                            episodeRun: undefined, retryAfter: undefined }
                             : pins && !prior.manualForceRegenerate && !prior.expectedWorkflowRevisions ? { expectedWorkflowRevisions: pins } : {}) });
                     return true;
                 });
@@ -1787,6 +1788,10 @@ export class DramaPipeline {
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
                     ...patch, manualForceRegenerate: manual, runnerCorrection: undefined,
+                    // A manual segment request is a fresh standalone take, not the old
+                    // episode-run plan: keeping its frozen sourceHash/model makes the
+                    // snapshot guard reject every retry after the production was edited.
+                    ...(manual ? { episodeRun: undefined, retryAfter: undefined } : {}),
                     ...(!prior.videoSubmission || existing.status === "succeeded" ? { expectedWorkflowRevisions: pins } : {}),
                     ...(!prior.videoSubmission || existing.status === "succeeded" ? { canvasSegmentId, videoSubmission: undefined } : {}),
                 });
@@ -4946,13 +4951,17 @@ export class DramaPipeline {
             if (expectedVersion !== undefined) throw new StaleRetryError();
             return receipt; // Legacy cast request already covered by the active parent.
         }
-        const queued = this.store.jobPayload(target).runnerCorrection !== MISSING_RUNNER_NODE
-            ? this.store.requeueForRetry(target, cast)
-            : this.store.commitCurrentJob(target, () => {
-                if (!this.store.requeueForRetry(target, cast)) return false;
-                this.store.setJobRecovery(target.id, { runnerCorrection: undefined });
-                return true;
+        const retryPayload = this.store.jobPayload(target);
+        const clearPlan = target.kind === "segment_video" && Boolean(retryPayload.episodeRun);
+        const needsCleanup = retryPayload.runnerCorrection === MISSING_RUNNER_NODE || clearPlan;
+        const queued = !needsCleanup ? this.store.requeueForRetry(target, cast) : this.store.commitCurrentJob(target, () => {
+            if (!this.store.requeueForRetry(target, cast)) return false;
+            this.store.setJobRecovery(target.id, {
+                ...(retryPayload.runnerCorrection === MISSING_RUNNER_NODE ? { runnerCorrection: undefined } : {}),
+                ...(clearPlan ? { episodeRun: undefined, retryAfter: undefined } : {}),
             });
+            return true;
+        });
         if (!queued) throw new StaleRetryError();
         this.retryAt.delete(target.id);
         this.store.log(dramaId, `人工重试 ${job.stage}/${job.kind} (${job.id})：重置 ${target.id} 尝试次数并重新入队`, "warn", job.episode_id, job.id);
