@@ -212,12 +212,12 @@ export async function checkStudioFinal(page, origin, theme) {
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-partial.png" });
-    assert.equal(await readiness.innerText(), "可合成 0/3 段 · 未核实 2 段 · 缺片 1 段");
-    assert.equal(await compose.isDisabled(), true, "a playable Clip alone is not verified");
+    assert.equal(await readiness.innerText(), "已核对 0/3 段 · 未核实 2 段 · 缺片 1 段");
+    assert.equal(await compose.isDisabled(), true, "one genuinely missing Clip still blocks composition");
     select("A", "first");
     select("C", "third");
     await notifyClipChange();
-    await panel.getByText("可合成 2/3 段 · 缺片 1 段", { exact: true }).waitFor();
+    await panel.getByText("已核对 2/3 段 · 缺片 1 段", { exact: true }).waitFor();
     assert.equal(await compose.isDisabled(), true, "an obsolete Clip must not fill the missing slot");
     assert.equal(await previous.isDisabled(), true);
     assert.equal(await row(3).getAttribute("data-playable"), "false");
@@ -253,14 +253,22 @@ export async function checkStudioFinal(page, origin, theme) {
     // Canvas order C, OLD, A, B. The current result can outlive its matching history row.
     segments.push({ ...clip("B", 2, "second"), results: [{ storageKey: "video:previous" }] });
     await notifyClipChange();
-    await panel.getByText("可合成 2/3 段 · 未核实 1 段", { exact: true }).waitFor();
+    await panel.getByText("已核对 2/3 段 · 未核实 1 段", { exact: true }).waitFor();
     await row(3).locator("[data-studio-preview-action]").click();
     await expectShot(3, "video:second", 0);
-    assert.equal(await compose.isDisabled(), true, "B has a selected video but no matching receipt");
-    assert.deepEqual(concat, [], "unverified inputs never start composition");
+    assert.equal(await compose.isEnabled(), true, "a selected but unverified video is advisory, not a missing Clip");
+    assert.match(await panel.locator("[data-studio-final-status]").innerText(), /每段都有成片，可以合成；1 段与当前输入不完全一致/);
+    assert.match(await compose.getAttribute("title"), /1 段与当前输入不完全一致/);
+    assert.deepEqual(concat, [], "showing an advisory never starts composition automatically");
+    // Missing archive is still a blocker, even when its video key and ownership match.
+    select("B", "second", { state: "archive_missing" });
+    await notifyClipChange();
+    await panel.getByText("已核对 2/3 段 · 缺片 1 段", { exact: true }).waitFor();
+    assert.equal(await compose.isDisabled(), true, "missing archive cannot count as an available video");
+    assert.deepEqual(concat, []);
     select("B", "second");
     await page.reload();
-    await panel.getByText("可合成 3/3 段", { exact: true }).waitFor();
+    await panel.getByText("已核对 3/3 段", { exact: true }).waitFor();
     assert.equal(await compose.isEnabled(), true);
     await row(3).locator("[data-studio-preview-action]").click();
     await expectShot(3, "video:second", 0);
@@ -284,7 +292,7 @@ export async function checkStudioFinal(page, origin, theme) {
     });
     await page.keyboard.press("Escape");
     await page.reload();
-    await panel.getByText("可合成 3/3 段", { exact: true }).waitFor();
+    await panel.getByText("已核对 3/3 段", { exact: true }).waitFor();
     await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
     await review.getByRole("button", {name:"可用", exact:true, pressed:true}).waitFor();
     await review.getByText("三帧对照与生成回执", { exact:true }).click();
