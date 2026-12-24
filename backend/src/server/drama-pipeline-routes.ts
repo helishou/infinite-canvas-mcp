@@ -5,6 +5,7 @@
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { Router } from "express";
 import { z } from "zod";
+import { StaleSegmentStop } from "../drama/pipeline/segment-stop.js";
 import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
@@ -94,6 +95,7 @@ const rewriteScriptSchema = z.object({
 
 const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
 const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
+const manualStopSchema = jobIdSchema.extend({ stopVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const releaseSchema = z.object({ target: z.enum(["assets", "episodes", "all"]).default("all") }).strict();
 const bindAssetImageSchema = z.object({
@@ -304,11 +306,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
-    router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
-        const parsed = jobIdSchema.safeParse(req.body || {});
+    router.post("/drama/:dramaId/pipeline/cancel-job", async (req, res) => {
+        const parsed = manualStopSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
-        try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try { res.json(parsed.data.stopVersion
+            ? await pipeline.stopSegmentJob(String(req.params.dramaId), parsed.data.jobId, parsed.data.stopVersion)
+            : pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
+        catch (error) { res.status(error instanceof StaleSegmentStop ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
     // 全自动流水线资产参考图写回：draft/published.director.assets[assetId] + 实体节点 metadata。

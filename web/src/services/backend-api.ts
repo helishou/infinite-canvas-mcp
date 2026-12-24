@@ -1699,10 +1699,10 @@ export function retryFailedDramaPipeline(dramaId: string) {
 export function retryDramaPipelineJob(dramaId: string, jobId: string, retryVersion?: string) {
     return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId, retryVersion });
 }
-/** 人工取消单条排队作业：只取消这一条，不暂停整条流水线。 */
-export function cancelDramaPipelineJob(dramaId: string, jobId: string) {
+/** 段作业须携带打开详情时的执行凭据；旧的集级排队作业仅按 jobId 取消。 */
+export function cancelDramaPipelineJob(dramaId: string, jobId: string, stopVersion?: string) {
     return request<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId });
+        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId, stopVersion });
 }
 /** 按章编辑原文后重新改编：服务端重置本集全部作业并重入队 script（清旧镜→按新稿重拆→同步画布）。 */
 export function rewriteDramaEpisodeScript(episodeId: string, opts?: { instruction?: string; model?: string; options?: Record<string, unknown> }) {

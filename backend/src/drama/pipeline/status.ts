@@ -2,6 +2,7 @@ import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js"
 import { retryVersion, type PipelineRow, type JobRow } from "../pipeline-store.js";
 import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
 import { archivedVideoFailure } from "./video-submission.js";
+import { segmentStopVersion } from "./segment-stop.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
 import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
 
@@ -233,7 +234,8 @@ export function projectQueueStatus(input: StatusInput) {
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {
             const kind = job.kind === "segment_video" ? "video" : "prompts";
             const segmentId = String(queue.payload(job).segmentId || "");
-            segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId });
+            segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId,
+                stopVersion: segmentStopVersion(job, queue.payload(job)) });
         }
     }
     const inbox = inboxOf(queue, pipeline, gates, failures);

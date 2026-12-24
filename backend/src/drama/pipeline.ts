@@ -81,6 +81,7 @@ import { canonicalH3AspectRatio, h3MotionGroup } from "@basketikun/canvas-agent/
 import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { PipelineStore, PIPELINE_LEASE_TTL_MS as LEASE_TTL_MS, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
 import { RENDER_INPUT_VERSION, type renderCommit } from "./pipeline/render-commit.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
@@ -93,6 +94,7 @@ import {
 import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/recovery.js";
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
+import { StaleSegmentStop, activeSegmentTextReceipt, matchesStopReceipt, segmentStopVersion, stopVideoReceipt } from "./pipeline/segment-stop.js";
 import { archivedParentFailure, archivedVideoFailure, runnerCorrection, matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
 import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type WorkflowRevisionPins } from "../canvas/workflow-revision-pin.js";
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
@@ -885,6 +887,7 @@ export class DramaPipeline {
     private readonly reviewReconcileAt = new Map<string, number>();
     /** dramaId → 本剧目累计生成花费（微积分）/预算是否已耗尽（内存计数，重启或重新 start 归零）。 */
     private readonly budgetState = new Map<string, BudgetState>();
+    private readonly promptClaim = new AsyncLocalStorage<JobRow>();
     private readonly reservations = new BudgetReservations();
     /** dramaId → 暂停原因：调度与在跑作业的即时哨兵（DB status 仍是权威，这里让暂停在下一个循环点生效）。 */
     private readonly paused = new Map<string, string>();
@@ -3736,7 +3739,7 @@ export class DramaPipeline {
             throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 作业缺少明确的分集或制作段身份，未提交写作");
         }
         this.assertPromptClaim(job, segmentId);
-        return this.runPrompts(episodeId, dramaId, { forceRewrite: true, onlySegmentId: segmentId }, job.id, undefined, job);
+        return this.promptClaim.run(job, () => this.runPrompts(episodeId, dramaId, { forceRewrite: true, onlySegmentId: segmentId }, job.id, undefined, job));
     }
 
     private async currentVideoTarget(episodeId: string, segmentId: string) {
@@ -3945,7 +3948,15 @@ export class DramaPipeline {
         if (!this.store.commitCurrentJob(submitting, () => {
             this.store.markRunning(job.id, taskId);
             return true;
-        })) throw new StaleClaimError();
+        })) {
+            // Stop may win after the intent was saved but before POST returned the original task.
+            const latest = this.store.job(job.id);
+            if (latest && jobAttempts(latest.attempts_json).some(a => a.stoppedTaskId === taskId)
+                && stopVideoReceipt(submitting, this.store.jobPayload(submitting))) {
+                void this.deliverSegmentStop(submitting, this.store.jobPayload(submitting), taskId, submission);
+            }
+            throw new StaleClaimError();
+        }
         const bound = this.store.job(job.id)!;
         const task = await this.waitTask(taskId, false, dramaId, bound, submission);
         if (!this.store.isCurrentJob(bound)) throw new StaleClaimError();
@@ -4273,6 +4284,9 @@ export class DramaPipeline {
         // 不传 task 级幂等键：曾按 (jobId,model,prompt) 派生 idempotencyKey，结果人工重试
         // 命中同一 key、generation-service 复用旧的 failed task，作业永远熔断在 attempt 上限。
         // 断连恢复改由会话消息（recoverOutput）承担，不依赖 task id 复用。
+        const claim = this.promptClaim.getStore();
+        const requireCurrent = () => { if (claim) this.assertPromptClaim(claim, String(this.store.jobPayload(claim).segmentId)); };
+        requireCurrent();
         const started = await this.request("POST", "/canvas/generation", {
             mode: "text",
             model,
@@ -4282,6 +4296,15 @@ export class DramaPipeline {
         });
         const taskId = String(started?.taskId || "");
         if (!taskId) throw new Error("TEXT_GENERATION_NO_TASK");
+        try { requireCurrent(); } catch (error) {
+            // The POST itself returned this ID: a stop/takeover in flight must never bind
+            // the old response into the new attempt (or start another writer).
+            if (claim && started.taskId === taskId) {
+                const scoped = { ...claim, task_id: taskId };
+                void this.deliverSegmentStop(scoped, this.store.jobPayload(claim), taskId, undefined, "", taskId);
+            }
+            throw error;
+        }
         if (jobId) this.store.markRunning(jobId, taskId);
         await this.assertNotPaused(dramaId || "", taskId);
         // 等待外部模型任务期间让出 text 池槽位：槽位按「请求」而非「长作业」占用，
@@ -4387,6 +4410,7 @@ export class DramaPipeline {
         const observe = job?.kind === "segment_video" || job?.kind === "render";
         const deadline = Date.now() + TASK_TIMEOUT_MS;
         while (Date.now() < deadline) {
+            if (job?.id && job.kind === "segment_video" && this.store.job(job.id)?.status === "canceled") throw new StaleClaimError();
             // 暂停不再中断已派发作业的等待（影策：暂停后任务照常完成并回写）。
             let task: Record<string, any>;
             try {
@@ -4811,9 +4835,64 @@ export class DramaPipeline {
      * 排队作业立即 canceled；已派发任务不写假 canceled，交给任务中心按真实终态收尾，
      * 已派发的执行仍负责正常写回，避免留下无法收尾的运行中作业。
      */
+    async stopSegmentJob(dramaId: string, jobId: string, version: string) {
+        const job = this.store.job(jobId);
+        if (!job || job.drama_id !== dramaId || !job.episode_id) throw new StaleSegmentStop();
+        const data = this.store.jobPayload(job);
+        if (segmentStopVersion(job, data) !== version || this.store.hasNewerSegmentPeer(dramaId, job.episode_id, job.kind,
+            String(data.segmentId), jobId, job.updated_at)) throw new StaleSegmentStop();
+        const video = job.kind === "segment_video" ? stopVideoReceipt(job, data) : undefined;
+        const peers = this.store.listEpisodeSegmentJobs(dramaId, job.episode_id);
+        if (job.kind === "segment_video" && peers.some(p => (p.status === "running" || p.status === "queued") &&
+            readVideoSubmission(this.store.jobPayload(p))?.groupMembers?.some(m => m.targetId === data.segmentId))) {
+            throw new Error("本段由多个 Clip 共同生成。要停整批，请打开对应的批次；未停止其他 Clip");
+        }
+        const taskId = video?.command.idempotencyKey || (job.kind === "segment_prompt" && job.task_id) || "";
+        const directProject = data.directWrite && taskId ? this.store.episodeCanvas(dramaId, job.episode_id) : "";
+        // Local CAS first: no provider acknowledgment, log lookup, or network timeout holds the lane.
+        if (!this.store.commitCurrentJob(job, () => {
+            if (!this.store.cancelById(job.id)) return false;
+            this.store.appendAttemptRecord(job.id, { at: new Date().toISOString(), attempt: job.attempt,
+                reason: "人工停止本段", status: "canceled", ...(taskId ? { stoppedTaskId: taskId } : {}) });
+            if (data.directWrite) this.store.settlePendingDirectPrompt(job, taskId, "已手动停止撰写");
+            if (data.videoSubmission || job.task_id) this.store.setJobRecovery(job.id, {
+                videoSubmission: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
+                expectedWorkflowRevisions: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined,
+                awaitingObservationForTaskId: undefined });
+            return true;
+        })) throw new StaleSegmentStop();
+        this.runTokens.delete(jobId);
+        this.retryAt.delete(jobId);
+        this.store.log(dramaId, "已停止本段作业", "info", job.episode_id, jobId);
+        this.wake(dramaId);
+        if (taskId) void this.deliverSegmentStop(job, data, taskId, video, directProject);
+        return { ok: true, jobId, canceled: true, message: taskId ? "已停止本段调度，后台按原任务核对停止" : "已停止本段作业" };
+    }
+
+    private async deliverSegmentStop(job: JobRow, data: Record<string, unknown>, taskId: string, video?: VideoSubmission, directProject = "", returnedTextTaskId = "") {
+        try {
+            const task = await this.recoveryPorts().readTask(taskId);
+            if (!task || (video ? !matchesStopReceipt(video, task) : job.kind !== "segment_prompt"
+                || !activeSegmentTextReceipt(job, data, task, directProject, returnedTextTaskId))) {
+                if (!task || !["succeeded", "failed", "cancelled"].includes(task.status)) {
+                    this.store.log(job.drama_id, "本段已停止；未找到归属一致的在途回执，未向其他任务发送取消", "warn", job.episode_id, job.id);
+                }
+                return;
+            }
+            // Text task IDs and H3 parent IDs are immutable. Check the H3 Clip's current attachment
+            // at the receiving endpoint too, so a replaced/cleared canvas binding is left alone.
+            const { projectId, nodeId, segmentId } = video?.command || {};
+            await this.request("POST", `/tasks/${encodeURIComponent(taskId)}/cancel`, video
+                ? { binding: { projectId, nodeId, segmentId, childTaskId: "" } } : {});
+        } catch (error) {
+            this.store.log(job.drama_id, `本段已停止；未确认原任务停止：${errText(error)}`, "warn", job.episode_id, job.id);
+        }
+    }
+
     cancelJobManually(dramaId: string, jobId: string): { ok: boolean; jobId: string; canceled: boolean; message: string } {
         const job = this.store.job(jobId);
         if (!job || job.drama_id !== dramaId) throw new Error("作业不存在或不属于该剧本");
+        if (job.kind === "segment_video" || job.kind === "segment_prompt") throw new StaleSegmentStop();
         if (job.status === "running") {
             this.store.log(dramaId, `已派发作业 ${job.stage}/${job.kind} (${job.id}) 不接受流水线取消，由任务中心按真实终态收尾`, "warn", job.episode_id, job.id);
             return { ok: true, jobId: job.id, canceled: false, message: "作业已派发，由任务中心收尾；流水线不写假取消" };

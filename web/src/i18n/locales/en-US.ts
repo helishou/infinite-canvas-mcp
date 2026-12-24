@@ -1453,6 +1453,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         finalPlannedShots: "All {{count}} shots are listed. Click a shot with video to switch Clips and seek.",
         assetTargetUnavailable: "Could not identify this asset in the current episode. Choose a card from the library.",
         queueClip: "Locate Clip", queuePrompt: "View Clip prompt", queueEpisode: "View episode storyboard",
+        queueStopQueued: "Cancel queued job", queueStopRunning: "Stop job", queueStopAccepted: "Stop request accepted",
+        queueStopChanged: "The job has changed. Reopen the current job to review it.", queueStopUnknown: "No stop receipt received. Check the job status before trying again.",
         queueEvidence: "Reason", queueWaiting: "Waiting",
         queueWait: { resource: "Waiting for capacity", upstream: "Waiting for upstream", input: "Action needed", verification: "Awaiting verification", restoring: "Restoring result", retry: "Waiting to retry", dispatch: "Awaiting dispatch", channel: "Waiting for provider", paused: "Paused" },
         queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",

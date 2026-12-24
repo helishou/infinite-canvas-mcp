@@ -575,7 +575,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
+        job.id, job.jobId, job.stopVersion, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
@@ -824,6 +824,7 @@ function DramaStudioInner() {
         id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
         createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
         runtimeTaskId?: string; waitKind?: string; waitReason?: string; stage?: string; attempt?: number;
+        jobId?: string; stopVersion?: string;
         /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
         model?: string;
         workflow?: string;
@@ -2271,26 +2272,6 @@ function DramaStudioInner() {
         });
     };
 
-    /** 人工取消单条排队作业：只取消这一条，不恢复暂停中的流水线；成功后关详情并刷新队列。 */
-    const handleCancelQueuedJob = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        const rawId = queueDetail?.id.startsWith("pipeline:") ? queueDetail.id.slice("pipeline:".length) : "";
-        if (!rawId) return;
-        setBusy("cancel-job");
-        try {
-            const res = await cancelDramaPipelineJob(dramaId, rawId);
-            await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s)).catch(() => undefined);
-            await refreshAll();
-            if (res?.canceled) message.success(res.message || "已取消排队作业");
-            else message.warning(res?.message || "作业已不在排队状态");
-            setQueueDetail(null);
-        } catch (error) {
-            message.error(`取消排队失败：${(error as Error).message}`);
-        } finally {
-            setBusy(null);
-        }
-    };
-
     const completed = counts["已完成"];
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
@@ -2447,11 +2428,13 @@ function DramaStudioInner() {
             }),
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
-            // 所以详情弹窗点开就有内容，不再全是「—」。只读、不进作业表。
+            // 日志字段只供展示；停止操作只认当前作业的 jobId 与 stopVersion。
             ...segmentRows.map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),
+                        jobId: typeof j.jobId === "string" ? j.jobId : undefined,
+                        stopVersion: typeof j.stopVersion === "string" && /^[0-9a-f]{64}$/i.test(j.stopVersion) ? j.stopVersion : undefined,
                         title: String(j.label || "段任务"),
                         error: j.error ? String(j.error) : "",
                         status: String(j.status || "").toLowerCase(),
@@ -2502,9 +2485,41 @@ function DramaStudioInner() {
         });
     }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
 
+    const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
+    const cancelInFlight = useRef(false);
+    const selectedSegment = Boolean(queueDetail?.id.startsWith("seg:"));
+    const activeSegment = selectedSegment && (currentQueueDetail?.status === "queued" || currentQueueDetail?.status === "running");
+    // A seg: row identifies a slot, not an attempt. Never retarget an already-open detail to a replacement.
+    const stopTarget: { jobId: string; stopVersion?: string } | undefined =
+        activeSegment && queueDetail?.jobId && queueDetail.stopVersion && currentQueueDetail?.jobId === queueDetail.jobId
+            && currentQueueDetail.stopVersion === queueDetail.stopVersion ? { jobId: queueDetail.jobId, stopVersion: queueDetail.stopVersion }
+        : currentQueueDetail?.status === "queued" && currentQueueDetail.id.startsWith("pipeline:")
+            ? { jobId: currentQueueDetail.id.slice("pipeline:".length) } : undefined;
+    const handleStopQueueJob = async () => {
+        if (!dramaId || !stopTarget?.jobId || busy || cancelInFlight.current || useBackendStore.getState().url !== backendUrl) return;
+        cancelInFlight.current = true;
+        setBusy("cancel-job");
+        try {
+            const result = await cancelDramaPipelineJob(dramaId, stopTarget.jobId, stopTarget.stopVersion);
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (result.canceled) message.success(result.message || t("studioLayout.queueStopAccepted"));
+            else message.warning(result.message || t("studioLayout.queueStopChanged"));
+            setQueueDetail(null);
+        } catch (error) {
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (error instanceof BackendApiError && error.status === 409) message.warning(t("studioLayout.queueStopChanged"));
+            else if (error instanceof BackendApiError && error.status === 0) message.warning(t("studioLayout.queueStopUnknown"));
+            else message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+            if (activePipelineOwner.current === pipelineOwner) await Promise.allSettled([readPipeline(), refreshAll()]);
+            cancelInFlight.current = false;
+            setBusy(current => current === "cancel-job" ? null : current);
+        }
+    };
+
     // The detail may stay open while a wait clears, including after its row leaves the active tab.
     useEffect(() => {
-        const fresh = selectedQueueId && queueRows.find(row => row.id === selectedQueueId);
+        const fresh = currentQueueDetail;
         if (fresh) setQueueDetail(previous => {
             if (previous?.id !== fresh.id) return previous;
             // The hook can return a new empty batches array each render. Do not
@@ -2512,9 +2527,9 @@ function DramaStudioInner() {
             if (previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
                 && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
                 && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
-            return { ...fresh, segmentUnavailable: previous.segmentUnavailable };
+            return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };
         });
-    }, [queueRows, selectedQueueId]);
+    }, [currentQueueDetail]);
 
     const filteredQueue = useMemo(() => {
         if (!queueOpen) return [];
@@ -4086,13 +4101,13 @@ function DramaStudioInner() {
                                             : queueSegmentStep === "video" ? t("studioLayout.queueClip") : t("studioLayout.queueEpisode")}
                                     </button>
                                 ) : null}
-                                {String(queueDetail.status || "").toLowerCase() === "queued" && queueDetail.id.startsWith("pipeline:") ? (
-                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleCancelQueuedJob()}
-                                        className="flex items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50"
+                                {stopTarget?.jobId ? (
+                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleStopQueueJob()}
+                                        className="flex min-h-11 items-center gap-1 rounded border border-rose-500/40 px-2 text-xs text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50 md:min-h-7"
                                         data-studio-queue-cancel>
-                                        <XCircle className="size-3" /> 取消排队
+                                        <XCircle className="size-3" /> {t(currentQueueDetail?.status === "running" ? "studioLayout.queueStopRunning" : "studioLayout.queueStopQueued")}
                                     </button>
-                                ) : null}
+                                ) : (!currentQueueDetail || activeSegment) && queueDetail.stopVersion ? <span role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueStopChanged")}</span> : null}
                             </div>
                         </div>
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
