@@ -92,6 +92,7 @@ import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-epi
 import { studioQueueWaitKind } from "./studio-queue-wait";
 import { resolveQueueClip, studioQueueTitle } from "./studio-queue-title";
 import { orderStudioQueue } from "./studio-queue-order";
+import { studioQueueProjection, studioQueueMatches, unlistedStudioFailures } from "./studio-queue-projection";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
@@ -818,6 +819,10 @@ function DramaStudioInner() {
         createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
         runtimeTaskId?: string; waitKind?: string; waitReason?: string; stage?: string; attempt?: number;
         jobId?: string; stopVersion?: string;
+        logOnly?: boolean; aggregateFailure?: boolean;
+        batchTargetIds?: readonly string[];
+        batchSubmitted?: readonly { id: string; taskId: string; status?: string }[];
+        rawAttempts?: unknown;
         /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
         model?: string;
         workflow?: string;
@@ -2316,23 +2321,6 @@ function DramaStudioInner() {
         if (item.kind === "job_failed") return true;
         return Boolean((item as { jobId?: string }).jobId);
     }), [inbox]);
-    // 待重试 = 失败页签行数（集级作业 + 当前段失败），同一段的同类操作只计一次。
-    const retryCount = useMemo(() => {
-        const segRows = ((pipeline as unknown as { segmentJobs?: Array<Record<string, unknown>> })?.segmentJobs || []);
-        const best = new Map<string, Record<string, unknown>>();
-        const segmentKey = (episodeId: unknown, segmentId: unknown, stage: unknown) =>
-            JSON.stringify([String(episodeId || ""), String(segmentId || ""), String(stage || "").toLowerCase().includes("prompt") ? "prompt" : "video"]);
-        const currentSegmentKeys = new Set(errorInbox.filter(item => item.kind === "segment_failed")
-            .map(item => segmentKey(item.episodeId, item.segmentId, item.segmentStep)));
-        for (const row of segRows) {
-            if (String(row.status || "").toLowerCase() !== "failed") continue;
-            const dk = segmentKey(row.episodeId, row.segmentId || row.id, row.stage || row.kind);
-            if (currentSegmentKeys.has(dk)) continue;
-            best.set(dk, row);
-        }
-        return errorInbox.length + best.size;
-    }, [errorInbox, pipeline]);
-
     const currentIssues = useMemo(() => {
         if (!current) return [];
         const reasons = errorInbox.filter(item => item.episodeId === current.id).map(item => item.detail || item.title);
@@ -2348,21 +2336,21 @@ function DramaStudioInner() {
     // 时间字段全部来自后端按作业补的真值（pipeline.jobs / generation_logs），缺失才留空显示「—」。
     // 影策队列行 = DramaJob（流水线作业 + 失败 inbox + 批次），不把 generation_logs 的单次模型请求当行。
     const QUEUE_ALL_LIMIT = 120;
-    // 队列派生带 O(n log n) 排序与逐行真值映射，队列收起时不必每次父级渲染都跑。
+    // 状态栏与展开列表共享同一份去重后的行；排序与段名格式化仍仅在展开时执行。
     const selectedQueueId = queueDetail?.id;
-    const queueRows = useMemo<QueueJob[]>(() => {
-        if (!queueOpen && !selectedQueueId) return [];
+    const queueBaseRows = useMemo<QueueJob[]>(() => {
         // 每行只显示本作业的等待原因；同集/同阶段不是同一次运行。
         const segmentRows = Array.isArray(pipeline?.segmentJobs) ? pipeline.segmentJobs : [];
+        const liveJobs = new Set([...(pipeline?.jobs || []).filter(j => !String(j.stage || "").startsWith("segment_")).map(j => j.id), ...segmentRows.map(j => j.jobId)].filter(Boolean));
         const queueJobs: QueueJob[] = [
-            // inbox 的 pipeline:<jobId> 项与下面的流水线行同源，且去重时排在前面：把该作业自己的
-            // 时间/attempt/attempts 一并带上，否则详情里只剩最终错误，逐次尝试不可查。
-            ...errorInbox.map((it) => {
-                const jobId = it.id.startsWith("pipeline:") ? it.id.slice("pipeline:".length) : "";
+            // Preserve formal failures even if a partial status response omitted their job row.
+            // A present source row takes precedence; the inbox remains a fallback, not a second task.
+            ...[...errorInbox, ...formalRecoveryItems.filter(item => item.kind === "segment_failed")].filter(it => !it.jobId || !liveJobs.has(it.jobId)).map((it) => {
+                const jobId = it.jobId || (it.id.startsWith("pipeline:") ? it.id.slice("pipeline:".length) : "");
                 const job = jobId ? (pipeline?.jobs || []).find((j) => String(j.id || "") === jobId) : undefined;
                 return {
                     id: it.id, title: it.title, error: it.detail || "", prompt: undefined,
-                    status: "failed", episodeId: it.episodeId,
+                    status: "failed", episodeId: it.episodeId, jobId: it.jobId, logOnly: it.logOnly,
                     kind: it.kind === "cast_failed" ? "参考图失败"
                         : it.kind === "segment_failed" ? (it.segmentStep === "prompt" ? "段提示词失败" : "段视频失败")
                             : it.kind === "job_failed" ? "任务失败"
@@ -2382,7 +2370,7 @@ function DramaStudioInner() {
                         finishedAt: job.finishedAt ? String(job.finishedAt) : undefined,
                         durationMs: typeof job.durationMs === "number" ? job.durationMs : undefined,
                         runtimeTaskId: job.runtimeTaskId ? String(job.runtimeTaskId) : undefined,
-                        attempts: queueAttemptsOf(job.attempts),
+                        rawAttempts: job.attempts,
                     } : {}),
                 };
             }),
@@ -2390,7 +2378,7 @@ function DramaStudioInner() {
                 id: b.runId, title: `批次 v${b.version} · ${b.targets?.length || 0} 目标`,
                 error: b.error || "", status: (b.status || "").toLowerCase(), episodeId: b.episodeId,
                 // 批次没有「提示词」：plan 是编排器内部计划，塞进 prompt 会让详情标题与内容不符（影策 job-detail 的提示词是真发出去的 prompt）。
-                kind: "批次生成", createdAt: b.createdAt,
+                kind: "批次生成", createdAt: b.createdAt, batchTargetIds: b.targets, batchSubmitted: b.submitted,
             })),
             // 影策 queue-bar.tsx:86-105：队列行只有真实作业（DramaJob），等待原因写在行内 wait 上。
             // 不再伪造「等待汇总」行——上游未完成的排队作业本身就是真作业，保留它自己的一行。
@@ -2415,9 +2403,9 @@ function DramaStudioInner() {
                     : labelRaw.replace(/\b(script|assets|prompts|video|render|review)\b/g, (m) => PIPELINE_STAGE_LABEL[m] || m)
                         || `${ep ? `第 ${ep.no} 集` : "剧目"} · ${PIPELINE_STAGE_LABEL[stage] || stage || "作业"}`;
                 return {
-                    id: `pipeline:${String(j.id || "")}`,
+                    id: `pipeline:${String(j.id || "")}`, jobId: String(j.id || "") || undefined,
                     title: `${base}${Number(j.attempt) > 1 ? `（第 ${j.attempt} 次）` : ""}`,
-                    error: err, status, episodeId: ep?.id,
+                    error: err, status, episodeId: j.episodeId ? String(j.episodeId) : undefined,
                     kind: PIPELINE_STAGE_LABEL[stage] || undefined,
                     stage, attempt: Number(j.attempt) || 0,
                     waitKind: studioQueueWaitKind(j), waitReason: j.waitReason ? String(j.waitReason) : undefined,
@@ -2427,18 +2415,13 @@ function DramaStudioInner() {
                     finishedAt: j.finishedAt ? String(j.finishedAt) : undefined,
                     durationMs,
                     // 逐次尝试记录：后端 attempts_json 投影，旧作业没有该字段 → 空数组（详情里如实说明未采集）。
-                    attempts: queueAttemptsOf(j.attempts),
+                    rawAttempts: j.attempts,
                 } as QueueJob;
             }),
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
             // 日志字段只供展示；停止操作只认当前作业的 jobId 与 stopVersion。
-            ...segmentRows.filter((j) => {
-                    if (String(j.status || "").toLowerCase() !== "failed") return true;
-                    const step = String(j.stage || "").toLowerCase().includes("prompt") ? "prompt" : "video";
-                    return !errorInbox.some(item => item.kind === "segment_failed" && item.episodeId === String(j.episodeId || "")
-                        && item.segmentId === String(j.segmentId || "") && (item.segmentStep || "video") === step);
-                }).map((j) => {
+            ...segmentRows.map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),
@@ -2463,7 +2446,7 @@ function DramaStudioInner() {
                         prompt: j.prompt ? String(j.prompt) : undefined,
                         segmentId: j.segmentId ? String(j.segmentId) : undefined,
                         attempt: Number(j.attempt) || 0,
-                        attempts: queueAttemptsOf(j.attempts),
+                        rawAttempts: j.attempts,
                         inputs: Array.isArray(j.inputs) ? (j.inputs as Array<Record<string, unknown>>) : undefined,
                         outputs: Array.isArray(j.outputs) ? (j.outputs as Array<Record<string, unknown>>) : undefined,
                         inputCounts: j.inputCounts && typeof j.inputCounts === "object" ? (j.inputCounts as Record<string, unknown>) : undefined,
@@ -2489,17 +2472,15 @@ function DramaStudioInner() {
                 waitKind: task.waitKind, waitReason: task.waitReason, createdAt: task.createdAt,
             });
         }
-        const seenQueueIds = new Set<string>();
-        return queueJobs.filter(j => {
-            if (seenQueueIds.has(j.id)) return false;
-            seenQueueIds.add(j.id);
-            return true;
-        }).map(j => ({
-            ...j,
-            title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
-                j.episodeId ? prodByEpisodeId.get(j.episodeId) : undefined),
-        }));
-    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, prodByEpisodeId, clipTaskIndex, clipMedia, current?.id, current?.no]);
+        return studioQueueProjection(queueJobs);
+    }, [errorInbox, formalRecoveryItems, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+    const retryCount = useMemo(() => queueBaseRows.filter(row => studioQueueMatches(row, "failed")).length, [queueBaseRows]);
+    const unlistedFailureCount = unlistedStudioFailures(pipeline?.jobCounts?.failed, queueBaseRows.filter(row => studioQueueMatches(row, "failed")));
+    const queueRows = useMemo(() => !queueOpen && !selectedQueueId ? [] : queueBaseRows.map(j => ({
+        ...j, attempts: queueAttemptsOf(j.rawAttempts), kind: j.aggregateFailure ? "批次汇总" : j.kind,
+        title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
+            j.episodeId ? prodByEpisodeId.get(j.episodeId) : undefined),
+    })), [queueOpen, selectedQueueId, queueBaseRows, episodeById, prodByEpisodeId]);
 
     const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
     const cancelInFlight = useRef(false);
@@ -2549,11 +2530,7 @@ function DramaStudioInner() {
 
     const filteredQueue = useMemo(() => {
         if (!queueOpen) return [];
-        const rows = queueRows.filter(j => {
-            if (queueFilter === "all") return true;
-            if (queueFilter === "failed") return ["failed", "error", "retry", "rejected"].includes(j.status);
-            return ["running", "checking", "compiling", "applying", "queued"].includes(j.status);
-        });
+        const rows = queueRows.filter(j => studioQueueMatches(j, queueFilter));
         const ordered = orderStudioQueue(rows);
         return queueFilter === "all" ? ordered.slice(0, QUEUE_ALL_LIMIT) : ordered;
     }, [queueOpen, queueRows, queueFilter]);
@@ -2892,12 +2869,13 @@ function DramaStudioInner() {
     const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
     const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
     const queueLabel = t("studioLayout.dramaQueue");
-    const queueActive = retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued));
+    const queueHasFailure = retryCount > 0 || unlistedFailureCount > 0;
+    const queueActive = queueHasFailure || Boolean(bottom && (bottom.running || bottom.queued));
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
             aria-expanded={queueOpen} aria-controls="studio-queue-content" aria-label={queueOpen ? t("studioLayout.closeQueue") : queueLabel}
             className="inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
-            <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : retryCount ? "bg-rose-500" : "bg-sky-500")} />
+            <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : queueHasFailure ? "bg-rose-500" : "bg-sky-500")} />
             {queueLabel}
             <ChevronDown aria-hidden="true" className={cn("size-3.5", !queueOpen && "rotate-180")} />
         </button>
@@ -3830,7 +3808,12 @@ function DramaStudioInner() {
                                     </button>
                                 );
                             })}
-                            {!filteredQueue.length ? (
+                            {queueFilter === "failed" && unlistedFailureCount > 0 ? (
+                                <div className="py-2 text-center text-[11px] text-muted-foreground" data-studio-queue-unlisted-failures>
+                                    {t("studioLayout.unlistedQueueFailures", { count: unlistedFailureCount })}
+                                </div>
+                            ) : null}
+                            {!filteredQueue.length && !(queueFilter === "failed" && unlistedFailureCount) ? (
                                 <div className="py-2 text-center text-[11px] text-muted-foreground">
                                     {progress.state === "unavailable" ? "队列状态暂不可用"
                                         : !bottom ? "尚未获取队列记录"
@@ -3866,10 +3849,11 @@ function DramaStudioInner() {
                     {/* Use the same exact, deduplicated failure and retry counts in both modes.
                         Keep the slots at zero too, without inventing a zero for an unavailable snapshot. */}
                     <button type="button" data-studio-global-failures
-                        className={cn("inline-flex min-w-0 items-center gap-1 whitespace-nowrap rounded px-1 hover:bg-rose-500/10", retryCount ? "text-rose-700 dark:text-rose-300" : "text-muted-foreground")}
+                        className={cn("inline-flex min-w-0 items-center gap-1 whitespace-nowrap rounded px-1 hover:bg-rose-500/10", queueHasFailure ? "text-rose-700 dark:text-rose-300" : "text-muted-foreground")}
                         onClick={() => { setQueueFilter("failed"); setQueueOpen(true); }}
-                        aria-label={t("studioLayout.openQueueFailures", { count: retryCount })} title={t("studioLayout.openQueueFailures", { count: retryCount })}>
-                        <CircleAlert className="size-3.5 shrink-0" /><span className="shrink-0">{t("studioLayout.failedJobs")}</span> <b className="min-w-0 truncate font-semibold">{hasCurrentQueue || retryCount ? retryCount : "—"}</b>
+                        aria-label={t("studioLayout.openQueueFailures", { count: retryCount })}
+                        title={[t("studioLayout.openQueueFailures", { count: retryCount }), unlistedFailureCount ? t("studioLayout.unlistedQueueFailures", { count: unlistedFailureCount }) : ""].filter(Boolean).join(" · ")}>
+                        <CircleAlert className="size-3.5 shrink-0" /><span className="shrink-0">{t("studioLayout.failedJobs")}</span> <b className="min-w-0 truncate font-semibold">{hasCurrentQueue || queueHasFailure ? `${retryCount}${unlistedFailureCount ? "+" : ""}` : "—"}</b>
                     </button>
                     <button type="button" data-studio-queue-retry onClick={handleRetryAll}
                         disabled={Boolean(busy) || bulkRetryableCount === 0}

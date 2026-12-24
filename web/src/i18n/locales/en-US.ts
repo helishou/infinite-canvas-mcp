@@ -1397,6 +1397,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         closeQueue: "Collapse project queue",
         failedJobs: "Failed jobs",
         openQueueFailures: "Show {{count}} failed jobs across the project",
+        unlistedQueueFailures: "{{count}} additional backend failures have no verified details yet",
         retryQueueJobs: "Retry {{count}} jobs",
         tailOrderHint: "Clips that use the previous tail frame must wait for it. Other clips can run independently.",
 

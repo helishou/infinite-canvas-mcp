@@ -1400,6 +1400,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         closeQueue: "收起全剧队列",
         failedJobs: "失败作业",
         openQueueFailures: "查看全剧 {{count}} 个失败作业",
+        unlistedQueueFailures: "另有 {{count}} 个后端失败作业尚无可核实明细",
         retryQueueJobs: "重试 {{count}} 个作业",
         tailOrderHint: "开启尾帧承接的段需等待上一段；其他段可独立生成",
 

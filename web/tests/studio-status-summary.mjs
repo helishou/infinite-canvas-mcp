@@ -32,9 +32,13 @@ try {
         const projects=episodes.map(e=>({id:e.canvasId,title:e.title,revision:1,createdAt:"2026-01-01T00:00:00Z",updatedAt:"2026-01-01T00:00:00Z",
             nodes:[],connections:[],chatSessions:[],activeChatId:null,backgroundMode:"lines",showImageInfo:false,globalPrompt:"",viewport:{x:0,y:0,k:1}}));
         const error="TASK_FAILED: H3SLAAttention · unexpected node input\nFull engine diagnostic";
-        let paused=true, emptyQueue=false, longBudget=false, mixedQueue=false;
+        let paused=true, emptyQueue=false, longBudget=false, mixedQueue=false, auditQueue=false;
         const jobRows=Array.from({length:10},(_,i)=>({id:"seg:A:c"+i+":video",jobId:"job"+i,retryVersion:"rev"+i,episodeId:"A",
             segmentId:"c"+i,stage:"segment_video",label:"第 "+(i+1)+" 段",status:"failed",error}));
+        const auditFailed = { id:"script-failed", stage:"script", status:"failed", episodeId:"A", error:"改编失败", retryVersion:"rv1" };
+        const auditScripts=[{ id:"script-running", stage:"script", status:"running", episodeId:"A", label:"正在改编" },
+            { id:"script-queued", stage:"script", status:"queued", episodeId:"B", label:"等待改编" },
+            auditFailed, { id:"script-done", stage:"script", status:"succeeded", episodeId:"B" }];
         const mixedRows=[
             {id:"seg:A:c11:prompts",jobId:"prompt-12",episodeId:"A",segmentId:"c11",stage:"prompts",label:"第1集 · 段 2 · 视频提示词",status:"running"},
             {id:"seg:B:c0:video",jobId:"b-history",episodeId:"B",segmentId:"c0",stage:"video",label:"第2集 · 段 99 · 视频",status:"succeeded"},
@@ -79,7 +83,10 @@ try {
                     segments.map((s,i)=>({id:"physical"+i,productionClipProjection:{targetId:s.id},prompt:"分镜 "+i,
                         status:s.state.videoStatus||"none",resultStorageKey:s.state.selectedVideo?.storageKey,errorDetails:s.state.videoError}))}}]}});
             }
-            if(p.endsWith("/batches"))json.runs=[];
+            if(p.endsWith("/batches"))json.runs=auditQueue ? [
+                {runId:"batch-independent",episodeId:"A",version:1,targets:["segment:c8"],submitted:[],status:"failed",error:"批次写入失败"},
+                {runId:"batch-summary",episodeId:"A",version:2,targets:["segment:c0"],submitted:[{id:"segment:c0",taskId:"receipt-0",status:"failed"}],status:"failed",error:"segment:c0: 子任务失败"}
+            ]:[];
             if(req.method()==="POST" && !p.startsWith("/canvas/draft-sessions/") && !p.endsWith("/pipeline/resume")) writes.push(p);
             if(p.endsWith("/pipeline/status") && page.url().includes("episodeId=B")){
                 json.jobCounts.running=2;json.jobCounts.queued=0;delete json.budget;delete json.pipeline;
@@ -88,6 +95,15 @@ try {
                 json.budget={limitMicrocredits:9876543210,spentMicrocredits:12345678,heldMicrocredits:123456};
                 Object.assign(json.jobCounts,{running:12345,queued:67890,succeeded:123456});
             }
+            if(auditQueue && p.endsWith("/pipeline/status")) Object.assign(json, {
+                jobs:auditScripts, inbox:[{ jobId:auditFailed.id,kind:"episode_error",severity:"error",episodeId:"A",stage:"script",detail:"改编失败",retryVersion:"rv1" }],
+                segmentJobs: [{...jobRows[0],runtimeTaskId:"receipt-0"}, ...jobRows.slice(1), {...jobRows[0],id:"duplicate-job",runtimeTaskId:"receipt-0"}],
+                jobCounts:{running:1,queued:1,succeeded:1,failed:15,retryableFailed:11}
+            });
+            if(auditQueue && p==="/generation-logs" && u.searchParams.get("limit")==="200") json.logs=[
+                {id:"duplicate-log",runtimeTaskId:"receipt-0",projectId:"canvasA",nodeId:"h3",segmentId:"physical0",platform:"canvas-video",status:"failed",error,createdAt:"2026-12-24T05:00:00Z"},
+                {id:"history-unowned",projectId:"canvasA",nodeId:"removed-node",platform:"canvas-image",status:"failed",error:"旧预设下线"}
+            ];
             if(emptyQueue && p.endsWith("/pipeline/status")) Object.assign(json,{segmentJobs:[],jobs:[],jobCounts:{running:0,queued:0,succeeded:0,failed:0,retryableFailed:0},pipeline:{},budget:undefined});
             await r.fulfill({json});
         });
@@ -292,6 +308,7 @@ try {
         await page.keyboard.press("Escape");await page.getByRole("dialog").waitFor({state:"hidden"});
         const failures=footer.locator("[data-studio-global-failures]");
         await press(failures);assert.equal(await page.getByRole("tab",{name:"失败",exact:true}).getAttribute("aria-selected"),"true");
+        assert.equal(await page.locator("[data-studio-queue-row]").count(),10,"failure summary equals the actual unpaginated failed-tab rows");
         const retry=footer.getByRole("button",{name:"重试 10 个作业"});
         await press(retry);await page.getByRole("dialog").getByRole("button",{name:"确认重新排队"}).waitFor();
         await page.keyboard.press("Escape");
@@ -327,6 +344,39 @@ try {
             assert.equal(await page.locator("[data-studio-queue-row]").count(),17);
             if(process.env.STUDIO_SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.STUDIO_SCREENSHOT_DIR,"queue-mixed-labels-"+width+".png")});
             mixedQueue=false;
+            // New snapshot: formal script failures (including duplicate inbox data), a duplicate
+            // physical-Clip log, independent and aggregate batches, and unreturned backend jobs.
+            auditQueue=true;
+            await goto("A");await board.waitFor();
+            const counts=footer.locator("[data-studio-global-counts]");
+            await counts.locator('[data-studio-queue-count="running"]').filter({hasText:"1"}).waitFor();
+            assert.match(await counts.innerText(),/运行中\s*1/);
+            assert.match(await counts.innerText(),/等待中\s*1/);
+            assert.match(await counts.innerText(),/已完成\s*1/);
+            await footer.locator("[data-studio-global-failures]").filter({hasText:"12+"}).waitFor();
+            await press(queue);
+            await page.getByRole("tab",{name:"进行中",exact:true}).click();
+            const activeIds = await page.locator("[data-studio-queue-row]").evaluateAll(els=>els.map(el=>el.dataset.studioQueueRow).sort());
+            assert.deepEqual(activeIds,["pipeline:script-queued","pipeline:script-running"]);
+            await press(footer.locator("[data-studio-global-failures]"));
+            assert.match(await page.locator("[data-studio-queue-unlisted-failures]").innerText(),/4 个后端失败作业/);
+            assert.equal(await page.locator("[data-studio-queue-row]").count(),12);
+            assert.equal(await page.locator('[data-studio-queue-row="batch-independent"]').count(),1);
+            assert.equal(await page.locator('[data-studio-queue-row="batch-summary"]').count(),0);
+            await page.getByRole("tab",{name:"全部",exact:true}).click();
+            await page.locator('[data-studio-queue-row="batch-summary"]').waitFor();
+            assert.match(await page.locator('[data-studio-queue-row="batch-summary"]').innerText(),/批次汇总/);
+            assert.equal(await page.locator('[data-studio-queue-row="duplicate-job"]').count(),0);
+            await press(queue);
+            assert.match(await footer.innerText(),/失败作业\s*12\+/);
+            await press(footer.getByRole("button",{name:"重试 11 个作业"}));
+            const confirm=page.getByRole("dialog"); await confirm.getByRole("button",{name:"确认重新排队"}).waitFor();
+            assert.match(await confirm.innerText(),/重新排队 11 项/);
+            await page.keyboard.press("Escape");await confirm.waitFor({state:"hidden"});
+            // Confirmation is deliberately not accepted: this browser test never sends a generation or retry.
+            assert.deepEqual(writes.filter(p=>/generate|retry-job|\/runs$/.test(p)),[]);
+            console.log("QUEUE TRUTH: 12 displayed failures + 4 unlisted; 11 executable jobs; exact script rows; batch summary only in history.");
+            auditQueue=false;
         }
         emptyQueue=true;await goto("B");await board.waitFor();await queue.waitFor();
         const emptyBox=await queue.boundingBox();await press(queue);assert.deepEqual(await queue.boundingBox(),emptyBox);await press(queue);
