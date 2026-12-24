@@ -6,6 +6,7 @@ import { archiveClipShots } from "./history-clip-inputs.js";
 import { H3RunPlanner, h3SegmentCompleted } from "../canvas/h3-run-planner.js";
 import { h3SourceMediaProblem } from "../canvas/h3-boundary-source.js";
 import { h3Prompt } from "../../tests/h3-prompt.js";
+import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { buildProductionClip, clipInputHash, productionClipProjection } from "./clip-inputs.js";
 import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
@@ -4077,4 +4078,27 @@ test("atomically saves a Shot patch, addressed H3 references and final authored 
     assert.deepEqual(productionRequests, Array(2).fill("POST /drama/episodes/ep/production/ops"));
     assert.deepEqual(legacyJobs(), oldJobCount);
     assert.deepEqual(f.episode.clipRefreshStore("ep").byEditAll(request.operationId), []);
+});
+
+
+test("duration-only Shot patch projects new boundary timecodes into the saved Clip prompt", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    d.artifacts = [];
+    for (const input of Object.values(d.shotInputs)) { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; }
+    await save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const base = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1"], "prepare-duration-prompt");
+    const group = base.draft.clipGroups.find(item => item.id === "seg1")!;
+    const canvas = () => f.db.getCanvasProject(projectId)!;
+    const live = () => ((canvas().nodes as any[]).find(n => n.id === group.nodeId)!.metadata.segments as any[]).find(s => s.id === group.segmentId)!;
+    const prompt = h3Prompt("00:00.000-00:05.000. A visitor holds still.");
+    f.db.applyCanvasProjectOperations(projectId, Number(canvas().revision), [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!,
+        patch: { prompt, promptCustom: true } }], { runtimeWrite: true });
+    const saved = await f.episode.edit("ep", { operationId: "grow-first-shot", expectedRevision: f.episode.get("ep").revision,
+        ops: [{ type: "patch_director_source", entity: "shot", id: "s1", patch: { duration_frames: 144 } }] });
+    assert.equal(live().duration, 6);
+    assert.equal(live().prompt, prompt.replace("00:05.000", "00:06.000"));
+    assert.equal(live().promptCustom, true);
+    assert.equal(formalClipScheduleIssue(saved.draft.director!.source, "seg1", live().prompt), undefined);
 });

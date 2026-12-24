@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 - Disconnect the selected video engine, save a single Clip’s 900p or several Clips’ 1080p tier and reopen Studio. The saved tier must remain selectable without claiming a pixel size. Restore the engine and preflight; unsupported tiers are reported for their individual Clips without a default-resolution submission.
+
+- Open any segment detail in Studio: each shot card should show its storyboard image. Bind from canvas pictures when empty; an existing image can be replaced, removed, or clicked to preview. After saving, reload Studio and Canvas: the H3 storyboard slot and clip references should show the same image, and removal should leave no orphan reference.
+
 - Submit one segment video and let the engine fail. The Studio failure list should show that segment and its exact error, and opening the row should focus the original segment. An existing pipeline failure must not be counted twice; tasks without a pipeline job must not be sent through bulk retry.
 - Keep the pointer still and toggle the Studio queue twice; repeat with Enter and Space. Both workspace choices should stay in the same title-row position in Studio and Canvas. Check with touch hardware and a screen reader.
 - Check the collapsed desktop queue shows nonzero project job totals, an actionable failure count, and real scheduler/budget data when available. On a phone these details stay inside the drawer.

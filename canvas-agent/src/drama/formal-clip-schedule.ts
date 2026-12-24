@@ -8,6 +8,7 @@ const entry = new RegExp(`^\\s*At\\s+(${stamp})${unit}\\s*[,，:]\\s*`, "i");
 // A timestamp on a performance cue ("At 2s, she looks up") is not a cut.
 const transition = String.raw`(?:(?:the (?:camera|shot|image) )?(?:hard[- ]cuts?|cuts?|cross[- ]dissolves?|fades? (?:in|out)))`;
 const explicitCut = new RegExp(`\\b(?:at\\s+(${stamp})${unit}\\s*[,，:]?\\s*${transition}\\b|${transition}\\s+at\\s+(${stamp})${unit})`, "gi");
+const shotHeader = /^[ \t]*(?:\[Shot[ \t]+(\d+)\]|Shot[ \t]+(\d+)(?:[ \t]*[:：–—]|(?=[ \t]*[（(]|[ \t]+\d)))[ \t]*/gim;
 const seconds = (value: string) => {
     const parts = value.split(":").map(Number);
     return parts.length === 1 ? parts[0] : parts[1] < 60 ? parts[0] * 60 + parts[1] : NaN;
@@ -43,7 +44,7 @@ function checkSchedule(source: Row | undefined, segmentId: string, prompt: strin
     const bodyStart = detail ? detail.index + detail[0].length : 0;
     const body = detail ? masked.slice(bodyStart).split(/^(?:overall_soundscape|non_diegetic_music|subject_definitions|summary|retention_analysis):/im, 1)[0]
         : /^(?:subject_definitions|summary|retention_analysis):/m.test(masked) ? "" : masked;
-    const headers = [...body.matchAll(/^[ \t]*(?:\[Shot[ \t]+(\d+)\]|Shot[ \t]+(\d+)(?:[ \t]*[:：–—]|(?=[ \t]*[（(]|[ \t]+\d)))[ \t]*/gim)];
+    const headers = [...body.matchAll(shotHeader)];
     const cuts = [...body.matchAll(explicitCut)];
     const issue = (detail: string): ClipScheduleIssue => ({ code: "CLIP_SHOT_SCHEDULE_MISMATCH",
         message: `CLIP_SHOT_SCHEDULE_MISMATCH: ${segmentId} 的正式分镜为 ${ids.length} 镜；${detail}。请修正正文，若确需改分镜请先编辑正式镜头表` });
@@ -119,4 +120,94 @@ function checkSchedule(source: Row | undefined, segmentId: string, prompt: strin
         if (error) return error;
         nextCut = boundary + 1;
     }
+}
+
+/** Deterministic timing projection for authored prompts: move only the formal shot
+ *  boundary timecodes in headings (and declared cuts that repeat them) onto the current
+ *  Shot durations. Sentence prose, in-shot action timings and spoken text stay untouched.
+ *  Returns undefined when the prompt already matches, cannot be mapped safely, or still
+ *  fails the formal schedule check afterwards. */
+export function resyncClipPromptSchedule(source: Row | undefined, segmentId: string, prompt: string): string | undefined {
+    const segment = rows(source?.segments).find(s => s.id === segmentId);
+    if (!source || typeof prompt !== "string" || !prompt || !Array.isArray(segment?.shot_ids) || !segment.shot_ids.length) return undefined;
+    const fps = Number(source.fps_num ?? 24) / Number(source.fps_den ?? 1);
+    if (!(fps > 0 && Number.isFinite(fps))) return undefined;
+    const byId = new Map(rows(source.shots).map(s => [String(s.id), s]));
+    const frames = [0];
+    for (const rawId of segment.shot_ids) {
+        const shot = byId.get(String(rawId));
+        const duration = Number(shot?.duration_frames ?? (Number(shot?.end_frame) - Number(shot?.start_frame)));
+        if (!Number.isSafeInteger(duration) || duration <= 0) return undefined;
+        frames.push(frames[frames.length - 1] + duration);
+    }
+    const headers = [...prompt.matchAll(shotHeader)];
+    if (headers.length !== segment.shot_ids.length) return undefined;
+    const format = (frame: number, sample: string) => {
+        const decimals = (sample.split(".")[1] || "").length;
+        const value = frame / fps;
+        if (!sample.includes(":")) return value.toFixed(decimals);
+        const rounded = Number(value.toFixed(decimals));
+        const minutes = Math.floor(rounded / 60);
+        const secondsText = (rounded - minutes * 60).toFixed(decimals);
+        return `${String(minutes).padStart(2, "0")}:${secondsText.padStart(decimals ? 3 + decimals : 2, "0")}`;
+    };
+    const edits: Array<{ start: number; end: number; text: string }> = [];
+    const boundaries = new Map<number, number>();
+    const addToken = (start: number, token: string, target: number) => {
+        if (!token) return false;
+        const oldFrame = Math.round(seconds(token) * fps);
+        if (!Number.isSafeInteger(oldFrame)) return false;
+        const mapped = boundaries.get(oldFrame);
+        if (mapped !== undefined && mapped !== target) return false;
+        boundaries.set(oldFrame, target);
+        const text = format(target, token);
+        if (text !== token) edits.push({ start, end: start + token.length, text });
+        return true;
+    };
+    let anyTimecode = false;
+    for (const [index, header] of headers.entries()) {
+        if (Number(header[1] ?? header[2]) !== index + 1) return undefined;
+        const lineStart = (header.index ?? 0) + header[0].length;
+        const newline = prompt.indexOf("\n", lineStart);
+        const line = prompt.slice(lineStart, newline < 0 ? prompt.length : newline);
+        const leading = /^[:：–—]\s*/.exec(line)?.[0] || "";
+        const afterLabel = line.slice(leading.length);
+        const labelBase = lineStart + leading.length;
+        const at = entry.exec(afterLabel);
+        const afterEntry = at ? afterLabel.slice(at[0].length) : afterLabel;
+        const entryBase = labelBase + (at ? at[0].length : 0);
+        if (at) {
+            anyTimecode = true;
+            if (!addToken(labelBase + at[0].indexOf(at[1]), at[1], frames[index])) return undefined;
+        }
+        const span = range.exec(afterEntry);
+        if (span) {
+            anyTimecode = true;
+            const first = span[0].indexOf(span[1]);
+            const second = span[0].indexOf(span[2], first + span[1].length);
+            if (first < 0 || second < 0) return undefined;
+            if (!addToken(entryBase + first, span[1], frames[index])) return undefined;
+            if (!addToken(entryBase + second, span[2], frames[index + 1])) return undefined;
+        }
+    }
+    if (!anyTimecode) return undefined;
+    // Declared cuts may repeat boundary timecodes outside the heading line.
+    for (const cut of prompt.matchAll(explicitCut)) {
+        const token = cut[1] ?? cut[2];
+        const relative = token ? cut[0].indexOf(token) : -1;
+        if (!token || relative < 0) continue;
+        const start = (cut.index ?? 0) + relative, end = start + token.length;
+        if (edits.some(edit => start < edit.end && edit.start < end)) continue;
+        const target = boundaries.get(Math.round(seconds(token) * fps));
+        if (target === undefined) continue;
+        const text = format(target, token);
+        if (text !== token) edits.push({ start, end, text });
+    }
+    if (!edits.length) return undefined;
+    edits.sort((a, b) => b.start - a.start);
+    for (let i = 1; i < edits.length; i++) if (edits[i].end > edits[i - 1].start) return undefined;
+    let next = prompt;
+    for (const edit of edits) next = next.slice(0, edit.start) + edit.text + next.slice(edit.end);
+    if (next === prompt || formalClipScheduleIssue(source, segmentId, next)) return undefined;
+    return next;
 }

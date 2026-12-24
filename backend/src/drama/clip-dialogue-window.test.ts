@@ -78,3 +78,23 @@ test("one shared sentence spanning two shots is one warning, different utterance
     assert.equal(warnings[1].dialogue!.text, first.text);
     assert.doesNotMatch(warnings[1].message, /unresolved/);
 });
+
+test("Shot.dialogues supersedes stale legacy utterances for pacing and repeat checks", () => {
+    const legacyUtterance = line("u1", "为什么突然有种被锁死的感觉……这股力量不对，本宫逃得掉吗？", shot("b", 0), shot("b", 100), "内心独白，压抑急促");
+    const s = {
+        fps_num: 25, fps_den: 1,
+        shots: [
+            { id: "a", duration_frames: 100 },
+            { id: "b", duration_frames: 100, dialogues: [{ speaker: "旁白", text: "为什么突然有种被锁死的感觉？" }],
+                utterance_refs: [{ utteranceId: "u1", localStartFrame: 0, localEndFrame: 100 }] },
+            { id: "c", duration_frames: 100 },
+        ],
+        segments: [{ id: "clip-1", shot_ids: ["a", "b"] }, { id: "clip-2", shot_ids: ["c"] }],
+        utterances: [legacyUtterance],
+    };
+    assert.deepEqual(clipDialogueWarnings(s, "clip-1"), [], "legacy text/window from a superseded utterance is not a tight window");
+    const prompt = "detailed_description:/n<d>[Chinese] 为什么突然有种被锁死的感觉？</d>\n";
+    assert.deepEqual(dialogueRepeatWarnings(prompt, s, "clip-1"), [], "expected dialogue comes from Shot.dialogues");
+    assert.equal(dialogueRepeatWarnings(prompt + "<d>[Chinese] 为什么突然有种被锁死的感觉？</d>", s, "clip-1").length, 1);
+
+});

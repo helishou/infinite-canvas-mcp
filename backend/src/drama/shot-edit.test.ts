@@ -138,22 +138,41 @@ test("invalid explicit dialogue split and camera merge reject without changing a
     (d.source as any).shots[1].camera = { framing: "MS" }; const changed = structuredClone(d);
     assert.throws(() => editDirectorShot(d, { type: "edit_director_shot", action: "merge", shotId: "S1", targetShotId: "S2" }), /摄影/); assert.deepEqual(d, changed);
 });
-test("duration edits synchronize keyframes, timed actions, sound and ledger while preserving dialogue", () => {
+test("duration edits synchronize keyframes, timed actions, sound, ledger and dialogue windows", () => {
     const d = fixture();
     const source = d.source as any;
     source.shots[0].duration_frames = 96;
+    source.shots[0].utterance_refs[0].localEndFrame = 96;
+    source.utterances[0].end = { shotId: "S1", localFrame: 96 };
     source.shots[0].keyframes[0].localFrame = 80;
     source.shots[0].performance.events[0].end = 90;
     source.shots[0].audio.events[0] = { start: 70, end: 90, cue: "脚步" };
     source.ledger.events[0].local_frame = 80;
-    const beforeVoice = structuredClone(source.utterances);
     applyDirectorSourcePatch(d, "shot", "S1", { duration_frames: 48 });
     assert.equal(source.shots[0].keyframes[0].localFrame, 40);
     assert.equal(source.shots[0].performance.events[0].end, 45);
     assert.deepEqual(source.shots[0].audio.events[0], { start: 35, end: 45, cue: "脚步" });
     assert.equal(source.ledger.events[0].local_frame, 40);
-    assert.deepEqual(source.utterances, beforeVoice);
+    assert.equal(source.shots[0].utterance_refs[0].localStartFrame, 0);
+    assert.equal(source.shots[0].utterance_refs[0].localEndFrame, 48);
+    assert.deepEqual(source.utterances[0].start, { shotId: "S1", localFrame: 0 });
+    assert.deepEqual(source.utterances[0].end, { shotId: "S1", localFrame: 48 });
     assert.equal(directorHash(source), d.sourceHash);
+});
+
+test("resizing a Shot scales its dialogue window and keeps a cross-shot utterance cut continuous", () => {
+    const d = fixture();
+    const source = d.source as any;
+    source.shots[0].duration_frames = 96;
+    source.shots[0].utterance_refs = [{ utteranceId: "U", role: "speaker", localStartFrame: 24, localEndFrame: 96, textStart: 0, textEnd: 2 }];
+    source.shots[1].utterance_refs = [{ utteranceId: "U", role: "speaker", localStartFrame: 0, localEndFrame: 24, textStart: 2, textEnd: 5 }];
+    source.utterances[0].start = { shotId: "S1", localFrame: 24 };
+    source.utterances[0].end = { shotId: "S2", localFrame: 24 };
+    applyDirectorSourcePatch(d, "shot", "S1", { duration_frames: 48 });
+    assert.deepEqual(source.shots[0].utterance_refs[0], { utteranceId: "U", role: "speaker", localStartFrame: 12, localEndFrame: 48, textStart: 0, textEnd: 2 });
+    assert.deepEqual(source.utterances[0].start, { shotId: "S1", localFrame: 12 });
+    assert.deepEqual(source.utterances[0].end, { shotId: "S2", localFrame: 24 });
+    assert.deepEqual(source.shots[1].utterance_refs[0], { utteranceId: "U", role: "speaker", localStartFrame: 0, localEndFrame: 24, textStart: 2, textEnd: 5 });
 });
 test("automatic split allocation and split/merge event and dependency mappings stay complete", () => {
     const d = fixture(), source = d.source as any;

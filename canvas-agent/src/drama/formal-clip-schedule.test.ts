@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formalClipScheduleIssue, renderWriterClipSchedule } from "./formal-clip-schedule.js";
+import { formalClipScheduleIssue, renderWriterClipSchedule, resyncClipPromptSchedule } from "./formal-clip-schedule.js";
 
 const source = { fps_num: 24000, fps_den: 1001, segments: [{ id: "two", shot_ids: ["b", "a"] }, { id: "three", shot_ids: ["b", "a", "c"] }],
     shots: [{ id: "a", duration_frames: 72 }, { id: "b", duration_frames: 48 }, { id: "c", duration_frames: 24 }] };
@@ -68,4 +68,35 @@ test("writer fills only source-owned frame windows; quoted prose and unrelated s
     assert.equal(renderWriterClipSchedule(single, "one", "detailed_description:\nWait.\noverall_soundscape:\nRain."),
         "detailed_description:\n[Shot 1] 0–2.002s — Wait.\noverall_soundscape:\nRain.");
     assert.equal(formalClipScheduleIssue(source, "two", "Two unaddressed paragraphs."), undefined, "ordinary human freeform is not model writeback");
+});
+
+test("resyncClipPromptSchedule moves only heading boundary timecodes onto resized Shot durations", () => {
+    const src = { fps_num: 24, fps_den: 1, segments: [{ id: "seg", shot_ids: ["a", "b"] }],
+        shots: [{ id: "a", duration_frames: 96 }, { id: "b", duration_frames: 48 }] };
+    const prompt = "subject_definitions:\n<Subject 1> is the room.\n\ndetailed_description:\n"
+        + "[Shot 1] 00:00.000-00:03.500.\nShe walks in at 1.2 seconds.\n<d>[Chinese] 你站住。</d>\n"
+        + "[Shot 2] 00:03.500-00:05.500.\nShe turns.\n\noverall_soundscape:\nWind at 2s.";
+    const resynced = resyncClipPromptSchedule(src, "seg", prompt);
+    assert.equal(resynced, prompt
+        .replace("[Shot 1] 00:00.000-00:03.500.", "[Shot 1] 00:00.000-00:04.000.")
+        .replace("[Shot 2] 00:03.500-00:05.500.", "[Shot 2] 00:04.000-00:06.000."));
+    assert.equal(formalClipScheduleIssue(src, "seg", resynced), undefined);
+    assert.equal(resyncClipPromptSchedule(src, "seg", resynced), undefined, "already consistent prompts stay untouched");
+});
+
+test("resyncClipPromptSchedule keeps At/covering headings and follows shifted timed cuts", () => {
+    const src = { fps_num: 24, fps_den: 1, segments: [{ id: "seg", shot_ids: ["a", "b", "c"] }],
+        shots: [{ id: "a", duration_frames: 96 }, { id: "b", duration_frames: 72 }, { id: "c", duration_frames: 120 }] };
+    const prompt = "detailed_description:\n[Shot 1] 00:00.000–00:03.500 within this Clip.\nAsk.\n"
+        + "[Shot 2] At 00:03.500, covering 00:03.500–00:06.500 within this Clip.\nAnswer.\n"
+        + "[Shot 3] At 00:06.500, covering 00:06.500–00:11.000 within this Clip.\nTurn.\n"
+        + "At 00:06.500, the camera cuts to a close-up.\n\noverall_soundscape:\nWind.";
+    const resynced = resyncClipPromptSchedule(src, "seg", prompt);
+    assert.equal(resynced, prompt
+        .replace("[Shot 1] 00:00.000–00:03.500 within", "[Shot 1] 00:00.000–00:04.000 within")
+        .replace("[Shot 2] At 00:03.500, covering 00:03.500–00:06.500 within", "[Shot 2] At 00:04.000, covering 00:04.000–00:07.000 within")
+        .replace("[Shot 3] At 00:06.500, covering 00:06.500–00:11.000 within", "[Shot 3] At 00:07.000, covering 00:07.000–00:12.000 within")
+        .replace("At 00:06.500, the camera cuts", "At 00:07.000, the camera cuts"));
+    assert.equal(formalClipScheduleIssue(src, "seg", resynced), undefined);
+    assert.equal(resyncClipPromptSchedule(src, "seg", prompt.replace("[Shot 2]", "[Shot 3]")), undefined, "unmappable structure is left alone");
 });

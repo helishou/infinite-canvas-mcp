@@ -26,6 +26,7 @@ import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/c
 import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
+import { StudioShotStoryboardFrame } from "./studio-shot-storyboard";
 import { StudioDialogueAudit } from "./studio-dialogue-audit";
 import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-review";
 import type { CutpointReview } from "./studio-cutpoint";
@@ -4806,6 +4807,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                                     ) : null}
                                                 </div>
                                             </div>
+                                            <StudioShotStoryboardFrame ep={ep} dramaId={dramaId} segmentId={str(c.id)} shotId={shotId} shotNo={si + 1}
+                                                disabled={savingShot} onChanged={onChanged} onPreview={(url, caption) => setRefPreviewImage({ url, caption })} />
                                             <div className="mt-2 grid gap-0.5 text-[11px] leading-[1.7] text-foreground/85" data-studio-shot-card-fields>
                                                 {fields.map(([label, value]) => (
                                                     <div key={label} className="grid grid-cols-[40px_minmax(0,1fr)] gap-2">

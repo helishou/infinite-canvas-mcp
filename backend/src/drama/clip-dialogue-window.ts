@@ -78,6 +78,12 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
     const warning: WindowWarning[] = [];
     const seenIds = new Set<string>();
     let latest: { dialogue: DialogueWarningDetails; end: number } | undefined;
+    // Shot.dialogues is the current dialogue truth (per-shot lines, authored timing lives in
+    // the prompt). source.utterances is only the legacy fallback for old drafts: once a shot
+    // carries dialogues, its legacy utterance text/windows are leftovers and must not drive
+    // pacing warnings (they used to flag lines the script had already shortened or moved).
+    const shotById = new Map(rows(source.shots).map(shot => [String(shot.id), shot]));
+    const legacySuperseded = (shotId: unknown) => Array.isArray(shotById.get(String(shotId ?? ""))?.dialogues);
     for (const line of rows(source.utterances)) {
         if (typeof line.text !== "string" || !line.text.trim()) continue;
         // A repeated reference to the same utterance ID is not a second line.
@@ -88,9 +94,10 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
         const a = slots.get(String(start.shotId ?? "")), b = slots.get(String(end.shotId ?? ""));
         const dialogue = dialogueDetails(source, line, numbering, shotIds, targetId);
         if (!a || !b) {
-            if (a || b) warning.push({ code: "DIALOGUE_CROSSES_CLIP", dialogue, message: `${dialogueLabel(dialogue)}：对白「${dialogue.text}」跨越 Clip 边界；请保留整句或先调整正式镜头分组` });
+            if ((a || b) && !legacySuperseded(start.shotId) && !legacySuperseded(end.shotId)) warning.push({ code: "DIALOGUE_CROSSES_CLIP", dialogue, message: `${dialogueLabel(dialogue)}：对白「${dialogue.text}」跨越 Clip 边界；请保留整句或先调整正式镜头分组` });
             continue;
         }
+        if (legacySuperseded(start.shotId) || legacySuperseded(end.shotId)) continue;
         const from = start.localFrame, to = end.localFrame;
         if (typeof from !== "number" || typeof to !== "number" || !Number.isInteger(from) || !Number.isInteger(to) ||
             from < 0 || from >= a.frames || to < 0 || to > b.frames || b.begin + to <= a.begin + from) continue;
@@ -121,13 +128,23 @@ export function dialogueRepeatWarnings(prompt: string, source: Row | undefined, 
     if (!source) return [];
     const clip = rows(source.segments).find(row => row.id === targetId);
     if (!Array.isArray(clip?.shot_ids)) return [];
-    const shotIds = new Set(clip.shot_ids.map(String));
+    const shotIds = clip.shot_ids.map(String);
+    const shotById = new Map(rows(source.shots).map(shot => [String(shot.id), shot]));
     const expected = new Map<string, number>();
-    for (const line of rows(source.utterances)) {
-        const shotId = String(record(line.start).shotId ?? "");
-        const text = typeof line.text === "string" ? normalizeLine(line.text) : "";
-        if (!text || !shotIds.has(shotId)) continue;
-        expected.set(text, (expected.get(text) || 0) + 1);
+    const expect = (text: unknown) => {
+        const normalized = typeof text === "string" ? normalizeLine(text) : "";
+        if (normalized) expected.set(normalized, (expected.get(normalized) || 0) + 1);
+    };
+    for (const shotId of shotIds) {
+        const shot = shotById.get(shotId);
+        if (Array.isArray(shot?.dialogues)) {
+            for (const line of rows(shot!.dialogues)) expect(line.text);
+            continue;
+        }
+        // Legacy drafts without Shot.dialogues still derive expectations from utterances.
+        for (const line of rows(source.utterances)) {
+            if (String(record(line.start).shotId ?? "") === shotId) expect(line.text);
+        }
     }
     const actual = new Map<string, number>();
     for (const match of String(prompt || "").matchAll(/<d>\[[^\]]*\]([\s\S]*?)<\/d>/gu)) {

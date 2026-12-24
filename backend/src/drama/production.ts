@@ -25,7 +25,7 @@ import { SourceHistory } from "./production-edit/source-history.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
-import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
+import { formalClipScheduleIssue, resyncClipPromptSchedule } from "@basketikun/canvas-agent/drama/segment-writer";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { archiveClipShots, archiveFrozenClipTiming, archivedClipShotsAreComplete, restoreArchivedClipShots } from "./history-clip-inputs.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
@@ -3874,7 +3874,9 @@ export class EpisodeProductionService {
         group.segmentId = repaired.segmentId;
     }
 
-    /** Timing is a deterministic storyboard projection; it never needs the retired compiler or rewrites prose. */
+    /** Timing is a deterministic storyboard projection; it never rewrites prose. The prompt's
+     *  formal shot-boundary timecodes are part of that projection, so a duration edit keeps
+     *  the saved prompt submittable without asking the author to re-type timecodes. */
     private syncPatchedClipTiming(draft: EpisodeProductionData, context: EditContext, shotIds: ReadonlySet<string>) {
         const canvasId = context.canvasId(), canvas = canvasId && this.db.getCanvasProject(canvasId);
         if (!canvas) return;
@@ -3887,8 +3889,10 @@ export class EpisodeProductionService {
             if (!live || index.ambiguous.has(group.id) || live.clip.sourceShotId !== group.shotIds.join("~")) continue;
             const timing = sourceClipTiming(draft.director!.source, group);
             if (!timing || matchesSourceClipTiming(live.clip, timing)) continue;
+            const resyncedPrompt = resyncClipPromptSchedule(draft.director!.source, group.id, String(live.clip.prompt || ""));
             operations.push({ type: "update_h3_segment", nodeId: live.nodeId, segmentId: live.segmentId, patch: {
                 duration: timing.duration, storyboardShots: timedStoryboardSlots(timing, live.clip.storyboardShots),
+                ...(resyncedPrompt ? { prompt: resyncedPrompt } : {}),
                 ...(live.clip.resultStorageKey || live.clip.result ? { inputOutdated: true } : {}),
             } });
         }

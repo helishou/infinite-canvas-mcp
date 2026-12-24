@@ -8,7 +8,7 @@ import { createLogger } from "../logger.js";
 import type { Stores } from "../stores/types.js";
 import { h3ConfirmationKind, h3ConfirmationPhaseParams, stableH3Fingerprint } from "./h3-cache.js";
 import { H3ChildMedia } from "./h3-child-media.js";
-import { assertPromptBodyInvariant, compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
+import { assertPromptBodyInvariant, appendTailFramePrompt, compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
 import { storyboardCompositeDirective } from "./storyboard-composite.js";
 import type { H3ClipInputs } from "./h3-clip-inputs.js";
 import {
@@ -80,8 +80,12 @@ export function projectH3Submission(
     // 运行时只做引用编号映射与显式合图槽位说明，其余文字改写一律拒绝。
     assertPromptBodyInvariant(String(segment.prompt || ""), pictures.prompt,
         composite ? storyboardCompositeDirective(composite) : undefined);
-    // 参数保留以兼容预检与规划侧的既有调用签名。
-    const promptFor = (_segmentIndex?: number, _tailImageOrdinal?: number) => pictures.prompt;
+    // 参数保留以兼容预检与规划侧的既有调用签名；尾帧开关开启且调用方给出运行时图片槽位时，
+    // 补回尾帧接续说明（恢复 79f7b2d3 merge 误删的 appendTailFramePrompt 行为）。
+    const promptFor = (segmentIndex?: number, tailImageOrdinal?: number) => {
+        if (tailImageOrdinal === undefined || previous?.tailFrameContinuation !== true) return pictures.prompt;
+        return appendTailFramePrompt(pictures.prompt, `Clip ${segmentIndex ?? ""}`, tailImageOrdinal);
+    };
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.
     const audioSelectionHash = stableH3Fingerprint({
