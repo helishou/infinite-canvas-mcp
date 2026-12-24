@@ -20,6 +20,7 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let sendTimer: ReturnType<typeof setTimeout> | undefined;
     let retryDelay = 1_000;
+    let waitingForBackendAuth = false;
     let acknowledgedRevision = -1;
     let peers = new Map<string, CanvasPeer>();
     const textPresence = getCanvasTextPresence(projectId);
@@ -74,6 +75,7 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
         catch (error) {
             if (disposed) return;
             if (error instanceof BackendApiError && [401, 403, 404].includes(error.status)) {
+                waitingForBackendAuth = true;
                 onError(error.status === 404 ? "画布不存在" : "协作连接鉴权失败，请检查后台地址、来源白名单和令牌");
                 return;
             }
@@ -82,6 +84,7 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
             return;
         }
         if (disposed) return;
+        waitingForBackendAuth = false;
         const backend = new URL(getBackendUrl());
         const local = import.meta.env.DEV && ["127.0.0.1", "localhost"].includes(backend.hostname) && backend.port === "17370";
         const endpoint = new URL(`${local ? location.origin : backend.href.replace(/\/$/, "")}/canvas/realtime`);
@@ -134,6 +137,16 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
             retry();
         });
     };
+    // The route can keep the surface mounted across a backend reconnect. Retry a
+    // terminal HTTP preflight only when connection authority has been rechecked;
+    // never churn a healthy socket or continuously retry an authorization failure.
+    const onBackendRechecked = () => {
+        if (disposed || !waitingForBackendAuth) return;
+        waitingForBackendAuth = false;
+        void open();
+    };
+    window.addEventListener("backend-connected", onBackendRechecked);
+    window.addEventListener("backend-retry", onBackendRechecked);
     void open();
     return {
         update: (patch: Partial<CanvasPresenceInput>) => {
@@ -144,6 +157,8 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
             disposed = true;
             unsubscribe();
             unsubscribeText();
+            window.removeEventListener("backend-connected", onBackendRechecked);
+            window.removeEventListener("backend-retry", onBackendRechecked);
             window.removeEventListener("focus", onWindowFocus);
             document.removeEventListener("visibilitychange", onVisibilityChange);
             clearTimeout(retryTimer); clearTimeout(sendTimer);
