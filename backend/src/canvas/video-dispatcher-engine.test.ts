@@ -700,3 +700,69 @@ test("offline saved tier resolves against the actual aliased model and never fal
         assert.equal(seen.length, 4, "incompatible dimensions must fail before POST, without sending 480p");
     } finally { db.close(); await fake.close(); }
 });
+
+test("native V17: all advertised tiers and aspect ratios reach HTTP size without overriding the author's hidden MP; archives retain estimates separately", async () => {
+    const { nativeV17ModelDetail } = await import("./engine-video-resolution.fixture.js");
+    const descriptor = nativeV17ModelDetail();
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, descriptor);
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model = "ch1::alias", workflow = descriptor.id;
+        stores.settings.set("ai.config", { channels: [{ id: "ch1", kind: "api", baseUrl: fake.url, apiKey: "t0ken",
+            models: [{ name: "alias", engineModel: workflow, capability: "video" }] }] });
+        const { h3VideoSettings } = await import("./h3-video-request.js");
+        const run = async (tier: "480p" | "720p" | "900p" | "1080p", aspectRatio: string, size?: string) => {
+            const fields = h3VideoSettings({ id: "s", duration: 5 }, {}, {
+                selectedVideoModel: model, aspectRatio, ...(size ? { size, resolution: size.split("x").map(Number).reduce((a,b)=>Math.min(a,b)).toString(), dramaResolutionFallback: true } : {}),
+                selectedVideoModelFieldValues: {
+                    ...(!size ? { [model]: { [H3_WORKFLOW_RESOLUTION_TIER]: tier } } : {}),
+                    [model + "::" + workflow]: { megapixels: 0.4, aspect_ratio: "21:9 (Ultrawide)", steps: 19 },
+                },
+            }, "t2v");
+            const log = stores.logs.create({projectId: "p", nodeId: "n", segmentId: "s", status: "running", platform: "selected-video-model",
+                runtimeTaskId: "canvas-video-parent", params: {}, references: [], inputCounts: {}, startedAt: new Date().toISOString(), durationMs: 0, outputs: []});
+            await (dispatcher as any).dispatchVideoViaEngine({
+                kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: workflow },
+                input: { model, prompt: "Synthetic", seconds: fields.seconds, size: fields.params.size,
+                    params: { ...fields.params, canvasBinding: { segmentId: "s", generationLogId: log.id } } },
+            }, "canvas-video-parent");
+            return stores.logs.get(log.id);
+        };
+        for (const expected of descriptor.video_size.tiers) {
+            const history = await run(expected.tier, expected.aspect_ratio);
+            const body = seen.at(-1)!;
+            assert.equal(body.size, expected.width + "x" + expected.height);
+            const fields = body.fields as Record<string, unknown>;
+            assert.equal(fields.megapixels, undefined);
+            assert.equal(fields.aspect_ratio, undefined);
+            assert.equal(fields.width, undefined);
+            assert.equal(fields.height, undefined);
+            assert.equal(fields.steps, 19);
+            assert.equal(fields[H3_WORKFLOW_RESOLUTION_TIER], undefined);
+            assert.deepEqual(history?.params.requestedVideoSize, { width: expected.width, height: expected.height });
+            assert.deepEqual(history?.params.firstPassVideoSizeEstimate, { width: expected.estimated_width, height: expected.estimated_height });
+        }
+        // The existing whole-episode scheduler can still send a frozen pixel
+        // request instead of a saved tier. It must use the same native mapping.
+        const legacy = await run("900p", "16:9", "1600x896");
+        assert.equal(seen.at(-1)?.size, "1600x896");
+        assert.equal((seen.at(-1)?.fields as Record<string, unknown>).megapixels, undefined);
+        assert.deepEqual(legacy?.params.firstPassVideoSizeEstimate, { width: 1664, height: 928 });
+        const count = seen.length;
+        descriptor.video_size.tiers = descriptor.video_size.tiers.filter(item => item.tier !== "1080p");
+        await assert.rejects(run("1080p", "9:16"), /不支持已选分辨率 1080p/);
+        await assert.rejects(run("1080p", "9:16", "1088x1920"), /不支持已选分辨率 1080p/);
+        assert.equal(seen.length, count);
+        // A claimed generic supported role cannot stand in for missing proof.
+        delete (descriptor as any).video_size;
+        await assert.rejects(run("900p", "16:9"), /不支持已选分辨率 900p/);
+        assert.equal(seen.length, count);
+        // Ordinary/direct configured MP is not rewritten merely because this
+        // model supports derived sizes.
+        const ordinary = await (dispatcher as any).dispatchVideoViaEngine({ kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: workflow },
+            input: { model, prompt: "ordinary", params: { megapixels: 1.2 } } }, "canvas-video-parent");
+        assert.ok(ordinary);
+        assert.equal((seen.at(-1)?.fields as Record<string, unknown>).megapixels, 1.2);
+    } finally { db.close(); await fake.close(); }
+});

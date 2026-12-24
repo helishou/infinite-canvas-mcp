@@ -766,7 +766,8 @@ type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolut
 type StudioResolutionDimensions = { width: number; height: number };
 export type StudioClipVideoResolution = {
     revision: number | null; model: string; aspectRatio: string; explicit: boolean; tier: StudioResolutionTier | null;
-    effective: StudioResolutionDimensions | null; options: Array<{ width: number | null; height: number | null; tier: StudioResolutionTier }>;
+    effective: StudioResolutionDimensions | null; firstPassEstimate?: StudioResolutionDimensions;
+    options: Array<{ width: number | null; height: number | null; tier: StudioResolutionTier; firstPassEstimate?: StudioResolutionDimensions }>;
     reason?: string; capability?: "verified" | "unverified" | "unsupported"; editable?: boolean;
 };
 const studioResolutionPath = (episodeId: string) => `${productionPath(episodeId)}/segment-video-resolution`;
@@ -958,7 +959,7 @@ export type VideoPrerunItem = {
     targetId?: string;
     episodeId?: string;
     referenceCount?: number;
-    videoGeometry?: { requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string }; previous: { width: number; height: number; durationMs: number | null } | null };
+    videoGeometry?: { requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string; firstPassEstimate?: StudioResolutionDimensions }; previous: { width: number; height: number; durationMs: number | null } | null };
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];

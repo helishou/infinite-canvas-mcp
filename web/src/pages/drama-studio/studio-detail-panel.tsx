@@ -4226,6 +4226,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                                 {item.videoGeometry.requested.width && item.videoGeometry.requested.height
                                                     ? `本次提交 ${item.videoGeometry.requested.width}×${item.videoGeometry.requested.height}`
                                                     : `${item.videoGeometry.requested.tier ?? "分辨率"} · 尺寸待核对`} · {item.videoGeometry.requested.seconds} 秒
+                                                {item.videoGeometry.requested.firstPassEstimate ? ` · 首轮估算 ${item.videoGeometry.requested.firstPassEstimate.width}×${item.videoGeometry.requested.firstPassEstimate.height}` : ""}
                                                 {item.videoGeometry.previous ? ` · 上版实测 ${item.videoGeometry.previous.width}×${item.videoGeometry.previous.height}` : ""}
                                             </p>
                                         ) : null}

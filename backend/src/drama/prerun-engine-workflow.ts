@@ -3,7 +3,7 @@ import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
 import { builtinWorkflowName, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
 import { telaRequestSettings } from "../canvas/tela-video-input.js";
 import type { PrerunSegment, PrerunEngineCheck } from "./video-prerun.js";
-import { resolveEngineTierSize } from "../canvas/engine-video-resolution.js";
+import { nativeH3RequestTier, resolveEngineTierSize } from "../canvas/engine-video-resolution.js";
 import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 
 /** Inspect the same configured engine/model as video dispatch. No prompt, credentials, reference media,
@@ -72,11 +72,15 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             probe.status = "unverified";
             warn("引擎只返回模型标识，未提供可核验的视频工作流描述");
         }
-        if (segment.resolutionIntent) {
-            const { tier, aspectRatio } = segment.resolutionIntent;
+        const intent = segment.resolutionIntent ?? nativeH3RequestTier(info, segment.resolutionRequest ?? null);
+        if (intent) {
+            const { tier, aspectRatio } = intent;
             const size = resolveEngineTierSize(info, tier, aspectRatio, videoCapabilitiesOf(aiConfig, model).videoResolutions);
             if (!size) {
                 probe.status = "incompatible";
+                if (segment.videoGeometry) segment.videoGeometry.requested = {
+                    ...segment.videoGeometry.requested, width: null, height: null, tier,
+                };
                 fail(`当前工作流不支持已选分辨率 ${tier}，请选择支持的档位或更换模型`);
                 return;
             }
@@ -84,7 +88,8 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             segment.videoGeometry = {
                 requested: { width: size.width, height: size.height, tier,
                     mode: segment.videoGeometry?.requested.mode ?? segment.taskMode ?? "ref2va",
-                    seconds: segment.videoGeometry?.requested.seconds ?? Number(segment.duration) },
+                    seconds: segment.videoGeometry?.requested.seconds ?? Number(segment.duration),
+                    ...(size.nativeH3 ? { firstPassEstimate: size.nativeH3.firstPassEstimate } : {}) },
                 previous,
             };
         }

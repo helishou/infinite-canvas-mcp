@@ -8,7 +8,7 @@ import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../c
 import fs from "node:fs";
 import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
 import { h3VideoSettings } from "../canvas/h3-video-request.js";
-import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { projectH3Submission } from "../canvas/h3-child-submission.js";
 import { extractParams, type H3Segment } from "../canvas/h3-run-input.js";
@@ -211,10 +211,12 @@ async function buildVideoPrerunReport(
                 });
             }
             let resolutionIntent: PrerunSegment["resolutionIntent"];
+            let resolutionRequest: PrerunSegment["resolutionRequest"];
             try {
                 const settings = h3VideoSettings(raw as H3Segment, metadata, params, taskMode ?? "ref2va");
                 const tier = settings.params[H3_WORKFLOW_RESOLUTION_TIER];
                 if (isDramaVideoResolutionTier(tier)) resolutionIntent = { tier, aspectRatio: settings.params[H3_WORKFLOW_RESOLUTION_RATIO] };
+                else resolutionRequest = parseVideoPixelSize(settings.params.size) ?? undefined;
             } catch { /* Formal timing diagnostics are emitted by the shared planner. */ }
             segments.push({
                 nodeId,
@@ -223,7 +225,7 @@ async function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent,
+                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent, resolutionRequest,
                 title: text(raw.title || node.title),
                 prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),

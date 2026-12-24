@@ -42,7 +42,7 @@ export type PrerunReference = {
 };
 
 export type PrerunVideoGeometry = {
-    requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string };
+    requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string; firstPassEstimate?: { width: number; height: number } };
     previous: { width: number; height: number; durationMs: number | null } | null;
 };
 
@@ -65,6 +65,8 @@ export type PrerunSegment = {
     dialogueWarnings?: DialogueAwareWarning[];
     videoGeometry?: PrerunVideoGeometry;
     resolutionIntent?: { tier: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier; aspectRatio: unknown };
+    /** Concrete size supplied by an explicit episode/batch request, not a default estimate. */
+    resolutionRequest?: { width: number; height: number };
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
     taskMode?: string;

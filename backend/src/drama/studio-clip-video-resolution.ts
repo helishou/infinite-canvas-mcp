@@ -15,10 +15,10 @@ import type { EpisodeProductionService } from "./production.js";
 import { ownedClip, studioClipVideoContext } from "./studio-clip-video-models.js";
 
 type Dimensions = { width: number; height: number };
-type Option = { tier: DramaVideoResolutionTier; width: number | null; height: number | null };
+type Option = { tier: DramaVideoResolutionTier; width: number | null; height: number | null; firstPassEstimate?: Dimensions };
 type ResolutionView = {
     revision: number | null; model: string; aspectRatio: string; explicit: boolean; tier: DramaVideoResolutionTier | null;
-    effective: Dimensions | null; options: Option[]; reason?: string; capability?: "verified" | "unverified" | "unsupported"; editable?: boolean;
+    effective: Dimensions | null; firstPassEstimate?: Dimensions; options: Option[]; reason?: string; capability?: "verified" | "unverified" | "unsupported"; editable?: boolean;
 };
 
 function dimensions(width: unknown, height: unknown): Dimensions | null {
@@ -72,12 +72,17 @@ async function describe(service: EpisodeProductionService, episodeId: string, ta
     const dramaDims = dramaSize ? estimateH3Dimensions(dramaSize) : null;
     for (const tier of DRAMA_VIDEO_RESOLUTION_TIERS) {
         const accepted = resolveEngineTierSize(info, tier, view.aspectRatio, registered);
-        if (accepted) { sizes.set(tier, accepted); view.options.push({ tier, width: accepted.width, height: accepted.height }); }
+        if (accepted) {
+            sizes.set(tier, accepted);
+            view.options.push({ tier, width: accepted.width, height: accepted.height,
+                ...(accepted.nativeH3 ? { firstPassEstimate: accepted.nativeH3.firstPassEstimate } : {}) });
+        }
     }
     view.capability = sizes.size ? "verified" : "unsupported";
     if (typeof intent === "string") {
         const selected = sizes.get(intent);
         view.effective = selected ? { width: selected.width, height: selected.height } : null;
+        if (selected?.nativeH3) view.firstPassEstimate = selected.nativeH3.firstPassEstimate;
         if (!selected) {
             view.options.push({ tier: intent, width: null, height: null });
             view.reason = "当前工作流不支持已保存档位，生成前需修正";
@@ -85,7 +90,9 @@ async function describe(service: EpisodeProductionService, episodeId: string, ta
     } else {
         view.explicit = intent !== null && values[H3_EXPLICIT_WORKFLOW_SIZE] === true && saved !== null;
         view.effective = view.explicit ? saved : dramaDims ? dimensions(dramaDims.width, dramaDims.height) : intent === null ? inherited : saved ?? inherited;
-        view.tier = view.options.find(opt => opt.width === view.effective?.width && opt.height === view.effective?.height)?.tier ?? null;
+        const inheritedTier = view.options.find(opt => opt.width === view.effective?.width && opt.height === view.effective?.height);
+        view.tier = inheritedTier?.tier ?? null;
+        if (dramaDims && inheritedTier?.firstPassEstimate) view.firstPassEstimate = inheritedTier.firstPassEstimate;
     }
     if (!sizes.size && !view.reason) {
         view.reason = "当前模型没有可核对的分辨率档位，可先保存意图";

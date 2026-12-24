@@ -46,6 +46,8 @@ export type EngineModelInfo = {
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
     standardParams?: { roles?: Array<{ role: string; field?: string | null; bound?: boolean }> };
+    /** Raw gateway geometry declaration. Validate its exact supported tiers before use. */
+    videoSize?: unknown;
     outputNodes: string[];
     runTarget: WorkflowConfig["runTarget"] | string;
     imageInput: { counts: number[]; fieldIds: string[] };
@@ -199,7 +201,7 @@ export class CanvasEngineClient {
     async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
             id: string; title?: string; capability?: string; model_type?: string; driver?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
-            run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
+            video_size?: unknown; run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
         if (!body || typeof body.id !== "string" || !body.id.trim()
@@ -214,6 +216,7 @@ export class CanvasEngineClient {
             ...(typeof body.driver === "string" ? { driver: body.driver } : {}),
             ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
+            videoSize: body.video_size,
             outputNodes: body.output_nodes ?? [],
             runTarget: body.run_target ?? "local",
             imageInput: { counts: body.image_input?.counts ?? [], fieldIds: body.image_input?.field_ids ?? [] },

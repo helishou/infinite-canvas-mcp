@@ -21,7 +21,7 @@ import { readSubmission, writeSubmission } from "../engine-contract/submission-o
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
 import { CanvasEngineClient, EngineRequestError, TELA_OBSERVATION_ARCHIVED, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
-import { engineVideoFieldIds, resolveEngineTierSize } from "./engine-video-resolution.js";
+import { engineVideoFieldIds, nativeH3RequestTier, resolveEngineTierSize } from "./engine-video-resolution.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 export { engineVideoFieldIds } from "./engine-video-resolution.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
@@ -942,7 +942,8 @@ export class CanvasVideoDispatcher {
                 }
             }
             this.recordEngineAcceptance(taskId, target!, plan.input.model, created, expected,
-                { requestId, driver: tela ? "tela" : "comfyui", ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
+                { requestId, driver: tela ? "tela" : "comfyui", ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
+                    ...(output.firstPassEstimate ? { firstPassVideoSizeEstimate: output.firstPassEstimate } : {}) });
             this.assertActive(taskId);
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
@@ -956,6 +957,7 @@ export class CanvasVideoDispatcher {
                 }, info.fields);
                 this.stores.logs.update(log.id, { params: { ...log.params, generationSettings,
                     ...(output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
+                    ...(output.firstPassEstimate ? { firstPassVideoSizeEstimate: output.firstPassEstimate } : {}),
                     ...(projection && settings ? { providerSubmission: { driver: "tela", prompt: projection.prompt,
                         pictureMap: projection.pictureMap, size: settings.size, seconds: settings.seconds, ...settings.options } } : {}),
                 } });
@@ -1222,10 +1224,28 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
     const mapped = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? { width, height } : null;
     const selectedInCanvas = values[H3_EXPLICIT_WORKFLOW_SIZE] === true;
     delete values[H3_EXPLICIT_WORKFLOW_SIZE]; // Internal H3 preference, never sent to an engine.
+    const explicitSize = isH3 ? parseVideoPixelSize(input.size ?? input.params?.size) : null;
     const explicit = isH3
         ? (accepted ? { width: accepted.width, height: accepted.height } : null)
-            ?? parseVideoPixelSize(input.size ?? input.params?.size) ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
+            ?? explicitSize ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
         : null;
+    const legacyTier = tier === undefined ? nativeH3RequestTier(info, explicitSize) : null;
+    const legacyAccepted = legacyTier ? resolveEngineTierSize(info, legacyTier.tier, legacyTier.aspectRatio, registered) : null;
+    if (legacyTier && !legacyAccepted) throw new Error(`当前工作流不支持已选分辨率 ${legacyTier.tier}，未提交视频。请选择支持的档位或更换模型`);
+    const native = accepted?.nativeH3 ?? legacyAccepted?.nativeH3;
+    if (native && explicit) {
+        // Send exactly the size accepted by the gateway. Do not inject latent
+        // pixels or cached MP/ratio overrides into the author's graph.
+        const geometryFields = new Set(native.geometryFieldIds);
+        const declaredFields = new Set(info.fields.map(field => field.id));
+        for (const id of geometryFields) delete values[id];
+        // Literal legacy aliases may have been synthesized by H3 planning.
+        // A separately declared field can belong to an independent resize pass.
+        for (const id of ["width", "height", "size", "aspectRatio", "aspect_ratio", "megapixels"])
+            if (!declaredFields.has(id)) delete values[id];
+        const requested = legacyAccepted ? { width: legacyAccepted.width, height: legacyAccepted.height } : explicit;
+        return { size: `${requested.width}x${requested.height}`, dimensions: requested, firstPassEstimate: native.firstPassEstimate };
+    }
     if (explicit) {
         for (const [ids, axis] of [[widths, "width"], [heights, "height"]] as const) {
             // Only bind the authoritative mapped field; a second width
@@ -1256,7 +1276,7 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
     const dimensions = explicit ?? mapped ?? (isH3 ? parseVideoPixelSize(input.size) : null);
     const size = explicit ? `${explicit.width}x${explicit.height}` : input.size
         || (mapped ? `${mapped.width}x${mapped.height}` : undefined);
-    return { size, dimensions };
+    return { size, dimensions, firstPassEstimate: undefined };
 }
 
 function workflowValues(input: CanvasVideoGenerationInput, workflow: string) {

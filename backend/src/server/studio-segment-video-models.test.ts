@@ -559,3 +559,52 @@ test("offline and on-demand gateway: single 900p and batch 1080p persist intent 
     assert.equal((await get()).explicit, false);
     assert.equal(submits, 0); assert.equal(stores.tasks.list().length, 0);
 });
+
+test("native V17 advertised tiers: Studio saves exact request and preflight reports separate first-pass estimates, with no GPU submit", async t => {
+    const { nativeV17ModelDetail } = await import("../canvas/engine-video-resolution.fixture.js");
+    const descriptor = nativeV17ModelDetail();
+    const { db, service, production, clip, stores } = await fixture(t, true, {
+        selectedVideoModel: "fixture::video", selectedVideoModelEnabled: true,
+        selectedVideoModelFieldValues: { "fixture::video::custom/南风V17.json": { megapixels: 0.4, steps: 19 } },
+        h3ParameterOverrides: ["aspectRatio", "selectedVideoModel", "selectedVideoModelEnabled", "selectedVideoModelFieldValues"],
+    });
+    const provider = express();
+    let submits = 0;
+    provider.get("/v1/models/:name", (req,res) => {
+        assert.equal(req.params.name, descriptor.id);
+        assert.equal(req.query.video_workflow_plan, "1");
+        assert.equal(req.query.reference_count, "0");
+        res.json(descriptor);
+    });
+    provider.post("/v1/videos", (_,res)=>{submits++;res.status(500).end();});
+    const server=provider.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    db.setSetting("ai.config", { channels: [{ id: "fixture", kind: "api", baseUrl: `http://127.0.0.1:${(server.address() as any).port}`,
+        models:[{name:"video",engineModel:descriptor.id,capability:"video"}] }] });
+    const endpoint=production+"/segment-video-resolution";
+    const get=async()=>await(await fetch(endpoint+"?targetId=bound")).json() as any;
+    const before=await get();
+    assert.equal(before.capability,"verified");
+    assert.deepEqual(before.options.map((row:any)=>row.tier),["480p","720p","900p","1080p"]);
+    const save=async(tier:string)=>fetch(endpoint,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({
+        targetId:"bound",model:"fixture::video",tier,expectedCanvasRevision:db.getCanvasProjectRevision("canvas"),operationId:"tier-"+tier,
+    })});
+    assert.equal((await save("900p")).status,200);
+    const saved=await get();
+    assert.deepEqual(saved.effective,{width:896,height:1600});
+    assert.deepEqual(saved.firstPassEstimate,{width:928,height:1664});
+    assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video"][H3_WORKFLOW_RESOLUTION_TIER],"900p");
+    assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video::custom/南风V17.json"].steps,19);
+    const { collectVideoPrerunReport }=await import("./drama-prerun-routes.js");
+    const read=()=>collectVideoPrerunReport(service,"ep",{targets:[{nodeId:"h3",segmentId:"physical-bound"}],execution:{forceRegenerate:true}});
+    const ready=await read();
+    assert.notEqual(ready.items[0].engineCheck?.status,"incompatible");
+    assert.deepEqual(ready.items[0].videoGeometry?.requested.firstPassEstimate,{width:928,height:1664});
+    assert.deepEqual([ready.items[0].videoGeometry?.requested.width,ready.items[0].videoGeometry?.requested.height],[896,1600]);
+    descriptor.video_size.tiers=descriptor.video_size.tiers.filter(row=>row.aspect_ratio!=="9:16"||row.tier!=="900p");
+    const blocked=await read();
+    assert.equal(blocked.items[0].engineCheck?.status,"incompatible");
+    assert.match(blocked.items[0].issues!.join(" "),/不支持已选分辨率 900p/);
+    assert.equal((await get()).effective,null);
+    assert.equal(submits,0);assert.equal(stores.tasks.list().length,0);
+});

@@ -920,6 +920,9 @@ function DramaStudioInner() {
             pick("张数", "count", "n"),
             pick("同步声音", "videoGenerateAudio"),
         ]) if (item) rows.push(item);
+        const firstPass = params.firstPassVideoSizeEstimate as { width?: unknown; height?: unknown } | undefined;
+        if (typeof firstPass?.width === "number" && typeof firstPass.height === "number" && firstPass.width > 0 && firstPass.height > 0)
+            rows.push(["首轮尺寸估算", `${firstPass.width} × ${firstPass.height}`]);
         const refs = Number(counts.references ?? counts.images ?? 0);
         if (refs > 0) rows.push(["参考图", `${refs} 张`]);
         const mode = String(flat.mode || flat.taskMode || "");
