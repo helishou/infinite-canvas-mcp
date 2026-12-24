@@ -4741,7 +4741,7 @@ export class EpisodeProductionService {
     private assertPlanningTopic(episodeId: string, action: string) {
         const missing = this.planningTopicMissing(episodeId);
         if (!missing.length) return;
-        throw new Error(`PLANNING_TOPIC_REQUIRED: 选题还没填（缺 ${missing.join("、")}）。先到「剧目规划 · 选题」补齐再${action}；已写的内容和输入都保留。`);
+        throw new Error(`PLANNING_TOPIC_REQUIRED: 选题还没填（缺 ${missing.join("、")}）。先到新版制作台「设置 → 作品」补齐再${action}；已写的内容和输入都保留。`);
     }
 
     run(episodeId: string, version: number): ProductionRun | null {

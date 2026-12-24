@@ -18,3 +18,17 @@ export function dramaWorkbenchPath(dramaId: string, episodeId?: string, workspac
     if (workspace) query.set("workspace", workspace);
     return `/drama-studio?${query}`;
 }
+
+// Bookmarks from the retired series dialog resolve to real Studio workspaces.
+export function migrateSeriesLocation(search: URLSearchParams): URLSearchParams | null {
+    if (search.get("workspace") !== "series" && !search.has("seriesView") && !search.has("seriesTab")) return null;
+    const next = new URLSearchParams(search);
+    const tab = next.get("seriesTab");
+    const view = next.get("seriesView");
+    for (const key of ["workspace", "seriesView", "seriesTab", "studioTab", "studioSection"]) next.delete(key);
+    if (tab === "assets" || view === "shared") next.set("studioTab", "assets");
+    else if (["topic", "outline", "settings", "info"].includes(tab || "")) {
+        next.set("studioTab", "settings"); next.set("studioSection", "work");
+    } else next.set("workspace", "story");
+    return next;
+}
