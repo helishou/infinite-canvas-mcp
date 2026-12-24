@@ -34,7 +34,11 @@ const gateway = http.createServer((req,res) => {
     calls.push({ method: req.method, path: req.url, token: req.headers.authorization });
     assert.equal(req.headers.authorization,"Bearer fixture-only");
     if (req.url.startsWith("/v1/models/")) {
-        assert.equal(req.url,"/v1/models/tela-preset");
+        const url = new URL(req.url, "http://127.0.0.1");
+        assert.equal(url.pathname, "/v1/models/tela-preset");
+        // The Canvas video settings now ask the gateway for the executable
+        // workflow plan, not the catalog's default model detail.
+        assert.deepEqual([...url.searchParams].sort(), [["reference_count","0"],["video_workflow_plan","1"]]);
         res.setHeader("Content-Type","application/json");
         return res.end(JSON.stringify({ id:"tela-preset", driver:"tela", capability:"video",
             fields:[{id:"preview",input:"preview",name:"生成中预览",type:"dropdown",default:"off",options:["off","on","auto","linear","vae"]}] }));
@@ -82,7 +86,7 @@ try {
     api=app.listen(0,"127.0.0.1");await once(api,"listening");
     const base="http://127.0.0.1:"+api.address().port;
     const setClip=(id,patch)=>db.applyCanvasProjectOperations(projectId,undefined,[{type:"update_h3_segment",nodeId,segmentId:id,patch}],{runtimeWrite:true,source:{kind:"system"}});
-    const loaded=new Set();
+    const loaded=new Set(), modelCallStart=new Map();
     await checkCanvasSurface(project(),async ({page,canvas,theme,reopen})=>{
         page.setDefaultTimeout(20000);
         const suffix=theme, parent=parentPrefix+"-"+suffix, a="a-"+suffix,b="b-"+suffix;
@@ -100,6 +104,12 @@ try {
         // This is the actual field schema from gateway detail, not synthetic UI props.
         const previewField=canvas.locator('[data-control="生成中预览"]').first();
         await previewField.waitFor();
+        assert.ok(calls.slice(modelCallStart.get(theme)).some(call => {
+            const url = new URL(call.path, "http://127.0.0.1");
+            return call.method === "GET" && url.pathname === "/v1/models/tela-preset"
+                && url.searchParams.get("video_workflow_plan") === "1"
+                && url.searchParams.get("reference_count") === "0";
+        }), "the selected video model must request its actual workflow plan");
         assert.match(await previewField.textContent(),/off/);
         await previewField.locator(".ant-select").click();
         await page.getByText("auto",{exact:true}).last().click();
@@ -150,7 +160,7 @@ try {
         console.log("PASS",theme,"real settings alias and persistence, first-frame wait, evolving Tela preview, exact Clip isolation, ordinary Comfy preview, archived result restored");
     },{browserHistory:true,productionBackend:true,viewport:{width:1900,height:1100},routeBackend:async(route,_,theme)=>{
         if (!loaded.has(theme)) {
-            loaded.add(theme);phase="waiting";
+            loaded.add(theme);modelCallStart.set(theme,calls.length);phase="waiting";
             for (const id of ["a","b"]) setClip(id,{status:"success",parentTaskId:"",runtimeTaskId:"",selectedVideoModelFieldValues:{}});
         }
         const req=route.request(),url=new URL(req.url()),p=url.pathname;
