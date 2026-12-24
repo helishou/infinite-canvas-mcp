@@ -3,25 +3,34 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer, preview } from "vite";
 
 // Exercise the actual Studio page. Intercept business traffic: this test never starts an engine.
 const cacheDir = process.env.STUDIO_VITE_CACHE || await mkdtemp(path.join(os.tmpdir(), "studio-status-summary-"));
-const vite = await createServer({root:path.resolve(import.meta.dirname,".."),cacheDir,server:{host:"127.0.0.1",port:0,hmr:false},
-    optimizeDeps:{entries:["tests/studio-refresh.html"],include:["dayjs","zustand/react/shallow"]}});
+const productionBuild = process.env.STUDIO_PRODUCTION_DIST;
+const vite = await (productionBuild ? preview({root:path.resolve(import.meta.dirname,".."),build:{outDir:productionBuild},preview:{host:"127.0.0.1",port:0}}) : createServer({root:path.resolve(import.meta.dirname,".."),cacheDir,server:{host:"127.0.0.1",port:0,hmr:false},
+    optimizeDeps:{entries:["index.html","tests/studio-refresh.html"],include:["dayjs","zustand/react/shallow"]}}));
 let browser;
 try {
-    await vite.listen();
+    if(!productionBuild) await vite.listen();
     const origin="http://127.0.0.1:"+vite.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:process.env.CHROMIUM_TEST_ARGS?.split(" ").filter(Boolean)});
+    const realRoute = Boolean(productionBuild || process.argv.includes("--real-route"));
     const cases=[[2048,998,"dark"],[1440,900,"light"],[320,568,"light"],[390,844,"dark"]];
     for (const [width,height,theme] of cases.filter(([w]) => !process.env.STUDIO_VIEWPORT || w===Number(process.env.STUDIO_VIEWPORT))) {
         const phone=width<768, ctx=await browser.newContext({viewport:{width,height},hasTouch:phone,isMobile:phone,reducedMotion:"reduce",
             permissions:["clipboard-read","clipboard-write"]});
+        await ctx.addInitScript(({theme})=>{
+            if(location.protocol!=="http:")return;
+            sessionStorage.setItem("backend-connection", JSON.stringify({url:"http://127.0.0.1:17370",token:"fixture"}));
+            localStorage.setItem("infinite-canvas:theme_store", JSON.stringify({state:{theme},version:0}));
+        }, {theme});
         const page=await ctx.newPage(), errors=[], writes=[], reads=[];
         page.on("pageerror",e=>{errors.push(e.message);console.error(e.message)}); page.setDefaultTimeout(120000);
         const press=el=>phone?el.tap():el.click();
         const episodes=["A","B"].map((id,n)=>({id,canvasId:"canvas"+id,dramaId:"demo",episodeNumber:n+1,title:"测试集 "+id,fullPlot:"分镜正文"}));
+        const projects=episodes.map(e=>({id:e.canvasId,title:e.title,revision:1,createdAt:"2026-01-01T00:00:00Z",updatedAt:"2026-01-01T00:00:00Z",
+            nodes:[],connections:[],chatSessions:[],activeChatId:null,backgroundMode:"lines",showImageInfo:false,globalPrompt:"",viewport:{x:0,y:0,k:1}}));
         const error="TASK_FAILED: H3SLAAttention · unexpected node input\nFull engine diagnostic";
         let paused=true, emptyQueue=false, longBudget=false;
         const jobRows=Array.from({length:10},(_,i)=>({id:"seg:A:c"+i+":video",jobId:"job"+i,retryVersion:"rev"+i,episodeId:"A",
@@ -32,6 +41,9 @@ try {
             if(u.origin===origin && req.method()==="GET" && !/^\/(media|events|agent|api)\b/.test(p)) return r.continue();
             reads.push(p);let json={ok:true,folders:[{id:"demo",name:"示例",isDrama:true}],assets:[],tasks:[],projects:[],versions:[],logs:[],
                 lease:{active:true,owned:true,expiresAt:Date.now()+60000}};
+            if(p==="/config")json.token="fixture";
+            if(p==="/canvas/projects")json.projects=projects;
+            for (const project of projects) if(p==="/canvas/projects/"+project.id)json.project=project;
             if(p==="/drama/projects/demo/episodes") json.episodes=episodes;
             const canvasEpisode=episodes.find(e=>p.startsWith("/canvas/projects/"+e.canvasId+"/"));
             if(canvasEpisode && p.endsWith("/production-context")) json.context={role:"episode",owner:{kind:"episode",id:canvasEpisode.id},episodeId:canvasEpisode.id,dramaId:"demo",canvasId:canvasEpisode.canvasId};
@@ -61,7 +73,7 @@ try {
             if(emptyQueue && p.endsWith("/pipeline/status")) Object.assign(json,{segmentJobs:[],jobs:[],jobCounts:{running:0,queued:0,succeeded:0,failed:0,retryableFailed:0},pipeline:{},budget:undefined});
             await r.fulfill({json});
         });
-        const goto=id=>page.goto(origin+"/tests/studio-refresh.html?testViewSwitcher=1&dramaId=demo&episodeId="+id+"&workspace=shots&theme="+theme,{waitUntil:"commit"});
+        const goto=id=>page.goto(origin+(realRoute?"/drama-studio?":"/tests/studio-refresh.html?testViewSwitcher=1&")+"dramaId=demo&episodeId="+id+"&workspace=shots&theme="+theme,{waitUntil:"commit"});
         await goto("A");
         const issue=page.locator("[data-studio-episode-issues]"), board=page.locator("[data-studio-progress]"), footer=page.locator("[data-studio-global-queue-summary]");
         await issue.waitFor({timeout:240000}).catch(async(e)=>{console.log("URL",page.url(),"body",(await page.locator("body").innerText()).slice(0,3500),"requests",reads.slice(-20));throw e;});
@@ -143,12 +155,24 @@ try {
         }
         const studio=page.getByTestId("workspace-view-production"), canvas=page.getByTestId("workspace-view-canvas");
         const s0=await studio.boundingBox(), c0=await canvas.boundingBox();
+        if(realRoute){
+            await page.locator("[data-studio-route-nav]").waitFor();
+            const hit = el=>el.evaluate(n=>{const b=n.getBoundingClientRect();return n.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));});
+            for(const item of [studio,canvas,...await page.locator("[data-studio-route-nav] :is(button,a):visible").all()]){
+                assert.ok(await hit(item),"actual top navigation action is covered: "+await item.evaluate(el=>el.outerHTML.slice(0,180)));
+            }
+            if(phone){
+                const menu=page.locator("[data-studio-route-nav] [aria-controls=workspace-navigation-drawer]");
+                await menu.tap();const drawer=page.getByRole("dialog").filter({has:page.locator("a[href='/rules']")});
+                await drawer.waitFor();await drawer.locator("a[href='/rules']").waitFor();await drawer.locator(".ant-drawer-close").tap();await drawer.waitFor({state:"hidden"});
+            }
+        }
         assert.equal(await page.locator('[data-studio-episode-header] [aria-label="切换矩阵视图"]').count(),0);
         const sw=await page.getByTestId("workspace-view-switcher").boundingBox();
         assert.ok(Math.abs(sw.x+sw.width/2-width/2)<=1 && sw.y<=12,"viewport-centered floating switcher");
         if(phone){assert.ok(s0.height>=44 && c0.height>=44 && s0.width>=44 && c0.width>=44);}
         if(wide){assert.equal(await studio.innerText(),"制作台");assert.equal(await canvas.innerText(),"画布");}
-        await canvas.focus(); await page.keyboard.press("Enter");await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:120000}).catch(async error=>{
+        if(realRoute)await press(canvas);else {await canvas.focus();await page.keyboard.press("Enter");}await page.locator("[data-workbench-canvas]:visible [data-canvas-project-id]").waitFor({timeout:120000}).catch(async error=>{
             console.error("Canvas after keyboard switch:",await page.locator("[data-workbench-canvas]:visible").allTextContents(),await canvas.getAttribute("aria-pressed"),await page.locator('[role="dialog"]:visible').allTextContents(),reads.slice(-16));throw error;
         });
         assert.deepEqual(await studio.boundingBox(),s0);assert.deepEqual(await canvas.boundingBox(),c0);
@@ -215,4 +239,4 @@ try {
         }
         await ctx.close();console.log(width+"×"+height+" "+theme+": grouped episode details, scoped failure queue, copy, retry review, pause/resume, switch episode OK");
     }
-} finally {await browser?.close();await vite.close();if(!process.env.STUDIO_VITE_CACHE) await rm(cacheDir,{recursive:true,force:true});}
+} finally {await browser?.close();if(productionBuild)await new Promise(resolve=>vite.httpServer.close(resolve));else await vite.close();if(!process.env.STUDIO_VITE_CACHE) await rm(cacheDir,{recursive:true,force:true});}

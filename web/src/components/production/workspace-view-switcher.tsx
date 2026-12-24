@@ -38,7 +38,7 @@ export function WorkspaceViewSwitcher({ mode, onSelect, studioAnchor = false }: 
     const content = (
         <div ref={group} role="group" aria-label={t("workspaceViewSwitcher.group")} data-testid="workspace-view-switcher"
             className={cn("flex items-center gap-1 rounded-full border border-border",
-                studioAnchor ? cn(slotSize, "studio-floating-switch fixed left-1/2 -translate-x-1/2 bg-card/95 p-0.5 shadow-sm backdrop-blur", onCanvas ? "z-[85]" : "z-40") : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl")}>
+                studioAnchor ? cn(slotSize, "studio-floating-switch fixed left-1/2 -translate-x-1/2 bg-card/95 p-0.5 shadow-sm backdrop-blur", onCanvas ? "z-[85]" : "z-[65]") : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl")}>
             {items.map(({ value, Icon, label, short }) => {
                 const active = mode === value;
                 const hint = t(active ? value === "canvas" ? "workspaceViewSwitcher.currentCanvas" : "workspaceViewSwitcher.currentProduction"

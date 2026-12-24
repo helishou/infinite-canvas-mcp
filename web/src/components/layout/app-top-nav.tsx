@@ -28,6 +28,7 @@ export function AppTopNav() {
     const localComfyuiEnabled = useConfigStore((state) => state.config.localComfyuiEnabled);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const navigation = resolveWorkspaceNavigation(pathname, search);
+    const studio = pathname === "/drama-studio";
 
     useEffect(() => {
         if (autoConnectRef.current || agentEnabled || agentConnected || !agentToken.trim()) return;
@@ -47,8 +48,8 @@ export function AppTopNav() {
 
     return (
         <>
-            <header className="relative z-[60] shrink-0 border-b border-border bg-background" data-workspace-header data-canvas-shortcuts-ignore data-analytics-module="app-top-nav">
-                <div className={cn("mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4 lg:gap-5 lg:px-8", navigation.compact ? "h-12" : "h-16")}>
+            <header className="relative z-[60] shrink-0 border-b border-border bg-background" data-workspace-header data-studio-route-nav={studio || undefined} data-canvas-shortcuts-ignore data-analytics-module="app-top-nav">
+                <div className={cn("mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4 lg:gap-5 lg:px-8", navigation.compact ? "h-12" : "h-16", studio && "studio-route-nav-row")}>
                     <div className="flex min-w-0 items-center">
                         <Link to="/" aria-label={t("meta.title")} className="flex shrink-0 items-center gap-2 text-sm font-semibold leading-none tracking-tight text-foreground transition hover:text-primary">
                             <span className="size-6 shrink-0 bg-primary" style={{ mask: "url(/logo.svg) center / contain no-repeat", WebkitMask: "url(/logo.svg) center / contain no-repeat" }} />
@@ -57,7 +58,7 @@ export function AppTopNav() {
 
                         <button
                             type="button"
-                            className="ml-2 inline-flex h-11 min-w-11 sm:h-9 sm:min-w-9 items-center justify-center gap-2 rounded-md px-2 text-muted-foreground transition hover:bg-muted hover:text-foreground lg:hidden"
+                            className={cn("ml-2 inline-flex h-11 min-w-11 sm:h-9 sm:min-w-9 items-center justify-center gap-2 rounded-md px-2 text-muted-foreground transition hover:bg-muted hover:text-foreground", studio ? "studio-route-menu" : "lg:hidden")}
                             onClick={() => setMobileNavOpen(true)}
                             aria-label={t("topNav.openMenu")}
                             aria-expanded={mobileNavOpen}
@@ -65,19 +66,20 @@ export function AppTopNav() {
                             title={t("topNav.menu")}
                         >
                             <Menu className="size-4 shrink-0" />
-                            {navigation.area ? <span className="min-w-0 max-w-28 truncate ui-nav-label font-medium text-foreground">{t(`workspaceNavigation.${navigation.area}`)}</span> : null}
+                            {navigation.area ? <span className={cn("min-w-0 max-w-28 truncate ui-nav-label font-medium text-foreground", studio && "hidden sm:inline")}>{t(`workspaceNavigation.${navigation.area}`)}</span> : null}
                         </button>
 
-                        <nav aria-label={t("workspaceNavigation.primaryLabel")} className="ml-5 hidden min-w-0 items-center gap-1 lg:flex">
+                        <nav aria-label={t("workspaceNavigation.primaryLabel")} className={cn("ml-5 hidden min-w-0 items-center gap-1", studio ? "studio-route-links" : "lg:flex")}>
                             {navigationTools.map((tool) => {
                                 const Icon = tool.icon;
                                 const active = tool.slug === navigation.area;
                                 const className = cn(
                                     "relative flex h-9 shrink-0 items-center gap-2 rounded-md px-3 ui-nav-label transition-colors",
                                     active ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                    studio && "studio-route-link",
                                 );
                                 return (
-                                    <Link key={tool.slug} to={tool.href} aria-current={active ? "page" : undefined} className={className}>
+                                    <Link key={tool.slug} to={tool.href} aria-current={active ? "page" : undefined} aria-label={t(`workspaceNavigation.${tool.slug}`)} title={studio ? t(`workspaceNavigation.${tool.slug}`) : undefined} className={className}>
                                         <Icon className="size-4" />
                                         <span>{t(`workspaceNavigation.${tool.slug}`)}</span>
                                     </Link>
@@ -88,7 +90,7 @@ export function AppTopNav() {
 
                     <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
                         <GlobalTaskButton className="ui-icon-button" />
-                        <UserStatusActions />
+                        <UserStatusActions compactHeader={studio} />
                     </div>
                 </div>
                 {navigation.secondary && !(navigation.secondary === "projects" && ["/projects", "/canvas", "/production"].includes(pathname)) ? <WorkspaceSecondaryNav workspace={navigation.secondary} activeSlug={navigation.activeSecondary} /> : null}

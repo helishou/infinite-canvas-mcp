@@ -1,6 +1,43 @@
 /* Center the switch on the viewport in both views. Only the pill is interactive;
    the dialog portal has no layout box, so the underlying canvas keeps its origin. */
 .studio-floating-switch { top: max(4px, env(safe-area-inset-top)); }
+/* AppTopNav sits above the Studio on the real route. Its links must not
+   occupy the viewport-centred switch's fixed slot. */
+[data-studio-route-nav] .studio-route-nav-row {
+    width:100%; max-width:none; display:grid;
+    grid-template-columns:minmax(0,1fr) 10.5rem minmax(0,1fr); gap:0;
+}
+[data-studio-route-nav] .studio-route-nav-row > :last-child {grid-column:3;justify-self:end;}
+[data-studio-route-nav] .studio-route-links {display:none;}
+[data-studio-route-nav] .studio-route-menu {display:inline-flex;}
+@media(min-width:1280px){
+    [data-studio-route-nav] .studio-route-menu {display:none;}
+    [data-studio-route-nav] .studio-route-links {display:flex;}
+    [data-studio-route-nav] .studio-route-link {padding-inline:8px;}
+    [data-studio-route-nav] .studio-route-link >span {display:none;}
+}
+@media(min-width:1920px){
+    [data-studio-route-nav] .studio-route-link >span {display:inline;}
+}
+@media(max-width:767px){
+    [data-studio-route-nav] .studio-route-nav-row {grid-template-columns:minmax(0,1fr) 100px minmax(0,1fr);padding-inline:4px;}
+    [data-studio-route-nav] .studio-route-menu {margin-inline-start:4px;}
+}
+/* Mobile full-route headers can leave considerably less room for the queue
+   than the standalone board. Only the jobs list takes the remaining space.
+   Keep the toggle in its existing last row rather than letting it overflow. */
+@media(max-width:767px){
+    .studio-queue-bar[data-open="true"]:not([data-short="true"]) {
+        max-height: min(52dvh, 420px);
+        grid-template-rows:auto minmax(0,1fr) auto;
+    }
+    .studio-queue-bar[data-open="true"]:not([data-short="true"]) [data-studio-queue-panel] {
+        display:flex; flex-direction:column; min-height:0;
+    }
+    .studio-queue-bar[data-open="true"]:not([data-short="true"]) [data-studio-queue-panel] [data-studio-queue-list] {min-height:0;flex:1;}
+    .studio-queue-bar[data-open="true"]:not([data-short="true"]) [data-hosted-episode] {max-height: min(20dvh, 180px);overflow-y:auto;}
+}
+
 .studio-command-header {
     display:grid; align-items:center; gap:4px 12px; padding:5px 12px;
     grid-template-columns:minmax(0,1fr) 10.5rem minmax(0,1fr);
