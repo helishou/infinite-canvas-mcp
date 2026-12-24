@@ -467,7 +467,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         setPickingRef({ segmentId, slotIndex, types: mode === "ref2va" ? ["image", "video", "audio"] : ["image"] });
         window.dispatchEvent(new CustomEvent("canvas-reference-pick-request", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id } }));
     };
-    // 空分镜双击 → 请画布进入「选节点作参考」模式，选中后把图片绑到该分镜（见 applyCanvasPickedNode 的 shotId 分支）。
+    // 空分镜单击 → 请画布进入「选节点作参考」模式，选中后把图片绑到该分镜（见 applyCanvasPickedNode 的 shotId 分支）。
     const requestStoryboardShotPick = (segmentId: string, shotId: string) => {
         const segment = segments.find((item) => item.id === segmentId);
         if (!segment) return;
@@ -489,7 +489,15 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         window.setTimeout(() => window.dispatchEvent(new CustomEvent("canvas-reference-pick-request", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id } })), 0);
     };
     const requestCanvasRefReplace = () => {
-        if (editingRef) beginCanvasRefReplace(editingRef.segmentId, editingRef.ref);
+        if (!editingRef) return;
+        if (editingRef.shotId) {
+            // Keep the Shot id across selection. The same media/binding may
+            // appear in another Shot, and the derived track may be newer than
+            // the stored canvas list.
+            setPickingRef({ segmentId: editingRef.segmentId, slotIndex: -1, shotId: editingRef.shotId, types: ["image"] });
+            setEditingRef(null);
+            window.setTimeout(() => window.dispatchEvent(new CustomEvent("canvas-reference-pick-request", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id } })), 0);
+        } else beginCanvasRefReplace(editingRef.segmentId, editingRef.ref);
     };
     // 画布选中的节点 → 落进被点的槽。角色节点与拖拽路径保持同一口径：建/复用角色组，
     // outfit 拆 image ref、声线拆 audio ref；其余节点按内容展开（场景图 / H3 成品 / 通用媒体）。
@@ -516,7 +524,8 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
                 ? (() => { const group = readCharacterGroupFromNode(node); return group?.outfits[0]; })()
                 : h3RefCandidates([node], ctx.node.id, ctx.getNodes(), ctx.getConnections()).map((item) => item.ref).find((ref) => ref.type === "image");
             if (!shotImage?.url && !shotImage?.storageKey) { message.warning("所选节点没有可用图片，未绑定分镜"); return; }
-            commitSegmentChange(assignStoryboardShotRef(segment, pick.shotId, { ...shotImage, type: "image" }), true);
+            const updated = assignStoryboardShotRef(segment, pick.shotId, { ...shotImage, type: "image", nodeId: node.id });
+            if (updated !== segment) commitSegmentChange(updated, true);
             return;
         }
         if (pick.replaceRef) {

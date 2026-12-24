@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { canonicalProduction, directorProductionSchema, productionSceneEntries, type DirectorProduction, type ProductionEdit } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, directorProductionSchema, productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionEdit } from "@basketikun/canvas-agent/drama/production-contract";
 import { currentCompilationArtifact, compilationHash } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { defaultDirectorBoundary } from "./continuity-defaults.js";
@@ -54,7 +54,10 @@ export function normalizeClipStoryboardPatch(d: DirectorProduction, op: Record<s
         return next;
     });
     const shotInputs = {
-        ...Object.fromEntries(current.map(shot => [String(shot.id), d.shotInputs[String(shot.id)]])),
+        ...Object.fromEntries(current.flatMap(shot => {
+            const id = String(shot.id), input = d.shotInputs[id];
+            return input ? [[id, input]] : [];
+        })),
         ...(op.shotInputs || {}),
     };
     return { ...op, patch: false, segment, shots: merged, shotInputs };
@@ -107,7 +110,11 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
         if (cursor !== segment.end_frame) reject("CLIP_COVERAGE", `segments.${segment.id}.shot_ids`, "新镜头须完整覆盖当前 Clip 一次");
     }
     if ((op.segment.shot_ids as string[] || []).join() !== op.shots.map(s => s.id).join()) reject("CLIP_COVERAGE", `segments.${segment.id}.shot_ids`, "新镜头须完整覆盖当前 Clip 一次");
-    if (Object.keys(op.shotInputs).length !== ids.size || Object.keys(op.shotInputs).some(id => !ids.has(id))) reject("CLIP_INPUTS", "shotInputs", "输入须精确覆盖替换镜头");
+    // Subject Prompt v2 owns references on Shots. An untouched sibling may have
+    // no legacy shotInputs row at all. Partial edits must preserve that sparsity,
+    // not introduce undefined rows or require the user to bind every Shot.
+    if ((!(v2 && rawOp.patch === true) && Object.keys(op.shotInputs).length !== ids.size)
+        || Object.keys(op.shotInputs).some(id => !ids.has(id))) reject("CLIP_INPUTS", "shotInputs", "输入须精确覆盖替换镜头");
     const next = structuredClone(d), startOrder = old[0].story_order, lastOrder = old.at(-1)!.story_order;
     const replacements = op.shots.map((s, i) => Number.isFinite(startOrder) ? { ...s, story_order: startOrder + i } : s);
     next.source.shots = [...all.slice(0, first), ...replacements, ...all.slice(first + old.length)].map(s =>
@@ -125,11 +132,24 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
             assetPlans.push(plan);
         }
         const previous = next.assets[binding.assetId];
+        const priorShot = old.find(shot => String(shot.id) === binding.shotId);
+        const priorFrame = shotStoryboardKeyframe(rows(priorShot?.keyframes));
+        const priorAssetId = String(priorFrame?.assetId || priorFrame?.id || d.shotInputs[binding.shotId]?.keyframeAssetId || "");
+        const priorAsset = d.assets[priorAssetId];
+        // Only a newly selected image or explicitly changed selection can
+        // override Skip. A timing-only rebuild may roundtrip every existing
+        // binding; that must not turn a generated frame into a manual choice.
+        const priorKey = priorAsset?.storageKey;
+        const explicitlySelected = Boolean(binding.storageKey && (
+            priorKey !== binding.storageKey
+            || rawOp.patch === true && priorAssetId !== binding.assetId
+            || priorAsset?.manualStoryboardSelection === true));
         const nextAsset = {
             ...previous,
             ...((binding.nodeId || binding.containerNodeId || previous?.nodeId) ? { nodeId: binding.nodeId || binding.containerNodeId || previous?.nodeId } : {}),
             ...(binding.storageKey ? { storageKey: binding.storageKey } : {}),
             canvasReferenceBindingId: binding.bindingId,
+            ...(explicitlySelected ? { manualStoryboardSelection: true } : {}),
             version: previous?.version || String(plan.version || "bound"),
             status: binding.storageKey ? "generated" : previous?.status || "planned",
         } as DirectorProduction["assets"][string];

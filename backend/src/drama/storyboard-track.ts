@@ -1,5 +1,6 @@
 import { clipDialogueWarnings } from "./clip-dialogue-window.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
+import { storyboardImageEnabled } from "./storyboard-media.js";
 import { sourceClipTiming } from "./clip-timing.js";
 import { isSubjectPromptAssembly, shotStoryboardKeyframe, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 
@@ -52,7 +53,6 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
     const existingSlotBindingIds = new Set(existingSlots.map(slot => String(slot.referenceBindingId || "")).filter(Boolean));
 
     const frameFor = (shot: Record<string, any>) => {
-        if (recordOf(data.settings).storyboardImageMode === "skip") return undefined;
         if (subjectAssembly) return shotStoryboardKeyframe(rowsOf(shot.keyframes)) as Record<string, any> | undefined;
         const input = recordOf(shotInputs[String(shot.id)]);
         if (input.keyframePolicy === "none" || !input.keyframeAssetId) return undefined;
@@ -64,9 +64,9 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
     for (const { sourceShot: shot, duration } of timing.shots) {
         const frame = frameFor(shot);
         const asset = frame ? recordOf(assets[String(frame.assetId || frame.id || "")]) : {};
-        const priorBindingId = String(existingSlots.find(slot => String(slot.id || "") === String(shot.id))?.referenceBindingId
-            || asset.canvasReferenceBindingId || "");
-        if (!frame || !asset.storageKey) {
+        const priorBindingId = String(asset.canvasReferenceBindingId
+            || existingSlots.find(slot => String(slot.id || "") === String(shot.id))?.referenceBindingId || "");
+        if (!frame || !asset.storageKey || !storyboardImageEnabled(recordOf(data.settings), asset, frame)) {
             storyboardShots.push({ id: String(shot.id), duration });
             continue;
         }
@@ -80,7 +80,8 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
             label: String(prior.label || `Shot ${String(shot.id)} storyboard`),
             role: "storyboard", mediaType: "image", enabled: true, usage: String(prior.usage || "reference"),
             storageKey: String(asset.storageKey),
-            ...(sourceNodeId ? { sourceNodeId } : {}),
+            ...(sourceNodeId ? { sourceNodeId } : { sourceNodeId: undefined }),
+            ...(asset.manualStoryboardSelection === true ? { mediaBinding: "fixed_archive" } : {}),
         });
         storyboardShots.push({ id: String(shot.id), duration, referenceBindingId: bindingId });
     }

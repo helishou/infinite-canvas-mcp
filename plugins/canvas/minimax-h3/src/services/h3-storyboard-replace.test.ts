@@ -326,3 +326,22 @@ test("standalone reference edits leave the prompt text document untouched, inclu
     ];
     for (const changed of changes) assert.equal(await syncStoryboardPrompt(ctx as never, changed, previous), true);
 });
+
+test("assigning an existing image to two Shots preserves the ordinary reference and allows independent replacement", () => {
+    const base = storyboardSegment();
+    const [a,b] = storyboardTrackItems(base);
+    const ordinary = refsForSegment(base).find(ref => ref.storageKey === "image:scene")!;
+    const empty = { ...base, storyboardShots: [{ id: a.id, duration: a.duration }, { id: b.id, duration: b.duration }] };
+    const one = assignStoryboardShotRef(empty, a.id, ordinary);
+    const both = assignStoryboardShotRef(one, b.id, ordinary);
+    const [first, second] = storyboardTrackItems(both);
+    assert.notEqual(first.referenceBindingId, second.referenceBindingId);
+    assert.equal(first.ref?.storageKey, ordinary.storageKey);
+    assert.equal(second.ref?.storageKey, ordinary.storageKey);
+    assert.equal(refsForSegment(both).find(ref => ref.bindingId === ordinary.bindingId)?.role, ordinary.role);
+    assert.equal(assignStoryboardShotRef(both, b.id, ordinary), both);
+    const replaced = assignStoryboardShotRef(both, b.id, { type: "image", name: "new", url: "", storageKey: "image:other" });
+    assert.deepEqual(storyboardTrackItems(replaced).map(item => [item.id,item.duration,item.ref?.storageKey]),
+        [[a.id,a.duration,ordinary.storageKey],[b.id,b.duration,"image:other"]]);
+    assert.equal(storyboardTrackItems(replaced)[1].referenceBindingId, second.referenceBindingId);
+});

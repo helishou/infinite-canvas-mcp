@@ -246,17 +246,26 @@ export function swapStoryboardReferences(segment: H3Segment, sourceBindingId: st
     return { ...segment, storyboardShots: shotsFromItems(swapped) };
 }
 
-// 给空分镜绑定一张参考图：图片记为 storyboard 职责并补 bindingId，分镜记下 referenceBindingId。
-// 同一素材已在本 Clip 其它参考里时直接改绑复用，不重复添加。
+// Bind an image to the exact Shot. A normal Clip reference or another Shot's
+// binding is not its writable slot, even if the archived bytes are identical.
 export function assignStoryboardShotRef(segment: H3Segment, shotId: string, ref: H3Ref) {
     const items = storyboardTrackItems(segment);
-    if (!items.some((item) => item.id === shotId)) return segment;
+    const target = items.find(item => item.id === shotId);
+    if (!target || ref.type !== "image" || (!ref.url && !ref.storageKey)) return segment;
+    if (target.ref && sameRef(target.ref, ref)) return segment;
     const refs = refsForSegment(segment);
-    const existing = refs.find((item) => item.type === "image" && (ref.bindingId ? item.bindingId === ref.bindingId : item.url === ref.url));
+    const oldId = target.referenceBindingId;
+    const existing = oldId && !items.some(item => item.id !== shotId && item.referenceBindingId === oldId)
+        ? refs.find(item => item.bindingId === oldId && item.role === "storyboard" && !item.groupId) : undefined;
     const bindingId = existing?.bindingId || `binding-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    // Only copy media identity, not character ownership, a Clip-wide first/last
+    // anchor, or any other purpose attached to the source image.
+    const picture: H3Ref = { type: "image", role: "storyboard", usage: "reference", bindingId,
+        name: ref.name, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType,
+        nodeId: ref.nodeId, storyboardSubjectIds: ref.storyboardSubjectIds };
     const nextRefs = existing
-        ? refs.map((item) => item === existing ? { ...item, role: "storyboard" as const, ...(item.bindingId ? {} : { bindingId }) } : item)
-        : [...refs, { ...ref, type: "image" as const, role: "storyboard" as const, bindingId }];
+        ? refs.map(item => item === existing ? picture : item)
+        : [...refs, picture];
     const storyboardShots = items.map((item) => item.id === shotId
         ? { id: item.id, duration: item.duration, referenceBindingId: bindingId }
         : { id: item.id, duration: item.duration, ...(item.ref?.bindingId ? { referenceBindingId: item.ref.bindingId } : {}) });

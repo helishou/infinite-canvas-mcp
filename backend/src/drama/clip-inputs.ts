@@ -1,5 +1,6 @@
 import { segmentLookBaselines, shotOutfits } from "./shot-outfits.js";
 import { referencePolicyMediaKey } from "./reference-policy-media.js";
+import { storyboardImageEnabled } from "./storyboard-media.js";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
@@ -1142,13 +1143,12 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     // never the Shot-to-cell mapping itself.
     const storyboardShots = timing.shots.map(shot => {
         const duration = Number(shot.duration || 0);
-        if (settings.storyboardImageMode === "skip") return { id: shot.id, duration };
         if (subjectAssembly) {
             // Subject Prompt v2 owns keyframes on source.shots[].keyframes. The
             // legacy shotInputs projection can be stale or empty and must not
             // override that source (or block an otherwise valid Clip sync).
             const frame = requiredSubjectStoryboardFrame(d, String(shot.id));
-            if (!frame) return { id: shot.id, duration };
+            if (!frame || !storyboardImageEnabled(settings, d.assets[String(frame.assetId || frame.id || "")], frame)) return { id: shot.id, duration };
             const binding = bindings.find(ref => (ref.role === "keyframe" || ref.role === "storyboard") && referenceMatchesSubjectFrame(d, frame, ref));
             if (!binding) throw new Error(`镜头 ${shot.id} 绑定的关键帧图片未进入当前分段引用`);
             binding.role = "storyboard";
@@ -1157,6 +1157,7 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const input = d.shotInputs[shot.id];
         if (input?.keyframePolicy === "none" || !input?.keyframeAssetId) return { id: shot.id, duration };
         const asset = d.assets[input.keyframeAssetId];
+        if (!storyboardImageEnabled(settings, asset)) return { id: shot.id, duration };
         const sourceNodeId = asset?.nodeId || input.keyframeAssetId;
         const binding = bindings.find(ref => ref.sourceNodeId === sourceNodeId);
         if (!binding) throw new Error(`镜头 ${shot.id} 绑定的关键帧图片未进入当前分段引用`);
@@ -1282,28 +1283,27 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
         return binding;
     };
     const storyboardShots = timing.shots.map(({ sourceShot: shot, duration }) => {
-        // Text-only storyboards still project Shot identity and duration, but
-        // must not recover a shot image from the source, canvas or catalog.
-        if (data.settings?.storyboardImageMode === "skip") return { id: String(shot.id), duration };
         const subjectAssembly = isSubjectPromptAssembly(director.source);
         const frame = subjectAssembly ? requiredSubjectStoryboardFrame(director, String(shot.id)) : undefined;
         const input = subjectAssembly ? undefined : director.shotInputs[shot.id];
         const asset = input?.keyframePolicy !== "none" && input?.keyframeAssetId ? director.assets[input.keyframeAssetId] : undefined;
         const subjectFrameAsset = frame ? director.assets[String(frame.assetId || frame.id || "")] : undefined;
-        const priorTrackBindingId = String((Array.isArray(existing.storyboardShots) ? existing.storyboardShots : []).find(item => String(object(item).id || "") === String(shot.id))?.referenceBindingId
-            || subjectFrameAsset?.canvasReferenceBindingId || "");
+        if (!storyboardImageEnabled(data.settings, subjectAssembly ? subjectFrameAsset : asset, frame)) return { id: String(shot.id), duration };
+        const priorTrackBindingId = String(subjectFrameAsset?.canvasReferenceBindingId
+            || (Array.isArray(existing.storyboardShots) ? existing.storyboardShots : []).find(item => String(object(item).id || "") === String(shot.id))?.referenceBindingId || "");
         const bindToExistingTrackSlot = () => {
             if (!frame || !subjectFrameAsset?.storageKey || !priorTrackBindingId) return undefined;
             const catalog = catalogRefs.find(ref => String(ref.storageKey || "") === String(subjectFrameAsset.storageKey));
             const binding = {
                 ...(catalog || {}), id: priorTrackBindingId,
-                assetId: String(catalog?.assetId || frame.assetId || frame.id || priorTrackBindingId),
+                assetId: String(frame.assetId || frame.id || priorTrackBindingId),
                 label: String(catalog?.label || catalog?.name || `Shot ${shot.id} storyboard`),
                 role: "storyboard", tags: Array.isArray(catalog?.tags) ? catalog.tags : [],
                 enabled: catalog?.enabled !== false, usage: String(catalog?.usage || "reference"), mediaType: "image",
                 storageKey: String(subjectFrameAsset.storageKey),
                 url: String(catalog?.url || ""),
                 sourceNodeId: frame.sourceNode?.nodeId ? String(frame.sourceNode.nodeId) : undefined,
+                ...(subjectFrameAsset.manualStoryboardSelection === true ? { mediaBinding: "fixed_archive" } : {}),
             };
             const slotIndex = projectedRefs.findIndex(reference => String(reference.id || "") === priorTrackBindingId);
             if (slotIndex < 0) projectedRefs.push(binding);
@@ -1983,8 +1983,9 @@ export function claimableProductionClipNodes(project: Record<string, any>, data:
 // cannot reconstruct it on the opposite row. Work on the original node snapshot
 // so either drag direction is independent of the operation application order.
 function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboardTrack>>,
-    bindings: Record<string, any>[], peers: Record<string, any>[]) {
+    bindings: Record<string, any>[], peers: Record<string, any>[], onlySelected = false) {
     for (const shot of track.storyboardShots) {
+        if (onlySelected && !shot.referenceBindingId) continue;
         const matches = peers.flatMap(peer => (Array.isArray(peer.storyboardShots) ? peer.storyboardShots : [])
             .filter((item: any) => item.id === shot.id && item.referenceBindingId)
             .map((item: any) => ({ peer, id: String(item.referenceBindingId) })));
@@ -2093,9 +2094,8 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
                 Array.isArray(source.shots) ? source.shots : []).bindings.filter(binding => binding.storageKey);
             const bindings = mergeAutoReferenceBindings(track.referenceBindings ?? existing.referenceBindings, derived);
             const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && (forceBoundaryTargets?.has(item.id) || structure?.targets.has(item.id))).map(item => item.segmentId));
-            if (data.settings.storyboardImageMode !== "skip") {
-                retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id) || isStructuralOrphan(item)));
-            }
+            retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id) || isStructuralOrphan(item)),
+                data.settings.storyboardImageMode === "skip");
             const boundary = data.director.boundaries.find(item => item.from === group.id);
             const patch: Record<string, any> = {
                 tailFrameContinuation: boundary?.tailFrame === true,

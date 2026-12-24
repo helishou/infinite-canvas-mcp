@@ -185,7 +185,13 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                 return asset.storageKey === binding.storageKey && (!binding.sourceNodeId || asset.nodeId === binding.sourceNodeId)
                     && ["keyframe", "storyboard", "frame"].includes(String(assetPlan?.kind || assetPlan?.asset_type || "").toLowerCase());
             });
-            keyframeAssetId = match?.[0] || `storyboard:${encodeURIComponent(bindingId)}`;
+            const priorFrame = slotFrames.find(item => String(item.ownerShot.id) === shotId)?.frame;
+            const priorAssetId = String(priorFrame?.assetId || priorFrame?.id || "");
+            const priorAsset = director.assets[priorAssetId];
+            const currentSlot = rows(previousSegment?.storyboardShots).find(prior => String(prior.id) === shotId);
+            const unchangedSelection = previousSegment && String(currentSlot?.referenceBindingId || "") === bindingId
+                && priorAsset?.storageKey === binding.storageKey && String(priorAsset?.nodeId || "") === String(binding.sourceNodeId || "");
+            keyframeAssetId = (v2 ? unchangedSelection ? priorAssetId : undefined : match?.[0]) || `storyboard:${encodeURIComponent(bindingId)}`;
             keyframeBindings.push({ shotId, assetId: keyframeAssetId, bindingId,
                 ...(binding.sourceNodeId ? { nodeId: String(binding.sourceNodeId) } : { clearNodeId: true }),
                 ...((binding.containerNodeId || input.nodeId) ? { containerNodeId: String(binding.containerNodeId || input.nodeId) } : {}),
@@ -208,7 +214,7 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                     ...(rescaledFrame && rescaledFrame.localFrame !== undefined ? { localFrame: rescaledFrame.localFrame } : {}),
                     id: String(frameId), assetId: keyframeAssetId,
                     ...(nodeId && projectId ? { sourceNode: { projectId, nodeId } } : { sourceNode: undefined }),
-                    selection: nodeId ? { mode: "node_selection" } : { mode: "selected_result", resultId: String(binding.storageKey || bindingId) }, anchor: "opening",
+                    selection: nodeId ? { mode: "node_selection" } : { mode: "selected_result", resultId: String(binding.storageKey || bindingId) }, anchor: previousFrame.anchor && previousFrame.anchor !== "composition" ? previousFrame.anchor : "opening",
                     subjectIds: Array.isArray(previousFrame.subjectIds) ? previousFrame.subjectIds : [],
                     retain: Array.isArray(previousFrame.retain) ? previousFrame.retain : ["分镜图的画面构图"],
                     exclude: Array.isArray(previousFrame.exclude) ? previousFrame.exclude : [],
@@ -223,7 +229,8 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                         .map(frame => String(frame.id || "") === String(frameId) ? keyframe : frame)
                     : [...keptFrames.filter(frame => !storyboardKeyframeForSlot(frame, String(slot.id)) && !storyboardKeyframeForSlot(frame, shotId)), keyframe];
             }
-        } else if (v2 && slotFrames.length) {
+        } else if (v2 && slotFrames.length && (!previousSegment || rows(previousSegment.storyboardShots)
+            .some(prior => String(prior.id) === String(slot.id) && prior.referenceBindingId))) {
             for (const { ownerShot, frame } of slotFrames) {
                 const removed = removedKeyframesByShot.get(String(ownerShot.id)) || [];
                 removed.push(frame);
@@ -242,7 +249,12 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
         shotInputs[shotId] = keyframeAssetId
             ? { ...previousInput, keyframePolicy: boundReference?.storageKey ? "reuse" : "new", assetIds: [...new Set([...retainedAssetIds, keyframeAssetId])], keyframeAssetId }
             : { ...previousInput, keyframePolicy: "none", assetIds: retainedAssetIds };
-        if (!keyframeAssetId) delete (shotInputs[shotId] as Record<string, unknown>).keyframeAssetId;
+        if (!keyframeAssetId) {
+            const hiddenPriorFrame = v2 && slotFrames.length && !rows(previousSegment?.storyboardShots)
+                .some(prior => String(prior.id) === String(slot.id) && prior.referenceBindingId);
+            if (hiddenPriorFrame && previousInput) shotInputs[shotId] = previousInput;
+            else delete (shotInputs[shotId] as Record<string, unknown>).keyframeAssetId;
+        }
         cursor += frameCounts[index];
     }
     const removedKeyframeIds = new Set([...removedKeyframesByShot.values()].flat().map(frame => String(frame.id)));

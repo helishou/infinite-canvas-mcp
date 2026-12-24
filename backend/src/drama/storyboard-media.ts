@@ -1,6 +1,17 @@
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 
+/** Skip disables automatic storyboard production, not a user's explicit archived Shot binding.
+ * The manual witness belongs to the archived binding, not to a canvas copy.
+ * Older directly selected results can supply their own exact selection witness. */
+export function storyboardImageEnabled(settings: { storyboardImageMode?: unknown } | undefined,
+    asset: { storageKey?: unknown; canvasReferenceBindingId?: unknown; manualStoryboardSelection?: unknown } | undefined,
+    frame?: { selection?: { mode?: unknown; resultId?: unknown } }) {
+    const oldExplicit = frame?.selection?.mode === "selected_result" && frame.selection.resultId === asset?.storageKey;
+    return settings?.storyboardImageMode !== "skip" || Boolean(asset?.storageKey && asset.canvasReferenceBindingId
+        && (asset.manualStoryboardSelection === true || oldExplicit));
+}
+
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value : [];
 
 /** The asset identity created when an archived H3 reference is promoted to a Shot keyframe. */

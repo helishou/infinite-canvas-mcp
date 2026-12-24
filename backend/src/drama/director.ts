@@ -10,7 +10,7 @@ import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-a
 import { ref2vaPromptDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { assertImageReferenceCoverage } from "./image-inputs.js";
 import { productionCanvasContext } from "./production-canvas.js";
-import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
+import { isArchivedStoryboardKeyframeBinding, storyboardImageEnabled } from "./storyboard-media.js";
 
 export function assertDirectorEngine(_engine: DirectorProduction["engine"]) {
     return resolveAchengEngine();
@@ -63,7 +63,9 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         const assetIds = subjectAssembly ? usages.flatMap(usage => resolveSubjectPictureBindingIds(subjectsById.get(String(usage.subjectId)), usage).bindingIds.map(bindingId => String(subjectBindings.get(bindingId)?.assetId || "")))
             : [...(input?.assetIds || [])];
         const keyframeAssetIds = subjectAssembly ? list(s.keyframes).filter(frame => frame.anchor !== "composition").map(frame => String(frame.assetId || frame.id)) : input?.keyframeAssetId ? [input.keyframeAssetId] : [];
-        const assetNodeIds = [...new Set([...assetIds, ...keyframeAssetIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
+        const selectedKeyframeIds = keyframeAssetIds.filter(id => storyboardImageEnabled(data.settings, d.assets[id],
+            list(s.keyframes).find(frame => String(frame.assetId || frame.id) === id)));
+        const assetNodeIds = [...new Set([...assetIds, ...selectedKeyframeIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
         const durationFrames = subjectAssembly ? Number(s.duration_frames) : Number(s.end_frame) - Number(s.start_frame);
         const duration = durationFrames / fps;
         const projectedState = stateProjection[String(s.id)];
@@ -81,7 +83,7 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
             sound: prose(subjectAssembly ? { utterance_refs: s.utterance_refs, audio: s.audio } : { dialogues: s.dialogues, audio: s.audio }), assetNodeIds,
             ...(characters ? { characters } : {}),
             ...(subjectAssembly && window ? { startFrame: window.startFrame, endFrame: window.endFrame, stateUnresolved: projectedState?.unresolved || [] } : {}),
-            keyframePolicy: data.settings.storyboardImageMode === "skip" || subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
+            keyframePolicy: data.settings.storyboardImageMode === "skip" ? (selectedKeyframeIds.length ? "reuse" : "none") : subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
     });
     // Stored Subject Prompt v2 drafts keep only the authored source: the legacy
     // `clipGroups`/`shots`/`scenes` projection is derived and never persisted, so a

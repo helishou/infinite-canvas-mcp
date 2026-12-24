@@ -187,3 +187,15 @@ test("????????????????????????????????", () => {
     assert.deepEqual(stale, ["clip-1"], "??????????????????");
     assert.equal(applicable["clip-1"], undefined);
 });
+
+test("skip still projects a manually selected Shot image; an archived automatic frame remains skipped", () => {
+    const data = production({ S1: [opening("AUTO", "A")], S2: [opening("MANUAL", "M")] }, {
+        AUTO: { storageKey: "image:auto", nodeId: "A", canvasReferenceBindingId: "old-projection-only" },
+        MANUAL: { storageKey: "image:manual", nodeId: "M", canvasReferenceBindingId: "manual-slot", manualStoryboardSelection: true },
+    });
+    data.settings = { storyboardImageMode: "skip" };
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] })!;
+    assert.deepEqual(track.storyboardShots, [{ id: "S1", duration: 2 }, { id: "S2", duration: 1, referenceBindingId: "manual-slot" }]);
+    assert.deepEqual(track.referenceBindings.map(ref => [ref.id,ref.storageKey]), [["manual-slot","image:manual"]]);
+    assert.equal(data.settings.storyboardImageMode, "skip");
+});

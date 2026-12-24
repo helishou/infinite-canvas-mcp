@@ -377,6 +377,111 @@ try {
             assert.equal(preflight.ready, false);
             assert.ok(preflight.diagnostics.some(issue => issue.code === "prompt_reference_identity_changed"), JSON.stringify(preflight.diagnostics));
             console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
+            // v2 does not require a legacy shotInputs row for every Shot. Use
+            // the exact timed lane, not the ordinary reference grid. Test
+            // generate and skip with the same explicit archived image operation.
+            const mode = theme === "light" ? "generate" : "skip";
+            await service.edit(productionOwner, { operationId: "shot-mode-" + theme,
+                expectedRevision: service.get(productionOwner).revision,
+                ops: [{ type: "set_settings", patch: { storyboardImageMode: mode } }] });
+            // Use an authored valid Picture map: the older fixture initially
+            // has only one blocking ref and a deliberately mismatched 2-picture prompt.
+            // A genuine no-op roundtrip must preserve a valid body's citations.
+            const shotPrompt = "沿着 <Picture 1> 的站位构图拍摄。";
+            const { referencePromptBaseline: _oldBaseline, ...shotProjection } = row(left).productionClipProjection;
+            db.applyCanvasProjectOperations(canvasId, undefined, [{
+                type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId,
+                patch: { prompt: ensurePictureTagsForBindings(shotPrompt, compileReferenceSubmission(project(), { ...row(left), prompt: "" }).references),
+                    productionClipProjection: shotProjection, referencePromptBaseline: null },
+            }], { operationId: "shot-valid-prompt-" + theme, runtimeWrite: true, source: { kind: "system" } });
+            const beforeShots = structuredClone(service.get(productionOwner).draft.director.source.shots);
+            const beforeOther = structuredClone(row(right));
+            const beforeOrdinary = structuredClone(row(left).referenceBindings);
+            const oldBindingKeys = beforeOrdinary.map(binding => binding.id);
+            const oldHero = structuredClone(row(left).h3CharacterGroups);
+            const beforePrompt = row(left).prompt;
+            const findShot = id => service.get(productionOwner).draft.director.source.shots.find(shot => shot.id === id);
+            const shotMedia = id => {
+                const record = service.get(productionOwner).draft.director;
+                return record.assets[findShot(id).keyframes[0]?.assetId]?.storageKey;
+            };
+            const savedTrack = () => row(left).storyboardShots;
+            const laneFor = () => canvas.locator('[data-node-id="' + left.nodeId + '"]').first().locator('.minimax-storyboard-lane[data-segment-id="' + left.segmentId + '"]');
+            const shotCell = id => laneFor().locator('[data-storyboard-id="' + id + '"]');
+            const openShotTrack = async () => {
+                await reopen();
+                await canvas.locator('[data-node-id="' + left.nodeId + '"]').first().click({ position: { x: 35, y: 15 } });
+                await laneFor().waitFor();
+                const dock = canvas.locator("[data-canvas-zoom-controls]");
+                await dock.getByRole("button", { name: /总览全部节点|Fit all nodes/ }).click();
+                await page.waitForTimeout(350);
+            };
+            const verifyTrack = async expected => {
+                assert.deepEqual(savedTrack().map(slot => [slot.id, slot.duration]), beforeShots.slice(0,2).map(shot => [shot.id, shot.duration_frames / 24]));
+                for (const [id, key] of Object.entries(expected)) {
+                    const slot = savedTrack().find(slot => slot.id === id);
+                    assert.equal(shotMedia(id), key);
+                    assert.equal(row(left).referenceBindings.find(binding => binding.id === slot.referenceBindingId)?.storageKey, key);
+                    const cell = shotCell(id);
+                    await cell.locator("img").waitFor({ state: key ? "visible" : "detached" });
+                    if (key) assert.ok(decodeURIComponent(await cell.locator("img").getAttribute("src")).includes(key));
+                }
+                assert.equal(service.get(productionOwner).draft.settings.storyboardImageMode, mode, "manual binding must not enable automatic image generation");
+                assert.deepEqual(service.get(productionOwner).draft.director.source.shots.slice(2), beforeShots.slice(2));
+                assert.deepEqual(row(left).referenceBindings.filter(binding => oldBindingKeys.includes(binding.id)), beforeOrdinary, "ordinary references are untouched");
+                assert.deepEqual(row(left).h3CharacterGroups, oldHero);
+                assert.deepEqual(row(right), beforeOther);
+                const trackResponse = await fetch(base + "/canvas/projects/" + canvasId + "/storyboard-track?nodeId=" + left.nodeId);
+                assert.equal(trackResponse.status, 200);
+                const derived = (await trackResponse.json()).tracks[left.segmentId] || { storyboardShots: savedTrack(), referenceBindings: row(left).referenceBindings };
+                assert.deepEqual(derived.storyboardShots, savedTrack());
+                const submitted = compileReferenceSubmission(project(), { ...row(left), ...derived }).references;
+                for (const [id, key] of Object.entries(expected)) {
+                    if (!key) continue;
+                    const slot = savedTrack().find(slot => slot.id === id);
+                    const effective = submitted.find(ref => ref.id === slot.referenceBindingId);
+                    assert.deepEqual([effective?.storageKey, effective?.role, effective?.usage], [key,"storyboard","reference"]);
+                }
+            };
+            const pickShot = async (id, key, replace = false, noOp = false) => {
+                await openShotTrack();
+                const count = writes.length;
+                if (replace) {
+                    await shotCell(id).dblclick();
+                    await page.getByRole("button", { name: "从画布替换" }).click();
+                } else await shotCell(id).click();
+                await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
+                await pickNode(key);
+                if (!noOp) await waitForWrite(count + 1, "production:clip-storyboard", left);
+                else {
+                    await page.waitForTimeout(350);
+                    assert.equal(writes.length, count, "selecting the same archived image should be a no-op");
+                }
+                await openShotTrack();
+            };
+            await pickShot("s2", "alternate");
+            await verifyTrack({ s1: undefined, s2: "image:alternate" });
+            await pickShot("s1", "alternate");
+            await verifyTrack({ s1: "image:alternate", s2: "image:alternate" });
+            assert.notEqual(savedTrack()[0].referenceBindingId, savedTrack()[1].referenceBindingId);
+            assert.notEqual(findShot("s1").keyframes[0].assetId, findShot("s2").keyframes[0].assetId);
+            // "extra" is already used by the Clip's character group; assigning
+            // it to one Shot must not turn that character into a storyboard.
+            await pickShot("s2", "extra", true);
+            await verifyTrack({ s1: "image:alternate", s2: "image:extra" });
+            await pickShot("s2", "extra", true, true);
+            await verifyTrack({ s1: "image:alternate", s2: "image:extra" });
+            for (const shotId of ["s2", "s1"]) {
+                const count = writes.length;
+                await shotCell(shotId).dblclick();
+                await page.getByRole("button", { name: /删除分镜图.*保留分镜/ }).click();
+                await waitForWrite(count + 1, "production:clip-storyboard", left);
+                await openShotTrack();
+                await verifyTrack({ s1: shotId === "s2" ? "image:alternate" : undefined, s2: undefined });
+            }
+            assert.equal(row(left).prompt, beforePrompt, "binding and detaching restores the original Picture map");
+            assert.ok(stores.media.meta("image:alternate") && stores.media.meta("image:extra"));
+            console.log("PASS", theme, mode, "actual timed Shot image bind / reload / same media / replace / no-op / detach; no generation");
             if (theme === "light") {
                 // Both theme runs use the same database, but they are independent edits.
                 // Clearing only the projected canvas does not undo the first run's authored overrides.

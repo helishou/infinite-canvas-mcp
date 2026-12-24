@@ -298,3 +298,43 @@ test("an inherited look policy stays only with Shots depicting that subject, and
     assert.deepEqual(b.referenceOverrides.additions, [style]);
     assert.equal(b.referenceOverrides.lookOverrides, undefined);
 });
+
+
+test("v2 partial Shot binding and clearing do not invent legacy input rows for unedited Shots", () => {
+    const value = director([
+        { id: "C1", shot_ids: ["S1", "S2"], mode: "Ref2VA" },
+        { id: "C2", shot_ids: ["S3", "S4"], mode: "Ref2VA" },
+    ]);
+    const original = structuredClone(value.source.shots);
+    const assetId = "storyboard:manual-slot";
+    replaceDirectorClipStoryboard(value, { segmentId: "C1", patch: true,
+        shots: [{ id: "S2", keyframes: [{ id: "KF:S2:storyboard", assetId, anchor: "opening",
+            selection: { mode: "selected_result", resultId: "image:manual" }, subjectIds: [], retain: [], exclude: [], requiredForSubmission: true }] }],
+        shotInputs: { S2: { keyframePolicy: "reuse", keyframeAssetId: assetId, assetIds: [assetId] } },
+        keyframeBindings: [{ shotId: "S2", bindingId: "manual-slot", assetId, storageKey: "image:manual" }],
+    });
+    assert.deepEqual(Object.keys(value.shotInputs), ["S2"]);
+    assert.equal(value.assets[assetId].storageKey, "image:manual");
+    assert.equal(value.assets[assetId].manualStoryboardSelection, true);
+    assert.deepEqual((value.source.shots as any[]).filter(s => s.id !== "S2"), (original as any[]).filter(s => s.id !== "S2"));
+    replaceDirectorClipStoryboard(value, { segmentId: "C1", patch: true, shots: [{ id: "S2", keyframes: [] }],
+        shotInputs: { S2: { keyframePolicy: "none", assetIds: [] } } });
+    assert.deepEqual(value.source.shots, original);
+    assert.equal(value.assets[assetId], undefined);
+    assert.deepEqual(Object.keys(value.shotInputs), ["S2"]);
+});
+
+test("an unchanged generated frame is not made manual by timing edits; explicitly rebinding the same bytes is manual", () => {
+    const value = director([{ id: "C1", shot_ids: ["S1", "S2"], mode: "Ref2VA" }], 2);
+    const frame = { id: "auto-frame", assetId: "AUTO", anchor: "opening", selection: { mode: "latest_success" },
+        subjectIds: [], retain: [], exclude: [], requiredForSubmission: true };
+    (value.source.shots as any[])[0].keyframes = [frame];
+    value.assets.AUTO = { version: "generated", status: "generated", storageKey: "image:auto" };
+    const existing = { shotId: "S1", bindingId: "old-slot", assetId: "AUTO", storageKey: "image:auto" };
+    replaceDirectorClipStoryboard(value, { segmentId: "C1", patch: true, shots: [{ id: "S1", visual: "revised" }], keyframeBindings: [existing] });
+    assert.notEqual(value.assets.AUTO.manualStoryboardSelection, true);
+    const manual = "storyboard:manual";
+    replaceDirectorClipStoryboard(value, { segmentId: "C1", patch: true, shots: [{ id: "S1", keyframes: [{ ...frame, assetId: manual }] }],
+        keyframeBindings: [{ ...existing, assetId: manual, bindingId: "manual" }] });
+    assert.equal(value.assets[manual].manualStoryboardSelection, true);
+});
