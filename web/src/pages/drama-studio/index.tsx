@@ -11,7 +11,6 @@ import {
     List,
     LayoutGrid,
     Package,
-    Palette,
     Pause,
     Play,
     RefreshCw,
@@ -3056,13 +3055,6 @@ function DramaStudioInner() {
                                 data-studio-pack-file
                                 onChange={(e) => { const file = e.target.files?.[0]; if (file) void importPackFile(file); }}
                             />
-                            <button
-                                type="button"
-                                onClick={() => openInCanvas()}
-                                className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                            >
-                                <Palette className="size-3.5" /> 精修画布
-                            </button>
                             {awaitingCount > 0 ? (
                                 <button
                                     type="button"

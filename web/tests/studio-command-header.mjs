@@ -80,6 +80,8 @@ try {
         await page.getByRole("button",{name:"暂停",exact:true}).waitFor({timeout:40000});
         await page.evaluate(()=>document.fonts.ready);
         const audit = async () => {
+            assert.equal(await header.getByRole("button",{name:"精修画布",exact:true,includeHidden:true}).count(),0,"the command bar has no duplicate canvas opener");
+            assert.equal(await page.locator('[data-studio-episode-header]').getByRole("button",{name:"在画布中打开本集",exact:true}).count(),1,"retain the exact episode canvas action");
             const geometry=await header.evaluate(el=>{
                 const rect=n=>{const r=n.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom}};
                 const visible=n=>Boolean(n.getBoundingClientRect().width)&&getComputedStyle(n).visibility!=="hidden";
