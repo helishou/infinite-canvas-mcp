@@ -552,3 +552,253 @@ test("人工重试失败的整集段作业也清掉过期整集计划", async ()
         assert.equal(payload.retryAfter, undefined);
     } finally { f.close(); }
 });
+
+test("已暂停整集换为单段：重启后真实 HTTP 仅派发单段一次，旧批次不混片、不重拍其他段", async () => {
+    const f = fixture({ status: "paused" });
+    const http = await import("node:http");
+    const external = { id: "seg-external", prompt: "第四位侠客独立路径", referenceBindings: [{ id: "r4", storageKey: "image:d" }] };
+    let currentSegments = segments;
+    const clipNodes = [{ id: "node-1", metadata: { segments: [...segments, external].map(s => ({
+        id: `canvas-${s.id}`, prompt: s.prompt, duration: 5, referenceBindings: s.referenceBindings,
+        productionClipProjection: { targetId: s.id }
+    })) } }];
+    const canvas = { id: "canvas-1", nodes: clipNodes };
+    const writes: Array<any> = [];
+    const tasks = new Map<string, any>();
+    let sourceHash = "hash-1";
+    const server = http.createServer(async (req, res) => {
+        const url = req.url || "";
+        let answer: any = {};
+        if (url === `/drama/projects/${DRAMA}/episodes`) answer = { episodes: [{ id: EPISODE, episodeNumber: 4 }] };
+        else if (url === `/drama/episodes/${EPISODE}/production`) answer = { production: { revision: 1, draft: { director: { sourceHash, source: { segments: currentSegments } }, settings: {} } } };
+        else if (url === `/drama/episodes/${EPISODE}`) answer = { episode: { canvasId: canvas.id }, canvas };
+        else if (url === `/canvas/projects/${canvas.id}`) answer = { project: canvas };
+        else if (req.method === "POST" && url === "/canvas/generation") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const cmd = JSON.parse(Buffer.concat(chunks).toString());
+            writes.push(cmd);
+            tasks.set(cmd.idempotencyKey, { task: { id: cmd.idempotencyKey, kind: "canvas-h3-run", projectId: canvas.id,
+                nodeId: cmd.nodeId, segmentId: cmd.segmentId, status: "succeeded", input: cmd,
+                result: { media: [{ storageKey: "video:standalone", durationMs: 5000 }] } },
+                events: [{ type: "clip_completed", payload: { nodeId: cmd.nodeId, segmentId: cmd.segmentId, childTaskId: "child-only",
+                    output: { storageKey: "video:standalone", durationMs: 5000 } } }] });
+            answer = { taskId: cmd.idempotencyKey };
+        } else if (url.startsWith("/tasks/")) {
+            const found = tasks.get(url.slice(7));
+            if (!found) { res.writeHead(404); res.end("{}"); return; }
+            answer = found;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(answer));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    f.pipeline.stop();
+    const make = () => new DramaPipeline({ store: f.store, token: "t", baseUrl, resolveTextModel: () => "test-text", resolveImageModel: () => "test-image",
+        segmentQueueReader: {
+            readPromptInputs: () => new Map(currentSegments.map(s => [s.id, { nodeId: "node-1", projectId: canvas.id, clipId: `canvas-${s.id}` }])),
+            readVideoDependencies: () => new Map(currentSegments.map(s => [s.id, null])),
+        } });
+    let pipeline = make();
+    // Deterministic lifecycle: use the actual tick, SQLite claim and execution paths.
+    (pipeline as any).wake = () => {};
+    try {
+        await pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const [a, b, c] = videoJobs(f.store);
+        f.store.succeed(a.id, { storageKey: "video:old-a" });
+        f.store.fail(b.id, "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 整集入队后制作输入已变化，未提交");
+        f.store.enqueue({ id: "unrelated", dramaId: DRAMA, episodeId: EPISODE, kind: "segment_video", stage: "segment_video", dedupeKey: "unrelated",
+            payload: { episodeId: EPISODE, segmentId: "seg-external", episodeNumber: 4 } });
+        sourceHash = "hash-2";
+        currentSegments = [...segments, external];
+        await pipeline.generateSegments(DRAMA, EPISODE, ["seg-b"]);
+        assert.equal(f.store.jobPayload(f.store.job(b.id)!).episodeRun, undefined);
+        assert.ok(f.store.jobPayload(f.store.job(b.id)!).standaloneRequestedAt);
+        await pipeline.pause(DRAMA);
+        await (pipeline as any).tick();
+        assert.equal(writes.length, 0);
+        pipeline.stop();
+        pipeline = make();
+        (pipeline as any).wake = () => {};
+        pipeline.resume(DRAMA);
+        await (pipeline as any).tick();
+        const deadline = Date.now() + 5000;
+        while (f.store.job(b.id)!.status === "running" && Date.now() < deadline)
+            await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(f.store.job(b.id)!.status, "succeeded", JSON.stringify(f.store.job(b.id)));
+        assert.equal(writes.length, 1);
+        assert.deepEqual(writes[0].segmentIds, ["canvas-seg-b"]);
+        assert.equal(f.store.job(a.id)!.status, "succeeded");
+        assert.equal(f.store.job(c.id)!.status, "failed");
+        assert.match(f.store.job(c.id)!.error!, /EPISODE_RUN_INVALIDATED/);
+        assert.equal(f.store.job("unrelated")!.status, "queued");
+        const render = f.store.job(`${DRAMA}:${EPISODE}:render`)!;
+        assert.match(render.error!, /EPISODE_RUN_INVALIDATED/);
+        assert.equal(f.store.jobPayload(render).episodeRun.operationId, OP);
+        await (pipeline as any).tick();
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+        assert.equal(writes.length, 1);
+    } finally {
+        pipeline.stop();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        f.close();
+    }
+});
+
+test("旧版已卡住的单段行按原范围与时间恢复；另一个已在途片段仍按原回执收尾", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline);
+    (f.pipeline as any).segmentQueueReader = {
+        readPromptInputs: () => new Map(segments.map(s => [s.id, { clipId: `canvas-${s.id}` }])),
+        readVideoDependencies: () => new Map(segments.map(s => [s.id, null])),
+    };
+    (f.pipeline as any).wake = () => {};
+    const launched: string[] = [];
+    (f.pipeline as any).launchJob = (_row: unknown, job: JobRow) => { launched.push(job.id); };
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const [a, b, c] = videoJobs(f.store);
+        f.store.markRunning(f.store.claimById(a.id)!.id, "original-task");
+        await f.pipeline.generateSegments(DRAMA, EPISODE, ["seg-b"]);
+        // Behave exactly like a persisted row written by the previous release.
+        f.store.setJobRecovery(b.id, { standaloneRequestedAt: undefined });
+        (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "running");
+        assert.equal(f.store.job(a.id)?.task_id, "original-task");
+        assert.equal(f.store.job(a.id)?.status, "running");
+        assert.equal(f.store.job(c.id)?.status, "failed");
+        (f.pipeline as any).dispatch(f.store.get(DRAMA));
+        assert.deepEqual(launched, [b.id]);
+        assert.equal(f.store.jobPayload(f.store.job(a.id)!).episodeRun.operationId, OP);
+        f.store.succeed(b.id, {});
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "running");
+        f.store.succeed(a.id, {});
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+    } finally { f.close(); }
+});
+
+test("编排节流或编排异常不饿死已登记的队列，领取失败也继续检查下一条", async () => {
+    const f = fixture();
+    const p = f.pipeline as any;
+    p.wake = () => {};
+    p.reconcileReviewApprovals = async () => {};
+    p.reconcileExternalBudget = async () => {};
+    p.reconcileRunningJobs = async () => {};
+    let plans = 0;
+    p.plan = async () => { plans++; throw new Error("fixture listing offline"); };
+    const launched: string[] = [];
+    p.launchJob = (_row: unknown, job: JobRow) => launched.push(job.id);
+    try {
+        for (const id of ["first", "second"]) f.store.enqueue({ id, dramaId: DRAMA, kind: "bible", stage: "bible", dedupeKey: id });
+        const claim = f.store.claimById.bind(f.store);
+        let contested = true;
+        f.store.claimById = (...args: Parameters<typeof claim>) => {
+            if (args[0] === "first" && contested) { contested = false; return undefined; }
+            return claim(...args);
+        };
+        await p.tick();
+        assert.deepEqual(launched, ["second"], "the failed planner and a competing SQLite claim cannot stop other ready jobs");
+        assert.equal(plans, 1);
+        await p.tick();
+        assert.deepEqual(launched, ["second", "first"], "normal poll drains ready durable jobs before the two minute planning throttle");
+        assert.equal(plans, 1);
+        await p.tick();
+        assert.deepEqual(launched, ["second", "first"], "already claimed jobs do not spin or resubmit");
+        assert.equal(plans, 1);
+    } finally { f.close(); }
+});
+
+test("整集源快照失配后，不再领取其它未派发段，活任务和原合成结果保留", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline);
+    (f.pipeline as any).wake = () => {};
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const [a, b, c] = videoJobs(f.store);
+        f.store.markRunning(f.store.claimById(a.id)!.id, "original-active");
+        const renderId = `${DRAMA}:${EPISODE}:render`;
+        f.store.fail(b.id, "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 输入已变化");
+        (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        assert.equal(f.store.job(a.id)!.status, "running");
+        assert.equal(f.store.job(a.id)!.task_id, "original-active");
+        assert.equal(f.store.job(c.id)!.status, "failed");
+        assert.match(f.store.job(renderId)!.error!, /EPISODE_RUN_INVALIDATED/);
+        assert.throws(() => f.pipeline.retryJobManually(DRAMA, renderId), /重新登记整集/);
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "running");
+        f.store.succeed(a.id, {});
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+    } finally { f.close(); }
+});
+
+test("对账与恢复不得回收本地仍在执行的无taskId作业", async () => {
+    const f = fixture();
+    try {
+        f.store.enqueue({ id: "live", dramaId: DRAMA, kind: "bible", stage: "bible", dedupeKey: "live" });
+        f.store.enqueue({ id: "abandoned", dramaId: DRAMA, kind: "bible", stage: "bible", dedupeKey: "abandoned" });
+        f.store.claimById("live"); f.store.claimById("abandoned");
+        assert.equal(f.store.recoverStaleRunning(DRAMA, -1, new Set(["live"])), 1);
+        assert.equal(f.store.job("live")!.status, "running");
+        assert.equal(f.store.job("abandoned")!.status, "queued");
+    } finally { f.close(); }
+});
+
+test("排空、预算、分集窗口和范围限制说明真实等待原因", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline);
+    (f.pipeline as any).wake = () => {};
+    (f.pipeline as any).segmentQueueReader = {
+        readPromptInputs: () => new Map(segments.map(s => [s.id, { clipId: `canvas-${s.id}` }])),
+        readVideoDependencies: () => new Map(segments.map(s => [s.id, null])),
+    };
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const first = videoJobs(f.store)[0];
+        const wait = (id: string) => ((f.pipeline.status(DRAMA).segmentJobs as any[]).find(row => row.jobId === id)?.waitReason as string);
+        f.store.enqueue({ id: "unrelated", dramaId: DRAMA, episodeId: EPISODE, kind: "segment_video", stage: "segment_video", dedupeKey: "unrelated",
+            payload: { segmentId: "external", episodeNumber: 4 } });
+        assert.match(wait("unrelated"), /不在本轮授权范围/);
+        await f.pipeline.updateOptions(DRAMA, { acceptingWork: false });
+        assert.match(wait(first.id), /正在排空/);
+        await f.pipeline.updateOptions(DRAMA, { acceptingWork: true, episodeWindow: 1, budgetMicrocredits: 4500 });
+        f.store.enqueue({ id: "busy-ep2", dramaId: DRAMA, episodeId: "ep2", kind: "bible", stage: "bible", dedupeKey: "busy" });
+        f.store.claimById("busy-ep2");
+        assert.match(wait(first.id), /等待分集空位/);
+        f.store.cancelById("busy-ep2");
+        assert.match(wait(first.id), /预算不足/);
+    } finally { f.close(); }
+});
+
+test("执行中唤醒在退出后再次调度，不遗失新入队请求也不自旋", async () => {
+    const f = fixture();
+    const p = f.pipeline as any;
+    p.reconcileReviewApprovals = async () => {};
+    p.reconcileExternalBudget = async () => {};
+    p.reconcileRunningJobs = async () => {};
+    const plans: number[] = [];
+    let entered!: () => void, release!: () => void;
+    const inPlan = new Promise<void>(r => { entered = r; });
+    const blocked = new Promise<void>(r => { release = r; });
+    p.plan = async () => { plans.push(plans.length); if (plans.length === 1) { entered(); await blocked; } };
+    p.dispatch = () => {};
+    try {
+        const running = p.tick();
+        await inPlan;
+        // Previously this timer fired while ticking=true and was simply lost.
+        f.pipeline.wake(DRAMA);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        release();
+        await running;
+        const deadline = Date.now() + 1000;
+        while (plans.length < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+        assert.equal(plans.length, 2);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(plans.length, 2);
+    } finally { release(); f.close(); }
+});

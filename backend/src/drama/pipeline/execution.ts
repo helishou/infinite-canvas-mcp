@@ -62,6 +62,7 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
     if (job.kind === "segment_prompt" && job.error?.startsWith("DIRECT_WRITE_NOT_COMMITTED:")) {
         return "请在制作台当前 Clip 重新撰写或手动保存提示词";
     }
+    if (job.kind === "render" && job.error?.startsWith("EPISODE_RUN_INVALIDATED:")) return "请按当前制作稿重新登记整集，原批次不能混用新版成片";
     if (job.kind === "render" && job.error?.startsWith("RENDER_SUBMISSION_UNKNOWN:")) return "合成提交结果未知，请先核对任务中心";
     if (!["video", "segment_video"].includes(job.kind)) return null;
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
@@ -200,6 +201,7 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
             break;
         case "dependency":
             store.deferDependency(job.id);
+            store.setJobRecovery(job.id, { lastDependencyWait: outcome.message });
             log(`等待上游依赖就绪 ${label}：${outcome.message}`, "warn");
             break;
         case "circuit":
@@ -213,6 +215,7 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
             break;
     }
     if (retryAt !== undefined) store.setRetryAfter(job.id, retryAt);
+    if (outcome.action !== "dependency" && store.jobPayload(store.job(job.id)!).lastDependencyWait) store.setJobRecovery(job.id, { lastDependencyWait: undefined });
 }
 
 /** A pause leaves running work intact. Only the execution that still owns this claim may finalize it. */

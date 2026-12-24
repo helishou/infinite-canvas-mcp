@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
 import { VIDEO_RECEIPT_ARCHIVED } from "../canvas/video-submission-recovery.js";
+import { dispatchScope } from "./pipeline/dispatch-scope.js";
 import { readVideoSubmission } from "./pipeline/video-submission.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
 
@@ -301,7 +302,8 @@ export class PipelineStore {
         this.db.exec("BEGIN IMMEDIATE");
         try {
             const rows = this.scopedRenders(dramaId);
-            if (rows.length && this.get(dramaId)?.status === "running" && rows.every(row => row.status !== "queued" && row.status !== "running")) {
+            if (rows.length && this.get(dramaId)?.status === "running" && rows.every(row => row.status !== "queued" && row.status !== "running")
+                && !dispatchScope(rows, job => this.jobPayload(job)).outstanding(this.listJobs(dramaId, ["queued", "running"]))) {
                 const prior = this.jobPayload(rows[0]);
                 for (const row of rows) this.setJobRecovery(row.id, { episodeOnly: undefined });
                 if (typeof prior.previousStatus !== "string") {
@@ -546,14 +548,15 @@ export class PipelineStore {
      * 只回收超过 TTL 且没有正式任务号的 running 作业。已派发作业必须等同一任务对账。
      * TTL 取 30 分钟，大于正常单作业耗时，避免误伤真正在跑的长任务。
      */
-    recoverStaleRunning(dramaId: string, ttlMs: number): number {
+    recoverStaleRunning(dramaId: string, ttlMs: number, locallyRunning: ReadonlySet<string> = new Set()): number {
         const cutoff = new Date(Date.now() - ttlMs).toISOString();
         const at = new Date().toISOString();
         const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
             WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')='' AND ${occupiesSql}
                 AND (kind <> 'render' OR COALESCE(json_extract(payload_json, '$.renderSubmissionPending'), 0) = 0)
-                AND (started_at IS NULL OR started_at < ?)`).run(at, at, dramaId, cutoff);
+                AND (started_at IS NULL OR started_at < ?)
+                AND id NOT IN (SELECT value FROM json_each(?))`).run(at, at, dramaId, cutoff, JSON.stringify([...locallyRunning]));
         return Number(changed.changes);
     }
 

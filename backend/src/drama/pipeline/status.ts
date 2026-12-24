@@ -38,6 +38,7 @@ interface StatusInput {
     poolRunning: Readonly<Record<PoolName, number>>;
     poolLimit(pool: PoolName): number;
     retryAt: ReadonlyMap<string, number>;
+    dispatchBlock?(job: JobRow): ReturnType<typeof wait> | undefined;
     isRestoring?(job: JobRow): boolean;
     now: number;
 }
@@ -75,8 +76,12 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     const observing = jobObservationWait(job, payload);
     if (job.status === "running" && input.isRestoring?.(job)) return wait("restoring", "已取得原任务结果，正在补写制作记录，不会重新生成");
     if (observing) return wait("verification", observing);
-    if (!pipeline || job.status !== "queued") return null;
+    if (job.status !== "queued") return null;
+    if (!pipeline) return wait("paused", "制作尚未启动；请按当前制作段重新发起任务");
     if (pipeline.status === "paused") return wait("paused", pipeline.pause_reason === "manual" || !pipeline.pause_reason ? "制作已暂停，继续制作后恢复调度" : pipeline.pause_reason);
+    const admission = input.dispatchBlock?.(job);
+    if (admission) return admission;
+    if (pipeline.status !== "running") return wait("paused", "流水线未运行；重新发起本段生成或继续制作");
     if (job.kind === "segment_prompt" && payload.directWrite) return wait("verification", "等待核对当前 Clip 的提示词写入结果，不会重复提交");
     const episodeId = episodeOf(job, payload);
     if (input.accountFull) return wait("resource", "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交");
@@ -90,15 +95,20 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     const dependency = queue.dependencyBlock(job);
     if (dependency) return dependency;
     const progress = queue.progress(episodeId);
-    if (progress?.lateAssets.length) return wait("upstream", `等待补全后出现角色、道具或场景的外貌：${progress.lateAssets.join("、")}`);
-    if (input.now < (input.retryAt.get(job.id) || 0)) return wait("retry", "等待重试");
+    // Identified Clip gates already verify their actual saved prompt and refs.
+    // Unrelated image/asset work isn't a prerequisite for a standalone video.
+    if (job.stage !== "segment_video" && progress?.lateAssets.length) return wait("upstream", `等待补全后出现角色、道具或场景的外貌：${progress.lateAssets.join("、")}`);
+    if (input.now < Math.max(input.retryAt.get(job.id) || 0, Number(payload.retryAfter || 0))) {
+        const reason = String(payload.lastDependencyWait || jobAttempts(job.attempts_json).at(-1)?.error || "");
+        return wait("retry", reason ? `等待重试：${reason}` : "等待重试");
+    }
     const permission = queue.permission(job, pipeline, gates);
     if (permission) return wait("input", permission);
-    if (progress && ["video", "segment_video", "prompts", "assets"].includes(job.stage)) {
+    if (progress && ["video", "prompts", "assets"].includes(job.stage)) {
         const images = progress.pendingImages.filter(image => image.id !== job.id);
         if (images.length) return wait("upstream", `等待参考图生成：${images.map(image => image.label || image.id).join("、")}`);
     }
-    if (pipeline.media_mode !== "auto" && !gates.released.has("all") && !gates.released.has(episodeId)) return wait("input", "本集尚未放行生图");
+    if (job.stage !== "segment_video" && pipeline.media_mode !== "auto" && !gates.released.has("all") && !gates.released.has(episodeId)) return wait("input", "本集尚未放行生图");
     return wait("dispatch", "排队中，等待调度提交");
 }
 
@@ -215,7 +225,7 @@ export function projectQueueStatus(input: StatusInput) {
             retryVersion: retryVersion(job, target), retryExhausted, retryBlockReason,
             ...(target && target !== job ? { retryTargetId: target.id } : {}),
         });
-        if (target && !archivedVideoFailure(job.error) && !retryBlockReason && !retryExhausted && queue.payload(target).runnerCorrection !== MISSING_RUNNER_NODE
+        if (target && !archivedVideoFailure(job.error) && !job.error?.startsWith("EPISODE_RUN_INVALIDATED:") && !retryBlockReason && !retryExhausted && queue.payload(target).runnerCorrection !== MISSING_RUNNER_NODE
             && !String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) eligible.add(target.id);
     }
     for (const job of queue.jobs) {
