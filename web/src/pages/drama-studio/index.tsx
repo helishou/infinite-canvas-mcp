@@ -2913,6 +2913,7 @@ function DramaStudioInner() {
             {/* 浮动切换器与标题同行，但不占画布高度。 */}
             <div className="shrink-0 border-b border-border bg-card" data-studio-header>
                 <div className="studio-command-header">
+                    <div className="studio-leading-controls">
                     <div className="studio-title-controls flex min-w-0 items-center gap-1 md:gap-2">
                         <button
                             type="button"
@@ -2960,63 +2961,13 @@ function DramaStudioInner() {
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
-                        <button type="button" aria-controls="studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
+                        <button type="button" aria-controls="studio-progress-controls studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
                             onClick={() => setControlsOpen(open => !open)}
                             className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
                             {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
                         </button>
                     </div>
-                    {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
-                        标题写明来源，避免被当成影策主路径「重新改编」。 */}
-                    <Modal
-                        title={<span className="flex items-center gap-2">拆镜 · 分场剧本转结构化镜头
-                            <span className="text-[11px] font-normal text-muted-foreground">本地补充能力 · 写稿后并入制作稿</span>
-                        </span>}
-                        open={splitOpen}
-                        onCancel={() => setSplitOpen(false)}
-                        footer={null}
-                        width={960}
-                        destroyOnClose
-                    >
-                        {dramaId ? <Suspense fallback={<TabChunkFallback />}><AdaptStoryboardPanel
-                            dramaId={dramaId}
-                            episodes={rawEpisodes}
-                            defaultEpisodeId={current?.id}
-                            // 拆镜写稿会发布制作稿；资产建档会在其后单独进行（create_manual_director_asset 会标 stale），
-                            // 所以这里只刷新，不自动建档——避免刚发布的镜头被标 stale。
-                            onWritten={() => { void refreshAll(); }}
-                        /></Suspense> : null}
-                    </Modal>
-                    <nav className="studio-nav-controls flex items-center gap-0.5" aria-label="制作台视图">
-                        {TOP_TABS.map((tab) => {
-                            const Icon = TOP_TAB_ICONS[tab];
-                            const active = topTab === tab;
-                            return (
-                                <button
-                                    key={tab}
-                                    type="button"
-                                    aria-current={active ? "page" : undefined}
-                                    title={tab}
-                                    onClick={() => { if (topTab !== tab) setTopTab(tab); setControlsOpen(false); setEpisodeRailOpen(false); }}
-                                    className={cn(
-                                        "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs transition-colors md:h-9 md:px-2.5",
-                                        active
-                                            ? "bg-accent font-semibold text-accent-foreground"
-                                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                                    )}
-                                >
-                                    <Icon className="hidden size-4 shrink-0 min-[375px]:block" aria-hidden />
-                                    {tab}
-                                    {tab === "待处理" && inbox.length ? (
-                                        <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
-                                    ) : null}
-                                </button>
-                            );
-                        })}
-                    </nav>
-
-                    <div id="studio-controls" className={cn("md:contents", controlsOpen ? "contents" : "hidden")}>
-                        <div className="studio-progress-controls flex min-w-0 flex-wrap items-center gap-2">
+                        <div id="studio-progress-controls" className={cn("studio-progress-controls min-w-0 flex-wrap items-center gap-2 md:flex", controlsOpen ? "flex" : "hidden")}>
                             {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
                             {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
                             {(urlDramaId && !currentFolder) || episodeListLoading ? (
@@ -3049,7 +3000,58 @@ function DramaStudioInner() {
                                 </>
                             )}
                         </div>
-                        <div className="studio-action-controls flex flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:[&>button]:min-h-8">
+                    </div>
+                    {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
+                        标题写明来源，避免被当成影策主路径「重新改编」。 */}
+                    <Modal
+                        title={<span className="flex items-center gap-2">拆镜 · 分场剧本转结构化镜头
+                            <span className="text-[11px] font-normal text-muted-foreground">本地补充能力 · 写稿后并入制作稿</span>
+                        </span>}
+                        open={splitOpen}
+                        onCancel={() => setSplitOpen(false)}
+                        footer={null}
+                        width={960}
+                        destroyOnClose
+                    >
+                        {dramaId ? <Suspense fallback={<TabChunkFallback />}><AdaptStoryboardPanel
+                            dramaId={dramaId}
+                            episodes={rawEpisodes}
+                            defaultEpisodeId={current?.id}
+                            // 拆镜写稿会发布制作稿；资产建档会在其后单独进行（create_manual_director_asset 会标 stale），
+                            // 所以这里只刷新，不自动建档——避免刚发布的镜头被标 stale。
+                            onWritten={() => { void refreshAll(); }}
+                        /></Suspense> : null}
+                    </Modal>
+                    <div className="studio-trailing-controls">
+                    <nav className="studio-nav-controls flex items-center gap-0.5" aria-label="制作台视图">
+                        {TOP_TABS.map((tab) => {
+                            const Icon = TOP_TAB_ICONS[tab];
+                            const active = topTab === tab;
+                            return (
+                                <button
+                                    key={tab}
+                                    type="button"
+                                    aria-current={active ? "page" : undefined}
+                                    title={tab}
+                                    onClick={() => { if (topTab !== tab) setTopTab(tab); setControlsOpen(false); setEpisodeRailOpen(false); }}
+                                    className={cn(
+                                        "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs transition-colors md:h-9 md:px-2.5",
+                                        active
+                                            ? "bg-accent font-semibold text-accent-foreground"
+                                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                    )}
+                                >
+                                    <Icon className="hidden size-4 shrink-0 min-[375px]:block" aria-hidden />
+                                    {tab}
+                                    {tab === "待处理" && inbox.length ? (
+                                        <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
+                                    ) : null}
+                                </button>
+                            );
+                        })}
+                    </nav>
+
+                        <div id="studio-controls" className={cn("studio-action-controls flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:[&>button]:min-h-8 md:flex", controlsOpen ? "flex" : "hidden")}>
                             {/* 影策同款四个动作，顺序与影策一致；本地特有入口全部收进右侧「…」菜单，不再占主行。 */}
                             <Dropdown menu={assetPackMenu} trigger={["click"]} placement="bottomRight">
                                 <button

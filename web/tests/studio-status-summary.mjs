@@ -222,11 +222,11 @@ try {
         assert.equal(await details.getByText("当前有效视频",{exact:true}).locator("xpath=following-sibling::dd[1]").textContent(),"0/14");
         assert.equal(await details.getByText("已选可播放视频（含历史版）",{exact:true}).locator("xpath=following-sibling::dd[1]").textContent(),"1/14");
         await press(toggle); await details.waitFor({state:"hidden"});
-        if(phone)await press(page.locator('button[aria-controls="studio-controls"]'));
+        if(phone)await press(page.locator('button[aria-controls~="studio-controls"]'));
         const capsule=page.locator("[data-studio-capsule]");
         await press(capsule);await page.getByText(/已提交任务会继续/).waitFor();
         await press(capsule);
-        if(phone)await press(page.locator('button[aria-controls="studio-controls"]'));
+        if(phone)await press(page.locator('button[aria-controls~="studio-controls"]'));
         if(phone) await press(issue); else {await issue.focus();await page.keyboard.press("Enter");}
         const dialog=page.getByRole("dialog"), list=dialog.locator("[data-studio-issue-list]");
         await list.waitFor();
@@ -248,7 +248,7 @@ try {
             assert.doesNotMatch(await totals.innerText(),/等待中/);assert.equal(await footer.locator("[data-studio-budget],[data-studio-last-tick]").count(),0);
         }else assert.doesNotMatch(await footer.innerText(),/失败作业\s*10/);
         await press(page.locator("[data-studio-queue-toggle]"));assert.match(await footer.innerText(),/失败作业\s*10/);await press(page.locator("[data-studio-queue-toggle]"));
-        if(phone) await press(page.locator('button[aria-controls="studio-controls"]'));
+        if(phone) await press(page.locator('button[aria-controls~="studio-controls"]'));
         await press(page.getByRole("button",{name:"继续制作",exact:true}));await page.waitForFunction(()=>document.querySelector('[data-studio-capsule]')?.getAttribute('data-studio-capsule')!=="paused");
         assert.deepEqual(writes.filter(p=>p.includes("/pipeline/")),["/drama/demo/pipeline/resume"]);
         assert.deepEqual(writes.filter(p=>/generate|retry-job|\/runs$/.test(p)),[]);assert.deepEqual(errors,[]);
