@@ -55,7 +55,7 @@ test("switcher stays above the canvas overlay and exposes accessible pressed sta
     const component = read("./workspace-view-switcher.tsx");
     assert.match(component, /createPortal\(content, document\.body\)/);
     assert.match(component, /z-\[950\]/);
-    assert.ok(!component.includes("getBoundingClientRect"), "no Studio title-row offset should size the canvas");
+    assert.doesNotMatch(component, /header\.style\.height|panel\.style\.height/, "no Studio title-row offset should size the canvas");
     assert.match(read("../../pages/drama/workbench-canvas.tsx"), /data-studio-floating-host className="contents"/);
     assert.match(component, /aria-pressed=\{active\}/);
     assert.match(component, /placement="bottom"/);

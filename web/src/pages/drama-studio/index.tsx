@@ -2,7 +2,7 @@ import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffe
 import "./studio-queue-bar.css";
 import { useTranslation } from "react-i18next";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { App, Checkbox, Input } from "antd";
 import {
     ArrowLeft,
@@ -52,6 +52,7 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
+import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -59,13 +60,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
 import { requireStudioLiveClip, studioLiveClipIndex } from "./studio-live-clips";
 import { Dropdown, Modal, Popover, Tooltip, type MenuProps } from "antd";
-import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
+import { dramaWorkbenchPath, migrateSeriesLocation } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
 import { loadStudioSettings, saveStudioVoiceProfiles, type StudioVoiceProfile, type StudioProductionSettings } from "./studio-settings-store";
 import { skillInstruction } from "./studio-skill-picker";
 import { fetchSkillDetail } from "@/services/api/skill-market";
-import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
+import { launchPlanningDirector, takePlanningHandoff } from "@/pages/drama/planning-director-launch";
 import { planningPrompt } from "@/pages/drama/planning-director-prompt";
 import { fetchBackendDramaEpisodes, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionReadiness, previewJianyingDraft, exportJianyingDraft, editEpisodeProduction, fetchBackendGenerationLogs, fetchDramaPlanningState, episodeConfirmRequired, startCanvasGeneration, type BackendGenerationLog, type DramaJianyingDraftPreview, type DramaSourceFormat } from "@/services/backend-api";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
@@ -89,11 +90,11 @@ import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
 type DirectorWorkspace = "series" | "overview" | "story" | "assets" | "shots" | "continuity" | "clips" | "production" | "advanced";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { studioQueueWaitKind } from "./studio-queue-wait";
+import { resolveQueueClip, studioQueueTitle } from "./studio-queue-title";
 import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
-import type { PlanningTab } from "@/pages/drama/manage-panel";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
@@ -104,7 +105,6 @@ import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAdd
  * 资产、设置、空态与各弹窗按需加载。待处理是轻量页面，与顶栏徽标一同就绪，避免点击后再请求一份脚本。
  */
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
-const StudioPlanning = lazy(() => import("@/pages/drama/manage-panel").then((m) => ({ default: m.DramaManagePanel })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
 const StudioContinuityPanel = lazy(() => import("./studio-continuity-panel").then((m) => ({ default: m.StudioContinuityPanel })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
@@ -554,6 +554,9 @@ function EmptyState({
 }
 
 export default function DramaStudioPage() {
+    const location = useLocation();
+    const migrated = migrateSeriesLocation(new URLSearchParams(location.search));
+    if (migrated) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
     return <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>;
 }
 
@@ -621,6 +624,15 @@ function DramaStudioInner() {
         ? urlDramaId
         : dramaFolders[0]?.id || null;
     const currentFolder = dramaFolders.find((f) => f.id === dramaId);
+    useProjectStyleAnchor(currentFolder, message.error);
+    useEffect(() => {
+        if (!dramaId || dramaId !== urlDramaId) return;
+        const handoff = takePlanningHandoff(dramaId);
+        if (!handoff) return;
+        const result = launchPlanningDirector(handoff);
+        if (result === "offline") message.warning("导演未连接，可在连接后从本集工具打开导演讨论");
+        if (result === "busy") message.info("导演正在处理上一件事，请稍后从本集工具打开导演讨论");
+    }, [dramaId, urlDramaId, message]);
 
     // 全自动流水线状态（影策服务端自动编排的本地等价物），运行时每 3s 轮询。
     // 提前到 useStudioData 之前声明：数据 hook 需要「流水线是否在跑」来决定是否轮询制作稿/成片。
@@ -686,7 +698,7 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
+        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
     } = data;
@@ -712,14 +724,18 @@ function DramaStudioInner() {
     const [controlsOpen, setControlsOpen] = useState(false);
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
-    const [manualTab, setManualTab] = useState<TopTab>("制作");
     const sharedAssetCanvasId = currentFolder?.sharedAssetCanvasId || null;
     const directorAsset = useMemo(() => studioDirectorAsset(query, dramaId, rawEpisodes, production, sharedAssetCanvasId),
         [query, dramaId, rawEpisodes, production, sharedAssetCanvasId]);
-    const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作" : manualTab;
-    const setTopTab = (tab: TopTab) => {
-        if (query.has("target")) setQuery(studioNavigationParams(query));
-        setManualTab(tab);
+    const requestedTab = query.get("studioTab");
+    const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作"
+        : requestedTab === "assets" ? "项目资产" : requestedTab === "settings" ? "设置" : requestedTab === "inbox" ? "待处理" : "制作";
+    const setTopTab = (tab: TopTab, section?: string) => {
+        const params = studioNavigationParams(query);
+        if (tab === "制作") params.delete("studioTab");
+        else params.set("studioTab", tab === "设置" ? "settings" : tab === "项目资产" ? "assets" : "inbox");
+        if (section) params.set("studioSection", section); else params.delete("studioSection");
+        setQuery(params);
     };
     const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
     const inboxNavigationRef = useRef(0);
@@ -764,28 +780,6 @@ function DramaStudioInner() {
     const [filter, setFilter] = useState<EpisodeFilter>("全部");
     const [chapterPickerOpen, setChapterPickerOpen] = useState(false);
     const urlWorkspace = query.get("workspace");
-    const seriesView = query.get("seriesView");
-    const requestedPlanningTab = query.get("seriesTab");
-    const planningTabs: readonly string[] = ["source", "topic", "outline", "script", "assets", "info", "settings"];
-    const planningTab = planningTabs.includes(requestedPlanningTab ?? "") ? requestedPlanningTab as PlanningTab
-        : seriesView === "adapt" ? "source" : undefined;
-    const planningOpen = Boolean(dramaId && (!urlDramaId || urlDramaId === dramaId) && urlWorkspace === "series"
-        && (seriesView === "planning" || seriesView === "adapt" || !seriesView));
-    const openPlanning = (tab?: PlanningTab) => {
-        if (!dramaId) return;
-        const params = studioNavigationParams(query);
-        params.set("dramaId", dramaId);
-        params.set("workspace", "series");
-        params.set("seriesView", "planning");
-        if (tab) params.set("seriesTab", tab);
-        else params.delete("seriesTab");
-        setQuery(params, { replace: planningOpen });
-    };
-    const closePlanning = () => {
-        const params = new URLSearchParams(query);
-        for (const key of ["workspace", "seriesView", "seriesTab"]) params.delete(key);
-        setQuery(params, { replace: true });
-    };
     // 主导航和工具菜单共用同一组可深链的工作区。
     const ALL_WORKSPACES: DirectorWorkspace[] = ["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"];
     const workspace = (ALL_WORKSPACES.includes(urlWorkspace as DirectorWorkspace) ? urlWorkspace : "story") as DirectorWorkspace;
@@ -828,6 +822,9 @@ function DramaStudioInner() {
         model?: string;
         workflow?: string;
         segmentId?: string;
+        titleTargetId?: string;
+        isSegment?: boolean;
+        segmentTitle?: string;
         attempts?: QueueAttemptRecord[];
         inputs?: Array<Record<string, unknown>> | null;
         outputs?: Array<Record<string, unknown>> | null;
@@ -1855,8 +1852,8 @@ function DramaStudioInner() {
     const openWorkspace = (next: DirectorWorkspace, focus?: { kind: "shot"; id: string }) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
-        setManualTab("制作");
         const params = studioNavigationParams(query);
+        params.delete("studioTab"); params.delete("studioSection");
         params.set("dramaId", dramaId);
         params.set("episodeId", current.id);
         params.set("workspace", next);
@@ -1867,23 +1864,21 @@ function DramaStudioInner() {
     /** 从待处理卡片跳到某集的指定 workspace（制作=story，审阅=shots）。 */
     const openEpisodeWorkspace = (episodeId: string, next: DirectorWorkspace) => {
         const params = studioNavigationParams(query);
+        params.delete("studioTab"); params.delete("studioSection");
         params.set("episodeId", episodeId);
         params.set("workspace", next);
         setQuery(params);
-        setManualTab("制作");
     };
 
     /** 待处理 cast_failed：跳项目资产页并选中出错集（真实导航）。 */
     const openAssetsFor = (episodeId?: string) => {
-        if (episodeId || query.has("target")) {
-            const params = studioNavigationParams(query);
-            if (episodeId) params.set("episodeId", episodeId);
-            setQuery(params);
-        }
+        const params = studioNavigationParams(query);
+        if (episodeId) params.set("episodeId", episodeId);
+        params.set("studioTab", "assets"); params.delete("studioSection");
+        setQuery(params);
         setAssetsInitialSub("library");
         setAssetsInitialKind(undefined);
         setAssetsFocus(null);
-        setManualTab("项目资产");
     };
 
     /** 待处理 segment_failed：跳到出错集的对应段并直接打开画布定位到该 Clip（不是只切 workspace）。 */
@@ -2375,6 +2370,8 @@ function DramaStudioInner() {
                     ...(it.kind === "segment_failed" ? {
                         stage: it.segmentStep === "prompt" ? "prompts" : "video",
                         segmentId: it.segmentId,
+                        titleTargetId: it.currentSegmentId,
+                        isSegment: true,
                         runtimeTaskId: it.runtimeTaskId,
                     } : {}),
                     ...(job ? {
@@ -2451,7 +2448,8 @@ function DramaStudioInner() {
                         error: j.error ? String(j.error) : "",
                         status: String(j.status || "").toLowerCase(),
                         episodeId: j.episodeId ? String(j.episodeId) : undefined,
-                        kind: stage === "video" ? "段视频" : "段提示词",
+                        kind: stage === "video" || stage === "segment_video" ? "段视频" : "段提示词",
+                        isSegment: true,
                         stage: stage || undefined,
                         waitKind: studioQueueWaitKind(j),
                         waitReason: j.waitReason ? String(j.waitReason) : undefined,
@@ -2478,6 +2476,7 @@ function DramaStudioInner() {
             .map(clip => [clip.canvasTaskId, clip]));
         for (const task of studioCanvasQueue(pipeline, clipTaskIndex)) {
             const clip = clipsByTask.get(task.taskId);
+            const titleClip = task.kind === "video" ? resolveQueueClip(clipMedia, task) : undefined;
             queueJobs.push({
                 id: `canvas:${task.taskId}`,
                 title: task.kind === "parent"
@@ -2486,6 +2485,7 @@ function DramaStudioInner() {
                 status: task.status, error: "", kind: task.kind === "parent" ? "H3 视频批次" : "段视频",
                 episodeId: current?.id, stage: task.kind === "video" ? "video" : undefined,
                 segmentId: clip?.targetId, runtimeTaskId: task.taskId,
+                isSegment: task.kind === "video", segmentTitle: titleClip?.title, titleTargetId: titleClip?.targetId,
                 waitKind: task.waitKind, waitReason: task.waitReason, createdAt: task.createdAt,
             });
         }
@@ -2494,8 +2494,12 @@ function DramaStudioInner() {
             if (seenQueueIds.has(j.id)) return false;
             seenQueueIds.add(j.id);
             return true;
-        });
-    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+        }).map(j => ({
+            ...j,
+            title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
+                j.episodeId ? prodByEpisodeId.get(j.episodeId) : undefined),
+        }));
+    }, [queueOpen, selectedQueueId, errorInbox, batches, pipeline, episodeById, prodByEpisodeId, clipTaskIndex, clipMedia, current?.id, current?.no]);
 
     const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
     const cancelInFlight = useRef(false);
@@ -2536,7 +2540,7 @@ function DramaStudioInner() {
             if (previous?.id !== fresh.id) return previous;
             // The hook can return a new empty batches array each render. Do not
             // synchronously republish an unchanged modal snapshot.
-            if (previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
+            if (previous.title === fresh.title && previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
                 && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
                 && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
             return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };
@@ -2721,12 +2725,11 @@ function DramaStudioInner() {
         ],
     };
 
-    /** 顶栏「…」→「工具…」：剧目规划和当前集的工具在 Studio 内打开。 */
+    /** 顶栏「…」→「工具…」：当前集的工具在 Studio 内打开。 */
     const toolsMenu: MenuProps = {
         items: [
             { key: "discuss", label: "与本集导演讨论（小影）", onClick: discussWithDirector },
             { type: "divider" },
-            { key: "planning", label: "剧目规划", disabled: !dramaId, onClick: () => openPlanning() },
             { key: "story", label: "剧本分场", onClick: () => openWorkspace("story") },
             { key: "assets", label: "设定与资产库", onClick: () => openWorkspace("assets") },
             { key: "shots", label: "分镜全屏工作台", onClick: () => openWorkspace("shots") },
@@ -2888,7 +2891,7 @@ function DramaStudioInner() {
     // read the same backend snapshot both collapsed and expanded.
     const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
     const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
-    const queueLabel = shortQueue && current && !current.archived ? t("hostedEpisode.openQueue") : t("studioLayout.dramaQueue");
+    const queueLabel = t("studioLayout.dramaQueue");
     const queueActive = retryCount > 0 || Boolean(bottom && (bottom.running || bottom.queued));
     const queueToggle = (
         <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
@@ -2953,6 +2956,7 @@ function DramaStudioInner() {
                         </button>
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
+                            studioAnchor
                             mode={canvasHost?.visible ? "canvas" : "production"}
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
@@ -3289,9 +3293,6 @@ function DramaStudioInner() {
                     </div>
                 </aside> : null}
 
-                {/* 右栏：详情 + 底部队列栏。侧栏独立撑满高度，队列展开只压右栏，
-                    不再把分集列表和添加按钮顶上跳。 */}
-                <div className="flex min-h-0 flex-1 flex-col">
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
@@ -3688,8 +3689,8 @@ function DramaStudioInner() {
                                         !String(topic.logline ?? "").trim() ? "一句话故事" : "",
                                     ].filter(Boolean);
                                     if (missing.length) {
-                                        openPlanning("topic");
-                                        throw new Error(`请先在「剧目规划 · 选题」补齐${missing.join("、")}，再提取设定。`);
+                                        setTopTab("设置", "work");
+                                        throw new Error(`请先在「设置 → 作品」补齐${missing.join("、")}，再提取设定。`);
                                     }
                                 }
                                 // 「提取设定」写作技能真实注入：与改编/提示词一致，取 SKILL.md 方法要点作 instruction。
@@ -3707,7 +3708,7 @@ function DramaStudioInner() {
                                     });
                                 } catch (error) {
                                     if (error instanceof Error && error.message.includes("PLANNING_TOPIC_REQUIRED")) {
-                                        openPlanning("topic");
+                                        setTopTab("设置", "work");
                                     }
                                     throw error;
                                 }
@@ -3742,6 +3743,7 @@ function DramaStudioInner() {
                         />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
+                            editWork={query.get("studioSection") === "work"}
                             dramaId={dramaId}
                             settings={studioSettings}
                             onChange={setStudioSettings}
@@ -3761,6 +3763,7 @@ function DramaStudioInner() {
                         /></Suspense>
                     )}
                 </section>
+            </div>
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
@@ -3900,8 +3903,6 @@ function DramaStudioInner() {
                         })()}
                     </div>}
                 </div>
-                </div>
-            </div>
                 </div>
             </div>
 
@@ -4062,13 +4063,6 @@ function DramaStudioInner() {
                 </div>
             </Modal>
 
-            {planningOpen && dramaId ? <Modal title="剧目规划" open onCancel={closePlanning} width={1100} footer={null}>
-                <Suspense fallback={<TabChunkFallback />}>
-                    <StudioPlanning key={dramaId} dramaId={dramaId} view="planning" initialPlanningTab={planningTab}
-                        navigationTitleVisible onEpisodesChanged={() => void refreshAll()}
-                        onBatchCreate={() => void handleBatchCreateEpisodes()} batchCreating={busy === "add"} />
-                </Suspense>
-            </Modal> : null}
 
             {chapterPickerOpen ? <Suspense fallback={null}>
                 <StudioChapterPickerModal

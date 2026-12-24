@@ -5,19 +5,14 @@ import type { CanvasGenerationCommand, CanvasLoopPrepare } from "@basketikun/can
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import { CanvasImageDispatcher, type CanvasImageGenerationInput } from "./image-dispatcher.js";
-import type { BackendDatabase } from "../db.js";
-import { resolveProjectArtProfile } from "../drama/art-style.js";
-import { withArtStyle } from "@basketikun/canvas-agent/drama/art-style";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 import {
     isMaskOverlayNode,
     resolveCanvasImageReferences,
     resolveCanvasImageReferencesByIds,
-    resolveCanvasSceneNodes,
 } from "./image-references.js";
 import { resolveCanvasVideoReferences, resolveCanvasVideoReferencesByIds } from "./video-references.js";
 import { prepareCanvasLoopRun } from "./generation-target.js";
-import { appendScenePalettePrompt, sceneNodesByIds } from "./scene-generation-context.js";
 import { CanvasTextDispatcher, type CanvasTextGenerationInput } from "./text-dispatcher.js";
 import { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { CanvasAudioDispatcher } from "./audio-dispatcher.js";
@@ -80,8 +75,6 @@ export class CanvasGenerationService {
         private readonly h3?: CanvasH3Runner,
         private readonly audio?: CanvasAudioDispatcher,
         private readonly browserScript?: CanvasBrowserScriptDispatcher,
-        /** 剧目级设置（画风）解析用；未注入时按无画风处理，行为与旧版一致。 */
-        private readonly db?: BackendDatabase,
     ) {}
 
     async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[];
@@ -213,13 +206,8 @@ export class CanvasGenerationService {
 
     private startImage(command: CanvasGenerationCommand) {
         if (!command.model) throw new Error("画布图片生成缺少 model");
-        const referenced = this.resolveImageReferences(command);
-        // 画风是剧目级的全剧统一约束（选题页 topic.artStyle）：
-        // 所有图片请求在最终提示词上拼一次，资产 / 关键帧 / 分镜图 / 道具图自动沿用。
-        const profile = this.db ? resolveProjectArtProfile(this.db, command.projectId) : { artStyle: "", language: "" };
-        const resolved = profile.artStyle
-            ? { ...referenced, prompt: withArtStyle(String(referenced.prompt || ""), profile.artStyle, profile.language) }
-            : referenced;
+        // The command already contains the authored prompt. Reference resolution only supplies media.
+        const resolved = this.resolveImageReferences(command);
         // 图片与 H3/视频统一：调用方重试同一个幂等键时复用原任务，
         // 不允许因为图片执行器内部字段名不同而再次触发模型。
         const input = {
@@ -246,25 +234,6 @@ export class CanvasGenerationService {
         return { ...result, task: task || undefined };
     }
 
-    private resolveImageReferences(command: CanvasGenerationCommand): CanvasGenerationCommand {
-        if (command.params?.canvasFrozenInput === true) return command;
-        const resolved = this.resolveImageReferencesOnly(command);
-        if (command.mode !== "image" && command.mode !== "video") return resolved;
-        if (!command.projectId) return resolved;
-        const project = this.stores.projects.get(command.projectId);
-        if (!project) return resolved;
-        const sourceNodeId = command.sourceNodeId || command.nodeId;
-        if (!sourceNodeId) return resolved;
-        const explicitReferenceNodeIds = Array.isArray(recordOf(command).referenceNodeIds)
-            ? (recordOf(command).referenceNodeIds as unknown[]).map(String)
-            : [];
-        const scenes = explicitReferenceNodeIds.length
-            ? sceneNodesByIds(project as unknown as Record<string, unknown>, explicitReferenceNodeIds)
-            : resolveCanvasSceneNodes(project, sourceNodeId);
-        if (!scenes.length) return resolved;
-        return { ...resolved, prompt: appendScenePalettePrompt(String(resolved.prompt || ""), scenes) };
-    }
-
     private resolveVideoReferences(command: CanvasGenerationCommand): CanvasGenerationCommand {
         // 视频参考只对视频生成有意义；网页端已经整理好 videoReferences 时以它为准。
         if (command.mode !== "video") return command;
@@ -278,7 +247,7 @@ export class CanvasGenerationService {
             ? (recordOf(command).referenceNodeIds as unknown[]).map(String)
             : [];
         // 显式参考节点 id 是调用方（MCP / Agent）声明的选择：按 id 解析，图片由
-        // resolveImageReferencesOnly 负责，视频在这里补齐，两边互不覆盖。
+        // resolveImageReferences 负责，视频在这里补齐，两边互不覆盖。
         if (explicitReferenceNodeIds.length) {
             const videos = resolveCanvasVideoReferencesByIds(project, sourceNodeId, explicitReferenceNodeIds);
             if (videos.length || !command.videoReferences?.length) return { ...command, videoReferences: videos };
@@ -289,7 +258,8 @@ export class CanvasGenerationService {
         return command;
     }
 
-    private resolveImageReferencesOnly(command: CanvasGenerationCommand): CanvasGenerationCommand {
+    private resolveImageReferences(command: CanvasGenerationCommand): CanvasGenerationCommand {
+        if (command.params?.canvasFrozenInput === true) return command;
         // 蒙版局部修改的参考图由调用方按提示词顺序给定（图片1=原图、图片2=蒙版），
         // 必须原样透传：源节点常是智能节点（type=config），图谱回溯会把它上游的
         // 角色/场景/站位图当成参考图，把原图和蒙版一起换掉。
@@ -303,7 +273,6 @@ export class CanvasGenerationService {
         const sourceNodeId = command.sourceNodeId || command.nodeId;
         if (!sourceNodeId) return command;
         const sourceNode = nodes.find((node) => String(node.id || "") === sourceNodeId);
-        if (command.params?.canvasFrozenInput === true) return command;
         const formal = command.mode === "image" && productionImageInput(sourceNode);
         if (formal && command.inputBasis === "published") {
             const frozen = command.params?.productionImageInput;

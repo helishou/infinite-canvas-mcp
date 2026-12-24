@@ -15,14 +15,13 @@ import { useThemeStore } from "@/stores/use-theme-store";
 
 type UserStatusActionsProps = {
     showConfig?: boolean;
-    compactHeader?: boolean;
     variant?: "default" | "canvas";
     onOpenShortcuts?: () => void;
     onOpenPlugins?: () => void;
 };
 
 export function UserStatusActions(props: UserStatusActionsProps) {
-    const { showConfig = true, compactHeader = false, onOpenShortcuts, onOpenPlugins } = props;
+    const { showConfig = true, onOpenShortcuts, onOpenPlugins } = props;
     // 布尔快照：早退分支后 variant 会被 TS 收窄成 "default"，后续比较全是死码告警；用布尔避免收窄。
     const isCanvas = props.variant === "canvas";
     const { i18n, t } = useTranslation();
@@ -86,7 +85,7 @@ export function UserStatusActions(props: UserStatusActionsProps) {
                 </button>
             ) : null}
             {showConfig && !isCanvas ? (
-                <button type="button" className={`${naturalIconClass}${compactHeader ? " max-sm:hidden" : ""}`} style={iconStyle} onClick={() => openConfigDialog(false)} aria-label={t("workspaceNavigation.settings")} title={t("workspaceNavigation.settings")}>
+                <button type="button" className={naturalIconClass} style={iconStyle} onClick={() => openConfigDialog(false)} aria-label={t("workspaceNavigation.settings")} title={t("workspaceNavigation.settings")}>
                     <Settings2 className="size-4" />
                 </button>
             ) : null}
@@ -111,8 +110,8 @@ export function UserStatusActions(props: UserStatusActionsProps) {
                                 {themeButton}
                             </div>
                         </div>
-                        {showConfig && (isCanvas || compactHeader) ? (
-                            <button type="button" className={`${popoverRowClass}${compactHeader && !isCanvas ? " sm:hidden" : ""}`} onClick={() => { setMoreOpen(false); openConfigDialog(false); }}>
+                        {showConfig && isCanvas ? (
+                            <button type="button" className={popoverRowClass} onClick={() => openConfigDialog(false)}>
                                 <Settings2 className="size-4" />
                                 {t("workspaceNavigation.settings")}
                             </button>

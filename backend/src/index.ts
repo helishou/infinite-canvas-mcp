@@ -192,7 +192,6 @@ async function startBackendHttpServer() {
     canvasH3Runner,
     canvasAudioDispatcher,
     canvasBrowserScriptDispatcher,
-    runtime.db,
   );
   const canvasReferences = new CanvasReferenceService(runtime.stores, (alert) => logger.warn("疑似参考资产循环写入", alert));
   let episodeProduction: EpisodeProductionService;

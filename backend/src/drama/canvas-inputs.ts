@@ -1,5 +1,4 @@
 import { clipDialogueWarnings } from "./clip-dialogue-window.js";
-import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-generation-context.js";
 import crypto from 'node:crypto';
 import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from '../canvas/h3-run-input.js';
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
@@ -64,9 +63,14 @@ export function effectiveTargetInput(project: CanvasProject, nodeId: string, seg
         const baseline = baselineReferences.find(baseline => baseline.nodeId === id && baseline.storageKey === ref.storageKey);
         return { ...ref, sourceNodeId: id, ...(baseline ? { role: baseline.role, assetId: baseline.assetId, assetVersion: baseline.assetVersion } : {}) };
     }));
-    const targetPromptEdited = metadata.productionImageProjection?.fieldHashes?.prompt && inputHash(metadata.prompt) !== metadata.productionImageProjection.fieldHashes.prompt;
-    const prompt = String(targetPromptEdited ? metadata.prompt : source.metadata?.prompt ?? source.metadata?.content ?? metadata.prompt ?? '');
-    return { prompt, compiledPrompt: appendScenePalettePrompt(prompt, sceneNodesByIds({ nodes: project.nodes }, referenceNodes)),
+    // The smart image editor writes composerContent, not the legacy prompt mirror.
+    const savedPrompt = (item: typeof node) => item.type === 'config' && item.metadata?.smart === true &&
+        typeof item.metadata.composerContent === 'string' ? item.metadata.composerContent : item.metadata?.prompt;
+    const targetPrompt = savedPrompt(node);
+    const targetPromptEdited = metadata.productionImageProjection?.fieldHashes?.prompt && inputHash(targetPrompt) !== metadata.productionImageProjection.fieldHashes.prompt;
+    const prompt = String(targetPromptEdited ? targetPrompt : savedPrompt(source) ?? source.metadata?.content ?? targetPrompt ?? '');
+    // Preserve the historical fingerprint shape for unaffected images, without deriving new prose.
+    return { prompt, compiledPrompt: prompt,
         model: String(source.metadata?.model || metadata.model || (defaults.canvasImageModels as Record<string, string> | undefined)?.[nodeId] || ''),
         params: { ...(source.metadata?.comfyParams || {}), ...Object.fromEntries(['size', 'quality', 'count', 'width', 'height', 'resolution', 'aspectRatio'].filter(key => source.metadata?.[key] !== undefined).map(key => [key, source.metadata[key]])) },
         references, referenceNodes, sourceNodeId: source.id };
@@ -171,7 +175,7 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 const model = image.model || data.settings.imageModels?.[id.slice(id.indexOf(':') + 1)] || data.settings.imageModel;
                 if (!model) throw new Error('请选择图片模型');
                 command = { mode: 'image', projectId: project.id, nodeId, sourceNodeId: image.sourceNodeId, model,
-                    prompt: image.compiledPrompt || image.prompt,
+                    prompt: image.prompt,
                     ...(image.params.size !== undefined ? { size: String(image.params.size) } : {}),
                     ...(image.params.quality !== undefined ? { quality: String(image.params.quality) } : {}),
                     ...(image.params.count !== undefined ? { count: Number(image.params.count) } : {}),

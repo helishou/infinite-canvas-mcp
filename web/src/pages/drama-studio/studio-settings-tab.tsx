@@ -16,7 +16,7 @@ import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { applyDramaEpisodeGrouping, autoPlanDramaEpisodeGrouping, fetchBackendAssets, patchDramaPlanningMode, previewDramaEpisodeGrouping, fetchBackendDramaEpisodes, fetchEpisodeProduction, editEpisodeProduction, regenerateDramaAssetReference, type DramaEpisodeGroupingPreview } from "@/services/backend-api";
 import { fetchSkillDetail } from "@/services/api/skill-market";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
-import { TOPIC_OPTIONS } from "@basketikun/canvas-agent/drama/topic-options";
+import { StudioWorkDetails } from "./studio-work-details";
 import { ASSET_KIND_SKILL, ASSET_PROMPT_FALLBACK_TEMPLATE, ASSET_PROMPT_VARIABLES, ASSET_SCHEMES, defaultAssetPromptTemplate, defaultSchemeFor, renderAssetPromptWithTemplate, schemeAppliesTo, type AssetSchemeId, type AssetSpecKind } from "@basketikun/canvas-agent/drama/asset-spec";
 import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/production-contract";
 import { DRAMA_VIDEO_ASPECT_RATIOS } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -244,7 +244,8 @@ function TickSlider({ value, labels, tickValues, min, max, onValue, readout, bub
     );
 }
 
-export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged }: {
+export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged }: {
+    editWork?: boolean;
     dramaId: string | null;
     settings: StudioProductionSettings;
     onChange: (next: StudioProductionSettings) => void;
@@ -276,6 +277,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     const replaceConfig = useConfigStore((state) => state.replaceConfig);
     const navigate = useNavigate();
     const folders = useCanvasStore((state) => state.folders);
+    const workFolder = folders.find(folder => folder.id === dramaId);
     const patch = <K extends keyof StudioProductionSettings>(key: K, value: StudioProductionSettings[K]) =>
         onChange({ ...settings, [key]: value });
 
@@ -1433,13 +1435,14 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
 
                 </div>
                 <aside className="space-y-3 lg:sticky lg:top-4">
-                    <Section marker="work" icon={<BookOpen className="size-4" />} title="作品" desc="影策记为“开工时确定”，只读展示当前剧目的真实信息。">
+                    <Section marker="work" icon={<BookOpen className="size-4" />} title="作品" desc="作品资料与新分集的默认设置。">
                                         <dl className="grid grid-cols-[5rem_1fr] gap-x-3 gap-y-1.5 text-xs">
                                             <dt className="text-muted-foreground">画幅</dt><dd className="text-right" title="画幅真值取自「视频 · 画幅」：资产参考图与成片都按同一画幅出片">{settings.videoAspectRatio === "9:16" ? "9:16（竖版）" : "16:9（横版）"}</dd>
-                                            <dt className="text-muted-foreground">视觉风格</dt><dd className="truncate text-right">{artStyle || <span className="text-muted-foreground">剧目规划未设置</span>}</dd>
-                                            <dt className="text-muted-foreground">对白语言</dt><dd className="text-right">{dialogueLanguage || <span className="text-muted-foreground">剧目规划未设置</span>}
-                                                <span className="ml-1 text-[10px] text-muted-foreground/70">（可选：{TOPIC_OPTIONS.language.join(" / ")}）</span></dd>
+                                            <dt className="text-muted-foreground">视觉风格</dt><dd className="truncate text-right">{artStyle || <span className="text-muted-foreground">未设置</span>}</dd>
+                                            <dt className="text-muted-foreground">对白语言</dt><dd className="text-right">{dialogueLanguage || <span className="text-muted-foreground">未设置</span>}
+                                                </dd>
                                         </dl>
+                                        {workFolder && <StudioWorkDetails key={workFolder.id + String(Boolean(editWork))} folder={workFolder} editing={editWork} />}
                                     </Section>
 
                     <Section icon={<Eye className="size-4" />} title="审阅方式" aside="只在关键点打断你" desc="影策 reviewMode：只在关键点打断你。保存后启动流水线时真实下发到服务端闸门（sample=第1集成片后确认 / every=每集视频前审阅 / auto=不打断）。">

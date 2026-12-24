@@ -67,9 +67,9 @@ export const DEFAULT_REFERENCE_IMAGE_MODEL = "engine-local::2.1";
 export const DEFAULT_REFERENCE_IMAGE_SIZE = "1536x864";
 
 export const regenerateReferenceSchema = z.object({
-    /** 显式提示词：整体覆盖资产卡提示词（画风仍会按需拼接）。 */
+    /** 显式提示词：整体覆盖资产卡提示词（不自动套用剧目画风）。 */
     prompt: z.string().max(8000).optional(),
-    /** 画风：缺省取剧目 topic.artStyle（生成服务也会按项目再拼一次，内部去重）。 */
+    /** 画风：缺省取剧目 topic.artStyle，仅供模板撰写使用；显式提示词仅应用同一请求显式指定的样式。 */
     artStyle: z.string().max(500).optional(),
     size: z.string().regex(/^\d{2,5}x\d{2,5}$/).optional(),
     model: z.string().min(1).optional(),
@@ -245,8 +245,7 @@ export function locateDramaAssetForRegeneration(db: BackendDatabase, dramaId: st
 /** 组装真实出图提示词：显式 prompt 直接覆盖；否则按剧目模板（缺省回退内置方案模板）拼装资产卡设定。 */
 export function buildRegeneratePrompt(located: LocatedAsset, input: RegenerateReferenceInput,
     artStyle: string, language: string, templates?: AssetPromptTemplates): string {
-    const explicit = str(input.prompt);
-    if (explicit) return withArtStyle(explicit, artStyle, language);
+    if (input.prompt?.trim()) return withArtStyle(input.prompt, input.artStyle, language);
     const schemeInfo = ASSET_SCHEMES.find((s) => s.id === located.scheme);
     const rendered = renderAssetPromptWithTemplate(located.kind, located.name, located.appearance, located.scheme,
         templates ?? input.assetPromptTemplates, {
@@ -493,10 +492,10 @@ async function regenerateSharedCanvasAsset(deps: RegenerateReferenceDeps, dramaI
     const kind = kindOf(String(node.type || "")) || target.kind;
     if (!kind) throw new Error("SHARED_REGEN_NODE_TYPE: 共享资产节点类型不受支持");
     const metadata = obj(node.metadata);
-    const base = str(target.prompt) || pick(metadata[`${kind}Description`], metadata.prompt, metadata.title, node.title);
+    const explicit = target.prompt?.trim() ? target.prompt : undefined;
+    const base = explicit ?? pick(metadata[`${kind}Description`], metadata.prompt, metadata.title, node.title);
     if (!base) throw new Error("SHARED_REGEN_PROMPT_EMPTY: 共享资产没有可用提示词或设定描述");
-    const profile = resolveDramaArtStyleByDb(deps.db, dramaId);
-    const prompt = withArtStyle(base, str(input.artStyle) || profile.artStyle);
+    const prompt = withArtStyle(base, str(input.artStyle) || (explicit ? "" : resolveDramaArtStyleByDb(deps.db, dramaId).artStyle));
     const command: CanvasGenerationCommand = {
         mode: "image", projectId: canvasId, nodeId: target.nodeId,
         model: str(input.model) || DEFAULT_REFERENCE_IMAGE_MODEL,

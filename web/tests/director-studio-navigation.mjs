@@ -86,6 +86,13 @@ try {
         if (pathname === "/settings/data/prompt-sources") json.value = { sources: [], schedule: { intervalMinutes: 0 } };
         if (pathname === "/drama/projects/recent/episodes") json.episodes = [recent];
         if (pathname === "/drama/projects/older/episodes") json.episodes = [unbound, episode];
+        if (pathname === "/canvas/folders" && request.method() === "POST") {
+            const body = request.postDataJSON();
+            assert.equal(body.id, "older"); assert.equal(body.expectedPlanningUpdatedAt, folders[1].updatedAt);
+            assert.deepEqual(body.productionPlan.topic.themes, ["仙侠", "奇幻"]);
+            assert.equal(body.sharedAssetCanvasId, "shared");
+            Object.assign(folders[1], body); json.folder = folders[1];
+        }
         if (pathname === "/drama/older/planning/chapters") json.chapters = [{ id: "canonical-chapter", chapterIndex: 1, title: "雨巷", body: "按章保存的原文", revision: 2 }];
         if (pathname.endsWith("/stage")) Object.assign(json, { states: [], next: { stage: "topic", action: "补齐选题", skill: "", skillPath: "", gaps: [] } });
         if (pathname === "/drama/episodes/ep1") Object.assign(json, { episode: unbound, canvas: null });
@@ -122,21 +129,27 @@ try {
     }
     // Source-import landing and planning-topic recovery are rendered inside Studio.
     await page.goto(origin + "/production?dramaId=older&episodeId=ep2&workspace=series&seriesView=planning&seriesTab=source", { waitUntil: "domcontentloaded" });
-    const planning = page.getByRole("dialog", { name: "剧目规划" });
-    await planning.getByRole("tab", { name: "原剧本", selected: true }).waitFor();
-    const chapterBody = planning.getByRole("textbox", { name: "章节正文" });
-    await chapterBody.waitFor();
-    assert.equal(await chapterBody.inputValue(), "按章保存的原文");
-    assert.equal(await planning.getByRole("button", { name: "按原文批量建集" }).isEnabled(), true);
-    await planning.getByRole("tab", { name: "选题", exact: true }).click();
-    await planning.getByRole("tab", { name: "选题", selected: true }).waitFor();
-    await page.keyboard.press("Escape");
-    await planning.waitFor({ state: "hidden" });
     await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("episodeId") === "ep2"
-        && !url.searchParams.has("seriesView"));
+        && url.searchParams.get("workspace") === "story" && !url.searchParams.has("seriesView"));
+    assert.equal(await page.getByRole("dialog", { name: "剧目规划" }).count(), 0);
+    await page.goto(origin + "/production?dramaId=older&episodeId=ep2&workspace=series&seriesView=planning&seriesTab=topic", { waitUntil: "domcontentloaded" });
+    const work = page.locator("[data-studio-work-details]");
+    await work.getByRole("textbox", { name: "一句话故事" }).waitFor();
+    await work.getByText("原著章节", { exact: true }).click();
+    await work.getByRole("textbox", { name: "章节正文" }).waitFor();
+    assert.equal(await work.getByRole("textbox", { name: "章节正文" }).inputValue(), "按章保存的原文");
+    assert.equal(await page.getByRole("dialog").count(), 0);
+    await work.getByRole("textbox", { name: "一句话故事" }).fill("验收作品资料");
+    await work.getByRole("textbox", { name: "题材" }).fill("仙侠、奇幻");
+    await work.getByRole("button", { name: "保存作品资料" }).click();
+    await work.getByRole("button", { name: "编辑作品资料" }).waitFor();
+    assert.deepEqual(writes.splice(0), ["/canvas/folders"]);
+    await page.reload();
+    await work.getByRole("textbox", { name: "一句话故事" }).waitFor();
+    assert.equal(await work.getByRole("textbox", { name: "一句话故事" }).inputValue(), "验收作品资料");
     await page.goto(origin + "/director/canvas2?workspace=assets#resume", { waitUntil: "domcontentloaded" });
     await page.waitForURL(url => url.pathname === "/canvas/canvas2" && url.searchParams.get("workspace") === "assets" && url.hash === "#resume");
-    console.log("Retired aliases and planning dialog verified");
+    console.log("PASS retired links use native Studio; work settings survive reload, existing chapters accessible");
 
     await page.goto(origin + "/drama-studio?dramaId=recent&episodeId=recent-ep", { waitUntil: "domcontentloaded" });
     console.log("Opened Studio");

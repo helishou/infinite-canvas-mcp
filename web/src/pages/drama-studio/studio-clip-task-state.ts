@@ -29,6 +29,7 @@ export type ClipTaskEntry = {
     status: string;
     /** canvas clip id（任务的 segmentId）。 */
     segmentId: string;
+    nodeId?: string;
     parentTaskId?: string;
     waitReason?: string;
     updatedAt: string;
@@ -74,6 +75,7 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
             taskId: String(task.id),
             status,
             segmentId,
+            nodeId: String(task.nodeId || "").trim() || undefined,
             parentTaskId: task.parentTaskId ? String(task.parentTaskId) : undefined,
             waitReason: typeof task.params?.waitReason === "string" ? task.params.waitReason.trim() || undefined : undefined,
             updatedAt: taskTime(task),
@@ -135,6 +137,7 @@ export type CanvasQueueEntry = {
     taskId: string;
     status: "queued" | "running";
     segmentId?: string;
+    nodeId?: string;
     kind: "video" | "parent";
     createdAt?: string;
     waitReason?: string;
@@ -183,7 +186,7 @@ export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
         represented.add(child.taskId);
         const queued = child.status !== "running" || Boolean(child.waitReason);
         rows.push({
-            taskId: child.taskId, kind: "video", segmentId: child.segmentId, createdAt: child.createdAt,
+            taskId: child.taskId, kind: "video", segmentId: child.segmentId, nodeId: child.nodeId, createdAt: child.createdAt,
             status: queued ? "queued" : "running",
             waitKind: child.status === "awaiting_confirmation" ? "verification" : child.waitReason ? "channel" : queued ? "dispatch" : undefined,
             waitReason: child.status === "awaiting_confirmation" ? "等待执行器确认原请求结果"
