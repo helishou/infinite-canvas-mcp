@@ -5777,7 +5777,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     // 「有视频」= 该段有选定 clip 且归档不缺失。
     const hasVideoEverywhere = segments.length > 0 && segments.every((_, i) => {
         const clip = slots[i];
-        return Boolean(clip) && clip?.outputState !== "archive_missing";
+        return Boolean(clip) && clip?.outputState !== "archive_missing" && clip?.outputState !== "none";
     });
     const allCurrent = readiness.ready === segments.length;
     const composeReady = hasVideoEverywhere;
