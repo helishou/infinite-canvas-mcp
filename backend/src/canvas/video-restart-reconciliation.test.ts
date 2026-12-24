@@ -40,7 +40,7 @@ async function worker(role: string, variant: string, data: string, gate: string)
         const child = stores.tasks.get(String(parent.result?.currentChildTaskId))!;
         const project = stores.projects.get("p")!;
         const clip = ((project.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments[0]);
-        return { parentStatus: parent.status, phase: parent.result?.phase, childStatus: child.status,
+        return { cancelDisposition: child.result?.submissionReviewDisposition, parentStatus: parent.status, phase: parent.result?.phase, childStatus: child.status,
             parentError: parent.error, clipStatus: clip.status, clipOutput: clip.resultStorageKey,
             clipOwner: clip.runtimeTaskId, archived: !!stores.media.meta(String(clip.resultStorageKey || "")),
             receipt: stores.tasks.events(child.id).findLast(e => e.type === "engine_submitted")?.payload.engineTaskId,
@@ -90,7 +90,9 @@ async function worker(role: string, variant: string, data: string, gate: string)
                     await runner.reconcileTerminal(task);
                 } else if (task.kind === "canvas-video" && ["queued", "running"].includes(task.status)) dispatcher.resume(task);
             }
-            if (variant === "missing" || variant === "cancelled") {
+            if (variant === "cancelled") {
+                await until(() => snapshot().cancelDisposition === "released_cancelled" ? true : undefined);
+            } else if (variant === "missing") {
                 await pause(100);
             } else {
                 await until(() => {
@@ -128,6 +130,8 @@ if (process.env.TEST_H3_RESTART_ROLE) {
             const children = new Set<ChildProcess>();
             const calls: string[] = [];
             let base = "", firstProcess = true, requestId = "";
+            let cancelSeen!: () => void;
+            const cancelReceived = new Promise<void>(resolve => { cancelSeen = resolve; });
             let postSeen!: () => void;
             const received = new Promise<void>(resolve => { postSeen = resolve; });
             const gateway = createServer((req, res) => {
@@ -149,6 +153,13 @@ if (process.env.TEST_H3_RESTART_ROLE) {
                     return json({ object: "canvas.video_submission.v1", request_id: requestId, model: "custom/video.json",
                         workflow_revision: revision, outcome: firstProcess ? "pending" : variant === "negative" ? "not_submitted" : "accepted",
                         ...(!firstProcess && variant !== "negative" ? { task_id: "original-video" } : {}) });
+                }
+                if (req.method === "POST" && url === "/v1/tasks/original-video/cancel") {
+                    cancelSeen();
+                    return; // gateway received the original stop; its ACK is lost in the restart
+                }
+                if (req.method === "GET" && url === "/v1/tasks/original-video") {
+                    return json({ id: "original-video", status: "cancelled" });
                 }
                 if (url === "/v1/videos/original-video") {
                     if (firstProcess && variant === "legacy") return json({ id: "different-task", status: "completed" });
@@ -186,6 +197,7 @@ if (process.env.TEST_H3_RESTART_ROLE) {
                 const initial = await childOutput(first);
                 assert.equal(initial.parentStatus, variant === "cancelled" ? "cancelled" : "failed");
             }
+            if (variant === "cancelled") await cancelReceived;
             const reaped = once(first, "exit");
             first.kill("SIGKILL");
             const [exitCode, signal] = await reaped;
@@ -196,10 +208,12 @@ if (process.env.TEST_H3_RESTART_ROLE) {
             const beforeRestart = calls.length;
             const final = await childOutput(launch("restart"));
             assert.equal(final.originals, 1);
-            assert.equal(calls.filter(call => call.startsWith("POST ")).length, 1);
+            assert.deepEqual(calls.filter(call => call.startsWith("POST ")), [
+                "POST /v1/videos/pinned", ...(variant === "cancelled" ? ["POST /v1/tasks/original-video/cancel"] : []),
+            ]);
             const recoveryCalls = calls.slice(beforeRestart);
             if (variant === "cancelled" || variant === "missing") {
-                assert.deepEqual(recoveryCalls, []);
+                assert.deepEqual(recoveryCalls, variant === "cancelled" ? ["GET /v1/tasks/original-video"] : []);
                 assert.equal(final.clipStatus, variant === "cancelled" ? "cancelled" : "error");
                 assert.equal(final.parentStatus, variant === "cancelled" ? "cancelled" : "failed");
                 if (variant === "cancelled") assert.equal(final.clipOwner, "");

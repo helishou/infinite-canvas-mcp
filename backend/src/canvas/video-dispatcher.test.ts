@@ -17,7 +17,8 @@ function fixture(t: TestContext, pending = false) {
     stores.settings.set("ai.config", { channels: [{ id: "local", kind: "comfyui", models: [{ name: "movie", workflowRouting: { text: "movie.json", single: "movie.json", multi: "movie.json" } }] }] });
     let calls = 0;
     let lastValues: Record<string, unknown> = {};
-    let available = !pending, remoteCancels = 0;
+    let available = !pending;
+    const remoteCancels: string[] = [];
     // ComfyUI channels now run on the independent engine. Keep scheduling,
     // task receipts, archive import and canvas writes real; fake only its I/O.
     t.mock.method(CanvasEngineClient.prototype, "modelInfo", async (id: string) => ({
@@ -39,7 +40,10 @@ function fixture(t: TestContext, pending = false) {
         assert.equal(url, "video.mp4");
         return new Response(Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex"), { headers: { "content-type": "video/mp4" } });
     });
-    t.mock.method(CanvasEngineClient.prototype, "cancel", async () => { remoteCancels++; });
+    t.mock.method(CanvasEngineClient.prototype, "cancellationReceipt", async (id: string, send = false) => {
+        remoteCancels.push(`${send ? "POST" : "GET"} ${id}`);
+        return { state: "gateway_cancelled", message: "isolated gateway acknowledged", gatewayStatus: "cancelled", gatewayRecorded: false };
+    });
     // start() 会读 getConfig 取字段名，用于把实际提交参数记进生成日志；
     // 与 get 返回同一份配置，避免两处对工作流元数据的认知不一致。
     const workflowConfig = { title: "movie", backend: "", operation: "", description: "", fields: [] };
@@ -99,7 +103,7 @@ test("ordinary video cancelled before POST releases the slot and may be retried"
     assert.equal(dispatcher.cancel("outer").status, "cancelled");
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls(), 0);
-    assert.equal(remoteCancels(), 0);
+    assert.deepEqual(remoteCancels(), []);
     assert.equal(db.listGenerationLogs({ runtimeTaskId: "outer" })[0]?.status, "cancelled");
     assert.equal(node("video").metadata.status, "cancelled");
     assert.equal(node("video").metadata.runtimeTaskId, undefined);
@@ -112,7 +116,7 @@ test("ordinary video cancelled before POST releases the slot and may be retried"
     assert.equal(db.getTask(retried.id)?.status, "succeeded");
 });
 
-test("ordinary paid video cancellation clears visible tasks without remote cancel or duplicate generation", async t => {
+test("explicit paid video stop forwards only the original receipt, releases the canvas and never recovers or resubmits it", async t => {
     const { db, dispatcher, input, node, calls, remoteCancels, releaseResult } = fixture(t, true);
     dispatcher.start(input);
     await new Promise(resolve => setImmediate(resolve));
@@ -122,23 +126,24 @@ test("ordinary paid video cancellation clears visible tasks without remote cance
     assert.equal(db.listGenerationLogs({ runtimeTaskId: "outer" })[0]?.status, "cancelled");
     const cancelled = db.getTask("outer")!;
     assert.equal(cancelled.status, "cancelled");
-    assert.equal(cancelled.result?.engineSubmissionPending, true);
+    assert.notEqual(cancelled.result?.engineSubmissionPending, true);
+    assert.equal(cancelled.result?.submissionReviewDisposition, "released_cancelled");
     assert.equal(node("video").metadata.status, "cancelled");
     assert.equal(node("video").metadata.runtimeTaskId, undefined);
     assert.equal(node("source").metadata.runtimeTaskId, undefined);
-    assert.equal(node("video").metadata.recoverableVideoTaskId, cancelled.id);
-    assert.throws(() => dispatcher.retry(cancelled), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
-    assert.throws(() => dispatcher.start({ ...input, clientTaskId: "new-paid-attempt" }), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
-    assert.equal(remoteCancels(), 0);
-    releaseResult();
-    dispatcher.resume(cancelled); // startup may not adopt the visible cancellation
-    assert.equal(db.getTask("outer")?.status, "cancelled");
-    await dispatcher.reclaim(cancelled.id);
-    await settle(db);
-    assert.equal(calls(), 1);
-    assert.equal(db.getTask("outer")?.status, "succeeded");
-    assert.equal(node("video").metadata.status, "success");
     assert.equal(node("video").metadata.recoverableVideoTaskId, undefined);
+    releaseResult();
+    dispatcher.resume(cancelled);
+    await dispatcher.reclaim(cancelled.id);
+    await dispatcher.restoreParked(cancelled, true);
+    assert.deepEqual(remoteCancels(), ["POST video-1"]);
+    assert.equal(calls(), 1, "no automatic second generation");
+    assert.equal(db.getTask("outer")?.status, "cancelled");
+    assert.equal(node("video").metadata.status, "cancelled");
+    const retry = dispatcher.retry(cancelled); // explicit new user request, after local stop
+    await settle(db, retry.id);
+    assert.equal(calls(), 2);
+    assert.equal(db.getTask(retry.id)?.status, "succeeded");
 });
 
 test("视频恢复只认原绑定；已成功子任务直接采用，不二次运行工作流", async (t) => {
