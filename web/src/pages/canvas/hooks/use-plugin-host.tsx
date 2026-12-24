@@ -288,9 +288,9 @@ export function usePluginHost(params: PluginHostParams) {
             },
             getCanvasH3Task: async (taskId) => {
                 const response = await fetch(`${getBackendUrl()}${canvasTaskPath(taskId)}?token=${encodeURIComponent(getBackendTokenShared())}`);
-                const data = await response.json() as { task?: import("@/types/canvas-plugin").LocalH3Task; error?: string };
+                const data = await response.json() as { task?: import("@/types/canvas-plugin").LocalH3Task; preview?: import("@/types/canvas-plugin").LocalH3Preview | null; error?: string };
                 if (!response.ok || !data.task) throw new Error(data.error || `读取 H3 运行失败（HTTP ${response.status}）`);
-                return data.task;
+                return { ...data.task, preview: data.preview ?? null };
             },
             ...canvasH3TaskControl(projectId),
             restoreH3Output: async (input) => {
@@ -336,6 +336,10 @@ export function usePluginHost(params: PluginHostParams) {
                         presetFieldIds = resolvePresetFieldIds(engineFields, detail.standardParams);
                     }
                 } catch { /* 引擎不可达时按原逻辑降级 */ }
+                // A configured engine alias is the actual submission model.
+                // Do not hold its native fields under an old local workflow key.
+                if (engineFields.length && declaration?.engineModel?.trim()) return { model, kind: "workflow", workflow: declaration.engineModel.trim(), supported: true, fields: engineFields,
+                    defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
                 if (resolved) {
                     const detail = await fetchWorkflowDetail(resolved);
                     return { model, kind: "workflow", workflow: resolved, supported: true, fields: engineFields.length ? engineFields : (detail.config?.fields || []), defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(engineFields.length && presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
@@ -347,7 +351,7 @@ export function usePluginHost(params: PluginHostParams) {
                 }
                 // 引擎模型即使 ai.config 没绑本地工作流，也要暴露引擎里的真实字段；
                 // 只有引擎确实没返回字段时才退回写死的常用参数。
-                if (engineFields.length) return { model, kind: "workflow", workflow: modelName, supported: true, fields: engineFields, defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
+                if (engineFields.length) return { model, kind: "workflow", workflow: declaration?.engineModel?.trim() || modelName, supported: true, fields: engineFields, defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
                 if (channel?.kind !== "comfyui" && declaration?.capability === "video") return {
                     model, kind: "direct", supported: true, fields: [
                         { id: "seconds", name: "时长（秒）", type: "number", default: 6, min: 1, max: 20, step: 1 },

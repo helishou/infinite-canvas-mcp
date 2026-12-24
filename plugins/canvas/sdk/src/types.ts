@@ -191,7 +191,7 @@ export type GenerateTextResult = {
 export type LocalH3ActualSubmission = { promptId: string; seed?: number; frames?: number; width?: number; height?: number; loras?: Array<{ name: string; strength: number }>; attention?: string; sigma?: string; mediaInputs?: { images: string[]; videos: string[]; audios: string[] } };
 export type LocalH3Result = { url: string; storageKey?: string; mimeType: string; taskId?: string; width?: number; height?: number; durationMs?: number; actualSubmission?: LocalH3ActualSubmission; segments?: Array<{ media?: Array<{ url: string; storageKey?: string; mimeType: string }> }> };
 export type LocalH3Options = { signal?: AbortSignal; onTaskId?: (taskId: string) => void };
-export type LocalH3Preview = { promptId: string; dataUrl: string; step?: number; total?: number; mime?: string };
+export type LocalH3Preview = { dataUrl: string; mime?: string; promptId?: string; step?: number; total?: number; sourceTaskId?: string; parentTaskId?: string; projectId?: string; canvasNodeId?: string; segmentId?: string };
 export type LocalH3Task = { id: string; status: "queued" | "running" | "awaiting_confirmation" | "succeeded" | "failed" | "cancelled"; progress: number; preview?: LocalH3Preview | null; result?: (LocalH3Result & { currentChildTaskId?: string; currentChildKind?: string; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string }> } }) | null; error?: string | null };
 export type LocalVideoConcatResult = { url: string; storageKey?: string; mimeType: string; taskId?: string };
 

@@ -1113,7 +1113,8 @@ export async function fetchChannelModelDetail(selectedModel: string): Promise<{ 
     const { config } = useConfigStore.getState();
     const channel = resolveModelChannel(config, selectedModel);
     if (!channel?.baseUrl) return { fields: [], standardParams: null };
-    const model = modelOptionName(selectedModel).trim();
+    const declaredModel = modelOptionName(selectedModel).trim();
+    const model = channel.models.find(item => item.name === declaredModel)?.engineModel?.trim() || declaredModel;
     const loopback = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(channel.baseUrl);
     if (loopback) {
         const { request } = await import("@/services/backend-api");
@@ -1124,8 +1125,12 @@ export async function fetchChannelModelDetail(selectedModel: string): Promise<{ 
         });
         return { fields: response.fields || [], standardParams: response.standardParams ?? null, ...(Number.isSafeInteger(response.maxAudios) && Number(response.maxAudios) >= 0 ? { maxAudios: Number(response.maxAudios) } : {}) };
     }
-    const detail = await fetchChannelModels(channel); // 远端先确认可达，再取详情
-    if (!detail.includes(model)) return { fields: [], standardParams: null };
+    // A configured alias can name a native preset not exposed as a separate
+    // catalogue row. Its exact detail endpoint is the authority.
+    if (declaredModel === model) {
+        const detail = await fetchChannelModels(channel);
+        if (!detail.includes(model)) return { fields: [], standardParams: null };
+    }
     const response = await fetch(`${channel.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "")}/v1/models/${encodeURIComponent(model)}`, {
         headers: channel.apiKey ? { authorization: `Bearer ${channel.apiKey}` } : {},
     });

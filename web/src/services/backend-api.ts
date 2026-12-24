@@ -177,6 +177,11 @@ export type BackendTaskLivePreview = {
     source?: "step" | "node";
     promptId?: string;
     updatedAt?: number;
+    sourceTaskId?: string;
+    parentTaskId?: string;
+    projectId?: string;
+    canvasNodeId?: string;
+    segmentId?: string;
 };
 
 /** 所有画布生成来源共用的任务提交客户端。 */

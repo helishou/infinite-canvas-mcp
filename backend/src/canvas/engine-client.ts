@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import type { WorkflowConfig, WorkflowField } from "../db.js";
 import type { MediaStore, SettingStore } from "../stores/types.js";
+import type { TelaPreviewMode } from "./tela-video-input.js";
 
 /** 引擎 error 可能是 {code,message} 对象；直接进 task.error 会变成 [object Object]。
  *  与 h3-runner 的 describeFailure 同一口径：取 message 字段，否则 JSON 序列化。 */
@@ -70,6 +71,12 @@ export type EngineTaskLivePreview = {
     source?: "step" | "node";
     promptId?: string;
     updatedAt?: number;
+    /** Canvas-side ownership: never confuse an engine task with another Clip. */
+    sourceTaskId?: string;
+    parentTaskId?: string;
+    projectId?: string;
+    canvasNodeId?: string;
+    segmentId?: string;
 };
 
 export type EngineImageRequest = {
@@ -95,7 +102,7 @@ export type EngineVideoRequest = {
     audios?: string[];
     firstFrame?: string;
     lastFrame?: string;
-    nativeVideo?: { frames?: number; fps?: number; seed?: number; steps?: number; audio?: string; negative_prompt?: string };
+    nativeVideo?: { frames?: number; fps?: number; seed?: number; steps?: number; audio?: string; negative_prompt?: string; preview?: TelaPreviewMode };
     /** 时长（秒）；由引擎按工作流的 durationTarget 换算注入。 */
     seconds?: string | number;
     size?: string;
@@ -413,7 +420,53 @@ export class CanvasEngineClient {
      * 仅供画布节点生成态显示，绝不参与产物回写或归档。
      */
     async taskDetail(taskId: string): Promise<{ status?: string; preview?: EngineTaskLivePreview | null }> {
-        return await this.request<{ status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`);
+        return await this.request<{ status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
+    }
+
+    /** Tela has a separate binary preview endpoint. The advertised URL is only
+     * an availability signal; never fetch it (or forward credentials to it). */
+    async telaLivePreview(taskId: string): Promise<EngineTaskLivePreview | null> {
+        if (!engineJobId(taskId)) return null;
+        const path = `/v1/videos/${encodeURIComponent(taskId)}`;
+        const status = await this.request<{ id?: string; status?: string; preview?: { source?: string; mime?: string; url?: string }; preview_url?: string }>(path, { cache: "no-store", redirect: "error" });
+        if (status?.id !== taskId || !["queued", "running", "in_progress"].includes(String(status.status))
+            || status.preview?.source !== "tela" || status.preview?.mime !== "image/png") return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        timer.unref?.();
+        try {
+            const response = await fetch(new URL(`${this.baseUrl}${path}/preview`), {
+                cache: "no-store", redirect: "error", signal: controller.signal,
+                headers: { accept: "image/png", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) },
+            });
+            const limit = 8 * 1024 * 1024;
+            const length = Number(response.headers.get("content-length") || 0);
+            if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim() !== "image/png" || length > limit || !response.body) {
+                await response.body?.cancel();
+                return null;
+            }
+            const reader = response.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let bytes = 0;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                bytes += value.byteLength;
+                if (bytes > limit) { await reader.cancel(); return null; }
+                chunks.push(value);
+            }
+            const png = Buffer.concat(chunks, bytes);
+            if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return null;
+            const readInteger = (name: string) => {
+                const text = response.headers.get(name);
+                return text && /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : undefined;
+            };
+            // Same normalized shape as Comfy/KJ. Preview is transient, not media.
+            return { dataUrl: `data:image/png;base64,${png.toString("base64")}`, mime: "image/png", source: "step",
+                step: readInteger("x-tela-preview-step"), total: readInteger("x-tela-preview-steps"), updatedAt: Date.now() };
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** 服务端到服务端转发（画布 `/api/engine/*` 代理用），令牌只在这条链路里出现。 */

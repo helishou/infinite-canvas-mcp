@@ -25,7 +25,7 @@ export type GenerateTextResult = { text: string; taskId?: string };
 export type LocalH3ActualSubmission = { promptId: string; seed?: number; seedMode?: "random" | "fixed"; frames?: number; width?: number; height?: number; steps?: number; sampler?: string; scheduler?: string; loras?: Array<{ name: string; strength: number }>; attention?: string; sigma?: string; mediaInputs?: { images: string[]; videos: string[]; audios: string[] } };
 export type LocalH3Result = { url: string; mimeType: string; taskId?: string; width?: number; height?: number; durationMs?: number; actualSubmission?: LocalH3ActualSubmission; segments?: Array<{ media?: Array<{ url: string; mimeType: string }> }> };
 export type LocalH3Options = { signal?: AbortSignal; onTaskId?: (taskId: string) => void };
-export type LocalH3Preview = { dataUrl: string; mime?: string; promptId?: string; step?: number; total?: number };
+export type LocalH3Preview = { dataUrl: string; mime?: string; promptId?: string; step?: number; total?: number; sourceTaskId?: string; parentTaskId?: string; projectId?: string; canvasNodeId?: string; segmentId?: string };
 export type LocalH3Task = { id: string; status: "queued" | "running" | "awaiting_confirmation" | "succeeded" | "failed" | "cancelled"; progress: number; result?: (LocalH3Result & { currentChildTaskId?: string; currentChildKind?: string; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string }> } }) | null; preview?: LocalH3Preview | null; error?: string | null };
 export type LocalVideoConcatResult = { url: string; storageKey?: string; mimeType: string; taskId?: string };
 export type PluginModelCapability = "image" | "video" | "text" | "audio";

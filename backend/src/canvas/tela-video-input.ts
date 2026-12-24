@@ -32,6 +32,23 @@ export function projectTelaPictures<T extends Picture>(refs: readonly T[], promp
     return { images, firstFrame, lastFrame, prompt: mapped, pictureMap };
 }
 
+export type TelaPreviewMode = boolean | "off" | "on" | "auto" | "linear" | "vae" | `${"on" | "auto" | "vae"}:fps=${number}`;
+
+/** Only an explicit native model field opts in; H3/Comfy's own default
+ * realtimePreviewEnabled is deliberately not used for Tela. */
+function telaPreviewMode(value: unknown): TelaPreviewMode | undefined {
+    if (value === undefined || value === "") return undefined;
+    if (typeof value === "boolean") return value;
+    if (typeof value === "string") {
+        const mode = value.trim().toLowerCase();
+        if (mode === "true" || mode === "false") return mode === "true";
+        if (/^(off|on|auto|linear|vae)$/.test(mode)) return mode as TelaPreviewMode;
+        const rate = /^(on|auto|vae):fps=(\d+)$/.exec(mode);
+        if (rate && Number(rate[2]) > 0 && Number.isSafeInteger(Number(rate[2]))) return mode as TelaPreviewMode;
+    }
+    throw new Error("Tela 生成中预览模式无效");
+}
+
 export function telaRequestSettings(values: Record<string, unknown>, outputSize?: string, sourceSeconds?: string) {
     const size = outputSize ?? "1280x704";
     if (!/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(size) || size.split("x").some(axis => Number(axis) % 32 !== 0)) {
@@ -53,5 +70,6 @@ export function telaRequestSettings(values: Record<string, unknown>, outputSize?
     return { size, seconds: seconds ?? (frames === undefined ? 6 : undefined), options: {
         frames, fps, audio, seed: number(values.seed, "种子", -1, 0xffffffff), steps: number(values.steps, "步数", 1, 100),
         negative_prompt: typeof values.negative_prompt === "string" ? values.negative_prompt : undefined,
+        preview: telaPreviewMode(values.preview),
     } };
 }

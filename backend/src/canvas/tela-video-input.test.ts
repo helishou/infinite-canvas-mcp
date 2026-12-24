@@ -34,3 +34,14 @@ test("Tela source timing wins and unsupported dimensions fail before submission"
     assert.throws(() => telaRequestSettings({}, "1920x1080"), /32 的倍数/);
     assert.throws(() => telaRequestSettings({ fps: 25 }), /24 fps/);
 });
+
+test("Tela preview is explicit opt-in with native mode, never inherits the Comfy default", () => {
+    assert.equal(telaRequestSettings({ realtimePreviewEnabled: true }).options.preview, undefined);
+    assert.equal(telaRequestSettings({}).options.preview, undefined);
+    for (const mode of [true, false, "off", "on", "auto", "linear", "vae", "on:fps=4", "auto:fps=8", "vae:fps=12"] as const) {
+        assert.equal(telaRequestSettings({ preview: mode }).options.preview, mode);
+    }
+    for (const invalid of ["banana", 1, "linear:fps=2", "vae:fps=0", "on:fps=-1"]) {
+        assert.throws(() => telaRequestSettings({ preview: invalid }), /预览模式无效/);
+    }
+});

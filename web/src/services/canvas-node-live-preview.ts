@@ -45,7 +45,7 @@ function ensurePoller(taskId: string) {
                 emit(taskId, null);
                 return stop();
             }
-            if (result.preview?.dataUrl) emit(taskId, result.preview);
+            if (task?.id === taskId) emit(taskId, result.preview?.dataUrl && (!result.preview.sourceTaskId || result.preview.sourceTaskId === taskId) ? result.preview : null);
         } catch { /* 短暂查询失败只跳过本轮，不影响生成 */ }
         if (!stopped) timer = setTimeout(() => void tick(), POLL_INTERVAL_MS);
     };
@@ -54,19 +54,19 @@ function ensurePoller(taskId: string) {
 }
 
 export function useCanvasNodeLivePreview(taskId: string | undefined, active: boolean): CanvasNodeLivePreview | null {
-    const [frame, setFrame] = useState<CanvasNodeLivePreview | null>(null);
+    const [current, setCurrent] = useState<{ taskId: string; frame: CanvasNodeLivePreview | null } | null>(null);
     useEffect(() => {
         if (!active || !taskId) {
-            setFrame(null);
+            setCurrent(null);
             return;
         }
-        setFrame(cache.get(taskId) || null);
+        setCurrent({ taskId, frame: cache.get(taskId) || null });
         let subscribers = listeners.get(taskId);
         if (!subscribers) {
             subscribers = new Set();
             listeners.set(taskId, subscribers);
         }
-        const listener = (next: CanvasNodeLivePreview | null) => setFrame(next);
+        const listener = (next: CanvasNodeLivePreview | null) => setCurrent({ taskId, frame: next });
         subscribers.add(listener);
         ensurePoller(taskId);
         return () => {
@@ -78,5 +78,5 @@ export function useCanvasNodeLivePreview(taskId: string | undefined, active: boo
             }
         };
     }, [taskId, active]);
-    return active ? frame : null;
+    return active && current && current.taskId === taskId ? current.frame : null;
 }

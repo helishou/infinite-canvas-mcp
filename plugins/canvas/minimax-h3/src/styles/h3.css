@@ -45,6 +45,7 @@
 .minimax-player-load-error button:hover { border-color:#94a3b8; background:#303844; }
 /* 图片预览左下角分辨率角标（视频输出分辨率已移到 Clip 卡片 "Clip N" 上方）。
    播放器里的角标同样受画布缩放，字号不能停在 12px。 */
+.minimax-player-live-label { position:absolute; left:8px; top:8px; z-index:6; border-radius:5px; background:rgba(15,23,42,.86); color:#e2e8f0; font-size:12px; padding:3px 10px; pointer-events:none; font-variant-numeric:tabular-nums; }
 .minimax-player-resolution { position:absolute; left:8px; bottom:8px; z-index:6; padding:3px 10px; border-radius:5px; background:rgba(15,23,42,.86); color:#e2e8f0; font-size:12px; line-height:1.35; letter-spacing:.02em; pointer-events:none; font-variant-numeric:tabular-nums; box-shadow:0 1px 6px rgba(0,0,0,.4); }
 .minimax-edit-timeline { position:relative; min-width:0; min-height:140px; display:grid; grid-template-columns:36px minmax(0,1fr) 54px; grid-template-rows:36px minmax(0,1fr) 96px 26px; border:1px solid #111827; border-radius:6px; background:#17191c; overflow:hidden; }
 

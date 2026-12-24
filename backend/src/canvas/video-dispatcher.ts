@@ -879,7 +879,7 @@ export class CanvasVideoDispatcher {
             }
             if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
             const wireSize = isH3 ? parseVideoPixelSize(native?.size ?? output.size) : null;
-            this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl,
+            this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl, driver: tela ? "tela" : "comfyui",
                 channelId: target!.channelId, canvasModel: plan.input.model, model: workflowName,
                 ...(wireSize ? { effectiveSize: { ...wireSize, size: `${wireSize.width}x${wireSize.height}` } } : {}),
                 ...(expected ? { workflowRevision: expected } : {}) });
@@ -931,7 +931,7 @@ export class CanvasVideoDispatcher {
                 }
             }
             this.recordEngineAcceptance(taskId, target!, plan.input.model, created, expected,
-                { requestId, ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
+                { requestId, driver: tela ? "tela" : "comfyui", ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
             this.assertActive(taskId);
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.

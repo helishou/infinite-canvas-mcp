@@ -96,6 +96,7 @@ jobs:
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs --surface=standalone
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-tela-live-preview.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-draft-mode-check.mjs
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test

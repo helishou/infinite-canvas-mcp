@@ -126,26 +126,31 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
     const selectedImage = selectedRefs.find((item) => item.type === "image");
     const currentRuntime = clipRuntimeState(selected);
     const currentTaskId = currentRuntime.taskId;
-    const [livePreview, setLivePreview] = useState<{ parentTaskId: string; sourceTaskId: string; url: string; mime: string; step?: number; total?: number } | null>(null);
+    const currentChildId = currentRuntime.childTaskId;
+    const [livePreview, setLivePreview] = useState<{ parentTaskId: string; sourceTaskId: string; segmentId: string; url: string; mime: string; step?: number; total?: number } | null>(null);
     useEffect(() => {
         const taskId = currentTaskId;
         setLivePreview(null);
         if (currentRuntime.status !== "loading" || !taskId) return;
         const onPreview = (event: Event) => {
-            const detail = (event as CustomEvent<{ parentTaskId?: string; sourceTaskId?: string; url?: string; mime?: string; step?: number; total?: number }>).detail;
-            if (!detail?.url || detail.parentTaskId !== taskId || !detail.sourceTaskId) return;
-            const sourceTaskId = detail.sourceTaskId;
+            const detail = (event as CustomEvent<{ parentTaskId?: string; sourceTaskId?: string; projectId?: string; nodeId?: string; segmentId?: string; url?: string; mime?: string; step?: number; total?: number }>).detail;
+            if (!detail || detail.parentTaskId !== taskId || detail.sourceTaskId !== currentChildId
+                || detail.projectId !== ctx.projectId || detail.nodeId !== ctx.node.id || detail.segmentId !== selected?.id) return;
+            if (!detail.url) { setLivePreview(null); return; }
+            const sourceTaskId = detail.sourceTaskId!;
+            const segmentId = detail.segmentId!;
             const url = detail.url;
-            setLivePreview((current) => current?.parentTaskId === taskId && current.sourceTaskId === sourceTaskId && current.url === url && current.step === detail.step && current.total === detail.total
+            setLivePreview((current) => current?.parentTaskId === taskId && current.sourceTaskId === sourceTaskId && current.segmentId === segmentId && current.url === url && current.step === detail.step && current.total === detail.total
                 ? current
-                : { parentTaskId: taskId, sourceTaskId, url, mime: detail.mime || (url.startsWith("data:video/") ? "video/mp4" : "image/jpeg"), step: detail.step, total: detail.total });
+                : { parentTaskId: taskId, sourceTaskId, segmentId, url, mime: detail.mime || (url.startsWith("data:video/") ? "video/mp4" : "image/jpeg"), step: detail.step, total: detail.total });
         };
         window.addEventListener("minimax-h3-preview", onPreview);
         return () => window.removeEventListener("minimax-h3-preview", onPreview);
-    }, [currentTaskId, currentRuntime.status]);
+    }, [ctx.projectId, ctx.node.id, selected?.id, currentTaskId, currentChildId, currentRuntime.status]);
     const selectedOwnPreview = resultUrl(selected?.result) || selectedVideo?.url || selectedImage?.url || "";
     // 预览事件按父任务 ID 过滤；收到后必须独占主预览，不能再让原 Clip 视频留在同一层。
-    const showLivePreview = Boolean(livePreview && livePreview.parentTaskId === currentTaskId && currentRuntime.status === "loading");
+    const showLivePreview = Boolean(livePreview && livePreview.parentTaskId === currentTaskId && livePreview.sourceTaskId === currentChildId
+        && livePreview.segmentId === selected?.id && currentRuntime.status === "loading");
     const preview = showLivePreview ? livePreview!.url : (selectedOwnPreview || (selectedIndex === 0 ? String(metadata.content || upstream.find((item) => item.type === "video")?.url || "") : ""));
     const selectedResultRef = (selected?.results || []).find((item) => resultUrl(item.url) === preview || item.url === preview);
     const previewKind: H3Ref["type"] = showLivePreview ? (livePreview!.mime.startsWith("image/") ? "image" : "video") : (selectedResultRef?.type || (resultUrl(selected?.result) ? "video" : selectedVideo ? "video" : selectedImage ? "image" : "video"));
@@ -827,7 +832,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         <SmartStoryboardModal key="storyboard-modal" ctx={ctx} metadata={metadata} upstream={upstream} open={smartStoryboardOpen} uploads={smartStoryboardUploads} setUploads={setSmartStoryboardUploads} onClose={() => setSmartStoryboardOpen(false)} />
         {editingRef && currentEditingRef ? <H3ReferenceModal key={`reference-modal:${editingRef.segmentId}:${currentEditingRef.bindingId || currentEditingRef.assetId || currentEditingRef.url}`} ctx={ctx} refItem={currentEditingRef} previewMedia={editingRefSegment ? displayReference(editingRefSegment, currentEditingRef) : currentEditingRef} characters={referencedCharacters} group={editingModalGroup} onApply={applyReferenceEdit} onReplaceFromCanvas={requestCanvasRefReplace} onRemoveRef={removeEditingReference} onRemoveStoryboardImage={removeEditingReference} onDeleteGroup={editingRefGroup ? deleteReferenceGroup : undefined} onClose={() => setEditingRef(null)} /> : null}
         <div key="workbench-body" ref={bodyRef} className="minimax-wb-body">
-            <div key="player-stage" className="minimax-player-stage"><H3PreviewPlayer key={`${showLivePreview ? "live" : "result"}-${previewKind}`} ctx={ctx} url={previewStorageKey ? ctx.mediaUrl(previewStorageKey) : preview} kind={previewKind} aspectRatio={String(selected?.aspectRatio || metadata.aspectRatio || "16:9 (Widescreen)")} storageKey={previewStorageKey} name={previewName} livePreview={showLivePreview} playhead={playhead} timelineOffset={resultUrl(selected?.result) ? Number(selected?.start || 0) : 0} clipDuration={resultUrl(selected?.result) ? Number(selected?.duration || 0) : undefined} playToken={playToken} playRequest={playRequest} nextUrl={nextUrl} preloadNext={preloadNext} onEnded={advancePlayback} onPlayheadTick={livePlayheadTick} /></div>
+            <div key="player-stage" className="minimax-player-stage" data-h3-live-preview={showLivePreview ? livePreview!.sourceTaskId : undefined}><H3PreviewPlayer key={`${showLivePreview ? "live" : "result"}-${previewKind}`} ctx={ctx} url={previewStorageKey ? ctx.mediaUrl(previewStorageKey) : preview} kind={previewKind} aspectRatio={String(selected?.aspectRatio || metadata.aspectRatio || "16:9 (Widescreen)")} storageKey={previewStorageKey} name={previewName} livePreview={showLivePreview} playhead={playhead} timelineOffset={resultUrl(selected?.result) ? Number(selected?.start || 0) : 0} clipDuration={resultUrl(selected?.result) ? Number(selected?.duration || 0) : undefined} playToken={playToken} playRequest={playRequest} nextUrl={nextUrl} preloadNext={preloadNext} onEnded={advancePlayback} onPlayheadTick={livePlayheadTick} />{showLivePreview ? <span className="minimax-player-live-label">实时预览{Number.isFinite(livePreview!.step) && Number.isFinite(livePreview!.total) ? ` ${livePreview!.step}/${livePreview!.total}` : ""}</span> : null}</div>
             <div key="prompt-side" className="minimax-prompt-side"><H3ClipSettingsPanel ctx={ctx} metadata={metadata} selected={selected} submitting={submittingSegments.has(String(selected?.id || ""))} patchSelected={patchSelected} patchAllSettings={patchAllSettings} /></div>
         <H3Timeline key="timeline" ctx={ctx} segments={displaySegments} displayReference={displayReference} selected={selected} total={total} onRemoveRef={removeTimelineRef} onEditRef={(segmentId, ref, shotId) => {
             const projection = displaySegments.find(item => item.id === segmentId)?.productionClipProjection as Record<string, unknown> | undefined;

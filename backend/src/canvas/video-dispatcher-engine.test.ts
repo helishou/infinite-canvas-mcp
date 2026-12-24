@@ -433,6 +433,26 @@ test("Tela H3 submits references and anchor natively, observes one job and archi
     }
 });
 
+test("Tela native preview mode from the saved model-specific field reaches the exact POST", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [{ id: "preview", name: "生成中预览", type: "dropdown", input: "preview", default: "off", options: ["off", "on", "auto", "linear", "vae"] }], workflow_revision: null });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model = "ch1::Saved Alias";
+        for (const mode of [undefined, "off", "auto", "vae:fps=4", false, true]) {
+            await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, id: string) => Promise<unknown> })
+                .dispatchVideoViaEngine({
+                    kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
+                    input: { model, prompt: "An empty room.", seconds: "7", size: "1280x704",
+                        params: { realtimePreviewEnabled: true, selectedVideoModelFieldValues: { [model + "::tela-h3"]: { ...(mode === undefined ? {} : { preview: mode }) } } } },
+                }, "canvas-video-parent");
+            assert.equal(seen.at(-1)?.preview, mode);
+            assert.deepEqual(seen.at(-1)?.fields, {}, "native preview is a top-level API parameter");
+        }
+        assert.equal(seen.length, 6, "one request for each explicit generation");
+    } finally { db.close(); await fake.close(); }
+});
+
 test("failed engine submission leaves the exact archived reference on its own generation log", async () => {
     const fake = await startFakeEngine([], { driver: "tela", rejectPng: true, fields: [], workflow_revision: null });
     const { db, stores, dispatcher } = makeDispatcher(fake.url);

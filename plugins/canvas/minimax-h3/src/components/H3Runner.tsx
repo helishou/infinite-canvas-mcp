@@ -18,30 +18,41 @@ export function H3Runner({ ctx }: { ctx: CanvasNodeContext }) {
     const selectedRuntime = clipRuntimeState(selected);
     useEffect(() => {
         const taskId = selectedRuntime.taskId;
-        if (!taskId || selectedRuntime.status !== "loading") return;
+        const segmentId = selected?.id;
+        const expectedChild = selectedRuntime.childTaskId;
+        if (!taskId || !segmentId || !expectedChild || expectedChild === taskId || selectedRuntime.status !== "loading") return;
+        // The parent detail already resolves its exact current child. Poll once,
+        // never follow a sibling child or query a second preview endpoint.
+        const identity = { projectId: ctx.projectId, nodeId: ctx.node.id, segmentId, parentTaskId: taskId, sourceTaskId: expectedChild };
+        const emitPreview = (frame: { dataUrl: string; mime?: string; step?: number; total?: number; promptId?: string } | null) => {
+            if (!stopped && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("minimax-h3-preview", { detail: { ...identity, url: frame?.dataUrl || "", mime: frame?.mime, promptId: frame?.promptId, step: frame?.step, total: frame?.total } }));
+        };
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const poll = async () => {
             try {
                 const parent = await ctx.ai.getCanvasH3Task(taskId);
                 if (stopped) return;
-                if (["awaiting_confirmation", "succeeded", "failed", "cancelled"].includes(parent.status)) return;
-                const result = (parent.result || {}) as Record<string, unknown>;
-                const childId = String(result.currentChildTaskId || "");
-                // 引擎执行的 Clip 也是 canvas-video 子任务，同样带实时预览帧。
-                // 旧代码用 childKind !== "canvas-video" 把它们整个排除，H3 生成态永远没有画面。
-                if (childId) {
-                    const child = await ctx.ai.getLocalH3Task(childId);
-                    if (!stopped && child.preview?.dataUrl && typeof window !== "undefined") {
-                        window.dispatchEvent(new CustomEvent("minimax-h3-preview", { detail: { parentTaskId: taskId, sourceTaskId: childId, url: child.preview.dataUrl, mime: child.preview.mime, promptId: child.preview.promptId, step: child.preview.step, total: child.preview.total } }));
-                    }
+                if (["awaiting_confirmation", "succeeded", "failed", "cancelled"].includes(parent.status)) {
+                    emitPreview(null);
+                    return;
+                }
+                const frame = parent.preview;
+                if (parent.id === taskId && parent.result?.currentChildTaskId === expectedChild && frame?.dataUrl
+                    && frame.sourceTaskId === expectedChild && frame.parentTaskId === taskId
+                    && frame.projectId === ctx.projectId && frame.canvasNodeId === ctx.node.id && frame.segmentId === segmentId) {
+                    emitPreview(frame);
+                } else {
+                    // Preview disabled, pending first frame, or parent advanced
+                    // to another Clip: reveal the selected archived take again.
+                    emitPreview(null);
                 }
             } catch { /* Backend SSE 负责状态；短暂查询失败只跳过本轮预览。 */ }
             if (!stopped) timer = setTimeout(() => void poll(), 1500);
         };
         void poll();
         return () => { stopped = true; if (timer) clearTimeout(timer); };
-    }, [ctx.node.id, selected?.id, selectedRuntime.taskId, selectedRuntime.status]);
+    }, [ctx.projectId, ctx.node.id, selected?.id, selectedRuntime.taskId, selectedRuntime.childTaskId, selectedRuntime.status]);
 
     const run = async (runFromCurrent = false, forceRegenerate = false, requestedSegmentId?: string) => {
         const initialMetadata = ctx.getNode(ctx.node.id)?.metadata || ctx.node.metadata || {};
