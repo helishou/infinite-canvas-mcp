@@ -15,6 +15,7 @@
         grid-template-columns:minmax(220px,1fr) minmax(180px,1fr) 10.5rem minmax(220px,1fr) minmax(320px,1fr);
         grid-template-areas:"title progress . nav actions"; min-height:48px;
     }
+<<<<<<< Updated upstream
 }
 @media(max-width:767px){
     .studio-command-header {
@@ -48,6 +49,11 @@
         --hosted-track:clamp(210px,21vw,26rem);
         grid-template-columns:var(--hosted-track) minmax(0,1fr) auto;
         grid-template-areas:"jobs jobs jobs" "hosted stats toggle";
+=======
+    .studio-queue-bar[data-open="false"] [data-studio-queue-context] { margin-inline-start: auto; }
+    .studio-queue-bar[data-open="false"] [data-hosted-episode] {
+        border-block-end: 0; border-inline-end: 1px solid var(--border);
+>>>>>>> Stashed changes
     }
     .studio-queue-bar[data-open="true"] {
         grid-template-areas:"hosted hosted hosted" "jobs jobs jobs" ". stats toggle";

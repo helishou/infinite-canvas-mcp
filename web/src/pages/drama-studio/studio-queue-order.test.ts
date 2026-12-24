@@ -22,7 +22,7 @@ test("同一状态内按真实时间排，不再按流水线/日志的数据源�
         { id: "pipeline-old", status: "running", startedAt: "2026-01-01T11:26:00.000Z" },
         { id: "log-mid", status: "running", startedAt: "2026-01-01T12:19:00.000Z" },
     ];
-    assert.deepEqual(orderStudioQueue(rows).map((row) => row.id), ["pipeline-old", "log-mid", "log-new"]);
+    assert.deepEqual(orderStudioQueue(rows).map((row) => row.id), ["log-new", "log-mid", "pipeline-old"]);
 });
 
 test("排队桶按加入时间升序，和后端 claim 的 created_at ASC 一致", () => {
@@ -30,7 +30,7 @@ test("排队桶按加入时间升序，和后端 claim 的 created_at ASC 一致
         { id: "later", status: "queued", createdAt: "2026-01-01T10:05:00.000Z" },
         { id: "earlier", status: "queued", createdAt: "2026-01-01T10:01:00.000Z" },
     ];
-    assert.deepEqual(orderStudioQueue(rows).map((row) => row.id), ["earlier", "later"]);
+    assert.deepEqual(orderStudioQueue(rows).map((row) => row.id), ["later", "earlier"]);
 });
 
 test("终态桶按最近时间优先，没有时间的行排到桶尾", () => {

@@ -64,12 +64,16 @@ function checkSchedule(source: Row | undefined, segmentId: string, prompt: strin
         frames.push(frames.at(-1)! + duration);
     }
     // Decimal H3 timestamps are compared at the source frame rate (e.g. 00:01.001 at 24000/1001).
+    // 秒数写到 3 位小数时，片尾 7.833 与 7.792 只差一帧（188 vs 187），属总时长进位：
+    // 片尾边界容差 1 帧，内部切点仍逐帧精确，否则提示词写回会被一帧的进位挡住。
     const frameAt = (time: string) => Math.round(seconds(time) * fps);
     const check = (time: string, boundary: number) => {
         const expected = frames[boundary];
         if (!(fps > 0 && Number.isFinite(fps) && Number.isSafeInteger(expected)))
             return issue("源稿缺少可核对的帧率或时长帧，无法验证正文时间码");
-        if (frameAt(time) !== expected) return issue(`正文时间 ${time} 与正式边界 ${Number((expected / fps).toFixed(3))} 秒（第 ${expected} 帧）不符`);
+        // 片尾边界容差 1 帧：7.833 与 7.792 只差一帧（188 vs 187），属总时长进位；内部切点仍逐帧精确。
+        const tolerance = boundary === frames.length - 1 ? 1 : 0;
+        if (Math.abs(frameAt(time) - expected) > tolerance) return issue(`正文时间 ${time} 与正式边界 ${Number((expected / fps).toFixed(3))} 秒（第 ${expected} 帧）不符`);
     };
     // A single unlabelled body has exactly one owner. For multiple shots we cannot
     // safely reconstruct where one performance ends and the next begins.

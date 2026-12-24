@@ -772,6 +772,12 @@ export function saveStudioClipVideoResolution(episodeId: string, input: {
 }) {
     return request<{ ok: boolean; mediaSubmitted: false }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
 }
+export function saveStudioClipVideoResolutions(episodeId: string, input: {
+    targetIds: string[]; expectedCanvasRevision: number; tier: StudioResolutionTier;
+}) {
+    return request<{ ok: boolean; mediaSubmitted: false; applied: string[]; fallback: string[] }>("POST", studioResolutionPath(episodeId),
+        { ...input, operationId: nanoid() });
+}
 export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
 export type StudioClipVideoModelReceipt = {
     applied: Array<{ segmentId: string; binding: "canvas" | "draft" }>;

@@ -141,6 +141,35 @@ export type CanvasQueueEntry = {
     waitKind?: string;
 };
 
+export function segmentNumberForTarget(targetId: unknown, orderedTargetIds: readonly unknown[]): number | undefined {
+    if (typeof targetId !== "string" || !targetId) return undefined;
+    const index = orderedTargetIds.findIndex(id => id === targetId);
+    return index < 0 ? undefined : index + 1;
+}
+
+/** Reconcile the pipeline's per-segment projection with the current canvas Clip task. */
+export function reconcileSegmentVideoRows<T extends { segmentId?: unknown; stage?: unknown; status?: unknown; runtimeTaskId?: unknown }>(
+    rows: readonly T[], clips: readonly { targetId?: unknown; canvasTaskId?: unknown; canvasTaskStatus?: unknown; errorDetails?: unknown }[],
+): T[] {
+    const clipByTarget = new Map(clips.filter(clip => clip.targetId).map(clip => [String(clip.targetId), clip]));
+    return rows.flatMap(row => {
+        if (String(row.stage || "") !== "video") return [row];
+        const clip = clipByTarget.get(String(row.segmentId || ""));
+        if (!clip) return [row];
+        const status = String(clip?.canvasTaskStatus || "").toLowerCase();
+        const knownStatus = ["queued", "running", "awaiting_confirmation", "succeeded", "failed", "cancelled"].includes(status);
+        if (["queued", "running", "awaiting_confirmation"].includes(status)) return [];
+        const error = typeof clip.errorDetails === "string" ? clip.errorDetails.trim() : "";
+        if (!knownStatus && !error) return [row];
+        return [{
+            ...row,
+            ...(knownStatus ? { status } : {}),
+            ...(clip.canvasTaskId ? { runtimeTaskId: clip.canvasTaskId } : {}),
+            ...(knownStatus && status !== "failed" && status !== "error" ? { error: "" } : error ? { error } : {}),
+        } as T];
+    });
+}
+
 /** Both the counter and queue render this same set of otherwise unlisted exact receipts. */
 export function supplementalCanvasQueue(index: ClipTaskIndex | null | undefined,
     pipelineJobs: readonly QueueReceipt[]): CanvasQueueEntry[] {

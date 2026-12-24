@@ -16,7 +16,7 @@ import {
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -35,7 +35,7 @@ import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
-import { matchingSubmissionPlan, studioClipReferences } from "./studio-clip-references";
+import { matchingSubmissionPlan, reorderReferenceIds, studioClipReferences } from "./studio-clip-references";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
 import { batchForcePrompt, batchGenerationFlags, forcedBatchResult } from "./studio-batch-force";
 import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, type BatchPrerunTarget } from "./studio-batch-prerun";
@@ -50,7 +50,8 @@ import { launchPlanningDirector, planningPrompt } from "@/pages/drama/planning-d
 // 设置的真值读取放在轻模块里：studio-settings-tab 是大组件（按需 chunk），
 // 这里只需要 loadStudioSettings，静态从 tab 模块导入会把整个设置页拉回首屏。
 import { loadStudioSettings, resolutionTierMatches, VIDEO_RESOLUTION_OPTIONS } from "./studio-settings-store";
-import { dramaVideoResolutionShortSide } from "@basketikun/canvas-agent/drama/video-resolution";
+import type { DramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
+import { batchResolutionParam } from "./studio-batch-resolution";
 import { PRERUN_TONE_CLASS, PRERUN_TONE_LABEL, prerunBanner, prerunBlockedMessage, prerunCardId, prerunItemLabel, prerunTone } from "./studio-prerun";
 import { projectVoiceReferenceNotes, VOICE_NOTE_LABEL, VOICE_NOTE_STYLE, type VoiceReferenceNoteView } from "./voice-reference-note-view";
 import { isSegmentPromptWritebackError, segmentPromptFailureLabel, segmentPromptWritebackRetry, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
@@ -71,17 +72,6 @@ function highlightAssetNames(text: string, names: readonly string[]): ReactNode 
 
 /** H3 的默认出片模型（新/未配置的段回落到这里），与后端 h3-runner 的同名常量一致。 */
 const DEFAULT_SEGMENT_VIDEO_MODEL = "engine-local::H3 展开流";
-
-/**
- * 批选分辨率档位 → 标准生成参数 resolution。画布只传档位，不在这里折算 H3 像素：
- * 后端 h3-runner 按共享档位表换算成对齐后的 width/height 再下发给执行引擎。
- * tier 为空/非法返回 null（本次请求不带标准分辨率参数，沿用各段与模型默认）。
- */
-export function batchResolutionParam(tier: string): { resolution: string } | null {
-    const shortSide = dramaVideoResolutionShortSide(tier);
-    if (shortSide === null) return null;
-    return { resolution: `${shortSide}p` };
-}
 
 /** 段视频版本列表默认展示上限（对齐影策 take-list.tsx limit=6，更早的版本用计数文案提示）。 */
 const SEGMENT_VERSION_LIMIT = 6;
@@ -861,7 +851,7 @@ async function resolveSegmentCanvasTargetsForPanel(ep: StudioEpisode, segmentIds
         const hit = byTarget.get(id);
         if (hit) resolved.set(id, { nodeId: hit.nodeId, segmentId: hit.segmentId });
     }
-    return resolved;
+    return { targets: resolved, canvasRevision: Number(project.revision || 0) };
 }
 
 /** 段级参考图真值：画布 H3 Clip 的 referenceBindings（稳定 id / 顺序 / enabled）+ 制作稿 referenceOverrides。 */
@@ -2990,7 +2980,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
             const cardByTarget = new Map<string, (typeof toGenerate)[number]>();
             const unresolved: number[] = [];
             for (const card of requested) {
-                const target = currentClips.get(card.id);
+                const target = currentClips.targets.get(card.id);
                 if (!target) { unresolved.push(card.index + 1); continue; }
                 targetsForReview.push({ ...target, targetId: card.id });
                 cardByTarget.set(targetKey(target), card);
@@ -2998,6 +2988,15 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
             if (unresolved.length) throw new Error(`第 ${unresolved.join("、")} 段还没有同步到画布 H3 节点，本次未提交`);
             if (approval && !sameBatchPrerunTargets(targetsForReview, approval.targets)) {
                 throw new Error("所选段的画布目标已变化，请重新体检");
+            }
+            if (resolution) {
+                setBatchPhase("保存分辨率…");
+                const saved = await saveStudioClipVideoResolutions(ep.id, {
+                    targetIds: requested.map(card => card.id), expectedCanvasRevision: currentClips.canvasRevision,
+                    tier: batchVideoResolution as DramaVideoResolutionTier,
+                });
+                assertCurrent();
+                if (saved.fallback.length) message.warning(`${saved.fallback.length} 段的模型不支持 ${batchVideoResolution}，将沿用模型默认分辨率`);
             }
             setBatchPhase(`体检中…（${targetsForReview.length} 段）`);
             const review = await reviewStudioBatchPrerun(ep.id, targetsForReview,
@@ -3303,6 +3302,11 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
     const refLoading = projectingRefs || Boolean(editingSegmentId && panelCanvas.isFetching && !panelSnapshot.target);
     const [refError, setRefError] = useState("");
     const [refBusy, setRefBusy] = useState<string | null>(null);
+    // 参考卡右上角放大镜：点开弹窗看原图（原来是 hover 小图、点击无反应）。
+    const [refPreviewImage, setRefPreviewImage] = useState<{ url: string; caption: string } | null>(null);
+    // 提交预览拖动排序：正在拖的绑定 id 与当前悬停目标（只做高亮，不写数据）。
+    const [refDragId, setRefDragId] = useState<string | null>(null);
+    const [refDragOverId, setRefDragOverId] = useState<string | null>(null);
     useEffect(() => {
         if (!editingSegmentId || !panelSnapshot.target) {
             setRefTruth(null);
@@ -3346,6 +3350,19 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
         try {
             await saveReferenceOrder(refTruth, ids, refTruth.disabled);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
+            await finishReferenceRefresh(refTruth);
+        } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {}); }
+        finally { setRefBusy(null); }
+    };
+    /** 提交预览拖动排序：dragId 移到 overId 的位置，写同一份 order（mode=manual），画布按新顺序投影。 */
+    const handleReferenceReorder = async (dragId: string, overId: string) => {
+        if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
+        const ids = reorderReferenceIds(refTruth.order, dragId, overId);
+        if (!ids) return;
+        setRefBusy(`move:${refTruth.order.indexOf(dragId)}`); setRefEditIssue("");
+        try {
+            await saveReferenceOrder(refTruth, ids, refTruth.disabled);
+            message.success("参考图顺序已更新，画布已按新顺序投影");
             await finishReferenceRefresh(refTruth);
         } catch (error) { setRefEditIssue(studioEditFailure(error)); void refreshReferences(refTruth).catch(() => {}); }
         finally { setRefBusy(null); }
@@ -4829,11 +4846,25 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                         // 真值里的名字若只是「<图3>」这类占位编号，就不再当名字重复显示一遍。
                                         const rawName = String(t.name || "");
                                         const displayName = rawName && !/^<图\d+>$/.test(rawName) ? rawName : "";
+                                        // 拖动排序只认有稳定 bindingId 的单图卡：合成分镜图是多张拼成的，不参与拖动。
+                                        const dragBind = t.bindingId && !t.sheet && Boolean(refTruth) && !refBusy ? t.bindingId : "";
+                                        const overActive = Boolean(dragBind) && refDragOverId === dragBind && refDragId !== dragBind;
                                         return (
-                                        <div key={`${t.storageKey}:${ti}`} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText(t)}>
+                                        <div key={`${t.storageKey}:${ti}`}
+                                            data-studio-segment-asset-drag={dragBind || undefined}
+                                            data-studio-segment-asset-dragging={dragBind && refDragId === dragBind ? "true" : undefined}
+                                            data-studio-segment-asset-dragover={overActive ? "true" : undefined}
+                                            draggable={Boolean(dragBind)}
+                                            onDragStart={dragBind ? (e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", dragBind); setRefDragId(dragBind); } : undefined}
+                                            onDragOver={dragBind ? (e) => { if (!refDragId || refDragId === dragBind) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; if (refDragOverId !== dragBind) setRefDragOverId(dragBind); } : undefined}
+                                            onDragLeave={dragBind ? () => { if (refDragOverId === dragBind) setRefDragOverId(null); } : undefined}
+                                            onDrop={dragBind ? (e) => { e.preventDefault(); const from = refDragId || e.dataTransfer.getData("text/plain"); setRefDragId(null); setRefDragOverId(null); if (from && from !== dragBind) void handleReferenceReorder(from, dragBind); } : undefined}
+                                            onDragEnd={dragBind ? () => { setRefDragId(null); setRefDragOverId(null); } : undefined}
+                                            className={cn("overflow-hidden rounded-[8px] border border-border bg-card p-1", dragBind && "cursor-grab active:cursor-grabbing", refDragId === dragBind && "opacity-50", overActive && "border-primary ring-2 ring-primary/40")}
+                                            title={dragBind ? `${referenceHoverText(t)}（拖动调整顺序）` : referenceHoverText(t)}>
                                             {t.sheet ? <div className="aspect-[4/3] w-full"><SubmissionSheet sheet={t.sheet} /></div>
                                                 : t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
-                                                : t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
+                                                : t.url ? <img src={t.url} alt={String(t.label || "参考图")} draggable={false} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
                                             <div className="pb-1 pt-1">
                                                 {displayName ? <div className="truncate text-[11px] font-semibold text-foreground" data-studio-segment-ref-name>{displayName}</div> : null}
                                                 <div className="mt-1 flex items-center gap-1">
@@ -4959,7 +4990,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                                 <RotateCcw className="size-3" /> 恢复自动音色
                                             </button>
                                         </div>
-                                        <p className="mb-2 text-[11px] leading-relaxed text-muted-foreground">图片编号与画布一致；实际合并结果见提交预览。上/下移与引用开关写入制作稿，恢复自动则改回源稿派生。</p>
+                                        <p className="mb-2 text-[11px] leading-relaxed text-muted-foreground">图片编号与画布一致；实际合并结果见提交预览（预览卡片可直接拖动排序）。上/下移与引用开关写入制作稿，恢复自动则改回源稿派生。</p>
                                         {refEditIssue && !refManageOpen ? <p role="alert" className="text-xs text-rose-500">{refEditIssue}</p> : null}
                                         {refError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{refError}</p> : null}
                                         {voicesError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{voicesError}</p> : null}
@@ -5013,10 +5044,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                                                                         <span className="absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white" data-studio-ref-badge>{badge}</span>
                                                                         {media === "image" && b.url ? (
                                                                             <div className="absolute right-1.5 top-1.5">
-                                                                                <Popover trigger={["hover", "focus"]} mouseEnterDelay={0.2} placement="top"
-                                                                                    content={<figure className="m-0 w-56"><img src={b.url} alt={badge} className="max-h-64 w-full rounded object-contain" /><figcaption className="mt-1 text-[10px] text-muted-foreground">{referenceHoverText({ ordinal: b.ordinal, roleKind: kind, name: refNameOf(b) }).replace(/\n/g, " ")}</figcaption></figure>}>
-                                                                                    <button type="button" aria-label={`放大查看${badge}`} className="grid size-6 place-items-center rounded-full bg-black/60 text-white transition hover:bg-black/80"><ScanSearch className="size-3" /></button>
-                                                                                </Popover>
+                                                                                <button type="button" aria-label={`查看大图 ${badge}`} title="查看大图" data-studio-ref-preview-trigger={b.id}
+                                                                                    onClick={() => setRefPreviewImage({ url: b.url, caption: referenceHoverText({ ordinal: b.ordinal, roleKind: kind, name: refNameOf(b) }).replace(/\n/g, " ") })}
+                                                                                    className="grid size-6 place-items-center rounded-full bg-black/60 text-white transition hover:bg-black/80"><ScanSearch className="size-3" /></button>
                                                                             </div>
                                                                         ) : null}
                                                                     </div>
@@ -5508,6 +5538,15 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
                 ) : null}
                 {previewVersion ? (
                     <p className="mt-2 text-[11px] text-muted-foreground" title={previewVersion.taskMode ? `生成模式：${previewVersion.taskMode}` : undefined}>{prettyModelName(previewVersion.model) || "未知模型"} · {previewVersion.startedAt ? new Date(previewVersion.startedAt).toLocaleString("zh-CN", { hour12: false }) : ""}</p>
+                ) : null}
+            </Modal>
+            {/* 参考卡「查看大图」：点右上角放大镜打开，原图按视口缩放，不跳转、不改数据。 */}
+            <Modal open={Boolean(refPreviewImage)} destroyOnHidden onCancel={() => setRefPreviewImage(null)} centered width="min(90vw, 1100px)" footer={null}
+                title={refPreviewImage?.caption || "参考图"} data-studio-ref-card-preview-modal>
+                {refPreviewImage?.url ? (
+                    <div className="grid min-h-[240px] place-items-center">
+                        <img src={refPreviewImage.url} alt={refPreviewImage.caption || "参考图"} className="max-h-[75vh] w-full object-contain" />
+                    </div>
                 ) : null}
             </Modal>
         </div>

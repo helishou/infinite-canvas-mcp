@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Submit one segment video and let the engine fail. The Studio failure list should show that segment and its exact error, and opening the row should focus the original segment. An existing pipeline failure must not be counted twice; tasks without a pipeline job must not be sent through bulk retry.
 - Keep the pointer still and toggle the Studio queue twice; repeat with Enter and Space. Both workspace choices should stay in the same title-row position in Studio and Canvas. Check with touch hardware and a screen reader.
 - Check the collapsed desktop queue shows nonzero project job totals, an actionable failure count, and real scheduler/budget data when available. On a phone these details stay inside the drawer.
 - Open an episode with failed clips on desktop and a phone. The first card should follow the episode toolbar directly. Open the shot count for current-valid versus playable selections, the issue button for raw errors, and the project queue for job totals, budget and retry. An archived playable video need not be current.

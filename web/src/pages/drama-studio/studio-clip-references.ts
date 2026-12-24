@@ -54,6 +54,17 @@ export function studioClipReferences(project: Row, segment: Row) {
     }
 }
 
+/** 提交预览拖动排序：把 dragId 那条绑定整条移到 overId 当前所在位置（其余条目相对顺序不变）。 */
+export function reorderReferenceIds(order: readonly string[], dragId: string, overId: string): string[] | null {
+    const from = order.indexOf(dragId);
+    const to = order.indexOf(overId);
+    if (from < 0 || to < 0 || from === to) return null;
+    const next = [...order];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    return next;
+}
+
 /** Production state and the current canvas can arrive on different refreshes. Never
  * apply a stale grouping: changing a role, frame usage, prompt or sheet switch can
  * invalidate it without changing a single binding ID, image key or ordinal. */

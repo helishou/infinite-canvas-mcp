@@ -757,6 +757,8 @@ function promptUsesSubmissionPictureOrder(
  * 单一选图解析器：返回权威 storageKey 与权威源类型。
  * - `look`：pictureBindingId 尾部 :look: 解码 storageKey（唯一权威，忽略快照/url）。
  *   角色组造型绑定（groupId+outfitId）同理：权威为造型目录该 outfit 的 storageKey。
+ *   `:outfit:<造型名>` 绑定同理：后缀已锁定具体造型，快照 storageKey 即该造型图，
+ *   必须以快照为准——否则主图一变，界面看到的选图与实际提交的图就错位。
  * - `asset-primary`：默认绑定无 look/造型组权威时，跟随资产主图（catalog 或源节点媒体）。
  *   注意现行资产解析（catalog.assetId → asset.storageKey、sourceMediaOf 源节点）即主图权威的
  *   既有实现；此处仅消费已解析的 asset/sourceMedia，不另行按 characterPrimaryIndex 重算，
@@ -783,6 +785,12 @@ function resolveBindingMedia(
             let lookStorageKey = "";
             try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + ":look:".length)).trim(); } catch { lookStorageKey = ""; }
             if (lookStorageKey) return { storageKey: lookStorageKey, authority: "look" };
+        }
+        // :outfit:<造型名> 已锁定具体造型：快照 storageKey 就是该造型图，主图变化不该改写选图。
+        const outfitIndex = pictureBindingId.lastIndexOf(":outfit:");
+        if (outfitIndex >= 0 && pictureBindingId.length > outfitIndex + ":outfit:".length) {
+            const snapshot = String(binding.storageKey || "").trim();
+            if (snapshot) return { storageKey: snapshot, authority: "look" };
         }
     }
     // A pinned formal picture already resolved by the production binding

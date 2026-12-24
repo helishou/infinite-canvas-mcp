@@ -46,6 +46,20 @@ function derivedFixture(): H3Segment {
     ] };
 }
 
+test("referenceOrder 用保存 id 时，角色组派生行不沉底（Picture 2/3 不互换）", () => {
+    const segment = derivedFixture();
+    // 真实数据形态：保存绑定不存 groupId/outfitId，靠 subjectId + 同一 storageKey 与角色组孪生匹配；
+    // 派生行保留重新生成的稳定 id（如 binding-nqz403），查不到保存 id 的 referenceOrder。
+    segment.referenceBindings!.unshift(
+        { id: "binding-10x6n8e", assetId: "muli-asset", label: "<Picture 2>", role: "character_identity", mediaType: "image", subjectId: "node-su", storageKey: "image:su", url: "https://media.test/su" },
+    );
+    // 顺序真值：角色组行排在场景之前；旧实现末尾按派生 id 查序会把组行沉到数组尾，
+    // 变成 [scene, su, shen]，与 referenceOrder 的 [su, scene] 相反。
+    segment.referenceOrder = ["binding-10x6n8e", "scene"];
+    const refs = refsForSegment(segment);
+    assert.deepEqual(refs.map((ref) => ref.storageKey), ["image:su", "image:scene", "image:shen"]);
+});
+
 test("manual character Ref order agrees in the editor, prompt ordinals and actual submission", () => {
     const segment = derivedFixture();
     const refs = refsForSegment(segment);

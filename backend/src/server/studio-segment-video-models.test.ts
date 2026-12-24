@@ -20,7 +20,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { registerDramaProductionRoutes } from "./drama-production-routes.js";
 
-async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}, preceding: Record<string, unknown>[] = [], twoShotBound = false) {
+async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}, preceding: Record<string, unknown>[] = [], twoShotBound = false, additionalBoundTargets: string[] = []) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-clip-model-"));
     const db = new BackendDatabase(path.join(dir, "db.sqlite"));
     const now = new Date().toISOString();
@@ -29,7 +29,10 @@ async function fixture(t: TestContext, withCanvas = true, clipFields: Record<str
         { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "scene",
             segments: [...preceding, { id: "physical-bound", taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
                 h3ParameterPolicy: "defaults", h3ParameterOverrides: ["aspectRatio"], aspectRatio: "9:16",
-                productionClipProjection: { targetId: "bound" }, ...clipFields }] } },
+                productionClipProjection: { targetId: "bound" }, ...clipFields },
+                ...additionalBoundTargets.map(targetId => ({ id: `physical-${targetId}`, taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
+                    h3ParameterPolicy: "defaults", h3ParameterOverrides: ["aspectRatio"], aspectRatio: "16:9",
+                    productionClipProjection: { targetId } }))] } },
         { id: "foreign", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "other",
             segments: [{ id: "physical-foreign", productionClipProjection: { targetId: "foreign" } }] } },
     ], connections: [] });
@@ -40,10 +43,10 @@ async function fixture(t: TestContext, withCanvas = true, clipFields: Record<str
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] },
         script_scenes: [{ id: "scene", scene_id: "room", scene_name: "Room", text: "A scene", beat_ids: ["beat"] }],
         asset_plan: [], character_registry: [], subject_registry: [], scene_registry: [{ id: "room", name: "Room" }],
-        shots: ["bound", "draft", "foreign"].map((id, index) => ({ id: `shot-${id}`, source_scene_id: "scene", scene_id: "room",
+        shots: ["bound", ...additionalBoundTargets, "draft", "foreign"].map((id, index) => ({ id: `shot-${id}`, source_scene_id: "scene", scene_id: "room",
             story_beat_ids: ["beat"], timeline_id: "main", story_order: index, duration_frames: 120, visual: "A person in a room",
             camera: { framing: "MS", editorial_reason: "Hold the reaction", attention_subject_ids: [] }, subject_usages: [], keyframes: [], utterance_refs: [] })),
-        segments: ["bound", "draft", "foreign"].map(id => ({ id, timeline_id: "main", shot_ids: [`shot-${id}`], mode: "T2VA" })),
+        segments: ["bound", ...additionalBoundTargets, "draft", "foreign"].map(id => ({ id, timeline_id: "main", shot_ids: [`shot-${id}`], mode: "T2VA" })),
     };
     if (twoShotBound) {
         source.shots[0].duration_frames = 60;
@@ -423,4 +426,67 @@ test("Studio resolution writes only the owned H3 workflow's agreed width/height,
     assert.equal(service.getForRead("ep").revision, productionRevision);
     assert.equal(submissions, 0);
     assert.equal(stores.tasks.list().length, 0);
+});
+
+test("批量提交的分辨率一次写入所有所选 Clip 的 H3 持久参数", async t => {
+    const { db, production, clip, stores } = await fixture(t, true, {
+        selectedVideoModel: "fixture::video", selectedVideoModelEnabled: true,
+        selectedVideoModelFieldValues: { "fixture::video::video": { saved_seed: 321 } },
+        h3ParameterOverrides: ["aspectRatio", "selectedVideoModel", "selectedVideoModelEnabled", "selectedVideoModelFieldValues"],
+    }, [], false, ["second"]);
+    const provider = express();
+    provider.get("/v1/models/video", (_, res) => res.json({
+        id: "video", fields: [
+            { id: "w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+            { id: "h", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+        ], standard_params: { roles: [{ role: "width", field: "w", bound: true }, { role: "height", field: "h", bound: true }] },
+    }));
+    const server = provider.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+    db.setSetting("ai.config", { videoModel: "fixture::video", channels: [{
+        id: "fixture", kind: "openai", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        models: [{ name: "video", capability: "video", videoResolutions: ["480p", "720p"] }],
+    }] });
+    const before = db.getCanvasProject("canvas")!;
+    const endpoint = `${production}/segment-video-resolution`;
+    const saved = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        targetIds: ["bound", "second"], expectedCanvasRevision: Number(before.revision), tier: "480p", operationId: "bulk-480p",
+    }) });
+    assert.equal(saved.status, 200);
+    const receipt = await saved.json() as any;
+    assert.deepEqual(receipt, { ok: true, mediaSubmitted: false, applied: ["bound", "second"], fallback: [] });
+    assert.equal(db.getCanvasProject("canvas")?.revision, Number(before.revision) + 1);
+    assert.deepEqual(clip("bound").selectedVideoModelFieldValues["fixture::video::video"],
+        { saved_seed: 321, w: 480, h: 864, __canvasH3ExplicitSize: true });
+    assert.deepEqual(clip("second").selectedVideoModelFieldValues["fixture::video::video"],
+        { w: 864, h: 480, __canvasH3ExplicitSize: true });
+    assert.equal(stores.tasks.list().length, 0);
+});
+
+test("批量含未绑定唯一 Clip 的段时报该段原因，不误报画布不一致", async t => {
+    const { db, production } = await fixture(t, true, {
+        selectedVideoModel: "fixture::video", selectedVideoModelEnabled: true,
+        h3ParameterOverrides: ["selectedVideoModel", "selectedVideoModelEnabled", "selectedVideoModelFieldValues"],
+    }, [], false, ["second"]);
+    const provider = express();
+    provider.get("/v1/models/video", (_, res) => res.json({
+        id: "video", fields: [
+            { id: "w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+            { id: "h", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+        ], standard_params: { roles: [{ role: "width", field: "w", bound: true }, { role: "height", field: "h", bound: true }] },
+    }));
+    const server = provider.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+    db.setSetting("ai.config", { videoModel: "fixture::video", channels: [{
+        id: "fixture", kind: "openai", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        models: [{ name: "video", capability: "video", videoResolutions: ["480p", "720p"] }],
+    }] });
+    const before = db.getCanvasProject("canvas")!;
+    const saved = await fetch(`${production}/segment-video-resolution`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        targetIds: ["bound", "foreign"], expectedCanvasRevision: Number(before.revision), tier: "480p", operationId: "bulk-foreign",
+    }) });
+    assert.equal(saved.status, 400);
+    assert.match(await saved.text(), /唯一/);
 });

@@ -39,6 +39,16 @@ test("free-form prose, non-header Shot references, action timings and quoted dia
     assert.ok(issue("two", "Shot 1: Hold.\nShot 3: Turn."));
 });
 
+test("one-frame rounding tolerance: 7.833 vs 7.792 (188 vs 187 frames) passes, two frames off fails", () => {
+    const src24 = { fps_num: 24, fps_den: 1, segments: [{ id: "seg", shot_ids: ["a", "b", "c"] }],
+        shots: [{ id: "a", duration_frames: 60 }, { id: "b", duration_frames: 60 }, { id: "c", duration_frames: 67 }] };
+    const body = "[Shot 1] 0–2.5s — First.\n[Shot 2] At 2.5s, covering 2.5–5s — Second.\n[Shot 3] covering 5–7.833s — Third.";
+    // Official end is 187 frames (7.792s); prompt end 7.833 rounds to 188 — one frame of carry.
+    assert.equal(formalClipScheduleIssue(src24, "seg", "detailed_description:\n" + body + "\noverall_soundscape:\nWind."), undefined);
+    const twoOff = body.replace("5–7.833s", "5–7.875s"); // 189 frames: two off
+    assert.ok(formalClipScheduleIssue(src24, "seg", "detailed_description:\n" + twoOff + "\noverall_soundscape:\nWind."));
+});
+
 test("writer fills only source-owned frame windows; quoted prose and unrelated sections survive byte for byte", () => {
     const text = "retention_analysis:\n[Shot 9] reference only\ndetailed_description:\nStyle.\n[Shot 1] <d>[Chinese] 你好🌧\n[Shot 7] Cut at 9s.</d>\n[Shot 2] At 3s, she turns.\noverall_soundscape:\n[Shot 8] music.";
     const rendered = renderWriterClipSchedule(source, "two", text);

@@ -3,6 +3,7 @@ import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generat
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
+import { projectStudioTaskEvent, refreshStudioLiveTaskQueries, studioTaskEventProjectId, type StudioCanvasTaskCache } from "./studio-live-task-sync";
 import { requireStudioLiveClip, studioClipHistoryRows, studioLiveClipIndex, studioPhysicalClipIdCounts } from "./studio-live-clips";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -869,12 +870,39 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
             }
         };
+        // 外部入口（MCP / 其他窗口）发起的任务不会经过本页提交回执，空闲时轮询也处于关闭状态；
+        // 直接订阅 task.* 事件就地更新任务缓存唤醒段卡与 busyNow，并在任务状态流转时节流回读制作稿与画布段。
+        const canvasTasksKey = studioEpisodeKey([backendUrl, dramaId], currentEpisodeId, "canvas-tasks", currentCanvasId);
+        const LIVE_REFRESH_INTERVAL = 400;
+        let liveRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+        let lastLiveRefreshAt = 0;
+        const runLiveRefresh = () => {
+            liveRefreshTimer = undefined;
+            lastLiveRefreshAt = Date.now();
+            void refreshStudioLiveTaskQueries(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
+        };
+        const scheduleLiveRefresh = () => {
+            const remaining = LIVE_REFRESH_INTERVAL - (Date.now() - lastLiveRefreshAt);
+            if (remaining <= 0 && liveRefreshTimer === undefined) runLiveRefresh();
+            else if (liveRefreshTimer === undefined) liveRefreshTimer = setTimeout(runLiveRefresh, remaining);
+        };
+        const onTaskEvent = (event: Event) => {
+            const detail = (event as CustomEvent<{ type?: string; payload?: unknown }>).detail || {};
+            if (!detail.type?.startsWith("task.") || studioTaskEventProjectId(detail.payload) !== currentCanvasId) return;
+            const previous = queryClient.getQueryData<StudioCanvasTaskCache>(canvasTasksKey);
+            const projected = projectStudioTaskEvent(previous, detail.type, detail.payload);
+            if (projected.next !== previous) queryClient.setQueryData(canvasTasksKey, projected.next);
+            if (projected.changed) scheduleLiveRefresh();
+        };
         window.addEventListener("drama-production:refresh-storyboard-track", onCommitted);
         window.addEventListener("backend-event", onCanvasEvent);
+        window.addEventListener("backend-event", onTaskEvent);
         window.addEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
         return () => {
+            if (liveRefreshTimer !== undefined) clearTimeout(liveRefreshTimer);
             window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
             window.removeEventListener("backend-event", onCanvasEvent);
+            window.removeEventListener("backend-event", onTaskEvent);
             window.removeEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
         };
     }, [backendUrl, currentCanvasId, currentEpisodeId, detailReady, dramaId, queryClient]);
@@ -1891,7 +1919,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         batchesRead: batchesQuery.isError ? "error" as const : batchesQuery.isSuccess ? "ready" as const : "pending" as const,
-        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
+        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex, segmentFailureStates,
         sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,

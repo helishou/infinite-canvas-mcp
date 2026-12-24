@@ -67,7 +67,10 @@ export function refsForSegment(segment: H3Segment): H3Ref[] {
         return ref ? [ref] : [];
     });
     const unique = refs.filter((ref, index) => refs.findIndex((other) => sameReferenceEntry(other, ref)) === index);
-    return applyReferenceOrder(unique, segment.referenceOrder, (ref) => ref.bindingId);
+    // ordered 已由 resolveCharacterGroupBindings 按别名重排后的 referenceOrder 排好序；
+    // 这里不能再用原始 referenceOrder + 派生 bindingId 重排：派生行 id 与保存的 id
+    // 不同，查不到位置会全部沉到数组尾，角色组行与普通行顺序错位（Picture 2/3 互换）。
+    return unique;
 }
 
 /** Ordinary resolved images may follow a live node/catalog cover; the overlay is never persisted or used to number slots. */

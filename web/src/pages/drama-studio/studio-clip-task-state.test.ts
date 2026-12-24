@@ -5,8 +5,17 @@ import {
     findLatestClipTask,
     resolveEffectiveClipStatus,
     supplementalCanvasQueue,
+    reconcileSegmentVideoRows,
+    segmentNumberForTarget,
     segmentPillToneClass,
 } from "./studio-clip-task-state.js";
+
+test("队列按制作稿段顺序显示段号，并在目标缺失时不猜", () => {
+    const ordered = ["segment-a", "segment-b", "segment-c"];
+    assert.equal(segmentNumberForTarget("segment-b", ordered), 2);
+    assert.equal(segmentNumberForTarget("missing", ordered), undefined);
+    assert.equal(segmentNumberForTarget(undefined, ordered), undefined);
+});
 
 // 片段3实测：画布 status=success 已是终态，但片段2的 clip 残留 loading、子任务已 succeeded。
 test("画布 loading 残留 + 子任务 succeeded → 已生成而非生成中", () => {
@@ -95,6 +104,22 @@ test("pill 同 tone 同色：busy 蓝、blocked/stale 黄", () => {
     assert.notEqual(segmentPillToneClass("review"), segmentPillToneClass("blocked"));
     assert.match(segmentPillToneClass("blocked"), /amber/);
     assert.equal(segmentPillToneClass("blocked"), segmentPillToneClass("stale"));
+});
+
+test("画布 Clip 活动态隐藏重复段级视频行，终态覆盖流水线残留状态", () => {
+    const rows = [
+        { segmentId: "prod-1", stage: "video", status: "running", runtimeTaskId: "old" },
+        { segmentId: "prod-2", stage: "video", status: "running", runtimeTaskId: "old-2" },
+        { segmentId: "prod-3", stage: "prompt", status: "running" },
+    ];
+    const result = reconcileSegmentVideoRows(rows, [
+        { targetId: "prod-1", canvasTaskId: "live", canvasTaskStatus: "running" },
+        { targetId: "prod-2", canvasTaskId: "cancelled-task", canvasTaskStatus: "cancelled" },
+    ]);
+    assert.deepEqual(result, [
+        { segmentId: "prod-2", stage: "video", status: "cancelled", runtimeTaskId: "cancelled-task" },
+        rows[2],
+    ]);
 });
 
 test("H3 首采等待人工选择不算生成，渠道等待按本子任务自己的回执展示", () => {

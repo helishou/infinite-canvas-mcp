@@ -413,7 +413,7 @@ test("角色组造型显式选图命中造型目录时保留片段存储键，�
     assert.equal(result.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
 });
 
-test("制作稿投影独立绑定的非默认造型标识：look 后缀为唯一权威，默认造型仍跟随资产主图", () => {
+test("制作稿投影独立绑定的非默认造型标识：look 与 outfit 后缀均为权威，选图不被主图改写", () => {
     const project = {
         referenceCatalog: [{ id: "asset-muli", label: "慕璃主图", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:main" }],
     };
@@ -427,13 +427,14 @@ test("制作稿投影独立绑定的非默认造型标识：look 后缀为唯一
     assert.equal(explicit.references[0]?.url, "/media/image%3AX");
     assert.equal(explicit.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
 
+    // outfit 后缀已锁定具体造型：快照 storageKey 即该造型图，主图变化不该改写选图（界面看到的即提交的）。
     const defaulted = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{
         id: "default-outfit", assetId: "asset-muli", label: "慕璃默认", role: "character_identity", tags: [], enabled: true, usage: "reference",
         storageKey: "image:look", url: "/media/image%3Alook?token=x", subjectId: "SUB-MULI",
         pictureBindingId: "picture:SUB-MULI:outfit:%E9%BB%98%E8%AE%A4",
     }] });
-    assert.equal(defaulted.references[0]?.storageKey, "image:main");
-    assert.ok(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden" && issue.severity === "warning"));
+    assert.equal(defaulted.references[0]?.storageKey, "image:look");
+    assert.equal(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
 });
 
 test("单一数据源：look 无 url / url 指别图 / 后缀与快照不一致均以 :look: 后缀为准", () => {
@@ -460,14 +461,14 @@ test("单一数据源：look 无 url / url 指别图 / 后缀与快照不一致�
     assert.equal(diverged.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
     // e) 优先保证慕璃真实形态：look=ac29d98b 时解析结果 ac29d98b。
     assert.ok(noUrl.references[0]?.storageKey.includes("ac29d98b"));
-    // d) 默认绑定跟随资产主图新图：旧 storageKey/url 被忽略，只发 overridden 警告。
+    // d) outfit 后缀锁定造型：快照 storageKey 为准，主图新图不改写选图（界面看到的即提交的）。
     const defaulted = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{
         id: "binding-default", assetId: "asset-muli", label: "慕璃默认人形", role: "character_identity", tags: [], enabled: true, usage: "reference",
         storageKey: "image:old-primary", url: "/media/image%3Aold-primary", subjectId: "SUB-MULI",
         pictureBindingId: "picture:SUB-MULI:outfit:%E9%BB%98%E8%AE%A4",
     }] });
-    assert.equal(defaulted.references[0]?.storageKey, "image:4d78fc18-0000-4000-8000-000000000000");
-    assert.ok(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden" && issue.severity === "warning"));
+    assert.equal(defaulted.references[0]?.storageKey, "image:old-primary");
+    assert.equal(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
 });
 
 test("same archived ordinary scene collapses to one Ref2VA slot and remaps old prompts", () => {

@@ -6,6 +6,7 @@ import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
+import { acquireLocalBatchHolds } from "./engine-batch-hold.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { Stores } from "../stores/types.js";
@@ -806,6 +807,7 @@ export class CanvasH3Runner {
     private async execute(initial: RuntimeTask) {
         if (this.executing.has(initial.id)) return;
         this.executing.add(initial.id);
+        let releaseBatchHolds: (() => Promise<void>) | undefined;
         try {
             const input = normalizeInput(initial.input as H3RunInput);
             let task = this.stores.tasks.get(initial.id)!;
@@ -817,6 +819,18 @@ export class CanvasH3Runner {
             // （task.completed + finishParentNode success），不生成任何 Clip。
             // 非 skipCompleted 的空计划仍是契约错误，保持原报错。
             if (!plans.length && input.skipCompleted !== true) throw new Error("没有符合条件的 H3 Clip");
+            // 持有网关批次标志直到整批结束：避免串行段间短暂空闲被网关误判为整批跑完而停掉本地引擎。
+            if (plans.length) {
+                try {
+                    const models = new Set<string>();
+                    for (const plan of plans) {
+                        const { segment, metadata, defaults } = this.planner.clips.read(input, plan);
+                        const params = extractParams(segment, input.params || {}, metadata, defaults);
+                        models.add(String(params.selectedVideoModel || ""));
+                    }
+                    releaseBatchHolds = await acquireLocalBatchHolds(this.stores.settings.get("ai.config"), task.id, models);
+                } catch { /* 批次持有登记是尽力而为，绝不阻塞生成主流程 */ }
+            }
             const effectiveFingerprints = new Map<string, string>();
             const parentEvents = this.stores.tasks.events(task.id);
             const completedByKey = new Map(parentEvents
@@ -1064,6 +1078,7 @@ export class CanvasH3Runner {
                 // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。
                 queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
             }
+            await releaseBatchHolds?.();
         }
     }
 

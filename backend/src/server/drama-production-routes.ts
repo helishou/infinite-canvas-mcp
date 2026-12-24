@@ -41,7 +41,7 @@ import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-fin
 import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
-import { readStudioClipVideoResolution, saveStudioClipVideoResolution } from "../drama/studio-clip-video-resolution.js";
+import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
 const logger = createLogger("drama-production-routes");
@@ -556,12 +556,19 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         });
         router.post<Record<string, string>>(`${base}/segment-video-resolution`, async (req, res) => {
             try {
-                const input = z.object({
+                const singleInput = z.object({
                     targetId: z.string().trim().min(1).max(256), model: z.string().trim().min(1).max(1024),
                     expectedCanvasRevision: z.number().int().nonnegative(), tier: z.enum(DRAMA_VIDEO_RESOLUTION_TIERS).nullable(),
                     operationId: z.string().trim().min(1).max(128),
-                }).strict().parse(req.body);
-                res.json({ ok: true, ...await saveStudioClipVideoResolution(service, req.params.episodeId, input) });
+                }).strict();
+                const batchInput = z.object({
+                    targetIds: z.array(z.string().trim().min(1).max(256)).min(1).max(1000).refine(ids => new Set(ids).size === ids.length, "targetIds 必须唯一"),
+                    expectedCanvasRevision: z.number().int().nonnegative(), tier: z.enum(DRAMA_VIDEO_RESOLUTION_TIERS),
+                    operationId: z.string().trim().min(1).max(128),
+                }).strict();
+                const parsed = z.union([singleInput, batchInput]).parse(req.body);
+                if ("targetIds" in parsed) res.json({ ok: true, ...await saveStudioClipVideoResolutions(service, req.params.episodeId, parsed) });
+                else res.json({ ok: true, ...await saveStudioClipVideoResolution(service, req.params.episodeId, parsed) });
             } catch (error) { handle(res, error); }
         });
         router.get<Record<string, string>>(`${base}/segment-video-models`, (req, res) => {
