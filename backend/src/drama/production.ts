@@ -114,7 +114,7 @@ import { productionClipModes, productionModeFromH3TaskMode, projectClipMode, syn
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
 import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-storage.js";
 import type { NativeProductionTarget } from "./native-generation.js";
-import { isStoryBeatsOperation, setStoryBeats } from "./production-edit/source.js";
+import { isolatedMetadataEdit, withEpisodeMetadata } from "./production-edit/metadata.js";
 import { applyDraftOperation, defersProjection } from "./production-edit/dispatch.js";
 import { changedSubjectPictureClaims } from "./production-edit/picture-claims.js";
 import { identityPictureBatchScopeDiagnostic, identityPictureSuggestion, syncIdentitySuggestionsToCanvas } from "./production-edit/identity-picture-suggestions.js";
@@ -2212,10 +2212,12 @@ export class EpisodeProductionService {
         if (input.action === "edit" && input.request.ops.some(operation => operation.type === "restore_archived_scene_results") && input.request.ops.length !== 1) diagnostics.push({ code: "ARCHIVED_RESULT_RESTORE_MIXED", path: "request.ops", message: "归档视频恢复必须单独提交，不能与其他制作编辑混批", severity: "error" });
         if (diagnostics.length) { result.nextActions = diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []); return result; }
         let candidate = current.draft;
+        let metadataOnly = false;
         try {
             if (input.action === "edit") {
                 const edited = this.simulateEditedCandidate(episodeId, input.request);
                 candidate = edited.draft;
+                metadataOnly = edited.metadataOnly;
                 diagnostics.push(...edited.pictureDiagnostics);
                 if (edited.identityPicturePreview) result.identityPicturePreview = edited.identityPicturePreview;
             }
@@ -2234,7 +2236,7 @@ export class EpisodeProductionService {
                 candidate = current.published!;
             }
             result.engine = candidate.director?.engine || null;
-            if (candidate.director && this.checkEngine === assertDirectorEngine) diagnostics.push(...(await validateAchengSource(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined)));
+            if (!metadataOnly && candidate.director && this.checkEngine === assertDirectorEngine) diagnostics.push(...(await validateAchengSource(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined)));
         } catch (error) {
             if (error instanceof ProductionValidationError) diagnostics.push(...error.diagnostics);
             else diagnostics.push({ code: "PRODUCTION_BLOCKED", path: "request", message: error instanceof Error ? error.message : String(error), severity: "error" });
@@ -3791,9 +3793,14 @@ export class EpisodeProductionService {
             // the planned canvas before looking up those nodes, then roll everything
             // back (canvas ops, pending model handoff, receipts and deferred broadcasts).
             prepareCanvas?.(current, canvasCommits);
-            const candidate = this.editedCandidate(episodeId, current, input, canvasCommits, sceneRuntime, undefined, overwriteCompiledPromptTargets);
+            const metadata = !sceneRuntime && !overwriteCompiledPromptTargets?.size && !prepareCanvas && isolatedMetadataEdit(input);
+            const candidate = metadata ? {
+                draft: withEpisodeMetadata(current.draft, metadata), published: current.published,
+                directPromptWrites: new Map<string, { prompt: string; sourceHash: string }>(),
+                identityPicturePreview: undefined, pictureDiagnostics: [] as ProductionDiagnostic[],
+            } : this.editedCandidate(episodeId, current, input, canvasCommits, sceneRuntime, undefined, overwriteCompiledPromptTargets);
             this.db.db.exec("ROLLBACK");
-            return candidate;
+            return { ...candidate, metadataOnly: Boolean(metadata) };
         } catch (error) { try { this.db.db.exec("ROLLBACK"); } catch { /* Preserve the simulation failure. */ } throw error; }
     }
 
@@ -4393,14 +4400,12 @@ export class EpisodeProductionService {
         const adoptedTasks: Array<{ taskId: string; result: Record<string, unknown> }> = [];
         const requestHash = overwriteCompiledPromptTargets?.size
             ? fingerprint({ input, overwriteCompiledPromptTargets: [...overwriteCompiledPromptTargets].sort() }) : fingerprint(input);
-        const only = input.ops.length === 1 && input.ops[0];
-        if (only && isStoryBeatsOperation(only) && !canvasPreparation && !input.adoptions && !input.orchestrationIntentHash && !overwriteCompiledPromptTargets?.size) {
-            // Episode planning doesn't change or validate the storyboard, its engine, media receipts or canvas.
+        const metadata = !sceneRuntime && !canvasPreparation && !overwriteCompiledPromptTargets?.size && isolatedMetadataEdit(input);
+        if (metadata) {
+            // Administrative settings and story beats belong to the draft; preserve authored source, published outputs and the canvas.
             return this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, current => {
-                if (current.draft.storyBeats?.hook === only.hook && current.draft.storyBeats?.cliffhanger === only.cliffhanger) return current;
-                const draft = { ...current.draft };
-                setStoryBeats(draft, only);
-                return { ...current, draft, updatedAt: new Date().toISOString() };
+                const draft = withEpisodeMetadata(current.draft, metadata);
+                return draft === current.draft ? current : { ...current, draft, updatedAt: new Date().toISOString() };
             }, { skipCanvasProjection: true, beforeCommit, onStage });
         }
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
