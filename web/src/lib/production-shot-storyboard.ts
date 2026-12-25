@@ -1,5 +1,5 @@
 import { nanoid } from "nanoid";
-import { shotStoryboardKeyframe, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, shotStoryboardKeyframe, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 /**
  * 制作台「镜头卡」的分镜图 = Shot 的关键帧绑定（`shot.keyframes` 里 anchor=opening 的
@@ -8,6 +8,13 @@ import { shotStoryboardKeyframe, type ProductionOperation } from "@basketikun/ca
  *
  * 这里只构造这次写入所需的字段；其余校验、去重、旧资产清理都由后端完成。
  */
+
+import { segmentExecutionIndex } from "@basketikun/canvas-agent/drama/segment-execution-targets";
+import { editEpisodeProduction, fetchBackendDramaEpisode, fetchEpisodeProduction, type EpisodeProduction } from "@/services/backend-api";
+import { canvasEntityNodeImage, canvasNodeImage, isEntityAssetNode } from "@/lib/canvas/canvas-image-renderability";
+import type { CanvasNodeData } from "@/types/canvas";
+import i18n from "@/i18n";
+import { retryStoryboardRevisionOnce } from "./storyboard-edit-conflict";
 
 type Row = Record<string, any>;
 type StoryboardOperation = Extract<ProductionOperation, { type: "replace_director_clip_storyboard" }>;
@@ -74,6 +81,14 @@ export function buildShotStoryboardOperation(input: {
     const frames = rows(shot.keyframes);
     const current = shotStoryboardState(director, shot);
     if (!choice && !current) return null;
+    // Imported/legacy Shots may share a keyframe asset. A new selection must
+    // not silently replace the picture of every other Shot using that asset.
+    const shared = current && (shots.some(other => rows(other.keyframes).some(frame => {
+        if (other.id === shot.id && frame.id === current.frame.id) return false;
+        const assetId = text(frame.assetId) || text(frame.id);
+        return assetId === current.assetId || shotStoryboardBindingId(assetId, director.assets?.[assetId]) === current.bindingId;
+    })) || Object.entries(director.shotInputs || {}).some(([id, value]) => id !== shot.id
+        && (value as Row)?.keyframeAssetId === current.assetId));
 
     const previousInput = input.shotInput && typeof input.shotInput === "object" ? input.shotInput : undefined;
     const previousAssetIds = rows(previousInput?.assetIds).map(text).filter(Boolean);
@@ -91,12 +106,12 @@ export function buildShotStoryboardOperation(input: {
             patch: true,
             shots: [{ id: text(shot.id), keyframes: nextFrames }],
             ...(previousInput ? { shotInputs: { [text(shot.id)]: nextInput } } : {}),
-            ...(current!.bindingId ? { removedStoryboardBindingIds: [current!.bindingId] } : {}),
+            ...(current!.bindingId && !shared ? { removedStoryboardBindingIds: [current!.bindingId] } : {}),
         } as StoryboardOperation;
     }
 
-    const assetId = current?.assetId || "storyboard:binding-" + nanoid(12);
-    const bindingId = current?.bindingId || assetId.slice("storyboard:".length);
+    const assetId = !shared && current?.assetId || "storyboard:binding-" + nanoid(12);
+    const bindingId = !shared && current?.bindingId || assetId.slice("storyboard:".length);
     const frameId = text(current?.frame.id) || `KF:${text(shot.id)}:opening`;
     const selection: Row = choice.resultId ? { mode: "selected_result", resultId: choice.resultId } : { mode: "node_selection" };
     const nextFrame: Row = current
@@ -123,4 +138,88 @@ export function buildShotStoryboardOperation(input: {
         shotInputs: { [text(shot.id)]: nextInput },
         keyframeBindings: [{ shotId: text(shot.id), assetId, bindingId, nodeId: choice.nodeId, storageKey: choice.storageKey, label }],
     } as StoryboardOperation;
+}
+
+/** The current selection intent, not generated status, labels, URLs or projection
+ * cache metadata. Other fields on the same Shot are rebased from the latest owner. */
+export function shotStoryboardSelectionKey(director: Row, shot: Row) {
+    const state = shotStoryboardState(director, shot);
+    if (state) return canonicalProduction([
+        shot.id, shot.timeline_id, shot.source_scene_id, shot.scene_id, state.frame.anchor || "opening",
+        state.storageKey || state.assetId, state.storageKey, state.nodeId, state.frame.sourceNode?.projectId,
+        state.frame.selection?.mode, state.frame.selection?.resultId,
+    ]);
+    const input = director.shotInputs?.[shot.id];
+    const asset = input?.keyframePolicy !== "none" && input?.keyframeAssetId ? director.assets?.[input.keyframeAssetId] : undefined;
+    return canonicalProduction([shot.id, shot.timeline_id, shot.source_scene_id, shot.scene_id, asset?.storageKey || input?.keyframeAssetId, asset?.nodeId]);
+}
+
+function choiceMatchesState(state: ReturnType<typeof shotStoryboardState>, choice: ShotStoryboardChoice | null, projectId: string) {
+    if (!choice) return !state;
+    return state?.storageKey === choice.storageKey && state.nodeId === choice.nodeId
+        && state.frame.sourceNode?.projectId === projectId
+        && state.frame.selection?.mode === (choice.resultId ? "selected_result" : "node_selection")
+        && (!choice.resultId || state.frame.selection?.resultId === choice.resultId);
+}
+
+function choiceStillAvailable(nodes: unknown, choice: ShotStoryboardChoice) {
+    const node = rows(nodes).find(node => node.id === choice.nodeId) as CanvasNodeData | undefined;
+    if (!node) return false;
+    if (node.type === "character") return rows(node.metadata?.characterImages).some(image => image.storageKey === choice.storageKey
+        && choice.resultId === node.id + ":character-image:" + image.storageKey);
+    return !choice.resultId && (isEntityAssetNode(node) ? canvasEntityNodeImage(node) : canvasNodeImage(node))?.storageKey === choice.storageKey;
+}
+
+/** Studio edits use the same exact owner/physical Clip address and strict
+ * revision fence as the H3 editor. Capture the user's displayed selection and
+ * only remake the patch after a proven rejection if that selection is unchanged. */
+export async function saveShotStoryboardEdit(input: {
+    episodeId: string; projectId: string; segmentId: string; shotId: string;
+    production: EpisodeProduction; canvas: Row; choice: ShotStoryboardChoice | null;
+}): Promise<EpisodeProduction> {
+    const { episodeId, projectId, segmentId, shotId } = input;
+    const choice = input.choice && { ...input.choice };
+    const conflict = () => new Error(i18n.t("canvasRecovery.h3StoryboardConflict"));
+    const address = (canvas: Row) => {
+        if (canvas.id !== projectId || !Number.isInteger(canvas.revision)) throw conflict();
+        const target = segmentExecutionIndex(canvas.nodes, { kind: "episode", id: episodeId }, { targetIds: new Set([segmentId]) }).byTarget.get(segmentId);
+        if (!target) throw conflict();
+        return { nodeId: target.nodeId, segmentId: target.segmentId };
+    };
+    const before = address(input.canvas);
+    const readShot = (production: EpisodeProduction) => {
+        const director = production.draft.director;
+        if (production.episodeId && production.episodeId !== episodeId) throw conflict();
+        if (!director || !rows(director.source.segments).some(segment => segment.id === segmentId && Array.isArray(segment.shot_ids) && segment.shot_ids.includes(shotId))) throw conflict();
+        const shot = rows(director.source.shots).find(row => row.id === shotId);
+        if (!shot) throw conflict();
+        return { director, shot };
+    };
+    const shown = readShot(input.production);
+    const baseline = shotStoryboardSelectionKey(shown.director, shown.shot);
+    const identity = canonicalProduction([shown.shot.id, shown.shot.timeline_id, shown.shot.source_scene_id, shown.shot.scene_id]);
+    return retryStoryboardRevisionOnce(async retry => {
+        let production = input.production, canvas = input.canvas;
+        if (retry) {
+            const signal = new AbortController().signal;
+            const [fresh, episode] = await Promise.all([fetchEpisodeProduction(episodeId, signal), fetchBackendDramaEpisode(episodeId, signal)]);
+            production = fresh.production;
+            if (episode.episode?.id !== episodeId || episode.episode.canvasId !== projectId || !episode.canvas) throw conflict();
+            canvas = episode.canvas;
+        }
+        const current = address(canvas);
+        if (current.nodeId !== before.nodeId || current.segmentId !== before.segmentId) throw conflict();
+        const { director, shot } = readShot(production);
+        if (canonicalProduction([shot.id, shot.timeline_id, shot.source_scene_id, shot.scene_id]) !== identity) throw conflict();
+        if (shotStoryboardSelectionKey(director, shot) !== baseline) {
+            if (choiceMatchesState(shotStoryboardState(director, shot), choice, projectId)) return production;
+            throw conflict();
+        }
+        if (choice && !choiceStillAvailable(canvas.nodes, choice)) throw conflict();
+        const operation = buildShotStoryboardOperation({ director, projectId, segmentId, shot, shotInput: director.shotInputs[shotId], choice });
+        if (!operation) return production;
+        return (await editEpisodeProduction(episodeId, production.revision, [{ ...operation,
+            canvasEdit: { projectId, ...current, expectedCanvasRevision: canvas.revision },
+        }])).production;
+    });
 }

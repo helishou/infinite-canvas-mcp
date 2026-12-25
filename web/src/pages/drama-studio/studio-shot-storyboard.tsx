@@ -4,9 +4,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
 import {
-    buildShotStoryboardOperation, shotStoryboardImageEnabled, shotStoryboardState, type ShotStoryboardChoice,
+    saveShotStoryboardEdit, shotStoryboardImageEnabled, shotStoryboardState, type ShotStoryboardChoice,
 } from "@/lib/production-shot-storyboard";
-import { backendMediaUrl, backendThumbUrl, editEpisodeProduction } from "@/services/backend-api";
+import { backendMediaUrl, backendThumbUrl } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { choiceKey, compositionChoices, shotImageThumb } from "./studio-shot-references";
@@ -44,8 +44,6 @@ export function StudioShotStoryboardFrame({ ep, dramaId, segmentId, shotId, shot
     const director = production.draft?.director;
     if (!shot || !director) return null;
 
-    const revision = production.revision;
-    const directorRow = director as unknown as Record<string, any>;
     const nodes = rows(canvas.data?.nodes) as CanvasNodeData[];
     const choices = compositionChoices(nodes);
     const byKey = new Map(choices.map(choice => [choice.value, choice]));
@@ -59,19 +57,11 @@ export function StudioShotStoryboardFrame({ ep, dramaId, segmentId, shotId, shot
 
     async function save(choice: ShotStoryboardChoice | null) {
         if (busy) return;
-        let operation;
-        try {
-            operation = buildShotStoryboardOperation({
-                director: directorRow, projectId: ep.canvasId, segmentId, shot: shot!, shotInput: directorRow.shotInputs?.[shotId], choice,
-            });
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : String(error));
-            return;
-        }
-        if (!operation) return;
+        if (!canvas.data) return;
         setSaving(true);
         try {
-            const { production: saved } = await editEpisodeProduction(ep.id, revision, [operation]);
+            const saved = await saveShotStoryboardEdit({ episodeId: ep.id, projectId: ep.canvasId!, segmentId, shotId,
+                production: production!, canvas: canvas.data, choice });
             await client.cancelQueries({ queryKey: productionQuery.queryKey, exact: true });
             client.setQueryData(productionQuery.queryKey, prior => prior && prior.revision > saved.revision ? prior : saved);
             void client.invalidateQueries({ queryKey: canvasQuery.queryKey, exact: true });

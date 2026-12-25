@@ -597,3 +597,68 @@ test("reference edits do not ask to repair Picture citations or post a prompt ed
         assert.equal(request.ops[0].referenceBaseline, clipReferencePolicyBaseline(clip, (formalDirector().source.segments as Record<string, unknown>[])[0]));
     }
 });
+
+
+test("H3 recovers one rejected image save over unrelated canvas/owner edits, never overwrites a changed slot or moved target", async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const image = (id: string, storageKey: string) => ({ id, assetId: id, role: "storyboard", mediaType: "image", storageKey, enabled: true });
+    const beforeSlots = [{ id: "s1", duration: .5, referenceBindingId: "one" }, { id: "s2", duration: .5, referenceBindingId: "two" }];
+    const beforeRefs = [image("one", "image:old-one"), image("two", "image:old-two")];
+    const ownerNode = node();
+    const base = { ...ownerNode.metadata!.segments![0], storyboardShots: beforeSlots, referenceBindings: beforeRefs, prompt: "saved prompt" };
+    const desired = { ...base, referenceBindings: [beforeRefs[0], image("two", "image:chosen")] };
+    const request = { nodeId: "H3", segmentId: "canvas-clip", baselineSegment: base, segment: desired, readBackSegment: false };
+    let phase: "independent" | "refresh" | "same" | "deleted" | "moved" | "owner" | "fulfilled" | "twice" | "unknown" | "source";
+    let writes: any[] = [];
+    let fresh = false;
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const director = formalDirector();
+        const refs = fresh ? [image("one", "image:other-shot"), image(phase === "refresh" ? "two-new-cache-id" : "two", phase === "same" ? "image:someone-else" : phase === "fulfilled" ? "image:chosen" : "image:old-two")] : beforeRefs;
+        if (fresh) {
+            (director.source.shots as any[])[1].title = "new independent text";
+            if (phase === "source") (director.source.shots as any[])[1].scene_id = "MOVED";
+            if (phase === "deleted") {
+                (director.source.segments as any[])[0].shot_ids = ["s1"];
+                (director.source.shots as any[]).pop();
+            }
+        }
+        const slots = fresh && phase === "deleted" ? [beforeSlots[0]] : fresh && phase === "refresh" ? [beforeSlots[0], { ...beforeSlots[1], referenceBindingId: "two-new-cache-id" }] : beforeSlots;
+        const live = { ...ownerNode, id: fresh && phase === "moved" ? "H3-NEW" : "H3", metadata: { segments: [{ ...base, storyboardShots: slots, referenceBindings: refs }] } };
+        if (path.endsWith("/production-context")) return Response.json({ context: { canvasId: "canvas", owner: { kind: "episode", id: fresh && phase === "owner" ? "other" : "ep" } } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: fresh ? 4 : 3, nodes: [live] } });
+        if (path.endsWith("/production")) return Response.json({ production: { revision: fresh ? 11 : 10, draft: { director } } });
+        if (path.endsWith("/storyboard-track")) return Response.json({ tracks: { "canvas-clip": { storyboardShots: slots, referenceBindings: refs, duration: 1 } } });
+        if (path.endsWith("/ops")) {
+            writes.push(JSON.parse(String(init?.body)));
+            if (!fresh || phase === "twice") {
+                fresh = true;
+                return Response.json({ code: phase === "unknown" ? "IDEMPOTENCY_CONFLICT" : "CLIP_CANVAS_REVISION_CHANGED", error: "fixture conflict" }, { status: 409 });
+            }
+            return Response.json({ production: {} });
+        }
+        throw new Error("unexpected " + path);
+    };
+    const service = createProductionEditing("canvas", () => ownerNode, async () => {});
+    for (phase of ["independent", "refresh", "same", "deleted", "moved", "owner", "fulfilled", "twice", "unknown", "source"] as const) {
+        writes = []; fresh = false;
+        if (phase === "independent" || phase === "refresh" || phase === "fulfilled") {
+            assert.equal((await service.replaceStoryboardTrack(request)).sourceSaved, true, phase);
+            assert.equal(writes.length, phase === "fulfilled" ? 1 : 2, phase);
+            if (phase !== "fulfilled") {
+                assert.notEqual(writes[0].operationId, writes[1].operationId);
+                assert.equal(writes[1].expectedRevision, 11);
+                const [op] = writes[1].ops;
+                assert.equal(op.canvasEdit.expectedCanvasRevision, 4);
+                assert.deepEqual(op.shots.map((shot: any) => shot.id), ["s2"]);
+                assert.equal(op.shots[0].title, "new independent text");
+                assert.equal(op.keyframeBindings[0].storageKey, "image:chosen");
+                assert.equal(Object.hasOwn(op, "prompt"), false);
+            }
+        } else {
+            await assert.rejects(service.replaceStoryboardTrack(request), phase);
+            assert.equal(writes.length, phase === "twice" ? 2 : 1, phase);
+        }
+    }
+});

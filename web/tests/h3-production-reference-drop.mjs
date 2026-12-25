@@ -116,6 +116,9 @@ try {
     await once(api, "listening");
     const base = "http://127.0.0.1:" + api.address().port;
     const writes = [];
+    // Inject a genuine competing SQLite commit between the editor's GET and
+    // the first production POST; neither response nor revision is mocked.
+    let interfereWithStoryboard;
     {
         const loaded = new Set();
         await checkCanvasSurface(project(), async ({ page, canvas, theme, reopen }) => {
@@ -452,7 +455,7 @@ try {
                     assert.ok(compiled.compiledPrompt.includes(cue), compiled.compiledPrompt);
                 }
             };
-            const pickShot = async (id, key, replace = false, noOp = false) => {
+            const pickShot = async (id, key, replace = false, noOp = false, expectedWrites = 1) => {
                 await openShotTrack();
                 const count = writes.length;
                 if (replace) {
@@ -461,16 +464,47 @@ try {
                 } else await shotCell(id).click();
                 await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
                 await pickNode(key);
-                if (!noOp) await waitForWrite(count + 1, "production:clip-storyboard", left);
+                if (!noOp) await waitForWrite(count + expectedWrites, "production:clip-storyboard", left);
                 else {
                     await page.waitForTimeout(350);
                     assert.equal(writes.length, count, "selecting the same archived image should be a no-op");
                 }
                 await openShotTrack();
             };
-            await pickShot("s2", "alternate");
-            await verifyTrack({ s1: undefined, s2: "image:alternate" });
-            await pickShot("s1", "alternate");
+            interfereWithStoryboard = async () => {
+                db.applyCanvasProjectOperations(canvasId, Number(project().revision), [{
+                    type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { seed: 823411 },
+                }, { type: "update_node", id: "alternate", patch: { position: { x: 554, y: 11 } } }], {
+                    operationId: "concurrent-setting-and-node-move-" + theme, runtimeWrite: true, source: { kind: "system" },
+                });
+                if (theme === "light") return; // Canvas-only revision conflict.
+                // In dark mode the owner revision ALSO changes. This adds a lower
+                // shot's image, shifting the pending shot from Picture 1 to 2.
+                const shotId = "s1", bindingId = "other-editor-panel", assetId = "storyboard:" + bindingId;
+                const result = await fetch(base + productionPath + "/ops", { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ operationId: "other-editor-bind-" + theme, expectedRevision: service.get(productionOwner).revision,
+                        ops: [{ type: "replace_director_clip_storyboard", patch: true, segmentId: left.id,
+                            canvasEdit: { projectId: canvasId, nodeId: left.nodeId, segmentId: left.segmentId, expectedCanvasRevision: project().revision },
+                            shots: [{ id: shotId, keyframes: [{ id: "KF:s1:storyboard", assetId, anchor: "opening",
+                                selection: { mode: "selected_result", resultId: "image:prop" }, subjectIds: [], retain: [], exclude: [], requiredForSubmission: true }] }],
+                            shotInputs: { s1: { keyframePolicy: "reuse", keyframeAssetId: assetId, assetIds: [assetId] } },
+                            keyframeBindings: [{ shotId, bindingId, assetId, storageKey: "image:prop" }] }],
+                    }) });
+                assert.equal(result.status, 200, JSON.stringify(await result.json()));
+            };
+            const beforeRetry = writes.length;
+            await pickShot("s2", "alternate", false, false, 2);
+            assert.deepEqual(writes.slice(beforeRetry).map(r => r.status), [409, 200]);
+            assert.equal(row(left).seed, 823411, "rebased binding must not discard unrelated concurrent changes");
+
+            assert.deepEqual(project().nodes.find(n => n.id === "alternate").position, { x: 554, y: 11 });
+            assert.deepEqual(writes.at(-1).request.ops[0].shots.map(s => s.id), ["s2"], "retry is a one-Shot patch");
+            await verifyTrack({ s1: theme === "light" ? undefined : "image:prop", s2: "image:alternate" });
+            if (theme === "dark") {
+                assert.ok(row(left).prompt.includes("Use <Picture 2> as the composition reference for shot 2."));
+                assert.deepEqual(writes.slice(beforeRetry).map(r => r.body.code || "ok"), ["REVISION_CONFLICT", "ok"]);
+            }
+            await pickShot("s1", "alternate", theme === "dark");
             await verifyTrack({ s1: "image:alternate", s2: "image:alternate" });
             assert.notEqual(savedTrack()[0].referenceBindingId, savedTrack()[1].referenceBindingId);
             assert.notEqual(findShot("s1").keyframes[0].assetId, findShot("s2").keyframes[0].assetId);
@@ -479,6 +513,33 @@ try {
             await pickShot("s2", "extra", true);
             await verifyTrack({ s1: "image:alternate", s2: "image:extra" });
             await pickShot("s2", "extra", true, true);
+            await verifyTrack({ s1: "image:alternate", s2: "image:extra" });
+            // Another editor removes the very image we are replacing. This is
+            // a real committed production change, not a simulated 409 message.
+            await openShotTrack();
+            await shotCell("s2").dblclick();
+            await page.getByRole("button", { name: "从画布替换" }).click();
+            await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
+            const beforeCollision = writes.length;
+            interfereWithStoryboard = async () => {
+                const prior = savedTrack().find(slot => slot.id === "s2").referenceBindingId;
+                const result = await fetch(base + productionPath + "/ops", { method: "POST",
+                    headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+                        operationId: "other-editor-unbind-" + theme, expectedRevision: service.get(productionOwner).revision,
+                        ops: [{ type: "replace_director_clip_storyboard", patch: true, segmentId: left.id,
+                            canvasEdit: { projectId: canvasId, nodeId: left.nodeId, segmentId: left.segmentId, expectedCanvasRevision: project().revision },
+                            shots: [{ id: "s2", keyframes: [] }], shotInputs: { s2: { keyframePolicy: "none", assetIds: [] } },
+                            removedStoryboardBindingIds: [prior] }],
+                    }) });
+                assert.equal(result.status, 200, JSON.stringify(await result.json()));
+            };
+            await pickNode("alternate");
+            await page.getByText(/本段分镜已在别处修改|storyboard changed elsewhere/i).first().waitFor();
+            assert.deepEqual(writes.slice(beforeCollision).map(r => r.status), [409], "no second POST overwrites the competing edit");
+            await openShotTrack();
+            await verifyTrack({ s1: "image:alternate", s2: undefined });
+            errors.length = 0;
+            await pickShot("s2", "extra");
             await verifyTrack({ s1: "image:alternate", s2: "image:extra" });
             for (const shotId of ["s2", "s1"]) {
                 const count = writes.length;
@@ -518,6 +579,12 @@ try {
                     if (stores.media.meta(key)) { await route.fulfill({ contentType: "image/png", body: await stores.media.read(key) }); return true; }
                 }
                 if (pathname.startsWith(productionPath) || /^\/canvas\/projects\/[^/]+\/(?:ops|storyboard-track|text)$/.test(pathname)) {
+                    if (pathname === productionPath + "/ops" && interfereWithStoryboard
+                        && req.postDataJSON()?.ops?.[0]?.type === "replace_director_clip_storyboard") {
+                        const edit = interfereWithStoryboard;
+                        interfereWithStoryboard = undefined;
+                        await edit();
+                    }
                     const res = await fetch(base + pathname + url.search, { method: req.method(),
                         ...(req.method() === "GET" ? {} : { headers: { "Content-Type": "application/json" }, body: req.postData() }) });
                     const json = await res.json();

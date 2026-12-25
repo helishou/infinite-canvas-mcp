@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Bind or replace a shot image while the canvas is updating another input. After a revision conflict, the same image edit should save once and preserve the other change. If another editor changes or removes that shot’s image instead, their selection must remain intact.
 - Bind an image to shot 2 in the storyboard lane: the editable prompt must show its composition cue before submission. Replace, reorder, remove and reopen the Clip; only the managed cue should move or disappear.
 - Disconnect the selected video engine, save a single Clip’s 900p or several Clips’ 1080p tier and reopen Studio. The saved tier must remain selectable without claiming a pixel size. Restore the engine and preflight; unsupported tiers are reported for their individual Clips without a default-resolution submission.
 

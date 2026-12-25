@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-    buildShotStoryboardOperation, shotStoryboardBindingId, shotStoryboardImageEnabled, shotStoryboardState,
+    buildShotStoryboardOperation, saveShotStoryboardEdit, shotStoryboardBindingId, shotStoryboardImageEnabled, shotStoryboardState,
 } from "./production-shot-storyboard.js";
 
 const ASSET_ID = "storyboard:binding-shot-a";
@@ -121,4 +121,76 @@ test("分镜图启用判定：skip 模式只认手动选定的图", () => {
     assert.equal(shotStoryboardImageEnabled({ storyboardImageMode: "skip" }, { storageKey: "image:new", manualStoryboardSelection: true }, frame), true);
     assert.equal(shotStoryboardImageEnabled({ storyboardImageMode: "skip" }, { storageKey: "image:new" }, { selection: { mode: "selected_result", resultId: "image:new" } }), true);
     assert.equal(shotStoryboardImageEnabled({ storyboardImageMode: "skip" }, undefined, frame), false);
+});
+
+test("a shared keyframe asset is forked for replacement and retained for removal", () => {
+    const director = directorWith(shotWithFrame());
+    director.source.shots.push(shotWithFrame("shot-b"));
+    director.source.segments[0].shot_ids.push("shot-b");
+    const base = { director, projectId: "proj-1", segmentId: "SEG_1", shot: director.source.shots[0], shotInput: director.shotInputs["shot-a"] };
+    const replaced = asOp(buildShotStoryboardOperation({ ...base, choice }));
+    assert.notEqual(replaced.keyframeBindings[0].assetId, ASSET_ID);
+    const removed = asOp(buildShotStoryboardOperation({ ...base, choice: null }));
+    assert.equal(removed.removedStoryboardBindingIds, undefined);
+    assert.equal(director.source.shots[1].keyframes[0].assetId, ASSET_ID);
+});
+
+
+test("Studio retries only a rejected, unchanged shot image command against its exact physical Clip", async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const observedDirector = directorWith(shotWithFrame());
+    const observed = { revision: 7, draft: { director: observedDirector } } as any;
+    const target = { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "episode", segments: [{ id: "clip", productionClipProjection: { targetId: "SEG_1" } }] } };
+    const image = { id: choice.nodeId, type: "image", metadata: { storageKey: choice.storageKey } };
+    const observedCanvas = { id: "proj-1", revision: 3, nodes: [target, image] };
+    let phase: "independent" | "refresh" | "same" | "deleted" | "moved" | "clip" | "media" | "fulfilled" | "twice" | "unknown" | "scene";
+    let writes: any[] = [];
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith("/ops")) {
+            writes.push(JSON.parse(String(init?.body)));
+            if (writes.length === 1 || phase === "twice") return Response.json({ code: phase === "unknown" ? "IDEMPOTENCY_CONFLICT" : "REVISION_CONFLICT" }, { status: 409 });
+            return Response.json({ production: { revision: 9 } });
+        }
+        if (path.endsWith("/production")) {
+            const director = structuredClone(observedDirector);
+            director.source.shots[0].keyframes[0].retain.push("新独立构图说明");
+            if (phase === "refresh") {
+                director.assets[ASSET_ID].canvasReferenceBindingId = "refreshed-id";
+                director.assets[ASSET_ID].status = "generated";
+            }
+            if (phase === "scene") (director.source.shots[0] as any).scene_id = "MOVED";
+            if (phase === "same") director.assets[ASSET_ID].storageKey = "image:another-person";
+            if (phase === "fulfilled") {
+                director.assets[ASSET_ID].storageKey = choice.storageKey;
+                director.assets[ASSET_ID].nodeId = choice.nodeId;
+                director.source.shots[0].keyframes[0].sourceNode.nodeId = choice.nodeId;
+            }
+            if (phase === "deleted") director.source.shots = [];
+            return Response.json({ production: { revision: 8, draft: { director } } });
+        }
+        if (path.endsWith("/drama/episodes/episode")) return Response.json({ episode: { id: "episode", canvasId: "proj-1" }, canvas: { ...observedCanvas, revision: 4,
+            nodes: [{ ...target, id: phase === "moved" ? "different-h3" : target.id, metadata: { ...target.metadata, segments: [{ ...target.metadata.segments[0], id: phase === "clip" ? "new-clip" : "clip" }] } },
+                { ...image, metadata: { storageKey: phase === "media" ? "image:changed" : choice.storageKey } }] } });
+        throw new Error("unexpected " + path);
+    };
+    const run = () => saveShotStoryboardEdit({ episodeId: "episode", projectId: "proj-1", segmentId: "SEG_1", shotId: "shot-a", production: observed, canvas: observedCanvas, choice });
+    for (phase of ["independent", "refresh", "same", "deleted", "moved", "clip", "media", "fulfilled", "twice", "unknown", "scene"] as const) {
+        writes = [];
+        if (phase === "independent" || phase === "refresh" || phase === "fulfilled") {
+            assert.equal((await run()).revision, phase === "fulfilled" ? 8 : 9, phase);
+            assert.equal(writes.length, phase === "fulfilled" ? 1 : 2, phase);
+            if (phase !== "fulfilled") {
+                assert.equal(writes[1].expectedRevision, 8);
+                const [op] = writes[1].ops;
+                assert.deepEqual(op.canvasEdit, { projectId: "proj-1", nodeId: "h3", segmentId: "clip", expectedCanvasRevision: 4 });
+                assert.deepEqual(op.shots[0].keyframes[0].retain, ["保留构图", "新独立构图说明"]);
+                assert.deepEqual(op.shots.map((shot: any) => shot.id), ["shot-a"]);
+            }
+        } else {
+            await assert.rejects(run(), phase);
+            assert.equal(writes.length, phase === "twice" ? 2 : 1, phase);
+        }
+    }
 });
