@@ -19,3 +19,6 @@ fs.rmSync(target, { recursive: true, force: true });
 // 目录复制走异步 cp:部分 Node 22 的 Windows 构建里 fs.cpSync 递归复制会直接终止进程
 // (0xC0000409,无异常无输出),整个构建表现为静默失败。
 await cp(source, target, { recursive: true, dereference: false });
+
+// Build the standalone formal source validator for the same application distribution.
+await import("./bundle-production-validator.mjs");
