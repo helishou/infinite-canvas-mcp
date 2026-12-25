@@ -91,7 +91,14 @@ test("waitReason：账号/作品空位、参考图生成中、未放行生图、
         (f.pipeline as any).poolOwners.video = [{
             kind: "segment_video", dramaId: "d2", dramaName: "另一部戏", label: "段视频重跑", episodeNumber: 2, startedAt: "2026-12-25T14:36:07.000Z",
         }];
-        assert.match(wait() || "", /等待作品空位：段视频同时生成 4 个已满（占用：《另一部戏》 第2集 段视频重跑 · 22:36 起），完成一个后提交/);
+        const owner = (f.pipeline as any).poolOwners.video[0];
+        assert.equal(wait(), "等待作品空位：段视频同时生成 4 个已满（占用：《另一部戏》 第2集 段视频重跑 · 2026-12-25 14:36 UTC 起），完成一个后提交");
+        owner.startedAt = "2026-12-26T00:36:07+08:00"; // UTC is still the previous date.
+        assert.match(wait() || "", /段视频重跑 · 2026-12-25 16:36 UTC 起/);
+        for (const unknownStart of ["2026-12-26T00:36:07", "invalidZ"]) {
+            owner.startedAt = unknownStart;
+            assert.match(wait() || "", /（占用：《另一部戏》 第2集 段视频重跑），/);
+        }
         (f.pipeline as any).poolOwners.video = [{
             kind: "segment_video", dramaId: DRAMA, dramaName: "", label: "本集段视频", episodeNumber: 1, startedAt: null,
         }];

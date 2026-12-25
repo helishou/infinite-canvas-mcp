@@ -79,9 +79,9 @@ function occupantSuffix(input: StatusInput, pool: PoolName) {
     const describe = (item: PoolOccupant) => {
         const who = item.dramaId === input.dramaId ? "本剧" : `《${item.dramaName || item.dramaId}》`;
         const episode = item.episodeNumber ? ` 第${item.episodeNumber}集` : "";
-        const started = item.startedAt && Number.isFinite(Date.parse(item.startedAt))
-            ? ` · ${new Date(item.startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })} 起`
-            : "";
+        // waitReason is shared text: never guess a viewer's zone from the backend host.
+        const at = item.startedAt && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(item.startedAt) ? Date.parse(item.startedAt) : NaN;
+        const started = Number.isFinite(at) ? ` · ${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC 起` : "";
         return `${who}${episode} ${item.label || item.kind}${started}`;
     };
     const shown = occupants.slice(0, 3).map(describe).join("；");
