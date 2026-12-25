@@ -94,6 +94,7 @@ import { orderStudioQueue } from "./studio-queue-order";
 import { studioQueueProjection, studioQueueMatches, unlistedStudioFailures } from "./studio-queue-projection";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
+import { pendingScriptReviews, rescriptPollResult } from "./studio-script-review";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
@@ -414,7 +415,7 @@ const JOB_STATUS_LABEL: Record<string, string> = {
     running: "生成中", queued: "排队中", waiting: "排队中", pending: "排队中",
     succeeded: "已完成", success: "已完成", done: "已完成", completed: "已完成",
     failed: "失败", error: "失败", retry: "重试中", rejected: "提交被拒绝",
-    cancelled: "已取消", canceled: "已取消", paused: "已暂停",
+    cancelled: "已取消", canceled: "已取消", paused: "已暂停", awaiting_review: "剧本待确认",
     // 暂停取消：后端把 running 退回 queued 并写 error=paused_by_user，展示层按中文状态呈现。
     paused_by_user: "已暂停取消", canceled_by_user: "已取消", cancelled_by_user: "已取消",
     checking: "检查中", compiling: "编译中", applying: "应用中", blocked: "等待上游",
@@ -571,7 +572,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     const jobs = (status.jobs || []).map((job) => [
         job.id, job.stage, job.kind, job.status, job.attempt, job.episodeId, job.error,
         job.retryExhausted, job.retryBlockReason, job.retryVersion, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
-        job.runtimeTaskId, job.waitKind, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
+        job.runtimeTaskId, job.waitKind, job.waitReason, job.manualRescriptId, (job.scriptProposalReview as { operationId?: string } | undefined)?.operationId, Array.isArray(job.attempts) ? job.attempts.length : 0,
     ].join("\u0001")).join("\u0002");
     // segmentJobs 必须进签名：段提示词/段视频是独立通道（后端 status 的 jobs 已剔除 segment_*，
     // 它们只出现在 segmentJobs），签名只看 jobs+jobCounts 时，段行状态变化（queued→running→succeeded）
@@ -583,7 +584,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
         job.canvasProjectId, job.canvasNodeId, job.canvasSegmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
-        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail,
+        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail, job.operationId,
     ].join("\u0001")).join("\u0002");
     return [
         status.pipelineState, status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
@@ -1094,6 +1095,7 @@ function DramaStudioInner() {
     // 重新改编按集独立（影策每集一个 rescript.isPending）：改编 A 集不占住 B 集的改编按钮，
     // 也不把全局 busy 置真影响其它页签操作。按钮各自显示「改编中…」loading。
     const [rescriptingIds, setRescriptingIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+    const rescriptInFlight = useRef(new Set<string>());
     const markRescripting = (id: string, on: boolean) => setRescriptingIds((prev) => updateRescriptingIds(prev, id, on));
     // 成片合成同样按集独立（影策 composeFinal.isPending）：合成 A 集不把 B 集的合成按钮改成「合成中…」，
     // 也不占住改编/段生成等其它操作。
@@ -1221,6 +1223,7 @@ function DramaStudioInner() {
     const pipelineAllDone = episodes.length > 0 && counts["已完成"] === episodes.length && Boolean(pipeline?.jobs?.length) && allJobs.every((j) => String(j.status || "").toLowerCase() === "succeeded");
     // 在制集只有完成且作业全成功时才收起控制；建档刚完成不能被误报为全剧完成。
     const showProductionControls = !pipelineAllDone || paused;
+    const scriptReviews = useMemo(() => pendingScriptReviews(pipeline).filter(review => episodes.some(ep => ep.id === review.episodeId && !ep.archived)), [pipeline, episodes]);
     const formalRecoveryItems = useMemo(() => pipelineRecoveryItems(pipeline, episodes), [pipeline, episodes]);
     const batchRecoveryJobs = useMemo(() => studioBulkRetryTargets(formalRecoveryItems), [formalRecoveryItems]);
     const pipelineFailedCount = formalRecoveryItems.length;
@@ -1235,27 +1238,29 @@ function DramaStudioInner() {
      */
     const runRescript = async (episodeId: string, instruction?: string, model?: string, options?: Record<string, unknown>) => {
         if (!dramaId) throw new Error("尚未选择剧目");
-        // 影策 RescriptDramaEpisode → requestDramaWork：显式改编先恢复制作，再提交重拆镜。
-        // 恢复失败（预算/模型）会抛错，由调用方就地提示，不把作业排进永远不派发的队列。
-        await resumeIfPaused();
+        // 重编由后端原子接纳，仅临时恢复该集的 script。先调用全剧 resume 会放行旧段或其他集。
         const res = await rewriteDramaEpisodeScript(episodeId, { instruction, model, options });
         if (!res?.ok) throw new Error("重新改编提交失败");
+        if (activePipelineOwner.current !== pipelineOwner) return "ended" as const;
         // 新作业排在队列尾部（排队桶按加入时间升序），面板只露出前几行时用户会以为没提交。
         // 展开队列并在该集作业到达后滚到可见位置。
         setQueueOpen(true);
         setQueueFocusEpisode(episodeId);
         const deadline = Date.now() + 6 * 60 * 1000;
         let failed = "";
-        let done = false;
+        let outcome: "done" | "review" | "submitted" | "ended" = "submitted";
         let failedStreak = 0;
         while (Date.now() < deadline) {
-            const status = await fetchDramaPipelineStatus(dramaId);
+            if (activePipelineOwner.current !== pipelineOwner) return "ended" as const;
+            const status = await fetchDramaPipelineStatus(dramaId).catch(() => null);
             // 改编脚本作业是真 pipeline job；本循环独占等待时若不同步队列共用的 pipeline state，
             // 队列/状态栏会一直读改编提交前的旧快照（0 运行中），看起来像「改编没进队列」。
             // 用同一份 signature 去重，避免无变化也触发整页重渲染。
             if (status?.ok) setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(status) ? prev : status);
-            const job = (status?.jobs || []).find((j) => String(j.episodeId) === episodeId && String(j.stage) === "script");
-            if (job && String(job.status) === "succeeded") { done = true; break; }
+            const candidates = (status?.jobs || []).filter((j) => String(j.episodeId) === episodeId && String(j.stage) === "script" && (!res.jobId || j.id === res.jobId));
+            const job = (res.manualRescriptId ? candidates.find(j => j.manualRescriptId === res.manualRescriptId) : undefined) || candidates[0];
+            const terminal = status?.ok ? rescriptPollResult(job, res.manualRescriptId) : undefined;
+            if (terminal) { outcome = terminal; break; }
             // 后端失败会带退避自动 requeue，单次 failed 是重试中间态；连续多次仍 failed 才判终态。
             if (job && String(job.status) === "failed") {
                 failedStreak += 1;
@@ -1263,10 +1268,9 @@ function DramaStudioInner() {
             } else failedStreak = 0;
             await new Promise((resolve) => setTimeout(resolve, 2000));
         }
-        setPipeline(await fetchDramaPipelineStatus(dramaId));
-        await refreshAll();
+        await Promise.allSettled([readPipeline(), refreshAll()]);
         if (failed) throw new Error(failed);
-        return done;
+        return outcome;
     };
 
     /** 影策「全部生成视频·N集」确认弹窗（对齐 detail.tsx:320-328），确认后启动全自动流水线。 */
@@ -1412,6 +1416,7 @@ function DramaStudioInner() {
 
     const selectedId = query.get("episodeId");
     const current: StudioEpisode | undefined = episodes.find((ep) => ep.id === selectedId) || episodes[0];
+    const currentScriptReview = scriptReviews.find(review => review.episodeId === current?.id);
     // 导演面板「总流程」排后端剧目六段（选题/大纲/剧本/资产/分镜/成片）：完成度与下一步都由 /drama/:id/stage 给。
     // 分集游标与信号只作为画布工作区单独开面板时的兜底，不在制作台里冒充剧目进度。
     useEffect(() => {
@@ -3072,8 +3077,8 @@ function DramaStudioInner() {
                                 >
                                     <Icon className="hidden size-4 shrink-0 min-[375px]:block" aria-hidden />
                                     {tab}
-                                    {tab === "待处理" && inbox.length ? (
-                                        <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
+                                    {tab === "待处理" && inbox.length + scriptReviews.length > 0 ? (
+                                        <span className={cn("ml-0.5 min-w-[18px] rounded-full px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums", inbox.length ? "bg-rose-500" : "bg-amber-600")}>{inbox.length + scriptReviews.length}</span>
                                     ) : null}
                                 </button>
                             );
@@ -3546,11 +3551,16 @@ function DramaStudioInner() {
                                     composing={composingIds.has(current.id)}
                                     paused={paused}
                                     onAutoResume={resumeIfPaused}
+                                    scriptReview={currentScriptReview}
+                                    onScriptReviewChanged={() => Promise.allSettled([readPipeline(), refreshAll()]).then(() => undefined)}
                                     scriptProcessJob={scriptProcessJob}
                                     onOpenScriptProcess={openScriptProcess}
                                     onDiscussShot={discussShotWithDirector}
                                     onRescript={() => void (async () => {
                                         const rescriptId = current.id;
+                                        if (currentScriptReview) { openWorkspace("story"); message.info(t("studioScriptReview.pollNotice")); return; }
+                                        if (rescriptInFlight.current.has(rescriptId)) return;
+                                        rescriptInFlight.current.add(rescriptId);
                                         markRescripting(rescriptId, true);
                                         try {
                                             // 写作技能真实注入：选中「分镜拆分」技能时，取其 SKILL.md 方法要点作为 instruction
@@ -3599,16 +3609,19 @@ function DramaStudioInner() {
                                                     transitionMode: studioSettings.transitionMode, transitionMs: studioSettings.transitionMs, pacing: studioSettings.pacing,
                                                 },
                                             };
-                                            const done = await runRescript(current.id, finalInstruction, studioSettings.planModel || undefined, rescriptOptions);
+                                            const outcome = await runRescript(current.id, finalInstruction, studioSettings.planModel || undefined, rescriptOptions);
+                                            if (activePipelineOwner.current !== pipelineOwner) return;
+                                            if (outcome === "review") { message.info(t("studioScriptReview.pollNotice")); return; }
+                                            if (outcome === "ended") { message.info(t("studioScriptReview.ended")); return; }
                                             const how = skillRef || beats.length
                                                 ? `已按${skillRef ? `写作技能「${skillRef.title}」` : ""}${skillRef && beats.length ? "与" : ""}${beats.length ? "钩子/悬念设置" : ""}`
                                                 : "已";
-                                            message.success(done ? `${how}重新改编本集，分镜已重拆并同步画布` : "已提交重新改编，分镜正在后台重拆，完成后请刷新查看");
+                                            message.success(outcome === "done" ? `${how}重新改编本集，分镜已重拆并同步画布` : "已提交重新改编，分镜正在后台重拆，完成后请刷新查看");
                                         } catch (error) {
-                                            message.error(`改编失败：${(error as Error).message}`);
-                                        } finally { markRescripting(rescriptId, false); }
+                                            if (activePipelineOwner.current === pipelineOwner) message.error(`改编失败：${(error as Error).message}`);
+                                        } finally { rescriptInFlight.current.delete(rescriptId); markRescripting(rescriptId, false); }
                                     })()}
-                                    rescripting={rescriptingIds.has(current.id)}
+                                    rescripting={rescriptingIds.has(current.id) || (pipeline?.jobs || []).some(job => job.episodeId === current.id && job.stage === "script" && Boolean(job.manualRescriptId) && ["queued", "running"].includes(String(job.status)))}
                                     onCompose={(clips) => void (async () => {
                                         const composeId = current.id;
                                         const manifest = clips.map(c => ({ targetId: c.targetId || "", nodeId: c.nodeId || "", segmentId: c.id,
@@ -3746,6 +3759,8 @@ function DramaStudioInner() {
                     ) : topTab === "待处理" ? (
                         <StudioInboxTab
                             inbox={inbox}
+                            scriptReviews={scriptReviews}
+                            onScriptReview={id => openEpisodeWorkspace(id, "story")}
                             episodes={episodes}
                             loading={inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
                             unavailable={inboxUnavailable || pipelineReadFailed}
@@ -3813,7 +3828,7 @@ function DramaStudioInner() {
                             {filteredQueue.map((job) => {
                                 const rowTone = ["succeeded", "success", "done", "completed"].includes(job.status)
                                     ? "text-emerald-500"
-                                    : ["queued", "waiting", "pending"].includes(job.status)
+                                    : ["queued", "waiting", "pending", "awaiting_review"].includes(job.status)
                                         ? "text-amber-500"
                                         : ["running", "checking", "compiling", "applying"].includes(job.status)
                                             ? "text-foreground"
@@ -3822,7 +3837,7 @@ function DramaStudioInner() {
                                 const waitNote = (job.status === "queued" || job.status === "running") ? job.waitReason || "" : "";
                                 const jobError = ["failed", "error", "rejected", "retry"].includes(job.status) ? localizeJobText(job.error) : "";
                                 const waitKind = studioQueueWaitKind(job);
-                                const statusTitle = waitKind ? t(`studioLayout.queueWait.${waitKind}`) : jobStatusText(job.status);
+                                const statusTitle = waitKind ? t(`studioLayout.queueWait.${waitKind}`) : job.status === "awaiting_review" ? t("studioScriptReview.queueStatus") : jobStatusText(job.status);
                                 const detailText = waitKind && waitNote ? `${statusTitle} · ${waitNote}` : jobError || waitNote || statusTitle;
                                 // 影策 queue-bar.tsx:102：完成作业优先显示结束时间，进行中才回退开始/加入时间。
                                 const timeValue = job.finishedAt || job.startedAt || job.createdAt;
@@ -4135,6 +4150,7 @@ function DramaStudioInner() {
                         <div className="flex flex-wrap items-center gap-2">
                             <JobStatusIcon status={studioQueueWaitKind(queueDetail) ? "waiting" : queueDetail.status || ""} />
                             <div className="text-[11px] text-muted-foreground">状态：{studioQueueWaitKind(queueDetail) ? t(`studioLayout.queueWait.${studioQueueWaitKind(queueDetail)}`) : jobStatusText(queueDetail.status)}</div>
+                            {scriptReviews.some(review => review.jobId === queueDetail.jobId || `pipeline:${review.jobId}` === queueDetail.id) && queueDetail.episodeId ? <button type="button" className="rounded-md border border-border px-2 py-1 text-xs" onClick={() => { setQueueDetail(null); openEpisodeWorkspace(queueDetail.episodeId!, "story"); }}>{t("studioScriptReview.inspect")}</button> : null}
                             <div className="ml-auto flex flex-wrap items-center gap-2">
                                 {queueEpisode ? (
                                     <button type="button" onClick={locateQueueTarget}

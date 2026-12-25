@@ -7,6 +7,7 @@ import { deriveEpisodeProductionStage, dramaNextAction, dramaStageStates, render
 import { freshestStageActivity } from "../drama/stage-activity.js";
 import { learnedRulesCompact } from "../drama/learned-rules.js";
 import { EpisodeProductionService } from "../drama/production.js";
+import { PipelineStore } from "../drama/pipeline-store.js";
 import { missingChapters, proposeEpisodeGrouping, type GroupingChapter } from "../drama/episode-grouping.js";
 import type { BackendEventBus } from "../events.js";
 
@@ -454,8 +455,143 @@ export const scriptBodySchema = z.object({
  * 单集剧本大纲（分场）：一场一行。分场正文回候选，钩子和悬念随分集保存。
  * 集间承接：取上一集剧本大纲的最后一场塞进提示词，避免每集各写各的。
  */
-export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, stores: Pick<Stores, "settings">, base = "/drama/episodes/:episodeId") {
-    type Proposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
+const SCRIPT_PROPOSAL_SCOPE = "script-proposal";
+type ScriptProposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
+const reviewDecisionSchema = z.object({
+    operationId: z.string().trim().min(1),
+    reviewToken: z.string().regex(/^[a-f0-9]{64}$/),
+    decision: z.enum(["apply", "decline"]),
+}).strict();
+type ScriptReviewDecision = z.infer<typeof reviewDecisionSchema>;
+class ScriptReviewError extends Error {
+    constructor(readonly status: number, readonly code: string, message: string) {
+        super(message);
+    }
+}
+
+function readScriptProposalReceipt(db: BackendDatabase, operationId: string) {
+    const hash = db.getOperationReceiptHash(operationId, SCRIPT_PROPOSAL_SCOPE);
+    const receipt = hash && db.getOperationReceipt(operationId, SCRIPT_PROPOSAL_SCOPE, hash);
+    return hash && receipt ? { hash, receipt } : null;
+}
+
+function scriptProposalCandidate(receipt: Record<string, unknown>) {
+    const proposal = receipt.proposal as ScriptProposal | undefined;
+    if (!proposal || typeof proposal.text !== "string" || !proposal.text.trim()
+        || typeof proposal.synopsis !== "string" || typeof proposal.hook !== "string" || typeof proposal.cliffhanger !== "string") {
+        throw new ScriptReviewError(409, "SCRIPT_REVIEW_RECEIPT_INVALID", "原分场候选回执不完整，无法采纳。");
+    }
+    return { text: proposal.text, synopsis: proposal.synopsis, hook: proposal.hook, cliffhanger: proposal.cliffhanger };
+}
+
+function readLiveScriptReview(db: BackendDatabase, pipeline: PipelineStore, episodeId: string, jobId: string) {
+    const episode = db.getDramaEpisode(episodeId);
+    if (!episode) throw new ScriptReviewError(404, "EPISODE_NOT_FOUND", "分集不存在");
+    const job = pipeline.job(jobId);
+    if (!job || job.episode_id !== episode.id || job.drama_id !== episode.dramaId || job.kind !== "script" || job.stage !== "script") {
+        throw new ScriptReviewError(404, "SCRIPT_REVIEW_NOT_FOUND", "分场候选与当前分集作业不匹配。");
+    }
+    const payload = pipeline.jobPayload(job);
+    const marker = payload.scriptProposalReview as { operationId?: unknown } | undefined;
+    const operationId = typeof marker?.operationId === "string" ? marker.operationId : "";
+    if (job.status !== "awaiting_review" || payload.directWrite || !operationId) {
+        throw new ScriptReviewError(409, "SCRIPT_REVIEW_STALE", "原改编作业已不在待确认状态，请刷新。");
+    }
+    if (pipeline.listJobs(episode.dramaId, ["queued", "running", "awaiting_review"]).some(other =>
+        other.id !== job.id && other.episode_id === episode.id && other.kind === "script" && other.stage === "script"
+        && !pipeline.jobPayload(other).directWrite)) {
+        throw new ScriptReviewError(409, "SCRIPT_REVIEW_STALE", "本集已有另一个改编作业，请刷新。");
+    }
+    const stored = readScriptProposalReceipt(db, operationId);
+    if (!stored || stored.receipt.episodeId !== episode.id || stored.receipt.pendingStoryBeats !== true
+        || stored.receipt.reviewRequired !== true || stored.receipt.scriptReviewDecision) {
+        throw new ScriptReviewError(409, "SCRIPT_REVIEW_RECEIPT_INVALID", "原改编候选已不再待确认，请刷新。");
+    }
+    const candidate = scriptProposalCandidate(stored.receipt);
+    const current = { fullPlot: episode.fullPlot, synopsis: episode.synopsis };
+    // Bind the decision to exactly the receipt, job incarnation and script fields the user reviewed.
+    // Other independent production settings and native story-beat edits are deliberately excluded.
+    const reviewToken = createHash("sha256").update(JSON.stringify([
+        episode.id, episode.createdAt, job.id, job.created_at, job.updated_at, job.attempt,
+        job.payload_json, operationId, stored.hash, candidate, current,
+    ])).digest("hex");
+    return { episode, job, operationId, reviewToken, candidate, current, stored };
+}
+
+export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, stores: Pick<Stores, "settings">, base = "/drama/episodes/:episodeId", events?: BackendEventBus) {
+    type Proposal = ScriptProposal;
+    // Use the exact same SQLite connection for script, receipt and releasing the parked job.
+    const pipeline = new PipelineStore(db.db);
+    const respondReviewError = (res: import("express").Response, error: unknown) => {
+        if (error instanceof ScriptReviewError) {
+            res.status(error.status).json({ ok: false, code: error.code, error: error.message });
+        } else {
+            res.status(503).json({ ok: false, code: "SCRIPT_REVIEW_NOT_SAVED",
+                error: "分场候选确认尚未保存，请重试。" });
+            console.error("[script-proposal-review] decision failed", error instanceof Error ? error.message : String(error));
+        }
+    };
+    router.get<Record<string, string>>(`${base}/script-proposal-review/:jobId`, (req, res) => {
+        try {
+            const { episode, job, operationId, reviewToken, candidate, current } = readLiveScriptReview(db, pipeline, String(req.params.episodeId), String(req.params.jobId));
+            res.json({ ok: true, episodeId: episode.id, jobId: job.id, operationId, reviewToken, candidate, current });
+        } catch (error) { respondReviewError(res, error); }
+    });
+    router.post<Record<string, string>>(`${base}/script-proposal-review/:jobId`, (req, res) => {
+        const parsed = reviewDecisionSchema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "候选确认参数无效。" });
+        const { operationId, reviewToken, decision } = parsed.data;
+        const episodeId = String(req.params.episodeId), jobId = String(req.params.jobId);
+        try {
+            db.db.exec("BEGIN IMMEDIATE");
+            const episode = db.getDramaEpisode(episodeId);
+            if (!episode) throw new ScriptReviewError(404, "EPISODE_NOT_FOUND", "分集不存在");
+            const job = pipeline.job(jobId);
+            if (!job || job.episode_id !== episodeId || job.drama_id !== episode.dramaId || job.kind !== "script" || job.stage !== "script") {
+                throw new ScriptReviewError(404, "SCRIPT_REVIEW_NOT_FOUND", "分场候选与当前分集作业不匹配。");
+            }
+            const prior = readScriptProposalReceipt(db, operationId);
+            const resolved = prior?.receipt.scriptReviewDecision as (ScriptReviewDecision & { jobId: string; episodeId: string; episodeCreatedAt: string }) | undefined;
+            if (resolved && resolved.episodeId === episodeId && resolved.episodeCreatedAt === episode.createdAt
+                && resolved.jobId === jobId && prior?.receipt.episodeId === episodeId) {
+                if (resolved.decision !== decision || resolved.reviewToken !== reviewToken) {
+                    throw new ScriptReviewError(409, "SCRIPT_REVIEW_RESOLVED", "该候选已确认，不能改为另一种决定。");
+                }
+                db.db.exec("COMMIT");
+                res.json({ ok: true, episodeId, jobId, operationId, decision, replayed: true });
+                return;
+            }
+            const review = readLiveScriptReview(db, pipeline, episodeId, jobId);
+            if (review.operationId !== operationId || review.reviewToken !== reviewToken) {
+                throw new ScriptReviewError(409, "SCRIPT_REVIEW_STALE", "分场候选或现有剧本已变化，请刷新并重新确认。");
+            }
+            let updated = episode;
+            if (decision === "apply") {
+                const text = review.candidate.text.trim();
+                // This operation intentionally saves only the two existing episode script columns.
+                // It never calls the model, production.edit, re-split, publish, or generation routes.
+                const changed = db.db.prepare(`UPDATE drama_episodes SET full_plot=?, synopsis=?, updated_at=?
+                    WHERE id=? AND drama_id=? AND created_at=? AND COALESCE(full_plot,'')=? AND COALESCE(synopsis,'')=?`)
+                    .run(text, review.candidate.synopsis.trim() || text, new Date().toISOString(),
+                        episodeId, episode.dramaId, episode.createdAt, review.current.fullPlot, review.current.synopsis);
+                if (changed.changes !== 1) throw new ScriptReviewError(409, "SCRIPT_REVIEW_STALE", "本集剧本已变化，请刷新。");
+                updated = db.getDramaEpisode(episodeId)!;
+            }
+            db.putOperationReceipt(operationId, SCRIPT_PROPOSAL_SCOPE, review.stored.hash, {
+                ...review.stored.receipt, pendingStoryBeats: false,
+                scriptReviewDecision: { episodeId, episodeCreatedAt: episode.createdAt, jobId, operationId, reviewToken, decision },
+            });
+            if (!pipeline.finishScriptProposalReview(review.job, operationId, decision)) {
+                throw new ScriptReviewError(409, "SCRIPT_REVIEW_STALE", "原改编作业已变化，请刷新。");
+            }
+            db.db.exec("COMMIT");
+            if (decision === "apply") events?.publish({ type: "drama-episode.updated", entityId: episodeId, payload: updated });
+            res.json({ ok: true, episodeId, jobId, operationId, decision, episode: updated });
+        } catch (error) {
+            if (db.db.isTransaction) db.db.exec("ROLLBACK");
+            respondReviewError(res, error);
+        }
+    });
     // Concurrent requests for one operation share the same model call and the same pre-call baseline.
     const generating = new Map<string, { requestHash: string; baseline: string; result: Promise<Proposal> }>();
     router.post<Record<string, string>>(`${base}/script-proposal`, async (req, res) => {
@@ -465,12 +601,18 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         if (!episode) return void res.status(404).json({ ok: false, error: "分集不存在" });
         // 幂等回执：写请求送达但连接中断时，调用方沿同一 operationId 取回原结果，不重复跑 LLM。
         const operationId = parsed.data.operationId || randomUUID();
-        const receiptScope = "script-proposal";
+        const receiptScope = SCRIPT_PROPOSAL_SCOPE;
         const requestHash = createHash("sha256").update(JSON.stringify([episode.id, { ...parsed.data, operationId: undefined }])).digest("hex");
         const service = new EpisodeProductionService(db);
         const beatBaseline = (draft: ReturnType<typeof service.getForRead>["draft"]) =>
             JSON.stringify([Boolean(draft.storyBeats), draft.storyBeats
                 ? { hook: draft.storyBeats.hook, cliffhanger: draft.storyBeats.cliffhanger } : readEpisodeStoryBeats(draft)]);
+        const resolvedResponse = () => res.status(409).json({ ok: false, operationId, episodeId: episode.id,
+            code: "SCRIPT_REVIEW_RESOLVED", error: "该分场候选已人工决定，请开始新的改编作业。" });
+        const conflictResponse = (result: Proposal) => res.status(409).json({
+            ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false, code: "STORY_BEATS_CHANGED",
+            error: "STORY_BEATS_CHANGED: 本集钩子或悬念已被重新编辑，保留现值；本次候选仍可查看。",
+        });
         const finishProposal = async (result: Proposal, baseline: string, replayed = false) => {
             try {
                 if (result.hook || result.cliffhanger) {
@@ -480,7 +622,11 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                         operationId: createHash("sha256").update(JSON.stringify([receiptScope, episode.id, operationId])).digest("hex"),
                         ops: [{ type: "set_episode_story_beats", hook: result.hook, cliffhanger: result.cliffhanger }],
                     }, undefined, false, (_next, previous) => {
-                        if (baseline !== beatBaseline(previous.draft)) throw new Error("STORY_BEATS_CHANGED");
+                        // A conflict that was already shown to a user is a frozen candidate.
+                        // Even if beats later return to their old value, no automatic retry may save them.
+                        const receipt = db.getOperationReceipt(operationId, receiptScope, requestHash);
+                        if (receipt?.scriptReviewDecision) throw new Error("SCRIPT_REVIEW_RESOLVED");
+                        if (receipt?.reviewRequired || baseline !== beatBaseline(previous.draft)) throw new Error("STORY_BEATS_CHANGED");
                         db.putOperationReceipt(operationId, receiptScope, requestHash, result);
                     });
                 } else {
@@ -490,9 +636,27 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
             } catch (error) {
                 // A generated candidate is still readable. A retry of this operation finishes the write
                 // from its pending receipt rather than silently reporting success or paying twice.
+                if (error instanceof Error && error.message === "SCRIPT_REVIEW_RESOLVED") {
+                    resolvedResponse(); return;
+                }
                 if (error instanceof Error && error.message === "STORY_BEATS_CHANGED") {
-                    res.status(409).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
-                        error: "STORY_BEATS_CHANGED: 本集钩子或悬念已被重新编辑，保留现值；本次候选仍可查看。" });
+                    // Record the conflict itself, not just the pending candidate. The pipeline will
+                    // park its job based on this exact response; a later retry must not resurrect it.
+                    try {
+                        db.db.exec("BEGIN IMMEDIATE");
+                        const receipt = db.getOperationReceipt(operationId, receiptScope, requestHash);
+                        if (receipt?.scriptReviewDecision) {
+                            db.db.exec("COMMIT"); resolvedResponse(); return;
+                        }
+                        if (!receipt || receipt.pendingStoryBeats !== true) throw new Error("原分场候选待确认回执已失效");
+                        db.putOperationReceipt(operationId, receiptScope, requestHash, { ...receipt, episodeId: episode.id, reviewRequired: true });
+                        db.db.exec("COMMIT");
+                        conflictResponse(result);
+                    } catch (writeError) {
+                        if (db.db.isTransaction) db.db.exec("ROLLBACK");
+                        res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
+                            error: `SCRIPT_BEATS_NOT_SAVED: 无法保存冲突待确认回执，请重试同一操作。原因：${writeError instanceof Error ? writeError.message : String(writeError)}` });
+                    }
                     return;
                 }
                 res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
@@ -507,6 +671,10 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
             }
             const prior = db.getOperationReceipt(operationId, receiptScope, requestHash);
             if (!prior) return false;
+            if (prior.scriptReviewDecision) { resolvedResponse(); return true; }
+            if (prior.pendingStoryBeats === true && prior.reviewRequired === true) {
+                conflictResponse(prior.proposal as Proposal); return true;
+            }
             if (prior.pendingStoryBeats === true) return finishProposal(prior.proposal as Proposal, prior.baseline as string, true);
             res.json({ ok: true, operationId, episodeId: episode.id, ...prior, replayed: true });
             return true;
@@ -570,19 +738,36 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                 generating.set(operationId, flight);
             }
             const result = await flight.result;
-            // If a concurrent completion won while the model was running, return its exact receipt.
-            const concurrent = readPrior();
-            if (concurrent) { await concurrent; return; }
-            if (result.hook || result.cliffhanger) {
-                try {
-                    db.putOperationReceipt(operationId, receiptScope, requestHash, {
-                        pendingStoryBeats: true, proposal: result, baseline: flight.baseline,
-                    });
-                } catch (error) {
-                    return void res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
-                        error: `SCRIPT_PROPOSAL_NOT_RECORDED: 分场已生成但未能存入回执，重试可能重新调用模型。原因：${error instanceof Error ? error.message : String(error)}` });
+            // Atomically reserve the candidate. The in-memory flight only covers
+            // this process; a late model response must not overwrite a receipt
+            // finalized (or manually reviewed) through another SQLite connection.
+            let inserted = false;
+            try {
+                db.db.exec("BEGIN IMMEDIATE");
+                const owner = db.db.prepare("SELECT scope, request_hash FROM drama_operation_receipts WHERE operation_id=?").get(operationId);
+                if (owner && (owner.scope !== receiptScope || owner.request_hash !== requestHash)) {
+                    db.db.exec("COMMIT");
+                    return void res.status(409).json({ ok: false, error: "SCRIPT_PROPOSAL_ID_REUSED: 同一 operationId 不能复用不同的改编请求" });
                 }
+                if (!owner) {
+                    db.putOperationReceipt(operationId, receiptScope, requestHash, result.hook || result.cliffhanger ? {
+                        episodeId: episode.id, pendingStoryBeats: true, proposal: result, baseline: flight.baseline,
+                    } : result);
+                    inserted = true;
+                }
+                db.db.exec("COMMIT");
+            } catch (error) {
+                if (db.db.isTransaction) db.db.exec("ROLLBACK");
+                return void res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
+                    error: `SCRIPT_PROPOSAL_NOT_RECORDED: 分场已生成但未能存入回执，重试可能重新调用模型。原因：${error instanceof Error ? error.message : String(error)}` });
             }
+            if (!inserted) {
+                const concurrent = readPrior();
+                if (concurrent) { await concurrent; return; }
+                return void res.status(503).json({ ok: false, operationId, episodeId: episode.id,
+                    error: "SCRIPT_PROPOSAL_NOT_RECORDED: 原分场候选回执不可读取，请重试同一操作。" });
+            }
+            if (!result.hook && !result.cliffhanger) return void res.json({ ok: true, operationId, episodeId: episode.id, ...result });
             await finishProposal(result, flight.baseline);
         } catch (error) {
             console.error(`[script-proposal] 生成失败 episode=${episode.id} detail=`, error instanceof Error ? error.stack || error.message : error);

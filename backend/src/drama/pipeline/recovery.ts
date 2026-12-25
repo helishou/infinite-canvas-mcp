@@ -22,7 +22,7 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "settleAbsentStandaloneVideo" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure">;
+        | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "settleAbsentStandaloneVideo" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure" | "finishManualRescriptFailure" | "job">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     // null means the exact ID is absent from the authoritative local ledger;
@@ -88,6 +88,10 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
         return { action: "fail", message: String(observation.task.error || "ENGINE_VIDEO_NOT_SUBMITTED: 原引擎确认未提交，可以手动重试"), retry: false };
     }
     if (observation.state === "succeeded") {
+        // A manual rewrite invalidates the downstream schedule only after its split is
+        // actually written and projected. A model task alone proves neither of those.
+        if (job.kind === "script" && payload.manualRescriptId) return { action: "fail", retry: false,
+            message: "SCRIPT_PROJECTION_UNVERIFIED: 拆镜模型已返回，但无法核实镜头和画布已经同步，原下游作业已保留。" };
         if (payload.directWrite) {
             // Direct writes close in the canvas transaction, never by polling
             // a model task. Historical orphan rows without a commit stay failed.
@@ -322,7 +326,8 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
-                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction || archivedVideoFailure(plan.message) ? taskId : null);
+                const retainedSplitTask = job.kind === "script" && Boolean(payload.manualRescriptId) && plan.message.startsWith("SCRIPT_PROJECTION_UNVERIFIED:");
+                if (!direct && !preserveVideoReceipt && !retainedSplitTask && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction || archivedVideoFailure(plan.message) ? taskId : null);
                 if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
                     ...(plan.correction ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),
@@ -337,6 +342,8 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                 if (retryAt !== undefined) {
                     store.requeue(job.id);
                     store.setRetryAfter(job.id, retryAt);
+                } else if (job.kind === "script" && payload.manualRescriptId) {
+                    store.finishManualRescriptFailure(store.job(job.id)!);
                 }
             } else if (!restored || observation.state !== "active") return false;
             return true;

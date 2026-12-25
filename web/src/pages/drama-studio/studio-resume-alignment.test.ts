@@ -13,9 +13,12 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     assert.doesNotMatch(source, /drama-studio:paused:|setPausedPersist/);
     assert.doesNotMatch(source, /pauseSyncedRef/);
 
-    // 产出类动作（重新改编、全部放行、媒体放行、审批、重试）都先走 resumeIfPaused。
+    // 普通产出动作先恢复；重新改编例外：后端原子临时放行这一集的 script，
+    // 浏览器先全剧 resume 会使其他集/旧段越过候选确认及暂停边界。
+    const rescript = source.match(/^    const runRescript = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.match(rescript, /await rewriteDramaEpisodeScript\(/);
+    assert.doesNotMatch(rescript, /resumeIfPaused|resumeDramaPipeline/);
     for (const [name, re] of [
-        ["rescript", /await resumeIfPaused\(\);[\s\S]{0,120}rewriteDramaEpisodeScript/],
         ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
         ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
 

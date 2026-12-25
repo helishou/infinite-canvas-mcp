@@ -60,6 +60,7 @@ type Progress = {
     pendingVideos: number;
     pendingImages: JobRow[];
     lateAssets: string[];
+    pendingScript?: JobRow;
 };
 
 export type GateState = {
@@ -105,6 +106,8 @@ export class QueueIndex {
                 pendingVideos: 0, pendingImages: [], lateAssets: [],
             };
             this.episodes.set(id, state);
+            if (job.kind === "script" && (job.status === "awaiting_review" ||
+                (payload.manualRescriptId && ["queued", "running", "failed"].includes(job.status)))) state.pendingScript = job;
             const segmentId = String(payload.segmentId || "");
             if (job.stage === "segment_prompt" && segmentId && !payload.directWrite
                 && (job.status === "queued" || job.status === "running")) state.scheduledWriters.add(segmentId);
@@ -168,7 +171,11 @@ export class QueueIndex {
     dependency(job: JobRow): string | undefined { return this.dependencyBlock(job)?.waitReason; }
 
     dependencyBlock(job: JobRow): DependencyBlock | undefined {
-        if (this.frozenVideoReplay(job)) return;
+        if (this.frozenVideoReplay(job) || (job.kind === "render" && this.payload(job).renderSubmissionPending === true)) return;
+        const pending = this.progress(episodeOf(job, this.payload(job)))?.pendingScript;
+        if (job.kind !== "script" && pending) return block("upstream", pending.status === "awaiting_review"
+            ? "等待本集改编候选的审阅决定" : pending.status === "failed" ? "本集改编尚未完成，保留原作业"
+            : "等待本集改编候选完成");
         const missing = this.missingStage(job);
         if (missing) return block("upstream", `等待上游：${missing}`);
         if (job.stage === "segment_video") return this.videoBlock(job);

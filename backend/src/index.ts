@@ -681,7 +681,7 @@ async function startBackendHttpServer() {
   registerDramaTopicProposalRoute(app, runtime.stores);
   registerDramaPlanningRoutes(app, runtime.db, runtime.stores);
   registerDramaEpisodeGroupingRoutes(app, runtime.db, runtime.stores, runtime.events);
-  registerDramaScriptRoutes(app, runtime.db, runtime.stores);
+  registerDramaScriptRoutes(app, runtime.db, runtime.stores, undefined, runtime.events);
   registerDramaPlanningStateRoutes(app, runtime.db);
   registerDramaSourceChapterRoutes(app, runtime.db);
   registerDramaStageRoutes(app, runtime.db, runtime.stores);

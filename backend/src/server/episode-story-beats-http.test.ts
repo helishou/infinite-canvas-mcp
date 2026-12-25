@@ -9,6 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { readEpisodeStoryBeats } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
+import { PipelineStore } from "../drama/pipeline-store.js";
 import { registerBackendMcpHttpRoutes } from "../mcp.js";
 import { startServer } from "../server.js";
 import { registerDramaScriptRoutes } from "./drama-planning-routes.js";
@@ -21,12 +22,12 @@ async function storyBeatsFixture(t: TestContext) {
     const db = new BackendDatabase(path.join(dir, "runtime.sqlite"));
     db.upsertCanvasFolder({ id: "drama", name: "剧目", isDrama: true, createdAt: new Date().toISOString() });
     const config = { url: "http://127.0.0.1", token: "fixture", port: 0, origins: [] };
-    const { app, stores } = startServer(db, config);
+    const { app, stores, events } = startServer(db, config);
     const service = new EpisodeProductionService(db, undefined, dir, false, () => assert.fail("beats must never check an engine"));
     registerDramaProductionRoutes(app, service);
     let onProposalRequest: (() => void) | undefined;
     app.post("/drama/episodes/ep/script-proposal", (_req, _res, next) => { onProposalRequest?.(); next(); });
-    registerDramaScriptRoutes(app, db, stores);
+    registerDramaScriptRoutes(app, db, stores, undefined, events);
     let calls = 0;
     let modelGate: (() => Promise<void>) | undefined;
     app.post("/model/v1/chat/completions", async (_req, res) => {
@@ -65,7 +66,7 @@ async function storyBeatsFixture(t: TestContext) {
         modelGate = () => { entered.resolve(); return release.promise; };
         return { entered: entered.promise, release: () => { modelGate = undefined; release.resolve(); } };
     };
-    return { db, service, req, mcp, count: () => calls, holdModel,
+    return { db, service, req, mcp, events, url: config.url, count: () => calls, holdModel,
         nextProposalRequest: () => new Promise<void>(resolve => { onProposalRequest = () => { onProposalRequest = undefined; resolve(); }; }) };
 }
 
@@ -192,4 +193,129 @@ test("历史已出片的稿件读旧字段；保存后根字段权威，已哈�
     assert.deepEqual(after.draft.director, before.draft.director);
     assert.deepEqual(after.published, before.published);
     assert.deepEqual(db.getCanvasProject("canvas"), canvas);
+});
+
+type StoryFixture = Awaited<ReturnType<typeof storyBeatsFixture>>;
+async function parkGeneratedReview(f: StoryFixture, operationId: string) {
+    const pipeline = new PipelineStore(f.db.db), jobId = "drama:ep:script";
+    pipeline.upsert({ dramaId: "drama", status: "completed" });
+    const priorJobs = [
+        { id: jobId, kind: "script", stage: "script" },
+        { id: "old-assets", kind: "assets", stage: "assets" },
+        { id: "old-clip-prompt", kind: "segment_prompt", stage: "prompts" },
+        { id: "old-clip-video", kind: "segment_video", stage: "video" },
+        { id: "old-render", kind: "render", stage: "render" },
+    ];
+    for (const row of priorJobs) {
+        assert.ok(pipeline.enqueue({ ...row, dramaId: "drama", episodeId: "ep", dedupeKey: row.id, payload: { oldArtifactId: row.id } }));
+        assert.ok(pipeline.claimById(row.id));
+        pipeline.succeed(row.id, { oldArtifactId: row.id });
+    }
+    const prior = priorJobs.map(row => pipeline.job(row.id)!);
+    const previousProduction = f.service.get("ep");
+    await f.req("PATCH", "/drama/episodes/ep", { synopsis: "原梗概", fullPlot: "原分场" });
+    assert.equal(pipeline.admitManualRescript("drama", "ep", 1, {}).jobId, jobId);
+    assert.ok(pipeline.claimById(jobId));
+    const proposal = { operationId, model: "mock" }, gate = f.holdModel();
+    const propose = () => f.req("POST", "/drama/episodes/ep/script-proposal", proposal);
+    const request = propose();
+    try {
+        await gate.entered;
+        await f.mcp("production_edit", { operationId: "beats-edited-during-" + operationId,
+            ops: [{ type: "set_episode_story_beats", hook: "用户新开场", cliffhanger: "用户新悬念" }] });
+    } finally { gate.release(); }
+    const result = await request;
+    assert.equal(result.status, 409, JSON.stringify(result.json));
+    assert.equal(result.json.code, "STORY_BEATS_CHANGED");
+    assert.equal(result.json.operationId, operationId);
+    // Parking is normally performed by the pipeline caller only after its own
+    // typed 409 validation; here exercise the real store transition and HTTP API.
+    pipeline.awaitScriptProposalReview(jobId, operationId);
+    const reviewUrl = "/drama/episodes/ep/script-proposal-review/" + encodeURIComponent(jobId);
+    return { pipeline, jobId, prior, previousProduction, reviewUrl, propose, result };
+}
+
+test("真实 HTTP 分场候选采纳：授权/身份/CAS/原作业及成片回执保留，原操作重试不能自动重拆或复活剧情节点", async t => {
+    const f = await storyBeatsFixture(t);
+    const { pipeline, jobId, prior, reviewUrl, propose, result } = await parkGeneratedReview(f, "review-apply");
+    const currentProduction = f.service.get("ep");
+    const unauth = await fetch(f.url + reviewUrl);
+    assert.equal(unauth.status, 401);
+    const created = await f.req("POST", "/drama/projects/drama/episodes", { id: "other", episodeNumber: 2, title: "另集", synopsis: "另集" });
+    assert.equal(created.status, 201);
+    assert.equal((await f.req("GET", reviewUrl.replace("/ep/", "/other/"))).status, 404);
+    const inspected = await f.req("GET", reviewUrl);
+    assert.equal(inspected.status, 200, JSON.stringify(inspected.json));
+    assert.equal(inspected.json.operationId, "review-apply");
+    assert.equal(inspected.json.jobId, jobId);
+    assert.deepEqual(inspected.json.current, { fullPlot: "原分场", synopsis: "原梗概" });
+    assert.deepEqual(inspected.json.candidate, { text: result.json.text, synopsis: result.json.synopsis,
+        hook: "空屋铃响", cliffhanger: "楼梯消失" });
+    const body = { operationId: inspected.json.operationId, reviewToken: inspected.json.reviewToken, decision: "apply" };
+    assert.equal((await f.req("POST", reviewUrl.replace("/ep/", "/other/"), body)).status, 404);
+    assert.equal((await f.req("POST", reviewUrl, { ...body, operationId: "arbitrary-receipt" })).status, 409);
+    assert.equal((await f.req("POST", reviewUrl, { ...body, fullPlot: "伪造候选" })).status, 400);
+    // Concurrent another script row or a changed script must invalidate the stale decision.
+    assert.ok(pipeline.enqueue({ id: "foreign-live-script", dramaId: "drama", episodeId: "ep",
+        kind: "script", stage: "script", dedupeKey: "foreign-live-script" }));
+    assert.equal((await f.req("POST", reviewUrl, body)).status, 409);
+    f.db.db.prepare("DELETE FROM drama_pipeline_jobs WHERE id=?").run("foreign-live-script");
+    await f.req("PATCH", "/drama/episodes/ep", { fullPlot: "更新后的人工分场" });
+    const stale = await f.req("POST", reviewUrl, body);
+    assert.equal(stale.status, 409); assert.equal(stale.json.code, "SCRIPT_REVIEW_STALE");
+    assert.equal(f.db.getDramaEpisode("ep")?.fullPlot, "更新后的人工分场");
+    const refreshed = await f.req("GET", reviewUrl);
+    assert.equal(refreshed.status, 200); assert.notEqual(refreshed.json.reviewToken, body.reviewToken);
+    const chosen = { ...body, reviewToken: refreshed.json.reviewToken };
+    const applied = await f.req("POST", reviewUrl, chosen);
+    assert.equal(applied.status, 200, JSON.stringify(applied.json));
+    assert.equal(f.db.getDramaEpisode("ep")?.fullPlot, result.json.text.trim());
+    assert.equal(f.db.getDramaEpisode("ep")?.synopsis, result.json.synopsis.trim() || result.json.text.trim());
+    assert.deepEqual(f.service.get("ep"), currentProduction);
+    assert.deepEqual(prior.map(row => pipeline.job(row.id)), prior);
+    assert.equal(pipeline.get("drama")?.status, "completed");
+    // Repeating the same decision is idempotent even after later manual script edits.
+    await f.req("PATCH", "/drama/episodes/ep", { fullPlot: "采纳后再次手工编辑" });
+    const replay = await f.req("POST", reviewUrl, chosen);
+    assert.equal(replay.status, 200); assert.equal(replay.json.replayed, true);
+    assert.equal(f.db.getDramaEpisode("ep")?.fullPlot, "采纳后再次手工编辑");
+    assert.equal((await f.req("POST", reviewUrl, { ...chosen, decision: "decline" })).status, 409);
+    const originalAgain = await propose();
+    assert.equal(originalAgain.status, 409);
+    assert.equal(originalAgain.json.code, "SCRIPT_REVIEW_RESOLVED");
+    assert.equal(f.count(), 1);
+    assert.deepEqual(f.service.get("ep"), currentProduction);
+});
+
+test("候选放弃和写失败原子回滚：恢复原稿及原作业，不重跑模型；冲突后即使剧情节点恢复原值也不能自动保存候选", async t => {
+    const f = await storyBeatsFixture(t);
+    // Native baseline is explicit empty fields, so it can be exactly restored.
+    await f.mcp("production_edit", { operationId: "baseline-empty", ops: [{ type: "set_episode_story_beats", hook: "", cliffhanger: "" }] });
+    const { pipeline, jobId, prior, reviewUrl, propose } = await parkGeneratedReview(f, "review-decline");
+    await f.mcp("production_edit", { operationId: "restore-exact-beats-baseline",
+        ops: [{ type: "set_episode_story_beats", hook: "", cliffhanger: "" }] });
+    const originalAgain = await propose();
+    assert.equal(originalAgain.status, 409); assert.equal(originalAgain.json.code, "STORY_BEATS_CHANGED");
+    assert.deepEqual(f.service.get("ep").draft.storyBeats, { hook: "", cliffhanger: "" });
+    const currentProduction = f.service.get("ep"), currentEpisode = f.db.getDramaEpisode("ep");
+    const inspected = await f.req("GET", reviewUrl);
+    const body = { operationId: inspected.json.operationId, reviewToken: inspected.json.reviewToken, decision: "decline" };
+    // Force job-release failure *after* receipt and potential script writes.
+    const parked = pipeline.job(jobId);
+    f.db.db.exec("CREATE TRIGGER block_review_release BEFORE UPDATE ON drama_pipeline_jobs WHEN OLD.status='awaiting_review' BEGIN SELECT RAISE(ABORT,'fixture release failure'); END;");
+    const failed = await f.req("POST", reviewUrl, { ...body, decision: "apply" });
+    assert.equal(failed.status, 503, JSON.stringify(failed.json));
+    assert.deepEqual(f.db.getDramaEpisode("ep"), currentEpisode);
+    assert.deepEqual(pipeline.job(jobId), parked);
+    assert.deepEqual((await f.req("GET", reviewUrl)).json, inspected.json);
+    f.db.db.exec("DROP TRIGGER block_review_release");
+    const declined = await f.req("POST", reviewUrl, body);
+    assert.equal(declined.status, 200, JSON.stringify(declined.json));
+    assert.deepEqual(f.db.getDramaEpisode("ep"), currentEpisode);
+    assert.deepEqual(prior.map(row => pipeline.job(row.id)), prior);
+    assert.deepEqual(f.service.get("ep"), currentProduction);
+    assert.equal((await propose()).json.code, "SCRIPT_REVIEW_RESOLVED");
+    assert.equal((await f.req("POST", reviewUrl, body)).json.replayed, true);
+    assert.equal((await f.req("POST", reviewUrl, { ...body, decision: "apply" })).status, 409);
+    assert.equal(f.count(), 1);
 });

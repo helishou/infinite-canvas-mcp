@@ -131,12 +131,26 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     return wait("dispatch", "排队中，等待调度提交");
 }
 
+function scriptReview(job: JobRow, queue: QueueIndex) {
+    if (job.kind !== "script" || job.status !== "awaiting_review") return undefined;
+    const review = queue.payload(job).scriptProposalReview as { operationId?: unknown } | undefined;
+    return typeof review?.operationId === "string" && review.operationId ? { operationId: review.operationId } : undefined;
+}
+
 function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState, failures: ReadonlyMap<string, Record<string, unknown>>) {
     const { approvals, sampleMode, sampleApproved } = gates;
     const jobs = queue.jobs;
     const failedSegments = new Set<string>();
     const items: Array<Record<string, unknown>> = [];
     for (const job of jobs) {
+        const review = scriptReview(job, queue);
+        if (review) {
+            const no = Number(queue.payload(job).episodeNumber || 0);
+            items.push({ id: `script-review:${job.id}`, kind: "script_proposal_review", severity: "info", ...review,
+                title: no ? `第 ${no} 集改编候选待确认` : "改编候选待确认", detail: "剧情节点已被编辑；现有剧本与分镜已保留",
+                episodeId: job.episode_id, jobId: job.id, stage: "script", episodeNumber: no || null });
+            continue;
+        }
         if (job.status !== "failed") continue;
         // 影策 inbox 分类：cast_failed / segment_failed / episode_error，前端不再靠 platform+segment_id 猜。
         const payload = queue.payload(job);
@@ -259,7 +273,13 @@ export function projectQueueStatus(input: StatusInput) {
             durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
             attempts: jobAttempts(job.attempts_json), ...(queueWait(job, input, ahead.get(job.id) ?? 0) ?? { waitKind: null, waitReason: null }),
         };
-        if (!job.stage.startsWith("segment_")) jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common });
+        if (!job.stage.startsWith("segment_")) {
+            const scriptPayload = job.kind === "script" ? queue.payload(job) : undefined;
+            const manualRescriptId = scriptPayload?.manualRescriptId || (job.status === "succeeded" ? scriptPayload?.lastManualRescriptId : undefined);
+            jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common,
+                ...(typeof manualRescriptId === "string" ? { manualRescriptId } : {}),
+                ...(job.status === "awaiting_review" ? { scriptProposalReview: scriptReview(job, queue) } : {}) });
+        }
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {
             const kind = job.kind === "segment_video" ? "video" : "prompts";
             const payload = queue.payload(job);

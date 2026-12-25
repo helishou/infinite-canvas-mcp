@@ -1735,9 +1735,32 @@ export function cancelDramaPipelineJob(dramaId: string, jobId: string, stopVersi
     return request<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>(
         "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId, stopVersion });
 }
-/** 按章编辑原文后重新改编：服务端重置本集全部作业并重入队 script（清旧镜→按新稿重拆→同步画布）。 */
+/** A script candidate is durable and addressed by episode, script job and operation. */
+export type DramaScriptProposalReview = {
+    ok: boolean;
+    episodeId: string;
+    jobId: string;
+    operationId: string;
+    reviewToken: string;
+    candidate: { text: string; synopsis: string; hook?: string; cliffhanger?: string };
+    current: { fullPlot: string; synopsis: string };
+};
+export type DramaScriptProposalDecision = "apply" | "decline";
+
+function scriptProposalReviewPath(episodeId: string, jobId: string) {
+    return `/drama/episodes/${encodeURIComponent(episodeId)}/script-proposal-review/${encodeURIComponent(jobId)}`;
+}
+export function fetchDramaScriptProposalReview(episodeId: string, jobId: string, signal?: AbortSignal) {
+    return request<DramaScriptProposalReview>("GET", scriptProposalReviewPath(episodeId, jobId), undefined, { signal });
+}
+export function resolveDramaScriptProposalReview(review: DramaScriptProposalReview, decision: DramaScriptProposalDecision) {
+    return request<{ ok: boolean; episodeId: string; jobId: string; operationId: string; decision: DramaScriptProposalDecision; replayed?: boolean }>(
+        "POST", scriptProposalReviewPath(review.episodeId, review.jobId),
+        { operationId: review.operationId, reviewToken: review.reviewToken, decision });
+}
+/** 按章编辑原文后重新改编：后端先接纳 script 并保留现有制作，成功重拆同步后才更新下游。 */
 export function rewriteDramaEpisodeScript(episodeId: string, opts?: { instruction?: string; model?: string; options?: Record<string, unknown> }) {
-    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string }>("POST", "/drama/pipeline/script/rewrite", {
+    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string; manualRescriptId?: string; jobId?: string }>("POST", "/drama/pipeline/script/rewrite", {
         episodeId,
         ...(opts?.instruction ? { instruction: opts.instruction } : {}),
         ...(opts?.model ? { model: opts.model } : {}),

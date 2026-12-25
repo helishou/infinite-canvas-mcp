@@ -6,7 +6,7 @@
  * DRAMA_PIPELINE_DDL 在 BackendDatabase 构造时补建。
  */
 import { statSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
@@ -39,7 +39,7 @@ function slimMediaRefs(value: unknown): Array<Record<string, unknown>> {
 }
 
 export type PipelineStatus = "running" | "paused" | "completed";
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "canceled" | "awaiting_review";
 
 export type PipelineRow = {
     drama_id: string;
@@ -119,18 +119,47 @@ const accountOccupancySql = `(
             WHERE tasks.id = active_job.task_id AND tasks.status IN ${activeTaskStatuses}))
 )`;
 
+/** An explicitly requested rewrite reserves only its script stage until the
+ * candidate is usable. Old work remains in place; claim-time guards are SQL
+ * predicates so that a scheduler reading an older QueueIndex cannot race it. */
+export const manualScriptPending = (job: JobRow, payload: Record<string, unknown>) =>
+    job.kind === "script" && (job.status === "awaiting_review" || Boolean(payload.manualRescriptId)
+    && ["queued", "running", "failed"].includes(job.status));
+const pendingManualSql = (alias: string) => `${alias}.kind='script'
+    AND (${alias}.status='awaiting_review' OR (${alias}.status IN ('queued','running','failed')
+    AND json_type(${alias}.payload_json,'$.manualRescriptId')='text'))`;
+const replaySql = `(kind='segment_video' AND json_type(payload_json,'$.videoSubmission')='object')
+    OR (kind='render' AND json_extract(payload_json,'$.renderSubmissionPending')=1)`;
+const manualClaimGuard = ` AND (
+    kind='script' OR (${replaySql}) OR NOT EXISTS (
+        SELECT 1 FROM drama_pipeline_jobs AS script
+        WHERE script.drama_id=drama_pipeline_jobs.drama_id AND script.episode_id=drama_pipeline_jobs.episode_id
+        AND ${pendingManualSql("script")})
+    ) AND (
+      (kind='script' AND json_type(payload_json,'$.manualRescriptId')='text') OR (${replaySql}) OR NOT EXISTS (
+        SELECT 1 FROM drama_pipeline_jobs AS script JOIN drama_pipelines AS pipeline ON pipeline.drama_id=script.drama_id
+        WHERE script.drama_id=drama_pipeline_jobs.drama_id AND ${pendingManualSql("script")}
+        AND pipeline.revision=json_extract(script.payload_json,'$.manualRescriptScope.revision'))
+    )`;
+
+type ManualRescriptScope = { revision: number; previousStatus: PipelineStatus | "draft"; previousPause: string | null };
+
 export const PIPELINE_LEASE_TTL_MS = 2 * 60_000;
 
 export class PipelineStore {
     private db: DatabaseSync;
+    private ownsConnection: boolean;
 
-    constructor(file: string = DB_FILE) {
-        this.db = new DatabaseSync(file);
-        this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
-        this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    constructor(file: string | DatabaseSync = DB_FILE) {
+        this.ownsConnection = typeof file === "string";
+        this.db = typeof file === "string" ? new DatabaseSync(file) : file;
+        if (this.ownsConnection) {
+            this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
+            this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+        }
     }
 
-    close() { this.db.close(); }
+    close() { if (this.ownsConnection) this.db.close(); }
 
     // ── pipelines ────────────────────────────────────────────────────────
     get(dramaId: string): PipelineRow | undefined {
@@ -239,9 +268,18 @@ export class PipelineStore {
         return true;
     }
 
+    enqueuePlanned(input: Parameters<PipelineStore["enqueue"]>[0]): boolean {
+        return this.transactionally(() => {
+            if (this.manualRescriptScope(input.dramaId) || (input.episodeId && this.db.prepare(`
+                SELECT 1 FROM drama_pipeline_jobs AS script WHERE drama_id=? AND episode_id=? AND ${pendingManualSql("script")} LIMIT 1
+            `).get(input.dramaId, input.episodeId))) return false;
+            return this.enqueue(input);
+        });
+    }
+
     /** 原子领取一条 queued job（集号 ASC、priority DESC、created_at ASC）。领取即清掉暂停留下的 error。 */
     claim(dramaId: string): JobRow | undefined {
-        const row = this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND status='queued' ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC LIMIT 1").get(dramaId) as JobRow | undefined;
+        const row = this.db.prepare(`SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND status='queued'${manualClaimGuard} ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC LIMIT 1`).get(dramaId) as JobRow | undefined;
         return row ? this.claimById(row.id, row) : undefined;
     }
 
@@ -259,7 +297,7 @@ export class PipelineStore {
         // schedulers (even on different dramas) cannot claim the same last slot.
         return this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
-            WHERE id=? AND status='queued'${guard}${capacityGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit])) as JobRow | undefined;
+            WHERE id=? AND status='queued'${guard}${capacityGuard}${manualClaimGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit])) as JobRow | undefined;
     }
 
     isCurrentJob(observed: JobRow): boolean {
@@ -312,7 +350,9 @@ export class PipelineStore {
         this.db.exec("BEGIN IMMEDIATE");
         try {
             const rows = this.scopedRenders(dramaId);
-            if (rows.length && this.get(dramaId)?.status === "running" && rows.every(row => row.status !== "queued" && row.status !== "running")
+            if (rows.length && this.get(dramaId)?.status === "running"
+                && !this.listJobs(dramaId, ["queued", "running"]).some(row => manualScriptPending(row, this.jobPayload(row)))
+                && rows.every(row => row.status !== "queued" && row.status !== "running")
                 && !dispatchScope(rows, job => this.jobPayload(job)).outstanding(this.listJobs(dramaId, ["queued", "running"]))) {
                 const prior = this.jobPayload(rows[0]);
                 for (const row of rows) this.setJobRecovery(row.id, { episodeOnly: undefined });
@@ -581,6 +621,223 @@ export class PipelineStore {
      * （前端按章编辑后计算的 instruction/model 写进 script job payload，runScript 真消费）。
      * 返回被重置的作业数；没有作业时返回 0（调用方再走 plan 幂等补齐）。
      */
+    /** Temporarily resume a paused/draft pipeline for this explicit script only.
+     * Store the original pipeline revision so a later user pause/resume wins. */
+    manualRescriptScope(dramaId: string): ManualRescriptScope | undefined {
+        const row = this.db.prepare(`SELECT script.payload_json FROM drama_pipeline_jobs AS script
+            JOIN drama_pipelines AS pipeline ON pipeline.drama_id=script.drama_id
+            WHERE script.drama_id=? AND pipeline.status='running' AND ${pendingManualSql("script")}
+            AND pipeline.revision=json_extract(script.payload_json,'$.manualRescriptScope.revision') LIMIT 1`).get(dramaId);
+        return row ? (parseJson(row.payload_json, {}) as Record<string, unknown>).manualRescriptScope as ManualRescriptScope : undefined;
+    }
+
+    private transactionally<T>(apply: () => T): T {
+        if (this.db.isTransaction) return apply();
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const result = apply();
+            this.db.exec("COMMIT");
+            return result;
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    /** Stage admission is atomic, unique per episode, and does not destroy
+     * previously selected work or create any downstream jobs. */
+    admitManualRescript(dramaId: string, episodeId: string, episodeNumber: number, scriptPatch: Record<string, unknown>): { jobId: string; resetJobs: number; manualRescriptId: string } {
+        return this.transactionally(() => {
+            const jobId = `${dramaId}:${episodeId}:script`;
+            const scripts = this.listJobs(dramaId).filter(row => row.episode_id === episodeId && row.kind === "script");
+            if (scripts.length > 1 || (scripts.length === 1 && scripts[0].id !== jobId)) throw new Error("RESCRIPT_JOB_OWNER_MISMATCH: 本集已有不明确的改编作业");
+            const previous = scripts[0];
+            const oldPayload = previous ? this.jobPayload(previous) : {};
+            const input = { instruction: scriptPatch.instruction, model: scriptPatch.model, options: scriptPatch.options };
+            const sameQueued = previous?.status === "queued" && typeof oldPayload.manualRescriptId === "string"
+                && JSON.stringify([oldPayload.instruction, oldPayload.model, oldPayload.options]) === JSON.stringify([input.instruction, input.model, input.options]);
+            if (previous?.status === "running" || previous?.status === "awaiting_review" ||
+                (previous?.status === "queued" && !sameQueued && this.taskReceiptPending(String(previous.task_id || oldPayload.recoveryTaskId || ""))))
+                throw new Error("RESCRIPT_PENDING: 本集改编仍在运行或等待处理，请先等当前改编收尾");
+            const pipeline = this.get(dramaId);
+            let scope = this.manualRescriptScope(dramaId);
+            if (!pipeline || pipeline.status !== "running") {
+                if (!pipeline) this.upsert({ dramaId, status: "running" });
+                else this.setStatus(dramaId, "running", null);
+                scope = { revision: this.get(dramaId)!.revision, previousStatus: pipeline?.status ?? "draft", previousPause: pipeline?.pause_reason ?? null };
+            }
+            if (sameQueued) {
+                // Reaffirming this queued request after a user pause may
+                // resume its same generation, never manufacture a new one.
+                if (scope && JSON.stringify(scope) !== JSON.stringify(oldPayload.manualRescriptScope)) this.setJobRecovery(jobId, { manualRescriptScope: scope });
+                return { jobId, resetJobs: 1, manualRescriptId: String(oldPayload.manualRescriptId) };
+            }
+            // Keep the prior successful/terminal script receipt, even across
+            // replacement of a still-unclaimed candidate or a failed attempt.
+            const prior = oldPayload.manualRescriptId
+                ? oldPayload.manualRescriptPrior
+                : previous && ["succeeded", "failed", "canceled"].includes(previous.status) ? previous : undefined;
+            const manualRescriptId = randomUUID();
+            const payload = {
+                episodeId, episodeNumber: episodeNumber || Number(oldPayload.episodeNumber || 0),
+                ...input, manualRescriptId, manualRescriptPrior: prior, manualRescriptScope: scope,
+            };
+            const at = new Date().toISOString();
+            if (previous) this.db.prepare(`UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL,
+                started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=?,priority=4 WHERE id=?`)
+                .run(JSON.stringify(payload), at, at, jobId);
+            else if (!this.enqueue({ id: jobId, dramaId, episodeId, kind: "script", stage: "script",
+                priority: 4, dedupeKey: jobId, label: `第${episodeNumber || "?"}集 · 改编拆镜`, payload })) {
+                throw new Error("RESCRIPT_JOB_OWNER_MISMATCH: 本集改编编号已被占用");
+            }
+            return { jobId, resetJobs: 1, manualRescriptId };
+        });
+    }
+
+    private taskReceiptPending(taskId: string): boolean {
+        if (!taskId) return false;
+        if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()) return true;
+        const status = this.taskStatus(taskId);
+        if (status === "failed") {
+            const receipt = this.db.prepare("SELECT result_json,error FROM tasks WHERE id=?").get(taskId);
+            if (/awaiting_submission_reconciliation|SUBMISSION_UNKNOWN|STATUS_UNVERIFIED|OBSERVATION_PENDING/i.test(
+                String(receipt?.result_json || "") + String(receipt?.error || ""))) return true;
+        }
+        return !["succeeded", "success", "completed", "done", "failed", "error", "canceled", "cancelled"].includes(status);
+    }
+
+    /** Active/uncertain downstream receipts cannot be destroyed by a rescript.
+     * An ordinary unclaimed queued job is safe to invalidate later. */
+    manualRescriptBusy(dramaId: string, episodeId: string): boolean {
+        for (const task of this.listJobs(dramaId)) {
+            if (task.episode_id !== episodeId || task.kind === "script") continue;
+            const payload = this.jobPayload(task);
+            if (task.status === "running" || task.status === "awaiting_review") return true;
+            if (task.status === "queued" && (payload.directWrite || this.taskReceiptPending(String(task.task_id || payload.recoveryTaskId || "")))) return true;
+            if (task.status !== "succeeded" && (payload.videoSubmission || payload.renderSubmissionPending || payload.receiptMissingForTaskId || payload.submissionReviewForTaskId
+                || payload.awaitingObservationForTaskId || /SUBMISSION_UNKNOWN|STATUS_UNVERIFIED|TASK_OBSERVATION_PENDING/i.test(task.error || ""))) return true;
+        }
+        // Canvas tasks may have been submitted outside the stage scheduler.
+        // Tiny fixture DBs only contain pipeline tables; real runtime DB has both.
+        const tables = this.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('drama_episodes','tasks')").get();
+        return Number(tables?.n || 0) === 2 && Boolean(this.db.prepare(`
+            SELECT 1 FROM tasks JOIN drama_episodes ON drama_episodes.canvas_id=tasks.project_id
+            WHERE drama_episodes.id=? AND drama_episodes.drama_id=? AND tasks.status IN ('queued','running','claimed','awaiting_confirmation') LIMIT 1
+        `).get(episodeId, dramaId));
+    }
+
+    /** The caller must already own this running script claim. Use the claim's
+     * generation marker rather than taskId/payload (the text task updates them). */
+    ownsManualRescript(claim: JobRow): boolean {
+        const row = this.job(claim.id);
+        return Boolean(row && row.status === "running" && row.attempt === claim.attempt && row.started_at === claim.started_at
+            && row.drama_id === claim.drama_id && row.episode_id === claim.episode_id && row.kind === "script"
+            && this.jobPayload(row).manualRescriptId === this.jobPayload(claim).manualRescriptId);
+    }
+
+    /** Only the successful split+canvas-sync claim may release its downstream
+     * hold. Called in the same transaction as the actual script success receipt. */
+    finishManualRescript(observed: JobRow): boolean {
+        return this.transactionally(() => {
+            if (!this.isCurrentJob(observed) || observed.status !== "running" || observed.kind !== "script"
+                || !observed.episode_id || !this.jobPayload(observed).manualRescriptId
+                || this.manualRescriptBusy(observed.drama_id, observed.episode_id)) return false;
+            const { drama_id: dramaId, episode_id: episodeId } = observed;
+            this.deleteSegmentJobsForEpisode(dramaId, episodeId);
+            this.resetJobsForEpisodeStages(dramaId, episodeId, ["assets", "prompts", "video", "render"]);
+            // Ordinary retries preserve recovery state, whereas a new split
+            // invalidates these old input receipts. Do this only after success.
+            for (const row of this.listJobs(dramaId)) {
+                if (row.episode_id !== episodeId || row.status !== "queued" || !["assets", "prompts", "video", "render"].includes(row.kind)
+                    || this.jobPayload(row).directWrite) continue;
+                this.setJobRecovery(row.id, { retryAfter: undefined, lastDependencyWait: undefined, lateAssetsPending: undefined,
+                    recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined });
+            }
+            const scope = this.jobPayload(observed).manualRescriptScope as ManualRescriptScope | undefined;
+            // A genuine successful split authorizes its normal downstream
+            // stages. Other review closures sharing the temporary scope must
+            // not revert that authorization to the old paused/draft state.
+            if (scope && this.get(dramaId)?.revision === scope.revision) this.setStatus(dramaId, "running", null);
+            this.setJobRecovery(observed.id, { lastManualRescriptId: this.jobPayload(observed).manualRescriptId,
+                manualRescriptId: undefined, manualRescriptPrior: undefined, manualRescriptScope: undefined });
+            return true;
+        });
+    }
+
+    /** A terminal manual candidate failure must not leave unrelated jobs
+     * stranded in an isolated temporary running scope. Preserve its receipt
+     * and the previous script snapshot for a later explicit retry. */
+    finishManualRescriptFailure(job: JobRow): void {
+        this.transactionally(() => {
+            if (!this.isCurrentJob(job) || !["failed", "canceled"].includes(job.status) || job.kind !== "script") return;
+            const scope = this.jobPayload(job).manualRescriptScope as ManualRescriptScope | undefined;
+            if (!scope) return;
+            this.setJobRecovery(job.id, { manualRescriptScope: undefined });
+            if (this.get(job.drama_id)?.revision === scope.revision && !this.manualRescriptScope(job.drama_id)) {
+                if (scope.previousStatus === "draft") this.db.prepare("DELETE FROM drama_pipelines WHERE drama_id=?").run(job.drama_id);
+                else this.setStatus(job.drama_id, scope.previousStatus, scope.previousPause);
+            }
+        });
+    }
+
+    private restorePriorManualScript(job: JobRow, payload: Record<string, unknown>): void {
+        const scope = payload.manualRescriptScope as ManualRescriptScope | undefined;
+        const prior = payload.manualRescriptPrior as JobRow | undefined;
+        if (prior && prior.id === job.id && prior.drama_id === job.drama_id && prior.episode_id === job.episode_id
+            && prior.kind === job.kind && prior.stage === job.stage && prior.dedupe_key === job.dedupe_key
+            && ["succeeded", "failed", "canceled"].includes(prior.status)) {
+            this.db.prepare(`UPDATE drama_pipeline_jobs SET status=?,priority=?,attempt=?,task_id=?,label=?,payload_json=?,
+                attempts_json=?,error=?,started_at=?,finished_at=?,created_at=?,updated_at=? WHERE id=?`).run(
+                prior.status,prior.priority,prior.attempt,prior.task_id,prior.label,prior.payload_json,prior.attempts_json,prior.error,
+                prior.started_at,prior.finished_at,prior.created_at,prior.updated_at,job.id);
+        } else {
+            const at = new Date().toISOString();
+            this.db.prepare(`UPDATE drama_pipeline_jobs SET status='canceled',finished_at=?,updated_at=?,payload_json=?,error=NULL WHERE id=?`)
+                .run(at,at,JSON.stringify({...payload,manualRescriptId: undefined, manualRescriptPrior: undefined,
+                    manualRescriptScope: undefined,scriptProposalReview: undefined}),job.id);
+        }
+        // Do not reopen an originally paused/completed/draft drama on a
+        // review decision. A newer explicit status change wins by revision.
+        if (scope && this.get(job.drama_id)?.revision === scope.revision && !this.manualRescriptScope(job.drama_id)) {
+            if (scope.previousStatus === "draft") this.db.prepare("DELETE FROM drama_pipelines WHERE drama_id=?").run(job.drama_id);
+            else this.setStatus(job.drama_id, scope.previousStatus, scope.previousPause);
+        }
+    }
+
+    /** Cancel only a still-queued current manual request, with its temporary
+     * admission state rolled back under the same SQLite write lock. */
+    cancelQueuedManualRescript(job: JobRow): boolean {
+        return this.transactionally(() => {
+            const payload = this.jobPayload(job);
+            if (job.status !== "queued" || job.kind !== "script" || !payload.manualRescriptId || !this.isCurrentJob(job)) return false;
+            if (job.attempt === 0 && job.attempts_json === "[]" && !job.task_id && !payload.recoveryTaskId
+                && !payload.lastDependencyWait && !job.error) {
+                this.restorePriorManualScript(job, payload);
+            } else {
+                // A queued retry may already have changed source/projection;
+                // never synthesize an earlier successful attempt in that case.
+                if (!this.cancelQueuedById(job.id)) return false;
+                this.finishManualRescriptFailure(this.job(job.id)!);
+            }
+            return true;
+        });
+    }
+
+    /** Resolve only this exact awaiting review receipt. A reviewed proposal is
+     * not evidence of a new successful split. Restore original terminal receipt
+     * (or close an unmatched new request) without touching downstream work. */
+    finishScriptProposalReview(job: JobRow, operationId: string, decision: "apply" | "decline"): boolean {
+        return this.transactionally(() => {
+            const payload = this.jobPayload(job);
+            const review = payload.scriptProposalReview as { operationId?: string } | undefined;
+            if (!operationId || review?.operationId !== operationId || job.status !== "awaiting_review" ||
+                job.kind !== "script" || !this.isCurrentJob(job)) return false;
+            this.restorePriorManualScript(job, payload);
+            this.log(job.drama_id, decision === "apply" ? "分场候选已采纳（尚未重新拆镜）" : "分场候选已放弃，保留原制作状态", "info", job.episode_id, job.id);
+            return true;
+        });
+    }
+
     /** 删除本集所有段级作业（P4）：重新改编后段数/段 ID 会变，旧段作业带过时 segmentId 不能复用。 */
     deleteSegmentJobsForEpisode(dramaId: string, episodeId: string): number {
         const result = this.db.prepare("DELETE FROM drama_pipeline_jobs WHERE drama_id=? AND episode_id=? AND kind IN ('segment_prompt','segment_video')").run(dramaId, episodeId);
@@ -841,6 +1098,15 @@ export class PipelineStore {
 
     jobPayload(job: JobRow): Record<string, unknown> {
         return parseJson(job.payload_json, {}) as Record<string, unknown>;
+    }
+
+    /** Under the current script claim transaction, after its generated result is durably retained. */
+    awaitScriptProposalReview(id: string, operationId: string): void {
+        const row = this.job(id);
+        if (!row || row.kind !== "script" || row.status !== "running") throw new Error("SCRIPT_REVIEW_STALE_CLAIM");
+        const payload = { ...this.jobPayload(row), scriptProposalReview: { operationId } };
+        this.db.prepare("UPDATE drama_pipeline_jobs SET status='awaiting_review', error=NULL, payload_json=?, updated_at=? WHERE id=?")
+            .run(JSON.stringify(payload), new Date().toISOString(), id);
     }
 
     /** C6：依赖未就绪时把作业退回 queued 且回退 attempt（不消耗重试次数），等上游就绪后下一轮重排。 */

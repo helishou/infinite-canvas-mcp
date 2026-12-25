@@ -26,6 +26,8 @@ import { isSubjectPromptAssembly, readEpisodeStoryBeats, type ProductionOperatio
 import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
+import { StudioScriptReviewPanel } from "./studio-script-review-panel";
+import type { ScriptReviewTarget } from "./studio-script-review";
 import { StudioShotStoryboardFrame } from "./studio-shot-storyboard";
 import { StudioDialogueAudit } from "./studio-dialogue-audit";
 import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-review";
@@ -1555,7 +1557,7 @@ const rememberSourceSnapshot = (key: string, snapshot: SourceSnapshot) => {
     }
 };
 
-function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChanged, rescripting, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: { ep: StudioEpisode; production: EpisodeProduction | undefined; dramaId?: string | null; episodeError: string; onRescript: () => void; onChanged?: () => void; rescripting?: boolean; /** 影策 detail.scriptJob：本集 script 作业存在才显示「改编过程」。 */ scriptProcessJob?: { id: string; label: string } | null; onOpenScriptProcess?: (jobId: string) => void; onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void }) {
+function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChanged, rescripting, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: { ep: StudioEpisode; production: EpisodeProduction | undefined; dramaId?: string | null; episodeError: string; onRescript: () => void; onChanged?: () => void; rescripting?: boolean; scriptReview?: ScriptReviewTarget; onScriptReviewChanged?: () => void | Promise<void>; /** 影策 detail.scriptJob：本集 script 作业存在才显示「改编过程」。 */ scriptProcessJob?: { id: string; label: string } | null; onOpenScriptProcess?: (jobId: string) => void; onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void }) {
     const { message, modal } = App.useApp();
     // 原文栏显隐（影策 script-view.tsx:80,126-135 sourceOpen；纯 UI，不影响原文真值）。
     const { t } = useTranslation();
@@ -1568,11 +1570,8 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         return () => media.removeEventListener("change", resetColumns);
     }, []);
     const source = useMemo(() => sourceOf(production), [production]);
-    // 影策：点「重新改编」立即清空现有镜头列表，让用户看到在重写，而不是继续显示马上要被替换的旧镜头。
-    // 后端 runScript 也会在同一批次清空 source.shots/segments，这里前端先乐观清空、作业完成后 refreshAll 对齐真值。
-    const displayedSource = useMemo(() => (rescripting
-        ? { ...source, shots: [], segments: [], script_scenes: source.script_scenes || [] } as Source
-        : source), [source, rescripting]);
+    // The candidate may need review; keep rendering persisted shots until the server actually changes them.
+    const displayedSource = source;
     const d = useMemo(() => scriptData(ep, displayedSource, dramaId), [ep, displayedSource, dramaId]);
     const { hook, cliffhanger } = readEpisodeStoryBeats(production?.draft);
     const sp = useMemo(() => screenplayData(displayedSource), [displayedSource]);
@@ -1776,11 +1775,11 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             setChapterEditOpen(false);
             setChapterEditVersion((v) => v + 1); // 触发原文对照重读，与改编链同一份真值
             onChanged?.();
-            if (dirty.length && rescriptAfterSave) {
+            if (dirty.length && rescriptAfterSave && !scriptReview) {
                 message.success("原文已保存，正在按新原文重新改编");
                 onRescript();
             } else {
-                message.success(dirty.length ? "原文已保存，点「重新改编」后生效" : "原文未变化");
+                message.success(dirty.length ? (scriptReview ? "原文已保存；请先处理待确认的改编候选" : "原文已保存，点「重新改编」后生效") : "原文未变化");
             }
         } finally { setChapterSavingAll(false); }
     };
@@ -1848,14 +1847,17 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         });
     };
 
-    const confirmRescript = () => modal.confirm({
+    const confirmRescript = () => {
+        if (scriptReview || rescripting) return;
+        return modal.confirm({
         title: `重新改编第 ${ep.no} 集？`,
         // 影策 script-view.tsx:101：已生成的段视频保留在版本记录中；本地真值补充制作稿段标记为过期。
         content: "会基于原文重新生成剧本、镜头与剧情段，各段提示词与视频都需要重新生成；已生成的段视频保留在版本记录中（本地制作稿会把相关段标记为过期）。",
         okText: "重新改编",
         cancelText: "取消",
         onOk: () => onRescript(),
-    });
+        });
+    };
 
     return (
         <>
@@ -1863,6 +1865,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             {/* 左：本集梗概 + 钩子/悬念 + 分镜规则 + 状态 */}
             <div className={cn("min-w-0 space-y-3 overflow-y-auto [overflow-wrap:anywhere] lg:pr-1", sourceOpen && "max-lg:hidden")}>
 
+                {scriptReview && onScriptReviewChanged ? <StudioScriptReviewPanel key={JSON.stringify([scriptReview.episodeId, scriptReview.jobId, scriptReview.operationId])} target={scriptReview} onChanged={onScriptReviewChanged} /> : null}
                 <section className="rounded-lg border border-border bg-card/60 p-3 lg:p-4" data-studio-script-synopsis>
                     <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold">
                         <BookOpen className="size-3.5 text-muted-foreground" /> 本集梗概
@@ -1875,7 +1878,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                     <ScanSearch className={cn("size-3")} /> 改编过程
                                 </button>
                             ) : null}
-                            <button type="button" onClick={confirmRescript} disabled={rescripting} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
+                            <button type="button" onClick={confirmRescript} disabled={rescripting || Boolean(scriptReview)} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
                                 {rescripting ? <LoaderCircle className="size-3 animate-spin" /> : <Wand2 className="size-3" />} {rescripting ? "改编中…" : "重新改编"}
                             </button>
                             <button type="button" aria-pressed={sourceOpen} aria-label={sourceOpen ? "收起原文" : "对照原文"}
@@ -1913,7 +1916,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 </section>
 
                 {/* 对白逐字核查（影策 script-view.tsx:271-308）：原文引号台词逐句核对镜头台词 */}
-                <DialogueCheckNotice sourceLines={dialogueSourceLines} shotLines={dialogueShotLines} busy={Boolean(rescripting)} onRescript={confirmRescript} />
+                <DialogueCheckNotice sourceLines={dialogueSourceLines} shotLines={dialogueShotLines} busy={Boolean(rescripting || scriptReview)} onRescript={confirmRescript} />
 
                 {/* 按场次组织的镜头列表（对齐影策 ScriptView）：点镜头联动右侧原文定位 */}
                 {sp.scenes.length ? (
@@ -1992,11 +1995,11 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                         <div className="mb-3 flex size-14 items-center justify-center rounded-full border border-border">
                             {rescripting ? <LoaderCircle className="size-6 animate-spin text-muted-foreground/50" /> : <Clapperboard className="size-6 text-muted-foreground/50" />}
                         </div>
-                        <div className="text-sm font-medium">{episodeError ? "本集改编未完成" : rescripting ? "正在编写剧本与分镜" : "本集剧本尚未编写"}</div>
+                        <div className="text-sm font-medium">{scriptReview ? t("studioScriptReview.pending") : episodeError ? "本集改编未完成" : rescripting ? "正在编写剧本与分镜" : "本集剧本尚未编写"}</div>
                         <p className="mt-1.5 max-w-xs text-[11px] leading-5 text-muted-foreground">
                             {episodeError ? "改编失败，原因见「本集异常」；可重新改编本集，或在底部队列重试。" : rescripting ? "剧本按场次切分，每场列出镜头与台词；右侧可以先读本集对应的小说原文。" : "改编完成后这里会按场次列出镜头与台词；右侧可以先读本集对应的小说原文。"}
                         </p>
-                        <button type="button" onClick={confirmRescript} disabled={rescripting} className="mt-4 flex h-8 items-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition hover:opacity-90 disabled:opacity-60">
+                        <button type="button" onClick={confirmRescript} disabled={rescripting || Boolean(scriptReview)} className="mt-4 flex h-8 items-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition hover:opacity-90 disabled:opacity-60">
                             {rescripting ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
                             {rescripting ? "改编中…" : "重新改编本集"}
                         </button>
@@ -2068,7 +2071,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 data-studio-chapter-edit-modal
                 onCancel={() => setChapterEditOpen(false)}
                 onOk={() => void saveChaptersAndClose()}
-                okText={rescriptAfterSave ? "保存并重新改编" : "保存原文"}
+                okText={rescriptAfterSave && !scriptReview ? "保存并重新改编" : "保存原文"}
                 okButtonProps={{ disabled: chapterLoading || chapterSavingAll || !chapterRows.length }}
                 confirmLoading={chapterSavingAll || chapterLoading}
                 width={980}
@@ -2160,7 +2163,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 <input ref={chapterFileInputRef} type="file" accept=".txt,.md,.markdown,.csv,.tsv,text/plain,text/markdown" className="hidden" data-studio-chapter-file
                     onChange={(e) => { const file = e.target.files?.[0]; const rowId = chapterImportTarget.current; e.target.value = ""; if (file && rowId) void importChapterFile(file, rowId); }} />
                 <div className="mt-3 flex items-center gap-2 border-t border-border pt-2">
-                    <Checkbox checked={rescriptAfterSave} onChange={(e) => setRescriptAfterSave(e.target.checked)} data-studio-chapter-rescript>
+                    <Checkbox checked={rescriptAfterSave && !scriptReview} disabled={Boolean(scriptReview)} onChange={(e) => setRescriptAfterSave(e.target.checked)} data-studio-chapter-rescript>
                         保存后重新改编本集
                     </Checkbox>
                     <span className="text-[10px] text-muted-foreground">勾选才按新正文重新改编</span>
@@ -6339,7 +6342,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
+export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
     tab: DetailTab;
     shotToolbarHost?: HTMLElement | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
@@ -6372,6 +6375,8 @@ export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, i
     onChanged?: () => void;
     /** 本集正在重新改编：按集独立，改编按钮各自显示 loading，不占用其它集。 */
     rescripting?: boolean;
+    scriptReview?: ScriptReviewTarget;
+    onScriptReviewChanged?: () => void | Promise<void>;
     /** 本集正在合成成片：按集独立，只有本集的合成按钮显示「合成中…」。 */
     composing?: boolean;
     /** 流水线暂停真值：暂停不是硬闸门——点生成会先自动恢复制作（影策暂停横幅同语义）。 */
@@ -6386,7 +6391,7 @@ export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, i
     onOpenShotContinuity?: (shotId: string) => void;
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
-    if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
+    if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptReview={scriptReview} onScriptReviewChanged={onScriptReviewChanged} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
     if (tab === "shots") return <ShotsPanel issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

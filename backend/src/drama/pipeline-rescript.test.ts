@@ -3,7 +3,7 @@
  * - runScript 在已有 shots 的分集上不再跳过拆镜，而是清旧镜 + 按新稿重拆，shots/segments 数量与内容都变；
  * - 清旧与写新在同一个 productionOps 批次（整批原子），任一步失败都不进入 promote，杜绝半写；
  * - syncCanvasDirect 走新版发布→准备节点→sync-clips（不走编译门禁），画布 H3 segments 同步到新 Clip；
- * - rescript 幂等重置本集作业（script/assets/prompts/video/render）并保持 instruction 透传。
+ * - rescript 先仅登记候选，保留旧作业；成功同步后原子失效下游作业；指令/模型/设置真透传。
  * 用本地 HTTP 服务替身只隔离网络边界；DramaPipeline、planChapterStoryboard、toSceneStoryboardOps、
  * promoteToCanvas、PipelineStore 都是真实代码路径。
  */
@@ -16,6 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
 import { DramaPipeline } from "./pipeline.js";
 import { PipelineStore } from "./pipeline-store.js";
+import { executeClaim } from "./pipeline/execution.js";
 import { replaceDirectorSceneStoryboard } from "./scene-storyboard.js";
 import { productionOperationContract } from "@basketikun/canvas-agent/drama/production-validation";
 
@@ -305,30 +306,138 @@ test("写稿失败时不进入画布同步链：清旧与写新在同一批次�
     } finally { await f.close(); }
 });
 
-test("rescript 幂等重置本集全部作业，script payload 保留 instruction/model，重复调用不堆作业", async () => {
+test("rescript 只登记 script，候选期间下游原作业与回执不变；成功拆镜后才原子重置", async () => {
     const f = await fixture();
     try {
         const stages = ["script", "assets", "prompts", "video", "render"];
+        const id = (stage: string) => `${DRAMA}:${EP}:${stage}`;
         for (const stage of stages) {
-            f.store.enqueue({ id: `${DRAMA}:${EP}:${stage}`, dramaId: DRAMA, episodeId: EP, kind: stage as any, stage, dedupeKey: `${DRAMA}:${EP}:${stage}`, payload: { episodeId: EP } });
+            f.store.enqueue({ id: id(stage), dramaId: DRAMA, episodeId: EP, kind: stage, stage, dedupeKey: id(stage), payload: { episodeId: EP } });
+            f.store.succeed(id(stage), { stage, archived: true });
         }
-        f.store.fail(`${DRAMA}:${EP}:${stages[0]}`, "旧失败");
-        const first = await (f.p as any).rescript(EP, { instruction: "写作技能要点", model: "plan-model-x" });
-        assert.equal(first.resetJobs, 5);
-        const after = f.store.listJobs(DRAMA).filter((j) => j.episode_id === EP);
-        assert.equal(after.length, 5, "重复编排不堆重复作业");
-        assert.ok(after.every((j) => j.status === "queued"), "全部阶段重置为 queued");
-        const scriptJob = after.find((j) => j.stage === "script")!;
+        const oldSegment = id("segment_video:old");
+        f.store.enqueue({ id: oldSegment, dramaId: DRAMA, episodeId: EP, kind: "segment_video", stage: "segment_video",
+            dedupeKey: oldSegment, payload: { episodeId: EP, segmentId: OLD_SEG } });
+        f.store.succeed(oldSegment, { storageKey: "video:old" });
+        const downstream = f.store.listJobs(DRAMA).filter(row => row.id !== id("script"));
+        const first = await f.p.rescript(EP, { instruction: "写作技能要点", model: "plan-model-x" });
+        assert.equal(first.resetJobs, 1);
+        assert.deepEqual(f.store.listJobs(DRAMA).filter(row => row.id !== id("script")), downstream,
+            "候选生成期间绝不先清任务或旧段");
+        const scriptJob = f.store.job(id("script"))!;
         const payload = f.store.jobPayload(scriptJob);
         assert.equal(payload.instruction, "写作技能要点");
         assert.equal(payload.model, "plan-model-x");
-        assert.equal(String(scriptJob.error || ""), "", "旧错误被清掉");
-        assert.equal(Number(scriptJob.attempt), 0, "attempt 归零");
-        assert.deepEqual(JSON.parse(scriptJob.attempts_json || "[]"), [], "旧尝试记录（含修复前的报错）一并清空，不再刷成当前错误");
-        assert.equal(String(f.store.get(DRAMA)?.status), "running", "改编强制流水线 running");
-        const second = await (f.p as any).rescript(EP, { instruction: "写作技能要点" });
-        assert.equal(second.resetJobs, 5);
-        assert.equal(f.store.listJobs(DRAMA).filter((j) => j.episode_id === EP).length, 5, "幂等：第二次仍是 5 条");
+        assert.equal(scriptJob.status, "queued");
+        assert.equal(scriptJob.attempt, 0);
+        assert.deepEqual(JSON.parse(scriptJob.attempts_json), []);
+        await f.p.rescript(EP, { instruction: "写作技能要点", model: "plan-model-x" });
+        assert.deepEqual(f.store.job(id("script")), scriptJob, "相同未领取请求幂等，不重复建作业");
+        await f.p.rescript(EP, { instruction: "修改后的指令" });
+        const replacement = f.store.job(id("script"))!;
+        assert.notEqual(f.store.jobPayload(replacement).manualRescriptId, payload.manualRescriptId, "未领取旧请求可更新但有新代次");
+        assert.equal(f.store.jobPayload(replacement).model, undefined, "不沿用旧请求的模型选项");
+        assert.equal(f.store.claimById(scriptJob.id, scriptJob), undefined, "旧快照不能领取新版候选");
+        const claim = f.store.claimById(scriptJob.id, replacement)!;
+        await assert.rejects(() => f.p.rescript(EP, { instruction: "运行时新请求" }), /RESCRIPT_PENDING/);
+        await executeClaim(claim, { store: f.store, execute: () => (f.p as any).execute(claim), ownsClaim: () => true, afterCommit: () => {} });
+        assert.equal(f.store.job(id("script"))?.status, "succeeded");
+        assert.ok(f.state.promoteCalls.includes("sync:allowBlocked"));
+        assert.equal(f.store.job(oldSegment), undefined, "真实拆镜成功后旧段任务失效");
+        assert.ok(stages.slice(1).every(stage => f.store.job(id(stage))?.status === "queued"
+            && f.store.job(id(stage))?.attempt === 0 && f.store.job(id(stage))?.task_id === null));
+        assert.equal(f.store.jobPayload(f.store.job(id("script"))!).manualRescriptId, undefined);
+    } finally { await f.close(); }
+});
+
+test("首次改编无阶段作业记录时，直接入队本集并正确透传所有设置", async () => {
+    const f = await fixture();
+    try {
+        const options = { hook: "手动开场", storyboardRules: { pacing: "慢" } } as const;
+        await f.p.rescript(EP, { instruction: "新集真实指令", model: "plan-model-x", options });
+        const row = f.store.job(`${DRAMA}:${EP}:script`)!;
+        assert.deepEqual(f.store.jobPayload(row).options, options);
+        assert.equal(f.store.jobPayload(row).model, "plan-model-x");
+        assert.equal(f.store.jobPayload(row).instruction, "新集真实指令");
+        const claim = f.store.claimById(row.id, row)!;
+        await executeClaim(claim, { store: f.store, execute: () => (f.p as any).execute(claim), ownsClaim: () => true, afterCommit: () => {} });
+        assert.match(String(f.state.proposalBodies[0].instruction), /新集真实指令/);
+        assert.equal(f.state.proposalBodies[0].model, "plan-model-x");
+        assert.equal(f.state.proposalBodies[0].hook, "手动开场");
+    } finally { await f.close(); }
+});
+
+test("review 关闭恢复原终态，保留下游且不会意外恢复暂停剧目；拒绝过期审阅", async () => {
+    const f = await fixture();
+    try {
+        const id = `${DRAMA}:${EP}:script`, next = `${DRAMA}:${EP}:assets`;
+        f.store.upsert({ dramaId: DRAMA, status: "paused", pauseReason: "manual" });
+        f.store.enqueue({ id, dramaId: DRAMA, episodeId: EP, kind: "script", stage: "script", dedupeKey: id, payload: { episodeId: EP, model: "old" } });
+        const oldClaim = f.store.claimById(id)!;
+        f.store.markRunning(oldClaim.id, "old-task");
+        f.store.succeed(id, { old: true });
+        const prior = f.store.job(id)!;
+        f.store.enqueue({ id: next, dramaId: DRAMA, episodeId: EP, kind: "assets", stage: "assets", dedupeKey: next });
+        const oldNext = f.store.job(next)!;
+        await f.p.rescript(EP, { instruction: "candidate" });
+        assert.equal(f.store.claimById(next, oldNext), undefined, "旧调度快照不能越过候选隔离");
+        const claim = f.store.claimById(id)!;
+        f.store.awaitScriptProposalReview(id, "candidate-op");
+        const review = f.store.job(id)!;
+        assert.equal(f.store.finishScriptProposalReview(review, "other-op", "decline"), false);
+        assert.equal(f.store.claimById(next, oldNext), undefined, "待审不能运行下游");
+        assert.equal(f.store.finishScriptProposalReview(review, "candidate-op", "decline"), true);
+        assert.deepEqual(f.store.job(id), prior, "精确恢复原有成功作业、尝试记录与任务号");
+        assert.deepEqual(f.store.job(next), oldNext);
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+        assert.equal(f.store.get(DRAMA)?.pause_reason, "manual");
+        assert.equal(f.store.finishScriptProposalReview(review, "candidate-op", "apply"), false, "旧快照不能再次提交");
+        assert.equal(f.store.ownsManualRescript(claim), false);
+        assert.deepEqual(f.state.episodePatches, []);
+        assert.equal(f.state.production.draft.director.source.shots[0].id, OLD_SHOT);
+    } finally { await f.close(); }
+});
+
+test("取消未领取改编：同事务恢复原 script 和暂停范围，下游不变，旧取消快照不再有效", async () => {
+    const f = await fixture();
+    try {
+        const id = `${DRAMA}:${EP}:script`, next = `${DRAMA}:${EP}:assets`;
+        f.store.upsert({ dramaId: DRAMA, status: "paused", pauseReason: "manual" });
+        f.store.enqueue({ id, dramaId: DRAMA, episodeId: EP, kind: "script", stage: "script", dedupeKey: id });
+        f.store.succeed(id, { old: true });
+        const prior = f.store.job(id)!;
+        f.store.enqueue({ id: next, dramaId: DRAMA, episodeId: EP, kind: "assets", stage: "assets", dedupeKey: next });
+        const priorNext = f.store.job(next)!;
+        const request = await f.p.rescript(EP, { instruction: "cancel me" });
+        const candidate = f.store.job(id)!;
+        assert.equal(f.store.get(DRAMA)?.status, "running");
+        assert.equal(f.p.cancelJobManually(DRAMA, id).canceled, true);
+        assert.deepEqual(f.store.job(id), prior);
+        assert.deepEqual(f.store.job(next), priorNext);
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+        assert.equal(f.store.cancelQueuedManualRescript(candidate), false);
+        assert.equal(f.p.cancelJobManually(DRAMA, id).canceled, false);
+        const replacement = await f.p.rescript(EP, { instruction: "cancel me" });
+        assert.notEqual(request.manualRescriptId, replacement.manualRescriptId);
+    } finally { await f.close(); }
+});
+
+test("成功候选亦不能删除仍在途的旧段或其回执", async () => {
+    const f = await fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running" });
+        const segment = `${DRAMA}:${EP}:segment_video:old`;
+        f.store.enqueue({ id: segment, dramaId: DRAMA, episodeId: EP, kind: "segment_video", stage: "segment_video", dedupeKey: segment, payload: { segmentId: OLD_SEG } });
+        f.store.claimById(segment);
+        f.store.markRunning(segment, "old-active-task");
+        const prior = f.store.job(segment)!;
+        await f.p.rescript(EP, { instruction: "新候选" });
+        const row = f.store.claimById(`${DRAMA}:${EP}:script`)!;
+        await assert.rejects(() => (f.p as any).execute(row), /RESCRIPT_DOWNSTREAM_ACTIVE/);
+        assert.deepEqual(f.store.job(segment), prior, "在途作业与回执不得删掉或重排");
+        assert.equal(f.state.episodePatches.length, 0, "尚未修改旧剧本");
+        assert.equal(f.state.opsBatches.length, 0, "尚未重拆旧镜");
+        assert.equal(f.store.finishManualRescript(f.store.job(row.id)!), false);
     } finally { await f.close(); }
 });
 

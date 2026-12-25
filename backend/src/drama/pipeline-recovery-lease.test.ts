@@ -95,6 +95,18 @@ test("付费结果回收：script 作业 task 成功且有凭证 → 直接收�
         assert.equal(f.store.job("j-script")!.status, "succeeded", "task 成功且凭证匹配 → 直接收敛");
         assert.equal(taskCalls, 1);
         assert.ok((f.store.logs(DRAMA, 10) as Array<Record<string, any>>).some(row => String(row.message).includes("付费结果回收")));
+        // Manual rewrites defer invalidation until confirmed split+projection; raw model success is insufficient.
+        f.store.enqueue({ id: "j-manual", dramaId: DRAMA, episodeId: "ep2", kind: "script", stage: "script", dedupeKey: "km",
+            payload: { episodeNumber: 2, manualRescriptId: "manual-op" } });
+        const manual = f.store.claimById("j-manual")!;
+        f.store.markRunning(manual.id, "t-script");
+        await (p as any).reconcileRunningJobs(DRAMA);
+        const recovered = f.store.job(manual.id)!;
+        assert.equal(recovered.task_id, "t-script");
+        assert.equal(recovered.status, "failed");
+        assert.match(recovered.error || "", /SCRIPT_PROJECTION_UNVERIFIED/);
+        assert.equal(f.store.jobPayload(recovered).retryAfter, undefined);
+        assert.equal(taskCalls, 2);
     } finally { p.stop(); await new Promise<void>(resolve => server.close(() => resolve())); f.close(); }
 });
 

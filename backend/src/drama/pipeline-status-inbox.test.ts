@@ -134,3 +134,46 @@ test("acceptingWork=false 排空：不派发新作业，status().draining 为真
         assert.equal((f.pipeline as any).jobAllowed(row, f.store.job("j1"), new Set(), new Set()), true);
     } finally { f.close(); }
 });
+
+test("分场冲突以单独待确认行和待办暴露，不占池、不入失败重试；失去领取权不挂旧候选", async () => {
+    const { executeClaim, ScriptProposalReviewRequired } = await import("./pipeline/execution.js");
+    const f = fixture();
+    try {
+        f.store.upsert({dramaId: DRAMA, status: "running"});
+        for (const [id, owned] of [["ours", true], ["stale", false]] as const) {
+            f.store.enqueue({id, dramaId: DRAMA, episodeId: id, kind: "script", stage: "script", dedupeKey: id, payload: {episodeNumber: 7}});
+            const job = f.store.claimById(id)!;
+            const handle = "original:" + id;
+            await executeClaim(job, {store: f.store, ownsClaim: () => owned,
+                execute: async () => { throw new ScriptProposalReviewRequired(handle); },
+                afterCommit: retryAt => { assert.equal(retryAt, undefined); }});
+            if (!owned) {
+                assert.equal(f.store.job(id)?.status, "running");
+                assert.equal(f.store.jobPayload(f.store.job(id)!).scriptProposalReview, undefined);
+                continue;
+            }
+            const status = statusOf(f.pipeline);
+            const presented = status.jobs.find((row: any) => row.id === id);
+            assert.equal(presented.status, "awaiting_review");
+            assert.deepEqual(presented.scriptProposalReview, {operationId: handle});
+            const inbox = status.inbox.filter((item: any) => item.jobId === id);
+            assert.equal(inbox.length, 1);
+            assert.equal(inbox[0].kind, "script_proposal_review");
+            assert.equal(inbox[0].operationId, handle);
+            assert.equal(status.jobCounts.running, 0);
+            assert.equal(status.jobCounts.queued, 0);
+            assert.equal(status.jobCounts.succeeded, 0);
+            assert.equal(status.jobCounts.retryableFailed, 0);
+            assert.equal(status.inboxFailureCount, 0);
+            assert.equal(f.store.recoverStaleRunning(DRAMA, 0), 0);
+            assert.equal(f.store.claimById(id), undefined);
+        }
+    } finally { f.close(); }
+});
+
+test("原下游占用在拆镜模型调用前可等；模型返回后发生冲突，不能自动重复请求", async () => {
+    const { classifyFailure } = await import("./pipeline/execution.js");
+    assert.equal(classifyFailure("RESCRIPT_DOWNSTREAM_ACTIVE: waiting", 1).action, "dependency");
+    const after = "RESCRIPT_DOWNSTREAM_CHANGED: retain original receipt";
+    assert.deepEqual(classifyFailure(after, 1), { action: "failed", message: after });
+});
