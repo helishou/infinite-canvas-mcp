@@ -1065,6 +1065,15 @@ export async function exportJianyingDraft(target: ProductionTarget, input: Jiany
     }
     return await res.blob();
 }
+export type JianyingLocalImportResult = {
+    name: string; folder: string; draftId: string; clips: number; captions: number;
+    durationUs: number; mediaBytes: number; cover: boolean; registered: boolean;
+    replacedExisting: boolean; backupFolder?: string; warnings: string[];
+};
+/** 一键导入剪映：后端直接把草稿写进本机剪映草稿目录并登记本地草稿列表；需 Backend 与剪映在同一台电脑。 */
+export function importJianyingDraftLocal(target: ProductionTarget, input: JianyingExportInput = {}) {
+    return request<{ ok: boolean; result: JianyingLocalImportResult }>("POST", `${productionPath(target)}/jianying/import`, input);
+}
 export type ProductionContinuity = { owner: { kind: "canvas" | "episode" | "scene"; id: string }; snapshot: "draft" | "published"; revision: number; publishedVersion: number; sourceHash?: string | null; runtime?: Record<string, unknown> | null; status: "missing" | "unchecked" | "diagnosticOnly" | "stale" | "blocked" | "unresolved" | "passed" | "partial"; coverageStatus: string; semanticDiscovery: "not_performed"; checkedAt: string | null; diagnostics: { total: number; blocked: number; unresolved: number }; items: unknown[]; total: number; nextCursor: string | null; report?: Record<string, any> };
 export function fetchProductionContinuity(target: ProductionTarget, options?: { snapshot?: "draft" | "published"; view?: "summary" | "issues" | "timeline" | "shot"; targetId?: string; objectId?: string; pageSize?: number; cursor?: string }) {
     const query = new URLSearchParams(Object.fromEntries(Object.entries(options || {}).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])));

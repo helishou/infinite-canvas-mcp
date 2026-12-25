@@ -131,6 +131,46 @@ export const TASK_TIMEOUT_MS = 60 * 60 * 1000;
 const STALE_JOB_TTL_MS = 45 * 60 * 1000;
 const TASK_POLL_MS = 1200;
 const DEFAULT_POOL_LIMIT = 4;
+
+/**
+ * 进程内全局图片出图闸：poolRunning 只按 assets「作业」计数，而每个 assets 作业内部还会
+ * fan-out 一个并发出图 worker 池（poolLimitOf image，默认 4）；多集 assets 同时跑时会把同一批
+ * 角色/场景/道具重复提交到单浏览器/云网页图片渠道（muse2api CDP），慢上游叠加超时重试会形成
+ * 拥塞风暴。此闸在「真正提交并等待一张图」的粒度跨所有分集/作业限流，单浏览器渠道保持 1-2；
+ * 若引擎层接了多个独立浏览器/账号，可用 IC_GLOBAL_IMAGE_CONCURRENCY 上调。
+ */
+const GLOBAL_IMAGE_GENERATION_CONCURRENCY = (() => {
+    const n = Number(process.env.IC_GLOBAL_IMAGE_CONCURRENCY ?? "2");
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2;
+})();
+
+class GlobalImageSemaphore {
+    private permits: number;
+    private readonly waiters: Array<() => void> = [];
+    constructor(capacity: number) { this.permits = Math.max(1, Math.floor(capacity)); }
+    acquire(): Promise<() => void> {
+        if (this.permits > 0) {
+            this.permits -= 1;
+            return Promise.resolve(this.makeRelease());
+        }
+        return new Promise<() => void>((resolve) => {
+            this.waiters.push(() => resolve(this.makeRelease()));
+        });
+    }
+    private makeRelease(): () => void {
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            const next = this.waiters.shift();
+            // 有等待者时把槽位直接移交，不增加 permits（acquire 时已扣减），避免丢槽/重复释放。
+            if (next) next();
+            else this.permits += 1;
+        };
+    }
+}
+
+const globalImageGate = new GlobalImageSemaphore(GLOBAL_IMAGE_GENERATION_CONCURRENCY);
 const DEFAULT_GLOBAL_LIMIT = 16;
 /** 影策 dramaEpisodeWindow：同时最多 N 集在制；满窗时其它集的 queued 作业不派发（仍可见）。 */
 const DEFAULT_EPISODE_WINDOW = 12;
@@ -2808,6 +2848,29 @@ export class DramaPipeline {
     }
 
     /**
+     * 幂等确保剧目级共享资产画布存在并回填 drama_projects.shared_asset_canvas_id（方案A 共享层初始化）。
+     * 全自动 runAssets 是资产阶段统一入口；老剧目 shared_asset_canvas_id 为空时 manualCharacterSource
+     * 的共享 canonical 隐式解析会被整段跳过、跨集同名角色落到 CHARACTER_ALREADY_IN_PRODUCTION。
+     * 走既有 HTTP 路由（后端 ensureProductionCanvas 的条件 UPDATE ... WHERE shared_asset_canvas_id IS NULL
+     * 幂等回填，不覆盖已绑定画布）；pipeline 是纯 HTTP 客户端，不能直接 import db 层 ensureProductionCanvas。
+     * 失败返回空串并告警，不阻断本集既有出图链路（共享索引/复用自行退回原逻辑）。
+     */
+    private async ensureSharedAssetCanvas(dramaId: string): Promise<string> {
+        try {
+            const res = await this.request("POST",
+                `/drama/projects/${encodeURIComponent(dramaId)}/asset-canvas/ensure`, {}) as Record<string, any> | undefined;
+            const sharedId = String(res?.project?.id || res?.context?.sharedAssetCanvasId || "").trim();
+            if (sharedId) {
+                this.store.log(dramaId, `剧目共享资产画布已就绪：${sharedId}${res?.created ? "（本次新建）" : "（已存在）"}`);
+            }
+            return sharedId;
+        } catch (error) {
+            this.store.log(dramaId, `共享资产画布初始化失败（不阻断本集出图，共享复用退回原逻辑）：${errText(error)}`, "warn");
+            return "";
+        }
+    }
+
+    /**
      * assets 段：文本 LLM 提取设定 → create_manual_director_asset 建档 → 逐资产真实出图并写回。
      *
      * 建档只让 director.assets[id] 停在 planned；这里为没有 storageKey 的资产走
@@ -2824,6 +2887,11 @@ export class DramaPipeline {
         if (!episode) throw new Error("EPISODE_NOT_FOUND");
         const synopsis = String(episode.synopsis || "").trim();
         if (!synopsis) throw new Error("ASSETS_NO_SYNOPSIS: 分集还没有剧本，资产提取跳过");
+
+        // 全自动资产阶段统一入口：幂等确保剧目共享资产画布并回填 shared_asset_canvas_id（方案A 初始化缺口）。
+        // 仅补共享层初始化；共享 canonical 建档与各集 sharedSource 引用由既有 adopt/建档/隐式解析路径负责，
+        // op 自带 sharedSource 时 manualCharacterSource 短路、不再误报跨集同名；不放松任何查重校验。
+        await this.ensureSharedAssetCanvas(dramaId);
 
         // 已建好资产计划的分集（script 阶段建档 / 老剧目），直接以 asset_plan 为准生成参考图，
         // 保证「所有已规划资产都出图」且 id 稳定；只有完全没有资产计划时才走 LLM 提取兜底。
@@ -3160,13 +3228,20 @@ export class DramaPipeline {
                     const item = pending[cursor++];
                     const castJobId = item.assetIndex !== undefined ? castJobIds.get(item.assetIndex) : undefined;
                     try {
-                        if (castJobId) this.store.setSegmentJobState(castJobId, "running", null, null, new Date().toISOString());
-                        const key = await this.generateAssetReference(episodeId, canvasId, canvasNodes, item,
-                            String(kindModel[item.kind as "character" | "scene" | "prop"] || "").trim() || defaultModel,
-                            assetOpts.imageResolution, dramaId, jobId);
-                        generated += 1;
-                        this.store.log(dramaId, `资产 ${item.assetId} 参考图已写回：${key}`);
-                        if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
+                        // 跨分集/作业的全局图片引擎闸（单浏览器 muse2api）：真正提交并等待出图前取得槽位，
+                        // 把多集 assets 各自 fan-out 的并发出图压到全局 1-2，避免慢上游 + 超时重试风暴。
+                        const releaseImageSlot = await globalImageGate.acquire();
+                        try {
+                            if (castJobId) this.store.setSegmentJobState(castJobId, "running", null, null, new Date().toISOString());
+                            const key = await this.generateAssetReference(episodeId, canvasId, canvasNodes, item,
+                                String(kindModel[item.kind as "character" | "scene" | "prop"] || "").trim() || defaultModel,
+                                assetOpts.imageResolution, dramaId, jobId);
+                            generated += 1;
+                            this.store.log(dramaId, `资产 ${item.assetId} 参考图已写回：${key}`);
+                            if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
+                        } finally {
+                            releaseImageSlot();
+                        }
                     } catch (error) {
                         if (errText(error) === PAUSED_BY_USER) { pausedMidBatch = true; return; }
                         imageFailed += 1;

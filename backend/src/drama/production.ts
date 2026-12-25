@@ -102,6 +102,7 @@ import { structureEditTargetIds } from "./production-structure-targets.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { mediaReadable, planJianyingDraftPreview, JIANYING_ARCHIVE_MAX_BYTES, type JianyingPreflightSegmentInput, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
 import { JianyingRevisionConflictError, JianyingExportBlockedError, makeJianyingExportPlan, type JianyingExportPlan, type SubtitleCalibration } from "./jianying-export.js";
+import { importJianyingDraftLocal, type JianyingLocalImportResult } from "./jianying-local-import.js";
 import { productionSceneCreationOperations } from "./production-scene-nodes.js";
 import { listArchivedDirectorScenes } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
@@ -6052,6 +6053,23 @@ export class EpisodeProductionService {
             draftRoot: input.draftRoot, captions: input.captions, width: input.width, height: input.height, calibration: input.calibration,
         });
     }
+
+    /**
+     * 一键导入剪映：与 ZIP 导出共用同一套准备闸门（预检 / revision 409 / 放行项 / 8GB 上限 / 素材可读性），
+     * 之后直接把草稿文件 + materials + 封面写进本机剪映草稿目录，并登记 root_meta_info.json，
+     * 重新打开剪映即可在本地草稿列表看到（需要 Backend 与剪映在同一台电脑）。旧同名草稿先备份再替换。
+     */
+    importJianyingDraftLocal(id: string, input: {
+        draftRoot?: string; captions?: boolean; revision?: string;
+        allowIncomplete?: boolean; allowStale?: boolean; width?: number; height?: number;
+        calibration?: SubtitleCalibration | null;
+    }): JianyingLocalImportResult {
+        const plan = this.prepareJianyingExport(id, input);
+        return importJianyingDraftLocal(plan, { backupRoot: this.jianyingImportBackupRoot() });
+    }
+
+    /** 一键导入的旧草稿 / 剪映索引备份目录：放数据目录，不污染剪映草稿目录本身。 */
+    jianyingImportBackupRoot() { return path.join(this.legacyDataDir, "jianying-import-backups"); }
 }
 
 function syncSharedEntityEdits(db: BackendDatabase, before: EpisodeProductionData, after: EpisodeProductionData, episodeId: string, originatingProjectId: string, operationId: string, commits: CanvasCommit[]) {

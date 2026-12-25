@@ -7,6 +7,7 @@ import { ZodError } from "zod";
 import { EpisodeProductionService, ProductionConflictError, type ProductionRecord } from "../drama/production.js";
 import { importWorkAssets } from "../drama/import-work-assets.js";
 import { JianyingRevisionConflictError, JianyingZipWriter, writeJianyingExport, type SubtitleCalibration } from "../drama/jianying-export.js";
+import { JianyingLocalImportError } from "../drama/jianying-local-import.js";
 import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionRunner } from "../drama/production-runner.js";
 import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
@@ -828,21 +829,23 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     // 本机草稿目录走 POST body（表单或 JSON），不走 GET query 以避免访问日志记录本机路径。
     // 现场重跑预检 + revision 复核（不一致 409）+ allowIncomplete/allowStale 放行后流式写 ZIP。
     const jianyingBool = z.preprocess(value => typeof value === "string" ? value === "true" || value === "1" : value, z.boolean().optional());
+    /** ZIP 导出与一键导入共用的请求体：草稿目录 / 字幕开关 / revision 防篡改 / 放行项 / 画幅覆盖。 */
+    const jianyingExportInput = z.object({
+        draftRoot: z.string().max(4096).optional(),
+        captions: jianyingBool,
+        revision: z.string().max(128).optional(),
+        allowIncomplete: jianyingBool,
+        allowStale: jianyingBool,
+        width: z.coerce.number().int().min(16).max(7680).optional(),
+        height: z.coerce.number().int().min(16).max(7680).optional(),
+        calibration: z.any().optional(),
+    }).strict();
     router.post<Record<string, string>>(
         `${base}/jianying/export`,
         express.urlencoded({ extended: false }),
         async (req, res) => {
             try {
-                const input = z.object({
-                    draftRoot: z.string().max(4096).optional(),
-                    captions: jianyingBool,
-                    revision: z.string().max(128).optional(),
-                    allowIncomplete: jianyingBool,
-                    allowStale: jianyingBool,
-                    width: z.coerce.number().int().min(16).max(7680).optional(),
-                    height: z.coerce.number().int().min(16).max(7680).optional(),
-                    calibration: z.any().optional(),
-                }).strict().parse(req.body ?? {});
+                const input = jianyingExportInput.parse(req.body ?? {});
                 // 准备阶段（含 409 / 放行判定）先完成，失败时还能返回 JSON；之后再设置 ZIP 响应头。
                 const plan = service.prepareJianyingExport(req.params.episodeId, {
                     ...input,
@@ -863,6 +866,31 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 }
                 if (!res.headersSent) return handle(res, error);
                 res.destroy();
+            }
+        },
+    );
+    // 一键导入剪映：与 ZIP 导出是同一套准备闸门（revision 409 / 放行项 / 8GB 上限 / 素材可读性），
+    // 之后由 Backend 直接把草稿文件 + materials + 封面写进本机剪映草稿目录，并登记 root_meta_info.json，
+    // 重新打开剪映就能在本地草稿列表看到（Backend 与剪映需在同一台电脑；目录或索引缺失会返回可读错误）。
+    router.post<Record<string, string>>(
+        `${base}/jianying/import`,
+        express.urlencoded({ extended: false }),
+        (req, res) => {
+            try {
+                const input = jianyingExportInput.parse(req.body ?? {});
+                const result = service.importJianyingDraftLocal(req.params.episodeId, {
+                    ...input,
+                    calibration: (input.calibration as SubtitleCalibration | undefined) ?? null,
+                });
+                res.json({ ok: true, result });
+            } catch (error) {
+                if (error instanceof JianyingRevisionConflictError) {
+                    return void res.status(409).json({ ok: false, code: error.code, error: error.message, expected: error.expected, current: error.current });
+                }
+                if (error instanceof JianyingLocalImportError) {
+                    return void res.status(400).json({ ok: false, code: error.code, error: error.message });
+                }
+                handle(res, error);
             }
         },
     );
