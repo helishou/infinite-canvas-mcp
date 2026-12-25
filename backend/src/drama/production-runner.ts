@@ -451,7 +451,7 @@ export class EpisodeProductionRunner {
     async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number; empty?: boolean } }> {
         let production = this.service.get(episodeId);
         if (production.publishedVersion !== version && runSettings?.parallelScenes && groupIds?.length) {
-            this.service.validateExecution(episodeId, version, groupIds);
+            this.service.validateExecution(episodeId, version, groupIds, true);
             return this.syncClips(episodeId, production.publishedVersion, groupIds, runSettings, allowBlocked, allowEmptySegment);
         }
         // 空 published 镜头表（script 假成功 / 资产阶段结构投影）：版本一致、published 存在但 0 镜，
@@ -474,7 +474,7 @@ export class EpisodeProductionRunner {
         // script 阶段 promote 时资产图尚未生成，segment 必然因「依赖资产媒体未就绪」blocked。
         // 此时只同步 Clip 结构，资产就绪由后续 assets/video 阶段校验，不在此处拦截。
         if (blocked.length && !allowBlocked) throw new Error(blocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
-        this.service.validateExecution(episodeId, version, groups.map(group => group.id));
+        this.service.validateExecution(episodeId, version, groups.map(group => group.id), true);
         const episode = this.storesEpisode(episodeId);
         if (!episode.canvasId) throw new Error("分集尚未绑定画布");
         let project = this.stores.projects.get(episode.canvasId!);
@@ -498,7 +498,7 @@ export class EpisodeProductionRunner {
             readiness = this.service.workflowReadiness(episodeId, "published");
             const nowBlocked = blockedGroups();
             if (nowBlocked.length && !allowBlocked) throw new Error(nowBlocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
-            this.service.validateExecution(episodeId, version, groups.map(group => group.id));
+            this.service.validateExecution(episodeId, version, groups.map(group => group.id), true);
             project = this.stores.projects.get(episode.canvasId!);
             if (!project) throw new Error("分集画布不存在");
             layoutPlan = this.service.ensureLayoutPlan(episodeId, production, project);

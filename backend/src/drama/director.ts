@@ -132,8 +132,10 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         if (artifact.status === "ready" && (!compilationArtifactFreshness(d, artifact).current || artifact.receipt.promptHash !== artifact.sha256)) throw new Error(`产物 ${artifact.id} 回执版本不一致`);
 
     }
-    const sourceContract = d.engine && /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
-    const promptIssues = ref2vaPromptDiagnostics(d, !d.engine ? null : sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
+    // V2 geometry/receipt projection must not depend on which external compiler is currently installed.
+    // Its bundled source contract has no maximum; each archived receipt still retains its actual compiler minimum.
+    const sourceContract = !subjectAssembly && d.engine && /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
+    const promptIssues = ref2vaPromptDiagnostics(d, subjectAssembly || !d.engine ? null : sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
     if (promptIssues.length) throw new ProductionValidationError(promptIssues);
 }
 

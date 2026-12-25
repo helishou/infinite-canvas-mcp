@@ -475,6 +475,16 @@ async function runBundledValidator(input: Record<string, unknown>) {
     return output;
 }
 
+/** Production v2 source validation is independent of when a compiler receipt was created.
+ * Explicit compiler work continues to call the legacy routines below. */
+export async function auditProductionContinuity(director: DirectorProduction, targetIds?: string[], diagnosticOnly = false) {
+    if (isSubjectPromptAssembly(director.source)) {
+        const report = await runBundledValidator({ action: "continuity", source: director.source, target_ids: targetIds });
+        return { ...report, validatorRuntimeId: nativeContinuityRuntimeId(report.validatorIdentity), diagnosticOnly };
+    }
+    return auditAchengContinuity(director, targetIds, diagnosticOnly);
+}
+
 /** Each new check records the actual validator. Historical compiler identity is not a validator identity. */
 export async function auditAchengContinuity(director: DirectorProduction, targetIds?: string[], diagnosticOnly = false) {
     if (director.sourceValidator && !director.engine) {
@@ -493,14 +503,18 @@ const sourceContractResponseCache = new Map<string, string>();
 export function resetAchengSourceValidationCache() { sourceContractResponseCache.clear(); }
 
 
+export async function validateProductionSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", scope?: AchengSourceValidationScope): Promise<ProductionDiagnostic[]> {
+    if (!isSubjectPromptAssembly(director.source)) return validateAchengSource(director, stage, undefined, scope);
+    const source = scope?.shotIds.length ? { ...director.source, _canvas_source_validation_scope: { shotIds: scope.shotIds } } : director.source;
+    const response = await runBundledValidator({ source, artifacts: director.artifacts || [], stage });
+    return normalizeSourceDiagnostics(director, stage, scope, response.diagnostics);
+}
+
 export async function validateAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime?: AchengRuntime, scope?: AchengSourceValidationScope): Promise<ProductionDiagnostic[]> {
     const source = isSubjectPromptAssembly(director.source) && scope?.shotIds.length
         ? { ...director.source, _canvas_source_validation_scope: { shotIds: scope.shotIds } }
         : director.source;
-    if (director.sourceValidator && !director.engine && !runtime) {
-        const response = await runBundledValidator({ source, artifacts: director.artifacts || [], stage });
-        return normalizeSourceDiagnostics(director, stage, scope, response.diagnostics);
-    }
+    if (director.sourceValidator && !director.engine && !runtime) return validateProductionSource(director, stage, scope);
     runtime ??= resolveAchengEngine();
     if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), ...(scope ? [] : continuityBoundaryDiagnostics(director, stage)), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }];
     const inputJson = JSON.stringify({ source, artifacts: director.artifacts || [], stage });
@@ -538,7 +552,7 @@ export async function assertAchengSource(director: DirectorProduction, stage: "e
 
 
 /** Shared file/Backend check. File checks cannot establish online ownership. */
-export async function preflightDirector(raw: unknown, stage: "edit" | "publish" | "generate" = "edit", selectedRuntime?: AchengRuntime): Promise<ProductionPreflight> {
+export async function preflightDirector(raw: unknown, stage: "edit" | "publish" | "generate" = "edit", selectedRuntime?: AchengRuntime, nativeSource = false): Promise<ProductionPreflight> {
     const diagnostics = schemaDiagnostics(directorProductionSchema, raw, "director");
     const result: ProductionPreflight = { valid: false, contractVersion: productionContractVersion, engine: null, revision: null, diagnostics, generationReady: false };
     if (diagnostics.length) return result;
@@ -552,9 +566,9 @@ export async function preflightDirector(raw: unknown, stage: "edit" | "publish" 
         if (artifact.status === "ready" && (!currentCompilationArtifact(director, artifact) || artifact.receipt.promptHash !== artifact.sha256)) diagnostics.push({ code: "STALE_RECEIPT", path: `director.artifacts.${index}.receipt`, targetId: artifact.targetId, message: "Receipt differs from its source or prompt", severity: "error" });
     }
     try {
-        if (director.sourceValidator && !director.engine && !selectedRuntime) {
+        if (!selectedRuntime && isSubjectPromptAssembly(director.source) && (nativeSource || director.sourceValidator && !director.engine)) {
             result.sourceValidator = bundledSourceValidatorIdentity();
-            diagnostics.push(...await validateAchengSource(director, stage));
+            diagnostics.push(...await validateProductionSource(director, stage));
         } else {
             const runtime = selectedRuntime || resolveAchengEngine();
             result.engine = achengEngineIdentity(runtime);
@@ -590,8 +604,8 @@ export async function preflightProductionRequest(raw: unknown, production?: { re
         } catch (error) { diagnostics.push({ code: "INVALID_OPERATION", path: `request.ops.${index}`, targetId: "id" in operation ? String(operation.id) : undefined, message: error instanceof Error ? error.message : String(error), severity: "error" }); break; }
     }
     if (!diagnostics.some(item => diagnosticBlocksAction(item, input.action)) && director) {
-        const checked = await preflightDirector(director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate");
-        diagnostics.push(...checked.diagnostics); result.engine = checked.engine;
+        const checked = await preflightDirector(director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action !== "generate" || input.request.inputBasis === "canvas");
+        diagnostics.push(...checked.diagnostics); result.engine = checked.engine; result.sourceValidator = checked.sourceValidator;
     } else diagnostics.push({ code: "ONLINE_CONTEXT_UNVERIFIED", path: "production", message: "Current production and Backend checks remain unverified", severity: "unverified" });
     result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, input.action));
     return result;

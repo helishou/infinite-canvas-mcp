@@ -65,16 +65,25 @@ test("a real saved episode can preflight and persist isolated administrative edi
     assert.deepEqual(current.published, snapshot.published);
     assert.deepEqual(db.getCanvasProject("canvas"), canvas);
     const sourceOp = { type: "set_director_brief", brief: "edited source" };
-    // Neither a mixed edit, a source-affecting setting nor a generator option can inherit this exception.
-    for (const ops of [
+    // V2 source edits now use the bundled validator without the old active package.
+    // To prove the narrow metadata exception still cannot leak to source/generator
+    // edits, make the bundled Python executable unavailable for these requests.
+    const previousPython = process.env.ACHENG_PYTHON;
+    process.env.ACHENG_PYTHON = path.join(dir, "unavailable-validator-python");
+    try { for (const ops of [
         [sourceOp], [...request.ops, sourceOp],
         [{ type: "set_settings", patch: { parallelScenes: true, backgroundMusicEnabled: true } }],
         [{ type: "set_settings", patch: { storyboardImageMode: "generate" } }],
         [{ type: "set_settings", patch: { videoAspectRatio: "16:9" } }],
     ]) {
         const request = { operationId: "still-check-source", ops };
-        assert.equal((await preflight(request)).valid, false, JSON.stringify(ops));
-        await assert.rejects(async () => service.edit("ep", request));
+        const result = await preflight(request);
+        assert.equal(result.valid, false, JSON.stringify(ops));
+        assert.match(JSON.stringify(result.diagnostics), /ACHENG_PYTHON/);
+        await assert.rejects(async () => service.edit("ep", request), /ACHENG_PYTHON/);
+    } } finally {
+        if (previousPython === undefined) delete process.env.ACHENG_PYTHON;
+        else process.env.ACHENG_PYTHON = previousPython;
     }
     assert.equal((await preflight({ ...request, expectedRevision: 999 })).valid, false);
     assert.equal((await preflight({ ...request, ops: [{ type: "set_settings", patch: { reviewPolicy: { mode: "none", shared: "manual", scene: "none" } } }] })).valid, false);

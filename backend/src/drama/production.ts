@@ -74,7 +74,7 @@ import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { segmentLookBaselines } from "./shot-outfits.js";
 import { derivedStoryboardTracks, deriveStoryboardTrack } from "./storyboard-track.js";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
-import { auditAchengContinuity, bundledSourceValidatorIdentity, nativeContinuityRuntimeId, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
+import { auditProductionContinuity, auditAchengContinuity, bundledSourceValidatorIdentity, nativeContinuityRuntimeId, validateProductionSource, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
 import { promptWithoutOwnedStoryboardCues, authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
@@ -1052,8 +1052,9 @@ export class EpisodeProductionService {
         // remain inspectable even though compile/check/write paths reject it.
         const reports = this.continuityReports();
         let runtimeId: string | undefined;
-        if (director.sourceValidator && !director.engine) {
-            try { runtimeId = nativeContinuityRuntimeId(); }
+        let activeValidator: ReturnType<typeof bundledSourceValidatorIdentity> | undefined;
+        if (isSubjectPromptAssembly(director.source)) {
+            try { activeValidator = bundledSourceValidatorIdentity(); runtimeId = nativeContinuityRuntimeId(activeValidator); }
             catch { runtimeId = "canvas-bundled-source-validator:unavailable"; }
         }
         let projected = reports.get({ kind: this.ownerKind, id }, query.snapshot,
@@ -1067,7 +1068,7 @@ export class EpisodeProductionService {
         const checkedTargets = projected.report?.selectedTargets as string[] | undefined;
         const effectiveStatus = projected.status === "passed" && checkedTargets?.length && allSegments.some(target => !checkedTargets.includes(target)) ? "partial" : projected.status;
         return { owner: { kind: this.ownerKind, id }, snapshot: query.snapshot, revision: current.revision, publishedVersion: current.publishedVersion,
-            sourceHash: director.sourceHash, runtime: projected.report?.engine || (!director.engine && director.sourceValidator ? { runtimeId, sourceValidator: projected.report?.validatorIdentity || director.sourceValidator } : { ...director.engine, runtimeId: projected.report?.runtimeId || director.engine?.runtimeId }), status: effectiveStatus,
+            sourceHash: director.sourceHash, runtime: isSubjectPromptAssembly(director.source) ? { runtimeId, sourceValidator: activeValidator } : projected.report?.engine || { ...director.engine, runtimeId: projected.report?.runtimeId || director.engine?.runtimeId }, status: effectiveStatus,
             coverageStatus: projected.report?.coverageStatus || "unchecked", semanticDiscovery: "not_performed", checkedAt: projected.report?.checkedAt || null,
             diagnostics: { total: projected.report?.diagnostics?.length || 0, blocked: (projected.report?.diagnostics || []).filter((item: any) => item.severity !== "warning").length,
                 unresolved: (projected.report?.diagnostics || []).filter((item: any) => /UNKNOWN|UNRESOLVED|MISSING/.test(String(item.code))).length },
@@ -1078,7 +1079,12 @@ export class EpisodeProductionService {
         const current = this.get(id);
         const formal = snapshot === "published" ? current.published?.director : current.draft.director;
         if (!formal || formal.sourceHash !== director.sourceHash) {
-            return { status: "stale", sourceHash: director.sourceHash, runtime: director.engine || (director.sourceValidator ? { runtimeId: nativeContinuityRuntimeId(), sourceValidator: director.sourceValidator } : null), report: null };
+            let runtime: unknown = director.engine || null;
+            if (isSubjectPromptAssembly(director.source)) {
+                try { const sourceValidator = bundledSourceValidatorIdentity(); runtime = { runtimeId: nativeContinuityRuntimeId(sourceValidator), sourceValidator }; }
+                catch { runtime = { runtimeId: "canvas-bundled-source-validator:unavailable" }; }
+            }
+            return { status: "stale", sourceHash: director.sourceHash, runtime, report: null };
         }
         return this.getContinuity(id, { snapshot, view: "summary" });
     }
@@ -1121,7 +1127,7 @@ export class EpisodeProductionService {
         this.assertCurrentDirectorFormat(director);
         const segments = new Set(((director.source.segments || []) as any[]).map(item => String(item.id || "")));
         if ((input.targetIds || []).some(target => !segments.has(target))) throw new Error("连续性检查目标必须属于当前制作稿 Segment");
-        const engineReport = await auditAchengContinuity(director, input.targetIds, false);
+        const engineReport = await auditProductionContinuity(director, input.targetIds, false);
         const bindingIssues = auditContinuityFactBindings(director.source);
         const report = { ...engineReport, verdict: bindingIssues.length ? "blocked" : engineReport.status, status: bindingIssues.length ? "blocked" : engineReport.status,
             diagnostics: [...(engineReport.diagnostics || []), ...bindingIssues], owner, snapshot: input.snapshot, snapshotVersion: current.publishedVersion, sourceHash: director.sourceHash,
@@ -1682,7 +1688,7 @@ export class EpisodeProductionService {
             integrity: { issues, errorCount: issues.filter(issue => issue.severity === "error").length, warningCount: issues.filter(issue => issue.severity === "warning").length } };
     }
 
-    validateExecution(episodeId: string, version: number, targetIds?: string[]): void {
+    validateExecution(episodeId: string, version: number, targetIds?: string[], projectOnly = false): void {
         const current = this.get(episodeId);
         let record = current;
         if (current.publishedVersion !== version) {
@@ -1694,7 +1700,8 @@ export class EpisodeProductionService {
         }
         if (!record.published?.director) throw new Error("缺少正式发布导演稿");
         this.assertCurrentDirectorFormat(record.published.director);
-        this.checkDirector(record.published.director);
+        if (!projectOnly && record.published.director.engine) this.checkEngine(record.published.director.engine);
+        else this.checkDirector(record.published.director);
         const canvasId = this.episodeInfo(episodeId).canvasId;
         if (!canvasId) throw new Error("制作稿未绑定画布");
         const selected = record.published.director.artifacts.filter(item => !targetIds || targetIds.includes(item.targetId));
@@ -2229,21 +2236,24 @@ export class EpisodeProductionService {
             else if (input.action === "publish") candidate = await this.publishedCandidate(current, input.request.stage, input.request.scope);
             else {
                 const checked = this.batchCandidate(episodeId, current, input.request, true);
-                if (checked.director && this.checkEngine === assertDirectorEngine) await this.validateSource(checked.director, "generate");
+                this.checkPublishedCompiler(checked.director, input.request.inputBasis, checked.selectedTargets);
+                if (checked.director && this.checkEngine === assertDirectorEngine) await this.validateSource(checked.director, "generate", undefined, input.request.inputBasis === "canvas");
                 if (checked.executionSnapshot) {
                     const snapshot = checked.executionSnapshot;
                     const readyTargets = snapshot.targets.map(target => target.id);
                     const batch = summarizeBatchPreflight(readyTargets.length, new Set(snapshot.blockedTargets.map(item => item.targetId)).size);
                     const diagnostics: ProductionDiagnostic[] = "executionDiagnostics" in checked ? checked.executionDiagnostics || [] : [];
                     return { ...result, batch, valid: batch.status === "ready", generationReady: batch.status === "ready", engine: null,
-                        ...(checked.director?.sourceValidator && !checked.director.engine ? { sourceValidator: bundledSourceValidatorIdentity() } : {}), readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision,
+                        ...(checked.director && isSubjectPromptAssembly(checked.director.source) ? { sourceValidator: bundledSourceValidatorIdentity() } : {}), readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision,
                         diagnostics, nextActions: diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []) };
                 }
                 candidate = current.published!;
             }
             result.engine = candidate.director?.engine || null;
-            if (candidate.director?.sourceValidator && !candidate.director.engine) result.sourceValidator = bundledSourceValidatorIdentity();
-            if (!metadataOnly && candidate.director && this.checkEngine === assertDirectorEngine) diagnostics.push(...(await validateAchengSource(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", undefined, input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined)));
+            if (!metadataOnly && candidate.director && this.checkEngine === assertDirectorEngine) {
+                if (isSubjectPromptAssembly(candidate.director.source)) result.sourceValidator = bundledSourceValidatorIdentity();
+                diagnostics.push(...await this.sourceDiagnostics(candidate.director, input.action === "edit" ? "edit" : input.action === "publish" ? "publish" : "generate", input.action === "edit" ? this.sourceShotValidationScope(input.request.ops) : undefined));
+            }
         } catch (error) {
             if (error instanceof ProductionValidationError) diagnostics.push(...error.diagnostics);
             else diagnostics.push({ code: "PRODUCTION_BLOCKED", path: "request", message: error instanceof Error ? error.message : String(error), severity: "error" });
@@ -2300,23 +2310,38 @@ export class EpisodeProductionService {
     }
 
     private checkDirector(director: DirectorProduction): unknown {
-        if (director.engine) return this.checkEngine(director.engine);
-        if (!director.sourceValidator || director.artifacts.length) throw new Error("正式制作源缺少可验证的校验身份");
+        // Keep the explicit injected checker for integration fixtures and old formats.
+        if (director.engine && (this.checkEngine !== assertDirectorEngine || !isSubjectPromptAssembly(director.source))) return this.checkEngine(director.engine);
+        if (!isSubjectPromptAssembly(director.source) || !director.engine && (!director.sourceValidator || director.artifacts.length))
+            throw new Error("正式制作源缺少可验证的校验身份");
         bundledSourceValidatorIdentity();
         return undefined;
     }
 
-    private async sourceDiagnostics(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }) {
+    /** Published/compiled execution is an explicit legacy path; canvas-native input freezing isn't. */
+    private checkPublishedCompiler(director: DirectorProduction | undefined, inputBasis: "canvas" | "published", selectedTargets: string[]) {
+        if (inputBasis !== "published" || !director?.engine) return;
+        const ids = new Set(selectedTargets.map(target => {
+            const split = target.indexOf(":");
+            const kind = target.slice(0, split), id = split < 0 ? target : target.slice(split + 1);
+            return kind === "frame" ? director.shotInputs[id]?.keyframeAssetId || id : id;
+        }));
+        if (director.artifacts.some(artifact => ids.has(artifact.targetId))) this.checkEngine(director.engine);
+    }
+
+    private async sourceDiagnostics(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }, canvasInput = false) {
         // The existing injected engine checker is also used by temporary-data tests.
         // Production instances always verify the immutable runtime.
         const checkedEngine = this.checkDirector(director);
         if (this.checkEngine !== assertDirectorEngine) return [] as ProductionDiagnostic[];
-        const candidate = stage === "edit" && isSubjectPromptAssembly(director.source) ? { ...director, artifacts: [] } : director;
-        return validateAchengSource(candidate, stage, checkedEngine as AchengRuntime, scope);
+        // Native live-canvas generation validates its actual prompt/references through the frozen CanvasExecutionSnapshot.
+        // Old compiler artifacts are unrelated to that selected input and remain validated by the explicit published path.
+        const candidate = (stage === "edit" || canvasInput) && isSubjectPromptAssembly(director.source) ? { ...director, artifacts: [] } : director;
+        return isSubjectPromptAssembly(candidate.source) ? validateProductionSource(candidate, stage, scope) : validateAchengSource(candidate, stage, checkedEngine as AchengRuntime, scope);
     }
 
-    private async validateSource(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }): Promise<void> {
-        const blocking = (await this.sourceDiagnostics(director, stage, scope)).filter(item => diagnosticBlocksAction(item, stage));
+    private async validateSource(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }, canvasInput = false): Promise<void> {
+        const blocking = (await this.sourceDiagnostics(director, stage, scope, canvasInput)).filter(item => diagnosticBlocksAction(item, stage));
         if (blocking.length) throw new ProductionValidationError(blocking);
     }
 
@@ -3448,6 +3473,7 @@ export class EpisodeProductionService {
         if (validationBase.archivedAt) throw new ProductionArchivedError(episodeId);
         assertSingleSourceStorage(validationBase);
         const prepared = this.batchCandidate(episodeId, validationBase, input);
+        this.checkPublishedCompiler(prepared.director, input.inputBasis, prepared.selectedTargets);
         const shouldValidateSource = Boolean(prepared.director && this.checkEngine === assertDirectorEngine);
         if (prepared.director && !shouldValidateSource) this.checkDirector(prepared.director);
         const commitPrepared = () => {
@@ -3472,7 +3498,7 @@ export class EpisodeProductionService {
             if (nextDraft) this.prepare("UPDATE episode_productions SET revision=?, draft_json=?, updated_at=? WHERE episode_id=?")
                 .run(productionRevision, JSON.stringify(withoutDirectorProjection(nextDraft)), now, episodeId);
             this.prepare("INSERT INTO episode_production_batches (run_id, episode_id, idempotency_key, request_hash, version, source_revision, status, targets_json, plan_json, engine_json, settings_json, submitted_json, error, pause_requested, created_at, updated_at, execution_snapshot_json) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, '[]', NULL, 0, ?, ?, ?)")
-                .run(input.runId, episodeId, input.idempotencyKey, requestHash, input.version, current.revision, JSON.stringify(selectedTargets), JSON.stringify(plan), director.engine ? JSON.stringify(director.engine) : null, JSON.stringify({ ...runSettings, workflow: { ...workflow, runScope: input.scope, currentWorkId: input.workId } }), now, now, executionSnapshot ? JSON.stringify(executionSnapshot) : null);
+                .run(input.runId, episodeId, input.idempotencyKey, requestHash, input.version, current.revision, JSON.stringify(selectedTargets), JSON.stringify(plan), input.inputBasis === "published" && director.engine ? JSON.stringify(director.engine) : null, JSON.stringify({ ...runSettings, workflow: { ...workflow, runScope: input.scope, currentWorkId: input.workId } }), now, now, executionSnapshot ? JSON.stringify(executionSnapshot) : null);
             const created = this.getBatch(episodeId, input.runId);
             if (!created) throw new Error("生产批次未被当前制作对象持久化");
             this.db.db.exec("COMMIT");
@@ -3480,7 +3506,7 @@ export class EpisodeProductionService {
             return created!;
         } catch (error) { try { this.db.db.exec("ROLLBACK"); } catch { /* Preserve the original failure after a completed transaction. */ } throw error; }
         };
-        if (shouldValidateSource) return this.validateSource(prepared.director!, "generate").then(commitPrepared);
+        if (shouldValidateSource) return this.validateSource(prepared.director!, "generate", undefined, input.inputBasis === "canvas").then(commitPrepared);
         return commitPrepared();
     }
 
@@ -4462,7 +4488,8 @@ export class EpisodeProductionService {
                     forceBoundaryTargets.add(group.id);
                 }
             }
-            if (draft.director && !shouldValidateSource) this.checkDirector(draft.director);
+            if (draft.director && overwriteCompiledPromptTargets?.size && draft.director.engine) this.checkEngine(draft.director.engine);
+            else if (draft.director && !shouldValidateSource) this.checkDirector(draft.director);
             if (validatedDirectorFingerprint !== undefined && (draft.director ? fingerprint(draft.director) : null) !== validatedDirectorFingerprint) throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试");
             if (record.draft.director && draft.director) {
                 preserveH3ArtifactsAfterShotDurationOnlyEdit(record.draft.director, draft.director);
