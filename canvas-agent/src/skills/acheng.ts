@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
-import { directorModules, directorProductionSchema, productionOperationSchema, canonicalProduction, isSubjectPromptAssembly, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
+import { directorModules, directorProductionSchema, activeProductionOperationSchema, canonicalProduction, isSubjectPromptAssembly, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
 import { productionOperationContract, schemaDiagnostics, ProductionValidationError, applyDirectorSourcePatch, ref2vaPromptDiagnostics, continuityBoundaryDiagnostics } from "../drama/production-validation.js";
 
 const canvasRepositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -310,15 +310,32 @@ export function getProductionContract(
     moduleId?: typeof directorModules[number],
     includeDetails: { requests?: boolean; patchFields?: boolean; sourceContract?: boolean; moduleFile?: string; chunkBytes?: number; cursor?: string } = {},
 ) {
-    if (!operationType && !moduleId && !includeDetails.requests && !includeDetails.patchFields && !includeDetails.sourceContract) {
-        const operationTypes = productionOperationSchema.options.map(option => option.shape.type.value);
-        const runtime = resolveAchengEngine();
-        const registryPath = path.join(runtime.path, "data", "module-registry.json");
-        const moduleRegistry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
-        const availableModuleIds = directorModules.filter(id => moduleRegistry.modules.some((module: any) => module.id === id && module.enabled !== false));
+    const guide = !operationType && !moduleId && !includeDetails.requests && !includeDetails.patchFields && !includeDetails.sourceContract;
+    const home = defaultAchengHome();
+    let runtime: AchengRuntime | undefined;
+    try {
+        runtime = resolveAchengEngine(home);
+    } catch (error) {
+        // Native operation declarations live in TypeScript, not the optional director bundle.
+        // Only absence of the active pointer qualifies. Invalid manifests, missing files in
+        // a selected version, and failed integrity checks remain errors.
+        const missing = error as NodeJS.ErrnoException;
+        const pointer = path.join(home, "skill-runtimes", "acheng-director", "active.json");
+        if (missing.code !== "ENOENT" || missing.path !== pointer || fs.lstatSync(pointer, { throwIfNoEntry: false })) throw error;
+        if (moduleId || includeDetails.moduleFile || includeDetails.sourceContract || !(guide || operationType)) {
+            throw Object.assign(new Error("未安装导演运行包，无法读取包内模块或源稿校验合同；可单独查询原生制作操作。", { cause: error }), { code: "ENOENT" });
+        }
+    }
+    const engine = runtime ? { runtimeId: runtime.runtimeId, commit: runtime.commit, patchVersion: runtime.patchVersion, version: runtime.version } : null;
+    const noBundle = "未配置导演运行包；仍可查看原生制作操作的参数。";
+    if (guide) {
+        const operationTypes = activeProductionOperationSchema.options.map(option => option.shape.type.value);
+        const modules: Array<{ id: string; enabled?: boolean }> = runtime
+            ? JSON.parse(fs.readFileSync(path.join(runtime.path, "data", "module-registry.json"), "utf8")).modules : [];
+        const availableModuleIds = directorModules.filter(id => modules.some(module => module.id === id && module.enabled !== false));
         return {
             queryGuide: {
-                purpose: "按需读取当前激活 Acheng 引擎的制作合同。省略查询范围时只返回本指南。",
+                purpose: "按需查看制作操作的参数，或查看已启用的导演模块。省略查询范围时只返回本指南。",
                 operationType: "传 contract.operations[].type 中的精确值，读取单个操作的 schema、示例和前置条件。",
                 moduleId: "传 story、assets、shots、performance、effects、model 或 continuity，读取该模块说明。",
                 optionalDetails: {
@@ -327,18 +344,24 @@ export function getProductionContract(
                     includeSourceContract: "与 operationType 一起传入，读取完整源稿校验合同。",
                 },
                 examples: [
-                    { operationType: "set_director_brief" },
-                    { moduleId: "shots" },
+                    { operationType: "set_episode_story_beats" },
+                    ...(availableModuleIds.includes("shots") ? [{ moduleId: "shots" }] : []),
                     { operationType: "patch_director_source", includePatchFields: true },
                 ],
                 availableOperationTypes: operationTypes,
                 availableModuleIds,
             },
-            engine: { runtimeId: runtime.runtimeId, commit: runtime.commit, patchVersion: runtime.patchVersion, version: runtime.version },
-            ...(runtimeId ? { notice: "runtimeId is deprecated and does not select a compiler; this contract uses the locally active Acheng runtime." } : {}),
+            engine,
+            ...(!runtime ? { notice: noBundle } : runtimeId ? { notice: "runtimeId is deprecated and does not select a compiler; this contract uses the locally active Acheng runtime." } : {}),
         };
     }
-    const runtime = resolveAchengEngine();
+    if (!runtime) {
+        const contract = productionOperationContract(operationType!, includeDetails);
+        return { ...contract, engine: null, notice: noBundle,
+            contractHash: crypto.createHash("sha256").update(canonicalProduction(contract)).digest("hex"),
+            ...(includeDetails.cursor || includeDetails.chunkBytes ? {} : { contractReuse: { sameHashReusable: true,
+                guidance: "同一 contractHash 的操作声明可直接复用。" } }) };
+    }
     const moduleRegistryPath = path.join(runtime.path, "data", "module-registry.json");
     const moduleRegistry = JSON.parse(fs.readFileSync(moduleRegistryPath, "utf8"));
     const moduleRow = moduleId ? moduleRegistry.modules.find((item: any) => item.id === moduleId) : undefined;
@@ -390,7 +413,7 @@ export function getProductionContract(
     })).digest("hex");
     return { contractHash, ...(includeDetails.cursor || includeDetails.chunkBytes ? {}
         : { contractReuse: { sameHashReusable: true, guidance: "同一 contractHash 的合同已完整返回，本会话内直接复用；只有换 operationType/moduleId 或引擎升级后才需要重读。" } }),
-        ...contract, engine: { runtimeId: runtime.runtimeId, commit: runtime.commit, patchVersion: runtime.patchVersion, version: runtime.version },
+        ...contract, engine,
         ...(includeSourceContract ? { sourceContract: runtime.sourceContract, sourceContractNotice: runtime.sourceContract ? undefined : "The active runtime has no machine-readable Canvas source contract; compiler validation remains authoritative." } : {}),
         ...(includeSourceContract ? { ref2vaMaximumWords: runtime.sourceContract ? runtime.sourceContract.ref2vaMaximumWords : 2900 } : {}),
         ...(moduleRow ? { module: { id: moduleRow.id, owns: moduleRow.owns, checks_with: moduleRow.checks_with, check_focus: moduleRow.check_focus,

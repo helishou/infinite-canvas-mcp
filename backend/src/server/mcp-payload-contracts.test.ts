@@ -101,3 +101,46 @@ test("HTTP MCP defaults stay compact while historic source and model catalog rem
     assert.equal(filtered.total, 1); assert.equal(filtered.entries[0].name, "H3-9999");
     console.log(`historical projection: ${Buffer.byteLength(JSON.stringify(original))} -> ${Buffer.byteLength(JSON.stringify(summary))} bytes; selected source section reconstructed`);
 });
+
+test("HTTP MCP discloses native episode operations without an installed director bundle", async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-contract-mcp-"));
+    const previous = process.env.INFINITE_CANVAS_ACHENG_HOME;
+    process.env.INFINITE_CANVAS_ACHENG_HOME = root;
+    t.after(() => {
+        if (previous === undefined) delete process.env.INFINITE_CANVAS_ACHENG_HOME;
+        else process.env.INFINITE_CANVAS_ACHENG_HOME = previous;
+    });
+    const db = new BackendDatabase(path.join(root, "fixture.sqlite"));
+    const api = express(); api.use(express.json());
+    api.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
+    api.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    registerDramaProductionRoutes(api, new EpisodeProductionService(db));
+    const server = api.listen(0, "127.0.0.1"); await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const routes = registerBackendMcpHttpRoutes(api, { url, token: "fixture", port: 0, origins: [] });
+    const client = new Client({ name: "native-contract", version: "1" });
+    t.after(async () => {
+        await client.close(); await routes.closeAll(); server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve())); db.close(); await fs.rm(root, { recursive: true, force: true });
+    });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
+    const tools = await client.listTools();
+    assert.ok(tools.tools.some(item => item.name === "production_get_contract"));
+    const read = async (args: Record<string, unknown>) => {
+        const response: any = await client.callTool({ name: "production_get_contract", arguments: args });
+        assert.equal(response.isError, undefined, JSON.stringify(response));
+        return JSON.parse(response.content[0].text).contract;
+    };
+    const guide = await read({});
+    assert.ok(guide.queryGuide.availableOperationTypes.includes("set_episode_story_beats"));
+    assert.deepEqual(guide.queryGuide.availableModuleIds, []);
+    assert.equal(guide.engine, null);
+    const scoped = await read({ operationType: "set_episode_story_beats" });
+    assert.deepEqual(scoped.operations.map((op: {type: string}) => op.type), ["set_episode_story_beats"]);
+    assert.equal(scoped.jsonSchema.properties.hook.maxLength, 500);
+    assert.equal(scoped.jsonSchema.properties.cliffhanger.maxLength, 500);
+    assert.equal(scoped.sourceContract, undefined);
+    const unavailable: any = await client.callTool({ name: "production_get_contract", arguments: { moduleId: "shots" } });
+    assert.equal(unavailable.isError, true);
+    assert.match(unavailable.content[0].text, /未安装导演运行包/);
+});

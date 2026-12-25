@@ -982,7 +982,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "写剧目级策划：sourceScript（原剧本）、outline（全剧故事线）、topic（选题卡）、outlineDetail（时空背景/角色名单/三幕/结局）、outlineModel。只传要改的键，其余保持原值；网页同页签刷新即可看到。写入前先 drama_get_planning 拿 updatedAt 作 expectedUpdatedAt，冲突会被拒绝而不是覆盖别处的修改。这里只存文本，不生成内容；要生成用剧目页的 outline-proposal / script-proposal。",
   drama_delete_episode:
     "删除分集记录；不会删除其绑定的画布，画布会变成独立资产。",
-  production_get_contract: "查询本机当前激活引擎的制作合同。默认仅返回如何查询、可用 operationType/moduleId 和引擎身份；传 operationType 读取单操作 schema、示例和前置条件，传 moduleId 只返回模块说明及文件摘要。读取模块正文时从 module.nextRead 复制 moduleId/moduleFile，默认按 32 KiB 用 cursor 分块。只有传精确 operationType 时才能追加 includeRequests/includePatchFields/includeSourceContract。runtimeId 已弃用且不选择执行版本。",
+  production_get_contract: "查询制作操作契约。operationType 的参数、示例和前置条件无需安装导演运行包；默认指南列出可用操作和已启用的模块，未配置运行包时 engine 为 null。moduleId 和 includeSourceContract 需要实际运行包；传 moduleId 只返回模块说明及文件摘要。读取模块正文时从 module.nextRead 复制 moduleId/moduleFile，默认按 32 KiB 用 cursor 分块。只有传精确 operationType 时才能追加 includeRequests/includePatchFields/includeSourceContract。runtimeId 已弃用且不选择执行版本。",
   ...productionWorkspaceDescriptions,
   ...productionToolDescriptions,
   director_subagent: directorSubagentDescription,

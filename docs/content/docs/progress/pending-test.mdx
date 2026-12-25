@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- With no director runtime installed, call `production_get_contract` without a scope, then with `operationType: "set_episode_story_beats"`. Verify the operation is listed and its schema and example are available; requesting a runtime module still reports the missing installation.
 - Adapt a newly added episode before storyboarding, then reload the script to verify its hook and cliffhanger. Older episodes should remain readable; clearing a beat must not resurrect old text or change a selected video.
 - Bind or replace a shot image while the canvas is updating another input. After a revision conflict, the same image edit should save once and preserve the other change. If another editor changes or removes that shot’s image instead, their selection must remain intact.
 - Bind an image to shot 2 in the storyboard lane: the editable prompt must show its composition cue before submission. Replace, reorder, remove and reopen the Clip; only the managed cue should move or disappear.
