@@ -74,6 +74,16 @@ export type JobRow = {
     updated_at: string;
 };
 
+/** 占池运行作业明细（跨剧目）：池等待文案的占用者归属来源。 */
+export type PoolOccupant = {
+    kind: string;
+    dramaId: string;
+    dramaName: string;
+    label: string;
+    episodeNumber: number | null;
+    startedAt: string | null;
+};
+
 const parseJson = (value: unknown, fallback: unknown) => {
     try {
         const parsed = typeof value === "string" ? JSON.parse(value) : value;
@@ -649,6 +659,36 @@ export class PipelineStore {
         return this.db.prepare(
             `SELECT kind, COUNT(*) AS count FROM drama_pipeline_jobs WHERE status='running' AND ${occupiesSql} GROUP BY kind`
         ).all() as Array<{ kind: string; count: number }>;
+    }
+    /** 占池运行作业明细（跨剧目）：池等待文案要带占用者归属；与 runningCounts 同 WHERE 同口径。 */
+    runningOccupants(): Array<PoolOccupant> {
+        // 测试库只建流水线三表；剧目/文件夹表缺失时退化为无名字查询，归属文案落到 dramaId。
+        const named = Number(this.db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('drama_projects','canvas_folders')").get()?.n || 0) === 2;
+        const join = named
+            ? "LEFT JOIN drama_projects p ON p.folder_id = j.drama_id LEFT JOIN canvas_folders f ON f.id = p.folder_id"
+            : "";
+        const nameExpr = named ? "f.name" : "NULL";
+        return this.db.prepare(
+            `SELECT j.kind, j.drama_id AS dramaId, j.episode_id AS episodeId,
+                    COALESCE(NULLIF(j.label, ''), j.kind) AS label,
+                    j.started_at AS startedAt,
+                    json_extract(j.payload_json, '$.episodeNumber') AS episodeNumber,
+                    ${nameExpr} AS dramaName
+             FROM drama_pipeline_jobs j
+             ${join}
+             WHERE j.status='running' AND ${occupiesSql}
+             ORDER BY j.started_at`
+        ).all().map((row) => {
+            const episode = Number((row as Record<string, unknown>).episodeNumber);
+            return {
+                kind: String((row as Record<string, unknown>).kind || ""),
+                dramaId: String((row as Record<string, unknown>).dramaId || ""),
+                dramaName: String((row as Record<string, unknown>).dramaName || ""),
+                label: String((row as Record<string, unknown>).label || ""),
+                episodeNumber: Number.isFinite(episode) && episode > 0 ? episode : null,
+                startedAt: (row as Record<string, unknown>).startedAt == null ? null : String((row as Record<string, unknown>).startedAt),
+            } as PoolOccupant;
+        }) as Array<PoolOccupant>;
     }
 
     /** Authoritative confirmation must share the enclosing recovery CAS transaction. */

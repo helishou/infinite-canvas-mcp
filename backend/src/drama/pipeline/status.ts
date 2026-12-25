@@ -1,5 +1,5 @@
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
-import { retryVersion, type PipelineRow, type JobRow } from "../pipeline-store.js";
+import { retryVersion, type PipelineRow, type JobRow, type PoolOccupant } from "../pipeline-store.js";
 import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
 import { archivedVideoFailure, readVideoSubmission } from "./video-submission.js";
 import { segmentStopVersion } from "./segment-stop.js";
@@ -36,6 +36,9 @@ interface StatusInput {
     gates: GateState;
     accountFull: boolean;
     poolRunning: Readonly<Record<PoolName, number>>;
+    poolOwners: Readonly<Record<PoolName, ReadonlyArray<PoolOccupant>>>;
+    /** 当前剧目：占用者归属文案区分「本剧」与跨剧占用。 */
+    dramaId: string;
     poolLimit(pool: PoolName): number;
     retryAt: ReadonlyMap<string, number>;
     dispatchBlock?(job: JobRow): ReturnType<typeof wait> | undefined;
@@ -69,6 +72,22 @@ function jobsAhead(jobs: JobRow[]) {
 type WaitKind = "resource" | "upstream" | "input" | "verification" | "restoring" | "retry" | "dispatch" | "paused";
 function wait(waitKind: WaitKind, waitReason: string) { return { waitKind, waitReason }; }
 
+/** 池等待的占用者归属：共享池槽位被谁占着（本剧/哪部剧、第几集、哪个作业、起于何时）。 */
+function occupantSuffix(input: StatusInput, pool: PoolName) {
+    const occupants = input.poolOwners[pool] || [];
+    if (!occupants.length) return "";
+    const describe = (item: PoolOccupant) => {
+        const who = item.dramaId === input.dramaId ? "本剧" : `《${item.dramaName || item.dramaId}》`;
+        const episode = item.episodeNumber ? ` 第${item.episodeNumber}集` : "";
+        const started = item.startedAt && Number.isFinite(Date.parse(item.startedAt))
+            ? ` · ${new Date(item.startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })} 起`
+            : "";
+        return `${who}${episode} ${item.label || item.kind}${started}`;
+    };
+    const shown = occupants.slice(0, 3).map(describe).join("；");
+    return `（占用：${shown}${occupants.length > 3 ? ` 等 ${occupants.length} 个` : ""}）`;
+}
+
 // Display evidence only; status, dispatch, retry and accounting still use the lifecycle row.
 function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     const { pipeline, queue, gates } = input;
@@ -89,7 +108,7 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     if (pool) {
         const limit = input.poolLimit(pool);
         if (input.poolRunning[pool] >= limit) {
-            return wait("resource", `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`);
+            return wait("resource", `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满${occupantSuffix(input, pool)}，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`);
         }
     }
     const dependency = queue.dependencyBlock(job);

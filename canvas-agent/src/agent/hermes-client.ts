@@ -41,10 +41,14 @@ const ACP_PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** session 建/载要把 Hermes 的 agent 全套构造起来（配置、memory、SessionDB、MCP），冷启动常在一分钟以上。 */
 const START_TIMEOUT_MS = Number(process.env.HERMES_ACP_START_TIMEOUT_MS || 180_000);
-/** 同会话的有效输出可以延长等待，最多两个窗口。无进展仍按原阈值取消，避免耗尽文本池。 */
+/** 同会话的有效输出可以延长等待，最多两个窗口。无进展仍按原阈值取消，避免耗尽文本池。
+ *  单窗口默认 30 分钟：改编拆镜一集要 30 分钟以上（实测 ep1 成功回合 32 分钟），
+ *  旧默认 15 分钟 ×2 窗＝30 分钟总时限会把正常长回合砍在「达到总时限」。 */
 const configuredPromptMs = Number(process.env.HERMES_ACP_PROMPT_TIMEOUT_MS);
 const PROMPT_TIMEOUT_MS = Number.isInteger(configuredPromptMs) && configuredPromptMs > 0 && configuredPromptMs <= 2_147_483_647
-    ? configuredPromptMs : 15 * 60_000;
+    ? configuredPromptMs : 30 * 60_000;
+/** 只读导出：测试的假时钟按同一窗口刻度 tick，避免默认值调整后两边漂移。 */
+export const HERMES_ACP_PROMPT_WINDOW_MS = PROMPT_TIMEOUT_MS;
 
 export class AcpPromptTimeoutError extends Error {
     constructor(reason: string) {

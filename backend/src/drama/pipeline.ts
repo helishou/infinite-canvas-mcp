@@ -82,7 +82,7 @@ import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { PipelineStore, PIPELINE_LEASE_TTL_MS as LEASE_TTL_MS, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
+import { PipelineStore, PIPELINE_LEASE_TTL_MS as LEASE_TTL_MS, retryVersion, type JobRow, type PipelineRow, type PoolOccupant } from "./pipeline-store.js";
 import { RENDER_INPUT_VERSION, type renderCommit } from "./pipeline/render-commit.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
@@ -932,6 +932,8 @@ export class DramaPipeline {
     private wakePending = false;
 
     private readonly poolRunning: Record<PoolName, number> = { text: 0, image: 0, video: 0, render: 0, "": 0 };
+    /** 每池的占用者明细（跨剧目）：池等待文案带归属用；与 poolRunning 同源同 tick 重建。 */
+    private readonly poolOwners: Record<PoolName, PoolOccupant[]> = { text: [], image: [], video: [], render: [], "": [] };
     private active = 0;
     /** 账号级在途任务数（每 tick 从注入的真实任务中心刷新），未注入时为 0。 */
     private accountActive = 0;
@@ -2271,12 +2273,13 @@ export class DramaPipeline {
      * 重启/多实例下不再各自从 0 计导致超发，也不因内存丢失而跳过仍在退避期的作业。
      */
     private refreshPipelineOccupancy(): void {
-        for (const key of Object.keys(this.poolRunning) as PoolName[]) this.poolRunning[key] = 0;
+        for (const key of Object.keys(this.poolRunning) as PoolName[]) { this.poolRunning[key] = 0; this.poolOwners[key] = []; }
         this.active = 0;
-        for (const row of this.store.runningCounts()) {
-            const pool = POOL_OF_KIND[row.kind as JobKind] || "text";
-            this.poolRunning[pool] += Number(row.count || 0);
-            this.active += Number(row.count || 0);
+        for (const occupant of this.store.runningOccupants()) {
+            const pool = POOL_OF_KIND[occupant.kind as JobKind] || "text";
+            this.poolOwners[pool].push(occupant);
+            this.poolRunning[pool] += 1;
+            this.active += 1;
         }
     }
 
@@ -3645,13 +3648,15 @@ export class DramaPipeline {
             // 出片门禁：资产计划里已有真实归档参考图，但本段一条都没派生到 → 这是数据/映射缺陷，
             // 不是「本段本来就无参考」。旧实现只 WARN 后照常写提示词+出片，问题被掩盖到成片才发现。
             // 这里显式抛错让 prompts 作业失败并暴露，修好后重试即可，不再批量产出无参考的 ref2va 视频。
+            // 但纯环境/旁白段（镜头未声明任何主体引用）零绑定是正确语义，不能误伤：
+            // 判据加 hasStructuredRefs——镜头声明了角色/主体/道具却派生为空才是映射缺陷。
             const usableAssetImages = (Array.isArray(source.asset_plan) ? source.asset_plan : [])
                 .filter((row: Record<string, any>) => {
                     const key = String((director.assets as Record<string, any> | undefined)?.[String(row.id || row.asset_id || "")]?.storageKey
                         || sharedStorage.get(String(row.id || row.asset_id || "")) || "").trim();
                     return key.startsWith("image:");
                 }).length;
-            if (!bindings.length && (usableAssetImages > 0 || [...sharedStorage.values()].some(key => key.startsWith("image:")))) {
+            if (!bindings.length && hasStructuredRefs && (usableAssetImages > 0 || [...sharedStorage.values()].some(key => key.startsWith("image:")))) {
                 throw new Error(`REFERENCE_BINDINGS_EMPTY: 段 ${segment.title || index} 没有派生到任何参考图，但本集已有 ${usableAssetImages} 张归档资产图；请检查镜头 name→资产映射后再出片`);
             }
             writerShots.forEach((writerShot, shotIndex) => {
@@ -5466,8 +5471,8 @@ export class DramaPipeline {
                     return !!receipt && !!job.task_id && receipt.task_id === job.task_id && receipt.attempt === job.attempt && receipt.started_at === job.started_at;
                 },
                 accountFull: this.effectiveActive() >= this.globalLimit,
-                poolRunning: this.poolRunning, poolLimit: pool => this.poolLimitOf(dramaId, pool, runtime),
-                retryAt: this.retryAt, now: Date.now(),
+                poolRunning: this.poolRunning, poolOwners: this.poolOwners, poolLimit: pool => this.poolLimitOf(dramaId, pool, runtime),
+                dramaId, retryAt: this.retryAt, now: Date.now(),
             }),
             logs: this.store.logs(dramaId, 20),
         };

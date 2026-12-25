@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { HermesAcpClient } from "./hermes-client.js";
+import { HermesAcpClient, HERMES_ACP_PROMPT_WINDOW_MS } from "./hermes-client.js";
 import { HermesAgent } from "./hermes-agent.js";
 
 // 真实子进程 + JSON-RPC stdio；IPC 只用于观察请求、控制回包顺序。无需 Hermes、账号或网络。
@@ -22,7 +22,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 });
 `;
 type Frame = Record<string, any>;
-const windowMs = 15 * 60_000;
+const windowMs = HERMES_ACP_PROMPT_WINDOW_MS;
 const chunk = (sessionId: string, text: string) => ({ method: "session/update", params: {
     sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text } },
 } });

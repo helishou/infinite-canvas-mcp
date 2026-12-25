@@ -88,7 +88,16 @@ test("waitReason：账号/作品空位、参考图生成中、未放行生图、
         (f.pipeline as any).active = 0;
 
         (f.pipeline as any).poolRunning.video = 4;
-        assert.match(wait() || "", /等待作品空位：段视频同时生成 4 个已满/);
+        (f.pipeline as any).poolOwners.video = [{
+            kind: "segment_video", dramaId: "d2", dramaName: "另一部戏", label: "段视频重跑", episodeNumber: 2, startedAt: "2026-12-25T14:36:07.000Z",
+        }];
+        assert.match(wait() || "", /等待作品空位：段视频同时生成 4 个已满（占用：《另一部戏》 第2集 段视频重跑 · 22:36 起），完成一个后提交/);
+        (f.pipeline as any).poolOwners.video = [{
+            kind: "segment_video", dramaId: DRAMA, dramaName: "", label: "本集段视频", episodeNumber: 1, startedAt: null,
+        }];
+        assert.match(wait() || "", /（占用：本剧 第1集 本集段视频），/);
+        (f.pipeline as any).poolOwners.video = [];
+        assert.doesNotMatch(wait() || "", /占用/);
         (f.pipeline as any).poolRunning.video = 0;
 
         f.store.enqueue({ id: "img1", dramaId: DRAMA, episodeId: "ep1", kind: "cast_image", stage: "cast_image", dedupeKey: "ki", label: "主角参考图" });
