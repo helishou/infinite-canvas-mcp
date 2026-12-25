@@ -455,6 +455,9 @@ export const scriptBodySchema = z.object({
  * 集间承接：取上一集剧本大纲的最后一场塞进提示词，避免每集各写各的。
  */
 export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, stores: Pick<Stores, "settings">, base = "/drama/episodes/:episodeId") {
+    type Proposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
+    // Concurrent requests for one operation share the same model call and the same pre-call baseline.
+    const generating = new Map<string, { requestHash: string; baseline: string; result: Promise<Proposal> }>();
     router.post<Record<string, string>>(`${base}/script-proposal`, async (req, res) => {
         const parsed = scriptBodySchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ") });
@@ -464,11 +467,11 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         const operationId = parsed.data.operationId || randomUUID();
         const receiptScope = "script-proposal";
         const requestHash = createHash("sha256").update(JSON.stringify([episode.id, { ...parsed.data, operationId: undefined }])).digest("hex");
-        type Proposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
         const service = new EpisodeProductionService(db);
         const beatBaseline = (draft: ReturnType<typeof service.getForRead>["draft"]) =>
-            JSON.stringify([Boolean(draft.storyBeats), readEpisodeStoryBeats(draft)]);
-        const finishProposal = async (result: Proposal, replayed = false, baseline?: string) => {
+            JSON.stringify([Boolean(draft.storyBeats), draft.storyBeats
+                ? { hook: draft.storyBeats.hook, cliffhanger: draft.storyBeats.cliffhanger } : readEpisodeStoryBeats(draft)]);
+        const finishProposal = async (result: Proposal, baseline: string, replayed = false) => {
             try {
                 if (result.hook || result.cliffhanger) {
                     // The successful proposal receipt and native beats commit together. Historical receipts
@@ -477,7 +480,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                         operationId: createHash("sha256").update(JSON.stringify([receiptScope, episode.id, operationId])).digest("hex"),
                         ops: [{ type: "set_episode_story_beats", hook: result.hook, cliffhanger: result.cliffhanger }],
                     }, undefined, false, (_next, previous) => {
-                        if (replayed && baseline !== beatBaseline(previous.draft)) throw new Error("STORY_BEATS_CHANGED");
+                        if (baseline !== beatBaseline(previous.draft)) throw new Error("STORY_BEATS_CHANGED");
                         db.putOperationReceipt(operationId, receiptScope, requestHash, result);
                     });
                 } else {
@@ -497,14 +500,14 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
             }
         };
         const readPrior = () => {
-            const existingHash = db.getOperationReceiptHash(operationId, receiptScope);
-            if (existingHash !== null && existingHash !== requestHash) {
+            const existingHash = db.getOperationReceiptHash(operationId, receiptScope) ?? generating.get(operationId)?.requestHash;
+            if (existingHash !== undefined && existingHash !== requestHash) {
                 res.status(409).json({ ok: false, error: "SCRIPT_PROPOSAL_ID_REUSED: 同一 operationId 不能复用不同的改编请求" });
                 return true;
             }
             const prior = db.getOperationReceipt(operationId, receiptScope, requestHash);
             if (!prior) return false;
-            if (prior.pendingStoryBeats === true) return finishProposal(prior.proposal as Proposal, true, prior.baseline as string);
+            if (prior.pendingStoryBeats === true) return finishProposal(prior.proposal as Proposal, prior.baseline as string, true);
             res.json({ ok: true, operationId, episodeId: episode.id, ...prior, replayed: true });
             return true;
         };
@@ -533,7 +536,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         } catch (limitError) {
             return void res.status(400).json({ ok: false, error: limitError instanceof Error ? limitError.message : String(limitError) });
         }
-        try {
+        const generate = async () => {
             // 影策制作设置真生效：把用户指定的钩子/悬念倾向合进 instruction（作为补充要求引导分场），
             // 思考等级随请求透传给 proposeEpisodeScript（不再写死 auto）。
             const instructionBits = [parsed.data.instruction];
@@ -543,7 +546,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
             const scriptRules = await learnedRulesCompact(["script"], 1200);
             if (scriptRules) instructionBits.unshift(scriptRules);
             const instruction = instructionBits.filter(Boolean).join("\n").slice(0, 2000);
-            const result = await proposeEpisodeScript(stores, {
+            return proposeEpisodeScript(stores, {
                 episodeNumber: episode.episodeNumber,
                 title: String(episode.title || ""),
                 synopsis: String(episode.synopsis || ""),
@@ -557,23 +560,35 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                 instruction,
                 reasoningEffort: parsed.data.reasoningEffort,
             });
+        };
+        let flight = generating.get(operationId);
+        try {
+            if (!flight) {
+                // Capture only the fields this proposal may update, before the first asynchronous step.
+                const baseline = beatBaseline(service.getForRead(episode.id).draft);
+                flight = { requestHash, baseline, result: generate() };
+                generating.set(operationId, flight);
+            }
+            const result = await flight.result;
             // If a concurrent completion won while the model was running, return its exact receipt.
             const concurrent = readPrior();
             if (concurrent) { await concurrent; return; }
             if (result.hook || result.cliffhanger) {
                 try {
                     db.putOperationReceipt(operationId, receiptScope, requestHash, {
-                        pendingStoryBeats: true, proposal: result, baseline: beatBaseline(service.getForRead(episode.id).draft),
+                        pendingStoryBeats: true, proposal: result, baseline: flight.baseline,
                     });
                 } catch (error) {
                     return void res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
                         error: `SCRIPT_PROPOSAL_NOT_RECORDED: 分场已生成但未能存入回执，重试可能重新调用模型。原因：${error instanceof Error ? error.message : String(error)}` });
                 }
             }
-            await finishProposal(result);
+            await finishProposal(result, flight.baseline);
         } catch (error) {
             console.error(`[script-proposal] 生成失败 episode=${episode.id} detail=`, error instanceof Error ? error.stack || error.message : error);
             res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        } finally {
+            if (generating.get(operationId) === flight) generating.delete(operationId);
         }
     });
 }
