@@ -1699,7 +1699,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 id: ch.id,
                 no: Number(ch.chapterIndex ?? 0),
                 title: String(ch.title || `第 ${ch.chapterIndex} 章`),
-                body: String(ch.body || "")),
+                body: String(ch.body || ""),
                 sourceFormat: String(ch.sourceFormat || "novel"),
                 revision: Number(ch.revision ?? 0),
                 dirty: false,
