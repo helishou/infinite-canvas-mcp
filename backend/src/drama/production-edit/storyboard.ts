@@ -167,7 +167,7 @@ export function writeClipStoryboard(
     const storyboardPatch: Record<string, unknown> = {
         ...(referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0) ? { referenceBindings } : {}),
         ...storyboard };
-    if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
+    if (ctx.supersededClipPromptTarget !== op.segmentId) {
         Object.assign(storyboardPatch, referencePromptEditPatch(project, existing, { ...existing, ...storyboardPatch }));
     }
     if (canonicalProduction(existing.storyboardShots || []) !== canonicalProduction(storyboard.storyboardShots)

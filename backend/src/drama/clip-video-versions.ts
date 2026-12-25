@@ -1,3 +1,4 @@
+import { promptWithoutOwnedStoryboardCues } from "@basketikun/canvas-agent/reference-contract";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 逐clip成片真值链（只读画布 + 写 clip_video_versions）。
@@ -64,7 +65,7 @@ export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExec
             ? new Map(new H3RunPlanner(createStores(db)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r.state])) : null;
         const duration = db.db.prepare("SELECT duration_ms FROM media_files WHERE storage_key=?");
         for (const [clipId, { clip: segment, segmentId, nodeId }] of targets) {
-            if (text(segment.prompt)) promptReady++;
+            if (text(promptWithoutOwnedStoryboardCues(segment))) promptReady++;
             const storageKey = text(segment.resultStorageKey);
             if (!storageKey) continue;
             const media = duration.get(storageKey) as { duration_ms?: number | null } | undefined;

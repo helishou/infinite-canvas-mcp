@@ -131,3 +131,63 @@ test("formal names plus live Pictures supersede a stale Subject-only baseline, i
     unresolvedPicture.productionClipProjection.referencePromptBaseline.citations["<Picture 1>"] = { id: "removed-outfit", use: "unresolved" };
     assert.equal(blocked(unresolvedPicture).length, 1, "same Subject cannot silently adopt a different outfit Picture");
 });
+
+const panel = (id: string) => ({ ...picture(id), role: "storyboard", pictureBindingId: "", subjectId: "" });
+test("each timed Shot owns one visible composition cue at binding time; replacements and reorder survive reload", () => {
+    const original = "summary:\r\nKeep  double spaces.\r\n\r\ndetailed_description:\r\n[Shot 1] 0–2s — Look at <Picture 1>.\r\n[Shot 2] 2–4s — Wait.\r\n\r\noverall_soundscape:\r\nRain.";
+    const free = [{ id: "one" }, { id: "two" }];
+    let s = { ...clip(original, [a]), storyboardShots: free } as Clip;
+    const p = panel("board1"), q = panel("board2");
+    const set = (links: string[], refs: ReturnType<typeof panel>[], order = ["one", "two"]) => {
+        const next = { ...s, storyboardShots: order.map((id, i) => ({ id, referenceBindingId: links[i] })), referenceBindings: [...refs, a] };
+        s = JSON.parse(JSON.stringify({ ...next, ...referencePromptEditPatch({}, s, next) }));
+        assert.deepEqual(blocked(s), []);
+        assert.equal(compileReferenceSubmission({}, s).compiledPrompt, s.prompt);
+    };
+    set(["", q.id], [q]);
+    assert.match(s.prompt, /Look at <Picture 2>\.\r\n\[Shot 2\][^\n]+\r\nUse <Picture 1> as the composition reference for shot 2\.\r\n\r\noverall_soundscape/);
+    set([p.id, q.id], [q,p]);
+    assert.ok(s.prompt.includes("Use <Picture 1> as the composition reference for shot 1.\r\n[Shot 2]"));
+    assert.ok(s.prompt.includes("Use <Picture 2> as the composition reference for shot 2."));
+    set([q.id, p.id], [p,q], ["two", "one"]);
+    assert.equal(s.storyboardPromptCues.find((c: any) => c.shotId === "two").picture, 1);
+    set([q.id, p.id], [p,{ ...q, storageKey: "image:q-version2" }], ["two", "one"]);
+    const prior = s.prompt;
+    set([q.id, p.id], [p,{ ...q, storageKey: "image:q-version2" }], ["two", "one"]);
+    assert.equal(s.prompt, prior);
+    set([], []);
+    assert.equal(s.prompt, original);
+});
+test("ordinary images, author-written lookalikes and quoted dialogue are never owned by the storyboard track", () => {
+    const sentence = "Use <Picture 1> as the composition reference for shot 1.";
+    const old = { ...clip("Opening.\n"+sentence+"\n<d>\n"+sentence+"\n</d>", [], true), storyboardShots: [{ id: "one" }] };
+    const next = { ...old, referenceBindings: [panel("p")], storyboardShots: [{ id: "one", referenceBindingId: "p" }] };
+    const attached = { ...next, ...referencePromptEditPatch({}, old, next) };
+    assert.equal(attached.prompt, old.prompt);
+    assert.equal(attached.storyboardPromptCues, undefined);
+    const detached = { ...old, ...referencePromptEditPatch({}, attached, old) };
+    assert.equal(detached.prompt, old.prompt);
+    const baseline = { ...old, prompt: "Wait." };
+    const withCue = { ...next, ...referencePromptEditPatch({}, baseline, { ...next, prompt: baseline.prompt }) };
+    const edited = { ...withCue, prompt: withCue.prompt.replace("composition reference", "lighting reference") };
+    const cleared = { ...edited, ...referencePromptEditPatch({}, edited, { ...baseline, prompt: edited.prompt }) };
+    assert.equal(cleared.prompt, edited.prompt);
+    assert.deepEqual(cleared.storyboardPromptCues, []);
+});
+test("reference-only replays never add prose on submission or backfill unrelated existing frames", () => {
+    const bound = { ...clip("Original.", [panel("b")]), storyboardShots: [{ id: "one", referenceBindingId: "b" }] };
+    assert.deepEqual(referencePromptEditPatch({}, bound, bound), {});
+    assert.deepEqual(referencePromptEditPatch({}, bound, { ...bound, referenceBindings: [panel("b"), a] }), {});
+    assert.equal(compileReferenceSubmission({}, bound).compiledPrompt, "Original.");
+});
+
+test("after the author deletes and later retypes a cue, unbinding preserves that exact author line", () => {
+    const empty = { ...clip("Hold.", []), storyboardShots: [{ id: "one" }] };
+    const next = { ...empty, referenceBindings: [panel("p")], storyboardShots: [{ id: "one", referenceBindingId: "p" }] };
+    const owned = { ...next, ...referencePromptEditPatch({}, empty, next) };
+    const deleted = correct(owned, "Hold.");
+    assert.deepEqual(deleted.storyboardPromptCues, []);
+    const retyped = correct(deleted, owned.prompt);
+    const detached = { ...retyped, ...empty, prompt: retyped.prompt };
+    assert.equal(({ ...detached, ...referencePromptEditPatch({}, retyped, detached) }).prompt, retyped.prompt);
+});

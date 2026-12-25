@@ -2,14 +2,14 @@ import crypto from "node:crypto";
 import { isH3CanvasNode } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 export { isH3CanvasNode };
 import { compactH3SegmentStarts } from "@basketikun/canvas-agent/runtime-fields";
-import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, referencePromptCorrectionPatch, referencePromptEditPatch, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
+import { characterReferenceUpdates, h3CharacterSourceFromNode, storyboardCuesForAuthoredEdit, referenceBindingsOf, referencePromptCorrectionPatch, referencePromptEditPatch, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
 import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 
 const H3_REFERENCE_EDIT_FIELDS = ["referenceBindings", "referenceOrder", "h3CharacterGroups", "storyboardShots",
-    "refItems", "refs", "storyboardCompositeEnabled"] as const;
+    "refItems", "refs", "storyboardModeEnabled", "storyboardCompositeEnabled"] as const;
 
 export type CanvasOperation = Record<string, unknown> & { type: string };
 
@@ -65,6 +65,10 @@ function reconcileClientReferenceEdit(project: Record<string, unknown>, previous
             typeof next.prompt === "string" ? next.prompt : ""),
     };
     delete changes.prompt;
+    if (refsChanged) {
+        delete changes.storyboardPromptCues;
+        Object.assign(changes, storyboardCuesForAuthoredEdit(project, previous, next, String(next.prompt || "")));
+    }
     return changes;
 }
 

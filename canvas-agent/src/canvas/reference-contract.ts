@@ -1,5 +1,5 @@
 import { savedReferencePromptIssues } from "./reference-prompt-edit.js";
-export { referencePromptEditPatch, referencePromptCorrectionPatch, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline } from "./reference-prompt-edit.js";
+export { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, referencePromptEditPatch, referencePromptCorrectionPatch, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline } from "./reference-prompt-edit.js";
 export { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";

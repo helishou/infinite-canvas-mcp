@@ -798,6 +798,7 @@ export class BackendDatabase {
         if (!media || !fs.existsSync(media.filePath)) throw new Error("历史输出媒体已丢失，不能还原");
         return { type: "update_h3_segment", nodeId, segmentId, patch: {
             ...withH3ParameterEdits(segment, settings),
+            ...(typeof settings.prompt === "string" && settings.prompt !== segment.prompt ? { storyboardPromptCues: settings.storyboardPromptCues ?? [] } : {}),
             ...restoredH3Output(segment, { storageKey, mimeType,
                 ...(generationLogId ? { generationLogId } : {}), ...(taskId ? { taskId } : {}) }),
         } };
@@ -1256,7 +1257,7 @@ export class BackendDatabase {
                 else if (isText) operations[index] = this.applyCanvasTextOperation(id, project, operation);
                 if (!context?.runtimeWrite && operation.type !== "restore_h3_output") prepareClientCanvasOperation(project, operations[index]);
                 const derivedOperations: CanvasOperation[] = [];
-                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, trackDraftReferenceEdits: !context?.runtimeWrite });
+                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, trackDraftReferenceEdits: !context?.runtimeWrite && operation.type !== "restore_h3_output" });
                 committedOperations.push(operations[index], ...derivedOperations);
                 committedOperations.push(...captureAssetEdits(this, project, operations[index], { ...context, operationId, deferredCommits: dependentCommits }, previousNodeSnapshot));
                 if (!isText) {

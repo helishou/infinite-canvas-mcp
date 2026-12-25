@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Bind an image to shot 2 in the storyboard lane: the editable prompt must show its composition cue before submission. Replace, reorder, remove and reopen the Clip; only the managed cue should move or disappear.
 - Disconnect the selected video engine, save a single Clip’s 900p or several Clips’ 1080p tier and reopen Studio. The saved tier must remain selectable without claiming a pixel size. Restore the engine and preflight; unsupported tiers are reported for their individual Clips without a default-resolution submission.
 
 - Open any segment detail in Studio: each shot card should show its storyboard image. Bind from canvas pictures when empty; an existing image can be replaced, removed, or clicked to preview. After saving, reload Studio and Canvas: the H3 storyboard slot and clip references should show the same image, and removal should leave no orphan reference.

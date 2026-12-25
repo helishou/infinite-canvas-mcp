@@ -139,6 +139,10 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
             const segment = recordOf(value);
             const previous = segments.find((item) => item.id === segment.id);
             if (!previous) continue; // 新实体/导入不是对已有任务状态的覆盖。
+            // Line ownership belongs to the saved edit. Whole-row snapshots from older
+            // clients cannot drop it (or claim somebody's hand-written line).
+            if (Object.hasOwn(previous, "storyboardPromptCues")) segment.storyboardPromptCues = structuredClone(previous.storyboardPromptCues);
+            else delete segment.storyboardPromptCues;
             assertProductionStoryboardUnchanged(previous, segment);
             const changed = Object.fromEntries(Object.entries(segment).filter(([key, value]) => commandFingerprint(value) !== commandFingerprint(previous[key])));
             Object.assign(segment, withH3ParameterEdits(previous, changed));
@@ -177,6 +181,8 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
         const previous = segments.find((segment) => segment.id === operation.segmentId);
         if (previous) {
             Object.assign(patch, withH3ParameterEdits(previous, patch));
+            delete patch.storyboardPromptCues;
+            if (Array.isArray(operation.patchDelete)) operation.patchDelete = operation.patchDelete.filter(key => key !== "storyboardPromptCues");
             assertProductionStoryboardUnchanged(previous, patch, operation.patchDelete);
             protectFormal(previous, patch, operation.patchDelete);
             checkPatch(previous, patch, operation.patchDelete, H3_RUNTIME_SEGMENT_FIELDS);

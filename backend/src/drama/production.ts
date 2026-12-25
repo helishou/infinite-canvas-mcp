@@ -76,7 +76,7 @@ import { derivedStoryboardTracks, deriveStoryboardTrack } from "./storyboard-tra
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
-import { authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
+import { promptWithoutOwnedStoryboardCues, authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
 import { captureCanvasClipVideos, captureCanvasClipSummary, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
@@ -3959,7 +3959,8 @@ export class EpisodeProductionService {
         const context: EditContext = {
             db: this.db, owner, sourceVersion: record.publishedVersion,
             canvasCommits, sceneRuntime, overwriteCompiledPromptTargets, allowMissingSourceEntityCreate,
-            ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId } : {}),
+            ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId,
+                ...(addressed.type === "replace_director_clip_storyboard" ? { storyboardPromptBase: priorClip?.clip } : {}) } : {}),
             productionRevision: record.revision,
             hasClipHistory: targetId => {
                 if (this.ownerKind === "episode" && this.db.db.prepare(
@@ -4046,8 +4047,11 @@ export class EpisodeProductionService {
                         { targetIds: new Set([addressed.segmentId]) }).byTarget.get(addressed.segmentId);
                     if (!live || live.nodeId !== address.nodeId || live.segmentId !== address.segmentId)
                         rejectClipEditScope("最终提示词的正式画布落点在编辑期间发生了变化");
-                    const oldBody = authoredClipBody(priorClip!.project, priorClip!.clip, String(priorClip!.clip.prompt || ""));
-                    const newBody = authoredClipBody(priorClip!.project, priorClip!.clip, operation.prompt!);
+                    const base = context.storyboardPromptBase;
+                    const oldBody = authoredClipBody(priorClip!.project, priorClip!.clip, base
+                        ? promptWithoutOwnedStoryboardCues(base) : String(priorClip!.clip.prompt || ""));
+                    const authoredBody = base ? promptWithoutOwnedStoryboardCues({ ...base, prompt: operation.prompt }) : operation.prompt!;
+                    const newBody = authoredClipBody(priorClip!.project, priorClip!.clip, authoredBody);
                     const sameBody = Boolean(oldBody) && oldBody.replace(/\s+/gu, " ") === newBody.replace(/\s+/gu, " ");
                     const ordinals = sameBody
                         ? new Set([...noDialogue(oldBody).matchAll(/<Picture\s+(\d+)\s*>/giu)].map(match => Number(match[1])))
@@ -4069,7 +4073,7 @@ export class EpisodeProductionService {
                         const rebased = remapEditedClipPictureTags(project!, { ...priorClip!.clip, prompt: oldBody }, live.clip);
                         if (rebased !== oldBody) throw Object.assign(new Error("CLIP_PICTURE_CONFLICT: 图片编号或主体已变化，请在最终正文中确认正确的引用"), { code: "CLIP_PICTURE_CONFLICT" });
                     }
-                    const finalReferences = compileReferenceSubmission(project!, { ...live.clip, prompt: operation.prompt! }, { strictAuthoredReferences: true });
+                    const finalReferences = compileReferenceSubmission(project!, { ...live.clip, prompt: authoredBody }, { strictAuthoredReferences: true });
                     const unavailable = finalReferences.issues.find(issue => issue.code === "prompt_reference_missing" && /\bPicture\s+\d+/iu.test(issue.message));
                     if (unavailable) throw Object.assign(new Error(unavailable.message), { code: "CLIP_PICTURE_CONFLICT" });
                     // Bind to the already-checked physical address; the Shot path can
@@ -5492,6 +5496,7 @@ export class EpisodeProductionService {
             }
             if (typeof archivedPrompt === "string" && archivedPrompt.trim()) {
                 patch.prompt = archivedPrompt;
+                if (archivedPrompt !== clip.prompt) patch.storyboardPromptCues = frozen?.clip.prompt === archivedPrompt ? frozen.clip.storyboardPromptCues ?? [] : [];
                 patch.promptCustom = true;
                 // A historical Picture label is not authority for a current reference.
                 const scheduleIssue = formalClipScheduleIssue(director.source, op.targetId, archivedPrompt);

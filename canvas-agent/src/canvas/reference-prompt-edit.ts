@@ -1,5 +1,6 @@
 import { compileReferenceSubmission, type CompiledReference, type ReferenceIssue } from "./reference-contract.js";
 import { mapH3PromptOutsideDialogue, noDialogue, resolveH3AuthoredReferences, type H3SubmissionSubject } from "./h3-subject-map.js";
+import { hasStoryboardSlots, storyboardFrames, savedStoryboardCues, stripStoryboardCues, addStoryboardCues, type StoryboardCue } from "./storyboard-cues.js";
 import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 
 type Clip = Record<string, unknown>;
@@ -7,7 +8,7 @@ type Manifest = { references: CompiledReference[]; subjectMap: H3SubmissionSubje
 type Citation = { id: string; use: string; formal?: string };
 /** Only used while a saved draft refers to a removed or reassigned identity. No copy of the editable prompt. */
 export type ReferencePromptBaseline = { version: 1; citations: Record<string, Citation>; generatedLegend?: string };
-type EditPatch = { prompt?: string; productionClipProjection?: Clip; referencePromptBaseline?: ReferencePromptBaseline | null };
+type EditPatch = { storyboardPromptCues?: StoryboardCue[]; prompt?: string; productionClipProjection?: Clip; referencePromptBaseline?: ReferencePromptBaseline | null };
 const object = (v: unknown): Clip => v && typeof v === "object" && !Array.isArray(v) ? v as Clip : {};
 const tokens = /<(Picture|Subject|Video|Audio)\s+(\d+)>|\{\{(picture|subject):([^{}\r\n]+)\}\}/giu;
 const canonical = (tag: string) => tag.replace(tokens, (_, kind, n, stableKind, id) => kind
@@ -97,6 +98,46 @@ export function savedReferencePromptIssues(clip: Clip, manifest: Manifest): Refe
 /** Persists references immediately. The prompt is rewritten only if ALL used references
  * still have unique destinations. A subsequent edit always starts with the saved intent. */
 export function referencePromptEditPatch(project: Clip, previous: Clip, next: Clip): EditPatch {
+    const before = String(previous.prompt || ""), owned = savedStoryboardCues(previous);
+    if (!owned.length && !hasStoryboardSlots(previous) && !hasStoryboardSlots(next))
+        return rebaseAuthorCitations(project, previous, next);
+    const stripped = stripStoryboardCues(before, owned);
+    const oldFrames = storyboardFrames(previous, compileReferenceSubmission(project, previous));
+    const patch = rebaseAuthorCitations(project, { ...previous, prompt: stripped.prompt }, next);
+    const body = patch.prompt ?? stripped.prompt;
+    const frames = storyboardFrames(next, compileReferenceSubmission(project, { ...next, ...patch, prompt: body }));
+    const oldByShot = new Map(oldFrames.map(frame => [frame.shotId, frame]));
+    // No bulk backfill on unrelated saves. A changed binding establishes the
+    // cue; unchanged hand-edited legacy text remains the author's decision.
+    const wanted = frames.filter(frame => stripped.removed.has(frame.shotId)
+        || JSON.stringify(frame) !== JSON.stringify(oldByShot.get(frame.shotId)));
+    const merged = addStoryboardCues(body, wanted);
+    if (merged.prompt !== before) patch.prompt = merged.prompt;
+    else delete patch.prompt;
+    if (JSON.stringify(merged.cues) !== JSON.stringify(owned)) patch.storyboardPromptCues = merged.cues;
+    return patch;
+}
+
+/** A complete author-supplied body in the same bind operation already uses
+ * the new reference order. Never rebase its hand-written citations a second time. */
+export function storyboardCuesForAuthoredEdit(project: Clip, previous: Clip, next: Clip, authored: string): EditPatch {
+    const owned = savedStoryboardCues(previous);
+    if (!owned.length && !hasStoryboardSlots(previous) && !hasStoryboardSlots(next)) return {};
+    const stripped = stripStoryboardCues(authored, owned);
+    const before = storyboardFrames(previous, compileReferenceSubmission(project, previous));
+    const oldByShot = new Map(before.map(frame => [frame.shotId, frame]));
+    const frames = storyboardFrames(next, compileReferenceSubmission(project, { ...next, prompt: stripped.prompt }));
+    const merged = addStoryboardCues(stripped.prompt, frames.filter(frame => stripped.removed.has(frame.shotId)
+        || JSON.stringify(frame) !== JSON.stringify(oldByShot.get(frame.shotId))));
+    return { ...(merged.prompt !== authored ? { prompt: merged.prompt } : {}),
+        ...(JSON.stringify(merged.cues) === JSON.stringify(owned) ? {} : { storyboardPromptCues: merged.cues }) };
+}
+
+export function promptWithoutOwnedStoryboardCues(clip: Clip) {
+    return stripStoryboardCues(String(clip.prompt || ""), savedStoryboardCues(clip)).prompt;
+}
+
+function rebaseAuthorCitations(project: Clip, previous: Clip, next: Clip): EditPatch {
     const prompt = String(previous.prompt || "");
     const prior = saved(previous);
     if (!cited(prompt).length && !prior) return {};
@@ -167,7 +208,13 @@ function cueClauseKeys(prompt: string) {
  * never use this path. Ordinary strict authored checks still run on the updated body. */
 export function referencePromptCorrectionPatch(project: Clip, previous: Clip, correctedPrompt: string): EditPatch {
     const prior = saved(previous);
-    if (!prior) return {};
+    const owned = savedStoryboardCues(previous);
+    // As soon as the author changes or removes a generated line, release its
+    // ownership. Re-typing those words later creates author text, not our cue.
+    const retainedShots = owned.length ? stripStoryboardCues(correctedPrompt, owned).removed : undefined;
+    const ownership = retainedShots && retainedShots.size !== owned.length
+        ? { storyboardPromptCues: owned.filter(cue => retainedShots.has(cue.shotId)) } : {};
+    if (!prior) return ownership;
     const manifest = compileReferenceSubmission(project, { ...previous, prompt: correctedPrompt });
     const previousPrompt = String(previous.prompt || "");
     const before = cueClauseKeys(withoutLegend(previousPrompt, manifest.references, prior));
@@ -181,5 +228,5 @@ export function referencePromptCorrectionPatch(project: Clip, previous: Clip, co
         ? namedSubjectCitations(previous, withoutLegend(correctedPrompt, manifest.references, prior), manifest) : new Set<string>();
     const citations = Object.fromEntries(Object.entries(prior.citations).filter(([token, cue]) =>
         retained.has(token) && !witnessed.has(token) && !agrees(cue, token, live)));
-    return patchBaseline(previous, Object.keys(citations).length ? { ...prior, citations } : null);
+    return { ...ownership, ...patchBaseline(previous, Object.keys(citations).length ? { ...prior, citations } : null) };
 }

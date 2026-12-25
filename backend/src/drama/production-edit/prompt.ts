@@ -1,4 +1,4 @@
-import { authoredPromptForWrite, compileReferenceSubmission, referencePromptCorrectionPatch } from "@basketikun/canvas-agent/reference-contract";
+import { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, authoredPromptForWrite, compileReferenceSubmission, referencePromptCorrectionPatch } from "@basketikun/canvas-agent/reference-contract";
 export { ensurePictureTagsForBindings } from "../picture-legend.js";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
@@ -28,7 +28,7 @@ function validateEditablePromptReferences(project: Record<string, unknown>, segm
     return authoredPromptForWrite(compiled, { projectId: String(project.id), nodeId, segmentId: String(segment.id) });
 }
 
-type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory">;
+type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory" | "storyboardPromptBase">;
 type PromptOp = Op<"set_director_clip_prompt">;
 
 function promptTarget(draft: EpisodeProductionData, op: PromptOp, ctx: WriteContext) {
@@ -114,7 +114,7 @@ function planClipPromptWrite(
     if (!override) {
         const fresh = op.allowDirectClipEdit !== true && typeof op.prompt === "string" && Boolean(op.prompt.trim())
             && !op.replacements && draft.director && isSubjectPromptAssembly(draft.director.source)
-            && !String(segment.prompt ?? "").trim() && !segment.promptCustom && !segment.promptSourceHash
+            && !promptWithoutOwnedStoryboardCues(segment).trim() && !segment.promptCustom && !segment.promptSourceHash
             && !group.selectedResult && !segment.result && !segment.resultStorageKey && !segment.generationLogId
             && !segment.archivedResultOrigin && !segment.firstPassReady && !segment.firstPassStorageKey && !segment.firstPassResult
             && !(Array.isArray(segment.results) && segment.results.length)
@@ -150,6 +150,10 @@ function planClipPromptWrite(
         resolvedPrompt = nextText;
         // 事务内 CAS：expectedFields 锁正文基线，revision 已在上方比对（同事务内一致）。
     }
+    const firstAuthoredBody = Boolean(segment.storyboardPromptCues && !promptWithoutOwnedStoryboardCues(segment).trim());
+    const cueBase = ctx.storyboardPromptBase || (firstAuthoredBody ? { ...segment, storyboardShots: [] } : undefined);
+    const cues = cueBase ? storyboardCuesForAuthoredEdit(project, cueBase, segment, resolvedPrompt) : {};
+    resolvedPrompt = cues.prompt ?? resolvedPrompt;
     resolvedPrompt = validateEditablePromptReferences(project, { ...segment, productionClipProjection: { ...record(segment.productionClipProjection), targetId } }, resolvedPrompt, nodeId);
     // 六段完整性闸（写回点，与直写 ops 同判据 validateH3SixSectionPrompt）：
     // 本路径是正式 Clip 人工回写（写入方非编译应用——编译应用走 clip-inputs 投影，不经此点），
@@ -195,6 +199,7 @@ function planClipPromptWrite(
             ...(op.replacements ? { expectedFields: { prompt: String(segment.prompt || "") } } : {}),
             patch: {
                 ...referencePromptCorrectionPatch(project, segment, resolvedPrompt),
+                ...(cues.storyboardPromptCues ? { storyboardPromptCues: cues.storyboardPromptCues } : {}),
                 prompt: resolvedPrompt,
                 ...(sourceHashAtWrite ? { promptSourceHash: sourceHashAtWrite } : {}),
                 promptCustom: true,

@@ -1000,3 +1000,63 @@ test("direct canvas edits on a bound Clip persist warnings atomically and allow 
     assert.deepEqual(identityDiagnostics(), []);
     assert.ok(!f.clip().productionClipProjection.referencePromptBaseline);
 });
+
+test("free H3 storyboard edits synchronize the SQLite Clip and its already-open text document", t => {
+    const { db } = fixture(t);
+    const id = "free-canvas", nodeId = "free-h3", segmentId = "free-clip", target = { nodeId, segmentId, field: "prompt" };
+    const body = "Opening composition.";
+    db.createCanvasProject({ id, revision: 0, nodes: [{ id: nodeId, type: "minimax-h3:video", metadata: {
+        segments: [{ id: segmentId, duration: 4, prompt: body, storyboardShots: [{ id: "shot-A" }] }],
+    } }], connections: [] });
+    const read = () => (db.getCanvasProject(id)!.nodes as any[])[0].metadata.segments[0];
+    const initialDoc = db.getCanvasText(id, target);
+    const set = (patch: Record<string, unknown>) => db.applyCanvasProjectOperations(id, db.getCanvasProjectRevision(id)!, [
+        { type: "update_h3_segment", nodeId, segmentId, patch },
+    ]);
+    const panel = { id: "panel", assetId: "board", mediaType: "image", role: "storyboard", storageKey: "image:board", enabled: true };
+    set({ referenceBindings: [panel], storyboardShots: [{ id: "shot-A", referenceBindingId: "panel" }] });
+    const expected = body + "\nUse <Picture 1> as the composition reference for shot 1.";
+    assert.equal(read().prompt, expected);
+    assert.equal(db.getCanvasText(id, target).documentId, initialDoc.documentId);
+    assert.equal(db.getCanvasText(id, target).text, expected);
+    assert.equal(compileReferenceSubmission({}, read()).compiledPrompt, expected);
+    // A pre-upgrade client sends the entire segment without the server's private ownership field.
+    const { storyboardPromptCues: _, ...olderSnapshot } = read();
+    db.applyCanvasProjectOperations(id, db.getCanvasProjectRevision(id)!, [{ type: "replace_h3_segments", nodeId, segments: [olderSnapshot] }]);
+    assert.equal(read().storyboardPromptCues[0].shotId, "shot-A");
+    set({ referenceBindings: [], storyboardShots: [{ id: "shot-A" }] });
+    assert.equal(db.getCanvasText(id, target).text, body);
+    assert.equal(read().prompt, body);
+    assert.deepEqual(read().storyboardPromptCues, []);
+});
+
+test("one official MCP batch can bind the frame and author its final shot body without losing or duplicating the persisted cue", async t => {
+    const f = await boundClip(t, wallPrompt("Track the door."));
+    const address = f.address(), { nodeId, segmentId } = address, assetId = "storyboard:panel";
+    const text = wallPrompt("Hold the wide shot.");
+    const operation = { operationId: "atomic-panel-with-body", expectedRevision: f.revision(), ops: [
+        { type: "replace_director_clip_storyboard", segmentId: "seg-1", canvasEdit: address, patch: true,
+            shots: [{ id: "S1", keyframes: [{ id: "KF:S1:opening", assetId, anchor: "opening", selection: { mode: "selected_result", resultId: "image:panel" },
+                subjectIds: [], retain: [], exclude: [], requiredForSubmission: true }] }],
+            shotInputs: { S1: { keyframePolicy: "reuse", keyframeAssetId: assetId, assetIds: [assetId] } },
+            keyframeBindings: [{ shotId: "S1", bindingId: "panel", assetId, storageKey: "image:panel" }] },
+        { type: "set_director_clip_prompt", nodeId, segmentId, prompt: text, confirmed: true, expectedRevision: address.expectedCanvasRevision, allowDirectClipEdit: true, reason: "Review the actual new storyboard composition." },
+    ] };
+    await f.service.edit("episode", operation);
+    const clip = f.clip();
+    assert.equal(clip.storyboardPromptCues.length, 1);
+    const actual = compileReferenceSubmission(f.project(), clip);
+    const frame = actual.references.find(r => r.id === clip.storyboardShots[0].referenceBindingId)!;
+    const sentence = "Use <Picture " + frame.ordinal + "> as the composition reference for shot 1.";
+    assert.ok(clip.prompt.includes("Hold the wide shot.\n" + sentence), clip.prompt);
+    assert.ok(actual.compiledPrompt.includes(sentence), actual.compiledPrompt);
+    await f.service.edit("episode", operation);
+    assert.equal(f.clip().prompt, clip.prompt);
+    await f.service.edit("episode", { operationId: "atomic-panel-detach", expectedRevision: f.revision(), ops: [{
+        type: "replace_director_clip_storyboard", segmentId: "seg-1", canvasEdit: f.address(), patch: true,
+        shots: [{ id: "S1", keyframes: [] }], shotInputs: { S1: { keyframePolicy: "none", assetIds: [] } },
+        removedStoryboardBindingIds: ["panel"],
+    }] });
+    assert.ok(f.clip().prompt.includes("Hold the wide shot."));
+    assert.ok(!f.clip().prompt.includes(sentence));
+});

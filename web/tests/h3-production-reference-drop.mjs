@@ -435,12 +435,21 @@ try {
                 assert.equal(trackResponse.status, 200);
                 const derived = (await trackResponse.json()).tracks[left.segmentId] || { storyboardShots: savedTrack(), referenceBindings: row(left).referenceBindings };
                 assert.deepEqual(derived.storyboardShots, savedTrack());
-                const submitted = compileReferenceSubmission(project(), { ...row(left), ...derived }).references;
+                const compiled = compileReferenceSubmission(project(), { ...row(left), ...derived });
+                const submitted = compiled.references;
+                const cueCount = Object.values(expected).filter(Boolean).length;
+                for (const text of [row(left).prompt, compiled.compiledPrompt]) {
+                    assert.equal([...text.matchAll(/Use <Picture \d+> as the composition reference for shot \d+\./g)].length, cueCount);
+                }
                 for (const [id, key] of Object.entries(expected)) {
                     if (!key) continue;
                     const slot = savedTrack().find(slot => slot.id === id);
                     const effective = submitted.find(ref => ref.id === slot.referenceBindingId);
                     assert.deepEqual([effective?.storageKey, effective?.role, effective?.usage], [key,"storyboard","reference"]);
+                    const cue = "Use <Picture " + effective.ordinal + "> as the composition reference for shot " +
+                        (savedTrack().findIndex(s => s.id === id) + 1) + ".";
+                    assert.ok(row(left).prompt.includes(cue), row(left).prompt);
+                    assert.ok(compiled.compiledPrompt.includes(cue), compiled.compiledPrompt);
                 }
             };
             const pickShot = async (id, key, replace = false, noOp = false) => {
