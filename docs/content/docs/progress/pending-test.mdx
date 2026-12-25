@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Create and split a new episode without installing the historical director runtime; verify shot publication and Canvas Clip projection. Video generation still requires its genuine prompt and inputs; previous compilation receipts retain their original identity.
 - For an episode with existing shots and a selected take, run edit preflight and save a production-stage or review-policy change without a director runtime. The source, selected takes and published version should stay unchanged. A change to music, storyboard mode or generation inputs still follows its normal validation path.
 - With no director runtime installed, call `production_get_contract` without a scope, then with `operationType: "set_episode_story_beats"`. Verify the operation is listed and its schema and example are available; requesting a runtime module still reports the missing installation.
 - Adapt a newly added episode before storyboarding, then reload the script to verify its hook and cliffhanger. Older episodes should remain readable; clearing a beat must not resurrect old text or change a selected video.

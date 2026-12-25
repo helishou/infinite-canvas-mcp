@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import fs from "node:fs";
-import { canonicalProduction, productionSceneEntries, type DirectorProduction, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, productionSceneEntries, type DirectorProduction, type DirectorEngine, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
 import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
@@ -12,7 +12,7 @@ import { assertImageReferenceCoverage } from "./image-inputs.js";
 import { productionCanvasContext } from "./production-canvas.js";
 import { isArchivedStoryboardKeyframeBinding, storyboardImageEnabled } from "./storyboard-media.js";
 
-export function assertDirectorEngine(_engine: DirectorProduction["engine"]) {
+export function assertDirectorEngine(_engine: DirectorEngine) {
     return resolveAchengEngine();
 }
 
@@ -132,8 +132,8 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         if (artifact.status === "ready" && (!compilationArtifactFreshness(d, artifact).current || artifact.receipt.promptHash !== artifact.sha256)) throw new Error(`产物 ${artifact.id} 回执版本不一致`);
 
     }
-    const sourceContract = /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
-    const promptIssues = ref2vaPromptDiagnostics(d, sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
+    const sourceContract = d.engine && /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
+    const promptIssues = ref2vaPromptDiagnostics(d, !d.engine ? null : sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
     if (promptIssues.length) throw new ProductionValidationError(promptIssues);
 }
 

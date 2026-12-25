@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
-import { directorModules, directorProductionSchema, activeProductionOperationSchema, canonicalProduction, isSubjectPromptAssembly, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
+import { directorModules, directorProductionSchema, activeProductionOperationSchema, canonicalProduction, isSubjectPromptAssembly, productionContractVersion, productionPreflightRequestSchema, diagnosticBlocksAction, type DirectorProduction, type DirectorEngine, type SourceValidator, sourceValidatorSchema, type ProductionDiagnostic, type ProductionPreflight } from "../drama/production-contract.js";
 import { productionOperationContract, schemaDiagnostics, ProductionValidationError, applyDirectorSourcePatch, ref2vaPromptDiagnostics, continuityBoundaryDiagnostics } from "../drama/production-validation.js";
 
 const canvasRepositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -428,14 +428,59 @@ export type AchengRuntime = ReturnType<typeof resolveAchengRuntime> & {
     liveCompiler?: { directory: string; runnerPath: string; compilerHash: string; compilerHashes: AchengCompilerHashes };
 };
 export type AchengSourceValidationScope = { shotIds: string[] };
-export function achengEngineIdentity(runtime: AchengRuntime): DirectorProduction["engine"] {
+export function achengEngineIdentity(runtime: AchengRuntime): DirectorEngine {
     return { runtimeId: runtime.runtimeId, commit: runtime.commit, patchVersion: runtime.patchVersion, version: runtime.version,
         ...(runtime.compilerHash ? { compilerHash: runtime.compilerHash } : {}),
         ...(runtime.compilerHashes ? { compilerHashes: runtime.compilerHashes } : {}) };
 }
 
-/** Each new check follows the locally active runtime; its report records the actual validator. */
+const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
+const bundledValidatorDirectory = path.resolve(moduleDirectory, path.basename(path.dirname(moduleDirectory)) === "src"
+    ? "../../dist/bundled-production-validator" : "../bundled-production-validator");
+
+/** Native creation uses only the package's shipped validator, never an invented compiler identity. */
+export function bundledSourceValidatorIdentity(): SourceValidator {
+    const manifestPath = path.join(bundledValidatorDirectory, "manifest.json");
+    if (fs.lstatSync(manifestPath).isSymbolicLink()) throw new Error("制作源校验清单不能使用符号链接");
+    const manifest = fs.readFileSync(manifestPath);
+    const parsed = JSON.parse(manifest.toString("utf8"));
+    const expectedFiles = ["validate-source.py", "source_contract.py", "canvas_subject_prompt_v2.py", "canvas_model_contract.py", "continuity_v2.py", "LICENSE", "NOTICE", "PROVENANCE.md"];
+    if (Object.keys(parsed.files || {}).length !== expectedFiles.length) throw new Error("制作源校验清单无效");
+    for (const name of expectedFiles) {
+        const file = path.join(bundledValidatorDirectory, name);
+        if (fs.lstatSync(file).isSymbolicLink() || crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== parsed.files[name])
+            throw new Error("制作源校验文件已改变：" + name);
+    }
+    return sourceValidatorSchema.parse({ kind: "canvas-bundled-source-validator", formatVersion: parsed.version,
+        manifestHash: crypto.createHash("sha256").update(manifest).digest("hex") });
+}
+export function nativeContinuityRuntimeId(identity = bundledSourceValidatorIdentity()) {
+    return identity.kind + ":continuity:" + identity.manifestHash;
+}
+async function runBundledValidator(input: Record<string, unknown>) {
+    const identity = bundledSourceValidatorIdentity();
+    const payload = JSON.stringify(input);
+    const cacheKey = crypto.createHash("sha256").update(identity.manifestHash + ":" + payload).digest("hex");
+    let raw = sourceContractResponseCache.get(cacheKey);
+    if (!raw) {
+        raw = await runAchengPythonAsync(["-I", "-B", "-X", "utf8", path.join(bundledValidatorDirectory, "validate-source.py")], {
+            cwd: bundledValidatorDirectory, windowsHide: true, encoding: "utf8", input: payload,
+        });
+        if (sourceContractResponseCache.size >= 256) sourceContractResponseCache.clear();
+        sourceContractResponseCache.set(cacheKey, raw);
+    }
+    const output = JSON.parse(raw);
+    if (canonicalProduction(sourceValidatorSchema.parse(output.validatorIdentity)) !== canonicalProduction(identity))
+        throw new Error("生产源校验版本在检查期间变化，请重试");
+    return output;
+}
+
+/** Each new check records the actual validator. Historical compiler identity is not a validator identity. */
 export async function auditAchengContinuity(director: DirectorProduction, targetIds?: string[], diagnosticOnly = false) {
+    if (director.sourceValidator && !director.engine) {
+        const report = await runBundledValidator({ action: "continuity", source: director.source, target_ids: targetIds });
+        return { ...report, validatorRuntimeId: nativeContinuityRuntimeId(report.validatorIdentity), diagnosticOnly };
+    }
     const runtime = resolveAchengEngine();
     const response = await runAchengPythonAsync(["-B", "-X", "utf8", path.join(runtime.path, "scripts", "continuity_v2.py")], {
         cwd: runtime.path, windowsHide: true, encoding: "utf8", input: JSON.stringify({ source: director.source, target_ids: targetIds }),
@@ -448,11 +493,16 @@ const sourceContractResponseCache = new Map<string, string>();
 export function resetAchengSourceValidationCache() { sourceContractResponseCache.clear(); }
 
 
-export async function validateAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime = resolveAchengEngine(), scope?: AchengSourceValidationScope): Promise<ProductionDiagnostic[]> {
-    if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), ...(scope ? [] : continuityBoundaryDiagnostics(director, stage)), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }];
+export async function validateAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime?: AchengRuntime, scope?: AchengSourceValidationScope): Promise<ProductionDiagnostic[]> {
     const source = isSubjectPromptAssembly(director.source) && scope?.shotIds.length
         ? { ...director.source, _canvas_source_validation_scope: { shotIds: scope.shotIds } }
         : director.source;
+    if (director.sourceValidator && !director.engine && !runtime) {
+        const response = await runBundledValidator({ source, artifacts: director.artifacts || [], stage });
+        return normalizeSourceDiagnostics(director, stage, scope, response.diagnostics);
+    }
+    runtime ??= resolveAchengEngine();
+    if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), ...(scope ? [] : continuityBoundaryDiagnostics(director, stage)), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }];
     const inputJson = JSON.stringify({ source, artifacts: director.artifacts || [], stage });
     const scriptPath = runtime.liveCompiler
         ? path.join(runtime.liveCompiler.directory, "source-contract.py")
@@ -465,7 +515,9 @@ export async function validateAchengSource(director: DirectorProduction, stage: 
         if (sourceContractResponseCache.size >= 256) sourceContractResponseCache.clear();
         sourceContractResponseCache.set(cacheKey, response);
     }
-    const sourceDiagnostics: ProductionDiagnostic[] = JSON.parse(response).diagnostics;
+    return normalizeSourceDiagnostics(director, stage, scope, JSON.parse(response).diagnostics);
+}
+function normalizeSourceDiagnostics(director: DirectorProduction, stage: "edit" | "publish" | "generate", scope: AchengSourceValidationScope | undefined, sourceDiagnostics: ProductionDiagnostic[]) {
     for (const item of sourceDiagnostics) {
         if (item.code === "INVALID_SUBJECT_SOURCE" && item.path.includes("subject_usages.pictureBindingIds")
             && item.message.startsWith("Missing or ambiguous default binding for ")) {
@@ -479,7 +531,7 @@ export async function validateAchengSource(director: DirectorProduction, stage: 
     return [...sourceDiagnostics, ...(scope ? [] : continuityBoundaryDiagnostics(director, stage))];
 }
 
-export async function assertAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime = resolveAchengEngine(), scope?: AchengSourceValidationScope) {
+export async function assertAchengSource(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime?: AchengRuntime, scope?: AchengSourceValidationScope) {
     const diagnostics = (await validateAchengSource(director, stage, runtime, scope)).filter(item => diagnosticBlocksAction(item, stage));
     if (diagnostics.length) throw new ProductionValidationError(diagnostics);
 }
@@ -491,14 +543,24 @@ export async function preflightDirector(raw: unknown, stage: "edit" | "publish" 
     const result: ProductionPreflight = { valid: false, contractVersion: productionContractVersion, engine: null, revision: null, diagnostics, generationReady: false };
     if (diagnostics.length) return result;
     const director = directorProductionSchema.parse(raw);
-    result.engine = director.engine;
+    result.engine = director.engine || null;
+    if (director.sourceValidator) result.sourceValidator = director.sourceValidator;
     const digest = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
     if (digest(canonicalProduction(director.source)) !== director.sourceHash) diagnostics.push({ code: "SOURCE_HASH_MISMATCH", path: "director.sourceHash", message: "Source hash differs from the full authored source", severity: "error" });
     for (const [index, artifact] of director.artifacts.entries()) {
         if (digest(artifact.prompt) !== artifact.sha256) diagnostics.push({ code: "PROMPT_HASH_MISMATCH", path: `director.artifacts.${index}.sha256`, targetId: artifact.targetId, message: "Prompt byte hash differs", severity: "error" });
         if (artifact.status === "ready" && (!currentCompilationArtifact(director, artifact) || artifact.receipt.promptHash !== artifact.sha256)) diagnostics.push({ code: "STALE_RECEIPT", path: `director.artifacts.${index}.receipt`, targetId: artifact.targetId, message: "Receipt differs from its source or prompt", severity: "error" });
     }
-    try { const runtime = selectedRuntime || resolveAchengEngine(); result.engine = achengEngineIdentity(runtime); diagnostics.push(...await validateAchengSource(director, stage, runtime)); }
+    try {
+        if (director.sourceValidator && !director.engine && !selectedRuntime) {
+            result.sourceValidator = bundledSourceValidatorIdentity();
+            diagnostics.push(...await validateAchengSource(director, stage));
+        } else {
+            const runtime = selectedRuntime || resolveAchengEngine();
+            result.engine = achengEngineIdentity(runtime);
+            diagnostics.push(...await validateAchengSource(director, stage, runtime));
+        }
+    }
     catch (error) { diagnostics.push({ code: "ENGINE_UNAVAILABLE", path: "director.engine", message: error instanceof Error ? error.message : String(error), severity: "error" }); }
     diagnostics.push({ code: "ONLINE_CONTEXT_UNVERIFIED", path: "director.assets", message: "Media ownership, approvals, model availability and current revision require Backend preflight", severity: "unverified" });
     result.valid = !diagnostics.some(item => diagnosticBlocksAction(item, stage));

@@ -190,6 +190,7 @@ export async function exportAchengDeliveryBundle(options: ExportOptions) {
             publishedVersion,
             stage: completePrompts && dependenciesCleared && samePublishedSource ? "prompt-ready" : "partial",
             fixedEngine: director.engine,
+            sourceValidator: director.sourceValidator,
             sourceHash: director.sourceHash,
             unresolved: options.readiness.unresolved,
             targets: options.readiness.targets,

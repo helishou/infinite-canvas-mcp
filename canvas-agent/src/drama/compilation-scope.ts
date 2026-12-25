@@ -386,7 +386,7 @@ export type CompilationArtifactFreshness = { current: true } | { current: false;
 
 export function compilationArtifactFreshness(director: DirectorProduction, artifact: DirectorProduction["artifacts"][number]): CompilationArtifactFreshness {
     const receipt = artifact.receipt as (typeof artifact.receipt & Record<string, any>) | undefined;
-    if (!receipt) return { current: false, staleReason: "receipt_missing" };
+    if (!receipt || !director.engine) return { current: false, staleReason: "receipt_missing" };
     const compiledEngine = receipt.engine as DirectorProduction["engine"] | undefined;
     const compiledKindHash = compiledEngine?.compilerHashes?.[artifact.kind as "h3" | "image"];
     const currentKindHash = director.engine.compilerHashes?.[artifact.kind as "h3" | "image"];
@@ -456,7 +456,7 @@ export function preserveH3ArtifactsAfterShotDurationOnlyEdit(before: DirectorPro
             if (previousInput === nextInput) continue;
             const receipt = structuredClone(artifact.receipt) as typeof artifact.receipt & Record<string, any>;
             const previousScope = receipt.compilationScope as { engine?: DirectorProduction["engine"] } | undefined;
-            const receiptEngine = receipt.engine || (receipt.engineRuntimeId === before.engine.runtimeId ? before.engine : undefined);
+            const receiptEngine = receipt.engine || (receipt.engineRuntimeId === before.engine?.runtimeId ? before.engine : undefined);
             receipt.compilationScope = { scope, inputHash: nextInput, ...((previousScope?.engine || receiptEngine) ? { engine: previousScope?.engine || receiptEngine } : {}) };
             artifact.receipt = receipt;
             artifact.status = "ready";
@@ -468,6 +468,7 @@ export function preserveH3ArtifactsAfterShotDurationOnlyEdit(before: DirectorPro
 
 /** Record the existing receipt identity before changing a production's last compiler. */
 export function preserveCompilationProvenance(director: DirectorProduction) {
+    if (!director.engine) return;
     for (const artifact of director.artifacts) {
         if (!artifact.receipt.engine && artifact.receipt.engineRuntimeId === director.engine.runtimeId) artifact.receipt.engine = structuredClone(director.engine);
         const scoped = artifact.receipt.compilationScope as { engine?: DirectorProduction["engine"] } | undefined;

@@ -155,7 +155,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
                     if (projected.missingFields.length) missingFields.push({ section: name, fields: [...new Set(projected.missingFields.flatMap(item => item.fields))] });
                 } else sources[name] = value;
             }
-            return { ...header, ...fieldsReceipt, snapshot: input.snapshot, engine: d?.engine, sourceHash: d?.sourceHash,
+            return { ...header, ...fieldsReceipt, snapshot: input.snapshot, engine: d?.engine, sourceValidator: d?.sourceValidator, sourceHash: d?.sourceHash,
                 sourceSections: sections, sources, counts,
                 ...(missingFields.length ? { missingFields } : {}),
                 bytes: new TextEncoder().encode(JSON.stringify(sources)).length,
@@ -182,7 +182,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
             return { ...header, ...fieldsReceipt, snapshot: input.snapshot, sourceHash: d?.sourceHash, ...mappingReceipt,
                 missingFields: projected.missingFields, source: page ? { ...page, items: projected.value } : projected.value };
         }
-        return { ...header, snapshot: input.snapshot, engine: d?.engine, sourceHash: d?.sourceHash,
+        return { ...header, snapshot: input.snapshot, engine: d?.engine, sourceValidator: d?.sourceValidator, sourceHash: d?.sourceHash,
             ...(input.sourceSection === "context" ? { omittedSourceSections: ["script", "production_shots", "clip_groups", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"], ledgerSummary: source?.ledger ? { contractVersion: source.ledger.contract_version, counts: Object.fromEntries(["facts", "timelines", "initial", "events", "requirements", "coverage"].map(key => [key, Array.isArray(source.ledger[key]) ? source.ledger[key].length : 0])) } : null } : {}),
             ...mappingReceipt, source: page || filtered };
     }
@@ -204,7 +204,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
         return { ...header, snapshot: input.snapshot, sourceHash: d?.sourceHash, ...(input.pageSize ? { artifacts: paginate(artifacts) } : { artifacts }) };
     }
     const summarize = (data: any) => data ? {
-        director: data.director ? { engine: data.director.engine, sourceHash: data.director.sourceHash,
+        director: data.director ? { engine: data.director.engine, sourceValidator: data.director.sourceValidator, sourceHash: data.director.sourceHash,
             executionAuthorized: data.director.executionAuthorized,
             modules: Object.fromEntries(Object.entries(data.director.modules || {}).map(([key, value]) => [key, pick(value, ["status"])])),
             workflow: { ...pick(data.director.workflow, ["contentDeliveryMode", "mediaProductionMode", "agentThreadId"]), currentWork: pick(data.director.workflow?.currentWork, ["workId", "module", "action", "inputRevision", "runId", "taskId", "status", "targetId", "targetKind"]) },
@@ -330,7 +330,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         ...(clipRefreshSummary ? { clipRefreshSummary } : {}),
         ...pick(input, ["operationId", "sceneId", "projectId", "episodeId"]),
         ...(p.targetIdentity ? { targetIdentity: pick(p.targetIdentity, ["kind", "id", "episodeId", "dramaId", "dramaName", "episodeNumber", "episodeTitle", "revision"]) } : {}),
-        production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine },
+        production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine, sourceValidator: p.draft?.director?.sourceValidator },
         ...(utteranceWriteChecks.length ? { writeVerification: { status: utteranceWriteChecks.every((item: any) => item.status === "verified") ? "verified" : "mismatch", fields: utteranceWriteChecks } } : {}),
         ...(result.canvas ? { canvas: { ...pick(result.canvas, ["id", "projectId", "revision"]), nodeCount: count(result.canvas.nodes), connectionCount: count(result.canvas.connections) } } : {}),
         ...(result.project ? { project: { ...pick(result.project, ["id", "revision", "title"]), nodeCount: count(result.project.nodes), connectionCount: count(result.project.connections) }, context: pick(result.context, ["role", "canvasId", "episodeId", "dramaId", "sceneId", "sharedAssetCanvasId"]) } : {}),

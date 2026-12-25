@@ -23,17 +23,20 @@ for name, expected in manifest["files"].items():
         raise ValueError("Bundled source validator file has changed: " + name)
 
 request = json.load(sys.stdin)
-if request.get("action") or request.get("stage", "edit") not in ("edit", "publish", "generate"):
+if request.get("action") not in (None, "continuity") or request.get("stage", "edit") not in ("edit", "publish", "generate"):
     raise ValueError("Expected a source-validation request")
 # -I removes the script directory from sys.path; opt back in only after checking the manifest.
 sys.path.insert(0, str(directory))
-from source_contract import main
-
-sys.stdin = io.StringIO(json.dumps(request))
-out = io.StringIO()
-with contextlib.redirect_stdout(out):
-    main()
-response = json.loads(out.getvalue())
+if request.get("action") == "continuity":
+    from continuity_v2 import audit
+    response = audit(request.get("source", {}), request.get("target_ids"))
+else:
+    from source_contract import main
+    sys.stdin = io.StringIO(json.dumps(request))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        main()
+    response = json.loads(out.getvalue())
 response["validatorIdentity"] = {
     "kind": "canvas-bundled-source-validator",
     "formatVersion": manifest["version"],

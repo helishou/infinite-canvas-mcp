@@ -110,11 +110,16 @@ export const directorSceneReviewSchema = z.object({
     media: z.array(z.object({ targetId: id, storageKey: id, sha256: hash })),
     checkedAt: z.string().datetime(),
 }).strict();
-const directorEngineSchema = z.object({
+export const directorEngineSchema = z.object({
     commit: z.string().regex(/^[a-f0-9]{40}$/), patchVersion: id, runtimeId: id, version: id,
     compilerHash: hash.optional(),
     compilerHashes: z.object({ h3: hash.optional(), image: hash.optional() }).strict().optional(),
 });
+export type DirectorEngine = z.infer<typeof directorEngineSchema>;
+export const sourceValidatorSchema = z.object({
+    kind: z.literal("canvas-bundled-source-validator"), formatVersion: z.literal(1), manifestHash: hash,
+}).strict();
+export type SourceValidator = z.infer<typeof sourceValidatorSchema>;
 export const directorSceneWorkSchema = z.object({
     workId: id, sceneId: id, inputRevision: z.number().int().nonnegative(), sourceHash: hash, inputHash: hash,
     inputEngine: directorEngineSchema.optional(),
@@ -161,7 +166,8 @@ export const directorWorkflowSchema = z.object({
 }).passthrough();
 const directorProductionBaseSchema = z.object({
     schemaVersion: z.literal(1),
-    engine: directorEngineSchema,
+    engine: directorEngineSchema.optional(),
+    sourceValidator: sourceValidatorSchema.optional(),
     // Preserve every upstream field; Canvas does not maintain a second creative compiler.
     source: z.record(z.unknown()),
     sourceHash: hash,
@@ -180,9 +186,19 @@ const directorProductionBaseSchema = z.object({
     unresolved: z.array(z.string()).default([]),
     workflow: directorWorkflowSchema.default({}),
 }).passthrough();
+/** Native authoring does not claim a compiler. Legacy receipts require their true compiler identity. */
+function requireProductionIdentity(director: z.infer<typeof directorProductionBaseSchema>, context: z.RefinementCtx) {
+    if (!director.engine && (!director.sourceValidator || !isSubjectPromptAssembly(director.source))) {
+        context.addIssue({ code: "custom", path: ["sourceValidator"], message: "缺少当前制作源校验身份或历史编译器身份" });
+    }
+    if (!director.engine && director.artifacts.length) {
+        context.addIssue({ code: "custom", path: ["engine"], message: "历史编译回执必须保留实际编译器身份" });
+    }
+}
 /** Stored snapshots remain structurally readable for history; they are never a write or execution contract. */
-export const directorProductionHistorySchema = directorProductionBaseSchema;
+export const directorProductionHistorySchema = directorProductionBaseSchema.superRefine(requireProductionIdentity);
 export const directorProductionSchema = directorProductionBaseSchema.superRefine((director, context) => {
+    requireProductionIdentity(director, context);
     const source = director.source as Record<string, unknown>;
     if (Array.isArray(source.segments)) source.segments.forEach((segment, index) => {
         if (segment && typeof segment === "object" && Object.hasOwn(segment, "styleTemplateId") && segment.styleTemplateId !== null && !(isH3StyleTemplateId(segment.styleTemplateId) || typeof segment.styleTemplateId === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(segment.styleTemplateId))) context.addIssue({ code: "custom", path: ["source", "segments", index, "styleTemplateId"], message: "无效 H3 风格模板 ID" });
@@ -1135,7 +1151,7 @@ export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | Diagno
 
 export type IdentityPicturePreview = { suggestionCount: number; shotCount: number; targetCount: number;
     updatedCanvasTargetCount: number; alreadyBoundCanvasTargetCount: number; sourceOnlyTargetCount: number };
-export type ProductionPreflight = { identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string } & DialogueAwareWarning>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
+export type ProductionPreflight = { identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string } & DialogueAwareWarning>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorEngine | null; sourceValidator?: SourceValidator; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 
 export type ProductionScene = z.infer<typeof productionSceneSchema>;

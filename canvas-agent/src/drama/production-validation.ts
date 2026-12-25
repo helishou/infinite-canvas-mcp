@@ -132,7 +132,7 @@ export function ref2vaPromptDiagnostics(director: DirectorProduction, maximum: n
         const diagnostics = artifact.receipt.diagnostics as Record<string, any> | undefined;
         const declaredMinimum = diagnostics?.detailPolicy?.minimum_words;
         const matchedReceipt = artifact.receipt.validator === "compile_h3/validate_package"
-            && artifact.receipt.engineRuntimeId === ((artifact.receipt.engine as DirectorProduction["engine"] | undefined) || director.engine).runtimeId
+            && artifact.receipt.engineRuntimeId === ((artifact.receipt.engine as DirectorProduction["engine"] | undefined) || director.engine)?.runtimeId
             && artifact.receipt.sourceHash === artifact.sourceHash
             && artifact.receipt.promptHash === artifact.sha256
             && diagnostics?.accepted === true && diagnostics?.formatPass === "PASSED";

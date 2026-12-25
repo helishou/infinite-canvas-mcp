@@ -4,14 +4,14 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 
 import { directorModules, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
+import { bundledSourceValidatorIdentity } from "@basketikun/canvas-agent/skills/acheng";
 
 import { directorHash, projectDirector } from "../director.js";
 import { importDemandScriptBlocks } from "../script-demand-import.js";
 import { type EditContext, type Op, record, patchDirectorSource, refreshSource } from "./contract.js";
 
 export function initializeDirector(data: EpisodeProductionData, brief: string, initialScriptScenes?: Record<string, unknown>[], mediaProductionMode?: "prompt_only" | "per_item" | "automatic") {
-    const runtime = resolveAchengEngine();
+    const sourceValidator = bundledSourceValidatorIdentity();
     const source = { version: 2, prompt_assembly: { version: 2 }, background_music_enabled: data.settings.backgroundMusicEnabled === true, brief, fps_num: 24, fps_den: 1,
         script_scenes: initialScriptScenes || [], shots: [], utterances: [], subject_registry: [],
         character_registry: [], scene_registry: (() => {
@@ -25,7 +25,7 @@ export function initializeDirector(data: EpisodeProductionData, brief: string, i
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] } };
     data.director = {
         schemaVersion: 1,
-        engine: { commit: runtime.commit, patchVersion: runtime.patchVersion, runtimeId: runtime.runtimeId, version: runtime.version },
+        sourceValidator,
         source,
         sourceHash: directorHash(source),
         modules: Object.fromEntries(directorModules.map(module => [module, { status: "planned" as const, evidence: [], unresolved: [] }])),
@@ -122,6 +122,17 @@ export function replaceProduction(
     if (draft.settings.backgroundMusicEnabled === true || Object.hasOwn(incoming.source, "background_music_enabled")) incoming.source.background_music_enabled = draft.settings.backgroundMusicEnabled === true;
     incoming.sourceHash = directorHash(incoming.source);
     const existing = draft.director;
+    // Keep the saved compiler provenance on ordinary whole-source replacements.
+    if (existing && !overwriteCompiledPromptTargets?.size) {
+        if (existing.engine && !incoming.engine) incoming.engine = structuredClone(existing.engine);
+        if (!existing.engine) {
+            if (incoming.artifacts.length) throw new Error("LEGACY_COMPILER_RECEIPT_REQUIRES_ENGINE");
+            delete incoming.engine;
+            incoming.sourceValidator = bundledSourceValidatorIdentity();
+        } else incoming.sourceValidator = existing.sourceValidator;
+    } else if (!incoming.engine) {
+        incoming.sourceValidator = bundledSourceValidatorIdentity();
+    }
     if (existing) {
         const workflow = existing.workflow;
         const hasWorkflowRuntimeState = Boolean(workflow.currentWork || workflow.agentThreadId || workflow.sharedReview || workflow.sharedReviewContinuation || workflow.finalCutpointReviews?.length)
