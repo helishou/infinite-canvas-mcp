@@ -297,6 +297,21 @@ async function waitImage(stores: Stores, taskId: string, timeoutMs: number, poll
     throw new RegenerateReferenceError(`REGEN_IMAGE_TIMEOUT: 任务 ${taskId} 等待 ${timeoutMs}ms 仍未完成`, 504, { taskId });
 }
 
+/**
+ * 脸锁接线：角色节点 characterImages 的 primary 图（canonical 正脸，characterPrimaryIndex 缺省 0）。
+ * 重 roll 时作为参考图，让同一角色跨代/跨集复用同一张脸；首代（无既有图）返回 undefined。
+ */
+function characterFaceReference(metadata: Row, nodeId: string): Row | undefined {
+    const images = rows(metadata.characterImages);
+    const rawIndex = Number(metadata.characterPrimaryIndex);
+    const primaryIndex = Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.min(Math.trunc(rawIndex), Math.max(images.length - 1, 0)) : 0;
+    const canonical = images[primaryIndex];
+    const storageKey = canonical && typeof canonical.storageKey === 'string' ? canonical.storageKey.trim() : '';
+    if (!storageKey) return undefined;
+    const id = canonical.id === undefined || canonical.id === null ? '' : String(canonical.id);
+    return { storageKey, sourceNodeId: nodeId, ...(id ? { id } : {}) };
+}
+
 /** 单资产「按当前方案一键重做参考图」完整链路。失败不写回、不标脏。 */
 export async function regenerateDramaAssetReference(deps: RegenerateReferenceDeps, input: RegenerateReferenceInput,
     options: RegenerateReferenceOptions = {}): Promise<RegenerateReferenceResult> {
@@ -345,6 +360,9 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
     }
 
     // 每次点击都是一次真实重做；idempotencyKey 用本次请求的随机值，只保护提交阶段的重试。
+    // 脸锁接线：实体节点已有 canonical 正脸时挂成参考图，重 roll 复用同一张脸；首代无图则不挂。
+    const faceNode = (db.getCanvasProject(located.canvasId)?.nodes as Row[] || []).find(item => String(item.id) === located.nodeId);
+    const faceReference = faceNode ? characterFaceReference(obj(faceNode.metadata), located.nodeId) : undefined;
     const command: CanvasGenerationCommand = {
         mode: "image",
         projectId: located.canvasId,
@@ -354,6 +372,7 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
         count: 1,
         size: str(input.size) || DEFAULT_REFERENCE_IMAGE_SIZE,
         idempotencyKey: `drama-asset-regen:${crypto.randomUUID()}`,
+        ...(faceReference ? { references: [faceReference] } : {}),
     };
     const taskId = await startImage(generation, command, options.startRetries ?? 2);
     const task = await waitImage(stores, taskId, options.timeoutMs ?? 10 * 60 * 1000, options.pollIntervalMs ?? 2000);
@@ -496,11 +515,14 @@ async function regenerateSharedCanvasAsset(deps: RegenerateReferenceDeps, dramaI
     const base = explicit ?? pick(metadata[`${kind}Description`], metadata.prompt, metadata.title, node.title);
     if (!base) throw new Error("SHARED_REGEN_PROMPT_EMPTY: 共享资产没有可用提示词或设定描述");
     const prompt = withArtStyle(base, str(input.artStyle) || (explicit ? "" : resolveDramaArtStyleByDb(deps.db, dramaId).artStyle));
+    // 脸锁接线：共享画布 canonical 节点已有正脸时同样挂成参考图（共享节点就在本画布上取）。
+    const faceReference = characterFaceReference(metadata, target.nodeId);
     const command: CanvasGenerationCommand = {
         mode: "image", projectId: canvasId, nodeId: target.nodeId,
         model: str(input.model) || DEFAULT_REFERENCE_IMAGE_MODEL,
         prompt, count: 1, size: str(input.size) || DEFAULT_REFERENCE_IMAGE_SIZE,
         idempotencyKey: `drama-shared-regen:${crypto.randomUUID()}`,
+        ...(faceReference ? { references: [faceReference] } : {}),
     };
     const taskId = await startImage(deps.generation, command, options.startRetries ?? 2);
     const task = await waitImage(deps.stores, taskId, options.timeoutMs ?? 10 * 60 * 1000, options.pollIntervalMs ?? 2000);

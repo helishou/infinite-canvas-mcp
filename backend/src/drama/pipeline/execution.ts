@@ -143,6 +143,35 @@ interface ClaimPorts {
 
 type Store = ClaimPorts["store"];
 
+/** 看门狗判 fail 后的处置分流（纯函数；不碰 DB、不做写回）。
+ * - media-observe：视频/成片沿用 TaskObservationPending，交 recovery 核对原任务/原成片，绝不重提；
+ * - prompt-reclaim：无画布绑定的后台段提示词任务已 succeeded、recoveryTaskId 严格等于当前 taskId、
+ *   且非制作台直写时，同样交 TaskObservationPending→observe→recoverTasks，用已成功结果幂等补写并
+ *   settle（recovery.ts planRecovery 的 succeed+repair），不再 JOB_STALLED→fail+requeue 重派烧 LLM；
+ * - stall：其余一切（制作台直写 directWrite、recoveryTaskId 缺失/不符、任务 failed/cancelled、
+ *   真无终态、延长耗尽仍 running、无 taskId）维持原 JOB_STALLED 硬失败与 classifyFailure 重试语义。
+ * 直写制作台的 CAS/版本守卫/CHARACTER 查重门禁不在此放行（recovery.ts directWrite fail-closed 原样保留）。 */
+export type StallFailDisposition = "media-observe" | "prompt-reclaim" | "stall";
+const PROMPT_RECLAIM_SUCCESS_STATES = new Set(["succeeded", "success", "completed", "done"]);
+export function stallFailDisposition(input: {
+    kind: string;
+    taskState: string;
+    taskId: string;
+    directWrite: unknown;
+    recoveryTaskId: unknown;
+}): StallFailDisposition {
+    const { kind, taskState, taskId, directWrite, recoveryTaskId } = input;
+    // 视频/成片：任何看门狗 fail 都交 observation/recovery 核对原任务，保持既有不重提语义。
+    if (taskId && (kind === "segment_video" || kind === "render")) return "media-observe";
+    // 仅当 recovery 一定能幂等回收时才接管：非直写、终态成功、recoveryTaskId 严格匹配（对齐 recovery.ts:97）。
+    const recoveryMatches = recoveryTaskId != null && String(recoveryTaskId) === taskId;
+    if (taskId && kind === "segment_prompt" && !directWrite
+        && PROMPT_RECLAIM_SUCCESS_STATES.has(taskState) && recoveryMatches) {
+        return "prompt-reclaim";
+    }
+    return "stall";
+}
+
 async function withWatchdog(job: JobRow, ports: ClaimPorts) {
     const { store } = ports;
     const stallMs = STAGE_STALL_MS[job.stage] || DEFAULT_STAGE_STALL_MS;
@@ -155,7 +184,20 @@ async function withWatchdog(job: JobRow, ports: ClaimPorts) {
                 const taskState = taskId ? String(store.taskStatus(taskId) || "") : "";
                 const decision = stallWatchdogDecision({ taskState, deadlineMs: deadline, stallMs });
                 if (decision.action === "fail") {
-                    if (taskId && (job.kind === "segment_video" || job.kind === "render")) { reject(new TaskObservationPending(taskId)); return; }
+                    // jobPayload 接收最新 JobRow（jobPayload(row) 解析 row.payload_json）；claim 时的旧 job
+                    // 不含执行期 markRunning 写回的 recoveryTaskId，必须 store.job(id) 取当前行（同 persistOutcome）。
+                    const payload = store.jobPayload(store.job(job.id)!);
+                    const disposition = stallFailDisposition({
+                        kind: job.kind,
+                        taskState,
+                        taskId,
+                        directWrite: payload?.directWrite,
+                        recoveryTaskId: payload?.recoveryTaskId,
+                    });
+                    if (disposition === "media-observe" || disposition === "prompt-reclaim") {
+                        reject(new TaskObservationPending(taskId));
+                        return;
+                    }
                     reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
                     return;
                 }

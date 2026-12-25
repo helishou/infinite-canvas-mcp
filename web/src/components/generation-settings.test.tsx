@@ -77,6 +77,19 @@ test("image workflow mode keeps local fields, count and transparency while hidin
     assert.ok(!html.includes("16:9(4k)"));
 });
 
+test("engine channel custom fields collapse after the common controls and stay collapsed by default", () => {
+    const html = image({}, { customFields: fields, customFieldValues: { seed: 91 }, onCustomFieldChange: noChange, collapseCustomFields: true, customFieldsTitle: "自定义参数" });
+    const [beforeDetails, ...detailsBlocks] = html.split("<details");
+    assert.ok(beforeDetails.includes(i18n.t("settingsPanels.image.quality")), "常用参数仍直接可见");
+    assert.ok(beforeDetails.includes(i18n.t("settingsPanels.image.aspectRatio")), "宽高比仍直接可见");
+    assert.ok(!beforeDetails.includes("Test workflow seed"), "自定义参数不再平铺在顶部");
+    const customBlock = detailsBlocks.find((block) => block.includes("自定义参数"));
+    assert.ok(customBlock, "自定义参数折叠块存在");
+    assert.ok(!/^<details[^>]*\sopen[\s>]/.test(`<details${customBlock}`), "自定义参数默认收起");
+    assert.ok(customBlock.includes("Test workflow seed"));
+    assert.match(customBlock, /value="91"/);
+});
+
 test("image unsupported and missing workflow diagnoses remain distinct and retain scenario details", () => {
     for (const blocked of [false, true]) {
         const html = image({}, { workflowParamsMissing: true, workflowParamsBlockedByScenario: blocked, debugScenario: "Scenario: three references" });

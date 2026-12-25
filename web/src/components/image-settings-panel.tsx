@@ -59,6 +59,8 @@ type ImageSettingsPanelProps = {
     runTarget?: "local" | "cloud" | "hybrid";
     onRunTargetChange?: (value: "local" | "cloud" | "hybrid") => void;
     hideStandardImageOptions?: boolean;
+    /** 引擎渠道模型（自定义参数与常用参数并存）：把自定义参数收进折叠块，排在常用/高级参数之后。 */
+    collapseCustomFields?: boolean;
     /** ComfyUI 模型但没解析出工作流字段：提示原因，同时保持标准项可见。 */
     workflowParamsMissing?: boolean;
     /** 缺参数是因为该输入场景被模型配置标记为「不支持」，而不是配置读不到。 */
@@ -85,6 +87,7 @@ export function ImageSettingsPanel({
     runTarget = "local",
     onRunTargetChange,
     hideStandardImageOptions = false,
+    collapseCustomFields = false,
     workflowParamsMissing = false,
     workflowParamsBlockedByScenario = false,
     debugScenario,
@@ -122,7 +125,7 @@ export function ImageSettingsPanel({
                 }}
             >
                 {showTitle ? <div className={`${compact ? "text-sm" : "text-lg"} font-semibold`}>{t("settingsPanels.image.title")}</div> : null}
-                {customFields && customFields.length > 0 && onCustomFieldChange ? (
+                {customFields && customFields.length > 0 && onCustomFieldChange && !collapseCustomFields ? (
                     <div className="space-y-2.5" role="group" aria-label={customFieldsTitle || t("settingsPanels.image.workflowFields")}>
                         <SettingTitle color={theme.node.muted} compact={compact}>{customFieldsTitle || t("settingsPanels.image.workflowFields")}</SettingTitle>
                         <WorkflowCustomFields fields={customFields} values={customFieldValues || {}} onChange={onCustomFieldChange} />
@@ -273,6 +276,13 @@ export function ImageSettingsPanel({
                         </span>
                     </div>
                 </SettingsDisclosure>
+                {customFields && customFields.length > 0 && onCustomFieldChange && collapseCustomFields ? (
+                    <SettingsDisclosure title={customFieldsTitle || t("settingsPanels.image.workflowFields")} summary={t("settingsPanels.image.workflowFieldsCount", { count: customFields.length })} theme={theme} compact={compact}>
+                        <div role="group" aria-label={customFieldsTitle || t("settingsPanels.image.workflowFields")}>
+                            <WorkflowCustomFields fields={customFields} values={customFieldValues || {}} onChange={onCustomFieldChange} />
+                        </div>
+                    </SettingsDisclosure>
+                ) : null}
             </div>
         </ImageSettingsTheme>
     );

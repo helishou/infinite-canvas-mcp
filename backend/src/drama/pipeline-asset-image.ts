@@ -198,12 +198,11 @@ function writeEpisodeAssetImage(db: BackendDatabase, input: PipelineAssetImageIn
         ...(text(input.taskId) ? { generationTaskId: text(input.taskId) } : {}),
     };
     if (kind === "character") {
-        const prior = Array.isArray(node.metadata?.characterImages) ? node.metadata.characterImages as Row[] : [];
-        const at = prior.findIndex(item => String(item?.storageKey || "") === storageKey);
-        metadata.characterImages = at < 0
-            ? [...prior, image]
-            : prior.map((item, index) => index === at ? { ...item, ...image } : item);
-        metadata.characterPrimaryIndex = at < 0 ? prior.length : at;
+        // 流水线写回独占 canonical 脸：同一角色的定妆/cast 重 roll 是替换主图，
+        // 不是往 characterImages 追加第二张——追加会让旧脸留在卡面、新脸顶主图，脸漂直接可见。
+        // 多造型策展走造型表/资产 UI，不走这条写回路径。
+        metadata.characterImages = [image];
+        metadata.characterPrimaryIndex = 0;
     } else if (kind === "scene") {
         metadata.sceneImage = { ...image };
     } else {
@@ -319,12 +318,10 @@ export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetIma
         ...(text(input.taskId) ? { generationTaskId: text(input.taskId) } : {}),
     };
     if (kind === "character") {
-        const prior = Array.isArray(node.metadata?.characterImages) ? node.metadata.characterImages as Row[] : [];
-        const at = prior.findIndex(item => String(item?.storageKey || "") === storageKey);
-        metadata.characterImages = at < 0
-            ? [...prior, image]
-            : prior.map((item, index) => index === at ? { ...item, ...image } : item);
-        metadata.characterPrimaryIndex = at < 0 ? prior.length : at;
+        // 采用即锁定：共享 canonical 节点只保留一张正脸（替换，不追加），
+        // 消费分集经 writeThrough 看到的永远是这一张，避免各集各滚一张脸。
+        metadata.characterImages = [image];
+        metadata.characterPrimaryIndex = 0;
     } else if (kind === "scene") {
         metadata.sceneImage = { ...image };
     } else {

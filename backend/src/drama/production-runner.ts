@@ -448,11 +448,20 @@ export class EpisodeProductionRunner {
         for (const run of this.service.pendingRuns()) void this.run(run.episodeId, run.version);
     }
 
-    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number } }> {
+    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number; empty?: boolean } }> {
         let production = this.service.get(episodeId);
         if (production.publishedVersion !== version && runSettings?.parallelScenes && groupIds?.length) {
             this.service.validateExecution(episodeId, version, groupIds);
             return this.syncClips(episodeId, production.publishedVersion, groupIds, runSettings, allowBlocked, allowEmptySegment);
+        }
+        // 空 published 镜头表（script 假成功 / 资产阶段结构投影）：版本一致、published 存在但 0 镜，
+        // 且调用方显式 allowEmptySegment/allowBlocked（syncCanvasDirect 在 script/assets 后的结构投影）时，
+        // 没有任何 clip/段可同步，安全 no-op 并回 empty 回执；不再把空稿当硬错误、不再让 assets 反复
+        // ASSETS_SYNC_FAILED 并重复 publish 空版本。版本不符、无 flag 的旧调用方、或根本没有 published 版本，
+        // 都继续走下面原硬错——allow 开关只放宽空结构投影，绝不绕过版本守卫。
+        if (production.publishedVersion === version && production.published && !production.published.shots?.length
+            && (allowEmptySegment || allowBlocked)) {
+            return { ...production, syncReceipt: { updated: 0, skipped: 0, bound: 0, reordered: 0, empty: true } };
         }
         if (production.publishedVersion !== version || !production.published?.shots.length) throw new Error("只能同步当前已发布镜头表");
         let published = production.published;

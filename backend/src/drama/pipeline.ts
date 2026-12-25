@@ -103,6 +103,7 @@ import { segmentVideoPreflight, type PromptInputs } from "./pipeline/prompt-inpu
 import type { SegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 import { projectQueueStatus, jobAttempts, jobDurationMs } from "./pipeline/status.js";
 import { activeEpisodeIds, activeVideoOwner, dispatchScope, hasSubmission, runOperation } from "./pipeline/dispatch-scope.js";
+import { emptyStoryboardNeedsRequeue, EMPTY_STORYBOARD_REQUEUE_CAP } from "./pipeline/empty-storyboard.js";
 import {
     type JobKind, type PoolName, STAGE_JOBS, DRAMA_LEVEL_JOBS, STAGE_LABEL, STAGE_REQUIRES,
     POOL_OF_KIND, costKindOf, MAX_ATTEMPTS_HARD,
@@ -1637,6 +1638,92 @@ export class DramaPipeline {
                     label: `第${Number(ep.episodeNumber || 0) || "?"}集 · ${STAGE_LABEL[stageName] || stageName}`,
                     payload: { episodeId: currentEpisodeId, episodeNumber: Number(ep.episodeNumber || 0) },
                 });
+            }
+        }
+        // 遗留"假成功空分镜"自动补排：仅全剧周期 plan 跑；手动按集 rescript 已自行 reset+wake，不重复。
+        if (!episodeId) {
+            try { await this.reconcileEmptyStoryboardScripts(dramaId, episodes, existingProductions, jobs); }
+            catch (error) { this.store.log(dramaId, `空分镜自动补排编排失败：${errText(error)}`, "warn"); }
+        }
+    }
+
+    private emptyStoryboardRequeues = new Map<string, number>();
+
+    /**
+     * 遗留"script 假成功 / 空结构投影"的产物真值自动恢复（不直写画布/制作稿、不嵌套 runScript、不维护派生缓存）。
+     * script 作业已 succeeded，但 draft+published 均 0 镜 0 段、有剧本/资产/原文源、且无在跑/排队 script 时，
+     * 用正规 resetJobsForEpisodeStages 把 script(+下游 assets) 重置排队并 wake；activeScript 去重 + 进程内
+     * cap 防死循环。纯判定见 emptyStoryboardNeedsRequeue；recoveryTaskId 随 payload 保留以幂等回捞已成功拆镜任务。
+     */
+    private async reconcileEmptyStoryboardScripts(
+        dramaId: string,
+        episodes: readonly any[],
+        productions: any,
+        jobs: JobRow[],
+    ): Promise<void> {
+        const cap = EMPTY_STORYBOARD_REQUEUE_CAP;
+        for (const ep of episodes) {
+            const episodeId = String(ep?.id || "");
+            if (!episodeId) continue;
+            try {
+                if (productions?.[episodeId]?.archived) continue;
+                const epJobs = jobs.filter(job => String(job.episode_id || "") === episodeId);
+                const scriptJobs = epJobs.filter(job => job.stage === "script");
+                const activeScript = scriptJobs.some(job => job.status === "queued" || job.status === "running");
+                const scriptSucceeded = scriptJobs.some(job => job.status === "succeeded");
+                // 只恢复"假成功"终态：已有在跑/排队 script（含 ep1 v1 那种等分镜的正常中间态、或已手动 rescript）一律不打断。
+                if (activeScript || !scriptSucceeded) continue;
+                // assets 正在执行时不 reset（会把 running 行退回 queued）；queued/failed 重置安全。
+                if (epJobs.some(job => job.stage === "assets" && job.status === "running")) continue;
+                // 列表摘要已有镜头则无需 GET 详情，直接跳过。
+                if (Number(productions?.[episodeId]?.shots || 0) > 0) continue;
+                const countKey = `${dramaId}:${episodeId}`;
+                const autoRequeues = this.emptyStoryboardRequeues.get(countKey) || 0;
+                if (autoRequeues >= cap) continue;
+
+                let detail: any;
+                try { detail = (await this.getProduction(episodeId)).production; }
+                catch { continue; }
+                const source = detail?.draft?.director?.source || detail?.draft?.source || detail?.source || {};
+                const draftShots = Array.isArray(source.shots) ? source.shots.length : 0;
+                const draftSegments = Array.isArray(source.segments) ? source.segments.length : 0;
+                const published = detail?.published;
+                const pubSource = published?.director?.source || published?.source || {};
+                const publishedShots = Array.isArray(published?.shots) ? published.shots.length
+                    : (Array.isArray(pubSource.shots) ? pubSource.shots.length : 0);
+                const publishedSegments = Array.isArray(published?.segments) ? published.segments.length
+                    : (Array.isArray(pubSource.segments) ? pubSource.segments.length : 0);
+                const hasSourceMaterial =
+                    (Array.isArray(source.script_scenes) && source.script_scenes.length > 0) ||
+                    (Array.isArray(source.asset_plan) && source.asset_plan.length > 0) ||
+                    (Array.isArray(source.character_registry) && source.character_registry.length > 0) ||
+                    Boolean(String(ep?.full_plot || ep?.synopsis || "").trim()) ||
+                    (Array.isArray(ep?.chapter_ids) && ep.chapter_ids.length > 0);
+                const assetsFailedEmptySync = epJobs.some(job => job.stage === "assets" && job.status === "failed"
+                    && /只能同步当前已发布镜头表|ASSETS_SYNC_FAILED/.test(String(job.error || "")));
+
+                if (!emptyStoryboardNeedsRequeue({
+                    scriptStatus: "succeeded",
+                    activeScript,
+                    draftShots,
+                    draftSegments,
+                    publishedShots,
+                    publishedSegments,
+                    hasSourceMaterial,
+                    autoRequeues,
+                    cap,
+                    archived: Boolean(productions?.[episodeId]?.archived),
+                    assetsFailedEmptySync,
+                })) continue;
+
+                const resetCount = this.store.resetJobsForEpisodeStages(dramaId, episodeId, ["script", "assets"]);
+                this.emptyStoryboardRequeues.set(countKey, autoRequeues + 1);
+                this.store.log(dramaId,
+                    `检测到 script 已成功但镜头表为空（假成功/空投影），自动重排分镜与资产阶段 ${resetCount} 个作业（第 ${autoRequeues + 1}/${cap} 次）`,
+                    "warn", episodeId);
+                this.wake(dramaId);
+            } catch (error) {
+                this.store.log(dramaId, `空分镜自动补排判定失败，跳过本集：${errText(error)}`, "warn", episodeId);
             }
         }
     }

@@ -182,6 +182,21 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                     ...(image.params.width !== undefined ? { width: Number(image.params.width) } : {}),
                     ...(image.params.height !== undefined ? { height: Number(image.params.height) } : {}),
                     references: structuredClone(image.references), params: { ...image.params, writeBackToTarget: true }, inputBasis: 'canvas' };
+                // 脸锁接线：已建档角色的重 roll 把节点 primary canonical 图（characterPrimaryIndex 缺省 0）挂成参考图，
+                // 让同一角色跨代/跨集复用同一张脸；首代（无既有图）不挂。同 storageKey 已在 references 里时不重复追加。
+                if (String(node.type || '') === 'character') {
+                    const metadata = (node.metadata || {}) as Record<string, any>;
+                    const images = rows(metadata.characterImages);
+                    const rawIndex = Number(metadata.characterPrimaryIndex);
+                    const primaryIndex = Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.min(Math.trunc(rawIndex), Math.max(images.length - 1, 0)) : 0;
+                    const canonical = images[primaryIndex];
+                    const faceKey = canonical && typeof canonical.storageKey === 'string' ? canonical.storageKey.trim() : '';
+                    const references = rows(command.references);
+                    if (faceKey && !references.some(ref => String(ref.storageKey || '').trim() === faceKey)) {
+                        const faceId = canonical.id === undefined || canonical.id === null ? '' : String(canonical.id);
+                        command.references = [...references, { storageKey: faceKey, sourceNodeId: nodeId, ...(faceId ? { id: faceId } : {}) }];
+                    }
+                }
             }
             const keys = segmentId ? (compiledKeys ?? []) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
             for (const key of keys) {
