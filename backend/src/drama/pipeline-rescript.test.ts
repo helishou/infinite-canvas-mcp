@@ -230,7 +230,11 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
 test("已有镜头时分集仍重拆：清旧镜 + 新 shots/segments 数量与内容都变，并指令透传", async () => {
     const f = await fixture();
     try {
+        f.state.production.draft.storyBeats = { hook: "原生开场：山门落锁", cliffhanger: "" };
+        Object.assign(f.state.production.draft.director.source, { hook: "已替换的旧开场", cliffhanger: "已清空的旧悬念" });
         const result = await (f.p as any).runScript(EP, DRAMA, { instruction: "按新原文改编", model: "plan-model-x" });
+        assert.match(f.state.generationPrompts.join("\n"), /原生开场：山门落锁/);
+        assert.doesNotMatch(f.state.generationPrompts.join("\n"), /已替换的旧开场|已清空的旧悬念/);
         // 1) 不再 skipped：返回的是新拆镜数量（3 镜 / 多段），不是旧镜数量。
         assert.equal(result.skipped, undefined);
         assert.equal(result.shots, 3);

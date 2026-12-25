@@ -52,6 +52,16 @@ async function publish(service: EpisodeProductionService, director: DirectorProd
     return await service.publish(id, { operationId: `publish-${current.revision}`, expectedRevision: current.revision + 1, stage: "director" });
 }
 
+test("完整分镜发布保留分集钩子，后续改稿不覆盖已发布快照", async t => {
+    const { service } = fixture(t);
+    const beats = { hook: "书页滴水", cliffhanger: "锁门自开" };
+    await service.edit("ep", { operationId: "before-storyboard", ops: [{ type: "set_episode_story_beats", ...beats }] });
+    const published = await publish(service, doc(2));
+    assert.deepEqual(published.published?.storyBeats, beats);
+    await service.edit("ep", { operationId: "after-publish", ops: [{ type: "set_episode_story_beats", hook: "", cliffhanger: "" }] });
+    assert.deepEqual(service.version("ep", published.publishedVersion).snapshot.storyBeats, beats);
+});
+
 test("readiness shares its parsed production across continuity and canvas execution", async t => {
     const { service, db } = fixture(t);
     const director = doc(2);
@@ -1019,7 +1029,8 @@ test("legacy readiness infers a stable presentation without persisting a work fo
     const empty = service.get("ep");
     const uninitialized = service.workflowReadiness("ep").presentation;
     assert.equal(uninitialized?.workspace, "overview");
-    assert.equal(uninitialized?.action, "blocked");
+    assert.equal(uninitialized?.action, "author");
+    assert.equal(uninitialized?.status, "ready");
     assert.equal(uninitialized?.workId, "legacy:ep");
     assert.deepEqual(service.get("ep"), empty);
 

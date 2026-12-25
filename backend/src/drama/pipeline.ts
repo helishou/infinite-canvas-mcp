@@ -75,7 +75,7 @@ import { applySegmentReferenceOverrides, reconcileFormalCharacterGroupSelections
 import { entityStorageMap } from "./reference-storage.js";
 import { characterRefsOf, propRefsOf } from "./shot-refs.js";
 import { checkPromptLength, type PromptLengthCheck } from "../canvas/model-video-capability.js";
-import { productionSceneEntries } from "@basketikun/canvas-agent/drama/production-contract";
+import { productionSceneEntries, readEpisodeStoryBeats } from "@basketikun/canvas-agent/drama/production-contract";
 import { dramaVideoResolutionToH3, dramaVideoPixels, type DramaVideoAspectRatio, type DramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { canonicalH3AspectRatio, h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { learnedRulesCompact } from "./learned-rules.js";
@@ -2468,7 +2468,7 @@ export class DramaPipeline {
         const episode = episodeRes?.episode as Record<string, any> | undefined;
         if (!episode) throw new Error("EPISODE_NOT_FOUND");
 
-        // 1) 单集分场剧本（后端路由已自动把生成出的 hook/cliffhanger 写回导演源稿）。
+        // 1) 单集分场剧本（后端路由已自动把生成出的 hook/cliffhanger 写入本集剧情节点）。
         //    梗概(自然语言) 与 分场脚本 分离：synopsis 存梗概(对齐影策)，fullPlot 存分场正文(供集间承接/原文对照兜底)。
         //    影策设置透传：planModel→model；textThinking.plan→reasoningEffort（真进 generateText params，
         //    对齐 storyboard/extract/prompt）；hook/cliffhanger→结构化字段 + instruction 创作方向（与手动改编同源）。
@@ -2679,6 +2679,7 @@ export class DramaPipeline {
             ? `\n\n【小说原文·台词必须逐字从这里提取到 beat 的 dialogue/speaker，不得改写或遗漏引号内的对白】\n${episodeSource}`
             : "";
         const chapterBody = `${text}${sourceBlock}` + (ruleLines.length ? `\n\n【制作设置·分镜要求】${ruleLines.join("")}` : "");
+        const episodeBeats = readEpisodeStoryBeats(production?.draft);
         const demandPrompt = buildChapterDemandPrompt({
             timedShotCount: timedRows?.length,
             chapterTitle: String(episode.title || ""),
@@ -2695,8 +2696,8 @@ export class DramaPipeline {
                 ? { stylePrompt: String(source.style_prompt || source.stylePrompt).trim() } : {}),
             ...(String(source.visual_rules || source.visualRules || "").trim()
                 ? { visualRules: String(source.visual_rules || source.visualRules).trim() } : {}),
-            ...(String(source.hook || "").trim() ? { hook: String(source.hook).trim() } : {}),
-            ...(String(source.cliffhanger || "").trim() ? { cliffhanger: String(source.cliffhanger).trim() } : {}),
+            ...(episodeBeats.hook ? { hook: episodeBeats.hook } : {}),
+            ...(episodeBeats.cliffhanger ? { cliffhanger: episodeBeats.cliffhanger } : {}),
             ...(scenes.length
                 ? { sceneHints: scenes.map(scene => scene.title).filter(Boolean).join(" / ") } : {}),
         });

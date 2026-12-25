@@ -84,14 +84,13 @@ export function initializeFromDemand(
     projectDirector(draft);
 }
 
-export function setStoryBeats(draft: EpisodeProductionData, op: Op<"set_director_story_beats">) {
-    if (!draft.director) throw new Error("缺少 Acheng 制作稿");
-    const source = draft.director.source as Record<string, unknown>;
-    source.hook = op.hook;
-    source.cliffhanger = op.cliffhanger;
-    refreshSource(draft.director);
-    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.status === "ready" ? { ...artifact, status: "stale" as const } : artifact);
-    projectDirector(draft);
+export type StoryBeatsOperation = Op<"set_episode_story_beats" | "set_director_story_beats">;
+export function isStoryBeatsOperation(op: { type: string }): op is StoryBeatsOperation {
+    return op.type === "set_episode_story_beats" || op.type === "set_director_story_beats";
+}
+
+export function setStoryBeats(draft: EpisodeProductionData, { hook, cliffhanger }: StoryBeatsOperation) {
+    draft.storyBeats = { hook, cliffhanger };
 }
 
 export function setBrief(

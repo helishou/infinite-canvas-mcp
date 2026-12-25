@@ -1,10 +1,11 @@
 import { z } from "zod";
+import { readEpisodeStoryBeats } from "./episode-story-beats.js";
 import { productionNumbering } from "./production-numbering.js";
 import { productionSourceFieldsSchema, projectProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
 // v2 源稿的 Shot/Segment 只存在于 source.shots / source.segments（见下方运行时守卫），
 // 因此不再把 production_shots / clip_groups 暴露成可读段：声明可选的段必须在 v2 上真能读到。
-export const productionSourceSectionSchema = z.enum(["context", "script", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
+export const productionSourceSectionSchema = z.enum(["context", "script", "story_beats", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
 export const productionReadSchema = z.object({
     view: z.enum(["summary", "numbering", "source", "artifacts", "artifact_index", "full", "subject_workbench", "shot_workbench", "clip_workbench"]).default("summary"),
     snapshot: z.enum(["draft", "published"]).default("draft"),
@@ -118,10 +119,17 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
         if (sections && input.cursor) throw new Error("SOURCE_SECTIONS_CURSOR: 多段读取不支持续页；需要分页请退回单段 sourceSection + pageSize");
         if (input.targetIds && !input.sourceSection && !sections) throw new Error("定向源稿读取必须指定 sourceSection 或 sourceSections");
         const source = d?.source || null;
+        const sourceContext = () => {
+            const context = Object.fromEntries(Object.entries(source || {}).filter(([key]) =>
+                !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key)));
+            if (!selected?.storyBeats) return context;
+            for (const key of ["opening_hook", "lead_hook", "ending_hook", "suspense"]) delete context[key];
+            return { ...context, ...readEpisodeStoryBeats(selected) };
+        };
         // 枚举已不再暴露 production_shots / clip_groups；这里保留对旧调用方（绕过 zod 直传字符串）的守卫。
         const legacyShotSection = String(input.sourceSection ?? "");
         if (subjectPromptV2(source) && (legacyShotSection === "production_shots" || legacyShotSection === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
-        const rootSections: Record<string, unknown> = { script: subjectPromptV2(source) ? source.script_scenes : selected?.scenes,
+        const rootSections: Record<string, unknown> = { story_beats: readEpisodeStoryBeats(selected), script: subjectPromptV2(source) ? source.script_scenes : selected?.scenes,
             production_shots: selected?.shots, clip_groups: selected?.clipGroups, keyframes: selected?.keyframes, keyframe_reviews: selected?.keyframeReviews, settings: selected?.settings };
         // 多段合并读取：同一秒内 15–20 个并发读往往只是同一份源稿的不同 section，
         // 一次返回多段可把 4 次往返压成 1 次。单段路径保持完全兼容。
@@ -129,7 +137,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
             const pick = (name: string) => {
                 if (subjectPromptV2(source) && (name === "production_shots" || name === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
                 return name === "context"
-                    ? Object.fromEntries(Object.entries(source || {}).filter(([key]) => !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key)))
+                    ? sourceContext()
                     : Object.hasOwn(rootSections, name) ? rootSections[name] : name.startsWith("ledger.") ? source?.ledger?.[name.split(".")[1]] : source?.[name];
             };
             const filteredFor = (value: unknown) => Array.isArray(value) && input.targetIds
@@ -153,7 +161,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
                 bytes: new TextEncoder().encode(JSON.stringify(sources)).length,
                 ...(input.targetIds ? { targetIds: input.targetIds } : {}) };
         }
-        const section = input.sourceSection === "context" ? Object.fromEntries(Object.entries(source || {}).filter(([key]) => !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key))) : input.sourceSection && Object.hasOwn(rootSections, input.sourceSection) ? rootSections[input.sourceSection] : input.sourceSection?.startsWith("ledger.") ? source?.ledger?.[input.sourceSection.split(".")[1]] : input.sourceSection ? source?.[input.sourceSection] : source;
+        const section = input.sourceSection === "context" ? sourceContext() : input.sourceSection && Object.hasOwn(rootSections, input.sourceSection) ? rootSections[input.sourceSection] : input.sourceSection?.startsWith("ledger.") ? source?.ledger?.[input.sourceSection.split(".")[1]] : input.sourceSection ? source?.[input.sourceSection] : source;
         const filtered = Array.isArray(section) && input.targetIds ? section.filter((item: any) => input.targetIds!.includes(String(item.id || item.asset_id || item.shot_id || item.segment_id || item.fact_id))) : section;
         const page = Array.isArray(filtered) && input.pageSize ? paginate(filtered) : undefined;
         const visibleShots = input.sourceSection === "shots" && subjectPromptV2(source)

@@ -1,7 +1,7 @@
 import type { Router } from "express";
 import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
-import { dramaBibleSchema, dramaOutlineDetailSchema, dramaProductionPlanSchema, dramaTopicSchema, episodeHasScript, modelEpisodeGroupSchema, type ModelEpisodeGroup } from "@basketikun/canvas-agent/drama/production-contract";
+import { dramaBibleSchema, dramaOutlineDetailSchema, dramaProductionPlanSchema, dramaTopicSchema, episodeHasScript, readEpisodeStoryBeats, modelEpisodeGroupSchema, type ModelEpisodeGroup } from "@basketikun/canvas-agent/drama/production-contract";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { deriveEpisodeProductionStage, dramaNextAction, dramaStageStates, renderDramaStageContext, type DramaStageEpisode } from "@basketikun/canvas-agent/drama/stage-contract";
 import { freshestStageActivity } from "../drama/stage-activity.js";
@@ -451,7 +451,7 @@ export const scriptBodySchema = z.object({
 }).strict();
 
 /**
- * 单集剧本大纲（分场）：一场一行。只回候选文本，写入走既有的分集更新接口。
+ * 单集剧本大纲（分场）：一场一行。分场正文回候选，钩子和悬念随分集保存。
  * 集间承接：取上一集剧本大纲的最后一场塞进提示词，避免每集各写各的。
  */
 export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, stores: Pick<Stores, "settings">, base = "/drama/episodes/:episodeId") {
@@ -461,17 +461,55 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         const episode = db.getDramaEpisode(String(req.params.episodeId));
         if (!episode) return void res.status(404).json({ ok: false, error: "分集不存在" });
         // 幂等回执：写请求送达但连接中断时，调用方沿同一 operationId 取回原结果，不重复跑 LLM。
-        const operationId = parsed.data.operationId;
+        const operationId = parsed.data.operationId || randomUUID();
         const receiptScope = "script-proposal";
         const requestHash = createHash("sha256").update(JSON.stringify([episode.id, { ...parsed.data, operationId: undefined }])).digest("hex");
-        if (operationId) {
+        type Proposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
+        const service = new EpisodeProductionService(db);
+        const beatBaseline = (draft: ReturnType<typeof service.getForRead>["draft"]) =>
+            JSON.stringify([Boolean(draft.storyBeats), readEpisodeStoryBeats(draft)]);
+        const finishProposal = async (result: Proposal, replayed = false, baseline?: string) => {
+            try {
+                if (result.hook || result.cliffhanger) {
+                    // The successful proposal receipt and native beats commit together. Historical receipts
+                    // are final: replay must never overwrite a newer manual edit or issue another model call.
+                    await service.edit(episode.id, {
+                        operationId: createHash("sha256").update(JSON.stringify([receiptScope, episode.id, operationId])).digest("hex"),
+                        ops: [{ type: "set_episode_story_beats", hook: result.hook, cliffhanger: result.cliffhanger }],
+                    }, undefined, false, (_next, previous) => {
+                        if (replayed && baseline !== beatBaseline(previous.draft)) throw new Error("STORY_BEATS_CHANGED");
+                        db.putOperationReceipt(operationId, receiptScope, requestHash, result);
+                    });
+                } else {
+                    db.putOperationReceipt(operationId, receiptScope, requestHash, result);
+                }
+                res.json({ ok: true, operationId, episodeId: episode.id, ...result, ...(replayed ? { replayed: true } : {}) });
+            } catch (error) {
+                // A generated candidate is still readable. A retry of this operation finishes the write
+                // from its pending receipt rather than silently reporting success or paying twice.
+                if (error instanceof Error && error.message === "STORY_BEATS_CHANGED") {
+                    res.status(409).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
+                        error: "STORY_BEATS_CHANGED: 本集钩子或悬念已被重新编辑，保留现值；本次候选仍可查看。" });
+                    return;
+                }
+                res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
+                    error: `SCRIPT_BEATS_NOT_SAVED: 分场候选已保留，但钩子和悬念尚未保存；请重试同一操作。原因：${error instanceof Error ? error.message : String(error)}` });
+            }
+        };
+        const readPrior = () => {
             const existingHash = db.getOperationReceiptHash(operationId, receiptScope);
             if (existingHash !== null && existingHash !== requestHash) {
-                return void res.status(409).json({ ok: false, error: "SCRIPT_PROPOSAL_ID_REUSED: 同一 operationId 不能复用不同的改编请求" });
+                res.status(409).json({ ok: false, error: "SCRIPT_PROPOSAL_ID_REUSED: 同一 operationId 不能复用不同的改编请求" });
+                return true;
             }
             const prior = db.getOperationReceipt(operationId, receiptScope, requestHash);
-            if (prior) return void res.json({ ok: true, episodeId: episode.id, ...prior, replayed: true });
-        }
+            if (!prior) return false;
+            if (prior.pendingStoryBeats === true) return finishProposal(prior.proposal as Proposal, true, prior.baseline as string);
+            res.json({ ok: true, operationId, episodeId: episode.id, ...prior, replayed: true });
+            return true;
+        };
+        const prior = readPrior();
+        if (prior) { await prior; return; }
         const folder = db.listCanvasFolders(episode.dramaId)[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
@@ -519,22 +557,20 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                 instruction,
                 reasoningEffort: parsed.data.reasoningEffort,
             });
-            // 生成出的钩子/悬念顺手写进导演源稿；这是尽力而为的增强，失败不能挡住分场文本返回。
+            // If a concurrent completion won while the model was running, return its exact receipt.
+            const concurrent = readPrior();
+            if (concurrent) { await concurrent; return; }
             if (result.hook || result.cliffhanger) {
                 try {
-                    const service = new EpisodeProductionService(db);
-                    const current = service.get(episode.id);
-                    await service.edit(episode.id, {
-                        operationId: randomUUID(),
-                        expectedRevision: current.revision,
-                        ops: [{ type: "set_director_story_beats", hook: result.hook, cliffhanger: result.cliffhanger }],
+                    db.putOperationReceipt(operationId, receiptScope, requestHash, {
+                        pendingStoryBeats: true, proposal: result, baseline: beatBaseline(service.getForRead(episode.id).draft),
                     });
-                } catch (beatsError) {
-                    console.warn(`[script-proposal] 写入 hook/cliffhanger 失败（episode=${episode.id}）：`, beatsError instanceof Error ? beatsError.message : beatsError);
+                } catch (error) {
+                    return void res.status(503).json({ ok: false, operationId, episodeId: episode.id, ...result, storyBeatsSaved: false,
+                        error: `SCRIPT_PROPOSAL_NOT_RECORDED: 分场已生成但未能存入回执，重试可能重新调用模型。原因：${error instanceof Error ? error.message : String(error)}` });
                 }
             }
-            if (operationId) db.putOperationReceipt(operationId, receiptScope, requestHash, result as Record<string, unknown>);
-            res.json({ ok: true, episodeId: episode.id, ...result });
+            await finishProposal(result);
         } catch (error) {
             console.error(`[script-proposal] 生成失败 episode=${episode.id} detail=`, error instanceof Error ? error.stack || error.message : error);
             res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });

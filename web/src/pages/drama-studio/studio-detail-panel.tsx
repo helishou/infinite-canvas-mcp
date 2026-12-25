@@ -22,7 +22,7 @@ import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { clipReferencePolicyBaseline, observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
-import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { isSubjectPromptAssembly, readEpisodeStoryBeats, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
@@ -179,7 +179,7 @@ function finalAspectOf(ratio: unknown): { className: string; style?: CSSProperti
  * - 剧本：本集梗概卡 + 开场钩子/结尾悬念 + 分镜规则 + 失败提示/重新改编 + 右侧原文对照
  * - 分镜：剧情段→镜头表，点镜头联动右侧原文；段提示词 + @引用资产
  * - 成片：播放器 + 集信息 + 合成成品/下载/导出剪映
- * 所有数据来自本地制作稿真实字段（director.source），无第二份真值。
+ * 分集节拍来自分集草稿；分镜与 Clip 来自导演源稿。
  */
 
 type Source = Record<string, any>;
@@ -1153,14 +1153,12 @@ export function storyboardRuleSummary(settings: {
 function scriptData(ep: StudioEpisode, source: Source, dramaId?: string | null) {
     const scenes = rows(source.script_scenes);
     const synopsis = String(ep.synopsis || "").trim();
-    const hook = str(source.hook || source.opening_hook || source.lead_hook);
-    const cliffhanger = str(source.cliffhanger || source.ending_hook || source.suspense);
     // 分镜规则单一权威源：制作设置（localStorage）。制作稿 source 无此字段（全仓无写入点），
     // 故不再读 source.settings/storyboard_rules——读不到时只显示实际统计，不编造档位。
     const rule = storyboardRuleSummary(loadStudioSettings(dramaId ?? null));
     const shotCount = rows(source.shots).length;
     const totalSec = rows(source.shots).reduce((s, sh) => s + framesToSec(sh.duration_frames || sh.durationMs, source), 0);
-    return { scenes, synopsis, hook, cliffhanger, rule, shotCount, totalSec: Math.round(totalSec) };
+    return { scenes, synopsis, rule, shotCount, totalSec: Math.round(totalSec) };
 }
 
 /**
@@ -1576,6 +1574,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         ? { ...source, shots: [], segments: [], script_scenes: source.script_scenes || [] } as Source
         : source), [source, rescripting]);
     const d = useMemo(() => scriptData(ep, displayedSource, dramaId), [ep, displayedSource, dramaId]);
+    const { hook, cliffhanger } = readEpisodeStoryBeats(production?.draft);
     const sp = useMemo(() => screenplayData(displayedSource), [displayedSource]);
     // 素材类型：episode 真有 sourceFormat 才读（novel/script/storyboard），本地当前无此字段则回落小说原文。
     const sourceFormat = String((ep as unknown as Record<string, unknown>).sourceFormat || "");
@@ -1895,11 +1894,11 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                     <div className="mt-4 grid grid-cols-2 gap-2" data-studio-script-beats>
                         <div className="rounded-md border border-border bg-background/60 p-2.5">
                             <div className="mb-1 text-[11px] font-medium text-muted-foreground">开场钩子</div>
-                            <div className="text-xs leading-5">{d.hook || "—"}</div>
+                            <div className="text-xs leading-5">{hook || "—"}</div>
                         </div>
                         <div className="rounded-md border border-border bg-background/60 p-2.5">
                             <div className="mb-1 text-[11px] font-medium text-muted-foreground">结尾悬念</div>
-                            <div className="text-xs leading-5">{d.cliffhanger || "—"}</div>
+                            <div className="text-xs leading-5">{cliffhanger || "—"}</div>
                         </div>
                     </div>
 

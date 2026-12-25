@@ -1,3 +1,4 @@
+import { episodeStoryBeatsSchema } from "./episode-story-beats.js";
 import type { BatchPreflightSummary, DialogueAwareWarning } from "../canvas/generation-contract.js";
 import { z } from "zod";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
@@ -894,7 +895,9 @@ export function productionImageModel(settings: { imageModel?: unknown; imageMode
     return [settings.imageModels?.[targetId], category ? settings.imageModelsByKind?.[category] : "", settings.imageModel].find((model): model is string => typeof model === "string" && Boolean(model)) || "";
 }
 
+export { readEpisodeStoryBeats, type EpisodeStoryBeats } from "./episode-story-beats.js";
 export const episodeProductionDataSchema = z.object({
+    storyBeats: episodeStoryBeatsSchema.optional(),
     director: directorProductionSchema.optional(),
     // Formal Acheng v2 stores Story/Shot/Segment only in director.source. These
     // arrays remain available for legacy no-Director productions and are omitted
@@ -962,7 +965,9 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      */
     z.object({ type: z.literal("patch_shot_inputs"), patch: z.record(z.record(z.unknown())).refine(value => Object.keys(value).length > 0 && Object.values(value).every(entry => Object.keys(entry).length > 0), "patch_shot_inputs 的 patch 不能为空，且每个镜头的字段对象不能为空") }).strict(),
     z.object({ type: z.literal("set_director_brief"), brief: z.string() }).strict(),
-    z.object({ type: z.literal("set_director_story_beats"), hook: z.string().max(500), cliffhanger: z.string().max(500) }).strict(),
+    episodeStoryBeatsSchema.extend({ type: z.literal("set_episode_story_beats") }).strict(),
+    // Historical wire name, same operation and owner.
+    episodeStoryBeatsSchema.extend({ type: z.literal("set_director_story_beats") }).strict(),
     z.object({ type: z.literal("initialize_director_from_demand") }).strict(),
     z.object({ type: z.literal("patch_director_source"), entity: z.enum(directorPatchSourceEntities), id: id.optional(), patch: directorPatchObjectSchema }).strict(),
     z.object({ type: z.literal("set_director_scene_environment"), sceneId: id, environmentId: id }).strict(),

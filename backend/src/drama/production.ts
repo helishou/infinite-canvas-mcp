@@ -114,6 +114,7 @@ import { productionClipModes, productionModeFromH3TaskMode, projectClipMode, syn
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
 import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-storage.js";
 import type { NativeProductionTarget } from "./native-generation.js";
+import { isStoryBeatsOperation, setStoryBeats } from "./production-edit/source.js";
 import { applyDraftOperation, defersProjection } from "./production-edit/dispatch.js";
 import { changedSubjectPictureClaims } from "./production-edit/picture-claims.js";
 import { identityPictureBatchScopeDiagnostic, identityPictureSuggestion, syncIdentitySuggestionsToCanvas } from "./production-edit/identity-picture-suggestions.js";
@@ -261,11 +262,20 @@ const productionMediaDependencyBlockers = (target: DirectorReadinessTarget | und
     || message.includes("缺少参考与关键帧映射")
     || message.startsWith("Shot ") && message.includes(": "));
 
-function directorStageReadiness(director?: DirectorProduction): DirectorStageReadiness {
-    if (!director) return {
-        draftInitialized: false, scriptBlocks: 0, explicitShotCues: 0, structuredShots: 0, assetCards: 0, segments: 0,
-        compileGate: "not_started", compileBlockers: [], authoringGaps: [], nextAction: "先从分集当前需求建立正式剧本首稿。",
-    };
+function directorStageReadiness(data: EpisodeProductionData | null): DirectorStageReadiness {
+    const director = data?.director;
+    if (!director) {
+        // A native episode can already have story beats or editable storyboard rows.
+        // These are authored content, not proof of a registered generation target.
+        const blocks = (data?.scenes ?? []).flatMap(scene => scene.blocks);
+        const structuredShots = data?.shots.length ?? 0, segments = data?.clipGroups.length ?? 0;
+        return {
+            draftInitialized: Boolean(data?.storyBeats || data?.scenes.length || structuredShots || segments),
+            scriptBlocks: blocks.length, explicitShotCues: blocks.reduce((count, block) => count + explicitShotCueCount(block.text), 0),
+            structuredShots, assetCards: 0, segments, compileGate: "not_started", compileBlockers: [], authoringGaps: [],
+            nextAction: "可继续编写剧本；需要生成时，先登记要制作的资产或视频段。",
+        };
+    }
     const source = director.source as Record<string, unknown>;
     const rows = Array.isArray(source.script_scenes) ? source.script_scenes.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Record<string, any>[] : [];
     const scriptBlocks = rows.reduce((count, row) => count + (Array.isArray(row.blocks) ? row.blocks.length : 1), 0);
@@ -2315,7 +2325,7 @@ export class EpisodeProductionService {
         if (source === "published") return baseline;
         const data = current.draft;
         if (!data.director) return baseline;
-        const stage = directorStageReadiness(data.director);
+        const stage = directorStageReadiness(data);
         const keyframeIds = new Set(Object.values(data.director.shotInputs).map(input => input.keyframeAssetId).filter(Boolean));
         // Quick-storyboard keyframes are archived clip inputs without an image-node owner;
         // once the formal gate validates the archived media they need no canvas generation target.
@@ -2402,19 +2412,24 @@ export class EpisodeProductionService {
             h3Models: { ...fallbackSettings.h3Models, ...current.draft.settings.h3Models },
         } };
         const director = data.director;
-        const stage = directorStageReadiness(director);
+        const stage = directorStageReadiness(source === "published" && !director ? current.published : data);
         if (!director) {
             const owner = { kind: this.ownerKind, id: episodeId };
             const canvasId = this.episodeInfo(episodeId).canvasId || (this.projectScope ? episodeId : undefined);
             const aliases = [...new Set([current.episodeId, canvasId].filter((id): id is string => Boolean(id) && id !== owner.id))];
             const workId = `legacy:${current.episodeId}`;
-            const reason = "尚未接入 Acheng 制作稿；可从当前需求开始，或先只读检查旧稿";
+            // Readiness describes the requested snapshot. Authoring is available even before
+            // media targets exist; do not label the draft blocked or invent runnable targets.
+            const published = source === "published";
+            const reason = published && !current.published ? "尚无已发布版本。" : "当前版本尚未登记可生成的资产或视频段。";
+            const action = published ? "blocked" : "author";
+            if (published) stage.nextAction = current.published ? "在草稿中登记需要生成的目标后再发布。" : "请查看草稿，或发布需要查看的版本。";
             const presentation: DirectorPresentation = {
-                key: fingerprint({ workId, workspace: "overview", action: "blocked", reason }), workId, owner,
-                ...(aliases.length ? { aliases } : {}), workspace: "overview", action: "blocked", status: "blocked", reason,
+                key: fingerprint({ workId, workspace: "overview", action, reason }), workId, owner,
+                ...(aliases.length ? { aliases } : {}), workspace: "overview", action, status: published ? "blocked" : "ready", reason,
                 ...(canvasId ? { canvasId } : {}),
             };
-            return { revision: current.revision, publishedVersion: current.publishedVersion, source, targets: [], modules: {}, unresolved: ["尚未接入 Acheng 制作稿"], nextAction: stage.nextAction, presentation, stage };
+            return { revision: current.revision, publishedVersion: current.publishedVersion, source, targets: [], modules: {}, unresolved: published ? [reason] : [], nextAction: stage.nextAction, presentation, stage };
         }
         const objectList = (value: unknown) => Array.isArray(value) ? value.map(record) : [];
         const idList = (value: unknown) => Array.isArray(value) ? value.map(item => typeof item === "string" ? item : String(record(item).asset_id || record(item).id || "")).filter(Boolean) : [];
@@ -4378,6 +4393,16 @@ export class EpisodeProductionService {
         const adoptedTasks: Array<{ taskId: string; result: Record<string, unknown> }> = [];
         const requestHash = overwriteCompiledPromptTargets?.size
             ? fingerprint({ input, overwriteCompiledPromptTargets: [...overwriteCompiledPromptTargets].sort() }) : fingerprint(input);
+        const only = input.ops.length === 1 && input.ops[0];
+        if (only && isStoryBeatsOperation(only) && !canvasPreparation && !input.adoptions && !input.orchestrationIntentHash && !overwriteCompiledPromptTargets?.size) {
+            // Episode planning doesn't change or validate the storyboard, its engine, media receipts or canvas.
+            return this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, current => {
+                if (current.draft.storyBeats?.hook === only.hook && current.draft.storyBeats?.cliffhanger === only.cliffhanger) return current;
+                const draft = { ...current.draft };
+                setStoryBeats(draft, only);
+                return { ...current, draft, updatedAt: new Date().toISOString() };
+            }, { skipCanvasProjection: true, beforeCommit, onStage });
+        }
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let pictureAdvisories: ProductionDiagnostic[] = [];
         let validatedDirectorFingerprint: string | null | undefined;
@@ -5753,6 +5778,7 @@ export class EpisodeProductionService {
         if (stage === "script") {
             if (!record.draft.scenes.length || record.draft.scenes.some((scene) => !scene.blocks.length)) throw new Error("剧本至少需要一个含内容的场次");
             candidate.scenes = structuredClone(record.draft.scenes);
+            candidate.storyBeats = structuredClone(record.draft.storyBeats);
             const validScenes = new Set(candidate.scenes.map((scene) => scene.id));
             const validShots = new Set(candidate.shots.filter((shot) => validScenes.has(shot.sceneId)).map((shot) => shot.id));
             candidate.shots = candidate.shots.filter((shot) => validShots.has(shot.id));

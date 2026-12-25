@@ -29,6 +29,38 @@ function fixture(t: test.TestContext) {
     return { db, dir, file, service };
 }
 
+test("readiness distinguishes writable story drafts from registered generation targets", async t => {
+    const { service } = fixture(t);
+    const fresh = service.workflowReadiness("episode");
+    assert.equal(fresh.stage?.draftInitialized, false);
+    assert.equal(fresh.presentation?.action, "author");
+    assert.deepEqual(fresh.targets, []);
+    await service.edit("episode", { operationId: "native-story", ops: [
+        { type: "set_director_story_beats", hook: "门被推开", cliffhanger: "灯突然熄灭" },
+    ] });
+    const draft = service.workflowReadiness("episode");
+    assert.equal(draft.stage?.draftInitialized, true);
+    assert.equal(draft.stage?.structuredShots, 0);
+    assert.equal(draft.presentation?.status, "ready");
+    assert.deepEqual(draft.targets, []);
+    assert.deepEqual(draft.unresolved, []);
+    const unpublished = service.workflowReadiness("episode", "published");
+    assert.equal(unpublished.stage?.draftInitialized, false, "unpublished native beats cannot stand in for a published snapshot");
+    assert.equal(unpublished.presentation?.status, "blocked");
+    assert.match(unpublished.unresolved[0] ?? "", /尚无已发布版本/);
+
+    const saved = await service.edit("episode", { operationId: "existing-storyboard", ops: [
+        { type: "upsert_scene", scene }, { type: "upsert_shot", shot: shot("s1") },
+    ] });
+    assert.equal(saved.draft.director, undefined);
+    const before = service.get("episode");
+    const legacy = service.workflowReadiness("episode");
+    assert.equal(legacy.stage?.scriptBlocks, 1);
+    assert.equal(legacy.stage?.structuredShots, 1);
+    assert.deepEqual(legacy.targets, []);
+    assert.deepEqual(service.get("episode"), before, "readiness never migrates or rewrites an existing storyboard");
+});
+
 test("省略 expectedRevision：不做基线比较、事务内以当前版本提交；更新基线仍拒绝", async (t) => {
     const { service } = fixture(t);
     await service.edit("episode", { operationId: "rev-free-seed", ops: [{ type: "set_director_brief", brief: "A quiet scene." }] });

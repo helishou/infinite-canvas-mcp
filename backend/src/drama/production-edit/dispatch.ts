@@ -24,6 +24,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
     switch (op.type) {
 
         case "initialize_director_from_demand": return source.initializeFromDemand(draft, ctx);
+        case "set_episode_story_beats":
         case "set_director_story_beats": return source.setStoryBeats(draft, op);
         case "set_director_brief": return source.setBrief(draft, op, ctx);
         case "set_director_production": return source.replaceProduction(draft, op, ctx);
