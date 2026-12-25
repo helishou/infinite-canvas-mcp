@@ -1695,18 +1695,32 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         setChapterLoading(true);
         try {
             const res = await getEpisodeChapters(ep.id);
-            const rows: EditableChapter[] = (Array.isArray(res?.chapters) ? res.chapters : []).map((ch) => ({
+            const stored: EditableChapter[] = (Array.isArray(res?.chapters) ? res.chapters : []).map((ch) => ({
                 id: ch.id,
                 no: Number(ch.chapterIndex ?? 0),
                 title: String(ch.title || `第 ${ch.chapterIndex} 章`),
-                body: String(ch.body || ""),
+                body: String(ch.body || "")),
                 sourceFormat: String(ch.sourceFormat || "novel"),
                 revision: Number(ch.revision ?? 0),
                 dirty: false,
             }));
+            // 手工加集未绑章节且没写过原文时后端回空列表：合成同一条可写行
+            // （保存走 PATCH episode-source:<epId>，真值落 drama_episodes.sourceText）。
+            const wasEmpty = !stored.length;
+            const rows = wasEmpty ? [{
+                id: `episode-source:${ep.id}`,
+                no: Number(ep.no || 1),
+                title: `第 ${ep.no} 集原文`,
+                body: "",
+                sourceFormat: ["novel", "script", "storyboard"].includes(String(ep.sourceFormat)) ? String(ep.sourceFormat) : "novel",
+                revision: 0,
+                dirty: false,
+            } satisfies EditableChapter] : stored;
             setChapterRows(rows);
             setRescriptAfterSave(true);
-            setChapterEditTip(rows.length ? "" : "本集暂无章节原文；请先在设置页导入原文并完成分集，或改用右侧「全文」入口。");
+            setChapterEditTip(wasEmpty
+                ? "本集还没有原文：在下方直接粘贴正文，或点「从文件导入」/拖入 TXT / Markdown；保存后勾选「保存后重新改编本集」即按新正文改编。"
+                : "");
             setChapterEditOpen(true);
         } catch (error) {
             message.error(`读取章节原文失败：${error instanceof Error ? error.message : String(error)}`);
