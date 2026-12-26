@@ -5922,6 +5922,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const currentClip = previewFinal && activeShot ? slots[activeShot.segmentIndex] : clipPreview;
     const dialogueIndex = previewFinal && activeShot ? activeShot.segmentIndex : activeClip;
     const dialogueTarget = str(segments[dialogueIndex]?.id);
+    const auditClips = useMemo(() => segments.flatMap((seg, index) => {
+        const targetId = str(seg.id);
+        const clip = clips.find(item => (item.targetId || item.id) === targetId);
+        if (!clip || clip.selectedStorageKey !== clip.storageKey || !clip.storageKey) return [];
+        return [{ targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId, label: `第 ${index + 1} 段` }];
+    }), [segments, clips]);
     // 已删除镜头的残留批注不能让按钮亮起来。
     const hasReviewNotes = useMemo(
         () => !previewFinalIsStale && previewTimeline.shots.some((shot) => Boolean((noteDraft[shot.key] || "").trim())),
@@ -6322,7 +6328,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             <Download className="size-3.5" /> 下载当前片段
                         </button>
                         {!previewFinalIsStale ? <StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}
-                            pausePreview={() => videoRef.current?.pause()} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} /> : null}
+                            pausePreview={() => videoRef.current?.pause()} clips={auditClips} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} /> : null}
                         {/* 影策 final-view.tsx:110-111：无剧情段时禁用导出，title 说明检查内容。 */}
                         <button type="button" disabled={!segments.length} title="检查可用剧情段、缺段与旧版本后，导出剪映草稿" onClick={onExportJianying} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Scissors className="size-3.5" /> 导出剪映草稿

@@ -12,7 +12,7 @@ process.env.INFINITE_CANVAS_MEDIA_DIR = path.join(testRoot, "media");
 after(() => rm(testRoot, { recursive: true, force: true }));
 const { BackendDatabase } = await import("../db.js");
 const { createStores } = await import("../stores/index.js");
-const { SubtitleTranscribeBackend, extractClipTranscriptionAudio, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
+const { SubtitleTranscribeBackend, buildWhisperBatchArgs, extractClipTranscriptionAudio, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
 
 /** Shape observed from a real `python -m whisper --word_timestamps True --output_format json` run. */
 const REAL_WHISPER_JSON = {
@@ -144,4 +144,14 @@ test("a missing Whisper runtime reports how to configure it, after real ffmpeg a
         db.close();
         await rm(directory, { recursive: true, force: true });
     }
+});
+
+test("one Whisper process receives every WAV in the batch instead of reloading the model per clip", () => {
+    const args = buildWhisperBatchArgs(
+        { pythonPath: "python.exe", model: "base", language: "Chinese", fp16: true },
+        "scripts/whisper_batch.py", ["a.wav", "b.wav", "c.wav"], "tmp",
+    );
+    assert.equal(args[0], "scripts/whisper_batch.py");
+    assert.deepEqual(args.slice(-3), ["a.wav", "b.wav", "c.wav"]);
+    assert.equal(args.filter(item => item === "--model").length, 1, "model is loaded once for all clips");
 });

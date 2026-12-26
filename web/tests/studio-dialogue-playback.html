@@ -12,9 +12,11 @@
     const i18n = createInstance();
     await i18n.init({ lng: "zh-CN", resources: { "zh-CN": { translation: zhCN } } });
     const root = createRoot(document.getElementById("root"));
+    const episodeMode = new URLSearchParams(location.search).has("episode");
+    const clips = [{ targetId: "clip-1", label: "第 1 段", storageKey: "video:selected" }, { targetId: "clip-2", label: "第 2 段", storageKey: "video:selected" }];
     root.render(React.createElement(React.StrictMode, null, React.createElement(I18nextProvider, { i18n },
         React.createElement(StudioDialogueAudit, { episodeId: "ep", sourceHash: "draft-A",
-            clip: { targetId: "second-clip", label: "第 2 段", storageKey: "video:selected" } }))));
+            ...(episodeMode ? { clips } : { clip: { targetId: "second-clip", label: "第 2 段", storageKey: "video:selected" } }) }))));
 </script>
 </body>
 </html>

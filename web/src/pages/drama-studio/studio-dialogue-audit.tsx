@@ -63,9 +63,14 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
     else signal.addEventListener("abort", abort, { once: true });
 });
 
-export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision }: {
+export type StudioAuditClip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
+
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips }: {
     episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
+    clips?: StudioAuditClip[];
 }) {
+    if (clips?.length) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips}
+        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} />;
     const { t } = useTranslation();
     const activeRun = useRef<AbortController | null>(null);
     const video = useRef<HTMLVideoElement>(null);
@@ -290,6 +295,270 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash,
                             </section>
                         )}
                     </div>)}
+            </Modal>
+        </>
+    );
+}
+
+type EpisodeSegmentAudit = {
+    targetId: string; storageKey: string; generationLogId?: string;
+    plan: PlanLine[]; report?: AuditReport;
+};
+type EpisodeAuditResponse = {
+    ok: true;
+    state: "pending" | "ready" | "unavailable";
+    message: string;
+    taskId?: string;
+    progress?: number;
+    total?: number;
+    completed?: number;
+    sourceHash?: string;
+    revision?: number;
+    segments: EpisodeSegmentAudit[];
+};
+
+/** One batch transcription for the whole episode; results are grouped by take with jump-to-listen cues. */
+export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision }: {
+    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number;
+}) {
+    const { t } = useTranslation();
+    const runRef = useRef<AbortController | null>(null);
+    const video = useRef<HTMLVideoElement>(null);
+    const playback = useRef<{ range: TimeWindow; frame?: number } | null>(null);
+    const pendingListen = useRef<TimeWindow | null>(null);
+    const [opened, setOpened] = useState(false);
+    const [state, setState] = useState<EpisodeAuditResponse["state"]>();
+    const [message, setMessage] = useState("");
+    const [progress, setProgress] = useState(0);
+    const [completed, setCompleted] = useState(0);
+    const [total, setTotal] = useState(clips.length);
+    const [segments, setSegments] = useState<EpisodeSegmentAudit[]>([]);
+    const [error, setError] = useState("");
+    const [onlyIssues, setOnlyIssues] = useState(false);
+    const [activeKey, setActiveKey] = useState("");
+    const [playbackError, setPlaybackError] = useState("");
+
+    useEffect(() => () => {
+        runRef.current?.abort();
+        clearPlayback();
+    }, []);
+
+    function clearPlayback() {
+        if (playback.current?.frame !== undefined) cancelAnimationFrame(playback.current.frame);
+        playback.current = null;
+    }
+
+    function enforcePlaybackEnd(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || media.seeking || media.currentTime < current.range.end) return;
+        clearPlayback();
+        media.pause();
+        if (!media.ended && media.currentTime > current.range.end) media.currentTime = current.range.end;
+    }
+
+    function watchPlayback(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || current.frame !== undefined) return;
+        current.frame = requestAnimationFrame(() => {
+            current.frame = undefined;
+            if (playback.current !== current) return;
+            enforcePlaybackEnd(media);
+            if (!media.paused) watchPlayback(media);
+        });
+    }
+
+    function seekAndPlay(window: TimeWindow) {
+        const media = video.current;
+        const range = media && dialoguePlaybackRange(window, media.duration);
+        clearPlayback();
+        if (!media || !range) {
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+            return;
+        }
+        playback.current = { range };
+        setPlaybackError("");
+        media.currentTime = range.start;
+        void media.play().then(() => {
+            if (playback.current?.range === range) watchPlayback(media);
+        }, () => {
+            clearPlayback();
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+        });
+    }
+
+    function listen(window: TimeWindow, storageKey: string) {
+        if (activeKey !== storageKey) {
+            pendingListen.current = window;
+            clearPlayback();
+            setActiveKey(storageKey);
+            return;
+        }
+        seekAndPlay(window);
+    }
+
+    function close() {
+        runRef.current?.abort();
+        video.current?.pause();
+        setOpened(false);
+        clearPlayback();
+        pendingListen.current = null;
+        setActiveKey("");
+        setPlaybackError("");
+        setError("");
+        setMessage("");
+        setSegments([]);
+        setState(undefined);
+        setOnlyIssues(false);
+    }
+
+    async function start() {
+        if (!clips.length || (runRef.current && !runRef.current.signal.aborted)) return;
+        pausePreview?.();
+        setOpened(true);
+        setError("");
+        setOnlyIssues(false);
+        setMessage("正在一次核对整集成片的对白…");
+        setState("pending");
+        const run = new AbortController();
+        runRef.current = run;
+        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/dialogue-audit`;
+        try {
+            const accept = (result: EpisodeAuditResponse) => {
+                if (run.signal.aborted) return false;
+                if (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision) {
+                    setSegments([]);
+                    setError(t("dialogueAudit.receiptMismatch"));
+                    setState(undefined);
+                    return false;
+                }
+                setState(result.state);
+                setMessage(result.message || "");
+                setTotal(result.total ?? clips.length);
+                setCompleted(result.completed ?? 0);
+                setProgress(result.progress ?? 0);
+                setSegments(result.segments || []);
+                return true;
+            };
+            const entries = clips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
+            let result = await request<EpisodeAuditResponse>("POST", path, { entries }, { signal: run.signal });
+            if (!accept(result)) return;
+            const deadline = Date.now() + 10 * 60_000;
+            let interval = 1200;
+            while (result.state === "pending" && !run.signal.aborted) {
+                if (Date.now() > deadline) throw new Error("整集识别还未结束。关闭后可再次打开继续读取同一任务。");
+                await delay(interval, run.signal);
+                const query = new URLSearchParams(result.taskId ? { taskId: result.taskId } : {});
+                result = await request<EpisodeAuditResponse>("GET", `${path}?${query}`, undefined, { signal: run.signal });
+                if (!accept(result)) return;
+                interval = Math.min(3000, Math.round(interval * 1.3));
+            }
+        } catch (err) {
+            if (!run.signal.aborted) {
+                setState(undefined);
+                setError(err instanceof Error ? err.message : "暂时无法核对这版整集");
+            }
+        } finally {
+            if (runRef.current === run) runRef.current = null;
+        }
+    }
+
+    const labelOf = (targetId: string) => clips.find(item => item.targetId === targetId)?.label || "剧情段";
+    const ready = segments.filter(item => item.report);
+    const matchedCount = ready.filter(item => item.report?.status === "matched").length;
+    const issueCount = ready.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue").length;
+    const shown = onlyIssues ? segments.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue") : segments;
+
+    return (
+        <>
+            <button type="button" onClick={() => void start()} disabled={!clips.length}
+                className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
+                data-studio-dialogue-audit title={t("dialogueAudit.title") + "：整集一次转录，汇总疑点并复听"}>
+                <AudioLines className="size-3.5 shrink-0" aria-hidden /> {t("dialogueAudit.title")}
+            </button>
+            <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · 整集`} footer={null} width={760} destroyOnHidden>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
+                {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
+                {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}
+                {state === "pending" ? (
+                    <div className="mb-3 space-y-1" data-studio-dialogue-audit-progress>
+                        <div className="text-xs text-muted-foreground">已完成 {completed}/{total} 段 · {Math.round(progress * 100)}%</div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-all" style={{ width: `${Math.max(2, Math.round(progress * 100))}%` }} /></div>
+                    </div>
+                ) : null}
+                {ready.length ? (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs" data-studio-dialogue-audit-summary>
+                        <span>共 {total} 段 · 相符 {matchedCount} · 疑点 {issueCount}</span>
+                        <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-border px-2 py-0.5">
+                            <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} /> 仅看疑点
+                        </label>
+                    </div>
+                ) : null}
+                {activeKey ? (
+                    <div className="mb-3">
+                        <video key={activeKey} ref={video} src={backendMediaUrl(activeKey)} controls playsInline preload="metadata"
+                            className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
+                            onLoadedMetadata={() => {
+                                const pending = pendingListen.current;
+                                pendingListen.current = null;
+                                if (pending) seekAndPlay(pending);
+                            }}
+                            onPlay={event => watchPlayback(event.currentTarget)}
+                            onTimeUpdate={event => enforcePlaybackEnd(event.currentTarget)}
+                            onSeeked={event => {
+                                const range = playback.current?.range;
+                                const time = event.currentTarget.currentTime;
+                                if (range && (time + 0.1 < range.start || time > range.end)) clearPlayback();
+                            }}
+                            onEnded={clearPlayback} onError={() => { clearPlayback(); setPlaybackError(t("dialogueAudit.playbackUnavailable")); }} />
+                        {playbackError ? <p role="alert" className="mt-1 text-sm text-destructive">{playbackError}</p> : null}
+                    </div>
+                ) : null}
+                {shown.length ? (
+                    <ol className="max-h-[52vh] space-y-2 overflow-y-auto" data-studio-dialogue-audit-list>
+                        {shown.map((segment, index) => {
+                            const report = segment.report;
+                            return (
+                                <li key={segment.targetId + ":" + segment.storageKey} className="rounded-md border border-border px-2.5 py-2">
+                                    <div className="mb-1 flex items-center justify-between gap-2">
+                                        <span className="text-xs font-semibold">{labelOf(segment.targetId)}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
+                                        {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
+                                    </div>
+                                    {report?.unmatchedSpeech?.map((cue, cueIndex) => (
+                                        <div key={cueIndex} className="mb-1 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                                            <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}：{cue.text}</p>
+                                            <Button size="small" onClick={() => listen(cue, segment.storageKey)}>{t("dialogueAudit.listenGap")}</Button>
+                                        </div>
+                                    ))}
+                                    <ul className="space-y-1">
+                                        {(report?.lines ?? segment.plan.map(line => ({ ...line, status: undefined, heardStart: null, heardEnd: null,
+                                            heardText: "", reviewCues: undefined, message: "" }))).map((line, lineIndex) => {
+                                            const window = dialogueLineWindow(line);
+                                            return (
+                                                <li key={line.id || lineIndex} className="flex items-start justify-between gap-2 rounded bg-muted/30 px-2 py-1">
+                                                    <div className="min-w-0 space-y-0.5">
+                                                        <p className="break-words text-xs">{line.text}</p>
+                                                        <p className="text-[11px] text-muted-foreground">
+                                                            {line.status ? <>{lineLabels[line.status]} · </> : null}
+                                                            {line.expectedStart != null || line.expectedEnd != null
+                                                                ? [t("dialogueAudit.plannedWindow"), fmtTime(line.expectedStart) + "–" + fmtTime(line.expectedEnd)].join(" ")
+                                                                : line.shotStart != null && line.shotEnd != null
+                                                                    ? [t("dialogueAudit.shotWindow"), fmtTime(line.shotStart) + "–" + fmtTime(line.shotEnd)].join(" ") : t("dialogueAudit.noTimeAnchor")}
+                                                            {line.heardStart != null ? <> · {t("dialogueAudit.transcriptWindow")} {fmtTime(line.heardStart)}–{fmtTime(line.heardEnd)}</> : null}
+                                                            {line.heardText && line.status !== "matched" ? <> · 识别：{line.heardText}</> : null}
+                                                        </p>
+                                                        {line.status !== "matched" && line.message ? <p className="text-[11px] text-muted-foreground">{line.message}</p> : null}
+                                                    </div>
+                                                    <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
+                                                        disabled={!window} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                </li>
+                            );
+                        })}
+                    </ol>
+                ) : null}
             </Modal>
         </>
     );

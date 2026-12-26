@@ -170,6 +170,61 @@ export function extractClipTranscriptionAudio(videoPath: string, wavPath: string
         "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavPath], onSpawn);
 }
 
+export function resolveWhisperBatchScript(): string {
+    const candidates = [
+        path.resolve(process.cwd(), "scripts/whisper_batch.py"),
+        typeof __dirname === "string" ? path.resolve(__dirname, "../../scripts/whisper_batch.py") : "",
+        typeof __dirname === "string" ? path.resolve(__dirname, "../scripts/whisper_batch.py") : "",
+    ].filter(Boolean);
+    return candidates.find(candidate => {
+        try { return fs.statSync(candidate).isFile(); } catch { return false; }
+    }) || candidates[0];
+}
+
+export function buildWhisperBatchArgs(runtime: WhisperRuntime, scriptPath: string, wavPaths: readonly string[], outDir: string): string[] {
+    return [scriptPath,
+        "--model", runtime.model,
+        "--language", runtime.language,
+        "--fp16", runtime.fp16 ? "True" : "False",
+        "--out-dir", outDir,
+        ...wavPaths];
+}
+
+/** One Python process loads Whisper once for the whole batch and reports per-clip progress lines. */
+function runWhisperBatch(runtime: WhisperRuntime, args: readonly string[], onSpawn?: (child: ChildProcess) => void,
+    onProgress?: (index: number, words: number) => void, timeoutMs?: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(runtime.pythonPath, [...args], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+        onSpawn?.(child);
+        let stderr = "", pending = "";
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const clearTimer = () => { if (timer) clearTimeout(timer); };
+        if (timeoutMs && timeoutMs > 0) {
+            timer = setTimeout(() => {
+                child.kill();
+                reject(new Error(`whisper_batch.py 执行超过 ${Math.round(timeoutMs / 1000)} 秒，已终止`));
+            }, timeoutMs);
+        }
+        child.stdout?.on("data", chunk => {
+            pending += String(chunk);
+            const lines = pending.split(/\r?\n/);
+            pending = lines.pop() || "";
+            for (const line of lines) {
+                try {
+                    const parsed = JSON.parse(line);
+                    if (Number.isInteger(parsed?.index)) onProgress?.(parsed.index, Number(parsed.words) || 0);
+                } catch { /* ignore non-progress lines */ }
+            }
+        });
+        child.stderr?.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-64_000); });
+        child.once("error", error => { clearTimer(); reject(error); });
+        child.once("exit", code => {
+            clearTimer();
+            code === 0 ? resolve() : reject(new Error(`whisper_batch.py 退出码 ${code}: ${stderr.slice(-600) || "未知错误"}`));
+        });
+    });
+}
+
 /** Backend-owned transcription tasks: real video audio -> word timestamps, never a guessed timeline. */
 export class SubtitleTranscribeBackend {
     private readonly processes = new Map<string, ChildProcess>();
@@ -227,7 +282,8 @@ export class SubtitleTranscribeBackend {
         const directory = await mkdtemp(path.join(os.tmpdir(), "canvas-subtitle-transcribe-"));
         this.update(task.id, { status: "running", progress: 0.02 });
         try {
-            const transcripts: ClipTranscript[] = [];
+            const total = input.storageKeys.length;
+            const prepared: Array<{ storageKey: string; wavPath: string; durationSeconds: number; warnings: string[] }> = [];
             for (const [index, storageKey] of input.storageKeys.entries()) {
                 this.assertActive(task.id);
                 const meta = this.media?.meta(storageKey);
@@ -235,7 +291,6 @@ export class SubtitleTranscribeBackend {
                 if (!String(meta.mimeType || "").startsWith("video/")) throw new Error(`字幕校准输入不是视频：${storageKey}`);
                 const videoPath = path.join(directory, `clip-${index}.video`);
                 const wavPath = path.join(directory, `clip-${index}.wav`);
-                const jsonPath = path.join(directory, `clip-${index}.json`);
                 await writeFile(videoPath, await this.media!.read(storageKey));
                 this.assertActive(task.id);
                 const warnings: string[] = [];
@@ -253,17 +308,23 @@ export class SubtitleTranscribeBackend {
                     const wavStat = await stat(wavPath);
                     durationSeconds = Math.max(0, (wavStat.size - 44) / WAV_BYTES_PER_SECOND);
                 }
-                const args = ["-m", "whisper", wavPath,
-                    "--model", runtime.model,
-                    ...(runtime.modelDir ? ["--model_dir", runtime.modelDir] : []),
-                    "--language", runtime.language,
-                    "--word_timestamps", "True",
-                    "--output_format", "json",
-                    "--output_dir", directory,
-                    "--fp16", runtime.fp16 ? "True" : "False",
-                    "--verbose", "False"];
+                prepared.push({ storageKey, wavPath, durationSeconds, warnings });
+                this.update(task.id, { progress: 0.02 + 0.30 * ((index + 1) / total) });
+            }
+            if (prepared.length) {
+                const scriptPath = resolveWhisperBatchScript();
+                const args = buildWhisperBatchArgs(runtime, scriptPath, prepared.map(item => item.wavPath), directory);
                 try {
-                    await runProcess(runtime.pythonPath, args, child => this.processes.set(task.id, child));
+                    await runWhisperBatch(runtime, args,
+                        child => this.processes.set(task.id, child),
+                        (index, words) => {
+                            if (!["queued", "running"].includes(this.tasks.get(task.id)?.status || "")) return;
+                            this.update(task.id, { progress: 0.32 + 0.66 * ((index + 1) / prepared.length) });
+                            this.tasks.addEvent(task.id, "progress", {
+                                completed: index + 1, total: prepared.length, storageKey: prepared[index]?.storageKey, words,
+                            });
+                        },
+                        Math.max(180_000, Math.min(30 * 60_000, prepared.length * 120_000)));
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     if (/ENOENT|不是内部或外部命令|No module named whisper/i.test(message)) {
@@ -271,20 +332,22 @@ export class SubtitleTranscribeBackend {
                     }
                     throw error;
                 }
+            }
+            const transcripts: ClipTranscript[] = [];
+            for (const [index, item] of prepared.entries()) {
                 this.assertActive(task.id);
+                const jsonPath = path.join(directory, `clip-${index}.json`);
                 let parsed: ReturnType<typeof parseWhisperJson>;
                 try {
                     parsed = parseWhisperJson(JSON.parse(await readFile(jsonPath, "utf8")));
                 } catch (error) {
                     throw new Error(`Whisper 已运行但未产出可解析的词级时间戳 JSON：${error instanceof Error ? error.message : String(error)}`);
                 }
-                if (!parsed.words.length) warnings.push("未识别到任何词级时间戳，该段将不会改写字幕时间线");
-                if (parsed.noSpeechProbability > 0.5) warnings.push(`音频很可能不含清晰语音（no_speech_prob=${parsed.noSpeechProbability.toFixed(2)}），识别结果不可信`);
+                if (!parsed.words.length) item.warnings.push("未识别到任何词级时间戳，该段将不会改写字幕时间线");
+                if (parsed.noSpeechProbability > 0.5) item.warnings.push(`音频很可能不含清晰语音（no_speech_prob=${parsed.noSpeechProbability.toFixed(2)}），识别结果不可信`);
                 const lowProbability = parsed.words.filter(word => word.probability < 0.2).length;
-                if (parsed.words.length && lowProbability / parsed.words.length > 0.5) warnings.push(`${lowProbability}/${parsed.words.length} 个词置信度低于 0.2，建议换用更大的 Whisper 模型`);
-                transcripts.push({ storageKey, durationSeconds, ...parsed, warnings });
-                this.update(task.id, { progress: 0.02 + 0.94 * ((index + 1) / input.storageKeys.length) });
-                this.tasks.addEvent(task.id, "progress", { completed: index + 1, total: input.storageKeys.length, storageKey, words: parsed.words.length });
+                if (parsed.words.length && lowProbability / parsed.words.length > 0.5) item.warnings.push(`${lowProbability}/${parsed.words.length} 个词置信度低于 0.2，建议换用更大的 Whisper 模型`);
+                transcripts.push({ storageKey: item.storageKey, durationSeconds: item.durationSeconds, ...parsed, warnings: item.warnings });
             }
             const result: SubtitleTranscribeResult = {
                 transcripts,
