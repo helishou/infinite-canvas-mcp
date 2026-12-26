@@ -362,6 +362,36 @@ export function buildReusedCharacterSeeds(known: KnownCharacter[], hash: (value:
     });
 }
 
+/**
+ * 按剧本场次补齐具体场景实体（只填空，不覆盖已有登记）。
+ * 缺这一步时拆镜 environments 会退化成 script-xxx 章节占位，所有镜头既没有具体 scene_id
+ * 也没有 sceneAssetId，段参考绑定只能跳过场景图（实测第 5、6 集只有角色图）。
+ */
+export function buildSceneSeedsFromScriptScenes(source: Record<string, any> | undefined,
+    hash: (value: string) => string): Array<{ registry: Record<string, any>; plan: Record<string, any> }> {
+    const regRows = rowsOf(source?.scene_registry);
+    const planRows = rowsOf(source?.asset_plan).filter(row => String(row?.kind || row?.asset_kind || "").toLowerCase() === "scene");
+    const known = new Set([...regRows, ...planRows]
+        .map(row => normalizeName(textOf(row?.name || row?.asset_name || row?.location)))
+        .filter(Boolean));
+    const seen = new Set<string>();
+    return rowsOf(source?.script_scenes).flatMap(row => {
+        const name = textOf(row?.scene_name || row?.heading || row?.name).trim();
+        const key = normalizeName(name);
+        if (!name || !key || known.has(key) || seen.has(key)) return [];
+        seen.add(key);
+        const entityId = `entity-scene-${hash(name)}`;
+        const assetId = `asset-scene-${hash(`scene:${name}`)}`;
+        const appearance = `「${name}」的空置场景参考图，按本集剧本场次自动登记。`;
+        return [{
+            registry: { id: entityId, name, location: name, time_of_day: "",
+                description: appearance, prompt_description: appearance },
+            plan: { id: assetId, kind: "scene", entity_id: entityId, asset_name: name, version: "v1",
+                status: "planned", description: appearance, purpose: appearance, depends_on: [] },
+        }];
+    });
+}
+
 const NARRATOR_KEYS = new Set(["旁白", "narrator", "画外音"]);
 
 /** 旁白判定（抄影策 timing.go IsNarrator）：归一后命中 旁白/narrator/画外音。 */
@@ -2703,6 +2733,18 @@ export class DramaPipeline {
         // 任一步校验失败整次回滚，不会出现「旧镜已清、新镜未写」的半写形变。
         const hadShots = (Array.isArray(source.shots) ? source.shots : []).length > 0;
         void hadShots; // 场次结构每次都整份替换，保留该值便于排查历史批次差异
+        // 剧本场次没有具体场景实体时先按场次名补齐（只填空，不覆盖已有登记），
+        // 否则下面的 environments 会退化成 script-xxx 章节占位，镜头 sceneAssetId 全空、段参考图绑不上场景图。
+        const sceneSeeds = buildSceneSeedsFromScriptScenes(source, value => this.shortHash(value));
+        if (sceneSeeds.length) {
+            const existingPlan = rowsOf(source.asset_plan);
+            const existingRegistry = rowsOf(source.scene_registry);
+            const planIds = new Set(existingPlan.map(row => String(row.id ?? row.asset_id ?? "")));
+            const registryIds = new Set(existingRegistry.map(row => String(row.id ?? "")));
+            source = { ...source,
+                asset_plan: [...existingPlan, ...sceneSeeds.map(seed => seed.plan).filter(row => !planIds.has(String(row.id)))],
+                scene_registry: [...existingRegistry, ...sceneSeeds.map(seed => seed.registry).filter(row => !registryIds.has(String(row.id)))] };
+        }
         // 拆镜 prompt 的环境清单必须是具体场景实体，不能是「第三章标题」这种剧本场次占位：
         // 后者会让所有镜头 scene_id 都指向章节，绑定阶段只能瞎猜一张图。剧本场次仍用于镜头归属。
         const scriptEnvironments: ChapterDemandEnvironment[] = scenes.map(scene => ({ id: scene.environmentId, name: scene.title }));
@@ -3045,6 +3087,15 @@ export class DramaPipeline {
                 cleared.source.asset_plan = [...plan, ...reusedCharacterSeeds.map(seed => seed.plan).filter(row => !planIds.has(String(row.id)))];
                 cleared.source.character_registry = [...registry, ...reusedCharacterSeeds.map(seed => seed.registry).filter(row => !registryIds.has(String(row.id)))];
             }
+            // 按剧本场次补建的具体场景实体同批次落库：镜头 sceneAssetId 才能解析到场景图。
+            if (sceneSeeds.length) {
+                const plan = rowsOf(cleared.source.asset_plan);
+                const registry = rowsOf(cleared.source.scene_registry);
+                const planIds = new Set(plan.map(row => String(row.id ?? row.asset_id ?? "")));
+                const registryIds = new Set(registry.map(row => String(row.id ?? "")));
+                cleared.source.asset_plan = [...plan, ...sceneSeeds.map(seed => seed.plan).filter(row => !planIds.has(String(row.id)))];
+                cleared.source.scene_registry = [...registry, ...sceneSeeds.map(seed => seed.registry).filter(row => !registryIds.has(String(row.id)))];
+            }
             const authoredShots = ops.flatMap(op => Array.isArray(op.shots) ? op.shots : []);
             const authoredInputs = Object.assign({}, ...ops.map(op => op.shotInputs));
             cleared.boundaries = (plan.segments || []).slice(0, -1).map((segment, index) => {
@@ -3304,6 +3355,12 @@ export class DramaPipeline {
                         ...(item.entityId ? { entityId: item.entityId } : {}),
                     });
                 }
+            }
+            // 剧本场次已登记但资产计划漏建场景时按场次补齐，避免 assets 段有角色图却永远没有场景图。
+            for (const seed of buildSceneSeedsFromScriptScenes(initialSource, value => this.shortHash(value))) {
+                if (assets.some(item => item.kind === "scene" && normalizeName(item.name) === normalizeName(seed.registry.name))) continue;
+                assets.push({ kind: "scene", name: String(seed.registry.name), appearance: String(seed.plan.description || ""),
+                    forcedId: String(seed.plan.id), entityId: String(seed.registry.id) });
             }
         }
         if (!assets.length) {

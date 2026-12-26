@@ -11,7 +11,7 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
 } else {
     test = (await import("node:test")).default as unknown as TestFn;
 }
-import { alignPlannedShotScenes } from "./pipeline.js";
+import { alignPlannedShotScenes, buildSceneSeedsFromScriptScenes } from "./pipeline.js";
 
 const scenes = [
     { id: "script-74105f080811", environmentId: "第一章 二害与初遇", title: "第一章 二害与初遇" },
@@ -37,6 +37,27 @@ test("已是剧本场次环境的镜头保持原样，不覆盖显式 sceneEnvir
     const shot = { id: "SH1", scene_id: "第一章 二害与初遇", sceneEnvironmentId: "entity-scene-vv474z" };
     const [aligned] = alignPlannedShotScenes([shot], scenes, environments);
     assert.equal(aligned, shot);
+});
+
+test("剧本场次无场景登记时补建具体场景实体，供镜头 sceneAssetId 绑定场景图", () => {
+    const hash = (value: string) => `h${value.length}`;
+    const seeds = buildSceneSeedsFromScriptScenes({
+        script_scenes: [{ id: "script-99cbf727a622", scene_name: "沉金海窟拔步床" }, { scene_name: "沉金海窟拔步床" }],
+        scene_registry: [],
+        asset_plan: [{ id: "asset-character-luchen", kind: "character", asset_name: "陆沉" }],
+    }, hash);
+    assert.equal(seeds.length, 1, "同名场次只建一次");
+    assert.equal(seeds[0].registry.name, "沉金海窟拔步床");
+    assert.equal(seeds[0].plan.kind, "scene");
+    assert.equal(seeds[0].plan.entity_id, seeds[0].registry.id);
+    assert.ok(seeds[0].registry.id.startsWith("entity-scene-"));
+    assert.ok(seeds[0].plan.id.startsWith("asset-scene-"));
+    // 已登记同名场景时不再重复补建，保护用户已有场景卡与参考图。
+    assert.equal(buildSceneSeedsFromScriptScenes({
+        script_scenes: [{ scene_name: "沉金海窟拔步床" }],
+        scene_registry: [seeds[0].registry],
+        asset_plan: [seeds[0].plan],
+    }, hash).length, 0);
 });
 
 test("多个剧本场次且无匹配时保持原值，交给后端校验明确拒绝而不瞎猜", () => {
