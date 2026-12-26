@@ -128,6 +128,14 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
                 .catch(error => window.dispatchEvent(new CustomEvent("minimax-h3:production-edit-error", { detail: { message: error instanceof Error ? error.message : String(error) } })));
         }
         : undefined;
+    // 正式制作 Clip 的删除直通制作台事务，连同该段独占的镜头一起删除，再投影回画布。
+    const productionClipDeleteSync = ctx.production?.deleteClip
+        ? (segmentId: string) => {
+            void ctx.production!.deleteClip!({ nodeId: ctx.node.id, segmentId })
+                .then(result => { if (!result.sourceSaved) throw new Error("制作台未保存 Clip 删除"); })
+                .catch(error => window.dispatchEvent(new CustomEvent("minimax-h3:production-edit-error", { detail: { message: error instanceof Error ? error.message : String(error) } })));
+        }
+        : undefined;
     const comfyParams = metadata.comfyParams && typeof metadata.comfyParams === "object" ? metadata.comfyParams as Record<string, unknown> : {};
     const motionGroups = useMemo(() => {
         const outgoing = segments.map((segment) => resolveH3Runtime(segment as unknown as Record<string, unknown>, {}, metadata, defaults).params.motionContextEnabled === true);
@@ -705,9 +713,15 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         if (!basis) return;
         insertClipAt(side === 1 ? index + 1 : index, buildClipAfter(basis));
     };
-    // 删除 Clip（至少保留一个）；删除后选中相邻的前一个 Clip。
+    // 删除 Clip（至少保留一个）；正式制作 Clip 必须经制作台事务同步删 Clip 与镜头。
     const removeClip = (index: number) => {
-        if (productionClipMembershipOwned || segments.length <= 1) return;
+        if (segments.length <= 1) return;
+        const segment = segments[index];
+        if (!segment) return;
+        if (productionClipMembershipOwned) {
+            if (productionClipDeleteSync && segment.productionClipProjection?.targetId) productionClipDeleteSync(String(segment.id));
+            return;
+        }
         const next = segments.filter((_, i) => i !== index);
         ctx.updateMetadata({ segments: compactSegmentStarts(next), selectedSegmentId: next[Math.max(0, index - 1)]?.id || "" });
     };
@@ -955,8 +969,8 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
                 <button
                     type="button"
                     className="minimax-storyboard-menu-item is-danger"
-                    disabled={productionClipMembershipOwned || segments.length <= 1}
-                    title={productionClipMembershipOwned ? "正式制作 Clip 的删除请在制作台通过拆分/合并边界维护" : segments.length <= 1 ? "至少保留一个 Clip" : "删除这个 Clip"}
+                    disabled={segments.length <= 1 || productionClipMembershipOwned && !(productionClipDeleteSync && storyboardMenuSegment?.productionClipProjection?.targetId)}
+                    title={productionClipMembershipOwned ? (productionClipDeleteSync && storyboardMenuSegment?.productionClipProjection?.targetId ? "删除这个 Clip（同步删除制作台 Clip 与镜头）" : productionClipMembershipTitle) : segments.length <= 1 ? "至少保留一个 Clip" : "删除这个 Clip"}
                     onClick={(event) => { event.stopPropagation(); removeClip(timelineMenuClipIndex); setTimelineMenu(null); }}
                 >删除 Clip</button>
             </> : timelineMenu.kind === "reference" ? <>

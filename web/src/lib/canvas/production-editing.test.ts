@@ -662,3 +662,22 @@ test("H3 recovers one rejected image save over unrelated canvas/owner edits, nev
         }
     }
 });
+
+test("canvas clip deletion posts confirmed delete_director_clip to remove the Clip and its Shots", async t => {
+    const originalFetch = globalThis.fetch, originalConfirm = Modal.confirm;
+    t.after(() => { globalThis.fetch = originalFetch; Modal.confirm = originalConfirm; });
+    const current = node(), writes: any[] = [];
+    Modal.confirm = (config: any) => { config.onOk?.({}); return {} as any; };
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [current] } });
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/drama/episodes/ep/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) { writes.push(JSON.parse(String(init?.body))); return Response.json({ ok: true, production: {} }); }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => current, async () => {});
+    assert.deepEqual(await service.deleteClip!({ nodeId: "H3", segmentId: "canvas-clip" }), { sourceSaved: true, targetId: "SOURCE_C4" });
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].ops, [{ type: "delete_director_clip", segmentId: "SOURCE_C4", expectedCanvasRevision: 3, confirmed: true }]);
+});

@@ -2597,6 +2597,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             promptBusy: Boolean(localWrite) || serverPromptStatus === "queued" || serverPromptStatus === "running",
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoDimensions: clip?.videoDimensions, videoInputOutdated, videoStatus, videoDuration,
+            videoWaitKind: clip?.pipelineVideoJob?.waitKind,
             firstFrame,
             tailBoundary: prevClip && clip && prevSeg ? {
                 from: str(prevSeg.id), to: segId, enabled: tailFromPrev,

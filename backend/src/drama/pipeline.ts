@@ -42,6 +42,11 @@ import {
 } from "@basketikun/canvas-agent/drama/chapter-storyboard";
 import { alignTimedStoryboard, readTimedStoryboard } from "./timed-storyboard.js";
 import {
+    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches,
+    mergeDecisionReplies, flattenShots, parseExpansionReply, applyExpansion, lastAnchorOf,
+    type DecisionReply, type ExpansionItem, type ExpansionTarget, type LayeredInput, type ShotAnchor,
+} from "./storyboard-layers.js";
+import {
     buildAssetExtractPrompt,
     fallbackAssetExtract,
     parseAssetExtract,
@@ -2845,57 +2850,93 @@ export class DramaPipeline {
             environments, allowedCharacterIds, allowedPropIds, allowedSceneIds, characterRefs, propRefs,
             sceneRefs: environments.map(item => ({ id: item.id, name: item.name })),
         });
-        const generateStoryboard = (prompt: string, phase: "storyboard" | "repair") => {
+        const generateStoryboard = (prompt: string, phase: "storyboard" | "repair", directModel?: string, timeoutMs?: number) => {
             requireManualClaim();
-            recordExecution({ phase, model: currentStoryboardModel || undefined, modelConfirmed: false });
-            return this.generateText(prompt, storyboardOptions, dramaId, jobId, () => requireManualClaim(),
+            recordExecution({ phase, model: directModel || currentStoryboardModel || undefined, modelConfirmed: false });
+            return this.generateText(prompt, {
+                ...storyboardOptions,
+                ...(directModel ? { directModel } : {}),
+                ...(timeoutMs ? { timeoutMs } : {}),
+            }, dramaId, jobId, () => requireManualClaim(),
                 (taskId, model, confirmed) => recordExecution({ phase, taskId, model, modelConfirmed: confirmed }));
         };
         const originalPrompt = [demandPrompt.system, "", demandPrompt.user].join("\n");
         if (authored) recordExecution({ phase: "authored" });
-        const storyboardText = authored ? JSON.stringify(authored.board) : await generateStoryboard(originalPrompt, "storyboard");
+        const layeredEnabled = this.layeredSetting<boolean>("enabled", true);
+        let layeredReceiptKey = "";
         let draft: { demand: string; scenes: ChapterScenePlan[] };
-        try {
-            // First accept an intact reply as-is. Only apply lossless local normalization
-            // to a malformed/missing presentation field, then run the same parser again.
+        if (!authored && layeredEnabled) {
+            const layeredInput: LayeredInput = {
+                chapterTitle: String(episode.title || ""),
+                chapterBody,
+                timedShotCount: timedRows?.length,
+                pacing: String(rules.pacing || "").trim() || undefined,
+                environments,
+                characterRefs,
+                propRefs,
+                sceneRefs: environments.map(item => ({ id: item.id, name: item.name })),
+                maxShotSeconds: undefined,
+                ...(String(source.style_prompt || source.stylePrompt || "").trim()
+                    ? { stylePrompt: String(source.style_prompt || source.stylePrompt).trim() } : {}),
+                ...(String(source.visual_rules || source.visualRules || "").trim()
+                    ? { visualRules: String(source.visual_rules || source.visualRules).trim() } : {}),
+                ...(episodeBeats.hook ? { hook: episodeBeats.hook } : {}),
+                ...(episodeBeats.cliffhanger ? { cliffhanger: episodeBeats.cliffhanger } : {}),
+                ...(scenes.length ? { sceneHints: scenes.map(scene => scene.title).filter(Boolean).join(" / ") } : {}),
+                ...(storyboardSkill.skillName ? { skillName: storyboardSkill.skillName } : {}),
+                ...(storyboardSkill.skillContent ? { skillContent: storyboardSkill.skillContent } : {}),
+                ruleLines: ruleLines.join(""),
+            };
+            const layered = await this.runLayeredStoryboard({
+                input: layeredInput, dramaId, episodeId, generateStoryboard, allowExpand: true,
+                ...(String(opts.storyboardModel || "").trim() ? {} : { primaryModel: this.layeredSetting<string>("primaryModel", "") }),
+            });
+            draft = { demand: layered.demand, scenes: layered.scenes };
+            layeredReceiptKey = layered.receiptKey;
+        } else {
+            const storyboardText = authored ? JSON.stringify(authored.board) : await generateStoryboard(originalPrompt, "storyboard");
             try {
-                draft = parseStoryboard(storyboardText);
-            } catch (error) {
-                if (authored) throw error;
-                const normalized = normalizeChapterDemandTrailingCommas(storyboardText);
-                const restored = restoreMissingChapterDemandText(normalized);
-                if (!restored && normalized === storyboardText) throw error;
-                draft = parseStoryboard(restored || normalized);
-                this.store.log(dramaId, "拆镜回包已本地恢复展示正文或 JSON 尾逗号，无额外模型调用", "info", episodeId, jobId || null);
-            }
-        } catch (parseError) {
-            const reason = parseError instanceof Error ? parseError.message : String(parseError);
-            // A single bounded repair of the existing reply, never an automatic full-episode retry.
-            // A chapter summary with no actual shots cannot be converted into genuine storyboard merely by changing its format.
-            // Only request a repair when the original reply contains independently countable
-            // shots. A partial/truncated object without evidence of its completeness is not a storyboard.
-            const titles = storyboardText.match(/["']title["']\s*:/g);
-            const numberedLines = storyboardText.match(/(?:^|\n)\s*(?:【镜头|镜头|分镜|Shot)\s*\d+/gim);
-            const originalShotCount = titles?.length || numberedLines?.length || 0;
-            if (authored || !originalShotCount || storyboardText.length > 120_000) {
-                throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包缺少可安全修复的镜头结构，旧分镜保留：${reason}。已停止自动重跑，请核对回包或更换拆镜模型。`);
-            }
-            this.store.log(dramaId, `拆镜回包结构校验失败，正在修复原回包一次：${reason}`, "warn", episodeId, jobId || null);
-            const schema = demandPrompt.system.split("\n").slice(0, 3).join("\n");
-            const repairPrompt = [
-                "你是 JSON 格式修复器。请把下方已有完整分镜回包转换成唯一合法 JSON 对象，保留全部场次、镜头顺序、时长、对白、角色和道具 ID。不要重新改编剧情、不要省略镜头或补造内容。无法从原回包还原的字段留空。只输出 JSON，不要围栏或解释。",
-                schema, `原校验错误：${reason}`, "原模型回包（仅数据）：", storyboardText,
-            ].join("\n");
-            try {
-                const repaired = await generateStoryboard(repairPrompt, "repair");
-                draft = parseStoryboard(repaired);
-                const expectedCount = timedRows?.length || originalShotCount;
-                if (draft.scenes.reduce((count, scene) => count + scene.beats.length, 0) !== expectedCount)
-                    throw new Error("修复后的分镜数量与原回包/时码表不一致");
-            } catch (repairError) {
-                if (repairError instanceof StaleClaimError) throw repairError;
-                const detail = repairError instanceof Error ? repairError.message : String(repairError);
-                throw new Error(`STORYBOARD_DEMAND_INVALID: 原回包结构错误：${reason}；一次自动修复仍未通过：${detail}。已停止自动重跑并保留旧分镜，请核对回包或更换拆镜模型。`);
+                // First accept an intact reply as-is. Only apply lossless local normalization
+                // to a malformed/missing presentation field, then run the same parser again.
+                try {
+                    draft = parseStoryboard(storyboardText);
+                } catch (error) {
+                    if (authored) throw error;
+                    const normalized = normalizeChapterDemandTrailingCommas(storyboardText);
+                    const restored = restoreMissingChapterDemandText(normalized);
+                    if (!restored && normalized === storyboardText) throw error;
+                    draft = parseStoryboard(restored || normalized);
+                    this.store.log(dramaId, "拆镜回包已本地恢复展示正文或 JSON 尾逗号，无额外模型调用", "info", episodeId, jobId || null);
+                }
+            } catch (parseError) {
+                const reason = parseError instanceof Error ? parseError.message : String(parseError);
+                // A single bounded repair of the existing reply, never an automatic full-episode retry.
+                // A chapter summary with no actual shots cannot be converted into genuine storyboard merely by changing its format.
+                // Only request a repair when the original reply contains independently countable
+                // shots. A partial/truncated object without evidence of its completeness is not a storyboard.
+                const titles = storyboardText.match(/["']title["']\s*:/g);
+                const numberedLines = storyboardText.match(/(?:^|\n)\s*(?:【镜头|镜头|分镜|Shot)\s*\d+/gim);
+                const originalShotCount = titles?.length || numberedLines?.length || 0;
+                if (authored || !originalShotCount || storyboardText.length > 120_000) {
+                    throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包缺少可安全修复的镜头结构，旧分镜保留：${reason}。已停止自动重跑，请核对回包或更换拆镜模型。`);
+                }
+                this.store.log(dramaId, `拆镜回包结构校验失败，正在修复原回包一次：${reason}`, "warn", episodeId, jobId || null);
+                const schema = demandPrompt.system.split("\n").slice(0, 3).join("\n");
+                const repairPrompt = [
+                    "你是 JSON 格式修复器。请把下方已有完整分镜回包转换成唯一合法 JSON 对象，保留全部场次、镜头顺序、时长、对白、角色和道具 ID。不要重新改编剧情、不要省略镜头或补造内容。无法从原回包还原的字段留空。只输出 JSON，不要围栏或解释。",
+                    schema, `原校验错误：${reason}`, "原模型回包（仅数据）：", storyboardText,
+                ].join("\n");
+                try {
+                    const repaired = await generateStoryboard(repairPrompt, "repair");
+                    draft = parseStoryboard(repaired);
+                    const expectedCount = timedRows?.length || originalShotCount;
+                    if (draft.scenes.reduce((count, scene) => count + scene.beats.length, 0) !== expectedCount)
+                        throw new Error("修复后的分镜数量与原回包/时码表不一致");
+                } catch (repairError) {
+                    if (repairError instanceof StaleClaimError) throw repairError;
+                    const detail = repairError instanceof Error ? repairError.message : String(repairError);
+                    throw new Error(`STORYBOARD_DEMAND_INVALID: 原回包结构错误：${reason}；一次自动修复仍未通过：${detail}。已停止自动重跑并保留旧分镜，请核对回包或更换拆镜模型。`);
+                }
             }
         }
 
@@ -3098,6 +3139,7 @@ export class DramaPipeline {
                 episodeId,
             );
         }
+        if (layeredReceiptKey) this.store.clearRuntimeSetting(layeredReceiptKey);
         return { shots: plan.shots.length, segments: plan.segments.length, diagnostics: plan.diagnostics.slice(0, 20), dialogueCheck };
     }
 
@@ -4992,6 +5034,171 @@ export class DramaPipeline {
         await this.request("POST", `${base}/sync-clips`, { allowBlocked: true, allowEmptySegment: true });
     }
 
+    private layeredSetting<T>(key: string, fallback: T): T {
+        const value = this.store.runtimeSetting<T>(`storyboard.layers.${key}`);
+        return value === undefined ? fallback : value;
+    }
+
+    /**
+     * 分层拆镜调度：L0 切批 → L1 小 JSON 决策（批次回执 + 单批重试 + 模型降级）→ L3 合并 → 可选 L2 画面扩写。
+     * 每批成功即落 runtime_settings 回执；dev 重载或网关强退后按摘要续跑未完成批次，永不重跑已成功批次。
+     */
+    private async runLayeredStoryboard(args: {
+        input: LayeredInput;
+        dramaId: string;
+        episodeId: string;
+        generateStoryboard: (prompt: string, phase: "storyboard" | "repair", directModel?: string, timeoutMs?: number) => Promise<string>;
+        allowExpand: boolean;
+        primaryModel?: string;
+    }): Promise<{ demand: string; scenes: ChapterScenePlan[]; receiptKey: string }> {
+        const { input, dramaId, episodeId, generateStoryboard } = args;
+        const batches = buildStoryboardBatches(input);
+        if (!batches.length) throw new Error("STORYBOARD_DEMAND_INVALID: 本集正文为空，无法拆镜");
+        const digest = createHash("sha256").update(JSON.stringify({
+            chapterBody: input.chapterBody,
+            environments: input.environments,
+            characterRefs: input.characterRefs,
+            propRefs: input.propRefs,
+            pacing: input.pacing,
+            stylePrompt: input.stylePrompt,
+            visualRules: input.visualRules,
+            hook: input.hook,
+            cliffhanger: input.cliffhanger,
+            sceneHints: input.sceneHints,
+            skillContent: input.skillContent,
+            timedShotCount: input.timedShotCount,
+            batches: batches.map(batch => batch.bodyText),
+        })).digest("hex").slice(0, 32);
+        const receiptKey = `storyboard.layers.receipt.${episodeId}`;
+        type Receipt = { digest: string; replies: DecisionReply[]; expansions: ExpansionItem[] };
+        const prior = this.store.runtimeSetting<Receipt>(receiptKey);
+        const receipt: Receipt = prior?.digest === digest
+            ? { digest, replies: [...prior.replies], expansions: [...(prior.expansions || [])] }
+            : { digest, replies: [], expansions: [] };
+        const fallbacks = this.layeredSetting<string[]>("modelFallback", [])
+            .filter((model): model is string => typeof model === "string" && Boolean(model.trim()));
+        const timeoutMs = this.layeredSetting<number>("decisionTimeoutMs", 300_000);
+        const primaryModel = String(args.primaryModel || "").trim();
+        let fullEpisodeReply = false;
+        for (const batch of batches) {
+            if (receipt.replies[batch.index] || fullEpisodeReply) continue;
+            const anchor = batch.index > 0 && receipt.replies.length
+                ? lastAnchorOf(mergeDecisionReplies(receipt.replies.slice(0, batch.index), batches, input).scenes)
+                : undefined;
+            const prompt = buildDecisionPrompt(input, batch, anchor);
+            const promptText = [prompt.system, "", prompt.user].join("\n");
+            let lastError = "";
+            let lastRaw = "";
+            const acceptReply = (raw: string, model: string) => {
+                const parsed = mergeDecisionReplies([{ batchIndex: batch.index, raw, model }], [batch], input);
+                receipt.replies[batch.index] = { batchIndex: batch.index, raw, model };
+                this.store.saveRuntimeSetting(receiptKey, receipt);
+                if (batches.length > 1 && parsed.scenes.reduce((sum, scene) => sum + scene.beats.length, 0) >= batches.reduce((sum, b) => sum + b.expectedShots, 0)) {
+                    fullEpisodeReply = true;
+                }
+            };
+            const candidates = [primaryModel, ...fallbacks, ...(primaryModel ? [""] : [])];
+            candidateLoop: for (const directModel of candidates) {
+                for (let attempt = 1; attempt <= 2; attempt++) {
+                    try {
+                        const raw = await generateStoryboard(promptText, "storyboard", directModel || undefined, timeoutMs);
+                        lastRaw = raw;
+                        // 单批解析：弱模型回包不合格走格式修复，已成功批次回执不重跑。
+                        acceptReply(raw, directModel || "primary");
+                        lastError = "";
+                        break candidateLoop;
+                    } catch (error) {
+                        if (error instanceof StaleClaimError) throw error;
+                        lastError = error instanceof Error ? error.message : String(error);
+                        // 只对瞬时执行故障同模型重试一次；结构错误不重复烧 token，交给下面的有界修复。
+                        const transient = /会话创建失败|Internal error|code=-32603|TASK_TIMEOUT|ECONN|ETIMEDOUT|socket hang/i.test(lastError);
+                        if (!transient || attempt === 2) break;
+                        this.store.log(dramaId, `第 ${batch.index + 1}/${batches.length} 批拆镜第 ${attempt} 次调用未通过，正在重试：${lastError}`, "warn", episodeId, null);
+                    }
+                }
+                if (!lastError) break;
+            }
+            if (lastError) {
+                // 单次有界格式修复：仅当原回包含可数镜头时修复坏批，绝不把散文/章节摘要改写成分镜。
+                const titles = lastRaw.match(/["']title["']\s*:/g);
+                const numberedLines = lastRaw.match(/(?:^|\n)\s*(?:【镜头|镜头|分镜|Shot)\s*\d+/gim);
+                const countable = titles?.length || numberedLines?.length || 0;
+                if (countable && lastRaw.length <= 120_000) {
+                    const prompt = buildDecisionPrompt(input, batch);
+                    const repairPrompt = [
+                        "你是 JSON 格式修复器。把下方已有分镜回包整理成唯一合法 JSON 对象，保留场次顺序、动作、时长、对白与说话人；不要重新改编剧情、不要省略或补造镜头，无法还原的字段留空。只输出 JSON，不要围栏或解释。",
+                        prompt.system.split("\n").slice(0, 2).join("\n"),
+                        `原校验错误：${lastError}`, "原模型回包（仅数据）：", lastRaw,
+                    ].join("\n");
+                    try {
+                        const repaired = await generateStoryboard(repairPrompt, "repair", primaryModel || undefined, timeoutMs);
+                        acceptReply(repaired, "repair");
+                        lastError = "";
+                    } catch (repairError) {
+                        if (repairError instanceof StaleClaimError) throw repairError;
+                        lastError = `${lastError}；一次自动修复仍未通过：${repairError instanceof Error ? repairError.message : String(repairError)}`;
+                    }
+                }
+            }
+            if (lastError) {
+                throw new Error(`STORYBOARD_DEMAND_INVALID: 第 ${batch.index + 1}/${batches.length} 批拆镜回包不合格，已保留旧分镜与已完成批次回执：${lastError}。可稍后重试该集，已完成批次不会重跑`);
+            }
+        }
+        const merged = mergeDecisionReplies(receipt.replies.filter(Boolean), batches.slice(0, receipt.replies.length), input);
+        let scenes = merged.scenes;
+        if (scenes.length < 2 && !input.timedShotCount) {
+            this.store.log(dramaId, "分层拆镜合并后不足两场，请核对本集分场正文或剧本场次设置", "warn", episodeId, null);
+        }
+        if (args.allowExpand && this.layeredSetting<boolean>("expand.inline", false)) {
+            const targets: ExpansionTarget[] = flattenShots(scenes);
+            const expansionBatches = buildExpansionBatches(targets);
+            for (const group of expansionBatches) {
+                const pending = group.targets.filter(target => !receipt.expansions.some(item => item.index === target.globalIndex));
+                if (!pending.length) continue;
+                const anchorTarget = group.anchorFromGlobalIndex !== undefined
+                    ? targets.find(target => target.globalIndex === group.anchorFromGlobalIndex) : undefined;
+                const anchorItem = group.anchorFromGlobalIndex !== undefined
+                    ? receipt.expansions.find(item => item.index === group.anchorFromGlobalIndex) : undefined;
+                const anchor: ShotAnchor | undefined = anchorTarget ? {
+                    sceneName: anchorTarget.sceneName,
+                    environmentId: anchorTarget.environmentId,
+                    title: anchorTarget.title,
+                    action: anchorTarget.action,
+                    dialogue: anchorTarget.dialogue,
+                    imagePrompt: anchorItem?.imagePrompt || "",
+                } : undefined;
+                const prompt = buildExpansionPrompt(input, pending, anchor);
+                const promptText = [prompt.system, "", prompt.user].join("\n");
+                const allowed = new Set(pending.map(target => target.globalIndex));
+                try {
+                    // Hermes ACP 会话创建偶发 -32603 / 回包抖动属于瞬时故障，
+                    // 给扩写批有界重试，避免半集镜头缺画面提示词；暂停/失权不重试。
+                    const maxAttempts = 3;
+                    let expansions: ReturnType<typeof parseExpansionReply> = [];
+                    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                        try {
+                            const raw = await generateStoryboard(promptText, "storyboard", primaryModel || undefined, timeoutMs);
+                            expansions = parseExpansionReply(raw, allowed);
+                            break;
+                        } catch (error) {
+                            if (error instanceof StaleClaimError || attempt === maxAttempts) throw error;
+                            const detail = error instanceof Error ? error.message : String(error);
+                            this.store.log(dramaId, `第 ${pending[0].globalIndex + 1} 镜起画面扩写第 ${attempt} 次未通过，正在重试：${detail}`, "warn", episodeId, null);
+                        }
+                    }
+                    receipt.expansions.push(...expansions);
+                    this.store.saveRuntimeSetting(receiptKey, receipt);
+                } catch (error) {
+                    // 扩写是质量增强层：重试耗尽仍不阻断已合格的分镜结构，但必须留下可观测诊断。
+                    const detail = error instanceof Error ? error.message : String(error);
+                    this.store.log(dramaId, `第 ${pending[0].globalIndex + 1} 镜起画面扩写未通过，保留可拍性诊断：${detail}`, "warn", episodeId, null);
+                }
+            }
+            scenes = applyExpansion(scenes, receipt.expansions);
+        }
+        return { demand: merged.demand, scenes, receiptKey };
+    }
+
     /**
      * 文本生成子任务。jobId 是所属流水线作业：拿到 taskId 后立刻写回 job.task_id，
      * 让队列详情能按本作业关联日志/结果（不再拿整集统计冒充）。
@@ -4999,9 +5206,11 @@ export class DramaPipeline {
      * markRunning 是覆盖写 → runtimeTaskId 语义是「最近一次子任务」，追不到全部子任务。
      * markRunning 自身带 status='running' 条件，暂停/重排后的迟到写不会复活作业。
      */
-    private async generateText(prompt: string, overrides?: { model?: string; reasoningEffort?: string; promptRecoveryKind?: "prompt" | "dialogue" }, dramaId?: string, jobId?: string, scriptGuard?: () => void, onAccepted?: (taskId: string, model: string, confirmed: boolean) => void): Promise<string> {
-        // 导演引擎模型第一优先；resolveTextModel 也接受步骤模型作回退（导演引擎没配时用它）。
-        const model = this.resolveTextModel?.(String(overrides?.model || "").trim()) || String(overrides?.model || "").trim();
+    private async generateText(prompt: string, overrides?: { model?: string; reasoningEffort?: string; promptRecoveryKind?: "prompt" | "dialogue"; directModel?: string; timeoutMs?: number }, dramaId?: string, jobId?: string, scriptGuard?: () => void, onAccepted?: (taskId: string, model: string, confirmed: boolean) => void): Promise<string> {
+        // 导演引擎模型第一优先；降级链用 directModel 显式指定具体模型，绕开导演引擎覆盖。resolveTextModel 也接受步骤模型作回退（导演引擎没配时用它）。
+        const model = String(overrides?.directModel || "").trim()
+            || this.resolveTextModel?.(String(overrides?.model || "").trim())
+            || String(overrides?.model || "").trim();
         if (!model) throw new Error("PIPELINE_TEXT_MODEL_MISSING: 请在设置里选择文本模型");
         const effort = String(overrides?.reasoningEffort || "").trim();
         // 不传 task 级幂等键：曾按 (jobId,model,prompt) 派生 idempotencyKey，结果人工重试
@@ -5058,7 +5267,7 @@ export class DramaPipeline {
         // 等待外部模型任务期间让出 text 池槽位：槽位按「请求」而非「长作业」占用，
         // 多个集的分场/拆镜可以同时等各自的 LLM，而不互相堵在作业池里。
         const task = await this.yieldTextPoolWhile(dramaId || "", () => this.waitTask(taskId, false, dramaId,
-            textSubmissionId && jobId ? this.store.job(jobId) : undefined));
+            textSubmissionId && jobId ? this.store.job(jobId) : undefined, undefined, overrides?.timeoutMs));
         if (dramaId) this.chargeGeneration(dramaId, "text", task);
         scriptGuard?.();
         const text = (Array.isArray(task?.result?.texts) ? task.result.texts : [])
@@ -5163,10 +5372,10 @@ export class DramaPipeline {
     }
 
     /** 轮询画布/agent 任务；agent=true 走 /agent/runtime/tasks/:id，否则走 /tasks/:id。 */
-    private async waitTask(taskId: string, agent: boolean, dramaId?: string, job?: JobRow, videoSubmission?: VideoSubmission): Promise<Record<string, any>> {
+    private async waitTask(taskId: string, agent: boolean, dramaId?: string, job?: JobRow, videoSubmission?: VideoSubmission, timeoutMs = TASK_TIMEOUT_MS): Promise<Record<string, any>> {
         const path = agent ? `/agent/runtime/tasks/${encodeURIComponent(taskId)}` : `/tasks/${encodeURIComponent(taskId)}`;
         const observe = job?.kind === "segment_video" || job?.kind === "render" || job?.kind === "segment_prompt";
-        const deadline = Date.now() + TASK_TIMEOUT_MS;
+        const deadline = Date.now() + Math.max(1_000, timeoutMs);
         while (Date.now() < deadline) {
             // Process shutdown is not a cancellation or a failed submission.
             // A bound video/render job can be observed again after restart
@@ -5415,6 +5624,13 @@ export class DramaPipeline {
         let recovered = 0;
         for (const job of this.failedJobsSnapshot()) {
             if (archivedVideoFailure(job.error) || jobRetryBlockReason(job) || this.store.jobPayload(job).runnerCorrection === MISSING_RUNNER_NODE) continue;
+            if (this.segmentQueueReader?.readPromptInputs && this.store.reconcileSavedPrompt(job, (episodeId, targetId) => {
+                const input = queueFor(job.drama_id).currentPromptInput(episodeId, targetId);
+                return Boolean(input?.clipId && !input.issue && !input.activeWriter);
+            })) {
+                recovered++;
+                continue;
+            }
             const message = String(job.error || "");
             const circuit = /RESOURCE_BUSY_CIRCUIT/i.test(message);
             if (!circuit && !RECOVERABLE_FAILURE_PATTERN.test(message)) continue;

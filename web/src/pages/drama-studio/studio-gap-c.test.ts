@@ -512,3 +512,24 @@ test("current exact video task outranks stale production state and preserves the
     assert.equal(stale.videoStatus,"stale");
     assert.notEqual(stale.state.tone,"busy");
 });
+
+test("暂停中的排队作业仍保留等待原因，但标记 paused 供封面显示静态暂停而非运行中转圈", () => {
+    const production = { draft: { director: { source: {
+        shots: [{ id: "shot", duration_frames: 24 }],
+        segments: [{ id: "seg", shot_ids: ["shot"], state: {} }],
+    } } } } as any;
+    const clip = {
+        id: "clip", nodeId: "node", targetId: "seg", title: "test", duration: 4, prompt: "p",
+        status: "queued",
+        pipelineVideoJob: {
+            jobId: "job-1", status: "queued", waitKind: "paused",
+            waitReason: "制作已暂停，继续制作后恢复调度",
+        },
+    } as any;
+    const card = boardData(production, [clip]).cards[0];
+    assert.equal(card.videoWaitKind, "paused");
+    assert.equal(card.videoStatus, "queued");
+    assert.equal(card.state.tone, "blocked");
+    assert.equal(card.state.label, "制作已暂停");
+    assert.equal(card.state.detail, "制作已暂停，继续制作后恢复调度");
+});

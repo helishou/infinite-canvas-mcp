@@ -45,6 +45,46 @@ function fixture() {
 
 const statusOf = (p: DramaPipeline): Record<string, any> => p.status(DRAMA) as Record<string, any>;
 
+test("写回冲突后仅认更新的人工成稿，保留原调用和失败历史，不再重复派发", () => {
+    const { raw, store, close } = fixture();
+    try {
+        raw.exec(`CREATE TABLE IF NOT EXISTS drama_episodes (id TEXT PRIMARY KEY, drama_id TEXT);
+            CREATE TABLE IF NOT EXISTS episode_segment_prompt_states (episode_id TEXT, segment_id TEXT, prompt_status TEXT, task_id TEXT, updated_at TEXT);
+            CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, status TEXT);`);
+        store.upsert({ dramaId: DRAMA, status: "running" });
+        store.enqueue({ id: "writer", dramaId: DRAMA, episodeId: "ep1", kind: "segment_prompt", stage: "segment_prompt",
+            dedupeKey: "key", payload: { episodeId: "ep1", segmentId: "clip" } });
+        raw.prepare("INSERT INTO drama_episodes (id, drama_id) VALUES ('ep1', ?)").run(DRAMA);
+        raw.exec("INSERT INTO tasks (id, status) VALUES ('written','succeeded')");
+        assert.ok(store.claimById("writer"));
+        store.markRunning("writer", "written");
+        store.fail("writer", "SEGMENT_PROMPT_TARGET_MISMATCH: conflict");
+        const failed = store.job("writer")!;
+        raw.exec("INSERT INTO episode_segment_prompt_states (episode_id,segment_id,prompt_status,task_id,updated_at) VALUES ('ep1','clip','ready',NULL,'2000-01-01')");
+        assert.equal(store.reconcileSavedPrompt(failed, () => true), false);
+        raw.exec("UPDATE episode_segment_prompt_states SET updated_at='2099-01-01'");
+        assert.equal(store.reconcileSavedPrompt(failed, () => false), false);
+        const scan = new DramaPipeline({
+            store, token: "test-token", baseUrl: "http://127.0.0.1:9",
+            segmentQueueReader: {
+                listEpisodes: () => [], readEpisode: () => ({ segments: [], canvasSegmentIds: new Map() }),
+                readPromptInputs: episode => new Map(episode === "ep1" ? [["clip",
+                    { projectId: "project", clipId: "canvas-clip", activeWriter: false, issue: null }]] : []),
+            },
+        });
+        assert.equal(scan.recoverStaleBlockers(), 1);
+        assert.equal(scan.recoverStaleBlockers(), 0);
+        void scan.stop();
+        assert.equal(store.reconcileSavedPrompt(failed, () => true), false);
+        const result = store.job("writer")!;
+        assert.equal(result.status, "succeeded");
+        assert.equal(result.error, null);
+        assert.equal(result.task_id, "written");
+        assert.match(result.attempts_json, /conflict/);
+        assert.equal(raw.prepare("SELECT count(*) n FROM tasks").get()!.n, 1);
+    } finally { close(); }
+});
+
 test("status().inbox：失败作业、待审阅集、暂停原因各一条，不与 jobs/waitingSummary 重复", () => {
     const f = fixture();
     try {

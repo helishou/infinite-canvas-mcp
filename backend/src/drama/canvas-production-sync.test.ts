@@ -31,7 +31,7 @@ function fixture(t: TestContext) {
         JSON.stringify({ director: { source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] }, segments: [
             { id: "seg-1", shot_ids: ["s1"], mode: "T2VA" },
             { id: "seg-2", shot_ids: ["s2"], mode: "T2VA" },
-        ], fps_num: 24, fps_den: 1 } }, assets: {}, shotInputs: {}, clipGroups: [], artifacts: [] }),
+        ], shots: [{ id: "s1", story_order: 0 }, { id: "s2", story_order: 1 }], fps_num: 24, fps_den: 1 }, shotInputs: { s1: { keyframePolicy: "none" }, s2: { keyframePolicy: "none" } } }, assets: {}, clipGroups: [], artifacts: [], settings: {} }),
         new Date().toISOString(),
     );
     return db;
@@ -89,4 +89,16 @@ test("画布删除制作绑定段后，制作稿 draft 同步移除对应 source
     const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep-1'").get() as { draft_json: string };
     const segs = (JSON.parse(row.draft_json).director.source.segments as any[]).map(s => s.id);
     assert.deepEqual(segs, ["seg-2"], "制作稿应移除被画布删除的段");
+});
+
+test("画布删除正式 Clip 段后，制作台同步删除该段独占镜头与 shotInputs", (t) => {
+    const db = fixture(t);
+    db.applyCanvasProjectOperations("p", undefined, [
+        { type: "delete_h3_segment", nodeId: "h3", segmentId: "clip-1" },
+    ], { operationId: "delete-sync-shots" });
+    const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep-1'").get() as { draft_json: string };
+    const draft = JSON.parse(row.draft_json);
+    assert.deepEqual((draft.director.source.segments as any[]).map(seg => seg.id), ["seg-2"]);
+    assert.deepEqual((draft.director.source.shots as any[]).map(shot => shot.id), ["s2"], "被删段独占镜头应一并移除");
+    assert.deepEqual(Object.keys(draft.director.shotInputs), ["s2"], "镜头输入也应同步清理");
 });

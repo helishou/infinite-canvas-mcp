@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- After a prompt task succeeds but its write conflicts, save the complete current Clip prompt manually. Check that scheduler reconciliation clears the failure while preserving the task ID and attempt history without requesting new text. An older save, invalid reference or newer writer must prevent reconciliation.
 - Use a single chapter with attributed dialogue and registered speakers. Check that an unambiguous prefix recovers its ending, long speech continues across natural breaks, and characters and props carry over. Missing lines and speaker swaps should be reported before replacing the storyboard. Preserve manually timed shots.
 - Check that a failed prompt takes precedence over account capacity in the video queue. Once the prompt is ready, show the remaining resource wait. Test shared portraits with different historical catalog IDs and verify that a different source is rejected.
 - Compare new Hermes H3 writing sessions with interactive director sessions. New background H3 writing sessions omit the Canvas MCP tools. Interactive and resumed sessions retain their existing tool configuration.

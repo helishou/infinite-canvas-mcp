@@ -1,0 +1,253 @@
+/**
+ * 分层拆镜纯函数与回执回归：用真实失败场景（坏 JSON、散文回包、批边界、ID 白名单、整集兼容）
+ * 验证「可用性 / 省 token / 高质量」三条契约，不写复述实现的测试。
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { TestFn } from "node:test";
+import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
+import { PipelineStore } from "./pipeline-store.js";
+import { DramaPipeline } from "./pipeline.js";
+import {
+    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches,
+    mergeDecisionReplies, parseExpansionReply, applyExpansion, lastAnchorOf, flattenShots,
+    extractQuotedDialogue, ensureQuotedDialogue,
+    type LayeredInput,
+} from "./storyboard-layers.js";
+
+let test: TestFn;
+if ((process.env as Record<string, string | undefined>).VITEST) {
+    // @ts-ignore vitest 由 npx 临时提供，项目自身不需要该依赖
+    test = (await import("vitest")).test as unknown as TestFn;
+} else {
+    test = (await import("node:test")).default as unknown as TestFn;
+}
+
+const ENV = "ENV-SHRINE";
+const input: LayeredInput = {
+    chapterTitle: "第 5 集 · 山神庙",
+    chapterBody: "第一段：刀客推门而入，少年抬起头。\n第二段：雨停月出，两人对视。\n\n【小说原文·台词必须逐字从这里提取到 beat 的 dialogue/speaker，不得改写或遗漏引号内的对白】\n刀客说：「你终于来了。」少年答：「我等了三年。」",
+    environments: [{ id: ENV, name: "山神庙" }],
+    characterRefs: [{ id: "CHAR-DAOKE", name: "刀客" }, { id: "CHAR-SHAONIAN", name: "少年" }],
+    propRefs: [{ id: "PROP-DAO", name: "长刀" }],
+    sceneRefs: [{ id: ENV, name: "山神庙" }],
+    pacing: "舒缓",
+    stylePrompt: "写实电影感",
+    visualRules: "低饱和冷调，侧逆光",
+    hook: "破门瞬间",
+    cliffhanger: "三年之约",
+    skillContent: "镜头语法：一镜一事，先建空间再切特写。".repeat(60),
+};
+
+test("L0 切批保留全部原文台词且不截断段落", () => {
+    const batches = buildStoryboardBatches(input, { maxBatchChars: 24 });
+    assert.ok(batches.length >= 2, "长正文应切成多批");
+    assert.equal(batches[0].isFirst, true);
+    assert.equal(batches[batches.length - 1].isLast, true);
+    for (const batch of batches) {
+        assert.ok(batch.bodyText.length <= 60, `单批正文不得超载：${batch.bodyText.length}`);
+        assert.ok(batch.sourceBlock.includes("你终于来了"), "每批都带原文台词真值源");
+        assert.ok(batch.sourceBlock.includes("我等了三年"), "每批都带原文台词真值源");
+    }
+    assert.equal(batches.map(b => b.bodyText).join("\n").includes("雨停月出"), true, "不得漏掉末段正文");
+});
+
+test("L1 提示词瘦身且不要求模型输出长文本画廊，全集票面仍逐批注入", () => {
+    const batches = buildStoryboardBatches(input, { maxBatchChars: 24 });
+    const first = buildDecisionPrompt(input, batches[0]);
+    assert.doesNotMatch(first.system, /"demand":|"imagePrompt":|"videoPrompt":/, "决策层不再输出展示正文与画面三栏");
+    assert.match(first.system, /写实电影感/);
+    assert.match(first.system, /低饱和冷调/);
+    assert.match(first.system, /CHAR-DAOKE｜刀客/);
+    assert.match(first.user, /破门瞬间/, "首批带开场钩子");
+    assert.doesNotMatch(first.user, /三年之约/, "首批不带结尾悬念");
+    assert.match(buildDecisionPrompt(input, batches[batches.length - 1]).user, /三年之约/, "末批带结尾悬念");
+    assert.ok(first.system.length < 3000, `技能正文需截断，实际 ${first.system.length}`);
+    const anchored = buildDecisionPrompt(input, batches[1], {
+        sceneName: "山神庙", environmentId: ENV, title: "推门", action: "刀客推门", dialogue: "你终于来了", imagePrompt: "",
+    });
+    assert.match(anchored.user, /上一批末镜锚点/, "跨批衔接契约必须显式注入");
+});
+
+test("坏回包与散文回包被拒绝，绝不把段落散文当真分镜", () => {
+    const batches = buildStoryboardBatches(input, { maxBatchChars: 24 });
+    assert.throws(() => mergeDecisionReplies([{ batchIndex: 0, raw: "【镜头 1】刀客推门而入。", model: "m" }], [batches[0]], input),
+        /CHAPTER_DEMAND_JSON|CHAPTER_DEMAND_SCENES/);
+    assert.throws(() => parseExpansionReply("不是 JSON", new Set([0])), /CHAPTER_EXPANSION_JSON/);
+    assert.throws(() => parseExpansionReply(JSON.stringify({ beats: [{ index: 99, imagePrompt: "x" }] }), new Set([0])), /CHAPTER_EXPANSION_EMPTY/);
+});
+
+test("多批决策合并去重并确定性生成 demand，台词与 ID 白名单保持", () => {
+    const batches = buildStoryboardBatches(input, { maxBatchChars: 24 });
+    const reply1 = JSON.stringify({
+        scenes: [{ sceneKey: "s1", sceneName: "山神庙", environmentId: ENV, beats: [
+            { title: "推门", action: "刀客推门而入", shotSize: "中景", seconds: 3, dialogue: "你终于来了", speaker: "刀客", sourceQuote: "刀客说：「你终于来了。」", character_ids: ["CHAR-DAOKE", "CHAR-FAKE"], prop_ids: [], scene_id: ENV },
+        ] }],
+    });
+    const reply2 = JSON.stringify({
+        scenes: [{ sceneKey: "s1", sceneName: "山神庙", environmentId: ENV, beats: [
+            { title: "推门", action: "刀客推门而入", shotSize: "中景", seconds: 3, dialogue: "你终于来了", speaker: "刀客", sourceQuote: "刀客说：「你终于来了。」", character_ids: ["CHAR-DAOKE"], prop_ids: [], scene_id: ENV },
+            { title: "对视", action: "少年抬头与刀客对视", shotSize: "近景", seconds: 4, dialogue: "我等了三年", speaker: "少年", sourceQuote: "少年答：「我等了三年。」", character_ids: ["CHAR-SHAONIAN"], prop_ids: [], scene_id: ENV },
+        ] }],
+    });
+    const merged = mergeDecisionReplies([
+        { batchIndex: 0, raw: reply1, model: "m1" },
+        { batchIndex: 1, raw: reply2, model: "m1" },
+    ], batches, input);
+    const beats = merged.scenes.flatMap(scene => scene.beats);
+    assert.equal(beats.length, 2, "重复镜头须去重");
+    assert.deepEqual(beats[0].characterIds, ["CHAR-DAOKE"], "白名单外的 CHAR-FAKE 须过滤");
+    assert.equal(beats[1].dialogue, "我等了三年", "逐字台词须保留");
+    assert.match(merged.demand, /【场景：山神庙】/);
+    assert.match(merged.demand, /【镜头 2】/);
+    assert.match(merged.demand, /少年：我等了三年/);
+    assert.equal(lastAnchorOf(merged.scenes)?.dialogue, "我等了三年");
+});
+
+test("整集回包提前收敛，兼容一次返回全集的旧模型与替身", () => {
+    const batches = buildStoryboardBatches(input, { maxBatchChars: 24 });
+    const whole = JSON.stringify({
+        demand: "【场景：山神庙】\n【镜头 1】",
+        scenes: [{ sceneKey: "s1", sceneName: "山神庙", environmentId: ENV, beats: [1, 2, 3, 4].map(n => ({
+            title: `镜${n}`, visual: `动作${n}`, seconds: 3,
+        })) }],
+    });
+    const merged = mergeDecisionReplies([{ batchIndex: 0, raw: whole, model: "legacy" }], batches, input);
+    assert.equal(merged.fullEpisodeReply, true);
+    assert.equal(merged.scenes[0].beats.length, 4);
+});
+
+test("L2 扩写按场景分批、首镜锚点注入、结果回填且不改剧情字段", () => {
+    const targetInput: LayeredInput = { ...input, chapterBody: "一段正文" };
+    const batches = buildStoryboardBatches(targetInput);
+    const decided = mergeDecisionReplies([{
+        batchIndex: 0,
+        raw: JSON.stringify({ scenes: [{ sceneKey: "s1", sceneName: "山神庙", environmentId: ENV, beats: [
+            { title: "推门", action: "刀客推门", shotSize: "中景", seconds: 3, dialogue: "你终于来了", speaker: "刀客" },
+            { title: "抬头", action: "少年抬头", shotSize: "近景", seconds: 3 },
+        ] }] }),
+        model: "m",
+    }], batches, targetInput);
+    const targets = flattenShots(decided.scenes);
+    const groups = buildExpansionBatches(targets);
+    assert.equal(groups.length, 1);
+    const prompt = buildExpansionPrompt(targetInput, groups[0].targets);
+    assert.match(prompt.system, /场景首镜完整写环境陈设与光线/);
+    assert.match(prompt.system, /后续镜头只写相对首镜新增或变化的部分/);
+    assert.match(prompt.user, /index=0/);
+    assert.match(prompt.user, /index=1/);
+    const items = parseExpansionReply(JSON.stringify({ beats: [
+        { index: 0, imagePrompt: "山神庙内，刀客背对门框，冷侧光勾出肩线", videoPrompt: "0-3 秒推门入画" },
+        { index: 1, imagePrompt: "少年抬眼，视线越过长刀", videoPrompt: "0-3 秒缓缓抬眼" },
+    ] }), new Set([0, 1]));
+    const expanded = applyExpansion(decided.scenes, items);
+    assert.equal(expanded[0].beats[0].imagePrompt, "山神庙内，刀客背对门框，冷侧光勾出肩线");
+    assert.equal(expanded[0].beats[0].dialogue, "你终于来了", "扩写不得改动决策层对白");
+});
+
+test("批次回执在真实 SQLite 上按摘要续跑，写稿成功后清除", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-layers-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    const store = new PipelineStore(file);
+    try {
+        store.saveRuntimeSetting("storyboard.layers.receipt.ep5", { digest: "d1", replies: [{ batchIndex: 0, raw: "{}", model: "m" }], expansions: [] });
+        assert.deepEqual(store.runtimeSetting("storyboard.layers.receipt.ep5"), {
+            digest: "d1", replies: [{ batchIndex: 0, raw: "{}", model: "m" }], expansions: [],
+        });
+        store.clearRuntimeSetting("storyboard.layers.receipt.ep5");
+        assert.equal(store.runtimeSetting("storyboard.layers.receipt.ep5"), undefined);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("L2 扩写遇 Hermes ACP 瞬时会话失败时有界重试，不让半集镜头缺画面提示词", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-layers-retry-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    const store = new PipelineStore(file);
+    try {
+        store.saveRuntimeSetting("storyboard.layers.enabled", true);
+        store.saveRuntimeSetting("storyboard.layers.expand.inline", true);
+        const pipeline = Object.create(DramaPipeline.prototype) as DramaPipeline & { store: PipelineStore };
+        pipeline.store = store;
+        const decisionReply = JSON.stringify({ scenes: [{ sceneKey: "s1", sceneName: "山神庙", environmentId: ENV, beats: [
+            { title: "推门", action: "刀客推门", shotSize: "中景", seconds: 3, dialogue: "你终于来了", speaker: "刀客" },
+            { title: "抬头", action: "少年抬头", shotSize: "近景", seconds: 3 },
+        ] }] });
+        const expansionReply = JSON.stringify({ beats: [
+            { index: 0, imagePrompt: "山神庙内，冷侧光勾出刀客肩线，门框半开", videoPrompt: "0-3 秒推门入画" },
+            { index: 1, imagePrompt: "少年抬眼，视线越过长刀，眼神一凝", videoPrompt: "0-3 秒缓缓抬眼" },
+        ] });
+        let calls = 0;
+        const result = await (pipeline as any).runLayeredStoryboard({
+            input: { ...input, chapterBody: "一段正文" },
+            dramaId: "d1", episodeId: "ep-retry", allowExpand: true,
+            generateStoryboard: async (prompt: string) => {
+                calls++;
+                if (!prompt.includes("场景首镜完整写环境陈设与光线")) return decisionReply;
+                if (calls <= 2) throw new Error("TASK_FAILED: Hermes 会话创建失败：Internal error（code=-32603）");
+                return expansionReply;
+            },
+        });
+        assert.equal(calls, 3, "瞬时 ACP 会话失败应重试至成功，而非直接放弃扩写");
+        assert.equal(result.scenes[0].beats[0].imagePrompt, "山神庙内，冷侧光勾出刀客肩线，门框半开");
+        assert.equal(result.scenes[0].beats[1].videoPrompt, "0-3 秒缓缓抬眼");
+        assert.equal(result.scenes[0].beats[0].dialogue, "你终于来了", "扩写不得改动决策层对白");
+        assert.ok(store.runtimeSetting<any>("storyboard.layers.receipt.ep-retry").expansions.length === 2);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("弱模型只回 6 字段且漏一句台词时，后端确定性补齐 ID 绑定与逐字台词", () => {
+    const body = "刀客推门而入，长刀横在胸前。\n\n【小说原文·台词必须逐字提取】\n刀客说：「你终于来了。」少年答：「我等了三年。」";
+    const weakInput: LayeredInput = { ...input, chapterBody: body };
+    const batches = buildStoryboardBatches(weakInput);
+    assert.ok(batches.length <= 2);
+    assert.ok(batches.every(b => b.bodyText.length <= 360), "单批正文须受弱模型负载上限约束");
+    const prompt = buildDecisionPrompt(weakInput, batches[0]);
+    assert.doesNotMatch(prompt.system, /"character_ids"|"sourceQuote"|"environmentId"/, "弱模型不再输出 ID/引用字段");
+    assert.match(prompt.user, /你终于来了/, "台词逐字真值清单注入用户提示");
+    // 弱模型漏掉第二句台词、且完全不写任何 ID 字段
+    const weakReply = JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [
+        { title: "推门", action: "刀客推门而入，长刀横在胸前", shotSize: "中景", seconds: 4, dialogue: "你终于来了", speaker: "刀客" },
+        { title: "对峙", action: "少年抬头看着刀客", shotSize: "近景", seconds: 3, dialogue: "", speaker: "" },
+    ] }] });
+    const merged = mergeDecisionReplies([{ batchIndex: 0, raw: weakReply, model: "weak" }], batches, weakInput);
+    const beats = merged.scenes.flatMap(s => s.beats);
+    assert.equal(beats.length, 2);
+    assert.deepEqual(beats[0].characterIds, ["CHAR-DAOKE"], "角色 ID 按名字确定性回填");
+    assert.deepEqual(beats[0].propIds, ["PROP-DAO"], "道具 ID 按名字确定性回填");
+    assert.equal(beats[0].sceneId, ENV, "场景 ID 按场景名确定性回填");
+    assert.ok(beats.some(b => (b.dialogue || "").includes("我等了三年")), "漏掉的原文台词须逐字补齐");
+    assert.equal(extractQuotedDialogue(batches[0].sourceBlock).length, 2);
+    // 扩写批同样收缩到弱模型可稳定输出的上限
+    const targets = flattenShots(merged.scenes);
+    assert.ok(buildExpansionBatches(Array.from({ length: 10 }, (_, i) => ({ ...targets[0], globalIndex: i })))
+        .every(group => group.targets.length <= 3), "扩写单批 ≤3 镜");
+    assert.doesNotMatch(buildExpansionPrompt(weakInput, targets).user, /character_ids/, "扩写提示不含 ID 负担");
+});
+
+test("多句原文台词补挂到同一镜时逐句追加，绝不互相覆盖", () => {
+    const sourceBlock = "【小说原文】\n「第一句台词。」「第二句台词。」「第三句台词。」";
+    const scenes = mergeDecisionReplies([{
+        batchIndex: 0,
+        raw: JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [
+            { title: "推门", action: "刀客推门", shotSize: "中景", seconds: 3, dialogue: "", speaker: "" },
+        ] }] }),
+        model: "weak",
+    }], buildStoryboardBatches({ ...input, chapterBody: "刀客推门。\n\n" + sourceBlock }), { ...input, chapterBody: "刀客推门。\n\n" + sourceBlock }).scenes;
+    const dialogue = scenes[0].beats[0].dialogue || "";
+    for (const quote of extractQuotedDialogue(sourceBlock)) {
+        assert.ok(dialogue.includes(quote), `原文台词被覆盖丢失：${quote}`);
+    }
+    assert.equal(ensureQuotedDialogue(scenes, sourceBlock), scenes, "已补齐时幂等不重复追加");
+});
+

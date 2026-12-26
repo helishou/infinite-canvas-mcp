@@ -509,6 +509,31 @@ export class PipelineStore {
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */
     appendAttemptRecord(id: string, entry: Record<string, unknown>): void { this.appendAttempt(id, entry); }
 
+    /** 已成功生成但写回冲突的稿件，只接受冲突之后对当前正式段的显式保存。 */
+    reconcileSavedPrompt(job: JobRow, isReady: (episodeId: string, targetId: string) => boolean): boolean {
+        if (job.kind !== "segment_prompt" || job.status !== "failed" || !job.task_id || !job.episode_id
+            || !job.error?.startsWith("SEGMENT_PROMPT_TARGET_MISMATCH:")) return false;
+        const payload = this.jobPayload(job);
+        const id = String(payload.segmentId || ""), episode = job.episode_id;
+        if (!id || payload.directWrite || payload.episodeId && payload.episodeId !== episode) return false;
+        const saved = this.db.prepare(`SELECT 1 FROM episode_segment_prompt_states s
+            JOIN drama_episodes e ON e.id=s.episode_id
+            WHERE e.drama_id=? AND s.episode_id=? AND s.segment_id=? AND s.prompt_status='ready'
+              AND s.task_id IS NULL AND s.updated_at>?`);
+        const savedAfterFailure = () => saved.get(job.drama_id, episode, id, job.updated_at);
+        if (!savedAfterFailure()) return false;
+        return this.commitCurrentJob(job, () => {
+            if (!savedAfterFailure() || this.taskStatus(job.task_id!) !== "succeeded"
+                || this.hasNewerSegmentPeer(job.drama_id, episode, job.kind, id, job.id, job.updated_at)
+                || !isReady(episode, id)) return false;
+            const at = new Date().toISOString();
+            this.setSegmentJobState(job.id, "succeeded", null, job.task_id, at);
+            this.appendAttemptRecord(job.id, { at, attempt: job.attempt, result: { savedAfterConflict: true } });
+            this.log(job.drama_id, "已核对本段补写的提示词及参考，保留原任务，不重复撰写", "info", episode, job.id);
+            return true;
+        });
+    }
+
     /** The queued row and its matching display state settle together. A later
      * attempt or terminal editor state owns its own revision and is untouched. */
     settlePendingDirectPrompt(job: JobRow, taskId: string, error: string | null): boolean {
@@ -1259,5 +1284,37 @@ export class PipelineStore {
     stageCounts(dramaId: string): Record<string, number> {
         const rows = this.db.prepare("SELECT stage, COUNT(*) AS n FROM drama_pipeline_jobs WHERE drama_id=? GROUP BY stage").all(dramaId) as Array<{ stage: string; n: number }>;
         return Object.fromEntries(rows.map(r => [r.stage, r.n]));
+    }
+
+    private runtimeSettingsTableChecked?: boolean;
+
+    /** 仅含 DRAMA_PIPELINE_DDL 的库没有 runtime_settings；此时回执退化为无持久化，不阻断拆镜。 */
+    private hasRuntimeSettingsTable(): boolean {
+        if (this.runtimeSettingsTableChecked === undefined) {
+            this.runtimeSettingsTableChecked = Boolean(
+                this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_settings'").get(),
+            );
+        }
+        return this.runtimeSettingsTableChecked;
+    }
+
+    /** 运行期 JSON 设置/回执（runtime_settings）：分层拆镜批次回执与开关，重载后仍可续跑。 */
+    runtimeSetting<T = unknown>(key: string): T | undefined {
+        if (!this.hasRuntimeSettingsTable()) return undefined;
+        const row = this.db.prepare("SELECT value_json FROM runtime_settings WHERE key=?").get(key) as { value_json?: string } | undefined;
+        if (!row?.value_json) return undefined;
+        try { return JSON.parse(row.value_json) as T; } catch { return undefined; }
+    }
+
+    saveRuntimeSetting(key: string, value: unknown) {
+        if (!this.hasRuntimeSettingsTable()) return;
+        this.db.prepare(
+            "INSERT INTO runtime_settings(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at"
+        ).run(key, JSON.stringify(value), new Date().toISOString());
+    }
+
+    clearRuntimeSetting(key: string) {
+        if (!this.hasRuntimeSettingsTable()) return;
+        this.db.prepare("DELETE FROM runtime_settings WHERE key=?").run(key);
     }
 }
