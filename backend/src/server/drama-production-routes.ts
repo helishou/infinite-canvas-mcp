@@ -185,7 +185,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                             if (ref?.sourceProjectId !== sharedCanvasId || ref.dramaId !== dramaId) continue;
                             const assetId = String(plan.id || plan.asset_id || "");
                             const node = sharedById.get(ref.sourceNodeId);
-                            if (!node || node.metadata?.productionAssetId !== assetId) continue;
+                            if (!node) continue;
                             const key = entityStorageMap([node], { asset_plan: [plan] }).get(assetId);
                             if (key) sharedKeys.set(assetId, key);
                         }
@@ -421,7 +421,10 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             if (!ref || !sharedId || ref.sourceProjectId !== sharedId || ref.dramaId !== episode?.dramaId) continue;
             const node = sharedNodes.get(ref.sourceNodeId);
             const assetId = String(plan.id || plan.asset_id || "");
-            if (node && assetId && node.metadata?.productionAssetId === assetId) storage.set(assetId, entityStorageMap([node], { asset_plan: [plan] }).get(assetId));
+            if (node && assetId) {
+                const key = entityStorageMap([node], { asset_plan: [plan] }).get(assetId);
+                if (key) storage.set(assetId, key);
+            }
         }
         const videoEdges = dependencies(episodeId, project);
         for (let index = 0; index < rows.length; index++) {

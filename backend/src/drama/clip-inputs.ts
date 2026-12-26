@@ -5,6 +5,7 @@ import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from 
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { entityStorageMap } from "./reference-storage.js";
 import { hasExecutableH3Prompt, inputHash } from "./canvas-inputs.js";
 import { outgoingDirectorBoundary } from "@basketikun/canvas-agent/drama/production-validation";
 import { isH3StyleTemplateId } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
@@ -1750,6 +1751,8 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     const director = data.director;
     if (!director) return undefined;
     const source = object(director.source);
+    // 段绑定派生以画布实体节点真图为权威，不依赖可被 compile/apply 清空的 director.assets 缓存。
+    const storageOverride = entityStorageMap(project.nodes, source);
     const srcSegment = (Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [])
         .map(object).find(item => String(item.id || "") === String(group.id));
     if (!srcSegment) return undefined;
@@ -1793,7 +1796,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 不改动其它调用方依赖的「源稿空 → blocked」保护。
     if (!bindings.length && allowEmpty) {
         const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
-            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : []);
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride);
         bindings = derived.bindings.filter(binding => String(binding.storageKey || "").trim());
     }
     // 段还没有提示词时，镜头结构化引用才是权威：重拆镜后画布段可能残留「只有一张场景图」的半套绑定
@@ -1801,7 +1804,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 只把用户手动加进来、派生不出同类资产的条目按原顺序追加在后，既不丢手选也不留半套。
     if (!String(object(existing).prompt || "").trim()) {
         const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
-            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [])
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride)
             .bindings.filter(binding => String(binding.storageKey || "").trim());
         if (derived.length) {
             const derivedIds = new Set(derived.map(binding => String(binding.id || "")));
@@ -1818,7 +1821,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     }
     if (refreshReferences && prompt.trim()) {
         const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
-            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : []);
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride);
         // Only fill empty or new formal slots. Do not replace explicit canvas
         // selections or move existing Picture positions under authored text.
         bindings = mergeAutoReferenceBindings(bindings, derived.bindings.filter(binding => binding.storageKey));
@@ -1828,7 +1831,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     if (looks.owners.size) {
         // Reconcile just the affected formal slots even when an authored prompt already exists.
         // Other Subjects, storyboard frames, scene, sound, and unattached manual slots retain their order.
-        const selected = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds, source.shots)
+        const selected = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds, source.shots, storageOverride)
             .bindings.filter(row => looks.owners.has(row.subjectId) && row.pictureBindingId && row.storageKey);
         const subjects = (source.subject_registry as Array<Record<string, any>>).map(object);
         const indexes = formalSubjectIndexes(subjects);

@@ -4,6 +4,7 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Auto-extract frames from the H3 Quick Storyboard panel on a clip wider than 720px: every uploaded frame must be a PNG at the source video's native resolution, with no 720px downscale and no JPEG re-encode. Manual `capture first/last/current frame to storyboard` and canvas video-node frame capture stay PNG and unchanged. Batch extraction now produces larger per-frame files, uploads and storage.
 - After a prompt task succeeds but its write conflicts, save the complete current Clip prompt manually. Check that scheduler reconciliation clears the failure while preserving the task ID and attempt history without requesting new text. An older save, invalid reference or newer writer must prevent reconciliation.
 - Use a single chapter with attributed dialogue and registered speakers. Check that an unambiguous prefix recovers its ending, long speech continues across natural breaks, and characters and props carry over. Missing lines and speaker swaps should be reported before replacing the storyboard. Preserve manually timed shots.
 - Check that a failed prompt takes precedence over account capacity in the video queue. Once the prompt is ready, show the remaining resource wait. Test shared portraits with different historical catalog IDs and verify that a different source is rejected.

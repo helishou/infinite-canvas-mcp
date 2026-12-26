@@ -1,6 +1,6 @@
 ---
 name: strata-model-station
-description: 在本机 Strata 模型驿站（router :8080、系统托盘、launch profiles）接入或调优新模型（如 Muse Glimmer）、比较 strata 与 basalt 两引擎、排查「载入失败 / 改了参数不生效 / 托盘一直显示未载入」、分析冷启动/切换慢或 basalt pause/wake 保活（占不占显存内存、切回耗时）时使用；也用于排查 comfyui2api 本地引擎任务前后 /router/unload、/router/load 自定义交接调用没发出或没回来。包含手调 profile 写法、草稿 GGUF 完整性与 --draft 来源、托盘探测脚本的引擎识别与性能行口径、两引擎冷启动/切换耗时构成。
+description: 在本机 Strata 模型驿站（router :8080、系统托盘、launch profiles）接入或调优新模型（如 Muse Glimmer）、比较 strata 与 basalt 两引擎、排查「载入失败 / 改了参数不生效 / 托盘一直显示未载入」、分析冷启动/切换慢或 basalt pause/wake 保活（占不占显存内存、切回耗时）、排查更新后 `strata update` 读签名 feed 报 404（Control 0.1.94 走代理连接复用串主机）时使用；也用于排查 comfyui2api 本地引擎任务前后 /router/unload、/router/load 自定义交接调用没发出或没回来。包含手调 profile 写法、草稿 GGUF 完整性与 --draft 来源、托盘探测脚本的引擎识别与性能行口径、两引擎冷启动/切换耗时构成、更新命令与 Control 0.1.94 代理 404 热修。
 ---
 
 # Strata 模型驿站（驿站）接入与排障
@@ -58,6 +58,13 @@ description: 在本机 Strata 模型驿站（router :8080、系统托盘、launc
 - comfyui2api 的 `local-engines.calls` 配了 before `POST http://127.0.0.1:8080/router/unload`、after `POST http://127.0.0.1:8080/router/load`，在本地引擎（tela / comfyui）任务前后让出、要回显卡。pause/wake 保活与它兼容：after 那次 `POST /router/load {}` 走 wake 路径实测 18.8s。
 - 任务成功但 after 没发（router 一直 `current: None`、`local-engines.callsHandoff.state` 不是 `idle`）：先看任务事件 `task_events` 的 `custom_http_call` 是否只有 before 没有 after，再看 router.log 有没有对应的 pause / load 行。已定位的原因不在 pause/wake，而在 comfyui2api 自己：`comfyui2api/src/server/local-engines.ts` 的 `stop()` 有「刚启动不到 60s 的进程不许停」的闸（按 `slot.startedAt` 抛 409 `local_engine_starting`），任务 56s 就成功时 `requestManagedStop('tela')` 被拒，这里只写 console、没人再排 `checkSettlement`，`settlementRequested` 就挂着；若期间 comfyui2api 重启，内存里的 `settlementRequested` / `settledInstances` 清空，pending 的 after 静默丢失，而 `fireAfter` 还没开始所以 DB 里也没有 `local-engines.tela-pending-return` / after-unknown 标记（`runtime_settings` 里 `local-engines.managed-child.<driver>` 还挂着已不在的 pid 可作旁证）。所以短任务（<60s）后 router 没自动回来应优先按这条查，别先怀疑 pause/wake。
 - 手动补上该发的 after：`POST http://127.0.0.1:8080/router/load {}`。已提但用户未拍板的修法：在 `requestManagedStop` 捕获 `local_engine_starting` 时按 `60_000 - (Date.now() - slot.startedAt)` 排一次性 `setTimeout(() => checkSettlement(), …)`（dispose 时清掉），改完跑 `custom-calls-ordering` 等测试。
+
+## 更新流程与 Control 0.1.94 代理 404
+
+- 托盘点更新实际执行 `strata update --yes --stop-model --start-again`（日志 `C:/Users/wxy/Strata/tray/update-run.log`、手动跑的 `manual-update-*.log`），状态与历史在 `C:/Users/wxy/AppData/Local/Strata/components/.updates/state.json`（`engine.active`/`previous`、`control.previous`、`history`）。更新前会卸载模型，结束后不会自动载回，需要时手动把模型载起。
+- 2026-12-25 实测的回归：Control 0.1.93→0.1.94 已装好并交接，但接着更新引擎读签名 feed 报 `the update server answered 404 for …/strata-feed.json`、exit=6，引擎还停在 0.1.93。根因在 0.1.94 新加的连接复用 `strata_control/netpolicy.py` 的 `_ReuseMixin.do_open`：连接池只拿 `req.host` 当 key，走代理（127.0.0.1:7897）时所有目标的 `req.host` 都是代理地址，给 github.com 建的隧道被拿去请求 release-assets.githubusercontent.com 的资源 → 404/301。判据：`NO_PROXY=*` 直连读 feed 正常、0.1.93 走代理也正常，只有 0.1.94 走代理失败。
+- 修法：热修 `C:/Users/wxy/AppData/Local/Strata/components/control/0.1.94/strata_control/netpolicy.py`，池 key 改成 `隧道目标@代理`（备份 `netpolicy.py.bak-20261225-reuse-pool`），再用托盘同一条命令重跑更新，`strata update --check` 能读 feed 即恢复。Control 升版本会覆盖这个热修，同样的 404 再出现先看这份补丁还在不在（同一条坑也记在 `C:/Users/wxy/Strata/router/README.md` 的已知坑）。
+- `control/current`、`engine/current` junction 由 router 启动时按 active 版本重指（`model-router.py` 的 `sync_control_link` 等），升完 Control/引擎而 router 还没重启时可能仍指旧版本，需要时手动重指或用重启让它同步。
 
 ## 驿站已知的结构性弱点（下次说「优化驿站」时先看）
 

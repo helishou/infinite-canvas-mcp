@@ -16,7 +16,7 @@ const rows = (value: unknown): Rec[] => Array.isArray(value)
     : [];
 const text = (value: unknown): string => String(value ?? "").trim();
 
-function imageStorageKey(md: Rec): string {
+export function imageStorageKey(md: Rec): string {
     const pick = (field: unknown): string => {
         const image = Array.isArray(field)
             ? field[Number(md.characterPrimaryIndex || 0)] || field[0]
@@ -29,10 +29,13 @@ function imageStorageKey(md: Rec): string {
 /**
  * 从画布节点与制作稿 asset_plan 派生 assetId → storageKey。
  * nodes 可以来自剧目共享资产画布或分集画布；两者都用同一函数，保证 UI 与提交同源。
+ * asset_plan.sharedSource 以稳定 sourceProjectId/sourceNodeId 对齐共享画布源节点，
+ * 不要求共享节点额外带 productionAssetId（实测老共享库角色节点缺该字段但有真实主图）。
  */
 export function entityStorageMap(nodes: unknown, source: Rec): Map<string, string> {
     const byEntity = new Map<string, string>();
     const byAssetNode = new Map<string, string>();
+    const byNodeId = new Map<string, string>();
     for (const node of rows(nodes)) {
         const md = (node.metadata || {}) as Rec;
         const key = imageStorageKey(md);
@@ -44,6 +47,7 @@ export function entityStorageMap(nodes: unknown, source: Rec): Map<string, strin
         // 必须以资产库身份为准，否则"采用共享源图"后段上仍是旧图。
         if (entityId) byEntity.set(entityId, key);
         if (assetId) byAssetNode.set(assetId, key);
+        if (text(node.id)) byNodeId.set(text(node.id), key);
     }
     const map = new Map<string, string>();
     for (const row of rows(source?.asset_plan)) {
@@ -52,7 +56,10 @@ export function entityStorageMap(nodes: unknown, source: Rec): Map<string, strin
         const kind = text(row.kind || row.asset_kind).toLowerCase();
         const entityId = text(row.entity_id || row.entityId)
             || (kind === "prop" || /^asset-prop-/.test(assetId) ? assetId : "");
-        const key = byAssetNode.get(assetId) || (entityId ? byEntity.get(entityId) : "") || byEntity.get(assetId);
+        const sharedNodeId = text((row as Rec).sharedSource?.sourceNodeId);
+        // 稳定来源身份是共享节点真图的权威桥接，优先于实体缓存与 assetId 猜测。
+        const key = (sharedNodeId ? byNodeId.get(sharedNodeId) : "")
+            || byAssetNode.get(assetId) || (entityId ? byEntity.get(entityId) : "") || byEntity.get(assetId);
         if (key) map.set(assetId, key);
     }
     return map;

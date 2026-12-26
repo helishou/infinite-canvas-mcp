@@ -7,8 +7,9 @@ import fs from "node:fs";
 import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 
-import { projectDirector } from "../director.js";
+import { directorHash, projectDirector } from "../director.js";
 import { formalStoryboardTrack } from "../clip-inputs.js";
+import { imageStorageKey } from "../reference-storage.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
 import { segmentExecutionIndex } from "../segment-execution.js";
@@ -183,15 +184,128 @@ export function writeClipStoryboard(
     }
 }
 
-export function replaceSceneStoryboard(draft: EpisodeProductionData, op: Op<"replace_director_scene_storyboard">) {
+const asRecord = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
+const asRows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value.map(asRecord) : [];
+const asText = (value: unknown): string => String(value ?? "").trim();
+const shortHash = (value: string): string => crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
+
+/**
+ * MCP 拆镜写入后的资产桥接：分镜设计的场景在写入同批次登记 scene_registry / asset_plan(kind=scene)
+ * / subject_registry，并把画布实体节点与共享源节点的真图同步到可派生的资产位置。
+ * 只填空、不覆盖已有场景卡与用户手工图片；共享源按稳定来源身份对齐，不按名称猜测。
+ */
+export function alignStoryboardSceneAssets(
+    director: NonNullable<EpisodeProductionData["director"]>,
+    op: { sceneId: string; shots: Array<Record<string, any>> },
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
+    const source = asRecord(director.source);
+    const canvasId = asText(ctx.canvasId() || (ctx.owner.kind === "canvas" ? ctx.owner.id : ""));
+    const canvas = canvasId ? ctx.db.getCanvasProject(canvasId) : null;
+    const sceneNodes = new Map<string, Record<string, any>>();
+    for (const node of asRows(canvas?.nodes)) {
+        const md = asRecord(node.metadata);
+        const entity = asRecord(md.productionEntity);
+        const entityId = asText(entity.entityId);
+        if (entityId && (String(entity.kind || "") === "scene" || node.type === "scene")) sceneNodes.set(entityId, node);
+    }
+    const shots = asRows(op.shots);
+    const planRows = asRows(source.asset_plan);
+    const registryRows = asRows(source.scene_registry);
+    const subjectRows = asRows(source.subject_registry);
+    const sceneAssetByEntity = new Map<string, string>();
+    const touchedSceneIds = [...new Set(shots.map(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId)).filter(Boolean))];
+
+    for (const sceneId of touchedSceneIds) {
+        const node = sceneNodes.get(sceneId);
+        const md = asRecord(node?.metadata);
+        const reg = registryRows.find(row => asText(row.id) === sceneId);
+        const sceneShots = shots.filter(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId) === sceneId);
+        const designed = (sceneShots.map(shot => asText(shot.imagePrompt || shot.visual || shot.action)).find(Boolean) || "").slice(0, 600);
+        const sceneName = asText(md.sceneName || reg?.name || node?.title) || sceneId;
+        const existingPlan = planRows.find(row => asText(row.kind || row.asset_kind).toLowerCase() === "scene" && asText(row.entity_id || row.entityId) === sceneId);
+        const assetId = asText(existingPlan?.id || existingPlan?.asset_id) || `asset-scene-${shortHash(sceneId)}`;
+        sceneAssetByEntity.set(sceneId, assetId);
+
+        if (!existingPlan) {
+            planRows.push({
+                id: assetId, kind: "scene", entity_id: sceneId, asset_name: sceneName,
+                description: designed, purpose: designed, depends_on: [],
+                status: imageStorageKey(md) ? "ready" : "planned",
+            });
+        }
+        if (!reg) registryRows.push({ id: sceneId, name: sceneName, location: sceneName, ...(designed ? { description: designed } : {}) });
+        else if (!asText(reg.description) && designed) reg.description = designed;
+
+        if (!subjectRows.some(row => asText(row.kind).toLowerCase() === "scene" && asText(asRecord(row.entityRef).id) === sceneId)) {
+            const subjectId = sceneId;
+            const key = imageStorageKey(md);
+            subjectRows.push({
+                id: subjectId, kind: "scene",
+                entityRef: { ownerKind: ctx.owner.kind, ownerId: ctx.owner.id, kind: "scene", id: sceneId },
+                pictureBindings: key ? [{
+                    id: `pb-${subjectId}`, assetId,
+                    sourceNode: { projectId: canvasId, nodeId: asText(node?.id) },
+                    selection: { mode: "node_selection" },
+                    provides: ["environment"], retain: [], exclude: [],
+                    applicableState: {}, defaultFor: ["environment"],
+                }] : [],
+            });
+        }
+        const key = imageStorageKey(md);
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+    }
+
+    for (const shot of shots) {
+        const shotId = asText(shot.id);
+        const assetId = sceneAssetByEntity.get(asText(shot.scene_id || shot.source_scene_id || op.sceneId));
+        if (!shotId || !assetId) continue;
+        const input = asRecord(director.shotInputs[shotId]);
+        if (!asText(input.sceneAssetId)) director.shotInputs[shotId] = { keyframePolicy: "none", assetIds: [], ...input, sceneAssetId: assetId } as any;
+    }
+
+    // 共享源真图按稳定来源身份同步：分集实体节点是 write-through 引用，图在共享画布 canonical 节点上。
+    const sharedByProject = new Map<string, Array<Record<string, any>>>();
+    for (const plan of planRows) {
+        const ref = asRecord(plan.sharedSource);
+        const sourceProjectId = asText(ref.sourceProjectId);
+        const sourceNodeId = asText(ref.sourceNodeId);
+        const assetId = asText(plan.id || plan.asset_id);
+        if (!sourceProjectId || !sourceNodeId || !assetId) continue;
+        let nodes = sharedByProject.get(sourceProjectId);
+        if (!nodes) {
+            nodes = asRows(ctx.db.getCanvasProject(sourceProjectId)?.nodes);
+            sharedByProject.set(sourceProjectId, nodes);
+        }
+        const key = imageStorageKey(asRecord(nodes.find(node => asText(node.id) === sourceNodeId)?.metadata));
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+    }
+
+    source.asset_plan = planRows;
+    source.scene_registry = registryRows;
+    source.subject_registry = subjectRows;
+    director.sourceHash = directorHash(source);
+}
+
+export function replaceSceneStoryboard(
+    draft: EpisodeProductionData,
+    op: Op<"replace_director_scene_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     replaceDirectorSceneStoryboard(draft.director, op);
+    alignStoryboardSceneAssets(draft.director, op, ctx);
     projectDirector(draft);
 }
 
-export function rebuildSceneStoryboard(draft: EpisodeProductionData, op: Op<"rebuild_director_scene_storyboard">) {
+export function rebuildSceneStoryboard(
+    draft: EpisodeProductionData,
+    op: Op<"rebuild_director_scene_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     rebuildDirectorSceneStoryboard(draft.director, op);
+    alignStoryboardSceneAssets(draft.director, op, ctx);
     projectDirector(draft);
 }
 

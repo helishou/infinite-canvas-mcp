@@ -60,8 +60,8 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "delete_director_clip": return storyboard.removeClip(draft, op, ctx);
         case "bind_director_segment": return storyboard.bindSegment(draft, op, ctx);
         case "replace_director_clip_storyboard": return storyboard.writeClipStoryboard(draft, op, ctx);
-        case "replace_director_scene_storyboard": return storyboard.replaceSceneStoryboard(draft, op);
-        case "rebuild_director_scene_storyboard": return storyboard.rebuildSceneStoryboard(draft, op);
+        case "replace_director_scene_storyboard": return storyboard.replaceSceneStoryboard(draft, op, ctx);
+        case "rebuild_director_scene_storyboard": return storyboard.rebuildSceneStoryboard(draft, op, ctx);
         case "edit_director_shot": return storyboard.editStoryboardShot(draft, op, ctx);
 
         case "set_director_clip_prompt": return prompt.writeClipPrompt(draft, op, ctx);
