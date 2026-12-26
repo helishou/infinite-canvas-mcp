@@ -2294,6 +2294,9 @@ export class DramaPipeline {
             this.poolRunning[pool] += 1;
             this.active += 1;
         }
+        // 让出中的 text 槽位不占池：作业行在等任务期间仍 running，DB 计数含它自己，
+        // 不扣就会抹掉 yieldTextPoolWhile 的 -1，还槽等待死锁（concurrency=1 实测）。
+        this.poolRunning.text = Math.max(0, this.poolRunning.text - this.yieldedTextSlots);
     }
 
     private async rebuildRuntimeState(): Promise<void> {
@@ -2709,7 +2712,6 @@ export class DramaPipeline {
         // 槽位空时回退技能市场真实 slug drama-05-board。制作台 structured 用 silent 会话会跳过
         // Hermes 的 skills.auto_load，若这里也不拼 skill 正文，拆镜就没有方法约束、回包易非 JSON 走兜底。
         const storyboardSkill = await this.resolveSlotSkill(opts.textSkills?.storyboard, "storyboard", dramaId);
-        if (storyboardSkill.skillContent) ruleLines.push(`【本轮基于 ${storyboardSkill.skillName || "默认"} 技能，按其镜头设计、机位、跨镜动作桥接与连续性方法拆解；技能讲的是方法，最终输出结构一律以本提示词给定的 JSON schema 为准，不要改用技能里的 shots / segments 字段名】${storyboardSkill.skillContent}。`);
         // 分镜类与连续性类长期规则进拆镜；提示词类规则不进这里。
         const storyboardRules = await learnedRulesCompact(["storyboard", "continuity"], 1600);
         if (storyboardRules) ruleLines.push(`用户长期规则：${storyboardRules}。`);
@@ -2741,6 +2743,9 @@ export class DramaPipeline {
             ...(episodeBeats.cliffhanger ? { cliffhanger: episodeBeats.cliffhanger } : {}),
             ...(scenes.length
                 ? { sceneHints: scenes.map(scene => scene.title).filter(Boolean).join(" / ") } : {}),
+            // 技能正文走结构化字段内联（chapter-demand 单点）；不再经 chapterBody 的 ruleLines 二次注入。
+            ...(storyboardSkill.skillName ? { skillName: storyboardSkill.skillName } : {}),
+            ...(storyboardSkill.skillContent ? { skillContent: storyboardSkill.skillContent } : {}),
         });
         requireManualClaim(true);
         storyboardStarted = true;
@@ -4800,15 +4805,21 @@ export class DramaPipeline {
     }
 
     /**
-     * 等待外部 LLM 任务期间临时让出 text 池槽位，结束后重新排队取回。
-     * 只有确实持有槽位（跑在作业里）时才让出，独立调用不等；重新取回前遵守本剧目并发上限。
+     * 等待外部模型任务期间临时让出 text 池槽位：槽位按「请求」而非「长作业」占用，
+     * 多个集的分场/拆镜可以同时等各自的 LLM，而不互相堵在作业池里。
+     * 让出计数必须入 occupancy 真值：refreshPipelineOccupancy 每 tick 从 DB 重建，
+     * 作业行在任务成功前一直 running 占槽，不扣让出计数就会把 -1 抹掉，finally 的
+     * 还槽等待（concurrency=1 时 1>=1 恒真）变成死循环，写回永远跑不到。
      */
+    private yieldedTextSlots = 0;
     private async yieldTextPoolWhile<T>(dramaId: string, during: () => Promise<T>): Promise<T> {
         if (this.poolRunning.text <= 0) return during();
         this.poolRunning.text -= 1;
+        this.yieldedTextSlots += 1;
         try {
             return await during();
         } finally {
+            this.yieldedTextSlots = Math.max(0, this.yieldedTextSlots - 1);
             const limit = this.poolLimitOf(dramaId, "text");
             while (this.poolRunning.text >= limit) await this.sleep(250);
             this.poolRunning.text += 1;

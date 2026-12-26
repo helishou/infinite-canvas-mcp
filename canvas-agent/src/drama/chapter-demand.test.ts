@@ -111,6 +111,16 @@ test("注册表为空时提示词带空清单说明，不编造引用", () => {
     assert.ok(system.includes("本集还没有登记道具"));
 });
 
+test("技能注入单点：正文内联免工具回合，只给名字留 skill_view 指令，都不给不提技能", () => {
+    const inlined = buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments, skillName: "mr-li-shot-craft", skillContent: "一镜一事。" });
+    assert.ok(inlined.system.includes("<skill>\n一镜一事。\n</skill>"), "技能正文必须内联进 system");
+    assert.ok(!inlined.system.includes("skill_view"), "正文已在手时不得再跑工具回合");
+    const named = buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments, skillName: "mr-li-shot-craft" });
+    assert.ok(named.system.includes('skill_view(name="mr-li-shot-craft")'), "只有名字时保留工具指令且用真实槽名");
+    const plain = buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments });
+    assert.ok(!plain.system.includes("skill_view") && !plain.system.includes("分镜技能："), "无技能输入时提示词不提技能");
+});
+
 test("解析：白名单过滤 + 保序去重 + 非法 id 丢弃", () => {
     const reply = JSON.stringify({
         demand: "【场景：破庙】",

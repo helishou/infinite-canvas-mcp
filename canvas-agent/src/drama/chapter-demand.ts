@@ -62,6 +62,14 @@ export type ChapterDemandPromptInput = {
     cliffhanger?: string;
     /** 本集场次与时间信息（影策 time/setting 提示），帮助模型分场。 */
     sceneHints?: string;
+    /** 拆镜技能槽名（技能块与工具指令的显示名）。 */
+    skillName?: string;
+    /**
+     * 技能正文：调用方已解析出全文时直接内联进提示词，不再让模型跑 skill_view 工具回合。
+     * 静默会话（silent session）里工具回合实测会停摆到 ACP 看门狗上限（30 分钟零流式事件），
+     * 而纯文本回合分钟级完成；正文已在手时多这一跳只是把正常生成拖死。
+     */
+    skillContent?: string;
 };
 
 const DEFAULT_MAX_SHOT_SECONDS = 5; // H3 单段上限 15 秒；单镜压到 5 秒，才能让一段装下 2–3 个镜头而不是一镜独占一段
@@ -90,8 +98,9 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         ? input.sceneRefs.map(item => `- scene_id: "${item.id}"（场景名：${item.name}）`).join("\n")
         : environments;
     const numbered = !!input.timedShotCount;
+    const skillName = String(input.skillName || "").trim();
+    const skillContent = String(input.skillContent || "").trim();
     const systemLines = [
-        "你可以调用工具。写镜头正文前，先调用 skill_view(name=\"mr-li-shot-craft\") 读取镜头规则（站位、文戏/动作戏镜头语法、过肩句式、一镜一事等），按其中的规则写镜头；需要具体技法（摄影机运动、景别、轴线、运镜动作）时，再用 skill_view(name=\"mr-li-shot-craft\", file_path=\"references/cinematic-technique.json\") 按语义检索相关技法卡，只取所需条目化进镜头，不整文件引用。读完技能后再输出下面的 JSON。",
         "你是短剧分镜编剧。把给定章节改写成可拍摄的分镜草案，只输出一个 JSON 对象，不要解释、不要 Markdown 围栏。",
         "JSON 结构：",
         `{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{${numbered ? '"sourceShotNumber":原表镜号整数,' : ""}"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}`,
@@ -123,6 +132,16 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         const targetSeconds = Number(input.episodeSeconds);
         systemLines.push(
             `7. 目标单集约 ${targetSeconds} 秒：影策估算约 ${ShotTarget(targetSeconds, PacingRelaxed)} 镜、${LineTarget(targetSeconds, DialogueStandard)} 条角色台词（不含旁白）。这是软参考，按剧情实际需要取舍；原文没几句对白就宁可少，不要靠新增旁白凑数。`,
+        );
+    }
+    // 技能注入单点：正文已在手就内联（免工具回合），只有名字才留 skill_view 指令，都没有就不提技能。
+    if (skillContent) {
+        systemLines.push(
+            `【分镜技能：${skillName || "镜头设计"}】\n按下面的方法写镜头（技能讲的是方法，最终输出结构一律以本提示词给定的 JSON schema 为准，不要改用技能里的字段名）：\n<skill>\n${skillContent}\n</skill>`,
+        );
+    } else if (skillName) {
+        systemLines.push(
+            `你可以调用工具。写镜头正文前，先调用 skill_view(name="${skillName}") 读取镜头规则（站位、文戏/动作戏镜头语法、过肩句式、一镜一事等），按其中的规则写镜头；需要具体技法（摄影机运动、景别、轴线、运镜动作）时，再按语义检索技能参考文件，只取所需条目化进镜头，不整文件引用。读完技能后再输出下面的 JSON。`,
         );
     }
     systemLines.push("角色清单：", characters);
