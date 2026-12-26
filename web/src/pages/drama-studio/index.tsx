@@ -839,6 +839,7 @@ function DramaStudioInner() {
         outputs?: Array<Record<string, unknown>> | null;
         inputCounts?: Record<string, unknown> | null;
         generationLogId?: string | null;
+        scriptExecution?: { phase: string; operationId?: string; model?: string; modelConfirmed?: boolean; taskId?: string };
     };
     const [queueDetail, setQueueDetail] = useState<(QueueJob & { segmentUnavailable?: boolean }) | null>(null);
     useEffect(() => { setQueueDetail(null); }, [pipelineOwner]);
@@ -877,18 +878,35 @@ function DramaStudioInner() {
             ? queueAttempts.find((l) => String(l.id || "") === String(queueDetail.generationLogId))
             : undefined;
         if (byLogId) return byLogId;
+        if (queueDetail?.scriptExecution && !queueDetail.scriptExecution.taskId) return undefined;
         return pickQueueDetailLog(queueAttempts, {
-            runtimeTaskId: String(queueDetail?.runtimeTaskId || ""),
+            runtimeTaskId: queueDetail?.scriptExecution ? String(queueDetail.scriptExecution.taskId || "") : String(queueDetail?.runtimeTaskId || ""),
             segmentId: String(queueDetail?.segmentId || ""),
             jobStatus: String(queueDetail?.status || ""),
         });
-    }, [queueAttempts, queueDetail?.generationLogId, queueDetail?.segmentId, queueDetail?.status, queueDetail?.runtimeTaskId]);
-    /** 弹窗实际展示的模型：段行自带 model 优先；没有时回退到认领日志的 model/workflow（同一次生成的真值）。 */
-    const queueDetailModel = String(queueDetail?.model || queueDetailLog?.model || queueDetailLog?.workflow || "");
+    }, [queueAttempts, queueDetail?.generationLogId, queueDetail?.segmentId, queueDetail?.status, queueDetail?.runtimeTaskId, queueDetail?.scriptExecution]);
+    const scriptExecution = queueDetail?.scriptExecution;
+    const detailRuntimeId = scriptExecution ? String(scriptExecution.taskId || "") : String(queueDetail?.runtimeTaskId || "");
+    const [detailReceipt, setDetailReceipt] = useState<{ id: string; model: string; prompt: string } | null>(null);
+    useEffect(() => {
+        setDetailReceipt(null);
+        if (!detailRuntimeId || queueDetail?.isSegment) return;
+        const controller = new AbortController();
+        void fetchBackendTaskReceipt(detailRuntimeId, controller.signal).then(({ task }) => {
+            if (controller.signal.aborted || task?.id !== detailRuntimeId) return;
+            setDetailReceipt({ id: task.id, model: String(task.model || task.input?.model || ""), prompt: typeof task.input?.prompt === "string" ? task.input.prompt : "" });
+        }).catch(() => {});
+        return () => controller.abort();
+    }, [detailRuntimeId, queueDetail?.isSegment, queueDetail?.status]);
+    const exactReceipt = detailReceipt?.id === detailRuntimeId ? detailReceipt : null;
+    const queueDetailModel = scriptExecution
+        ? String(exactReceipt?.model || scriptExecution.model || (scriptExecution.phase === "authored" ? "人工分镜（无需模型）" : ["running", "queued"].includes(queueDetail?.status || "") ? "正在解析模型" : "未记录"))
+        : String(queueDetail?.model || queueDetailLog?.model || exactReceipt?.model || queueDetailLog?.workflow || "");
     /** 弹窗实际展示的提示词：段行自带 prompt 优先；没有时回退到认领日志的 prompt。 */
-    const queueDetailPrompt = String(queueDetail?.prompt || queueDetailLog?.prompt || "");
+    const queueDetailPrompt = String(queueDetail?.prompt || (scriptExecution && !detailRuntimeId ? "" : queueDetailLog?.prompt || exactReceipt?.prompt || ""));
     /** 任务标识：作业自身的 runtimeTaskId；段行没有时回退到认领日志的 runtimeTaskId（可复制核查）。 */
-    const queueDetailTaskId = String(queueDetail?.runtimeTaskId || queueDetailLog?.runtimeTaskId || "");
+    const queueDetailTaskId = String(detailRuntimeId || scriptExecution?.operationId || (!scriptExecution ? queueDetailLog?.runtimeTaskId : "") || queueDetail?.jobId || "");
+    const queueDetailIdLabel = detailRuntimeId || (!scriptExecution && queueDetailLog?.runtimeTaskId) ? "任务标识" : scriptExecution?.operationId ? "分场请求标识" : "作业标识";
     /** 工作流：段行自带 workflow 优先；没有时回退到认领日志的 workflow（与模型同为日志真值）。 */
     const queueDetailWorkflow = String(queueDetail?.workflow || queueDetailLog?.workflow || "");
     const queueDetailParams = useMemo<Array<[string, string]>>(() => {
@@ -987,7 +1005,7 @@ function DramaStudioInner() {
     const [importPrompts, setImportPrompts] = useState(true);
     // 详情弹窗的任务是否活跃收敛成基础类型，避免 episodes 数组身份变化重启轮询。
     // 影策 job-detail.tsx:72 refetchInterval: running/queued ? 3000 : false。
-    const queueDetailRuntimeTaskId = String(queueDetail?.runtimeTaskId || "");
+    const queueDetailRuntimeTaskId = detailRuntimeId;
     const queueDetailSegmentId = String(queueDetail?.segmentId || "");
     const queueDetailActive = ["running", "queued", "waiting", "pending", "checking", "compiling", "applying"]
         .includes(String(queueDetail?.status || "").toLowerCase());
@@ -2425,6 +2443,7 @@ function DramaStudioInner() {
                         durationMs: typeof job.durationMs === "number" ? job.durationMs : undefined,
                         runtimeTaskId: job.runtimeTaskId ? String(job.runtimeTaskId) : undefined,
                         rawAttempts: job.attempts,
+                        scriptExecution: job.scriptExecution as QueueJob["scriptExecution"],
                     } : {}),
                 };
             }),
@@ -2470,6 +2489,7 @@ function DramaStudioInner() {
                     durationMs,
                     // 逐次尝试记录：后端 attempts_json 投影，旧作业没有该字段 → 空数组（详情里如实说明未采集）。
                     rawAttempts: j.attempts,
+                    scriptExecution: j.scriptExecution as QueueJob["scriptExecution"],
                 } as QueueJob;
             }),
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
@@ -2577,7 +2597,8 @@ function DramaStudioInner() {
             // synchronously republish an unchanged modal snapshot.
             if (previous.title === fresh.title && previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
                 && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
-                && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId) return previous;
+                && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId
+                && JSON.stringify(previous.scriptExecution) === JSON.stringify(fresh.scriptExecution) && previous.model === fresh.model) return previous;
             return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };
         });
     }, [currentQueueDetail]);
@@ -4185,14 +4206,14 @@ function DramaStudioInner() {
                             <div>
                                 <div className="text-muted-foreground">结束</div>
                                 <div className="mt-0.5 font-medium tabular-nums">{formatJobTime(queueFacts.ended)}</div>
-                                <div className="text-muted-foreground">用时 {queueFacts.elapsed}{queueFacts.attempts === null ? "" : ` · 重试 ${queueFacts.attempts >= 100 ? `${queueFacts.attempts}+` : queueFacts.attempts} 次`}</div>
+                                <div className="text-muted-foreground">用时 {queueFacts.elapsed}{queueFacts.attempts === null ? "" : ` · 尝试 ${queueFacts.attempts >= 100 ? `${queueFacts.attempts}+` : queueFacts.attempts} 次`}</div>
                             </div>
                         </div>
                         {(queueDetailModel || queueDetail.kind || queueDetailTaskId || queueDetailWorkflow) ? (
                             <div className="grid grid-cols-4 gap-3 text-[11px]" data-studio-queue-model>
-                                <div className="col-span-2"><div className="text-muted-foreground">模型</div><div className="mt-0.5 font-medium">{queueDetailModel || "—"}</div></div>
-                                <div><div className="text-muted-foreground">任务类型</div><div className="mt-0.5 font-medium">{queueDetail.kind || "—"}</div></div>
-                                <div><div className="text-muted-foreground">任务标识</div><div className="mt-0.5 flex items-center gap-1 font-medium"><span className="truncate" title={queueDetailTaskId || undefined}>{queueDetailTaskId || "—"}</span>{queueDetailTaskId ? (
+                                <div className="col-span-2"><div className="text-muted-foreground">模型</div><div className="mt-0.5 font-medium">{queueDetailModel || "未记录"}{scriptExecution?.model && !scriptExecution.modelConfirmed && !exactReceipt?.model ? <span className="ml-1 text-muted-foreground">（待确认）</span> : null}</div></div>
+                                <div><div className="text-muted-foreground">任务类型</div><div className="mt-0.5 font-medium">{queueDetail.kind || "—"}{scriptExecution ? <div className="font-normal text-muted-foreground">{({ proposal: "分场规划", storyboard: "生成分镜", repair: "修复原回包", authored: "导入原分镜" } as Record<string, string>)[scriptExecution.phase] || ""}</div> : null}</div></div>
+                                <div><div className="text-muted-foreground">{queueDetailIdLabel}</div><div className="mt-0.5 flex items-center gap-1 font-medium"><span className="truncate" title={queueDetailTaskId || undefined}>{queueDetailTaskId || "—"}</span>{queueDetailTaskId ? (
                                     <button type="button" onClick={() => void navigator.clipboard.writeText(queueDetailTaskId).then(() => message.success("已复制任务标识"))}
                                         className="shrink-0 text-muted-foreground hover:text-foreground" data-studio-queue-copy-task><Copy className="size-3" /></button>
                                 ) : null}</div></div>
@@ -4250,7 +4271,7 @@ function DramaStudioInner() {
                                             <div key={`${record.at || "na"}-${i}`} className="flex items-baseline gap-2 rounded border border-border bg-muted/30 px-2 py-1 text-[11px]" data-studio-queue-try>
                                                 <span className={cn("shrink-0 font-medium", historical && "font-normal text-muted-foreground")} data-studio-queue-try-order>{historical ? "历史" : "本轮"}第 {order} 次</span>
                                                 {record.error ? (
-                                                    <span className="min-w-0 truncate text-rose-400" title={record.error}>{localizeJobText(record.error)}</span>
+                                                    <span className="min-w-0 whitespace-pre-wrap break-words text-rose-400" title={record.error}>{localizeJobText(record.error)}</span>
                                                 ) : (
                                                     <span className="min-w-0 truncate text-emerald-500" title={resultSummary || "成功"}>成功{resultSummary ? ` · ${resultSummary}` : ""}</span>
                                                 )}

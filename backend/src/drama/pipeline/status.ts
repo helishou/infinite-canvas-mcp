@@ -275,9 +275,17 @@ export function projectQueueStatus(input: StatusInput) {
         };
         if (!job.stage.startsWith("segment_")) {
             const scriptPayload = job.kind === "script" ? queue.payload(job) : undefined;
+            const stored = scriptPayload?.scriptExecution as Record<string, unknown> | undefined;
+            const scriptExecution = stored && stored.attempt === job.attempt && stored.startedAt === job.started_at
+                && stored.createdAt === job.created_at && typeof stored.phase === "string"
+                ? { phase: stored.phase, operationId: typeof stored.operationId === "string" ? stored.operationId : undefined,
+                    model: typeof stored.model === "string" ? stored.model : undefined, modelConfirmed: stored.modelConfirmed === true,
+                    taskId: typeof stored.taskId === "string" && stored.taskId === job.task_id ? stored.taskId : undefined }
+                : undefined;
             const manualRescriptId = scriptPayload?.manualRescriptId || (job.status === "succeeded" ? scriptPayload?.lastManualRescriptId : undefined);
             jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common,
                 ...(typeof manualRescriptId === "string" ? { manualRescriptId } : {}),
+                ...(scriptExecution ? { scriptExecution } : {}),
                 ...(job.status === "awaiting_review" ? { scriptProposalReview: scriptReview(job, queue) } : {}) });
         }
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {

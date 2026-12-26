@@ -276,6 +276,57 @@ function filterRefIds(value: unknown, allowed?: Set<string>, refs?: ChapterDeman
  * `environments` 给定时会校验 environmentId 是否在清单内（模型最容易在这里瞎编）。
  * 结构化引用 id 同样走白名单：编造的 character_ids / prop_ids / scene_id 一律丢弃。
  */
+/** Remove only commas before a closing container, outside quoted strings.
+ * Parsing afterward is still strict, with no synthetic closing delimiters.
+ */
+export function normalizeChapterDemandTrailingCommas(text: string): string {
+    let result = "", quoted = false, escaped = false;
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (quoted) {
+            result += char;
+            if (escaped) escaped = false;
+            else if (char === "\\") escaped = true;
+            else if (char === '"') quoted = false;
+            continue;
+        }
+        if (char === '"') quoted = true;
+        if (char === ",") {
+            let next = i + 1;
+            while (next < text.length && /\s/.test(text[next])) next++;
+            if (text[next] === "}" || text[next] === "]") continue;
+        }
+        result += char;
+    }
+    return result;
+}
+
+/** Repair only missing presentation text in an otherwise complete storyboard.
+ * This does not invent shots, alter dialogue, or relax the strict normal parser.
+ */
+export function restoreMissingChapterDemandText(text: string): string | null {
+    const record = parseDemandRecord(String(text ?? ""));
+    if (!record || asText(record.demand) || !Array.isArray(record.scenes) || !record.scenes.length) return null;
+    const lines: string[] = [];
+    let ordinal = 0;
+    for (const item of record.scenes) {
+        if (!item || typeof item !== "object") return null;
+        const scene = item as Record<string, unknown>;
+        const name = asText(scene.sceneName) || asText(scene.environmentId);
+        if (!name || !Array.isArray(scene.beats) || !scene.beats.length) return null;
+        lines.push(`【场景：${name}】`);
+        for (const item of scene.beats) {
+            if (!item || typeof item !== "object") return null;
+            const beat = item as Record<string, unknown>;
+            const visual = asText(beat.action) || asText(beat.visual);
+            if (!visual) return null;
+            const dialogue = asText(beat.dialogue), speaker = asText(beat.speaker);
+            lines.push(`【镜头 ${++ordinal}】`, visual, ...(dialogue ? [`${speaker ? speaker + "：" : ""}${dialogue}`] : []));
+        }
+    }
+    return JSON.stringify({ ...record, demand: lines.join("\n") });
+}
+
 export function parseChapterDemand(text: string, options: ChapterDemandParseOptions = {}): ChapterDemandDraft {
     const record = parseDemandRecord(String(text ?? ""));
     if (!record) throw new Error("CHAPTER_DEMAND_JSON: 回包里没有可解析的 scenes JSON 对象");

@@ -246,7 +246,7 @@ export function parseEpisodeScriptBeats(text: string): { text: string; hook: str
 
 export async function proposeEpisodeScript(
     stores: Pick<Stores, "settings">,
-    input: { episodeNumber: number; title: string; synopsis: string; outline?: string; worldContext?: string; threeActs?: readonly string[]; ending?: string; source: string; previousTail?: string; model?: string; instruction?: string; reasoningEffort?: string; signal?: AbortSignal },
+    input: { episodeNumber: number; title: string; synopsis: string; outline?: string; worldContext?: string; threeActs?: readonly string[]; ending?: string; source: string; previousTail?: string; model?: string; instruction?: string; reasoningEffort?: string; signal?: AbortSignal; onProvider?: (qualifiedModel: string) => void },
 ) {
     const aiConfig = stores.settings.get("ai.config");
     const model = resolveOutlineModel(aiConfig, input.model);
@@ -255,6 +255,7 @@ export async function proposeEpisodeScript(
     // 单章超限直接拒绝：不能静默截断原文，否则台词会被吞掉（与入口护栏同一阈值）。
     assertEpisodeSourceWithinLimit(input.source, `第 ${input.episodeNumber} 集原文`);
     const provider = resolveTextProvider(aiConfig, model, { systemPrompt: EPISODE_SYSTEM_PROMPT, reasoningEffort: input.reasoningEffort || "auto" });
+    input.onProvider?.(provider.id);
     const raw = await requestOpenAiText(provider, buildEpisodeScriptPrompt(input), [], input.signal);
     const cleaned = String(raw || "").replace(/^```[a-zA-Z]*\n?/, "").replace(/```$/, "").trim();
     if (!cleaned) throw new Error("模型返回了空内容");
@@ -262,5 +263,5 @@ export async function proposeEpisodeScript(
     if (!beats.text) throw new Error("模型返回了空内容");
     // 产出台词逐句核对（回显缺失，不阻断）：分场文本与梗概拼起来比对原文引号台词。
     const dialogueCheck = checkDialogueCompleteness(input.source, `${beats.synopsis}\n${beats.text}`);
-    return { text: beats.text, model, hook: beats.hook, cliffhanger: beats.cliffhanger, synopsis: beats.synopsis, dialogueCheck };
+    return { text: beats.text, model, qualifiedModel: provider.id, hook: beats.hook, cliffhanger: beats.cliffhanger, synopsis: beats.synopsis, dialogueCheck };
 }

@@ -387,6 +387,29 @@ export class PipelineStore {
         }
     }
 
+    /** Display-only evidence, scoped to the exact running script incarnation.
+     * Never place a synchronous proposal operation ID in task_id (the latter drives recovery).
+     */
+    recordScriptExecution(claim: JobRow, evidence: { phase: "proposal" | "storyboard" | "repair" | "authored"; operationId?: string; model?: string; modelConfirmed?: boolean; taskId?: string }): boolean {
+        const row = this.job(claim.id);
+        if (!row || !this.ownsManualRescript(claim) || row.created_at !== claim.created_at) return false;
+        const payload = this.jobPayload(row);
+        const execution = { ...evidence, attempt: row.attempt, startedAt: row.started_at, createdAt: row.created_at };
+        return Number(this.db.prepare(`UPDATE drama_pipeline_jobs SET payload_json=?, updated_at=? WHERE id=? AND status='running' AND ${snapshotWhere}`)
+            .run(JSON.stringify({ ...payload, scriptExecution: execution }), new Date().toISOString(), row.id, ...snapshotValues(row)).changes) === 1;
+    }
+
+    /** Route can only attach the actually resolved provider to its own proposal operation. */
+    recordScriptProposalProvider(dramaId: string, episodeId: string, operationId: string, model: string) {
+        const rows = this.listJobs(dramaId).filter(row => row.episode_id === episodeId && row.kind === "script" && row.status === "running");
+        for (const row of rows) {
+            const evidence = this.jobPayload(row).scriptExecution as Record<string, unknown> | undefined;
+            if (evidence?.phase !== "proposal" || evidence.operationId !== operationId ||
+                evidence.attempt !== row.attempt || evidence.startedAt !== row.started_at || evidence.createdAt !== row.created_at) continue;
+            this.recordScriptExecution(row, { phase: "proposal", operationId, model, modelConfirmed: true });
+        }
+    }
+
     /** 任务号与回收凭证同时写入；暂停或被直写接管的行不再归本地执行所有。 */
     markRunning(id: string, taskId: string | null) {
         const row = this.job(id);
@@ -863,6 +886,7 @@ export class PipelineStore {
         const payload = this.jobPayload(job);
         delete payload.episodeRun;
         delete payload.episodeOnly;
+        delete payload.scriptExecution;
         delete payload.renderTargets;
         if (job.kind === "render") {
             delete payload.renderSubmissionPending;

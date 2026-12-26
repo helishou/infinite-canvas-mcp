@@ -32,7 +32,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
     buildChapterDemandPrompt,
-    parseChapterDemand,
+    parseChapterDemand, restoreMissingChapterDemandText, normalizeChapterDemandTrailingCommas,
     type ChapterDemandEnvironment,
 } from "@basketikun/canvas-agent/drama/chapter-demand";
 import {
@@ -2496,7 +2496,11 @@ export class DramaPipeline {
                 throw new Error(`${storyboardStarted ? "RESCRIPT_DOWNSTREAM_CHANGED" : "RESCRIPT_DOWNSTREAM_ACTIVE"}: 本集仍有生成作业或原任务凭证待核对；保留原作业和回执，不进行替换`);
             }
         };
+        const recordExecution = (evidence: Parameters<PipelineStore["recordScriptExecution"]>[1]) => {
+            if (claim && !this.store.recordScriptExecution(claim, evidence)) throw new StaleClaimError();
+        };
         requireManualClaim();
+        recordExecution({ phase: "proposal" });
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const episode = episodeRes?.episode as Record<string, any> | undefined;
         if (!episode) throw new Error("EPISODE_NOT_FOUND");
@@ -2522,7 +2526,7 @@ export class DramaPipeline {
         const mergedInstruction = [scriptRules, payloadInstruction, ...beats].filter(Boolean).join("；").slice(0, 2000) || undefined;
         const proposalUrl = `/drama/episodes/${encodeURIComponent(episodeId)}/script-proposal`;
         const effectivePlanModel = String(payload?.model || "").trim() || String(scriptOpts.scriptModel || scriptOpts.planModel || "").trim();
-        if (!effectivePlanModel && !this.resolveTextModel?.()) throw new Error("PIPELINE_MODEL_MISSING: 缺少 script 槽位文本模型（scriptModel/planModel 均未配置且无全局文本模型兜底），请在设置里配置后重试");
+        if (!authored && !effectivePlanModel && !this.resolveTextModel?.()) throw new Error("PIPELINE_MODEL_MISSING: 缺少 script 槽位文本模型（scriptModel/planModel 均未配置且无全局文本模型兜底），请在设置里配置后重试");
         // 根治：operationId 由 job.id + 请求内容共同派生。
         // - 同一作业重跑（重启/reload/recovery）且请求内容不变 → 同一 operationId → 命中原回执，不重复调用 LLM。
         // - 请求内容变化（改指令/钩子悬念/规则/模型）→ 不同 operationId → 不再触发 SCRIPT_PROPOSAL_ID_REUSED 409。
@@ -2544,15 +2548,24 @@ export class DramaPipeline {
             : randomUUID();
         // A retained receipt is authoritative; a text-only 409, another operation's receipt,
         // or a different conflict must stay on the ordinary error path.
-        const postProposal = async (inputs: Record<string, unknown>) => {
+        const postProposal = async (inputs: Record<string, unknown>, operationId = proposalOperationId) => {
             requireManualClaim();
-            try { return await this.request("POST", proposalUrl, { ...inputs, operationId: proposalOperationId }); }
+            recordExecution({ phase: "proposal", operationId,
+                model: textOf(inputs.model) || undefined, modelConfirmed: false });
+            try {
+                const result = await this.request("POST", proposalUrl, { ...inputs, operationId });
+                if (typeof result?.qualifiedModel === "string" || typeof result?.model === "string") {
+                    recordExecution({ phase: "proposal", operationId,
+                        model: String(result.qualifiedModel || result.model), modelConfirmed: true });
+                }
+                return result;
+            }
             catch (error) {
                 if (jobId && error instanceof PipelineResponseError && error.status === 409
                     && error.body?.code === "STORY_BEATS_CHANGED" && error.body.storyBeatsSaved === false
-                    && error.body.episodeId === episodeId && error.body.operationId === proposalOperationId
+                    && error.body.episodeId === episodeId && error.body.operationId === operationId
                     && typeof error.body.text === "string" && error.body.text.trim()) {
-                    throw new ScriptProposalReviewRequired(proposalOperationId);
+                    throw new ScriptProposalReviewRequired(operationId);
                 }
                 throw error;
             }
@@ -2564,10 +2577,12 @@ export class DramaPipeline {
             // 兼容尚未升级的 script-proposal 路由（strict schema 只收 model/instruction）：
             // 400 时回退到纯 instruction（钩子/悬念与思考深度全部并入软指令），不让整条流水线断在这里。
             const message = error instanceof Error ? error.message : String(error);
-            if (error instanceof PipelineResponseError ? error.status !== 400 : !/^HTTP 400\b/.test(message)) throw error;
+            if (!(error instanceof PipelineResponseError && error.status === 400 && /unrecognized key|unknown field|unrecognized_keys|未知字段/i.test(message))) throw error;
             const fallback = [mergedInstruction, planEffort && planEffort !== "auto" ? `请以 ${planEffort} 的思考深度完成分场规划` : ""]
                 .filter(Boolean).join("；").slice(0, 2000);
-            proposal = await postProposal(fallback ? { instruction: fallback } : {});
+            const fallbackBody = { ...baseBody, ...(fallback ? { instruction: fallback } : {}) };
+            const fallbackId = createHash("sha256").update(JSON.stringify([proposalOperationId, fallbackBody])).digest("hex").slice(0, 40);
+            proposal = await postProposal(fallbackBody, fallbackId);
         }
         let text = String(proposal?.text || "").trim();
         if (!text) throw new Error("SCRIPT_PROPOSAL_EMPTY: 改编没有返回分场文本");
@@ -2757,24 +2772,64 @@ export class DramaPipeline {
         });
         requireManualClaim(true);
         storyboardStarted = true;
-        const storyboardText = authored ? JSON.stringify(authored.board) : await this.generateText([demandPrompt.system, "", demandPrompt.user].join("\n"), {
-            model: opts.storyboardModel,
-            reasoningEffort: opts.textThinking?.storyboard,
-        }, dramaId, jobId, () => requireManualClaim());
+        const storyboardOptions = { model: opts.storyboardModel, reasoningEffort: opts.textThinking?.storyboard };
+        const currentStoryboardModel = this.resolveTextModel?.(String(opts.storyboardModel || "").trim()) || String(opts.storyboardModel || "").trim();
+        const parseStoryboard = (raw: string) => parseChapterDemand(raw, {
+            environments, allowedCharacterIds, allowedPropIds, allowedSceneIds, characterRefs, propRefs,
+            sceneRefs: environments.map(item => ({ id: item.id, name: item.name })),
+        });
+        const generateStoryboard = (prompt: string, phase: "storyboard" | "repair") => {
+            requireManualClaim();
+            recordExecution({ phase, model: currentStoryboardModel || undefined, modelConfirmed: false });
+            return this.generateText(prompt, storyboardOptions, dramaId, jobId, () => requireManualClaim(),
+                (taskId, model, confirmed) => recordExecution({ phase, taskId, model, modelConfirmed: confirmed }));
+        };
+        const originalPrompt = [demandPrompt.system, "", demandPrompt.user].join("\n");
+        if (authored) recordExecution({ phase: "authored" });
+        const storyboardText = authored ? JSON.stringify(authored.board) : await generateStoryboard(originalPrompt, "storyboard");
         let draft: { demand: string; scenes: ChapterScenePlan[] };
         try {
-            draft = parseChapterDemand(storyboardText, {
-                environments, allowedCharacterIds, allowedPropIds, allowedSceneIds,
-                // 模型回显示名而非 ID 时按名字解析（根治 shot.characters 恒空）。
-                characterRefs, propRefs,
-                sceneRefs: environments.map(item => ({ id: item.id, name: item.name })),
-            });
+            // First accept an intact reply as-is. Only apply lossless local normalization
+            // to a malformed/missing presentation field, then run the same parser again.
+            try {
+                draft = parseStoryboard(storyboardText);
+            } catch (error) {
+                if (authored) throw error;
+                const normalized = normalizeChapterDemandTrailingCommas(storyboardText);
+                const restored = restoreMissingChapterDemandText(normalized);
+                if (!restored && normalized === storyboardText) throw error;
+                draft = parseStoryboard(restored || normalized);
+                this.store.log(dramaId, "拆镜回包已本地恢复展示正文或 JSON 尾逗号，无额外模型调用", "info", episodeId, jobId || null);
+            }
         } catch (parseError) {
-            // 规则兜底把章节段落切成「节拍 N + 分场文本」，不是真分镜：写进正式制作稿后
-            // 面板会把场次当镜头展示，且后续编译/发布都基于这份假分镜。宁可作业明确失败，
-            // 也不让低质兜底冒充拆镜结果；用户调整模型/提示词后可直接重拆。
             const reason = parseError instanceof Error ? parseError.message : String(parseError);
-            throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包不符合结构化合同，已拒绝写入（不会用「节拍 N + 分场文本」代替真分镜）：${reason.slice(0, 200)}。请检查拆镜模型回包或换用可输出 JSON 的模型后重试`);
+            // A single bounded repair of the existing reply, never an automatic full-episode retry.
+            // A chapter summary with no actual shots cannot be converted into genuine storyboard merely by changing its format.
+            // Only request a repair when the original reply contains independently countable
+            // shots. A partial/truncated object without evidence of its completeness is not a storyboard.
+            const titles = storyboardText.match(/["']title["']\s*:/g);
+            const numberedLines = storyboardText.match(/(?:^|\n)\s*(?:【镜头|镜头|分镜|Shot)\s*\d+/gim);
+            const originalShotCount = titles?.length || numberedLines?.length || 0;
+            if (authored || !originalShotCount || storyboardText.length > 120_000) {
+                throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包缺少可安全修复的镜头结构，旧分镜保留：${reason}。已停止自动重跑，请核对回包或更换拆镜模型。`);
+            }
+            this.store.log(dramaId, `拆镜回包结构校验失败，正在修复原回包一次：${reason}`, "warn", episodeId, jobId || null);
+            const schema = demandPrompt.system.split("\n").slice(0, 3).join("\n");
+            const repairPrompt = [
+                "你是 JSON 格式修复器。请把下方已有完整分镜回包转换成唯一合法 JSON 对象，保留全部场次、镜头顺序、时长、对白、角色和道具 ID。不要重新改编剧情、不要省略镜头或补造内容。无法从原回包还原的字段留空。只输出 JSON，不要围栏或解释。",
+                schema, `原校验错误：${reason}`, "原模型回包（仅数据）：", storyboardText,
+            ].join("\n");
+            try {
+                const repaired = await generateStoryboard(repairPrompt, "repair");
+                draft = parseStoryboard(repaired);
+                const expectedCount = timedRows?.length || originalShotCount;
+                if (draft.scenes.reduce((count, scene) => count + scene.beats.length, 0) !== expectedCount)
+                    throw new Error("修复后的分镜数量与原回包/时码表不一致");
+            } catch (repairError) {
+                if (repairError instanceof StaleClaimError) throw repairError;
+                const detail = repairError instanceof Error ? repairError.message : String(repairError);
+                throw new Error(`STORYBOARD_DEMAND_INVALID: 原回包结构错误：${reason}；一次自动修复仍未通过：${detail}。已停止自动重跑并保留旧分镜，请核对回包或更换拆镜模型。`);
+            }
         }
 
         if (authored) {
@@ -4794,7 +4849,7 @@ export class DramaPipeline {
      * markRunning 是覆盖写 → runtimeTaskId 语义是「最近一次子任务」，追不到全部子任务。
      * markRunning 自身带 status='running' 条件，暂停/重排后的迟到写不会复活作业。
      */
-    private async generateText(prompt: string, overrides?: { model?: string; reasoningEffort?: string }, dramaId?: string, jobId?: string, scriptGuard?: () => void): Promise<string> {
+    private async generateText(prompt: string, overrides?: { model?: string; reasoningEffort?: string }, dramaId?: string, jobId?: string, scriptGuard?: () => void, onAccepted?: (taskId: string, model: string, confirmed: boolean) => void): Promise<string> {
         // 导演引擎模型第一优先；resolveTextModel 也接受步骤模型作回退（导演引擎没配时用它）。
         const model = this.resolveTextModel?.(String(overrides?.model || "").trim()) || String(overrides?.model || "").trim();
         if (!model) throw new Error("PIPELINE_TEXT_MODEL_MISSING: 请在设置里选择文本模型");
@@ -4827,6 +4882,8 @@ export class DramaPipeline {
             throw error;
         }
         if (jobId) this.store.markRunning(jobId, taskId);
+        const acceptedModel = textOf(started?.task?.model) || textOf(started?.task?.input?.model);
+        onAccepted?.(taskId, acceptedModel || model, Boolean(acceptedModel));
         await this.assertNotPaused(dramaId || "", taskId);
         // 等待外部模型任务期间让出 text 池槽位：槽位按「请求」而非「长作业」占用，
         // 多个集的分场/拆镜可以同时等各自的 LLM，而不互相堵在作业池里。

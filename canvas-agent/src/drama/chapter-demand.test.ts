@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildChapterDemandPrompt, fallbackChapterDemand, parseChapterDemand } from "./chapter-demand.js";
+import { buildChapterDemandPrompt, fallbackChapterDemand, parseChapterDemand, restoreMissingChapterDemandText, normalizeChapterDemandTrailingCommas } from "./chapter-demand.js";
 import { planChapterStoryboard } from "./chapter-storyboard.js";
 
 const environments = [{ id: "env-temple", name: "破庙" }, { id: "env-street", name: "长街" }];
@@ -168,4 +168,23 @@ test("兜底输出空角色/道具引用，sceneId=environmentId", () => {
         assert.deepEqual(beat.propIds, []);
         assert.equal(beat.sceneId, "env-temple");
     }
+});
+
+test("missing demand local recovery preserves all shot data and refuses incomplete scenes", () => {
+    const scenes = [{ sceneName: "破庙", environmentId: "env-temple", beats: [{ title:"推门", action:"推门", seconds:3, speaker:"陈九", dialogue:"有人吗？", character_ids:["CHAR-CHEN"] }] }];
+    const raw = JSON.stringify({ scenes });
+    const restored = restoreMissingChapterDemandText(raw);
+    assert.ok(restored);
+    assert.deepEqual(JSON.parse(restored).scenes, scenes);
+    assert.ok(parseChapterDemand(restored).demand.includes("陈九：有人吗？"));
+    assert.equal(restoreMissingChapterDemandText(JSON.stringify({ scenes:[{ sceneName:"破庙", beats:[] }] })), null);
+    assert.equal(restoreMissingChapterDemandText(JSON.stringify({ demand:"existing", scenes })), null);
+});
+
+test("local trailing comma repair preserves quoted commas and refuses to close truncated JSON", () => {
+    const original = '{"demand":"quoted ,} text","scenes":[{"environmentId":"env-temple","beats":[{"title":"推门","action":"推门","seconds":3,},],},],}';
+    const fixed = normalizeChapterDemandTrailingCommas(original);
+    assert.equal(JSON.parse(fixed).demand, "quoted ,} text");
+    assert.equal(parseChapterDemand(fixed).scenes[0].beats.length, 1);
+    assert.throws(() => JSON.parse(normalizeChapterDemandTrailingCommas('{"scenes":[')));
 });

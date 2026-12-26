@@ -727,6 +727,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                 model: parsed.data.model,
                 instruction,
                 reasoningEffort: parsed.data.reasoningEffort,
+                onProvider: model => pipeline.recordScriptProposalProvider(episode.dramaId, episode.id, operationId, model),
             });
         };
         let flight = generating.get(operationId);

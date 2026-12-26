@@ -193,6 +193,27 @@ try {
     jobs[0] = { ...jobs[0], status: "succeeded", waitKind: null, waitReason: null };
     await detail.getByText("状态：已完成").waitFor();
     assert.equal(await detail.locator("[data-studio-queue-wait-reason]").count(), 0);
+    // A synchronous proposal has no runtime task yet. Its operation and model
+    // must stay visible while the exact model receipt catches up.
+    await detail.getByRole("button", { name: "Close" }).click().catch(() => page.keyboard.press("Escape"));
+    jobs = [{ id: "split", stage: "script", status: "running", attempt: 1, scriptExecution: {
+        phase: "proposal", operationId: "proposal-abc", model: "channel::plan", modelConfirmed: true } }];
+    await queueRow("split").click();
+    await detail.getByText("channel::plan", { exact: true }).waitFor();
+    await detail.getByText("分场请求标识", { exact: true }).waitFor();
+    await detail.getByText("proposal-abc", { exact: true }).waitFor();
+    jobs[0] = { ...jobs[0], runtimeTaskId: "task-repair", scriptExecution: {
+        phase: "repair", taskId: "task-repair", model: "channel::split", modelConfirmed: true } };
+    await detail.getByText("channel::split", { exact: true }).waitFor();
+    await detail.getByText("task-repair", { exact: true }).waitFor();
+    await detail.getByText("修复原回包", { exact: true }).waitFor();
+    assert.equal(await detail.getByText("proposal-abc", { exact: true }).count(), 0);
+    const previousError = "STORYBOARD_DEMAND_INVALID: 自动修复后仍缺少 scenes，旧稿已保留，不能重复生成。";
+    jobs[0] = { ...jobs[0], status: "failed", error: previousError, attempts: [{ at: "2026-01-01", attempt: 1, error: previousError }] };
+    await detail.getByText("状态：失败").waitFor();
+    const attemptError = detail.locator("[data-studio-queue-try]").getByText(previousError, { exact: true });
+    await attemptError.waitFor();
+    assert.equal(await attemptError.evaluate(el => getComputedStyle(el).whiteSpace), "pre-wrap");
     assert.deepEqual(errors, []);
     console.log("Studio progress checks passed: first read, draft, rejected, submitting, accepted + offline, empty, queued, active, pause/resume, plan, failed, stale read, mobile.");
 } finally {

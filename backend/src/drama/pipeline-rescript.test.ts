@@ -65,7 +65,7 @@ type Fixture = {
     close: () => Promise<void>;
 };
 
-async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any }): Promise<Fixture> {
+async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; repairableStoryboard?: boolean; missingDemand?: boolean; holdProposal?: Promise<void>; proposalEntered?: () => void; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-rescript-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -112,7 +112,7 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c) => chunks.push(Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
             const url = String(req.url || "").split("?")[0];
             const body = Buffer.concat(chunks).toString("utf8");
             res.setHeader("Content-Type", "application/json");
@@ -128,7 +128,9 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
             ] });
             if (req.method === "POST" && url === `/drama/episodes/${EP}/script-proposal`) {
                 state.proposalBodies.push(JSON.parse(body || "{}"));
-                return send({ ok: true, text: "【场景：山神庙】\n新稿分场正文：刀客推门、少年抬头、雨停月出。", synopsis: "新稿梗概" });
+                options?.proposalEntered?.();
+                if (options?.holdProposal) await options.holdProposal;
+                return send({ ok: true, model: "plan-actual", qualifiedModel: "mock::plan-actual", text: "【场景：山神庙】\n新稿分场正文：刀客推门、少年抬头、雨停月出。", synopsis: "新稿梗概" });
             }
             if (req.method === "GET" && url === `/drama/episodes/${EP}/chapters`) {
                 state.chapterRequests++;
@@ -199,12 +201,14 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
             if (req.method === "POST" && url === "/canvas/generation") {
                 const parsed = JSON.parse(body || "{}");
                 state.generationPrompts.push(String(parsed.prompt || ""));
-                return send({ ok: true, taskId: "task-storyboard-1" });
+                return send({ ok: true, taskId: `task-storyboard-${state.generationPrompts.length}`, task: { model: "actual-split-model" } });
             }
-            if (req.method === "GET" && url === "/tasks/task-storyboard-1") {
+            if (req.method === "GET" && url.startsWith("/tasks/task-storyboard-")) {
                 const content = options?.badStoryboard
                     ? "场1｜外景｜夜｜没有 JSON 回包，只有分场正文段落。"
-                    : NEW_DEMAND;
+                    : options?.repairableStoryboard && url === "/tasks/task-storyboard-1"
+                        ? NEW_DEMAND.replace('"demand":', 'demand:')
+                        : options?.missingDemand ? NEW_DEMAND.replace('"demand":', '"unused_demand":') : NEW_DEMAND;
                 return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content }] } } });
             }
             return send({ ok: false, error: `unexpected ${req.method} ${url}` }, 404);
@@ -307,6 +311,72 @@ test("拆镜模型回包不是结构化 JSON 时拒绝写稿，绝不把场次�
         assert.equal(f.state.opsBatches.length, 0, "解析失败不能写入任何 director ops");
         assert.equal(f.state.production.draft.director.source.shots[0].id, OLD_SHOT, "旧镜头保持不变，不被节拍占位覆盖");
         assert.ok(!f.state.promoteCalls.some(call => call.startsWith("sync")), "不进入发布/同步链");
+    } finally { await f.close(); }
+});
+
+test("运行中的分场、拆镜修复分别显示实际模型、独立标识；格式修复最多一次且不重跑分场", async () => {
+    let release!: () => void, enter!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const f = await fixture({ repairableStoryboard: true, holdProposal: hold, proposalEntered: enter });
+    try {
+        await f.p.rescript(EP, { model: "plan-request" });
+        const jobId = `${DRAMA}:${EP}:script`, claim = f.store.claimById(jobId)!;
+        const execution = (f.p as any).execute(claim);
+        await entered;
+        const during = (f.p.status(DRAMA).jobs as any[]).find(j => j.id === jobId);
+        assert.equal(during.scriptExecution.phase, "proposal");
+        assert.equal(during.scriptExecution.model, "plan-request");
+        assert.equal(during.scriptExecution.modelConfirmed, false);
+        assert.equal(during.scriptExecution.operationId, f.state.proposalBodies[0].operationId);
+        assert.equal(during.runtimeTaskId, null, "分场请求标识不得冒充引擎任务");
+        f.store.recordScriptProposalProvider(DRAMA, EP, String(f.state.proposalBodies[0].operationId), "mock::plan-actual");
+        const live = (f.p.status(DRAMA).jobs as any[]).find(j => j.id === jobId);
+        assert.equal(live.scriptExecution.model, "mock::plan-actual");
+        assert.equal(live.scriptExecution.modelConfirmed, true);
+        release();
+        const result = await execution;
+        assert.equal(result.shots, 3);
+        assert.equal(f.state.proposalBodies.length, 1);
+        assert.equal(f.state.generationPrompts.length, 2);
+        assert.match(f.state.generationPrompts[1], /JSON 格式修复器/);
+        assert.ok(f.state.generationPrompts[1].includes(NEW_DEMAND.replace('"demand":', 'demand:')));
+        assert.equal(f.state.opsBatches.length, 1);
+        const end = (f.p.status(DRAMA).jobs as any[]).find(j => j.id === jobId);
+        assert.equal(end.scriptExecution.phase, "repair");
+        assert.equal(end.scriptExecution.model, "actual-split-model");
+        assert.equal(end.scriptExecution.taskId, "task-storyboard-2");
+        assert.equal(end.runtimeTaskId, "task-storyboard-2");
+        assert.equal(f.store.recordScriptExecution({ ...claim, attempt: claim.attempt + 1 }, { phase:"proposal", model:"stale" }), false);
+    } finally { release(); await f.close(); }
+});
+
+test("只缺展示需求正文时本地补齐，不发送第二次模型请求", async () => {
+    const f = await fixture({ missingDemand: true });
+    try {
+        const result = await (f.p as any).runScript(EP, DRAMA, {});
+        assert.equal(result.shots, 3);
+        assert.equal(f.state.proposalBodies.length, 1);
+        assert.equal(f.state.generationPrompts.length, 1);
+        assert.equal(f.state.opsBatches.length, 1);
+    } finally { await f.close(); }
+});
+
+test("无真实镜头结构的失败不触发格式修复或整集自动重试", async () => {
+    const f = await fixture({ badStoryboard: true });
+    try {
+        await f.p.rescript(EP, {});
+        const id = `${DRAMA}:${EP}:script`;
+        const job = f.store.claimById(id)!;
+        let nextRetry: number | undefined;
+        await executeClaim(job, { store: f.store, execute: () => (f.p as any).execute(job), ownsClaim: () => true,
+            afterCommit: value => { nextRetry = value; } });
+        assert.equal(f.store.job(id)?.status, "failed");
+        assert.match(String(f.store.job(id)?.error), /STORYBOARD_DEMAND_INVALID/);
+        assert.equal(nextRetry, undefined);
+        assert.equal(f.state.proposalBodies.length, 1);
+        assert.equal(f.state.generationPrompts.length, 1);
+        assert.equal(f.state.opsBatches.length, 0);
     } finally { await f.close(); }
 });
 

@@ -156,6 +156,33 @@ test("改编期间独立设置与候选同时保留；并行重试共用一次�
     assert.equal(count(), 1);
 });
 
+test("同步分场真实 HTTP 请求在模型返回前记录精确渠道与 operationId", async t => {
+    const f = await storyBeatsFixture(t);
+    const pipeline = new PipelineStore(f.db.db);
+    const id = "drama:ep:script";
+    pipeline.upsert({ dramaId: "drama", status: "running" });
+    pipeline.enqueue({ id, dramaId: "drama", episodeId: "ep", kind: "script", stage: "script", dedupeKey: id });
+    const claim = pipeline.claimById(id)!;
+    assert.equal(pipeline.recordScriptExecution(claim, { phase: "proposal", operationId: "exact-operation", model: "mock", modelConfirmed: false }), true);
+    const gate = f.holdModel();
+    const request = f.req("POST", "/drama/episodes/ep/script-proposal", { operationId: "exact-operation", model: "mock" });
+    try {
+        await gate.entered;
+        const live = pipeline.job(id)!;
+        assert.equal(live.task_id, null);
+        assert.deepEqual(pipeline.jobPayload(live).scriptExecution, {
+            phase: "proposal", operationId: "exact-operation", model: "loopback::mock", modelConfirmed: true,
+            attempt: live.attempt, startedAt: live.started_at, createdAt: live.created_at,
+        });
+        pipeline.recordScriptProposalProvider("drama", "ep", "unrelated-operation", "wrong");
+        assert.equal((pipeline.jobPayload(pipeline.job(id)!).scriptExecution as any).model, "loopback::mock");
+    } finally { gate.release(); }
+    const completed = await request;
+    assert.equal(completed.status, 200);
+    assert.equal(completed.json.qualifiedModel, "loopback::mock");
+    assert.equal(f.count(), 1);
+});
+
 test("改编等待期间保留手工微调的原文，哪怕仅增加换行", async t => {
     const { service, req, mcp, count, holdModel } = await storyBeatsFixture(t);
     const edit = (operationId: string, hook: string) => mcp("production_edit", { operationId,
