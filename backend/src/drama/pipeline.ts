@@ -1600,6 +1600,7 @@ export class DramaPipeline {
         const jobs = this.store.listJobs(dramaId);
         const queuedKeys = new Set(jobs.map((job) => job.dedupe_key));
         const manualEpisodes = new Set(jobs.filter(job => manualScriptPending(job, this.store.jobPayload(job))).map(job => job.episode_id));
+        const readinessQueue = this.versionedReview() ? this.queueIndex(jobs) : undefined;
         const succeededByEpisode = new Map<string, Set<string>>();
         for (const job of jobs) {
             if (job.status !== "succeeded") continue;
@@ -1642,7 +1643,7 @@ export class DramaPipeline {
             }
             if (this.versionedReview() && succeeded.has("prompts") && !succeeded.has("render")
                 && jobs.some(job => job.episode_id === currentEpisodeId && job.stage === "prompts" && job.status === "succeeded")) {
-                const readiness = this.queueIndex(jobs).episodeReadiness(currentEpisodeId);
+                const readiness = readinessQueue!.episodeReadiness(currentEpisodeId);
                 const known = this.segmentPromptJobs(dramaId, currentEpisodeId);
                 for (const segment of readiness.segments) {
                     if (segment.promptState !== "missing" || !segment.clipId || !segment.contentFingerprint || known.has(segment.segmentId)) continue;
@@ -4381,7 +4382,8 @@ export class DramaPipeline {
             if (this.store.enqueue({
                 id: key, dramaId, episodeId, kind, stage: kind, priority: 0, dedupeKey: key,
                 label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频提示词`,
-                payload: { episodeId, episodeNumber, segmentIndex: index, segmentId: productionSegId, canvasSegmentId: "" },
+                payload: { episodeId, episodeNumber, segmentIndex: index, segmentId: productionSegId, canvasSegmentId: "",
+                    ...(this.versionedReview() ? { reconcileMissingPrompt: true } : {}) },
             })) created++; else skipped++;
         });
         this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}${archived ? `、未知回执已归档 ${archived}` : ""}${blockedCorrection ? `、待修正后手动重试 ${blockedCorrection}` : ""}`, blockedCorrection ? "warn" : "info", episodeId);
@@ -4412,7 +4414,11 @@ export class DramaPipeline {
         this.assertPromptClaim(job, segmentId);
         if (payload.reconcileMissingPrompt) {
             const input = this.segmentQueueReader?.readPromptInputs?.(episodeId).get(segmentId);
-            if (input?.hasSavedPrompt && input.promptStatus !== "stale" && !input.activeWriter && !input.issue) {
+            if (input?.activeWriter || ["queued", "running"].includes(input?.promptStatus || "")) {
+                throw new Error("SEGMENT_PROMPT_WRITER_ACTIVE: 本段已有独立撰写任务，等待原任务完成");
+            }
+            if (input?.hasSavedPrompt && !["stale", "queued", "running"].includes(input.promptStatus || "") && !input.activeWriter
+                && input.issue?.code !== "SEGMENT_PROMPT_EMPTY") {
                 return { segments: 1, written: 0, skipped: 1, reason: "current_prompt_already_saved" };
             }
         }
@@ -4451,6 +4457,9 @@ export class DramaPipeline {
                 || target.clipId !== member.canvasSegmentId || target.issue
                 || submission.reviewFingerprints && submission.reviewFingerprints[member.targetId] !== target.contentFingerprint)
                 throw new Error("SEGMENT_REVIEW_CHANGED: 原待提交段的内容或引用已经变化");
+            const readiness = queue.episodeReadiness(episodeId).segments.find(segment => segment.segmentId === member.targetId);
+            if (readiness?.promptState !== "ready")
+                throw new Error("SEGMENT_REVIEW_CHANGED: 本段提示词正在撰写或已发生变化，未提交");
             if (reviewRequired) {
                 const peer = member.targetId === data.segmentId ? job
                     : queue.jobs.find(row => row.episode_id === episodeId && row.kind === "segment_video"
@@ -4580,15 +4589,17 @@ export class DramaPipeline {
             }
             if (groupMembers && this.versionedReview()) {
                 const pipeline = this.store.get(dramaId);
-                if (pipeline && (pipeline.review_mode !== "auto" || this.optionsOf(dramaId).sampleMode)) {
+                if (pipeline) {
                     const rows = this.store.listJobs(dramaId);
                     const queue = this.queueIndex(rows);
                     const gates = this.reviewGates(dramaId, queue, new Set(), new Set(), Boolean(this.optionsOf(dramaId).sampleMode));
+                    const readiness = new Map(queue.episodeReadiness(episodeId).segments.map(segment => [segment.segmentId,segment]));
+                    const peers = videoJobsByTarget(rows.filter(row => row.episode_id === episodeId), row => this.store.jobPayload(row));
                     const boundary = groupMembers.findIndex((member, index) => {
                         if (!index) return false;
-                        const peer = rows.find(row => row.episode_id === episodeId && row.kind === "segment_video"
-                            && row.status === "queued" && queue.payload(row).segmentId === member.targetId);
-                        return !peer || !!queue.permission(peer, pipeline, gates);
+                        const peer = peers.get(member.targetId);
+                        return !peer || peer.status !== "queued" || !!queue.permission(peer, pipeline, gates)
+                            || readiness.get(member.targetId)?.promptState !== "ready" || !!queue.currentPromptInput(episodeId,member.targetId)?.issue;
                     });
                     if (boundary > 0) groupMembers = boundary === 1 ? undefined : groupMembers.slice(0, boundary);
                 }

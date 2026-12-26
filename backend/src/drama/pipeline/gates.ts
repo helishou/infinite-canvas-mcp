@@ -112,7 +112,9 @@ export class QueueIndex {
             const segmentId = String(payload.segmentId || "");
             if (job.stage === "segment_prompt" && segmentId && !payload.directWrite) {
                 const previous = state.writers.get(segmentId);
-                if (!previous || job.updated_at > previous.updated_at) state.writers.set(segmentId, job);
+                const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : 0;
+                if (!previous || (rank(job) - rank(previous) || job.updated_at.localeCompare(previous.updated_at) || job.id.localeCompare(previous.id)) > 0)
+                    state.writers.set(segmentId, job);
             }
             if (job.stage === "segment_video" && segmentId) {
                 const prior = state.videoJobsById.get(segmentId);
@@ -252,6 +254,15 @@ export class QueueIndex {
                 return block("upstream", "等待本段视频提示词完成");
             if (writer?.status === "failed")
                 return block("upstream", "本段提示词撰写失败，请先处理对应的提示词任务，再生成视频");
+        }
+        // The same per-target readiness used for review also protects automatic
+        // execution in auto/sample mode. A valid frozen receipt is recovered
+        // separately above; an active rewrite may not race a new video submit.
+        if (input.contentFingerprint) {
+            const current = this.episodeReadiness(episodeId).segments.find(segment => segment.segmentId === id);
+            if (current?.promptState === "writing" || current?.promptState === "queued") return block("upstream", "等待本段视频提示词完成");
+            if (current?.promptState === "unverifiable") return block("verification", current.issues[0]?.message || "核对原撰写任务中");
+            if (current?.promptState === "stale") return block("input", "本段内容已变化，请核对并保存提示词");
         }
         return input.issue?.message ? block("input", input.issue.message) : undefined;
     }

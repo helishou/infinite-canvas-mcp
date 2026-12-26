@@ -34,6 +34,7 @@ test("content hash ignores runtime, signed reference refresh and unrelated shot 
     const newTarget = structuredClone(target) as any;
     newTarget.clip.referenceBindings[0].url = "https://example.invalid/?token=two";
     newTarget.clip.progress = 12; newTarget.clip.resultStorageKey = "video:out";
+    newTarget.clip.tailFrameAnchor = {storageKey:"image:derived",sourceStorageKey:"video:previous",capturedAt:123};
     source.shots[1].visual = "changed unrelated";
     assert.equal(reviewSegmentFingerprint(source,segment,newTarget),hash);
     newTarget.clip.referenceBindings[0].storageKey = "image:y";

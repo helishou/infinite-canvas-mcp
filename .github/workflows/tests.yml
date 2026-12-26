@@ -39,7 +39,9 @@ jobs:
       - name: Test Media Engine
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test
       - run: pnpm --filter infinite-canvas run typecheck
-      - run: pnpm --filter @helishou/infinite-canvas-backend run build
+      - name: Build Backend
+        id: backend_build
+        run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
@@ -77,10 +79,10 @@ jobs:
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
           node tests/studio-episode-review.mjs
-          node tests/studio-script-asset-extraction.mjs
-          node tests/studio-script-asset-extraction.mjs --real-route --sqlite
-          node tests/studio-script-asset-extraction.mjs --real-route --adoption
-          node tests/studio-import-source-browser.mjs --real-route
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --sqlite
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --adoption
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-import-source-browser.mjs --real-route
           node tests/studio-exact-cancel.mjs
           node tests/studio-queue-stop.mjs
           node tests/studio-status-summary.mjs --real-route
@@ -104,6 +106,7 @@ jobs:
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-video-live-state.mjs --production
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-draft-mode-check.mjs
       - name: Test Backend
+        if: ${{ !cancelled() && steps.backend_build.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}

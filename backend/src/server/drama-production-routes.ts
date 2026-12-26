@@ -25,7 +25,7 @@ import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
-import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import { segmentVideoPreflight, type PromptInput, type PromptInputs } from "../drama/pipeline/prompt-input.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
 import { reviewSegmentFingerprint, sampleReviewFingerprint } from "../drama/pipeline/episode-readiness.js";
@@ -401,7 +401,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     // A finished writing job is only history. Read the text/refs that H3 will
     // actually consume, intersected with the stable IDs in today's formal draft.
     const promptInputs = (episodeId: string, project: CanvasProject | null, source: Record<string, any>, rows: readonly { id?: unknown }[],
-        targets = segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId)), includeHistoricalTarget?: string): PromptInputs => {
+        targets = segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId)), includeHistoricalTarget?: string, sourceHash?: string): PromptInputs => {
         const projectId = project?.id || "";
         const activeWriters = new Set(projectId ? (db.db.prepare(`SELECT DISTINCT segment_id FROM tasks
             WHERE project_id=? AND status IN ('queued','running','awaiting_confirmation')
@@ -423,6 +423,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             const assetId = String(plan.id || plan.asset_id || "");
             if (node && assetId && node.metadata?.productionAssetId === assetId) storage.set(assetId, entityStorageMap([node], { asset_plan: [plan] }).get(assetId));
         }
+        const videoEdges = dependencies(episodeId, project);
         for (let index = 0; index < rows.length; index++) {
             const row = rows[index];
             const id = String(row?.id || "");
@@ -430,20 +431,28 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             const target = !inputs.has(id) ? targets.get(id) : undefined;
             const state = states.get(id);
             const clip = target?.clip;
-            const previousId = index > 0 ? String(rows[index - 1]?.id || "") : "";
-            const previousClip = targets.get(previousId)?.clip;
-            const predecessor = previousId && (previousClip?.tailFrameContinuation === true || previousClip?.videoContinuation === true
-                || clip?.motionContextEnabled === true || clip?.tailFrameContinuation === true || clip?.videoContinuation === true) ? previousId : undefined;
-            const refs = Array.isArray(clip?.referenceBindings) ? clip.referenceBindings as Record<string, any>[] : [];
-            const authoritative = refs.filter(ref => ref.enabled !== false).map(ref => [ref.id, storage.get(String(ref.assetId || "")) ?? null]);
+            const edge = videoEdges.get(id);
+            const predecessor = edge ? JSON.stringify([edge.previousSegmentId, edge.previousCanvasSegmentId, !!edge.motionContext]) : undefined;
+            // Bind the review to the actual executable selection, including
+            // project reference-catalog changes, dynamic source-node images
+            // and legacy slots. No media reads or engine calls are involved.
+            let compiled: ReturnType<typeof compileReferenceSubmission> | undefined;
+            // A malformed legacy segment must not hide every other segment.
+            try { if (target && project) compiled = compileReferenceSubmission(project, target.clip); } catch { /* no witness for this target */ }
+            const authoritative = compiled?.references.map(ref => [ref.id, ref.mediaType, ref.usage, ref.ordinal,
+                ref.storageKey || ref.url || null,
+                ref.mediaBinding === "fixed_archive" || ref.pictureBindingId || ref.outfitId || ref.resultSelectionPolicy?.mode === "selected_result"
+                    ? null : storage.get(String(ref.assetId || "")) ?? null]);
+            const promptStatus = !state && clip?.prompt && sourceHash && clip.promptSourceHash && clip.promptSourceHash !== sourceHash
+                ? "stale" : state?.prompt_status;
             const key = inputs.has(id) ? `duplicate-target:${index}:${id}` : id;
             if (key !== id) inputs.set(id, { projectId, issue: null, activeWriter: false });
             inputs.set(key, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,
                 issue: target ? segmentVideoPreflight(clip) : null, activeWriter: activeWriters.has(id)
                     && (!state || ["queued", "running"].includes(state.prompt_status)),
-                promptStatus: state?.prompt_status,
+                promptStatus,
                 hasSavedPrompt: typeof clip?.prompt === "string" && !!clip.prompt.trim(),
-                contentFingerprint: target && reviewSegmentFingerprint(source, row, { projectId, ...target }, predecessor, authoritative, Number(state?.prompt_revision || 0)) });
+                contentFingerprint: target && compiled && reviewSegmentFingerprint(source, row, { projectId, ...target }, predecessor, authoritative, Number(state?.prompt_revision || 0)) });
         }
         if (includeHistoricalTarget && !inputs.has(includeHistoricalTarget)) inputs.set(includeHistoricalTarget,
             { projectId, issue: null, activeWriter: activeWriters.has(includeHistoricalTarget) });
@@ -462,9 +471,10 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
         readPromptInputs(episodeId, includeHistoricalTarget) {
             return withProjectRead(db.db, () => {
                 const info = service.episodeInfo(episodeId);
-                const source = service.getForRead(episodeId).draft.director?.source;
+                const director = service.getForRead(episodeId).draft.director;
+                const source = director?.source;
                 const rows = source?.segments;
-                return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, source || {}, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget);
+                return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, source || {}, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget, director?.sourceHash);
             });
         },
         readSampleFingerprint(episodeId) {
@@ -505,7 +515,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
                 canvasSegmentIds, canvasNodeIds, readVideoDependencies: () => dependencies(episodeId, project),
-                readPromptInputs: () => promptInputs(episodeId, project, production.draft.director?.source || {}, rows, targets),
+                readPromptInputs: () => promptInputs(episodeId, project, production.draft.director?.source || {}, rows, targets, undefined, production.draft.director?.sourceHash),
             };
         },
     };

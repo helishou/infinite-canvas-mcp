@@ -344,3 +344,26 @@ test("real saved Clip fingerprints track only changed targets and never treat mi
         else assert.equal(segment.contentFingerprint, prior.get(segment.segmentId));
     }
 });
+
+test("effective catalog media and actual incoming edge change only the relevant approval fingerprint", t => {
+    const { db, pipeline, store, enqueue } = fixture(t);
+    store.upsert({ dramaId: "drama", status: "running", reviewMode: "every" });
+    enqueue("episode-video", "segment_video", 0, "unrelated");
+    const asset = { id:"catalog-photo",label:"reference",mediaType:"image",role:"other",tags:[],storageKey:"image:initial" };
+    db.applyCanvasProjectOperations("canvas",undefined,[
+        {type:"upsert_reference_asset",asset},
+        {type:"update_h3_segment",nodeId:"cut",segmentId:"h3-unrelated",patch:{
+            referenceBindings:[{id:"ref",assetId:asset.id,label:"reference",mediaType:"image",role:"other",tags:[],enabled:true,usage:"reference",storageKey:"image:initial"}]
+        }},
+    ],{runtimeWrite:true});
+    const read=()=>new Map((pipeline.status("drama") as any).episodeReadiness.episode.segments.map((s:any)=>[s.segmentId,s.contentFingerprint]));
+    const before=read();
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"upsert_reference_asset",asset:{...asset,storageKey:"image:replacement"}}],{runtimeWrite:true});
+    const changed=read();
+    assert.notEqual(changed.get("unrelated"),before.get("unrelated"));
+    assert.equal(changed.get("dependent"),before.get("dependent"));
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"scene",segmentId:"h3-source",patch:{tailFrameContinuation:false}}],{runtimeWrite:true});
+    const withoutEdge=read();
+    assert.notEqual(withoutEdge.get("dependent"),changed.get("dependent"));
+    assert.equal(withoutEdge.get("unrelated"),changed.get("unrelated"));
+});

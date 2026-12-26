@@ -41,3 +41,23 @@ test("render and recovery agree on the current Clip, ignoring superseded failure
     assert.equal(blocked.waitsForFailedJob(render, old), false);
     assert.equal(blocked.waitsForFailedJob(render, replacement), true);
 });
+
+test("saved old text cannot approve or auto-submit while a newer rewrite is queued, active, stale, or uncertain", () => {
+    const video = job("video", "segment_video", "queued", "2026-01-03", "clip");
+    const writer = job("writer", "segment_prompt", "queued", "2026-01-02", "clip");
+    const oldTerminal = job("old", "segment_prompt", "succeeded", "2026-01-04", "clip");
+    const base = { projectId: "canvas", clipId: "clip", activeWriter: false, hasSavedPrompt: true, issue: null, contentFingerprint: "saved", promptStatus: "ready" };
+    const index = (writers: JobRow[], data = base) => new QueueIndex([video,...writers], row => JSON.parse(row.payload_json),
+        () => new Map([["clip",null]]), () => new Map([["clip",data]]));
+    const queued = index([writer,oldTerminal]);
+    assert.equal(queued.episodeReadiness("episode").counts.queued,1);
+    assert.match(queued.dependency(video) || "", /等待本段视频提示词完成/);
+    const running = {...writer,status:"running" as const,task_id:"task"};
+    assert.equal(index([running,oldTerminal]).episodeReadiness("episode").counts.writing,1);
+    const parked = {...running,payload_json:JSON.stringify({segmentId:"clip",receiptMissingForTaskId:"task"})};
+    const uncertain = index([parked]);
+    assert.equal(uncertain.episodeReadiness("episode").counts.unverifiable,1);
+    assert.match(uncertain.dependency(video) || "", /核对/);
+    assert.match(index([], {...base,promptStatus:"stale"}).dependency(video) || "", /内容已变化/);
+    assert.equal(index([oldTerminal]).dependency(video),undefined);
+});

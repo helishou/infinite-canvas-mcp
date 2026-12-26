@@ -1,4 +1,5 @@
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { hasExecutableH3Prompt } from "../canvas-inputs.js";
 
 /**
  * 出片前预检（对齐影策 submitSegmentVideo 的 PromptSeconds/UnknownReferences 校验）：
@@ -7,7 +8,7 @@ import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segme
  */
 export function segmentVideoPreflight(segment: Record<string, any> | null | undefined): { code: string; message: string } | null {
     const prompt = typeof segment?.prompt === "string" ? segment.prompt.trim() : "";
-    if (!prompt) return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空，请在制作台撰写或保存本段提示词后再生成" };
+    if (!hasExecutableH3Prompt(prompt)) return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空，请在制作台撰写或保存本段提示词后再生成" };
     if (segment?.productionClipProjection?.targetId && /^subject_definitions:/mi.test(prompt) && !validateH3SixSectionPrompt(prompt).ok) {
         return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词尚未写完整，请在制作台撰写或保存本段提示词后再生成" };
     }

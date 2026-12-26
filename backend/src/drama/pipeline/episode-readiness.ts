@@ -38,6 +38,8 @@ export function reviewSegmentFingerprint(source: Record<string, any>, segment: R
             "storyboardShots", "storyboardDurations", "storyboardCompositeEnabled", "tailFrameContinuation",
             "motionContextEnabled", "videoContinuation", "styleTemplateId", "voiceOverrides", "audioReferenceMode", "autoVoiceGroupIds"])),
         contentMedia(rows(clip.referenceBindings).filter(ref => ref.enabled !== false)),
+        // Legacy references are executable when no formal binding array exists.
+        ...(Array.isArray(clip.referenceBindings) ? [] : [contentMedia(clip.refItems), contentMedia(clip.refs)]),
         contentMedia(authoritativeReferences), editGeneration ?? 0,
     ]);
 }
@@ -76,7 +78,7 @@ export function projectEpisodeReadiness(episodeId: string, inputs: PromptInputs 
         const writerParked = writer?.status === "running" && writer.task_id
             && (() => { try { const p = JSON.parse(writer.payload_json); return p.receiptMissingForTaskId === writer.task_id || p.submissionReviewForTaskId === writer.task_id; } catch { return false; } })();
         const writing = !writerParked && (input.activeWriter || status === "running" || writer?.status === "running");
-        const queued = status === "queued" || ((!status || !hasSavedPrompt) && writer?.status === "queued");
+        const queued = status === "queued" || writer?.status === "queued";
         let promptState: PromptReadiness = !input.clipId || !input.contentFingerprint ? "unverifiable"
             : writing ? "writing" : queued ? "queued"
             : status === "stale" ? "stale"
@@ -84,7 +86,7 @@ export function projectEpisodeReadiness(episodeId: string, inputs: PromptInputs 
             : !hasSavedPrompt || issue?.code === "SEGMENT_PROMPT_EMPTY" ? (writer?.status === "failed" ? "failed" : "missing")
             : "ready";
         // A writer row can be active before its runtime task/state row exists.
-        if (writerParked && !hasSavedPrompt) promptState = "unverifiable";
+        if (writerParked) promptState = "unverifiable";
         const issues: ReviewSegment["issues"] = [];
         if (issue) issues.push({ ...issue, severity: issue.code === "SEGMENT_PROMPT_EMPTY" ? "blocking" : "warning" });
         if (promptState === "unverifiable") issues.push({ code: "REVIEW_TARGET_UNVERIFIED", message: writerParked ? "原撰写任务正在核对，未重复提交" : "缺少唯一的正式画布 Clip 或内容凭证", severity: "blocking" });
