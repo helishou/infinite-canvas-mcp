@@ -238,6 +238,7 @@ export function patchSourceEntity(
 
 export function setWorkflow(draft: EpisodeProductionData, op: Op<"set_director_workflow">) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (Object.hasOwn(op.patch, "reviewApproval")) throw new Error("REVIEW_COMMAND_REQUIRED: 请使用正式制作审批接口确认或撤销");
     if (Object.hasOwn(op.patch, "finalCutpointReviews")) throw new Error("请通过切点复核操作保存结论");
     draft.director.workflow = { ...draft.director.workflow, ...op.patch };
 }

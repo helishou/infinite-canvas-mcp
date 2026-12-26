@@ -20,10 +20,13 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     assert.doesNotMatch(rescript, /resumeIfPaused|resumeDramaPipeline/);
     for (const [name, re] of [
         ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
-        ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
+
 
     ] as const) assert.match(source, re, `缺少自动恢复调用：${name}`);
 
+    const approval = source.match(/^    const handleApproveVideo = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.match(approval, /await approveDramaPipelineEpisode/);
+    assert.doesNotMatch(approval, /resumeIfPaused|approveEpisodeVideo/);
     const retry = source.match(/^    const handleRetryJobs = [\s\S]*?^    \};/m)?.[0] || "";
     assert.ok(retry.indexOf("await resumeIfPaused();") !== -1
         && retry.indexOf("await retryDramaPipelineJob(") > retry.indexOf("await resumeIfPaused();"),

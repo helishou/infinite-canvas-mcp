@@ -3,6 +3,7 @@ import { retryVersion, type PipelineRow, type JobRow, type PoolOccupant } from "
 import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
 import { archivedVideoFailure, readVideoSubmission } from "./video-submission.js";
 import { segmentStopVersion } from "./segment-stop.js";
+import type { ReviewProjection } from "./episode-readiness.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
 import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
 
@@ -34,6 +35,7 @@ interface StatusInput {
     pipeline: PipelineRow | null;
     queue: QueueIndex;
     gates: GateState;
+    episodeReadiness?: Record<string, ReviewProjection>;
     accountFull: boolean;
     poolRunning: Readonly<Record<PoolName, number>>;
     poolOwners: Readonly<Record<PoolName, ReadonlyArray<PoolOccupant>>>;
@@ -138,7 +140,7 @@ function scriptReview(job: JobRow, queue: QueueIndex) {
     return typeof review?.operationId === "string" && review.operationId ? { operationId: review.operationId } : undefined;
 }
 
-function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState, failures: ReadonlyMap<string, Record<string, unknown>>) {
+function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState, failures: ReadonlyMap<string, Record<string, unknown>>, episodeReadiness?: Record<string, ReviewProjection>) {
     const { approvals, sampleMode, sampleApproved } = gates;
     const jobs = queue.jobs;
     const failedSegments = new Set<string>();
@@ -182,7 +184,8 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
         const payload = queue.payload(job);
         const episodeId = String(payload.episodeId || job.episode_id || "");
         if (!episodeId || seen.has(episodeId)) continue;
-        if (!needsReview(pipeline?.review_mode || "auto", Number(payload.episodeNumber || 0), approvals, episodeId, sampleMode, sampleApproved)) continue;
+        if (episodeReadiness ? episodeReadiness[episodeId]?.review.action !== "approve_content"
+            : !needsReview(pipeline?.review_mode || "auto", Number(payload.episodeNumber || 0), approvals, episodeId, sampleMode, sampleApproved)) continue;
         seen.add(episodeId);
         const no = Number(payload.episodeNumber || 0);
         items.push({
@@ -194,9 +197,10 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
     // 样片模式：第1集已完成但全局样片未批准时，影策 inbox 会单列一条待确认样片。
     if ((sampleMode || pipeline?.review_mode === "sample") && !sampleApproved) {
         const sampleJob = jobs.find(job => Number(queue.payload(job).episodeNumber || 0) === 1 && job.stage === "render" && job.status === "succeeded");
-        if (sampleJob) items.push({
+        const sampleId = episodeReadiness ? Object.values(episodeReadiness).find(item => item.review.action === "approve_sample")?.episodeId : sampleJob?.episode_id;
+        if (sampleId) items.push({
             id: "sample", kind: "sample", severity: "info", title: "第 1 集样片待确认",
-            detail: "确认样片后继续其余集视频", episodeId: sampleJob.episode_id || null, episodeNumber: 1,
+            detail: "确认样片后继续其余集视频", episodeId: sampleId, episodeNumber: 1,
         });
     }
     // 成片就绪但仍有失败项：影策 media_ready 提醒用户成片可预览/需返修。
@@ -307,7 +311,7 @@ export function projectQueueStatus(input: StatusInput) {
                 stopVersion: segmentStopVersion(job, payload) });
         }
     }
-    const inbox = inboxOf(queue, pipeline, gates, failures);
+    const inbox = inboxOf(queue, pipeline, gates, failures, input.episodeReadiness);
     return {
         jobs, segmentJobs, stages, totals: byStatus,
         jobCounts: {

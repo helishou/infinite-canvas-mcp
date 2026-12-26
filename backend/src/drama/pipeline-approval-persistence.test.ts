@@ -79,7 +79,7 @@ test("重启后从持久化恢复的 approvals 让 needsReview 判定为已通�
     }
 });
 
-test("持久化 reviewApproval 已批准的集在对账后自动放行；重启不再要求审批", async () => {
+test("旧制作稿 reviewApproval 不构成放行凭证，重启不复活", async () => {
     const { dir, file } = fixture();
     const approvedEp = "ep-approved";
     const pendingEp = "ep-pending";
@@ -120,23 +120,23 @@ test("持久化 reviewApproval 已批准的集在对账后自动放行；重启�
         try {
             // 真实路径是 tick() 自动调用；这里直接驱动同一方法以确定性断言。
             await (p as any).reconcileReviewApprovals("d1");
-            assert.deepEqual(p.status("d1").approvals, [approvedEp]);
-            assert.equal(approvedCalls, 1);
-            assert.equal(pendingCalls, 1);
+            assert.deepEqual(p.status("d1").approvals, []);
+            assert.equal(approvedCalls, 0);
+            assert.equal(pendingCalls, 0);
             // 对账结果已落持久化表，不只是内存
-            assert.deepEqual(store.approvalTargets("d1", "approve"), [approvedEp]);
+            assert.deepEqual(store.approvalTargets("d1", "approve"), []);
         } finally { p.stop(); store.close(); }
 
         // 重启：新实例无需再打 HTTP 即可从 DB 恢复放行（再次对账也不会重复要求审批）
         const store2 = new PipelineStore(file);
         const p2 = new DramaPipeline({ store: store2, token: "t", baseUrl });
         try {
-            assert.deepEqual(p2.status("d1").approvals, [approvedEp]);
+            assert.deepEqual(p2.status("d1").approvals, []);
             await (p2 as any).reconcileReviewApprovals("d1");
             // 双向对账：已放行的集也会复查制作稿（才能在直接改稿撤销时回退），仍不能误放行未批准的集
-            assert.equal(approvedCalls, 2);
-            assert.equal(pendingCalls, 2);
-            assert.deepEqual(p2.status("d1").approvals, [approvedEp]);
+            assert.equal(approvedCalls, 0);
+            assert.equal(pendingCalls, 0);
+            assert.deepEqual(p2.status("d1").approvals, []);
         } finally { p2.stop(); store2.close(); }
     } finally {
         await new Promise<void>(resolve => server.close(() => resolve()));

@@ -840,6 +840,19 @@ CREATE TABLE IF NOT EXISTS drama_pipeline_approvals (
     PRIMARY KEY (drama_id, kind, target)
 );
 CREATE INDEX IF NOT EXISTS idx_drama_pipeline_approvals_drama ON drama_pipeline_approvals(drama_id, kind);
+-- Immutable review receipts, distinct from legacy untyped gate rows.
+CREATE TABLE IF NOT EXISTS drama_pipeline_review_receipts (
+    operation_id TEXT PRIMARY KEY,
+    drama_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('content','sample')),
+    fingerprint TEXT NOT NULL,
+    segments_json TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_review_receipt_scope ON drama_pipeline_review_receipts(drama_id, episode_id, kind, approved_at);
+
 `;
 
 /**

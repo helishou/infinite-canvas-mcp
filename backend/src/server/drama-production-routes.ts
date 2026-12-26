@@ -27,6 +27,8 @@ import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import { segmentVideoPreflight, type PromptInput, type PromptInputs } from "../drama/pipeline/prompt-input.js";
+import { withProjectRead } from "../stores/canvas-project-storage.js";
+import { reviewSegmentFingerprint, sampleReviewFingerprint } from "../drama/pipeline/episode-readiness.js";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { verifyScheduledVideoReuse } from "../drama/pipeline/workflow-reuse.js";
 import { createStores } from "../stores/index.js";
@@ -398,26 +400,57 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     };
     // A finished writing job is only history. Read the text/refs that H3 will
     // actually consume, intersected with the stable IDs in today's formal draft.
-    const promptInputs = (episodeId: string, project: CanvasProject | null, rows: readonly { id?: unknown }[],
+    const promptInputs = (episodeId: string, project: CanvasProject | null, source: Record<string, any>, rows: readonly { id?: unknown }[],
         targets = segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId)), includeHistoricalTarget?: string): PromptInputs => {
         const projectId = project?.id || "";
         const activeWriters = new Set(projectId ? (db.db.prepare(`SELECT DISTINCT segment_id FROM tasks
             WHERE project_id=? AND status IN ('queued','running','awaiting_confirmation')
             AND (kind='canvas-text' OR (kind='canvas-browser-script' AND json_extract(stored_json_text(input_json),'$.mode')='text'))`)
             .all(projectId) as { segment_id: string }[]).map(row => row.segment_id) : []);
+        const stateRows = db.db.prepare("SELECT segment_id,prompt_status,task_id,prompt_revision FROM episode_segment_prompt_states WHERE episode_id=?")
+            .all(episodeId) as Array<{ segment_id: string; prompt_status: string; task_id: string | null; prompt_revision: number }>;
+        const states = new Map(stateRows.map(row => [row.segment_id, row]));
         const inputs = new Map<string, PromptInput>();
-        for (const row of rows) {
+        const episode = db.getDramaEpisode(episodeId);
+        const sharedId = episode?.dramaId && db.listCanvasFolders(episode.dramaId)[0]?.sharedAssetCanvasId;
+        const shared = sharedId ? db.getCanvasProject(sharedId) : null;
+        const sharedNodes = new Map((Array.isArray(shared?.nodes) ? shared.nodes as Record<string, any>[] : []).map(node => [node.id, node]));
+        const storage = new Map<string, unknown>();
+        for (const plan of Array.isArray(source.asset_plan) ? source.asset_plan : []) {
+            const ref = plan?.sharedSource;
+            if (!ref || !sharedId || ref.sourceProjectId !== sharedId || ref.dramaId !== episode?.dramaId) continue;
+            const node = sharedNodes.get(ref.sourceNodeId);
+            const assetId = String(plan.id || plan.asset_id || "");
+            if (node && assetId && node.metadata?.productionAssetId === assetId) storage.set(assetId, entityStorageMap([node], { asset_plan: [plan] }).get(assetId));
+        }
+        for (let index = 0; index < rows.length; index++) {
+            const row = rows[index];
             const id = String(row?.id || "");
-            if (!id) continue;
+            if (!id) { inputs.set(`missing-target:${index}`, { projectId, issue: null, activeWriter: false }); continue; }
             const target = !inputs.has(id) ? targets.get(id) : undefined;
-            inputs.set(id, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,
-                issue: target ? segmentVideoPreflight(target.clip) : null, activeWriter: activeWriters.has(id) });
+            const state = states.get(id);
+            const clip = target?.clip;
+            const previousId = index > 0 ? String(rows[index - 1]?.id || "") : "";
+            const previousClip = targets.get(previousId)?.clip;
+            const predecessor = previousId && (previousClip?.tailFrameContinuation === true || previousClip?.videoContinuation === true
+                || clip?.motionContextEnabled === true || clip?.tailFrameContinuation === true || clip?.videoContinuation === true) ? previousId : undefined;
+            const refs = Array.isArray(clip?.referenceBindings) ? clip.referenceBindings as Record<string, any>[] : [];
+            const authoritative = refs.filter(ref => ref.enabled !== false).map(ref => [ref.id, storage.get(String(ref.assetId || "")) ?? null]);
+            const key = inputs.has(id) ? `duplicate-target:${index}:${id}` : id;
+            if (key !== id) inputs.set(id, { projectId, issue: null, activeWriter: false });
+            inputs.set(key, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,
+                issue: target ? segmentVideoPreflight(clip) : null, activeWriter: activeWriters.has(id)
+                    && (!state || ["queued", "running"].includes(state.prompt_status)),
+                promptStatus: state?.prompt_status,
+                hasSavedPrompt: typeof clip?.prompt === "string" && !!clip.prompt.trim(),
+                contentFingerprint: target && reviewSegmentFingerprint(source, row, { projectId, ...target }, predecessor, authoritative, Number(state?.prompt_revision || 0)) });
         }
         if (includeHistoricalTarget && !inputs.has(includeHistoricalTarget)) inputs.set(includeHistoricalTarget,
             { projectId, issue: null, activeWriter: activeWriters.has(includeHistoricalTarget) });
         return inputs;
     };
     return {
+        versionedReview: true,
         listEpisodes(dramaId) {
             // Only the durable identity, order and owning canvas are needed.
             if (!db.listCanvasFolders(dramaId)[0]) throw new Error("剧目不存在");
@@ -427,9 +460,20 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
         },
         reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
         readPromptInputs(episodeId, includeHistoricalTarget) {
-            const info = service.episodeInfo(episodeId);
-            const rows = service.getForRead(episodeId).draft.director?.source?.segments;
-            return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget);
+            return withProjectRead(db.db, () => {
+                const info = service.episodeInfo(episodeId);
+                const source = service.getForRead(episodeId).draft.director?.source;
+                const rows = source?.segments;
+                return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, source || {}, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget);
+            });
+        },
+        readSampleFingerprint(episodeId) {
+            const episode = db.getDramaEpisode(episodeId);
+            if (!episode?.finalResource || episode.finalStale) return undefined;
+            const final = service.getForRead(episodeId).draft.director?.workflow.finalResource as Record<string, unknown> | undefined;
+            const media = db.getMediaFile(episode.finalResource);
+            if (!media?.mimeType?.startsWith("video/") || (final?.storageKey && final.storageKey !== episode.finalResource)) return undefined;
+            return sampleReviewFingerprint(episodeId, { ...final, storageKey: episode.finalResource });
         },
         readVideoDependencies(episodeId) {
             const canvasId = service.episodeInfo(episodeId).canvasId;
@@ -461,7 +505,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
                 canvasSegmentIds, canvasNodeIds, readVideoDependencies: () => dependencies(episodeId, project),
-                readPromptInputs: () => promptInputs(episodeId, project, rows, targets),
+                readPromptInputs: () => promptInputs(episodeId, project, production.draft.director?.source || {}, rows, targets),
             };
         },
     };

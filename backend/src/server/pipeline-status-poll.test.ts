@@ -107,7 +107,7 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.equal(store.listJobs("show").length, 179, "no historical jobs are deleted by polling");
 });
 
-test("queued Clip review inputs refresh between episodes, including legacy sample approval", async t => {
+test("queued Clip review inputs refresh between episodes, including explicit sample approval", async t => {
     const dir = mkdtempSync(join(tmpdir(), "pipeline-review-"));
     const file = join(dir, "runtime.sqlite");
     const db = new BackendDatabase(file);
@@ -117,7 +117,7 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     const pipeline = new DramaPipeline({ store, token: "test", segmentQueueReader: {
         listEpisodes: () => episodes,
         readEpisode(id) {
-            if (id === "ep3") store.addApproval("show", "approve", "ep1");
+            if (id === "ep3") store.addApproval("show", "approve", "sample");
             return { segments, canvasSegmentIds: new Map(), readPromptInputs: () => new Map(segments.map(s => [s.id,
                 { projectId: id, clipId: s.id, issue: null, activeWriter: false }])), readVideoDependencies: () => new Map(segments.map((segment, i) =>
                 [segment.id, i === 1 ? { previousSegmentId: segments[3].id, previousCanvasSegmentId: "canvas-3",

@@ -64,6 +64,8 @@ export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefi
 }
 
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
+    if (job.kind === "segment_prompt" && /^(PROMPT_SUBMISSION_UNVERIFIED|PROMPT_RECOVERY_WRITEBACK_FAILED):/.test(job.error || ""))
+        return "原撰写请求未核实或已返回正文；请在当前段核对结果，明确重新撰写";
     if (job.kind === "segment_prompt" && job.error?.startsWith("DIRECT_WRITE_NOT_COMMITTED:")) {
         return "请在制作台当前 Clip 重新撰写或手动保存提示词";
     }
@@ -130,6 +132,8 @@ export function classifyFailure(message: string, attempt: number): Outcome {
     if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }
+    if (message.startsWith("SEGMENT_REVIEW_CHANGED:")) return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
+    if (message.startsWith("PROMPT_SUBMISSION_UNVERIFIED:")) return { action: "failed", message };
     if (message.startsWith("STORYBOARD_DEMAND_INVALID:")) return { action: "failed", message };
     if (message.startsWith("RESCRIPT_DOWNSTREAM_CHANGED:")) return { action: "failed", message };
     if (message === PAUSED_BY_USER) return { action: "reset", message };
@@ -160,7 +164,6 @@ type Store = ClaimPorts["store"];
  *   真无终态、延长耗尽仍 running、无 taskId）维持原 JOB_STALLED 硬失败与 classifyFailure 重试语义。
  * 直写制作台的 CAS/版本守卫/CHARACTER 查重门禁不在此放行（recovery.ts directWrite fail-closed 原样保留）。 */
 export type StallFailDisposition = "media-observe" | "prompt-reclaim" | "stall";
-const PROMPT_RECLAIM_SUCCESS_STATES = new Set(["succeeded", "success", "completed", "done"]);
 export function stallFailDisposition(input: {
     kind: string;
     taskState: string;
@@ -174,7 +177,7 @@ export function stallFailDisposition(input: {
     // 仅当 recovery 一定能幂等回收时才接管：非直写、终态成功、recoveryTaskId 严格匹配（对齐 recovery.ts:97）。
     const recoveryMatches = recoveryTaskId != null && String(recoveryTaskId) === taskId;
     if (taskId && kind === "segment_prompt" && !directWrite
-        && PROMPT_RECLAIM_SUCCESS_STATES.has(taskState) && recoveryMatches) {
+        && recoveryMatches && !["failed", "error", "canceled", "cancelled", "interrupted"].includes(taskState)) {
         return "prompt-reclaim";
     }
     return "stall";
@@ -206,7 +209,7 @@ async function withWatchdog(job: JobRow, ports: ClaimPorts) {
                         reject(new TaskObservationPending(taskId));
                         return;
                     }
-                    reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
+                    reject(new Error(`${job.kind === "segment_prompt" && !taskId ? "PROMPT_SUBMISSION_UNVERIFIED" : "JOB_STALLED"}: ${job.stage}/${job.kind} ${decision.reason}`));
                     return;
                 }
                 deadline += stallMs;

@@ -1,3 +1,4 @@
+import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
 /**
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
  * 由 index.ts 注入已 startLoop 的 DramaPipeline 实例。
@@ -93,7 +94,9 @@ const rewriteScriptSchema = z.object({
     options: z.record(z.unknown()).optional(),
 }).strict();
 
-const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
+const revokeSchema = z.object({ episodeId: z.string().min(1) }).strict();
+const approveSchema = revokeSchema.extend({ kind: z.enum(["content", "sample"]).optional(),
+    expectedFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(), operationId: z.string().min(1).max(128).optional() });
 const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
 const manualStopSchema = jobIdSchema.extend({ stopVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
@@ -283,13 +286,19 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
     router.post("/drama/:dramaId/pipeline/approve", (req, res) => {
         const parsed = approveSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
-        try { pipeline.approve(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try {
+            const receipt = pipeline.approve(String(req.params.dramaId), parsed.data.episodeId, parsed.data);
+            res.json({ ok: true, receipt });
+        } catch (error) {
+            if (error instanceof ReviewConflict) return void res.status(error.code === "REVIEW_CONTENT_CHANGED" || error.code === "REVIEW_OPERATION_CONFLICT" ? 409 : 400)
+                .json({ ok: false, code: error.code, error: error.message, readiness: error.readiness });
+            res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
     });
 
     // 撤销审批：制作稿 reviewApproval.approved=false / revokedAt 后，流水线闸门同步回退。
     router.post("/drama/:dramaId/pipeline/revoke", (req, res) => {
-        const parsed = approveSchema.safeParse(req.body || {});
+        const parsed = revokeSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try { pipeline.revokeApproval(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }

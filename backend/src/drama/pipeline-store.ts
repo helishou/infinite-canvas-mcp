@@ -13,6 +13,7 @@ import { storedJsonText } from "../json-storage.js";
 import { VIDEO_RECEIPT_ARCHIVED } from "../canvas/video-submission-recovery.js";
 import { dispatchScope } from "./pipeline/dispatch-scope.js";
 import { readVideoSubmission } from "./pipeline/video-submission.js";
+import type { ReviewReceipt } from "./pipeline/episode-readiness.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
@@ -253,6 +254,39 @@ export class PipelineStore {
     /** 供自恢复用：某剧目是否已持久化了某条放行。 */
     hasApproval(dramaId: string, kind: "approve" | "release", target: string): boolean {
         return Boolean(this.db.prepare("SELECT 1 FROM drama_pipeline_approvals WHERE drama_id=? AND kind=? AND target=?").get(dramaId, kind, target));
+    }
+
+    /** All approval inputs and writes are serialized behind the SQLite writer lock.
+     * Readers on another connection can only see the committed snapshot while
+     * this lock is held; no asynchronous work is permitted in this callback. */
+    reviewTransaction<T>(apply: () => T): T { return this.transactionally(apply); }
+
+    private reviewReceiptRow(row: Record<string, any>): ReviewReceipt {
+        return { operationId: row.operation_id, dramaId: row.drama_id, episodeId: row.episode_id,
+            kind: row.kind, fingerprint: row.fingerprint, segments: JSON.parse(row.segments_json),
+            approvedAt: row.approved_at, revokedAt: row.revoked_at };
+    }
+
+    reviewReceipts(dramaId: string): ReviewReceipt[] {
+        return (this.db.prepare("SELECT * FROM drama_pipeline_review_receipts WHERE drama_id=? AND revoked_at IS NULL ORDER BY approved_at, rowid")
+            .all(dramaId) as Record<string, any>[]).map(row => this.reviewReceiptRow(row));
+    }
+
+    reviewOperation(operationId: string): ReviewReceipt | undefined {
+        const row = this.db.prepare("SELECT * FROM drama_pipeline_review_receipts WHERE operation_id=?").get(operationId);
+        return row ? this.reviewReceiptRow(row) : undefined;
+    }
+
+    recordReview(receipt: ReviewReceipt): void {
+        this.db.prepare("UPDATE drama_pipeline_review_receipts SET revoked_at=? WHERE drama_id=? AND episode_id=? AND kind=? AND revoked_at IS NULL")
+            .run(receipt.approvedAt, receipt.dramaId, receipt.episodeId, receipt.kind);
+        this.db.prepare("INSERT INTO drama_pipeline_review_receipts(operation_id,drama_id,episode_id,kind,fingerprint,segments_json,approved_at) VALUES(?,?,?,?,?,?,?)")
+            .run(receipt.operationId, receipt.dramaId, receipt.episodeId, receipt.kind, receipt.fingerprint, JSON.stringify(receipt.segments), receipt.approvedAt);
+    }
+
+    revokeReviews(dramaId: string, episodeId: string): void {
+        this.db.prepare("UPDATE drama_pipeline_review_receipts SET revoked_at=? WHERE drama_id=? AND episode_id=? AND revoked_at IS NULL")
+            .run(new Date().toISOString(), dramaId, episodeId);
     }
 
     // ── jobs ─────────────────────────────────────────────────────────────
@@ -624,13 +658,26 @@ export class PipelineStore {
     recoverStaleRunning(dramaId: string, ttlMs: number, locallyRunning: ReadonlySet<string> = new Set()): number {
         const cutoff = new Date(Date.now() - ttlMs).toISOString();
         const at = new Date().toISOString();
+        const stalePromptRows = this.db.prepare(`SELECT * FROM drama_pipeline_jobs
+            WHERE drama_id=? AND kind='segment_prompt' AND status='running' AND COALESCE(task_id,'')=''
+            AND COALESCE(json_extract(payload_json,'$.directWrite'),0)=0
+            AND (started_at IS NULL OR started_at < ?) AND id NOT IN (SELECT value FROM json_each(?))`)
+            .all(dramaId, cutoff, JSON.stringify([...locallyRunning])) as JobRow[];
+        let retired = 0;
+        for (const row of stalePromptRows) {
+            if (this.commitCurrentJob(row, () => {
+                const message = "PROMPT_SUBMISSION_UNVERIFIED: 旧撰写请求没有可核对的任务凭证，已释放调度位；未重复提交";
+                this.fail(row.id, message);
+                return true;
+            })) retired++;
+        }
         const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
-            WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')='' AND ${occupiesSql}
+            WHERE drama_id=? AND kind<>'segment_prompt' AND status='running' AND COALESCE(task_id,'')='' AND ${occupiesSql}
                 AND (kind <> 'render' OR COALESCE(json_extract(payload_json, '$.renderSubmissionPending'), 0) = 0)
                 AND (started_at IS NULL OR started_at < ?)
                 AND id NOT IN (SELECT value FROM json_each(?))`).run(at, at, dramaId, cutoff, JSON.stringify([...locallyRunning]));
-        return Number(changed.changes);
+        return Number(changed.changes) + retired;
     }
 
     cancelQueued(dramaId: string) {

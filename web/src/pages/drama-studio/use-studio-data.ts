@@ -1799,43 +1799,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return { text: promptText, warnings };
     };
 
-    /**
-     * 影策 review 放行门：检查本集资产参考图是否全部就绪（asset_plan 中每个资产都要有
-     * subject_registry.pictureBindings 绑定），全部就绪才写 episode 级放行状态到
-     * director.workflow.reviewApproval（真实字段，set_director_workflow passthrough）。
-     * 本地没有服务端 worker，放行后仍由画布按段生成——按钮文案如实说明，不伪装自动出片。
-     */
-    const approveEpisodeVideo = async (episodeId: string) => {
-        const prod = (await fetchEpisodeProduction(episodeId)).production;
-        const draft = (prod.draft || {}) as Record<string, any>;
-        const dir = draft.director || {};
-        const source = (dir.source || {}) as Record<string, any>;
-        const assetPlan = (Array.isArray(source.asset_plan) ? source.asset_plan : []) as any[];
-        const boundAssetIds = new Set<string>();
-        for (const sub of (Array.isArray(source.subject_registry) ? source.subject_registry : []) as any[]) {
-            const bindings = Array.isArray(sub?.pictureBindings) ? sub.pictureBindings : [];
-            if (bindings.length) {
-                const aid = String(sub?.entityRef?.id || sub?.id || "");
-                if (aid) boundAssetIds.add(aid);
-                // pictureBindings[].assetId 也是绑定来源
-                for (const b of bindings) if (b?.assetId) boundAssetIds.add(String(b.assetId));
-            }
-        }
-        const missing = assetPlan.filter((a) => {
-            const ids = [String(a?.id || ""), String(a?.asset_id || ""), String(a?.entity_id || "")].filter(Boolean);
-            return !ids.some((id) => boundAssetIds.has(id));
-        }).map((a) => String(a?.asset_name || a?.id || ""));
-        if (missing.length) return { ok: false as const, missing, assetCount: assetPlan.length };
-
-        const segments = (Array.isArray(source.segments) ? source.segments : []).length;
-        await editEpisodeProduction(episodeId, prod.revision, [{
-            type: "set_director_workflow",
-            patch: { reviewApproval: { approvedAt: new Date().toISOString(), assetCount: assetPlan.length, segmentCount: segments, by: "user" } },
-        } as never]);
-        await refreshEpisode(episodeId);
-        return { ok: true as const, missing: [] as string[], assetCount: assetPlan.length };
-    };
-
     const saveFinalResource = async (episodeId: string, input: StudioFinalCompose) => {
         try { await commitStudioFinal(episodeId, input); }
         finally { await refreshEpisode(episodeId); }
@@ -2001,7 +1964,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         detailLoading: detailPending,
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,
-        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode,
+        refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, saveFinalResource, renameEpisode,
         listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels: fetchStudioClipVideoModels, setSegmentVideoModels: saveStudioClipVideoModels,
     };
 }

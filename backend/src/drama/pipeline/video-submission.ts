@@ -22,6 +22,8 @@ export type VideoSubmission = {
     command: Record<string, unknown> & { idempotencyKey: string; projectId: string; nodeId: string; segmentId: string; expectedWorkflowRevisions?: WorkflowRevisionPins };
     requestedMs: number;
     storageKey: string;
+    /** Exact content authorized before the first dispatch; never inferred for historical work. */
+    reviewFingerprints?: Record<string, string>;
 };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
 

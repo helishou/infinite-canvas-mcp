@@ -1,5 +1,7 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
+import { readVideoSubmission } from "./video-submission.js";
 import { STAGE_REQUIRES } from "./stages.js";
+import { projectEpisodeReadiness, matchesReviewSegment, type EpisodeReadiness, type ReviewReceipt } from "./episode-readiness.js";
 import type { PromptInputs } from "./prompt-input.js";
 import type { SegmentVideoDependencies, SegmentVideoDependency } from "./video-dependencies.js";
 
@@ -68,19 +70,17 @@ export type GateState = {
     released: Set<string>;
     sampleMode: boolean;
     sampleApproved: boolean;
+    reviews?: ReadonlyMap<string, ReviewReceipt>;
 };
 
 export function episodeOf(job: JobRow, payload: JobData) {
     return String(payload.episodeId || job.episode_id || "");
 }
 
-/** Legacy sample approvals use episode 1's ID; an every-mode prompt approval
- * alone is not evidence of a finished sample. Include archived render receipts. */
-export function sampleApprovedFor(approvals: Set<string>, jobs: JobRow[], payload: (job: JobRow) => JobData) {
-    if (approvals.has(SAMPLE_APPROVED_TARGET)) return true;
-    const rendered = new Set(jobs.filter(job => job.stage === "render" && job.status === "succeeded" && job.episode_id
-        && approvals.has(job.episode_id)).map(job => job.episode_id));
-    return rendered.size > 0 && jobs.some(job => rendered.has(job.episode_id) && Number(payload(job).episodeNumber) === 1);
+/** Only an explicit sample-specific sentinel can release legacy sample mode.
+ * An every-mode content approval plus a later render is not human sample approval. */
+export function sampleApprovedFor(approvals: Set<string>, _jobs: JobRow[], _payload: (job: JobRow) => JobData) {
+    return approvals.has(SAMPLE_APPROVED_TARGET);
 }
 
 /** One short-lived snapshot per scheduling pass or status read. No cross-tick cache. */
@@ -91,6 +91,7 @@ export class QueueIndex {
     private readonly depsByEpisode = new Map<string, SegmentVideoDependencies>();
 
     private readonly promptInputs = new Map<string, PromptInputs | undefined>();
+    private readonly readiness = new Map<string, EpisodeReadiness>();
 
     constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData,
         private readonly readVideoDependencies?: (episodeId: string) => SegmentVideoDependencies,
@@ -216,14 +217,26 @@ export class QueueIndex {
         return blocker?.id === failed.id;
     }
 
-    currentPromptInput(episodeId: string, id: string) {
-        if (!id) return;
+    private inputsFor(episodeId: string): PromptInputs | undefined {
         if (!this.promptInputs.has(episodeId)) {
             let inputs: PromptInputs | undefined;
             try { inputs = this.readPromptInputs?.(episodeId); } catch { /* unavailable is not empty */ }
             this.promptInputs.set(episodeId, inputs);
         }
-        return this.promptInputs.get(episodeId)?.get(id);
+        return this.promptInputs.get(episodeId);
+    }
+
+    currentPromptInput(episodeId: string, id: string) {
+        return id ? this.inputsFor(episodeId)?.get(id) : undefined;
+    }
+
+    episodeReadiness(episodeId: string): EpisodeReadiness {
+        let current = this.readiness.get(episodeId);
+        if (!current) {
+            current = projectEpisodeReadiness(episodeId, this.inputsFor(episodeId), this.progress(episodeId)?.writers);
+            this.readiness.set(episodeId, current);
+        }
+        return current;
     }
 
     private videoPromptBlock(episodeId: string, state: Progress | undefined, id: string): DependencyBlock | undefined {
@@ -309,11 +322,26 @@ export class QueueIndex {
         }
     }
 
-    permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {
+    permission(job: JobRow, pipeline: PipelineRow, gates: GateState, freshSubmission = false): string | undefined {
         const payload = this.payload(job);
-        if ((job.stage === "video" || job.stage === "segment_video") && needsReview(pipeline.review_mode,
-            Number(payload.episodeNumber || 0), gates.approvals, episodeOf(job, payload), gates.sampleMode, gates.sampleApproved)) {
-            return "等待审阅";
+        if ((job.stage === "video" || job.stage === "segment_video") && (freshSubmission || !(job.stage === "segment_video" && readVideoSubmission(payload)))) {
+            const episodeId = episodeOf(job, payload);
+            const sample = gates.sampleMode || pipeline.review_mode === "sample";
+            if (gates.reviews && !sample && pipeline.review_mode === "every") {
+                // Standalone explicit video intent is pinned at admission, not
+                // a permission to submit unrelated segments.
+                const targetId = String(payload.segmentId || "");
+                const content = this.episodeReadiness(episodeId);
+                const target = content.segments.find(segment => segment.segmentId === targetId);
+                const receipt = gates.reviews.get(episodeId);
+                const explicit = job.stage === "segment_video" && typeof payload.standaloneReviewFingerprint === "string"
+                    && !!target && target.promptState === "ready" && target.contentFingerprint === payload.standaloneReviewFingerprint;
+                const approved = job.stage === "video"
+                    ? content.segments.some(segment => matchesReviewSegment(receipt, segment))
+                    : matchesReviewSegment(receipt, target) || explicit;
+                if (!approved) return content.ready ? "等待审阅" : "等待本集提示词就绪或核对本段制作内容";
+            } else if (needsReview(pipeline.review_mode, Number(payload.episodeNumber || 0), gates.approvals,
+                episodeId, gates.sampleMode, gates.sampleApproved)) return "等待审阅";
         }
         const target = job.stage === "assets" ? "assets" : job.stage === "render" ? "all" : undefined;
         if (target && !(job.stage === "render" && payload.episodeRun) && mediaHeld(pipeline.media_mode, gates.released, target)) return "等待媒体放行";

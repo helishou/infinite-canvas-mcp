@@ -1654,6 +1654,7 @@ export type DramaPipelineStatus = {
     byStage?: Record<string, number>;
     /** 闸门放行记录（backend 持久化表，重启后恢复）：已 approve 的 episodeId / 已 release 的 target。 */
     approvals?: string[];
+    episodeReadiness?: Record<string, import("../pages/drama-studio/studio-review-banner").EpisodeReviewReadiness>;
     releasedMedia?: string[];
     /** 制作设置「样片模式」：第 1 集视频阶段也需人工 approve。 */
     sampleMode?: boolean;
@@ -1709,8 +1710,8 @@ export function fetchDramaPipelineStatus(dramaId: string) {
 export function fetchDramaPipelineHistory(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline?history=1`);
 }
-export function approveDramaPipelineEpisode(dramaId: string, episodeId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId });
+export function approveDramaPipelineEpisode(dramaId: string, episodeId: string, review: { kind: "content" | "sample"; expectedFingerprint: string; operationId: string }) {
+    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId, ...review });
 }
 /** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
 export function generateDramaPipelineEpisode(dramaId: string, episodeId: string, delivery: {

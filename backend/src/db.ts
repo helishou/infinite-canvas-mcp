@@ -7,7 +7,7 @@ import { SHARED_IDENTITY_DDL } from "./drama/shared-identity-schema.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
-import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
+import { markSegmentInputChanged, markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
@@ -1349,7 +1349,33 @@ export class BackendDatabase {
                 committedOperations.push(operation);
                 operationResults.push(...result);
             }
-            if (!context?.runtimeWrite) this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
+            if (!context?.runtimeWrite) {
+                const episode = this.getDramaEpisodeByCanvasId(id);
+                if (episode && editorialCheck) {
+                    const owner = { kind: "episode" as const, id: episode.id };
+                    const previousTargets = segmentExecutionTargets(assetBefore.nodes, owner);
+                    const currentTargets = segmentExecutionTargets(project.nodes, owner);
+                    const promptInputFields = ["referenceBindings", "referenceOrder", "referenceOverrides", "h3CharacterGroups", "storyboardShots", "storyboardDurations", "tailFrameContinuation", "motionContextEnabled", "videoContinuation", "taskMode"];
+                    const inputFields = (clip: Record<string, unknown>) => inputHash(Object.fromEntries(promptInputFields.map(key => [key, clip[key] ?? null])));
+                    for (const [targetId, previous] of previousTargets) {
+                        const next = currentTargets.get(targetId);
+                        const acceptedWrite = committedOperations.some(op => op.type === "update_h3_segment" && op.nodeId === next?.nodeId
+                            && op.segmentId === next?.segmentId && op.promptWriteTaskId !== undefined);
+                        if (acceptedWrite) continue;
+                        if (!next || next.nodeId !== previous.nodeId || next.segmentId !== previous.segmentId || inputFields(next.clip) !== inputFields(previous.clip)) {
+                            const state = this.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(episode.id,targetId);
+                            if (state?.prompt_status === "running" || state?.prompt_status === "queued" || !next) markSegmentInputChanged(this.db, episode.id, targetId);
+                            else if (state) {
+                                // The saved prompt remains available and can be reviewed against
+                                // the newly selected references. Retire old approvals, not the body.
+                                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_revision=prompt_revision+1,updated_at=? WHERE episode_id=? AND segment_id=?")
+                                    .run(new Date().toISOString(),episode.id,targetId);
+                            }
+                        }
+                    }
+                }
+                this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
+            }
             const revision = currentRevision + 1;
             project.revision = revision;
             project.updatedAt = new Date().toISOString();

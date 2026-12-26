@@ -31,3 +31,12 @@ test("CAS late result discarded", (t) => {
   assert.equal(completeSegmentPromptWrite(db, "ep", "A", { expectedRevision: 2, ok: true }), true);
   assert.equal(get(db, "A").prompt_status, "ready");
 });
+
+test("input edit and manual save invalidate earlier write revision", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE episode_segment_prompt_states(episode_id TEXT,segment_id TEXT,prompt_status TEXT,prompt_error TEXT,prompt_revision INTEGER,input_hash TEXT,task_id TEXT,updated_at TEXT,PRIMARY KEY(episode_id,segment_id))`);
+  const first = markSegmentPromptRequested(db,"ep","s","old");
+  markSegmentInputChanged(db,"ep","s");
+  assert.equal(completeSegmentPromptWrite(db,"ep","s",{expectedRevision:first,ok:true,taskId:"old"}), false);
+  db.close();
+});

@@ -79,7 +79,7 @@ export class CanvasGenerationService {
 
     async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[];
         /** Verified internally by the episode scheduler, never read from the public command. */
-        expectedWorkflowRevisions?: WorkflowRevisionPins; workflowProductionTargets?: Readonly<Record<string, string>> }) {
+        expectedWorkflowRevisions?: WorkflowRevisionPins; workflowProductionTargets?: Readonly<Record<string, string>>; verifyReview?: () => void }) {
         const key = command.idempotencyKey || command.clientTaskId;
         const expectedWorkflowRevisions = options?.expectedWorkflowRevisions;
         if (expectedWorkflowRevisions && (command.operation !== "h3-run" || !key || !command.nodeId || !command.segmentIds?.length)) {
@@ -116,6 +116,7 @@ export class CanvasGenerationService {
         // Only the backend can supply a snapshot. Never trust a command flag to select its draft.
         const source = options?.executionProject ? options : prepared;
         const frozen = source.executionProject ? { project: source.executionProject, defaults: source.executionDefaults ?? {} } : undefined;
+        options?.verifyReview?.();
         const result = (await this.dispatch(prepared.command, frozen, options?.h3BatchTargets, expectedWorkflowRevisions)) as { task?: { id: string }; taskId?: string } | undefined;
         if (!result) throw new Error("画布生成没有返回任务");
         const taskId = result.taskId ?? result.task?.id;

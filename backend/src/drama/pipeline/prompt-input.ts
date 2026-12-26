@@ -30,5 +30,8 @@ export type PromptInput = {
     clipId?: string;
     issue: ReturnType<typeof segmentVideoPreflight>;
     activeWriter: boolean;
+    hasSavedPrompt?: boolean;
+    promptStatus?: string;
+    contentFingerprint?: string;
 };
 export type PromptInputs = ReadonlyMap<string, PromptInput>;

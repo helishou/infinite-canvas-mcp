@@ -1,3 +1,4 @@
+import type { EpisodeReviewReadiness } from "./studio-review-banner";
 import { createPortal } from "react-dom";
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -2356,7 +2357,7 @@ export function compactStateLabel(label: string) {
     return label.replace(/（[^）]*）/g, "").replace(/^视频/, "").trim() || label;
 }
 
-export function boardData(production: EpisodeProduction | undefined, clipMedia: readonly StudioClipMedia[] = [], clipFailureByTarget: Readonly<Record<string, string>> = {}, assetNames: Readonly<Record<string, string>> = {}, promptWritingById: Readonly<Record<string, PromptWritePhase>> = {}, promptWriteErrorsById: Readonly<Record<string, string>> = {}) {
+export function boardData(production: EpisodeProduction | undefined, clipMedia: readonly StudioClipMedia[] = [], clipFailureByTarget: Readonly<Record<string, string>> = {}, assetNames: Readonly<Record<string, string>> = {}, promptWritingById: Readonly<Record<string, PromptWritePhase>> = {}, promptWriteErrorsById: Readonly<Record<string, string>> = {}, reviewReadiness?: EpisodeReviewReadiness) {
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const director = (draft.director || {}) as Record<string, unknown>;
     const source = (director.source || {}) as Source;
@@ -2389,6 +2390,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     const shotSec = (sh: Row) => framesToSec(sh.duration_frames || sh.durationMs, source);
     const totalSec = shots.reduce((s, sh) => s + shotSec(sh), 0);
 
+    const currentReview = new Map(reviewReadiness?.segments.map(segment => [segment.segmentId, segment]));
     const cards = segments.map((seg, idx) => {
         const segId = str(seg.id);
         const ids = (Array.isArray(seg.shot_ids) ? seg.shot_ids : []).map(str).filter(Boolean);
@@ -2532,14 +2534,18 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 于是「有提示词」不能再当作「提示词还对」。区分两件事：
         // - serverPromptStatus === "stale" 是后端按出处哈希判的真过期，必须原样透传给段卡；
         // - 只有 none（刚重拆镜、后端快照还没认领画布新稿）才允许被画布提示词顶掉。
-        const serverPromptStatus = str(segState?.promptStatus).toLowerCase();
+        const projectedPrompt = currentReview.get(segId);
+        const projectedStatus = projectedPrompt?.promptState === "missing" ? "none" : projectedPrompt?.promptState === "writing" ? "running"
+            : projectedPrompt?.promptState === "unverifiable" ? "stale" : projectedPrompt?.promptState;
+        const serverPromptStatus = str(projectedStatus || segState?.promptStatus).toLowerCase();
         const writingStatus = serverPromptStatus === "queued" || serverPromptStatus === "running" || serverPromptStatus === "failed";
         // 后端对账优先于本地残留：本地正在撰写时只信本地（它最先知道）；本地已结束（finally 清理后无 writing 且无本地错误）
         // 而后端已下发 failed/queued/running 时，effective 必须取后端——否则刷新后本地空态会把
         // 后端 failed 盖回 stale/none。本地错误仍在时优先本地错误（同源同因，后端终态迟到时以本地为准不冲突）。
         const settledServerWrite = !localWrite && serverPromptStatus === "failed" ? "failed"
             : !localWrite && (serverPromptStatus === "queued" || serverPromptStatus === "running") ? serverPromptStatus : undefined;
-        const effectivePromptStatus = localWriteError && !localWrite
+        const effectivePromptStatus = projectedStatus && !localWrite && !localWriteError ? projectedStatus as StudioSegmentState["promptStatus"]
+            : localWriteError && !localWrite
             ? "failed"
             : (settledServerWrite || localWrite || (canvasHasPrompt && !writingStatus && serverPromptStatus !== "stale" ? undefined : segState?.promptStatus));
         const promptDisplayStatus = str(effectivePromptStatus).toLowerCase();
@@ -2599,15 +2605,15 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             tailFrameContinuation: clip?.tailFrameContinuation === true,
         };
     });
-    const promptReady = cards.filter(c => c.prompt).length;
+    const promptReady = reviewReadiness?.counts.ready ?? cards.filter(c => c.prompt).length;
     const videoReady = cards.filter(c => c.hasVideo).length;
     return { shots, segments, cards, totalSec, promptReady, videoReady, fps };
 }
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
-    ep: StudioEpisode; issues: EpisodeIssue[]; shotToolbarHost?: HTMLElement | null; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
+function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot, onOpenShotContinuity }: {
+    ep: StudioEpisode; issues: EpisodeIssue[]; shotToolbarHost?: HTMLElement | null; production: EpisodeProduction | undefined; reviewReadiness?: EpisodeReviewReadiness; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
@@ -2666,7 +2672,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, inboxSegmentFocus
         setPromptWritingById((prev) => { let next = prev; for (const s of segs) { const id = str(s.id); const ps = str((s.state as any)?.promptStatus || "").toLowerCase(); if (id && prev[id] && ["failed", "ready"].includes(ps) && next === prev) { next = { ...prev }; } if (id && next !== prev && next[id] && ["failed", "ready"].includes(ps)) delete (next as any)[id]; } return next; });
         setPromptWriteErrorsById((prev) => { let next: any = prev; for (const s of segs) { const id = str(s.id); const ps = str((s.state as any)?.promptStatus || "").toLowerCase(); if (id && prev[id] && ["failed", "ready"].includes(ps)) { if (next === prev) next = { ...prev }; delete next[id]; } } return next; });
     }, [production]);
-    const { cards, shots, segments, promptReady, videoReady, fps } = useMemo(() => boardData(production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById), [production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById]);
+    const { cards, shots, segments, promptReady, videoReady, fps } = useMemo(() => boardData(production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById, reviewReadiness), [production, clipMedia, clipFailureByTarget, assetNames, promptWritingById, promptWriteErrorsById, reviewReadiness]);
     /** 段弹窗镜头正文高亮用的设定名（角色/场景/道具真名，长度≥2，长名优先）。 */
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
@@ -6342,13 +6348,14 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
+export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment }: {
     tab: DetailTab;
     shotToolbarHost?: HTMLElement | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     episode: StudioEpisode;
     production: EpisodeProduction | undefined;
+    reviewReadiness?: EpisodeReviewReadiness;
     clipMedia: StudioClipMedia[];
     clipFailureByTarget?: Readonly<Record<string, string>>;
     legacyClipHistory?: StudioLegacyClipHistory[];
@@ -6392,6 +6399,6 @@ export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, i
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptReview={scriptReview} onScriptReviewChanged={onScriptReviewChanged} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
+    if (tab === "shots") return <ShotsPanel issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

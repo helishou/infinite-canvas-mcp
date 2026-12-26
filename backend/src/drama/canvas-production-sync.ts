@@ -5,6 +5,7 @@ import type { BackendDatabase } from "../db.js";
 import type { CanvasCommandContext } from "../canvas/collaboration.js";
 import { directorHash, withoutDirectorProjection } from "./director.js";
 import { productionModeFromH3TaskMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
+import { invalidateEpisodePrompts } from "./production-edit/prompt-invalidation.js";
 import { SourceHistory } from "./production-edit/source-history.js";
 import { isOwnedH3ExecutionNode, type SegmentExecutionOwner } from "./segment-execution.js";
 import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
@@ -111,7 +112,7 @@ export function syncH3ProductionEdits(
     if (!draft.director || !isSubjectPromptAssembly(draft.director.source)) return [];
 
     const director = draft.director, source = director.source;
-    const prior = { ...source };
+    const prior = structuredClone(source);
     const revision = row.revision + 1;
     const moved = structure && syncStructure(source, beforeSegs, afterSegs);
     if (moved) {
@@ -122,6 +123,7 @@ export function syncH3ProductionEdits(
     }
     const switched = modes.size && synchronizeDirectorModesFromH3(director, after, owner, modes);
     if (!switched && !moved) return [];
+    if (owner.kind === "episode") invalidateEpisodePrompts(db, owner.id, prior, source);
     if (!switched) director.sourceHash = directorHash(source);
     director.executionAuthorized = false;
     for (const artifact of director.artifacts ?? []) {

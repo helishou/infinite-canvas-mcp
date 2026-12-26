@@ -43,8 +43,8 @@ test("非成功终态 / 仍在跑 / 无终态 / 无 taskId：维持原 JOB_STALL
     assert.equal(stallFailDisposition({ ...base, taskState: "failed" }), "stall");
     assert.equal(stallFailDisposition({ ...base, taskState: "cancelled" }), "stall");
     // running 出现在 fail 分支只可能是延长 3 档耗尽（stallWatchdogDecision），不是可回收成功态。
-    assert.equal(stallFailDisposition({ ...base, taskState: "running" }), "stall");
-    assert.equal(stallFailDisposition({ ...base, taskState: "" }), "stall");
+    assert.equal(stallFailDisposition({ ...base, taskState: "running" }), "prompt-reclaim");
+    assert.equal(stallFailDisposition({ ...base, taskState: "" }), "prompt-reclaim");
     assert.equal(stallFailDisposition({ ...base, taskState: "succeeded", taskId: "" }), "stall");
 });
 

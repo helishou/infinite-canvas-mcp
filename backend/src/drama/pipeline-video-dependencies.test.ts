@@ -324,3 +324,23 @@ test("restart closes abandoned direct-write display rows by the saved target, on
     assert.deepEqual(store.listJobs("drama"), history);
     assert.equal(raw.prepare("SELECT count(*) AS n FROM tasks").get()?.n, 1);
 });
+
+test("real saved Clip fingerprints track only changed targets and never treat missing projections as ready", t => {
+    const { db, pipeline, store } = fixture(t);
+    store.upsert({ dramaId: "drama", status: "running", reviewMode: "every" });
+    store.enqueue({ id: "episode-video", dramaId: "drama", episodeId: owner.id, kind: "video", stage: "video", dedupeKey: "episode-video", payload: { episodeNumber: 1 } });
+    const before = (pipeline.status("drama") as any).episodeReadiness.episode;
+    assert.equal(before.total, 6);
+    assert.equal(before.counts.ready, 3);
+    assert.equal(before.counts.unverifiable, 3);
+    assert.equal(before.review.action, "none");
+    const prior = new Map(before.segments.map((s: any) => [s.segmentId,s.contentFingerprint]));
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "cut", segmentId: "h3-unrelated",
+        patch: { prompt: "subject_definitions: A person\nsummary: New action\nretention_analysis: Preserve identity\ndetailed_description: Walk slowly\noverall_soundscape: Quiet room\nnon_diegetic_music: N/A", promptCustom: true } }], { operationId: "edit-actual-prompt" });
+    const after = (pipeline.status("drama") as any).episodeReadiness.episode;
+    assert.equal(after.contentFingerprint, null);
+    for (const segment of after.segments) {
+        if (segment.segmentId === "unrelated") assert.notEqual(segment.contentFingerprint, prior.get(segment.segmentId));
+        else assert.equal(segment.contentFingerprint, prior.get(segment.segmentId));
+    }
+});

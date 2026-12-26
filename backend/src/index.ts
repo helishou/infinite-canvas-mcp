@@ -694,6 +694,11 @@ async function startBackendHttpServer() {
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),
+    startReviewedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets, verify) => {
+      verify();
+      return canvasGeneration.start(canvasGenerationCommandSchema.parse(command),
+        { expectedWorkflowRevisions, workflowProductionTargets, verifyReview: verify });
+    },
     startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
       canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),
     commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),

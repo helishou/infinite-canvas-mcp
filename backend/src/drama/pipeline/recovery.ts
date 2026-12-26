@@ -99,6 +99,11 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
         }
         if (job.kind === "segment_video") return { action: "succeed" };
         if (payload.recoveryTaskId === taskId) {
+            if (job.kind === "segment_prompt" && payload.promptRecoveryKind === "dialogue")
+                return {action:"fail",message:"PROMPT_RECOVERY_WRITEBACK_FAILED: 原对白辅助任务已返回，保留原结果；尚未完成段提示词，不重复调用",retry:false};
+            if (job.kind === "segment_prompt" && payload.promptSubmissionId === taskId
+                && (!["canvas-text", "canvas-browser-script"].includes(String(observation.task.kind)) || observation.task.id !== taskId))
+                return {action:"fail",message:"PROMPT_SUBMISSION_UNVERIFIED: 原文本任务归属无法核对，保留原凭证",retry:false};
             return job.kind === "segment_prompt" || job.kind === "render" ? { action: "succeed", repair: observation.task } : { action: "succeed" };
         }
     }
@@ -106,7 +111,8 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
     const message = observation.state === "succeeded"
         ? `JOB_RESULT_LOST_AFTER_RELOAD: 任务 ${taskId} 已完成，但本轮写回上下文丢失；重跑以落产物`
         : `TASK_${status.toUpperCase()}: ${String(error || status)}`;
-    return { action: "fail", message, retry: !payload.directWrite && !(job.kind === "segment_video" && (status === "cancelled" || status === "canceled")) && job.attempt < MAX_ATTEMPTS };
+    return { action: "fail", message, retry: !payload.directWrite && !(job.kind === "segment_prompt" && observation.state === "succeeded")
+        && !((job.kind === "segment_video" || job.kind === "segment_prompt") && (status === "cancelled" || status === "canceled")) && job.attempt < MAX_ATTEMPTS };
 }
 
 function matchesEpisode(job: JobRow, payload: Payload) {
@@ -217,6 +223,23 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
             && (observation.task.id !== pendingTaskId || observation.task.kind !== "canvas-h3-run")) continue;
         // Never turn a lost receipt into an automatic resubmit. Only a bound
         // task (not merely a pre-submit idempotency key) can release occupancy.
+        if (job.kind === "segment_prompt" && !direct && job.task_id === taskId
+            && (observation.state === "missing" || observation.state === "unknown")
+            && Date.now() - Date.parse(job.started_at || job.updated_at) >= PIPELINE_LEASE_TTL_MS) {
+            const held = payload.receiptMissingForTaskId === taskId;
+            const expired = held && Date.now() - Date.parse(job.updated_at) >= PIPELINE_LEASE_TTL_MS;
+            const committed = store.commitCurrentJob(job, () => {
+                if (ports.locallyRunning(job.id)) return false;
+                if (expired) {
+                    store.fail(job.id, `PROMPT_SUBMISSION_UNVERIFIED: 原任务 ${taskId} 未能核实，保留凭证，不重复提交`);
+                    return true;
+                }
+                if (held) return false;
+                return store.holdMissingTaskReceipt(job, taskId);
+            });
+            if (committed) ports.afterCommit(job);
+            continue;
+        }
         if (observation.state === "missing" && observation.authoritative && !direct && job.task_id === taskId) {
             const held = payload.receiptMissingForTaskId === taskId;
             const frozen = job.kind === "segment_video" && readVideoSubmission(payload);
@@ -327,7 +350,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
                 const retainedSplitTask = job.kind === "script" && Boolean(payload.manualRescriptId) && plan.message.startsWith("SCRIPT_PROJECTION_UNVERIFIED:");
-                if (!direct && !preserveVideoReceipt && !retainedSplitTask && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction || archivedVideoFailure(plan.message) ? taskId : null);
+                if (!direct && !preserveVideoReceipt && !retainedSplitTask && !(job.kind === "segment_prompt" && observation.state === "succeeded") && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction || archivedVideoFailure(plan.message) ? taskId : null);
                 if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
                     ...(plan.correction ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),

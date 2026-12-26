@@ -52,7 +52,7 @@ export function markSegmentInputChanged(db: DatabaseSync, episodeId: string, seg
     if (!episodeId || !segmentId) return;
     const row = ensureRow(db, episodeId, segmentId, now);
     const next = promptStatusAfterInputChange(row.prompt_status);
-    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, prompt_revision=prompt_revision+1, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
         .run(next, now, episodeId, segmentId);
 }
 
@@ -91,7 +91,9 @@ export function completeSegmentPromptWrite(
 export function completeAuthorizedPromptWrite(db: DatabaseSync, episodeId: string, segmentId: string, now = new Date().toISOString()): boolean {
     if (!episodeId || !segmentId) return false;
     const row = ensureRow(db, episodeId, segmentId, now);
-    const completed = completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: Number(row.prompt_revision || 0), ok: true, taskId: null, now });
+    const revision = Number(row.prompt_revision || 0) + 1;
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_revision=? WHERE episode_id=? AND segment_id=?").run(revision, episodeId, segmentId);
+    const completed = completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: revision, ok: true, taskId: null, now });
     if (completed && row.task_id) {
         // Authoritative manual text satisfies the workflow step, but never
         // changes the previous provider task's terminal status or output.

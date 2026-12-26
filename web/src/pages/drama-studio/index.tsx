@@ -592,6 +592,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
         (status.approvals || []).join(","), (status.releasedMedia || []).join(","), status.sampleMode,
         status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.heldMicrocredits, status.budget?.exceeded,
         pause?.paused, pause?.reason, jobs, (status as any).jobCounts ? JSON.stringify((status as any).jobCounts) : "",
+        JSON.stringify(status.episodeReadiness || {}),
         segmentJobs, inbox,
     ].join("\u0003");
 }
@@ -703,7 +704,7 @@ function DramaStudioInner() {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, currentSegmentJobs, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
-        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode,
+        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, renameEpisode,
     } = data;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
@@ -1491,7 +1492,7 @@ function DramaStudioInner() {
 
     // ── 顶部审阅/放行横幅（对齐影策 detail.tsx:374-409 / 679-729）──────────────
     // 判定收敛到纯函数 studio-review-banner.ts，只吃 status() 真实字段与每集派生状态。
-    const { awaitingMedia, reviewing, sampleReview, sampleWaiting } = useMemo(
+    const { awaitingMedia, reviewing, sampleReview, sampleWaiting, progress: reviewProgress } = useMemo(
         () => deriveReviewBanners(pipeline, episodes, current),
         [pipeline, episodes, current],
     );
@@ -1515,33 +1516,31 @@ function DramaStudioInner() {
         finally { setBannerBusy(null); }
     };
 
-    /** 与详情面板同一条审批链：先写持久化 reviewApproval，再放行流水线持久化闸门，最后刷新状态。 */
+    /** The only approval operation: backend rechecks the exact reviewed snapshot. */
     const handleApproveVideo = async () => {
-        if (!current) return { ok: false as const, missing: [] as string[], assetCount: 0 };
-        // 影策 ApproveDramaEpisode → requestDramaWork：放行也要把暂停的制作恢复，否则只写闸门不派发。
-        await resumeIfPaused();
-        const result = await data.approveEpisodeVideo(current.id);
-        if (result.ok && dramaId) {
-            await approveDramaPipelineEpisode(dramaId, current.id);
-            setPipeline(await fetchDramaPipelineStatus(dramaId));
+        if (!current || !dramaId) return { ok: false as const, missing: [] as string[], assetCount: 0 };
+        const review = pipeline?.episodeReadiness?.[current.id]?.review;
+        if (!review?.expectedFingerprint || review.action === "none") {
+            message.warning("当前内容尚未就绪，请核对分镜提示词");
+            return { ok: false as const, missing: [] as string[], assetCount: 0 };
         }
-        return result;
+        await approveDramaPipelineEpisode(dramaId, current.id, {
+            kind: review.action === "approve_sample" ? "sample" : "content",
+            expectedFingerprint: review.expectedFingerprint, operationId: crypto.randomUUID(),
+        });
+        await readPipeline();
+        return { ok: true as const, missing: [] as string[], assetCount: 0 };
     };
 
     const handleBannerApprove = async () => {
         setBannerBusy("approve");
         try {
             const result = await handleApproveVideo();
-            if (!result.ok) {
-                message.warning(`还有 ${result.missing.length} 项资产未生成参考图：${result.missing.slice(0, 4).join("、")}${result.missing.length > 4 ? "…" : ""}。请到「项目资产」先生成并锁定。`);
-                setAssetsInitialSub("audit");
-                setAssetsFocus(null);
-                setTopTab("项目资产");
-                return;
-            }
-            message.success(sampleReview ? "样片已确认，其余各集继续推进" : "审阅通过，开始按段生成视频");
-        } catch (error) { message.error(`确认失败：${(error as Error).message}`); }
-        finally { setBannerBusy(null); }
+            if (result.ok) message.success(sampleReview ? "样片已确认，其余各集继续推进" : "审阅通过，已交给制作队列");
+        } catch (error) {
+            message.error(`确认失败：${(error as Error).message}`);
+            if (dramaId) void readPipeline().catch(() => {});
+        } finally { setBannerBusy(null); }
     };
 
     const selectEpisode = (ep: StudioEpisode) => {
@@ -3483,11 +3482,22 @@ function DramaStudioInner() {
                                     </button>
                                 </div>
                             ) : null}
+                            {reviewProgress && reviewProgress.total > 0 && !reviewing && !sampleWaiting
+                                && reviewProgress.review.required && reviewProgress.review.state !== "approved"
+                                && reviewProgress.counts.ready < reviewProgress.total ? (
+                                <div data-studio-banner="prompt-progress" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
+                                    <span className="font-medium text-foreground">提示词准备进度 · {reviewProgress.counts.ready || 0}/{reviewProgress.total}</span>
+                                    <span> {reviewProgress.counts.writing || 0} 撰写中 · {reviewProgress.counts.queued || 0} 排队 · {reviewProgress.counts.failed || 0} 失败</span>
+                                    <span title={reviewProgress.segments.filter(segment => segment.promptState !== "ready").map(segment => `第 ${segment.number} 段：${segment.issues.map(issue => issue.message).join("；") || segment.promptState}`).join("\n")}>
+                                        待核对：{reviewProgress.segments.filter(segment => segment.promptState !== "ready").map(segment => segment.number).join("、")} 段
+                                    </span>
+                                </div>
+                            ) : null}
                             {reviewing ? (
                                 <div data-studio-banner="reviewing" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-800 dark:border-sky-500/20 dark:bg-sky-500/10 dark:text-sky-200">
                                     <CheckCheck className="size-3.5 shrink-0" />
                                     <div className="min-w-0 flex-1">
-                                        <div className="font-medium">{sampleReview ? "样片已完成，确认画风与角色形象" : "本集视频提示词已就绪，等待你的确认"}</div>
+                                        <div className="font-medium">{sampleReview ? "样片已完成，确认画风与角色形象" : `${reviewProgress?.counts.ready || 0}/${reviewProgress?.total || 0} 段提示词已就绪，等待你的确认`}</div>
                                         <div className="text-sky-700/80 dark:text-sky-200/70">{sampleReview ? "在成片页看样片；满意后确认，其余各集继续全自动推进。" : "核对各段提示词与参考图；确认后交给制作队列生成，进度可在底部队列查看。"}</div>
                                     </div>
                                     <button
@@ -3563,6 +3573,7 @@ function DramaStudioInner() {
                                     }}
                                     episode={current}
                                     production={production}
+                                    reviewReadiness={reviewProgress}
                                     assetNames={detailAssetNames}
                                     clipMedia={clipMedia}
                                     clipFailureByTarget={clipFailureByTarget}
