@@ -125,14 +125,22 @@ const normalizeLine = (text: string) => String(text || "").trim().replace(/\s+/g
 
 /** 仅用于调度撰写的有逐镜台词的正文。说明里的引语不算 H3 发声，拆成多条仍按顺序核对。 */
 export function verifyWrittenSpeech(prompt: string, orderedShots: Row[]) {
-    const expected = orderedShots.flatMap(shot => rows(shot.dialogues).map(line => text(line.text))).join("");
-    if (!expected) return;
-    const body = prompt.split(/^(?:detailed_description|integrated_multimodal_description):/im)[1]
-        ?.split(/^(?:overall_soundscape|non_diegetic_music):/im)[0] || "";
-    const spoken = Array.from(body.matchAll(/<d>\s*(?:\[[^\]\r\n]+\]\s*)?([\s\S]*?)<\/d>/gi), match => match[1]).join("");
-    if (normalizeLine(expected) !== normalizeLine(spoken)) {
+    const lines = orderedShots.flatMap(shot => rows(shot.dialogues).map(line => text(line.text))).filter(Boolean);
+    if (!lines.length) return prompt;
+    const start = /^(?:detailed_description|integrated_multimodal_description):/im.exec(prompt);
+    const offset = start ? start.index + start[0].length : prompt.length;
+    const body = prompt.slice(offset).split(/^(?:overall_soundscape|non_diegetic_music):/im)[0];
+    const tags = /(<d>\s*(?:\[[^\]\r\n]+\]\s*)?)([\s\S]*?)<\/d>/gi;
+    const spoken = Array.from(body.matchAll(tags), match => match[2]);
+    if (normalizeLine(lines.join("")) === normalizeLine(spoken.join(""))) return prompt;
+    // 相同字词仅标点全半角不同，按逐句一一对应恢复原文，不为一个逗号重新请求模型。
+    const comparable = (value: string) => normalizeLine(value).replace(/[，！？：；]/g, ch => ch.normalize("NFKC"));
+    if (spoken.length !== lines.length || lines.some((line, i) => comparable(line) !== comparable(spoken[i]))) {
         throw new Error("CLIP_DIALOGUE_MISMATCH: H3 正文 <d> 台词与分镜逐字对白不一致，请按原顺序保留全部台词");
     }
+    let index = 0;
+    const exact = body.replace(tags, (_, prefix) => prefix + lines[index++] + "</d>");
+    return prompt.slice(0, offset) + exact + prompt.slice(offset + body.length);
 }
 
 /** 提交前零成本静态检查：同一句台词在可见正文中出现的次数不得超过正式剧本预期次数。 */

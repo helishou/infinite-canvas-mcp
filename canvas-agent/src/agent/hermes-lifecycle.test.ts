@@ -221,8 +221,11 @@ test("导演与静默任务共用连接不串审批、输出或回合；预取�
     const first = await f.prompt("主会话");
     const opts = { cwd: process.cwd(), prompt: "静默", schema: { type: "object" }, onThread() {} };
     await assert.rejects(agent.structured({ ...opts, signal: AbortSignal.abort() }), { name: "AbortError" });
-    const job = agent.structured({ ...opts, permissionMode: "full" });
+    const job = agent.structured({ ...opts, permissionMode: "full", textOnly: true });
     const second = await f.waitFor(frame => frame.method === "session/prompt" && frame.id !== first.id);
+    const sessions = f.frames.filter(frame => frame.method === "session/new");
+    assert.equal(sessions[0].params.mcpServers[0].name, "infinite-canvas");
+    assert.deepEqual(sessions[1].params.mcpServers, []);
     const pending = f.nextEvent("codex_approval");
     await f.send(approval(first.params.sessionId, "main"), approval(second.params.sessionId, "job"),
         chunk(first.params.sessionId, "导演"), chunk(second.params.sessionId, '{"ok":true}'));

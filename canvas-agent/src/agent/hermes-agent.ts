@@ -18,7 +18,7 @@ export { isHermesThread, HERMES_THREAD_PREFIX };
 export type HermesSettings = { get(key: string): unknown; set(key: string, value: unknown): void };
 type ChatMessage = { id: string; itemId: string; threadId: string; turnId: string; role: "user" | "assistant" | "tool" | "error"; title?: string; text: string; detail?: unknown; incomplete?: boolean };
 type HermesTurn = { id: string; status: "running" | "completed" | "failed" | "interrupted"; prompt: string; display: ChatMessage[]; error?: string; usage?: JsonRecord; resultText?: string };
-type HermesThread = { version: 1; id: string; sessionId: string; cwd: string; model: string; preview: string; createdAt: number; updatedAt: number; archived?: boolean; silent?: boolean; turns: HermesTurn[] };
+type HermesThread = { version: 1; id: string; sessionId: string; cwd: string; model: string; preview: string; createdAt: number; updatedAt: number; archived?: boolean; silent?: boolean; textOnly?: boolean; turns: HermesTurn[] };
 
 const threadKey = (id: string) => `agent.hermes.thread:${id}`;
 // 画布用专用 profile：技能列表与开关写入同一套配置，不与主配置的自定义技能混用。
@@ -332,9 +332,10 @@ export class HermesAgent {
     private async ensureSession(client: HermesAcpClient, thread: HermesThread, onReset?: (reason: string) => void) {
         const existing = this.sessions.get(thread.id);
         if (existing) return existing;
-        const mcpServers = this.canvasMcpServers();
+        // ACP 会话的工具指纹在创建时确定，恢复时也必须沿用，不能按当前调用重新选择。
+        const mcpServers = thread.textOnly ? [] : this.canvasMcpServers();
         // 备用会话命中：cwd 一致就直接认领，跳过 3.8 秒的 session/new，然后后台再补一个。
-        if (!thread.sessionId && this.spare && this.spare.cwd === thread.cwd) {
+        if (!thread.textOnly && !thread.sessionId && this.spare && this.spare.cwd === thread.cwd) {
             const spare = this.spare;
             this.spare = null;
             thread.sessionId = spare.sessionId;
@@ -462,11 +463,15 @@ export class HermesAgent {
     }
 
     /** 结构化产出（子代理 / 技能草稿）：同一个 ACP 会话里要求严格 JSON 并校验。 */
-    async structured(request: { cwd: string; prompt: string; schema: JsonRecord; model?: string; effort?: string; threadId?: string; turnId?: string; recoverOutput?: boolean; historyVisible?: boolean; historyTitle?: string; images?: string[]; readRoots?: string[]; onThread: (id: string) => void; onTurn?: (id: string) => void; permissionMode?: AgentPermissionMode; signal?: AbortSignal; allowRawText?: boolean }) {
+    async structured(request: { cwd: string; prompt: string; schema: JsonRecord; model?: string; effort?: string; threadId?: string; turnId?: string; recoverOutput?: boolean; historyVisible?: boolean; historyTitle?: string; images?: string[]; readRoots?: string[]; onThread: (id: string) => void; onTurn?: (id: string) => void; permissionMode?: AgentPermissionMode; signal?: AbortSignal; allowRawText?: boolean; textOnly?: boolean }) {
         request.signal?.throwIfAborted();
         const validate = new Ajv({ strict: false, allErrors: true }).compile(request.schema);
         const threadId = request.threadId || this.startThread(request.cwd, request.model, !request.historyVisible).id;
         const thread = this.load(threadId, request.cwd);
+        if (!request.threadId && request.textOnly && thread.silent) {
+            thread.textOnly = true;
+            this.save(thread);
+        }
         if (!request.recoverOutput && this.active.has(threadId)) throw new Error("当前 Agent 对话已有运行中的任务");
         if (request.historyVisible) {
             let changed = false;

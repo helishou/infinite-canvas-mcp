@@ -108,7 +108,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         numbered ? `1. 原文含有已排定时码的分镜表。每一行只生成一个 beat，严格按原镜号顺序逐一填写 sourceShotNumber，首镜为 1。seconds 抄录每行时长。总镜数：${input.timedShotCount}。`
             : `1. 每个 beat 的 seconds 是时长提示：${pacingBandText}单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
         numbered ? `3b. 禁止增删、调序、拆镜或并镜，包括长台词和多人对白。`
-            : "3b. 单镜台词超过约 16 字时，必须拆成两个或更多连续 beat，每个 beat 只带其中一段逐字台词并给出 speaker，各自配独立的画面与景别；不要把一个长句塞进一个 beat 并把 seconds 拉到 6 秒以上。",
+            : "3b. 单镜约 16 字是语速参考，不能按字数截断。长句沿句号、分号或自然停顿拆成连续 beat，不拆开词语、姓名、数字与单位。每镜写 speaker 和原文的连续片段，各自配独立的画面与景别。顺序拼回必须逐字等于整句，尤其保留停顿后的后半句和句尾。",
         "2. environmentId 只能填下面场景清单里 environmentId: 后面引号中的 ID 原值（只填 ID，不要带引号、场景名或「｜」）；清单为空时才允许留空串。",
         numbered ? `3. 只从本行台词列取第一句逐字对白及 speaker，多句由系统按原表完整写入；只有音效则留空。不要把简介、动作和提示词的引号当成台词。`
             : "3. 原文里每段引号内的对白都必须逐字提取到某个 beat 的 dialogue，并同时给出 speaker；这是硬要求，不是可选项。宁可把带对白的段落拆成独立镜头，也不要把台词省略或只写进 visual 叙述。",

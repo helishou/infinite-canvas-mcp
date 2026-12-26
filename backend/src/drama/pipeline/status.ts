@@ -103,6 +103,9 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     if (pipeline.status !== "running") return wait("paused", "流水线未运行；重新发起本段生成或继续制作");
     if (job.kind === "segment_prompt" && payload.directWrite) return wait("verification", "等待核对当前 Clip 的提示词写入结果，不会重复提交");
     const episodeId = episodeOf(job, payload);
+    // 空位恢复也不能解除缺稿或前段失败。优先显示真实上游原因，避免整集误报同一种排队状态。
+    const dependency = queue.dependencyBlock(job);
+    if (dependency) return dependency;
     if (input.accountFull) return wait("resource", "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交");
     const pool = POOL_OF_KIND[job.kind as JobKind];
     if (pool) {
@@ -111,8 +114,6 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
             return wait("resource", `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满${occupantSuffix(input, pool)}，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`);
         }
     }
-    const dependency = queue.dependencyBlock(job);
-    if (dependency) return dependency;
     const progress = queue.progress(episodeId);
     // Identified Clip gates already verify their actual saved prompt and refs.
     // Unrelated image/asset work isn't a prerequisite for a standalone video.

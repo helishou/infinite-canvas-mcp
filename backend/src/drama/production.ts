@@ -836,22 +836,27 @@ export class EpisodeProductionService {
                 // 不把消费分集当成出图分集，也不接受仅凭同名角色或同一 storageKey 的跨集引用。
                 const sharedResult = (() => {
                     if (!task?.projectId || task.projectId === projectId || node.type !== "character"
-                        || metadata.productionAssetId !== assetId || metadata.storageKey !== storageKey
+                        || (!sharedSource && metadata.productionAssetId !== assetId) || metadata.storageKey !== storageKey
                         || slot.sha256 !== digest || binding.selection?.mode !== "node_selection") return false;
                     const context = productionCanvasContext(this.db, productionCanvasId);
                     if (!context.sharedAssetCanvasId || !context.dramaId
                         || this.db.getDramaEpisodeByCanvasId(task.projectId)?.dramaId !== context.dramaId) return false;
                     const library = this.db.getCanvasProject(context.sharedAssetCanvasId);
+                    // 当前分集已经在上方按完整来源身份校验。历史出图分集可持有旧目录 ID，
+                    // 但必须绑定到同一共享画布的同一节点，不能把目录 ID 当成制作资产 ID。
                     const canonical = (library?.nodes as Record<string, any>[] | undefined)?.find(item =>
-                        item.type === "character" && item.metadata?.sharedLibraryAssetId === assetId
-                        && (!sharedSource || item.id === sharedSource.sourceNodeId));
+                        item.type === "character" && (sharedSource
+                            ? item.id === sharedSource.sourceNodeId && context.sharedAssetCanvasId === sharedSource.sourceProjectId
+                            : item.metadata?.sharedLibraryAssetId === assetId));
                     if (!canonical || !clipRows(canonical.metadata.characterImages).some(image =>
                         image.storageKey === storageKey && image.generationTaskId === generationTaskId && image.sha256 === digest)) return false;
                     const identity = { dramaId: context.dramaId, sourceProjectId: context.sharedAssetCanvasId,
                         sourceNodeId: String(canonical.id), assetId };
                     const origin = this.db.getCanvasProject(task.projectId);
                     const nodes = (origin?.nodes || []) as Record<string, any>[];
-                    return nodes.some(item => item.type === "character" && sharedAssetNodeMatchesSource(item, identity))
+                    const historicalId = canonical.metadata.sharedLibraryAssetId;
+                    return nodes.some(item => item.type === "character" && (sharedAssetNodeMatchesSource(item, identity)
+                        || (sharedSource && historicalId && sharedAssetNodeMatchesSource(item, { ...identity, assetId: historicalId }))))
                         && nodes.some(item => item.type === "image" && item.id === task.nodeId
                             && item.metadata?.generationTaskId === generationTaskId && item.metadata.storageKey === storageKey);
                 })();

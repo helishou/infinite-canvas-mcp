@@ -79,7 +79,7 @@ import { productionSceneEntries, readEpisodeStoryBeats } from "@basketikun/canva
 import { dramaVideoResolutionToH3, dramaVideoPixels, type DramaVideoAspectRatio, type DramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { canonicalH3AspectRatio, h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { learnedRulesCompact } from "./learned-rules.js";
-import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
+import { missingDialogue, quotedSourceLines, restoreQuotedSpeech } from "./shot-dialogue-backfill.js";
 import { readAuthoredStoryboard } from "./authored-storyboard.js";
 import { verifyWrittenSpeech } from "./clip-dialogue-window.js";
 import { sharedAssetNodeMatchesSource } from "./shared-assets.js";
@@ -2840,6 +2840,10 @@ export class DramaPipeline {
         }
         const aligned = !authored && timedRows && alignTimedStoryboard(draft.scenes, timedRows);
         if (aligned) draft.scenes = aligned;
+        // 共享章节可能仅有部分内容属于本集。仅在原文范围明确时逐句强校验。
+        if (!authored && !timedRows && episodeSource && (episode.chapterIds?.length ?? 0) <= 1) {
+            restoreQuotedSpeech(episodeSource, characterRefs.map(item => item.name), draft.scenes.flatMap(scene => scene.beats));
+        }
 
         // 分场落库：模型按 sceneName 拆出多场时，为没有登记环境的场次补一条场景环境，
         // 并给每场建立一条正式剧本场次。旧实现沿用单条章节场次，制作台剧本页就永远只有「场 1」。
@@ -3893,7 +3897,7 @@ export class DramaPipeline {
             if (recovered !== undefined) cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
-            if (!rowsOf(source.utterances).length) verifyWrittenSpeech(cleaned, orderedShots);
+            if (!rowsOf(source.utterances).length) cleaned = verifyWrittenSpeech(cleaned, orderedShots);
 
             // taskMode 固定 ref2va：这是剧目的出片模式，与单段是否恰好派生到参考图无关。
             // 旧逻辑 noRefs 时降级 t2v，会让「场景图还没绑上」的段悄悄走纯文生视频，

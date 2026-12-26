@@ -22,6 +22,8 @@ import {
     SegmentShotsForVideo,
     segmentLimits,
     customDialogueRule,
+    dialogueRuleFor,
+    type DialogueRule,
     ShotTarget,
     LineTarget,
     type CustomDialogueParams,
@@ -444,7 +446,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         const environmentId = String(scene.environmentId || "").trim();
         if (!environmentId) throw new Error(`CHAPTER_STORYBOARD_ENVIRONMENT: 场次 ${scene.sceneKey || "(未命名)"} 缺少 environmentId`);
         // 影策分镜没有「画面描述」字段：画面正文写在 action；visual 兼容存量数据，两者有一即可。
-        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim());
+        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim())
+            .flatMap(beat => splitSpokenBeat(beat, customRule ?? dialogueRuleFor(resolvedDialogueMode), diagnostics));
         if (!beats.length) throw new Error(`CHAPTER_STORYBOARD_BEATS: 场次 ${scene.sceneKey || environmentId} 没有可用镜头`);
         // 场景切换断开用得到：优先场景名，其次场次键 / 环境 ID。
         const sceneLabel = String(scene.sceneName || scene.sceneKey || environmentId).trim() || environmentId;
@@ -589,6 +592,43 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
  * Clip 时长由 Shots 派生，且硬性落在 4–15 秒（编译器校验，越界直接拒）。
  * 切段策略：目标 5 秒一段；没到 4 秒下限就不切（继续装下一镜）；尾段不足 4 秒并入前一段。
  */
+/** 只拆未锁定时码的自动分镜。气口也占镜头时间，不能把整段对白硬塞进 15 秒。 */
+function splitSpokenBeat(beat: ChapterBeat, rule: DialogueRule, diagnostics: string[]): ChapterBeat[] {
+    const line = beat.dialogue?.trim();
+    if (beat.timedSource || !line || !beat.speaker?.trim()) return [beat];
+    const capacity = Math.floor((15 - rule.pauseMs / 1000) * rule.charsPerSecond);
+    const chars = Array.from(line);
+    if (chars.length <= capacity || capacity < 1) return [beat];
+    const boundaries = new Set<number>();
+    let end = 0;
+    for (const part of new Intl.Segmenter("zh", { granularity: "word" }).segment(line)) {
+        end += Array.from(part.segment).length;
+        boundaries.add(end);
+    }
+    const pieces: ChapterBeat[] = [];
+    const min = Math.max(1, Math.ceil((4 - rule.pauseMs / 1000) * rule.charsPerSecond));
+    for (let start = 0; start < chars.length;) {
+        let cut = Math.min(start + capacity, chars.length);
+        if (cut < chars.length) {
+            // 尾段也留出最短可拍时间。优先整句、其次短句，最后按词边界切。
+            cut = Math.min(cut, chars.length - min);
+            let best = 0;
+            for (let i = cut; i >= start + min; i--) {
+                const rank = /[。！？!?；;]/u.test(chars[i - 1]) ? 3
+                    : /[，、,：:]/u.test(chars[i - 1]) ? 2 : boundaries.has(i) ? 1 : 0;
+                if (rank > best) { cut = i; best = rank; }
+                if (best === 3) break;
+            }
+        }
+        const dialogue = chars.slice(start, cut).join("").trim();
+        if (dialogue) pieces.push({ ...beat, dialogue, sourceQuote: dialogue,
+            ...(start ? { title: `${beat.title}（续）`, videoPrompt: "承接前镜落幅和说话状态，延续原动作，不重复起手或已说台词。" } : {}) });
+        start = cut;
+    }
+    diagnostics.push(`镜头「${beat.title}」对白超过 H3 单段上限 15s，已按原文拆成 ${pieces.length} 镜`);
+    return pieces;
+}
+
 function storyboardClipFrames(seconds: number | undefined, fps: number) {
     return Math.max(1, Math.round(Math.max(0.5, seconds ?? DEFAULT_CLIP_SECONDS) * fps));
 }

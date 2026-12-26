@@ -14,6 +14,7 @@ import {
     dialogueKey,
     missingDialogue,
     quotedSourceLines,
+    restoreQuotedSpeech,
     splitChapters,
     type ShotLike,
     type UtteranceLike,
@@ -51,6 +52,20 @@ test("splitChapters 拆出第 3 章正文", () => {
     assert.deepEqual(chapters.map(c => c.no), [1, 2, 3]);
     assert.equal(chapters[2].title, "第 3 章 卷中之谜");
     assert.ok(chapters[2].body.includes("周郎害我，谨防寒波"));
+});
+
+test("明确发言恢复长句后半段，跨镜保留每个原字，并拦下漏掉的重复发言和错人", () => {
+    const tail = "要把每一段的原话讲完，不能少了最后这一句。".repeat(8);
+    const source = `老师（转身）：“这个例子，大家仔细听。${tail}”\n学生：“听到了。”\n老师：“再说一次。”\n学生：“听到了。”`;
+    const beats = [{ speaker: "老师", dialogue: "这个例子，" }, { speaker: "老师", dialogue: "大家仔细听。" },
+        { speaker: "学生", dialogue: "听到了。" }, { speaker: "老师", dialogue: "再说一次。" },
+        { speaker: "学生", dialogue: "听到了。" }];
+    const speakers = ["老师", "学生"];
+    restoreQuotedSpeech(source, speakers, beats);
+    assert.equal(beats[1].dialogue, "大家仔细听。" + tail);
+    assert.throws(() => restoreQuotedSpeech(source, speakers, beats.slice(0, -1)), /STORYBOARD_DIALOGUE_MISSING/);
+    assert.throws(() => restoreQuotedSpeech(source, speakers, [{ speaker: "学生", dialogue: "这个例子，" }, ...beats.slice(1)]), /STORYBOARD_DIALOGUE_MISSING/);
+    restoreQuotedSpeech("他把“明天”写在纸上。\n标题：“另一种方法”", speakers, []);
 });
 
 test("quotedSourceLines 提取原文 6 句引号台词", () => {

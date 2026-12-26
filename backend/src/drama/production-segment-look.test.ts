@@ -129,6 +129,17 @@ test("跨集角色图沿共享源反查原始任务，不接受别的角色借�
     assert.equal(service.resolveSubjectPictureInputs("ep", directorV2()).assets.A1.storageKey, storageKey);
     db.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "update_node", id: "IMAGE_P", metadata: { productionAssetId: "other" } }], { runtimeWrite: true });
     assert.throws(() => service.resolveSubjectPictureInputs("ep", directorV2()), /成功任务和归档结果/);
+    // 消费分集已登记新目录 ID，原始出图分集保留历史 ID，但共享节点本身没有换。
+    const sourceProjectId = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
+    const sharedSource = { dramaId: "drama", sourceProjectId, sourceNodeId: "shared", assetId: "catalog-v2" };
+    const migrated = directorV2();
+    const src = migrated.source as Record<string, any>;
+    Object.assign(src.asset_plan[0], { id: sharedSource.assetId, sharedSource });
+    Object.assign(src.subject_registry[0].pictureBindings[0], { assetId: sharedSource.assetId,
+        sourceNode: { projectId: sourceProjectId, nodeId: sharedSource.sourceNodeId } });
+    assert.equal(service.resolveSubjectPictureInputs("ep", migrated).assets[sharedSource.assetId].storageKey, storageKey);
+    src.asset_plan[0].sharedSource = { ...sharedSource, sourceNodeId: "missing" };
+    assert.throws(() => service.resolveSubjectPictureInputs("ep", migrated), /共享来源节点|不存在/);
 });
 
 test("段级换造型：写 shot.subject_usages 显式选造型绑定，幂等复用同图绑定", t => {

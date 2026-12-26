@@ -55,7 +55,7 @@ function block(waitKind: DependencyBlock["waitKind"], waitReason: string): Depen
 type JobData = Record<string, unknown>;
 type Progress = {
     stages: Set<string>;
-    scheduledWriters: Set<string>;
+    writers: Map<string, JobRow>;
     videoJobsById: Map<string, JobRow>;
     pendingVideos: number;
     pendingImages: JobRow[];
@@ -102,15 +102,17 @@ export class QueueIndex {
             const id = String(job.episode_id || "");
             const state: Progress = this.episodes.get(id) ?? {
                 stages: new Set<string>(),
-                scheduledWriters: new Set<string>(), videoJobsById: new Map<string, JobRow>(),
+                writers: new Map<string, JobRow>(), videoJobsById: new Map<string, JobRow>(),
                 pendingVideos: 0, pendingImages: [], lateAssets: [],
             };
             this.episodes.set(id, state);
             if (job.kind === "script" && (job.status === "awaiting_review" ||
                 (payload.manualRescriptId && ["queued", "running", "failed"].includes(job.status)))) state.pendingScript = job;
             const segmentId = String(payload.segmentId || "");
-            if (job.stage === "segment_prompt" && segmentId && !payload.directWrite
-                && (job.status === "queued" || job.status === "running")) state.scheduledWriters.add(segmentId);
+            if (job.stage === "segment_prompt" && segmentId && !payload.directWrite) {
+                const previous = state.writers.get(segmentId);
+                if (!previous || job.updated_at > previous.updated_at) state.writers.set(segmentId, job);
+            }
             if (job.stage === "segment_video" && segmentId) {
                 const prior = state.videoJobsById.get(segmentId);
                 if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
@@ -231,8 +233,12 @@ export class QueueIndex {
         if (!inputs) return block("verification", "无法核对本段当前制作稿与画布，请刷新后重试");
         const input = inputs.get(id);
         if (!input?.clipId) return block("input", "本段缺少唯一的正式画布 Clip，请同步本集分镜后重试");
-        if (input.issue?.code === "SEGMENT_PROMPT_EMPTY" && (input.activeWriter || state?.scheduledWriters.has(id))) {
-            return block("upstream", "等待本段视频提示词完成");
+        if (input.issue?.code === "SEGMENT_PROMPT_EMPTY") {
+            const writer = state?.writers.get(id);
+            if (input.activeWriter || writer?.status === "queued" || writer?.status === "running")
+                return block("upstream", "等待本段视频提示词完成");
+            if (writer?.status === "failed")
+                return block("upstream", "本段提示词撰写失败，请先处理对应的提示词任务，再生成视频");
         }
         return input.issue?.message ? block("input", input.issue.message) : undefined;
     }

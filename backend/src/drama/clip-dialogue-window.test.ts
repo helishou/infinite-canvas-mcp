@@ -8,6 +8,8 @@ test("不能用镜内动作说明替代第二句发声，也不能重复第一�
     assert.throws(() => verifyWrittenSpeech(draft + "\noverall_soundscape:\n<d>好，天亮了。</d>", shots), /CLIP_DIALOGUE_MISMATCH/);
     assert.throws(() => verifyWrittenSpeech(draft + "<d>建大棚？</d>", shots), /CLIP_DIALOGUE_MISMATCH/);
     verifyWrittenSpeech(draft + "<d>[Chinese] 好，</d><d>[Chinese] 天亮了。</d>", shots);
+    const punctuation = draft + "<d>[Chinese] 好,天亮了。</d>\noverall_soundscape:\nAmbient.";
+    assert.equal(verifyWrittenSpeech(punctuation, shots), punctuation.replace("好,天亮了。", "好，天亮了。"));
 });
 
 const shot = (shotId: string, localFrame: number) => ({ shotId, localFrame });

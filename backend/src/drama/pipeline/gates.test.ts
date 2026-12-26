@@ -12,6 +12,18 @@ function job(id: string, stage: string, status: JobRow["status"], updated_at: st
     };
 }
 
+test("空稿显示当前撰写失败，已补写的正文不再受旧失败影响", () => {
+    const failed = job("writer", "segment_prompt", "failed", "2026-01-01", "clip");
+    const video = job("video", "segment_video", "queued", "2026-01-02", "clip");
+    const input = { projectId: "canvas", clipId: "clip", activeWriter: false };
+    const index = (ready: boolean) => new QueueIndex([failed, video], row => JSON.parse(row.payload_json),
+        () => new Map([["clip", null]]), () => new Map([["clip", { ...input, issue: ready ? null :
+            { code: "SEGMENT_PROMPT_EMPTY", message: "未写正文" } }]]));
+    assert.match(index(false).dependency(video) || "", /提示词撰写失败/);
+    assert.equal(index(true).dependency(video), undefined);
+    assert.equal(index(false).waitsForFailedJob(video, failed), false);
+});
+
 test("render and recovery agree on the current Clip, ignoring superseded failures", () => {
     const old = job("legacy", "segment_video", "failed", "2026-01-01", "clip");
     const current = job("current", "segment_video", "succeeded", "2026-01-02", "clip");

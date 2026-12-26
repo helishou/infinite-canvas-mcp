@@ -91,6 +91,60 @@ export function dialogueKey(line: string): string {
     return String(line || "").replace(DIALOGUE_PUNCT, "").toLowerCase();
 }
 
+/** 只恢复带明确说话人、能逐段对上原文的对白。不能从相似画面猜测漏掉的说话人。 */
+export function restoreQuotedSpeech(source: string, speakers: string[], beats: Array<{
+    speaker?: string; dialogue?: string; sourceQuote?: string;
+}>) {
+    const names = new Set(speakers);
+    const lines = Array.from(source.matchAll(/^\s*([^\s：:“”（(]+)(?:（[^）\r\n]*）)?[：:]\s*“([^”]+)”/gmu))
+        .filter(match => names.has(match[1]));
+    if (!lines.length) return;
+    const spoken = beats.filter(beat => beat.dialogue?.trim() && beat.speaker?.trim());
+    let cursor = 0;
+    for (const [, speaker, original] of lines) {
+        const full = dialogueKey(original);
+        if (!full) continue;
+        const first = spoken.findIndex((beat, index) => index >= cursor && beat.speaker === speaker
+            && !!dialogueKey(beat.dialogue!) && full.startsWith(dialogueKey(beat.dialogue!)));
+        if (first < 0) continue;
+        let prefix = "";
+        let last = first;
+        for (let i = first; i < spoken.length && spoken[i].speaker === speaker; i++) {
+            const next = prefix + dialogueKey(spoken[i].dialogue!);
+            if (!full.startsWith(next)) break;
+            prefix = next;
+            last = i;
+            if (prefix === full) break;
+        }
+        cursor = last + 1;
+        if (prefix === full) continue;
+        // 只有逐字前缀且本轮发言确实结束才补尾，避免与后镜已保留的词句重复。
+        const fragment = spoken.slice(first, cursor).map(beat => beat.dialogue!.trim()).join("");
+        if (spoken[cursor]?.speaker === speaker || !original.startsWith(fragment)
+            || lines.filter(line => line[1] === speaker && line[2].startsWith(fragment)).length !== 1) continue;
+        const tail = spoken[last];
+        tail.dialogue = tail.dialogue!.trim() + original.slice(fragment.length);
+        tail.sourceQuote = tail.dialogue;
+    }
+    // 按人、按原文顺序核对重复发言；引号里的术语、动作说明不在此列。
+    const turns: { speaker: string; text: string }[] = [];
+    for (const beat of spoken) {
+        const previous = turns.at(-1);
+        const text = dialogueKey(beat.dialogue!);
+        if (previous && previous.speaker === beat.speaker) previous.text += text;
+        else turns.push({ speaker: beat.speaker!, text });
+    }
+    let turn = 0;
+    for (const [, speaker, original] of lines) {
+        const full = dialogueKey(original);
+        if (!full) continue;
+        while (turn < turns.length && (turns[turn].speaker !== speaker || !turns[turn].text.includes(full))) turn++;
+        if (turn === turns.length) throw new Error(`STORYBOARD_DIALOGUE_MISSING: 未完整保留${speaker}的原话「${original.slice(0, 36)}」，旧分镜未替换`);
+        const current = turns[turn];
+        current.text = current.text.slice(current.text.indexOf(full) + full.length);
+    }
+}
+
 /** 前端 quotedSourceLines 的等价实现：原文引号台词，去重、过滤元指令。 */
 export function quotedSourceLines(text: string): string[] {
     const result: string[] = [];

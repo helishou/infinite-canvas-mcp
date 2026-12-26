@@ -63,6 +63,7 @@ import { DramaPipeline } from "./drama/pipeline.js";
 import { renderCommit } from "./drama/pipeline/render-commit.js";
 import { readCheckpoint } from "./drama/media-recovery.js";
 import { resolveDramaTextModel } from "./drama/outline-proposal.js";
+import { H3_SIX_SECTION_SYSTEM } from "@basketikun/canvas-agent/drama/segment-writer";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
 import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
 import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
@@ -622,6 +623,8 @@ async function startBackendHttpServer() {
       const { output } = await runHermesPooled((agent) => agent.structured({
         cwd: process.cwd(),
         prompt: `${extra ? `${extra}\n\n` : ""}${prompt}\n\n${OUTPUT_FINISH_RULE}`,
+        // 调度器已给出镜头、对白、图序和写作方法，逐段撰写无需加载整套画布工具。
+        textOnly: prompt.startsWith(H3_SIX_SECTION_SYSTEM),
         schema: HERMES_TEXT_SCHEMA,
         model,
         effort: "auto",
