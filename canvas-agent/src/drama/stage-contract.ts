@@ -5,8 +5,7 @@ import { episodeHasScript, productionStageNames, type ProductionStageName } from
  *
  * 只做派生，不新增第二份真值：
  * - 预约前四段看剧目级字段（topic / outline / outlineDetail / 分集剧本）；
- * - 资产、分镜、视频看每个分集既有的 productionStage 游标（script/assets/spatial/shots/keyframes/clips）；
- *   游标缺失时用 deriveEpisodeProductionStage 按制作数据（镜/段/成片/关键帧/资产）派生，界面不再自己猜。
+ * - 资产、分镜、视频由制作数据派生；productionStage 游标只描述工作位置。
  *
  * 后端 /drama/:dramaId/stage 与 agent 的 drama_stage_status 共用这一份判定，
  * 界面步骤条也从这里取，避免"页面说完成、agent 说没写"。
@@ -49,7 +48,8 @@ export type DramaStageEpisode = {
     fullPlot?: string | null;
     synopsis?: string | null;
     stage?: { current?: string; done?: readonly string[] } | null;
-    /** 阶段来源：游标优先，缺游标时为按证据派生；两者都没有为 null。 */
+    signals?: EpisodeProductionSignals;
+    /** 当前工作位置的来源，不是完成凭证。 */
     stageSource?: "cursor" | "derived" | null;
 };
 
@@ -58,7 +58,7 @@ export type DramaStageInput = {
     outline: string;
     outlineDetail: DramaStageOutlineDetail;
     episodes: readonly DramaStageEpisode[];
-    /** 共享资产画布里已就绪的资产数；仅作参考信息，不参与完成判定（以分集游标为准）。 */
+    /** 共享资产画布里已就绪的资产数；仅作参考信息。 */
     assetCount?: number;
 };
 
@@ -78,9 +78,6 @@ const themeOk = (topic: DramaStageTopic) => (topic.themes?.length || 0) > 0 || B
 const outlineOk = (input: DramaStageInput) =>
     Boolean(text(input.outline)) && Boolean(text(input.outlineDetail.worldContext)) && (input.outlineDetail.threeActs?.length || 0) >= 3 && Boolean(text(input.outlineDetail.ending));
 
-const doneStages = (episode: DramaStageEpisode) => new Set(Array.isArray(episode.stage?.done) ? episode.stage!.done! : []);
-const stageReached = (episode: DramaStageEpisode, key: string) => episode.stage?.current === key || doneStages(episode).has(key);
-
 /**
  * 六段制作进度的证据计数（缺项一律 0/false，不编造进度）。
  * 只有 Backend 能凑齐这些数：制作稿分区在 episode_productions，逐段成片在分集画布的 H3 段上。
@@ -88,8 +85,12 @@ const stageReached = (episode: DramaStageEpisode, key: string) => episode.stage?
 export type EpisodeProductionSignals = {
     shots: number;
     segments: number;
-    /** 画布上已有成片的段数；hasFinal（整集成片）不足以判定正在剪辑。 */
+    /** 与当前输入一致、归档可读的正式段数。 */
     videoClips: number;
+    archivedVideoClips?: number;
+    reviewVideoClips?: number;
+    promptClips?: number;
+    keyframesSkipped?: boolean;
     keyframes: number;
     assets: number;
     hasFinal: boolean;
@@ -119,9 +120,12 @@ export function dramaStageStates(input: DramaStageInput): DramaStageState[] {
     const episodes = input.episodes || [];
     const written = episodes.filter(episode => episodeHasScript(episode)).length;
     const scriptsGaps = episodes.filter(episode => !episodeHasScript(episode)).map(episode => `第 ${episode.episodeNumber} 集还没写剧本大纲`);
-    const assetsEpisodes = episodes.filter(episode => stageReached(episode, "assets") || stageReached(episode, "spatial"));
-    const shotsEpisodes = episodes.filter(episode => stageReached(episode, "shots") || stageReached(episode, "keyframes"));
-    const videoEpisodes = episodes.filter(episode => stageReached(episode, "clips"));
+    const assetsEpisodes = episodes.filter(episode => (episode.signals?.assets || 0) > 0);
+    const shotsEpisodes = episodes.filter(episode => (episode.signals?.shots || 0) > 0 && (episode.signals?.segments || 0) > 0);
+    const videoEpisodes = episodes.filter(episode => {
+        const count = episode.signals;
+        return Boolean(count && count.segments > 0 && count.videoClips === count.segments);
+    });
 
     const topicGaps = [
         ...(themeOk(input.topic) ? [] : ["还没有选题题材"]),
@@ -136,15 +140,19 @@ export function dramaStageStates(input: DramaStageInput): DramaStageState[] {
     ];
     const assetsGaps = [
         ...(episodes.length ? [] : ["还没有分集"]),
-        ...episodes.filter(episode => !assetsEpisodes.includes(episode)).map(episode => `第 ${episode.episodeNumber} 集还没进入资产阶段`),
+        ...episodes.filter(episode => !assetsEpisodes.includes(episode)).map(episode => `第 ${episode.episodeNumber} 集没有已绑定的资产媒体`),
     ];
     const shotsGaps = [
         ...(episodes.length ? [] : ["还没有分集"]),
-        ...episodes.filter(episode => !shotsEpisodes.includes(episode)).map(episode => `第 ${episode.episodeNumber} 集还没到分镜阶段`),
+        ...episodes.filter(episode => !shotsEpisodes.includes(episode)).map(episode => `第 ${episode.episodeNumber} 集缺镜头或 Clip`),
     ];
     const videoGaps = [
         ...(episodes.length ? [] : ["还没有分集"]),
-        ...episodes.filter(episode => !videoEpisodes.includes(episode)).map(episode => `第 ${episode.episodeNumber} 集还没有成片段落`),
+        ...episodes.filter(episode => !videoEpisodes.includes(episode)).map(episode => episode.signals?.segments
+            ? `第 ${episode.episodeNumber} 集当前可用 ${episode.signals.videoClips}/${episode.signals.segments} 段`
+                + (episode.signals.archivedVideoClips ? `，有归档 ${episode.signals.archivedVideoClips} 段` : "")
+                + (episode.signals.reviewVideoClips ? `，待复核 ${episode.signals.reviewVideoClips} 段` : "")
+            : `第 ${episode.episodeNumber} 集还没有成片段落`),
     ];
 
     const states: DramaStageState[] = [
@@ -179,7 +187,7 @@ export function dramaNextAction(states: readonly DramaStageState[]): DramaNextAc
     if (!current) {
         return {
             stage: null,
-            action: "六段都完成了，进入制作台逐集出片",
+            action: "六段都完成了，进入制作台查看成片",
             skill: "canvas-video-production-sop",
             skillPath: ".agents/skills/canvas-video-production-sop/SKILL.md",
             gaps: [],

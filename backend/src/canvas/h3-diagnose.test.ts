@@ -105,6 +105,22 @@ test("diagnosis reuses the full canvas for group inference, even for filtered an
     assert.equal(drafts.mock.callCount(), 0);
 });
 
+test("unbound live H3 clips survive inspection without inventing a production target or including archived/non-H3 segments", t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.projects.create({ id: "legacy", nodes: [
+        { id: "active", type: "minimax-h3", metadata: { segments: [{ id: "physical", prompt: "单独画布" }] } },
+        { id: "other", type: "text", metadata: { segments: [{ id: "wrong" }] } },
+        { id: "archive", type: "minimax-h3", metadata: { productionArchiveLabel: "old", segments: [{ id: "old" }] } },
+    ], connections: [] });
+    const page = diagnoseH3Clips(stores, { projectId: "legacy" });
+    assert.equal(page.total, 1);
+    assert.equal(page.returnedCount, 1);
+    assert.equal(page.rows[0].segmentId, "physical");
+    assert.equal(page.rows[0].targetId, null);
+    assert.match(page.rows[0].reason, /未绑定制作稿/);
+});
+
 test("identical text is a match, including after reference renumbering", t => {
     const { stores } = fixture(t, { a: "正文<Picture 1>与<Picture 2>。", b: "正文<Picture 1>与<Picture 2>。" });
     stores.projects.getH3ProductionRequirements = () => requirements([
@@ -125,7 +141,7 @@ test("edited text is informational difference, not an execution blocker", t => {
     assert.equal(row.promptState, "different");
     assert.equal(row.code, "CLIP_TEXT_DIFFERS_FROM_PUBLISHED");
     assert.equal(row.severity, "info");
-    assert.match(row.next, /production_compile/);
+    assert.match(row.next, /当前 H3 正文/);
 });
 
 test("missing published artifact is unavailable with a reason, never a false mismatch", t => {
@@ -172,7 +188,7 @@ test("an unpublished production compares against the current draft instead of re
     assert.equal(drifted.baseline, "draft");
     assert.equal(drifted.promptState, "different");
     assert.equal(drifted.code, "CLIP_TEXT_DIFFERS_FROM_AUTHORED");
-    assert.match(drifted.next, /production_compile/);
+    assert.match(drifted.next, /当前 H3 正文/);
     assert.equal(result.rows.find(row => row.segmentId === "b")?.code, "CLIP_MATCHES_AUTHORED");
 });
 
@@ -215,4 +231,84 @@ test("diagnosis is read-only: project revision and task list are unchanged", t =
 test("an unknown project fails loudly instead of returning an empty diagnosis", t => {
     const { stores } = fixture(t, { a: "正文。" });
     assert.throws(() => diagnoseH3Clips(stores, { projectId: "missing" }), /画布不存在/);
+});
+
+test("selected video receipt separates actual dimensions from submitted dimensions and proves log ownership", t => {
+    const { db, stores } = fixture(t, { a: "旧正文。", b: "另一段。" });
+    const storageKey = "video:take";
+    db.upsertMediaFile({ storageKey, filePath: "fixture-does-not-exist.mp4", mimeType: "video/mp4",
+        bytes: 1, width: 864, height: 480, durationMs: 8000, createdAt: new Date().toISOString() });
+    const log = stores.logs.create({
+        projectId: "p", nodeId: "n", segmentId: "a", status: "success", platform: "selected-video-model",
+        model: "fake", taskMode: "reference_to_video", prompt: "已提交原正文。",
+        startedAt: new Date().toISOString(), durationMs: 0, outputs: [{ storageKey }], inputCounts: {},
+        references: [{ storageKey: "image:tail", usage: "continuity_reference", sourceSegmentId: "previous", sourceResultStorageKey: "video:previous", resolved: "/not-for-reporting" }],
+        params: { generationSettings: { width: 1600, height: 896, duration: 8, password: "not-for-reporting" } },
+    });
+    for (const segmentId of ["a", "b"]) db.applyCanvasProjectOperations("p", undefined, [{
+        type: "update_h3_segment", nodeId: "n", segmentId,
+        patch: { status: "success", generationLogId: log.id, resultStorageKey: storageKey },
+    }], { runtimeWrite: true });
+    const [a, b] = diagnoseH3Clips(stores, { projectId: "p" }).rows;
+    assert.equal(a.video!.state, "archive_missing");
+    assert.deepEqual(a.video!.actual, { storageKey, width: 864, height: 480, durationMs: 8000 });
+    assert.equal(a.video!.submitted!.width, 1600);
+    assert.equal(a.video!.submitted!.references[0]!.sourceResultStorageKey, "video:previous");
+    assert.doesNotMatch(JSON.stringify(a.video), /not-for-reporting/);
+    assert.equal(b.video!.submitted, null);
+});
+
+test("tail continuity reports omitted, stale and byte-equivalent frames across H3 nodes", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const now = new Date().toISOString();
+    stores.projects.create({ id: "p", connections: [], nodes: ["a", "b"].map(id => ({
+        id: `n-${id}`, type: "minimax-h3",
+        metadata: { segments: [{ id, prompt: id, directorEngine: "acheng", productionClipProjection: { targetId: id.toUpperCase() } }] },
+    })) });
+    stores.projects.getH3DraftRequirements = () => ({
+        ...requirements([]), boundaries: [{ from: "A", to: "B", tailFrame: true, videoContinuation: false }],
+    }) as never;
+    const archive = (storageKey: string, mimeType: string, sha256?: string) => db.upsertMediaFile({
+        storageKey, filePath: "fixture", mimeType, sha256, bytes: 1, width: 10, height: 10, durationMs: null, createdAt: now,
+    });
+    archive("video:a", "video/mp4");
+    archive("video:b", "video/mp4");
+    archive("image:expected", "image/png", "a".repeat(64));
+    archive("image:equivalent", "image/png", "a".repeat(64));
+    archive("image:other", "image/png", "b".repeat(64));
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-a", segmentId: "a",
+        patch: { status: "success", resultStorageKey: "video:a",
+            tailFrameAnchor: { captureMethod: "last-decoded-v1", storageKey: "image:expected", sourceStorageKey: "video:a" } },
+    }], { runtimeWrite: true });
+
+    const reference = { usage: "continuity_reference", sourceNodeId: "n-a", sourceSegmentId: "a",
+        sourceResultStorageKey: "video:a", storageKey: "image:equivalent" };
+    function diagnose(references: Array<Record<string, unknown>>) {
+        const log = stores.logs.create({
+            projectId: "p", nodeId: "n-b", segmentId: "b", status: "success",
+            platform: "video-model", prompt: "b", startedAt: now, durationMs: 0,
+            outputs: [{ storageKey: "video:b" }], inputCounts: {}, references, params: {},
+        });
+        db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-b", segmentId: "b",
+            patch: { status: "success", resultStorageKey: "video:b", generationLogId: log.id },
+        }], { runtimeWrite: true });
+        return diagnoseH3Clips(stores, { projectId: "p", nodeId: "n-b" }).rows[0]?.tailContinuity;
+    }
+    assert.equal(diagnose([])?.state, "not_submitted");
+    assert.equal(diagnose([{ ...reference, sourceResultStorageKey: "video:old" }])?.state, "different_source");
+    assert.equal(diagnose([{ ...reference, sourceNodeId: "unrelated-node" }])?.state, "different_source");
+    assert.equal(diagnose([{ ...reference, storageKey: "image:other" }])?.state, "different_frame");
+    const evidence = diagnose([reference]);
+    assert.equal(evidence?.state, "matching_archive");
+    assert.equal(evidence?.constraint, "soft_reference");
+    assert.deepEqual(evidence?.expected, { video: "video:a", frame: "image:expected" });
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-a", segmentId: "a",
+        patch: { tailFrameAnchor: { storageKey: "image:expected", sourceStorageKey: "video:a" } },
+    }], { runtimeWrite: true });
+    const legacy = diagnose([reference]);
+    assert.equal(legacy?.state, "unverified");
+    assert.equal(legacy?.expected.frame, null);
+    assert.equal(legacy?.submitted.frame, "image:equivalent");
 });

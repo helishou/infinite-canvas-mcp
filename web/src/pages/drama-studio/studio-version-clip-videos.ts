@@ -47,3 +47,8 @@ export function buildClipVideoRows(
         return { clipId, title: to?.title || from?.title || clipId, status, color, from, to, current };
     });
 }
+
+/** The version picker only lists archived videos; attempt logs belong in generation history. */
+export function listPlayableSegmentVersions<T extends { storageKey: string; url: string; version: number | null; canvasKept?: boolean }>(rows: readonly T[]): T[] {
+    return rows.filter((row) => Boolean(row.storageKey && row.url && (row.version !== null || row.canvasKept)));
+}

@@ -20,7 +20,7 @@
 
 变更阶段时沿用同一 workId，更新 `workflow.currentWork` 后回读 readiness 展示投影，再使用结构化 `site_navigate` 呈现当前目标。
 
-通过 `workflow/readiness` 或 MCP `*_get_workflow_readiness` 查询按目标依赖计算的缺项、待审核项、可执行范围和正式 `presentation`。无关模块的 partial 不应拦住已就绪分支。普通页面跳转保留原 `path` 入口。改过 source、提示词输入、实际参考映射或边界后，须用本机当前激活的 Acheng 编译/校验脚本重算受影响产物，再由 Backend 检查并发布；只改工作游标或内容交付/媒体生产设置不需重跑提示词编译脚本。发布只冻结正式 revision，不提交生成。
+通过 `production_get_readiness` 查询缺项、待审核项、可执行范围和正式 `presentation`。默认摘要的 `firstBlockedTarget` 优先列出受阻 Segment；列表页仍按原顺序读取。退役的 Clip 不再作为导航落点，用当前 Shot 分组定位，不假定原工作游标仍有效。已就绪分支可独立推进。普通页面跳转保留原 `path` 入口。源字段、实际参考或边界变化后按[在线 Clip 写回流程](canvas-compilation.md#新版制作台撰写并保存-clip-提示词)检查受影响目标。发布只冻结正式 revision，不提交生成。
 
 ### 制作画布布局
 

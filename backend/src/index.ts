@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { startSharedProjectionWorker } from "./canvas/shared-projection-outbox.js";
+import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 import { DirectorSubagents, registerDirectorSubagentRoutes } from "./drama/director-subagents.js";
-import { productionCompilationBusy } from "./drama/compilation.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -13,13 +14,15 @@ import { createLogger } from "./logger.js";
 import { createStores } from "./stores/index.js";
 import { registerComfyRoutes } from "./server/comfy-routes.js";
 import { BackendEventBus } from "./events.js";
+import { nonvideoStartupBacklog } from "./runtime/nonvideo-startup-backlog.js";
 import { createBackendRuntimeContext } from "./runtime/context.js";
-import { holdUnknownSubmission, submissionDecision, submissionDiagnostic } from "./engine-contract/submission-outcome.js";
+import { archiveRetiredWithoutReceipt, retiredWorkflowKind } from "./runtime/retired-workflow-recovery.js";
 import { VideoConcatBackend } from "./engine-contract/video-concat.js";
 import { SubtitleTranscribeBackend } from "./runtime/subtitle-transcribe.js";
 import { registerSubtitleTranscribeRoutes } from "./server/subtitle-transcribe-routes.js";
 import { registerAudioTranscribeRoutes } from "./server/audio-transcribe-routes.js";
 import { registerAgentRuntimeRoutes } from "./server/agent-runtime-routes.js";
+import { H3RunPlanner } from "./canvas/h3-run-planner.js";
 import { FinalComposer } from "./drama/final-composer.js";
 import { createAgentRuntime } from "@basketikun/canvas-agent/runtime/agent-runtime";
 import { HermesAgent, isHermesThread } from "@basketikun/canvas-agent/agent/hermes-agent";
@@ -41,7 +44,6 @@ import { DirectVideoBackend } from "./engine-contract/direct-video.js";
 import { DirectAudioBackend } from "./engine-contract/direct-audio.js";
 import { CanvasAudioDispatcher } from "./canvas/audio-dispatcher.js";
 import { CanvasH3Runner, boundH3ParentTaskIds } from "./canvas/h3-runner.js";
-import { backfillCanonicalSharedLibraryAssetIds } from "./canvas/drama-asset-library.js";
 import { TailFrameWorker } from "./drama/tail-frame-worker.js";
 import { CANVAS_BROWSER_TASK_KIND, CanvasBrowserScriptDispatcher } from "./canvas/browser-script-dispatcher.js";
 import { registerCanvasBrowserScriptRoutes } from "./server/browser-script-routes.js";
@@ -61,11 +63,13 @@ import { DramaPipeline } from "./drama/pipeline.js";
 import { renderCommit } from "./drama/pipeline/render-commit.js";
 import { readCheckpoint } from "./drama/media-recovery.js";
 import { resolveDramaTextModel } from "./drama/outline-proposal.js";
+import { H3_SIX_SECTION_SYSTEM } from "@basketikun/canvas-agent/drama/segment-writer";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
 import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
 import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
 import { registerDramaProductionRoutes, studioSegmentQueueReader } from "./server/drama-production-routes.js";
 import { registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
+import { registerClipDialogueAuditRoutes } from "./server/clip-dialogue-audit-routes.js";
 import { registerDramaVideoReprocessRoutes } from "./server/drama-video-reprocess-routes.js";
 import { registerDramaPlanningRoutes, registerDramaPlanningStateRoutes, registerDramaScriptRoutes, registerDramaStageRoutes, registerDramaTopicProposalRoute, registerDramaEpisodeGroupingRoutes } from "./server/drama-planning-routes.js";
 import { registerDramaSourceChapterRoutes } from "./server/drama-source-chapter-routes.js";
@@ -189,7 +193,6 @@ async function startBackendHttpServer() {
     canvasH3Runner,
     canvasAudioDispatcher,
     canvasBrowserScriptDispatcher,
-    runtime.db,
   );
   const canvasReferences = new CanvasReferenceService(runtime.stores, (alert) => logger.warn("疑似参考资产循环写入", alert));
   let episodeProduction: EpisodeProductionService;
@@ -233,7 +236,17 @@ async function startBackendHttpServer() {
       throw new Error(`任务类型 ${task.kind} 没有注册取消执行器`);
     },
     reclaimTask: async (task) => {
+      if (task.kind === "canvas-h3-run") return await canvasH3Runner.reclaim(task.id);
       if (task.kind !== "canvas-video") throw new Error(`任务类型 ${task.kind} 不支持引擎回捞`);
+      const parentId = task.params.parentTaskId;
+      const parent = typeof parentId === "string" ? runtime.stores.tasks.get(parentId) : null;
+      if (parent?.kind === "canvas-h3-run" && ["failed", "cancelled"].includes(parent.status)
+        && (parent.result?.submissionReviewChildTaskId || parent.result?.currentChildTaskId) === task.id) {
+        // The H3 parent owns exact Clip writeback; recovering its child alone
+        // would archive the file but leave the parent's projection stopped.
+        await canvasH3Runner.reclaim(parent.id);
+        return runtime.stores.tasks.get(task.id) ?? task;
+      }
       return await canvasVideoDispatcher.reclaim(task.id);
     },
     retryTask: async (task) => {
@@ -303,16 +316,18 @@ async function startBackendHttpServer() {
   // 成片自动重合成（影策 finalStale 真链路）：复用 VideoConcatBackend 这个后端合成引擎。
   // 触发点选 canvas-h3-run 父任务 task.completed —— 段视频已全部回写、父任务刚转 succeeded，
   // 比「按段写回」更可靠（不会在批量生成的中间态反复合成），且一次批量只触发一次。
+  const pipelineStore = new PipelineStore();
   const finalComposer = new FinalComposer({
     db: runtime.db,
     production: episodeProduction,
+    planner: new H3RunPlanner(runtime.stores),
     videoConcat,
     tasks: runtime.tasks,
     events: runtime.events,
   });
   runtime.events.subscribe((event) => {
     if (event.type !== "task.completed") return;
-    const task = event.payload as { kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
+    const task = event.payload as { id?: string; kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
     if (!task) return;
     const kind = String(task.kind || "");
     if (kind !== "canvas-h3-run" && kind !== "canvas-video") return;
@@ -321,6 +336,7 @@ async function startBackendHttpServer() {
     if (!projectId) return;
     const episode = runtime.db.getDramaEpisodeByCanvasId(projectId);
     if (!episode) return;
+    if (pipelineStore.episodeRenderPending(episode.id)) return;
     void finalComposer.recomposeIfStale(episode.id).catch((error) =>
       logger.warn("成片自动重合成失败（不阻断生成）", { episodeId: episode.id, error: error instanceof Error ? error.message : String(error) }),
     );
@@ -328,6 +344,7 @@ async function startBackendHttpServer() {
   // 手动兜底入口：前端「合成成品」或诊断可显式触发（默认只在确实过期时动手，force=true 强制）。
   app.post("/drama/episodes/:episodeId/final/recompose", async (req, res) => {
     try {
+      if (pipelineStore.episodeRenderPending(req.params.episodeId)) return void res.status(409).json({ ok: false, error: "本集已在流水线排队合成" });
       const result = await finalComposer.recomposeIfStale(req.params.episodeId, { force: (req.body as Record<string, unknown> | undefined)?.force === true });
       res.json({ ok: result.status !== "failed", ...result });
     } catch (error) {
@@ -458,7 +475,8 @@ async function startBackendHttpServer() {
   ].join("\n");
   // 直连 requestOpenAiText 的文字链路（script/outline/topic/grouping/translation）选到 hermes 渠道时，
   // 复用同一 Hermes 运行时执行；用结构化回包提取纯文本。
-  setHermesTextRunner(async ({ model, prompt, systemPrompt }) => {
+  setHermesTextRunner(async ({ model, prompt, systemPrompt, signal }) => {
+    signal?.throwIfAborted();
     const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
     // 内容寻址会话复用（对齐拆镜链路）：这条直连链路无 taskId，会话键从原始输入
     // (model + fullPrompt) 派生。同一份创作请求重跑（前端超时/断连重试）命中同一键，
@@ -485,12 +503,14 @@ async function startBackendHttpServer() {
           threadId: prior.threadId,
           turnId: prior.turnId,
           recoverOutput: true,
+          signal,
           permissionMode: "full",
           onThread: () => undefined,
         }));
         const recovered = hermesTextFromOutput(output);
         if (recovered) return recovered;
       } catch {
+        signal?.throwIfAborted();
         // 原回合无完整结果（仍在跑/被取消/session 失效）——落到下方重新生成。
       }
     }
@@ -499,6 +519,7 @@ async function startBackendHttpServer() {
     // 报 missingProperty text，看似模型坏了其实是输出契约太窄。放宽 schema + 多字段提取，
     // 让一次调用就能拿到文本，不靠纠正重试狂轰（反而拖慢并累加流水线 attempt）。
     const runOnce = async (extra?: string, allowRawText = false) => {
+      signal?.throwIfAborted();
       let turnId = "";
       // 感知到会话已存在但无完整结果：复用原 sessionId 重试，让 Hermes 按自身
       // 状态机 redirect/queue；只有首次新建会话才写映射，避免链式覆盖。
@@ -516,6 +537,7 @@ async function startBackendHttpServer() {
         // 后端无头任务无人值守点审批卡：不传则 structured() 默认 request，
         // 每个写工具都要等网页端批准，拖到 approvals.timeout 才被拒。
         permissionMode: "full",
+        signal,
         ...(threadId ? { threadId } : {}),
         onThread: (id) => { threadId = id; },
         onTurn: (id) => { turnId = id; if (isFresh && threadId && turnId) writeMap({ threadId, turnId }); },
@@ -529,6 +551,7 @@ async function startBackendHttpServer() {
       try {
         return await runOnce(attempt === 1 ? undefined : "你上一次的回复不是合法 JSON，这是不合格的回答。重新回答：严格只输出一个 JSON 对象 {\"text\":\"你的回答\"}，不要代码块、不要解释、不要开场白，JSON 之外一个字都不要有。", attempt === 3);
       } catch (error) {
+        signal?.throwIfAborted();
         lastError = error;
         // 环境类错误（挂起/超时/会话失效）重试无益且会把「运行中」拖成几十分钟，立即抛出。
         if (isHermesEnvError(error)) throw error;
@@ -543,7 +566,7 @@ async function startBackendHttpServer() {
   });
   // 画布文本任务打通导演 agent：模型选到 hermes 渠道时由它执行（structured 单轮，
   // 输出若是对象取 text/demand 字段，否则原样返回字符串）。
-  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId }) => {
+  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId, recoverOnly }) => {
     // 会话复用（对齐影策 applyJob）：把 taskId → {threadId, turnId} 持久化到 runtime_settings。
     // 重启/重载/recovery 触发同 taskId 重跑时，直接从原 Hermes 会话取回已完成回合的结果，
     // 不再重新提交 LLM。映射存库不存内存，避免进程重启丢失。
@@ -581,6 +604,7 @@ async function startBackendHttpServer() {
         // 原回合没有完整结果（被取消/仍在进行/session 失效）——落到下方重新生成。
       }
     }
+    if (recoverOnly) throw new Error("原 Hermes 回合没有可取回的文本；旧任务已结束，未自动重跑");
     // 导演 agent（Hermes structured）强制 JSON 输出；把回答包进 {text} 字段，
     // 既给模型一个明确的落点，也避免它回显 schema。
     // 模型偶发用散文回话（不按 JSON）：带逐次加强的纠正前缀重试（最多 3 次），
@@ -599,6 +623,8 @@ async function startBackendHttpServer() {
       const { output } = await runHermesPooled((agent) => agent.structured({
         cwd: process.cwd(),
         prompt: `${extra ? `${extra}\n\n` : ""}${prompt}\n\n${OUTPUT_FINISH_RULE}`,
+        // 调度器已给出镜头、对白、图序和写作方法，逐段撰写无需加载整套画布工具。
+        textOnly: prompt.startsWith(H3_SIX_SECTION_SYSTEM),
         schema: HERMES_TEXT_SCHEMA,
         model,
         effort: "auto",
@@ -644,7 +670,6 @@ async function startBackendHttpServer() {
   app.get("/production/worker-status", (_req, res) => res.json({
     ok: true,
     busy: productionAgents.busy,
-    compilationBusy: productionCompilationBusy(),
     ...(devReload ? { reload: { activeTask: devActiveTaskRunning(), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
   markStartupStage("hermesSetup");
@@ -653,23 +678,32 @@ async function startBackendHttpServer() {
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   // 视频生成前只读体检：GET/POST /drama/episodes/:episodeId/prerun（不创建任务、不写库）。
   registerDramaPrerunRoutes(app, episodeProduction);
+  registerClipDialogueAuditRoutes(app, episodeProduction, subtitleTranscriber);
   // 视频已生成但结果回写失败：只重跑本地后处理，不重新提交模型、不扣费。
   registerDramaVideoReprocessRoutes(app, runtime.db, runtime.stores, runtime.events);
   registerDramaTopicProposalRoute(app, runtime.stores);
   registerDramaPlanningRoutes(app, runtime.db, runtime.stores);
   registerDramaEpisodeGroupingRoutes(app, runtime.db, runtime.stores, runtime.events);
-  registerDramaScriptRoutes(app, runtime.db, runtime.stores);
+  registerDramaScriptRoutes(app, runtime.db, runtime.stores, undefined, runtime.events);
   registerDramaPlanningStateRoutes(app, runtime.db);
   registerDramaSourceChapterRoutes(app, runtime.db);
-  registerDramaStageRoutes(app, runtime.db);
+  registerDramaStageRoutes(app, runtime.db, runtime.stores);
   registerAssetSpecRoutes(app, runtime.db);
   // 全自动流水线：独立 store + 编排器，HTTP 自调用复用现成生成/编译/op 能力。
   markStartupStage("productionRoutes");
-  const pipelineStore = new PipelineStore();
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),
+    startReviewedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets, verify) => {
+      verify();
+      return canvasGeneration.start(canvasGenerationCommandSchema.parse(command),
+        { expectedWorkflowRevisions, workflowProductionTargets, verifyReview: verify });
+    },
+    startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
+      canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),
     commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),
+    concat: videoConcat,
+    events: runtime.events,
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,
     // 剧目文字步骤默认走导演引擎当前模型（改编/拆镜本就是导演任务），
@@ -689,9 +723,17 @@ async function startBackendHttpServer() {
     },
     // 账号级在途任务数：真实读取任务中心 running/queued，让「等待账号空位」闸门与文案同源
     // （此前 globalLimit 只数流水线自己的作业，画布等其他任务没算进去）。
-    countActiveTasks: () => Number((runtime.db.db.prepare(
-      "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued','running')"
-    ).get() as { n?: number } | undefined)?.n || 0),
+    countActiveTasks: () => pipelineStore.activeAccountCount(),
+    enforceDatabaseAccountLimit: true,
+    // Recovery needs the local durable task receipt, not the HTTP preview
+    // route that can wait on a remote execution engine for every task.
+    readRecoveryTask: async id => {
+      const task = runtime.stores.tasks.get(id);
+      if (!task) return null;
+      return { ...task, ...(task.kind === "canvas-h3-run"
+        && ["succeeded", "failed", "cancelled", "interrupted"].includes(task.status)
+        ? { clipEvents: runtime.stores.tasks.events(id) } : {}) };
+    },
     // 手动归档集：重试与待办统计一律跳过（归档 = 用户认定这集做完，不再被自动/手动拉起）。
     resolveArchivedEpisodes: (dramaId: string) => {
       const archived = new Set<string>();
@@ -787,6 +829,17 @@ async function startBackendHttpServer() {
   // 传空数组会让这些父任务被 SQL 排除；limit 太小会让僵尸任务永久漏检。
   const boundParents = [...boundH3ParentTaskIds(stores.projects.list())];
   const recoveryTasks = db.listStartupRecoveryTasks(boundParents, 100);
+  const nonvideoBacklog = nonvideoStartupBacklog(db, new Set(recoveryTasks.map(t => t.id)));
+  const resumeNonvideo = (task: (typeof recoveryTasks)[number]) => {
+    if (task.status !== "queued" && task.status !== "running") return;
+    if (retiredWorkflowKind(task.kind)) { archiveRetiredWithoutReceipt(db,task.id); return; }
+    switch (task.kind) {
+      case "canvas-image": return canvasImageDispatcher.resume(task);
+      case "canvas-text": return canvasTextDispatcher.resume(task);
+      case "canvas-audio": return canvasAudioDispatcher.resume(task);
+      case "direct-audio": return directAudio.resume(task.id);
+    }
+  };
   // 影策媒体恢复自动 requeue：进程重启后内存定时器丢失，扫描仍 failed 且有检查点的 task 重新挂调度。
   // 只重放回写，不新建任务、不重新生成、不扣费（checkpoint 内 attempts 防无限循环）。
   const recoveryScheduled = canvasH3Runner.reconcileRecovery();
@@ -807,9 +860,9 @@ async function startBackendHttpServer() {
       continue;
     }
     if (task.kind === "canvas-h3-run") {
-      // 后端重启杀掉父任务执行循环后，子任务可能已终态失败而父任务仍 running，
+      // 后端重启杀掉父任务执行循环后，子任务可能已完成或失败，而父任务仍 running，
       // 画布段永远 loading、界面永远「生成中」。收敛这类僵尸父任务，不重新提交生成任务。
-      if (canvasH3Runner.reconcileOrphanedRunning(task)) continue;
+      if (await canvasH3Runner.reconcileOrphanedRunning(task)) continue;
       // 没有当前子任务的 running 父任务同样不可能跨进程存活：启动阶段一并收敛，
       // 否则它会让画布段永远 loading，并让开发热重载永远判定「有任务在跑」。
       if (canvasH3Runner.reconcileOrphanedOnStartup(task)) continue;
@@ -825,26 +878,16 @@ async function startBackendHttpServer() {
         continue;
       }
     }
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-image"
-    )
-      canvasImageDispatcher.resume(task);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-text"
-    )
-      canvasTextDispatcher.resume(task);
+    void resumeNonvideo(task);
     if (
       ["queued", "running"].includes(task.status) &&
       task.kind === "canvas-video"
     )
-      canvasVideoDispatcher.resume(task);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "canvas-audio"
-    )
-      canvasAudioDispatcher.resume(task);
+      canvasVideoDispatcher.resume(stores.tasks.get(task.id) ?? task);
+    if (task.kind === "canvas-video" && task.status === "failed" && task.result?.engineSubmissionPending === true)
+      void canvasVideoDispatcher.restoreParked(task).catch((error) =>
+        logger.warn("原视频请求启动核对失败", { taskId: task.id, error: error instanceof Error ? error.message : String(error) }),
+      );
     if (task.kind === CANVAS_BROWSER_TASK_KIND && task.status === "running")
       canvasBrowserScriptDispatcher.resume(task);
     if (
@@ -852,11 +895,6 @@ async function startBackendHttpServer() {
       task.kind === "direct-video"
     )
       directVideo.resume(task.id);
-    if (
-      ["queued", "running"].includes(task.status) &&
-      task.kind === "direct-audio"
-    )
-      directAudio.resume(task.id);
   }
   // ── 孤儿任务回收（防僵尸堆积）───────────────────────────────────
   // backend 重启（tsx --watch 源码热更、崩溃等）会杀掉内存中的执行循环，遗留
@@ -889,38 +927,6 @@ async function startBackendHttpServer() {
       });
       stores.tasks.addEvent(task.id, "status", { status: "failed" });
       continue;
-    }
-    // 已提交的 ComfyUI/RunningHub 子任务按各自远端 ID 恢复观察；只把未提交且没有
-    // 可安全重放的本地队列意图标记失败，避免猜测任务是否已计费。
-    if (task.kind.startsWith("comfyui:") || task.kind.startsWith("runninghub:")) {
-      const events = stores.tasks.events(task.id);
-      const submitted = events.find((e) => e.type === "submitted")?.payload;
-      const promptId = task.kind.startsWith("runninghub:") ? submitted?.taskId : submitted?.promptId;
-      const decision = submissionDecision(task, events);
-      // 确定没提交（可安全重提）或已拿到远端 ID（resume 会恢复观察）的任务保持原状。
-      if (decision === "resubmit" || decision === "observe") continue;
-      const createdTs = task.createdAt ? new Date(task.createdAt).getTime() : 0;
-      // 超过 24 小时的 ComfyUI 任务，其 history 早被 ComfyUI 清理，resume 观察必然超时失败。
-      const tooOld = task.kind.startsWith("comfyui:") && createdTs > 0 && Date.now() - createdTs > 24 * 60 * 60 * 1000;
-      if (decision === "reconcile" && !tooOld) {
-        // 提交窗口内的 unknown 既不重提也不误判失败：保留 running 并写明核对入口。
-        holdUnknownSubmission(stores.tasks, task.id, "backend 重启后未找到远端提交回执");
-        continue;
-      }
-      if (typeof promptId !== "string" || !promptId || tooOld) {
-        stores.tasks.update(task.id, {
-          status: "failed",
-          error:
-            decision === "reconcile"
-              ? submissionDiagnostic("backend 重启后提交状态仍未确认且已超过可恢复窗口（孤儿任务回收）")
-              : tooOld && promptId
-                ? "backend 重启后该 ComfyUI 任务已超过 24 小时，history 已不可恢复，已自动置为失败（孤儿任务回收）"
-                : task.kind.startsWith("runninghub:")
-                  ? "backend 重启后该 RunningHub 任务没有远端 taskId，无法安全恢复，已自动置为失败（孤儿任务回收）"
-                  : "backend 重启后该 ComfyUI 任务没有 promptId，无法安全恢复，已自动置为失败（孤儿任务回收）",
-        });
-        stores.tasks.addEvent(task.id, "status", { status: "failed" });
-      }
     }
     // canvas-*/direct-* 类型：上面的 resume 循环已尝试恢复，此处不再处理
   }
@@ -970,6 +976,10 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
+  const stopSharedProjections = startSharedProjectionWorker(db, update =>
+    events.publish({ type: "drama-production.updated", entityId: update.entityId, payload: { revision: update.revision, reason: update.reason } }));
+  void nonvideoBacklog.run(resumeNonvideo, (taskId,error) =>
+    logger.warn("nonvideo-startup-recovery-failed", {taskId, ...describeError(error)}));
   const stopRuntimeMonitor = startRuntimeMonitor(withSlowDiagnostics(logger));
   // 运行期僵尸 H3 父任务巡检：子任务在启动收敛之后才超时失败时，父任务/画布段会
   // 永久停在 running/loading。定时收敛这类父任务，避免段卡「生成中」再也点不动。
@@ -978,17 +988,6 @@ async function startBackendHttpServer() {
   // 不阻塞生成热路径；现场抽取保留作兜底。启动时 reconcile 过期租约。
   const tailFrameWorker = new TailFrameWorker(db, runtime.stores.media);
   tailFrameWorker.start();
-  // 一次性回填（幂等）：为缺规范 ID 的共享生产节点补 sharedLibraryAssetId，
-  // 使资产库不再因“裸节点回退节点 ID”把同一道具裂成两张卡。启动后异步跑，不阻塞 listen。
-  setTimeout(() => {
-    try {
-      const backfilled = backfillCanonicalSharedLibraryAssetIds(db);
-      if (backfilled) logger.info("shared-library-asset-id-backfill", { written: backfilled });
-    } catch (error) {
-      logger.warn("shared-library-asset-id-backfill-failed", { error: error instanceof Error ? error.message : String(error) });
-    }
-  }, 0).unref();
-
   // ── 连接泄漏/僵尸连接防护 ────────────────────────────────────────────
   // 浏览器（Edge 等）频繁开关连接时，若 server 不主动释放半关闭 socket，
   // 会堆积 CLOSE_WAIT 直至 fd 耗尽拖垮进程（“老是挂掉”的根因之一）。
@@ -1004,22 +1003,35 @@ async function startBackendHttpServer() {
   // 已移到模块顶部（import 之后、首个 await 之前）：注册在这里太晚，
   // 启动阶段的失败会直接打穿进程且不留栈。见文件开头 describeError/process.on。
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
+    stopSharedProjections();
+    nonvideoBacklog.stop();
     stopH3OrphanSweep();
     tailFrameWorker.stop();
     releaseInstanceLock();
     canvasRealtime.close();
-    void mcpHttp.closeAll().finally(() => {
+    const pipelineDrain = dramaPipeline.stop();
+    // Keep the stores and loopback HTTP available until the scheduler and
+    // receipt observers have released their leases. The existing 10s process
+    // deadline still bounds shutdown if an external request cannot return.
+    void Promise.all([mcpHttp.closeAll(), pipelineDrain]).then(() => {
       logger.info("backend-shutdown-stage", { stage: "mcp", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
       drainHttpConnections();
       server.close(() => {
+        pipelineStore.close();
         db.close();
         logger.info("backend-shutdown-stage", { stage: "closed", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
         process.exit(0);
       });
+    }).catch((error) => {
+      logger.error("backend-shutdown-stage", { stage: "cleanup-failed", error: describeError(error) });
+      process.exit(1);
     });
     setTimeout(() => {
       logger.warn("backend-shutdown-stage", { stage: "forced-exit", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
@@ -1032,14 +1044,14 @@ async function startBackendHttpServer() {
     process.on("message", (message: unknown) => {
       if (!message || typeof message !== "object" || (message as { type?: string }).type !== "dev:reload") return;
       const accepted = devReload.tryReload(() => agent.session.codexBusy || agent.session.runtimeStateSnapshot.conversation.status === "running" || productionAgents.busy
-        || productionCompilationBusy() || devActiveTaskRunning() || devActiveJobRunning());
+        || devActiveTaskRunning() || devActiveJobRunning());
       process.send?.({ type: "dev:reload-status", accepted }, undefined, undefined, () => { if (accepted) shutdown("DEV_RELOAD"); });
     });
   }
   // tsx --watch 默认用 SIGINT 重启：Express 5 异步关闭、可能不触发 SIGINT 监听器，
   // 补一个 beforeExit 走同样收尾，避免每次热重载都卡到 10s 兜底才退。
   process.on("beforeExit", () => {
-    db.close();
+    if (!shuttingDown) db.close();
   });
 
   function readVersion() {

@@ -17,6 +17,18 @@ source_contract_spec.loader.exec_module(source_contract)
 
 
 class SubjectPromptV2ProjectionTest(unittest.TestCase):
+    def test_clothing_does_not_satisfy_a_visible_identity_requirement(self):
+        subject = {"id": "hero", "entityRef": {"kind": "character"}, "pictureBindings": [
+            {"id": "concealment", "provides": ["clothing"]},
+            {"id": "confirmed-face", "provides": ["identity"]},
+        ]}
+        usage = {"presentation": "visible", "referencePurpose": ["identity"], "pictureBindingIds": ["concealment"]}
+        with self.assertRaisesRegex(ValueError, "confirmed-face"):
+            binding_ids(subject, usage)
+        self.assertEqual(binding_ids(subject, usage, allow_missing=True), ["concealment"])
+        self.assertEqual(binding_ids(subject, {**usage, "pictureBindingIds": ["concealment", "confirmed-face"]}),
+                         ["concealment", "confirmed-face"])
+
     def test_background_music_is_opt_in_and_cannot_leak_from_old_segment_text(self):
         from canvas_subject_prompt_v2 import effective_non_diegetic_music
         score = "Low taiko pulses and guqin tremolo."

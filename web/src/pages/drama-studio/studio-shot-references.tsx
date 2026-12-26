@@ -16,12 +16,12 @@ import type { StudioEpisode } from "./use-studio-data";
 
 type Row = Record<string, any>;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
-const choiceKey = (nodeId: string, resultId?: string) => JSON.stringify([nodeId, resultId]);
+export const choiceKey = (nodeId: string, resultId?: string) => JSON.stringify([nodeId, resultId]);
 const primary = (node: CanvasNodeData) => (isEntityAssetNode(node) ? canvasEntityNodeImage(node) : canvasNodeImage(node))?.storageKey;
 
 // Composition uses an independent asset per binding. Sharing the character's assetId
 // between two looks would collapse their resolved media in the compiler manifest.
-function compositionChoices(nodes: CanvasNodeData[]) {
+export function compositionChoices(nodes: CanvasNodeData[]) {
     return nodes.flatMap(node => {
         const title = node.title || node.metadata?.characterName || node.id;
         if (node.type === "character") return rows(node.metadata?.characterImages).flatMap(image => {
@@ -35,7 +35,7 @@ function compositionChoices(nodes: CanvasNodeData[]) {
     });
 }
 
-function thumb(key?: string) {
+export function shotImageThumb(key?: string) {
     return key ? <img src={backendThumbUrl(key, 120)} alt="" className="size-9 shrink-0 rounded object-contain" /> : null;
 }
 
@@ -97,7 +97,7 @@ export function StudioShotReferences({ ep, dramaId, shotId, disabled }: {
         const label = t(previous ? "director.crud.replaceImage" : "director.crud.addCompositionReference");
         return <Select<string> className="min-w-0 flex-1" size="small" aria-label={label} placeholder={label} value={null}
             disabled={busy || !available.length} showSearch optionFilterProp="label" options={available}
-            optionRender={({ data }) => <span className="flex items-center gap-2">{thumb(data.storageKey)}{data.label}</span>}
+            optionRender={({ data }) => <span className="flex items-center gap-2">{shotImageThumb(data.storageKey)}{data.label}</span>}
             onChange={key => select(String(key), previous)} />;
     };
     return <section data-studio-shot-references={shotId} aria-busy={saving} className="mt-2 grid min-w-0 gap-2 border-t border-border pt-2 text-xs">
@@ -110,7 +110,7 @@ export function StudioShotReferences({ ep, dramaId, shotId, disabled }: {
         {references.map(ref => {
             const choice = byKey.get(keyFor(ref));
             return <div key={ref.id} data-studio-composition={ref.id} className="flex min-w-0 items-center gap-2">
-                {thumb(choice?.storageKey)}
+                {shotImageThumb(choice?.storageKey)}
                 <span className="max-w-[35%] truncate">{choice?.label || ref.asset_id}</span>
                 {picker(ref)}
                 <button type="button" aria-label={t("director.crud.unbindFrame")} disabled={busy} className="rounded p-1.5 hover:bg-muted"
@@ -133,7 +133,7 @@ export function StudioShotReferences({ ep, dramaId, shotId, disabled }: {
                     return <button type="button" key={binding.id} disabled={busy} aria-pressed={checked} data-studio-shot-binding={binding.id}
                         className="flex max-w-full items-center gap-1 rounded border border-border p-1 aria-pressed:border-primary aria-pressed:bg-primary/5 disabled:opacity-60"
                         onClick={() => change(setShotPictureBindingIds(usage, checked ? selected.filter(id => id !== binding.id) : [...selected, binding.id]))}>
-                        {thumb(key)}<span className="truncate">{label}</span>{checked && <Check className="size-3 shrink-0 text-primary" />}
+                        {shotImageThumb(key)}<span className="truncate">{label}</span>{checked && <Check className="size-3 shrink-0 text-primary" />}
                     </button>;
                 })}
                 {shotPictureBindingMode(usage) === "explicit" && <button type="button" disabled={busy} className="text-muted-foreground hover:text-foreground"

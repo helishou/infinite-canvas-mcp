@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 
 import { startEngineWatch } from './dev-engine.mjs';
@@ -80,40 +82,111 @@ test('停止监听后忽略未返回的空闲检查', async (t) => {
     assert.deepEqual(watch.actions, ['start']);
 });
 
-test('任务表不可读时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
+// Feed the real HTTP probe deterministic responses without opening sockets.
+function mockTaskHttp(t, respond) {
+    t.mock.method(http, 'get', (options, onResponse) => {
+        const request = new EventEmitter();
+        Promise.resolve().then(() => respond(options)).then((response) => {
+            const stream = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
+            stream.statusCode = response.status;
+            onResponse(stream);
+        }).catch(error => request.emit('error', error));
+        return request;
+    });
+}
+
+for (const [label, primary, fallback, expected] of [
+    ['部署令牌优先', 'fixture-primary', 'fixture-legacy', 'Bearer fixture-primary'],
+    ['兼容旧环境变量', undefined, 'fixture-legacy', 'Bearer fixture-legacy'],
+    ['明确空令牌时不回退', '', 'fixture-legacy', null],
+    ['未设置令牌时保持兼容', undefined, undefined, null],
+]) {
+    test(`空闲检查仅将令牌作为本机请求头：${label}`, async (t) => {
+        for (const [key, value] of [['COMFYUI2API_TOKEN', primary], ['MEDIA_ENGINE_TOKEN', fallback]]) {
+            const previous = process.env[key];
+            const set = (next) => { if (next === undefined) delete process.env[key]; else process.env[key] = next; };
+            set(value);
+            t.after(() => set(previous));
+        }
+        const observations = [];
+        mockTaskHttp(t, (options) => {
+            const url = new URL(options.path, `http://${options.hostname}:${options.port}`);
+            observations.push({
+                origin: url.origin,
+                path: url.pathname,
+                activity: url.searchParams.get('activity'),
+                queryKeys: [...url.searchParams.keys()],
+                authorization: new Headers(options.headers).get('authorization'),
+                direct: options.agent === false,
+                signal: options.signal instanceof AbortSignal,
+            });
+            return Response.json({ object: 'engine.activity.v1', busy: false });
+        });
+        const watch = watchFixture(t);
+        watch.change();
+        await watch.tick(10);
+        assert.deepEqual(watch.actions, ['start', 'build', 'start']);
+        assert.equal(observations.length, 2, 'one current observation before building and one before restart');
+        for (const request of observations) {
+            assert.deepEqual(request, {
+                origin: `http://127.0.0.1:${Number(process.env.COMFYUI2API_PORT || 8300)}`,
+                path: '/api/tasks',
+                activity: '1',
+                queryKeys: ['activity'],
+                authorization: expected,
+                direct: true,
+                signal: true,
+            });
+        }
+    });
+}
+
+test('引擎忙或没有空闲证据时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
     let response = () => new Response(null, { status: 503 });
-    const observed = [];
-    t.mock.method(globalThis, 'fetch', async (raw) => {
-        const url = new URL(raw);
+    mockTaskHttp(t, ({ path }) => {
+        const url = new URL(path, 'http://127.0.0.1');
         assert.equal(url.pathname, '/api/tasks');
-        assert.equal(url.searchParams.get('limit'), '1');
-        const status = url.searchParams.get('status');
-        observed.push(status);
-        return response(status);
+        assert.equal(url.searchParams.get('activity'), '1');
+        return response();
     });
     const watch = watchFixture(t);
     watch.change();
     await watch.tick(10);
-    response = () => Response.json({ data: null });
-    await watch.tick(100);
-    response = () => Response.json({ data: [{}] });
-    await watch.tick(100);
+    for (const status of [401, 403, 302]) {
+        response = () => new Response(null, {
+            status,
+            ...(status === 302 ? { headers: { Location: 'https://redirect.invalid/' } } : {}),
+        });
+        await watch.tick(100);
+        assert.deepEqual(watch.actions, ['start']);
+    }
+    for (const invalid of [
+        { object: 'list', data: [] }, // Already-running older engine cannot prove idle.
+        { object: 'engine.activity.v1', busy: false, ignored: 'x'.repeat(256 * 1024) },
+        { object: 'engine.activity.v1', busy: 0 },
+        { object: 'engine.activity.v1' },
+    ]) {
+        response = () => Response.json(invalid);
+        await watch.tick(100);
+        assert.deepEqual(watch.actions, ['start']);
+    }
     response = () => { throw new Error('offline'); };
+    await watch.tick(100);
+    const activity = busy => Response.json({ object: 'engine.activity.v1', busy });
+    response = () => activity(true);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start']);
 
-    let runningChecks = 0;
-    response = status => Response.json({ data: status === 'running' && ++runningChecks > 1 ? [{ status: 'running' }] : [] });
+    let checks = 0;
+    response = () => activity(++checks > 1);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build']);
-    // The queued query can independently keep the old process alive.
-    response = status => Response.json({ data: status === 'queued' ? [{ status: 'queued' }] : [] });
+    response = () => activity(true);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build']);
-    response = () => Response.json({ data: [] });
+    response = () => activity(false);
     await watch.tick(100);
     assert.deepEqual(watch.actions, ['start', 'build', 'start']);
-    assert.deepEqual(new Set(observed), new Set(['running', 'queued']));
 });
 
 test('等待重启时继续保存，只加载最新构建', async (t) => {

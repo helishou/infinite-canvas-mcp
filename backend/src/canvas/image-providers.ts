@@ -262,7 +262,7 @@ async function waitForTask(
   }
 }
 
-function mediaFromTask(task: RuntimeTask) {
+export function mediaFromTask(task: RuntimeTask) {
   const result = task.result || {};
   const values = Array.isArray(result.media)
     ? result.media

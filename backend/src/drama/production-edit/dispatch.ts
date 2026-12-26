@@ -2,20 +2,22 @@ import { type EpisodeProductionData, type ProductionOperation } from "@basketiku
 import { type EditContext, type Op } from "./contract.js";
 import * as source from "./source.js";
 import * as subjects from "./subjects.js";
+import { applySubjectSourceCommand, rejectUnsafeRebind } from "./subject-source.js";
 import * as shots from "./shots.js";
 import * as scenes from "./scenes.js";
 import * as storyboard from "./storyboard.js";
 import * as prompt from "./prompt.js";
 import * as segments from "./segments.js";
+import { applyIdentityPictureSuggestions } from "./identity-picture-suggestions.js";
 import * as projection from "./projection.js";
 
-// These three operations are validated against media and publication history by
+// These operations are validated against live canvas media or publication history by
 // the enclosing transaction. Never let them reach a draft-only reducer.
-type DraftOperation = Exclude<ProductionOperation, Op<"restore_archived_scene_results" | "select_director_result" | "review_director_asset">>;
+type DraftOperation = Exclude<ProductionOperation, Op<"restore_archived_scene_results" | "select_director_result" | "review_director_asset" | "set_final_cutpoint_review">>;
 
 /** Consecutive source-only changes can share one projection. The next consumer must see it. */
 export function defersProjection(op: ProductionOperation) {
-    return op.type === "patch_director_source" || op.type === "set_director_shot_keyframes" || op.type === "set_director_shot_utterances";
+    return op.type === "apply_director_identity_picture_suggestions" || op.type === "patch_director_source" || op.type === "set_director_shot_keyframes" || op.type === "set_director_shot_utterances";
 }
 
 /** Dispatch only. Each reducer receives the candidate and the specific capabilities it uses. */
@@ -23,6 +25,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
     switch (op.type) {
 
         case "initialize_director_from_demand": return source.initializeFromDemand(draft, ctx);
+        case "set_episode_story_beats":
         case "set_director_story_beats": return source.setStoryBeats(draft, op);
         case "set_director_brief": return source.setBrief(draft, op, ctx);
         case "set_director_production": return source.replaceProduction(draft, op, ctx);
@@ -31,7 +34,11 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_director_workflow": return source.setWorkflow(draft, op);
 
         case "upsert_director_subject": return subjects.upsertSubject(draft, op, ctx);
+        case "repair_subject_source_alias_v2":
+        case "change_subject_shared_source_v2":
+        case "swap_subject_entities_v2": return applySubjectSourceCommand(draft, op, ctx);
         case "repair_director_subject_bindings": return subjects.repairSubjectBindings(draft);
+        case "apply_director_identity_picture_suggestions": return applyIdentityPictureSuggestions(draft, op, ctx);
         case "create_manual_director_asset": return subjects.createManualAsset(draft, op, ctx);
         case "delete_director_asset": return subjects.deleteAsset(draft, op);
         case "remove_shared_director_asset": return subjects.removeSharedAsset(draft, op, ctx);
@@ -53,8 +60,8 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "delete_director_clip": return storyboard.removeClip(draft, op, ctx);
         case "bind_director_segment": return storyboard.bindSegment(draft, op, ctx);
         case "replace_director_clip_storyboard": return storyboard.writeClipStoryboard(draft, op, ctx);
-        case "replace_director_scene_storyboard": return storyboard.replaceSceneStoryboard(draft, op);
-        case "rebuild_director_scene_storyboard": return storyboard.rebuildSceneStoryboard(draft, op);
+        case "replace_director_scene_storyboard": return storyboard.replaceSceneStoryboard(draft, op, ctx);
+        case "rebuild_director_scene_storyboard": return storyboard.rebuildSceneStoryboard(draft, op, ctx);
         case "edit_director_shot": return storyboard.editStoryboardShot(draft, op, ctx);
 
         case "set_director_clip_prompt": return prompt.writeClipPrompt(draft, op, ctx);
@@ -67,7 +74,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_segment_subject_replacement": return segments.changeSegmentSubject(draft, op, ctx);
         case "set_segment_reference_policy": return segments.setSegmentReferencePolicy(draft, op, ctx);
         case "set_director_boundary": return segments.setBoundary(draft, op);
-        case "set_director_segment_group": return segments.setSegmentGroup(draft, op);
+        case "set_director_segment_group": return segments.setSegmentGroup(draft, op, ctx);
 
         case "upsert_scene": return projection.upsertScene(draft, op, ctx);
         case "delete_scene": return projection.deleteScene(draft, op);
@@ -85,14 +92,10 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_settings": return projection.setSettings(draft, op);
         case "review_keyframe": return projection.reviewKeyframe(draft, op, ctx);
 
-        // Archive is committed on the record; retired refresh requests are rejected
-        // at the service boundary. Neither mutates the candidate during preview.
+        // Archive is committed on the record; it does not mutate the candidate during preview.
         case "set_archived":
-        case "request_director_clip_refresh":
-        case "request_director_shot_refresh":
-        // Legacy wire shape: no implicit rebinding. Actual changes use upsert_director_subject.
-        case "rebind_director_subject":
             return;
+        case "rebind_director_subject": return rejectUnsafeRebind();
         default:
             return assertNever(op);
     }

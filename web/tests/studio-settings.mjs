@@ -36,7 +36,7 @@ export async function checkStudioSettings(page, origin, theme, episodes) {
     await queue.click();
     await page.getByRole("tablist", { name: "队列筛选" }).getByRole("tab", { name: "进行中" }).click();
     await page.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
-    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*排队\s*2\s*已完成\s*8/);
+    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*等待中\s*2\s*已完成\s*8/);
     await queue.click();
     const settings = page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name: "设置" });
     await settings.click();
@@ -131,9 +131,8 @@ async function checkTouchSettings(page, theme) {
         assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
         await modal.locator("[data-studio-skill-use]").tap();
         await modal.waitFor({ state: "hidden" });
-        await pane.getByRole("button", { name: "添加音色" }).tap();
-        const voice = pane.getByPlaceholder("音色描述").last();
-        assert.ok((await voice.boundingBox()).width > width / 2, tag + " voice");
+        assert.equal(await pane.locator('[data-studio-settings-section="voice-library"]').count(), 0, tag + " voice library moved out of settings");
+        assert.equal(await pane.getByRole("button", { name: "添加音色", exact: true }).count(), 0);
         await pane.locator("[data-studio-redo-toggle]").tap();
         assert.deepEqual(await checkWidth(), [], tag + " expanded");
         const hook = pane.getByPlaceholder("前3秒如何抓住观众");
@@ -149,6 +148,22 @@ async function checkTouchSettings(page, theme) {
         await page.keyboard.press("ControlOrMeta+a");
         await page.keyboard.insertText(tag);
         assert.equal(await hook.inputValue(), tag);
+        if (width === 320) {
+            // Deliberately open the short queue with the keyboard-sized viewport still active.
+            const queue = page.locator("[data-studio-queue-toggle]");
+            await queue.tap();
+            assert.equal(await queue.getAttribute("aria-expanded"), "true", tag + " queue expands");
+            const panel = page.locator("[data-studio-queue-panel]");
+            await panel.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
+            assert.deepEqual(await panel.evaluate(el => {
+                const { x, width } = el.getBoundingClientRect();
+                return [x, width];
+            }), [0, width], tag + " full-width queue");
+            assert.ok(await save.evaluate(el => {
+                const r = el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            }), tag + " queue must leave the sticky Save reachable");
+        }
         const box = await save.boundingBox();
         const sent = page.waitForResponse("**/drama/demo/pipeline/options?*");
         await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);

@@ -1,51 +1,83 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
 
+import { BackendDatabase } from "../db.js";
+import { createStores } from "../stores/index.js";
+import { createMediaStore } from "../stores/media-store.js";
 import { CanvasGenerationService } from "./generation-service.js";
+import { CanvasImageDispatcher } from "./image-dispatcher.js";
+import { BackendEventBus } from "../events.js";
 
-/**
- * 画风接线：出图请求最终落到执行器的那份 prompt 必须带上剧目级画风句子。
- * 这里用桩执行器截获输入，不连接任何模型。
- */
-function serviceWithArtStyle(artStyle: string, dramaId = "drama-A") {
-    let received: Record<string, unknown> | undefined;
-    const task = { id: "image-1", kind: "canvas-image", status: "queued", progress: 0, input: {}, params: {} };
-    const db = {
-        getDramaIdByCanvasId: (canvasId: string) => (canvasId === "canvas-ep" ? dramaId : ""),
-        listCanvasFolders: (id?: string) => (id === dramaId ? [{ id: dramaId, productionPlan: { topic: { artStyle, language: "中文" } } }] : []),
-    };
-    const stores = {
-        tasks: { get: () => task, list: () => [] },
-        projects: { get: () => ({ id: "canvas-ep", revision: 0, nodes: [], connections: [] }) },
-    };
-    const service = new CanvasGenerationService(
-        { start: (input: Record<string, unknown>) => { received = input; return { taskId: task.id, executor: "direct-image" }; } } as never,
-        stores as never,
-        {} as never,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        db as never,
-    );
-    return { service, prompt: () => String(received?.prompt || "") };
-}
+const fixtureImage = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==", "base64");
 
-test("分集画布出图时，提示词末尾带上剧目画风", async () => {
-    const { service, prompt } = serviceWithArtStyle("国风水墨");
-    await service.start({ mode: "image", projectId: "canvas-ep", nodeId: "n1", model: "m", prompt: "角色设定三视图｜沈砚", idempotencyKey: "k1" });
-    assert.match(prompt(), /角色设定三视图｜沈砚\n全片统一画风：国风水墨/);
-});
+test("canvas sends the authored text verbatim to image preflight, workflow fields, HTTP and the generation log", async t => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "canvas-prompt-"));
+    const db = new BackendDatabase(":memory:");
+    const stores = { ...createStores(db), media: createMediaStore(db, directory) };
+    t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+    const calls: Array<{ prompt: string; dry_run?: boolean; fields?: Record<string, unknown>; images?: string[] }> = [];
+    const server = http.createServer(async (req, res) => {
+        if (req.url === "/image.png") { res.writeHead(200, { "content-type": "image/png" }); return void res.end(fixtureImage); }
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/v1/models/test-image") return void res.end(JSON.stringify({
+            id: "test-image", fields: [{ id: "positive", type: "text", isPrompt: true }],
+            image_input: { counts: [0, 1], field_ids: ["ref"] },
+        }));
+        if (req.url !== "/v1/images/generations" || req.method !== "POST") { res.statusCode = 404; return void res.end("{}"); }
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const request = JSON.parse(Buffer.concat(chunks).toString());
+        calls.push(request);
+        res.end(JSON.stringify(request.dry_run ? { model: "test-image" }
+            : { task_id: "test-receipt", data: [{ url: baseUrl + "/image.png" }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const baseUrl = "http://127.0.0.1:" + (server.address() as { port: number }).port;
+    stores.settings.set("ai.config", { channels: [{ id: "fixture", apiFormat: "openai", baseUrl, models: [{ name: "test-image", capability: "image" }] }] });
+    const image = new CanvasImageDispatcher({ url: baseUrl } as never, stores, {} as never, {} as never);
+    const service = new CanvasGenerationService(image, stores, new BackendEventBus());
+    const ref = stores.media.store(fixtureImage, { name: "scene.png", mimeType: "image/png" });
+    const now = new Date().toISOString();
 
-test("剧目没选画风时提示词一字不改", async () => {
-    const { service, prompt } = serviceWithArtStyle("");
-    await service.start({ mode: "image", projectId: "canvas-ep", nodeId: "n1", model: "m", prompt: "纯提示词", idempotencyKey: "k2" });
-    assert.equal(prompt(), "纯提示词");
-});
-
-test("自由画布（没有绑剧目）不加画风", async () => {
-    const { service, prompt } = serviceWithArtStyle("国风水墨");
-    await service.start({ mode: "image", projectId: "canvas-free", nodeId: "n1", model: "m", prompt: "纯提示词", idempotencyKey: "k3" });
-    assert.equal(prompt(), "纯提示词");
+    for (const [id, style, prompt] of [
+        ["episode", "江湖客栈与刀剑，土黄与墨绿", "  龙宫侧殿夜景内景：金边雕花镜面。\n供第四集镜墙与正殿段环境参考。  "],
+        ["shared", "Art style inherited from another drama", "User-authored: 全片统一画风：水墨\n  leave this exact line. "],
+        ["free", "", "  Plain canvas\r\nsecond line  "],
+    ]) {
+        db.createCanvasProject({ id, nodes: [
+            { id: "source", type: "config", metadata: { smart: true, generationMode: "image", prompt } },
+            { id: "scene", type: "scene", metadata: { sceneImage: { storageKey: ref.storageKey, mimeType: "image/png" },
+                sceneColorCardPrompt: "自动附加的场景色卡", sceneColorPalette: ["#112233"] } },
+        ], connections: [{ id: "ref", fromNodeId: "scene", toNodeId: "source", order: 0 }] });
+        if (style) {
+            db.upsertCanvasFolder({ id: "drama-" + id, name: id, isDrama: true, createdAt: now,
+                productionPlan: { topic: { artStyle: style } } });
+            if (id === "episode") db.upsertDramaEpisode({ id: "ep", dramaId: "drama-episode", episodeNumber: 1, title: "Ep", synopsis: "", canvasId: id });
+            if (id === "shared") db.db.prepare("UPDATE drama_projects SET shared_asset_canvas_id=? WHERE folder_id=?").run(id, "drama-" + id);
+            assert.equal(db.getDramaIdByCanvasId(id), "drama-" + id);
+        }
+        const count = calls.length;
+        const { taskId } = await service.start({ mode: "image", projectId: id, nodeId: "source", model: "fixture::test-image", prompt,
+            historySnapshot: { prompt }, params: { seed: 315 }, idempotencyKey: "test-" + id });
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && ["queued", "running"].includes(stores.tasks.get(taskId)!.status)) await pause(10);
+        const task = stores.tasks.get(taskId)!;
+        assert.equal(task.status, "succeeded", String(task.error));
+        const [preview, submission] = calls.slice(count);
+        assert.equal(calls.length - count, 2);
+        assert.equal(preview.dry_run, true);
+        assert.equal(preview.prompt, prompt);
+        assert.equal(submission.prompt, prompt);
+        assert.equal(submission.fields?.positive, prompt);
+        assert.equal(submission.fields?.seed, 315);
+        assert.deepEqual(submission.images, ["data:image/png;base64," + fixtureImage.toString("base64")]);
+        assert.equal(task.input.prompt, prompt);
+        assert.equal(stores.logs.list({ projectId: id }).find(log => log.runtimeTaskId === taskId)?.prompt, prompt);
+    }
 });

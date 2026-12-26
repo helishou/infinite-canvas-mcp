@@ -165,7 +165,7 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
         if (!folder || !sourceScript.trim() || !chosenRows.length || problem) return;
         setCreating(true);
         try {
-            // 1) 先把 excluded 写回剧目规划（与 planning-source-tab 同源，显式 patch，避免集建好原文没落库）。
+            // 1) 先把 excluded 写回正式剧目分集设置。
             const newlyAdded = new Set(chosenRows.map((row) => row.index));
             const newExcluded = excluded.filter((n) => !newlyAdded.has(n));
             const productionPlan = { ...plan, sourceSplit: { ...split, excluded: newExcluded, perEpisode } };

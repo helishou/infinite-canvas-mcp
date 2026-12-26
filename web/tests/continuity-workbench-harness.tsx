@@ -8,7 +8,9 @@ import "../src/styles/globals.css";
 
 const params = new URLSearchParams(location.search);
 const firstChange = params.get("scenario") === "first-change";
+const emptyLedger = params.get("scenario") === "empty-ledger";
 const dark = params.has("dark");
+const appearances = params.get("scenario") === "appearances";
 if (dark) document.documentElement.classList.add("dark");
 if (params.has("english")) void i18n.changeLanguage("en-US");
 const subject = { id: "SUB_CUI", entityRef: { kind: "character", id: "C_CUI" }, display_name: "翠子" };
@@ -21,12 +23,20 @@ const shots = [
     { id: "SH01", title: "翠子伸手抓住顺子", scene_id: "SC02", source_scene_id: "SC02", story_order: 0, timeline_id: "T", duration_frames: 96, subject_usages: [{ subjectId: "SUB_CUI", presentation: "visible", localStartFrame: 0, localEndFrame: 96 }] },
     { id: "SH02", title: "顺子回头看向翠子", scene_id: "SC02", source_scene_id: "SC02", story_order: 1, timeline_id: "T", duration_frames: 96, subject_usages: [{ subjectId: "SUB_CUI", presentation: "visible", localStartFrame: 0, localEndFrame: 96 }] },
 ];
-if (firstChange) {
+if (firstChange || emptyLedger) {
     shots[0].subject_usages[0].localStartFrame = 12;
     shots[0].subject_usages[0].localEndFrame = 60;
     shots.push({ ...shots[1], id: "SH03", story_order: 2, title: "翠子再次出镜" });
     shots[1].subject_usages = [];
     shots[1].title = "院子空镜";
+}
+if (emptyLedger) shots.push({ ...shots[2], id: "SH04", story_order: 3, title: "翠子与原衣装再次出镜" });
+if (appearances) {
+    const template = shots[1];
+    for (let i = 1; i < 12; i++) {
+        shots[i] = { ...template, id: `SH${String(i + 1).padStart(2, "0")}`, story_order: i,
+            title: i === 11 ? "翠子在远处再次出镜" : `院子空镜 ${i}`, subject_usages: i === 11 ? template.subject_usages : [] };
+    }
 }
 const segments = [{ id: "C1", shot_ids: shots.map(shot => shot.id) }];
 const scenes = [{ id: "SC02", scene_id: "SC02", scene_name: "第二场 · 院子", blocks: [{ id: "B01", kind: "action", text: "翠子抓住顺子的手臂。" }] }];
@@ -37,7 +47,9 @@ const original = {
     requirements: [{ id: "R1", timeline_id: "T", shot_id: "SH01", fact_id: "F_GRIP", kind: "change", event_ids: ["EV_GRIP"], source_anchor: { block_id: "B01" } }],
     coverage: [{ id: "COV1", timeline_id: "T", evidence_kind: "explicit_change", fact_ids: ["F_GRIP"], event_ids: ["EV_GRIP"], shot_ids: ["SH01"], source_anchor: { block_id: "B01" }, source_digest: "fixture" }],
 };
-const ledger = firstChange ? { ...original, initial: [], events: [], requirements: [], coverage: [] }
+if (appearances) original.events.push({ ...original.events[0], id: "EV_RELEASE", shot_id: "SH12", local_frame: 1,
+    before: "holding", after: "released", reason: "翠子放开了手。" });
+const ledger = firstChange || emptyLedger ? { ...original, facts: emptyLedger ? [] : original.facts, initial: [], events: [], requirements: [], coverage: [] }
     : params.has("legacy") ? { ...original, contract_version: 1 } : original;
 const source = { prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, subject_registry: [subject], shots, segments, script_scenes: scenes, ledger };
 

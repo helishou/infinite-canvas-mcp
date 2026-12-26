@@ -75,7 +75,7 @@ try {
     await page.getByRole("dialog").waitFor({ state: "hidden" });
 
     await go("/production");
-    await click("button", "新建剧目");
+    await click("button", "新建短剧");
     await page.waitForURL("**/drama-studio/new");
     await click("button", "没有文件？直接粘贴");
     const source = ["第一章 见面", "第二章 别离"].map(title => title + "\n" + "云漫过山峰，小船从桥下穿过。".repeat(30));
@@ -89,7 +89,11 @@ try {
     await page.locator("[data-new-drama-select-all]").click();
     assert.equal(await chapters.getByRole("checkbox", { checked: true }).count(), 2);
 
-    for (const [route, name] of [["/director", "新建空白项目"], ["/assets", "新增资产"], ["/prompts", "新增自定义提示词"]]) {
+    await go("/director?from=legacy#director");
+    await page.waitForURL("**/drama-studio?from=legacy#director");
+    await page.getByRole("button", { name: "新建短剧", exact: true }).waitFor();
+
+    for (const [route, name] of [["/assets", "新增资产"], ["/prompts", "新增自定义提示词"]]) {
         await go(route);
         await click("button", name);
         await page.getByRole("dialog").first().waitFor();

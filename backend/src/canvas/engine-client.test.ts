@@ -67,6 +67,8 @@ test("引擎客户端：读模型能力、发图片请求、取消任务", async
     try {
         const client = new CanvasEngineClient(fake.url, "secret");
         const info = await client.modelInfo("pipe.json");
+        assert.deepEqual(await new CanvasEngineClient(fake.url + "/v1/", "secret").modelInfo("pipe.json"), info);
+        assert.ok(!fake.calls.some(call => call.path.startsWith("/v1/v1/")));
         assert.equal(info.id, "pipe.json");
         assert.deepEqual(info.fields.map((field) => field.id), ["prompt"]);
         assert.deepEqual(info.imageInput.counts, [0, 1]);

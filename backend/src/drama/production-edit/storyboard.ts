@@ -7,10 +7,13 @@ import fs from "node:fs";
 import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 
-import { projectDirector } from "../director.js";
-import { formalStoryboardTrack, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { directorHash, projectDirector } from "../director.js";
+import { formalStoryboardTrack } from "../clip-inputs.js";
+import { imageStorageKey } from "../reference-storage.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
+import { segmentExecutionIndex } from "../segment-execution.js";
+import { clipReferencePolicyBaseline, isClipStoryboardFrame, referencePromptEditPatch } from "@basketikun/canvas-agent/reference-contract";
 
 export function archiveScene(
     draft: EpisodeProductionData,
@@ -54,30 +57,73 @@ export function bindSegment(draft: EpisodeProductionData, op: Op<"bind_director_
 
 export function canvasForClipEdit(draft: EpisodeProductionData, targetId: string,
     address: { projectId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number },
-    ctx: Pick<EditContext, "owner" | "canvasId" | "db">) {
+    ctx: Pick<EditContext, "owner" | "canvasId" | "db">, referenceBaseline?: string) {
     const projectId = ctx.owner.kind === "canvas" ? ctx.owner.id : ctx.canvasId();
     const group = draft.clipGroups.find(item => item.id === targetId);
     if (projectId !== address.projectId || !group || group.nodeId !== address.nodeId || group.segmentId !== address.segmentId) {
         throw new Error("CLIP_STORYBOARD_CANVAS_BINDING_MISMATCH: H3 Clip 与制作稿的归属不一致");
     }
     const project = ctx.db.getCanvasProject(projectId);
-    const node = clipRows(project?.nodes).find(node => node.id === group.nodeId);
-    const existing = clipRows(node?.metadata?.segments).find(item => item.id === group.segmentId);
-    if (!project || !existing || existing.productionClipProjection?.targetId !== targetId) {
+    const anchor = project && segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set([targetId]) }).byTarget.get(targetId);
+    if (!project || !anchor || anchor.nodeId !== group.nodeId || anchor.segmentId !== group.segmentId) {
         throw new Error("CLIP_STORYBOARD_CANVAS_BINDING_MISMATCH: H3 Clip 与制作稿的归属不一致");
     }
-    if (Number(project.revision) !== address.expectedCanvasRevision) {
+    const existing = anchor.clip as Record<string, any>;
+    if (referenceBaseline) {
+        const source = clipRows(draft.director?.source.segments).find(row => row.id === targetId);
+        if (!source || referenceBaseline !== clipReferencePolicyBaseline(existing, source)) {
+            throw Object.assign(new Error("本段参考顺序、素材或来源策略已变化，请核对最新参考再保存"), { code: "CLIP_CANVAS_REVISION_CHANGED" });
+        }
+    }
+    if (address.expectedCanvasRevision > Number(project.revision) || !referenceBaseline && Number(project.revision) !== address.expectedCanvasRevision) {
         throw Object.assign(new Error("画布版本已变化，请刷新后重试"), { code: "CLIP_CANVAS_REVISION_CHANGED" });
     }
     return { project, existing, group };
 }
 
+/** Remove optional Clip anchors without rebuilding or modifying formal Shots. */
+function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director_clip_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId" | "canvasCommits" | "supersededClipPromptTarget">) {
+    if (!op.patch || !op.canvasEdit || !op.removedStoryboardBindingIds?.length || op.segment || op.shotInputs || op.keyframeBindings) {
+        throw new Error("CLIP_FRAME_REMOVE_INVALID: 缺少有效的 Clip 关键帧解除关联操作");
+    }
+    const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
+    const ids = new Set(op.removedStoryboardBindingIds);
+    const before = clipRows(existing.referenceBindings);
+    const formalTrack = formalStoryboardTrack(draft, group, existing,
+        Array.isArray(project.referenceCatalog) ? project.referenceCatalog : []);
+    const used = new Set([...clipRows(existing.storyboardShots), ...(formalTrack?.storyboardShots || [])]
+        .map(slot => String(slot.referenceBindingId || "")));
+    const detached = new Set<string>();
+    const referenceBindings = before.filter(ref => {
+        const id = String(ref.id || "");
+        if (!ids.has(id) || used.has(id) || !isClipStoryboardFrame(ref)) return true;
+        detached.add(id);
+        return false;
+    });
+    if (detached.size !== ids.size) {
+        throw new Error("CLIP_FRAME_REMOVE_CONFLICT: 图片不存在或已关联镜头，请刷新后在对应镜头解除分镜图");
+    }
+    const patch: Record<string, unknown> = { referenceBindings };
+    if (Array.isArray(existing.referenceOrder)) patch.referenceOrder = existing.referenceOrder.filter((id: string) => !ids.has(id));
+    if (typeof existing.prompt === "string" && ctx.supersededClipPromptTarget !== op.segmentId) {
+        Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
+    }
+    if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
+    ctx.db.applyCanvasProjectOperations(op.canvasEdit.projectId, op.canvasEdit.expectedCanvasRevision,
+        [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch }], {
+            operationId: `${crypto.randomUUID()}:clip-frame-detach`, runtimeWrite: true, withinTransaction: true,
+            deferredCommits: ctx.canvasCommits, source: { kind: "system", clientId: "production:clip-storyboard", label: "解除 Clip 关键帧关联" },
+        });
+}
+
 export function writeClipStoryboard(
     draft: EpisodeProductionData,
     op: Op<"replace_director_clip_storyboard">,
-    ctx: Pick<EditContext, "db" | "mediaHash" | "owner" | "canvasId" | "canvasCommits">,
+    ctx: Pick<EditContext, "db" | "mediaHash" | "owner" | "canvasId" | "canvasCommits" | "supersededClipPromptTarget">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (!op.shots.length) return detachClipFrames(draft, op, ctx);
     if (op.canvasEdit) canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
     replaceDirectorClipStoryboard(draft.director, op);
     for (const binding of op.keyframeBindings || []) {
@@ -122,15 +168,14 @@ export function writeClipStoryboard(
     const storyboardPatch: Record<string, unknown> = {
         ...(referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0) ? { referenceBindings } : {}),
         ...storyboard };
-    if (typeof existing.prompt === "string") {
-        const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...storyboardPatch });
-        if (prompt !== existing.prompt) storyboardPatch.prompt = prompt;
+    if (ctx.supersededClipPromptTarget !== op.segmentId) {
+        Object.assign(storyboardPatch, referencePromptEditPatch(project, existing, { ...existing, ...storyboardPatch }));
     }
     if (canonicalProduction(existing.storyboardShots || []) !== canonicalProduction(storyboard.storyboardShots)
         || canonicalProduction(existing.referenceBindings || []) !== canonicalProduction(storyboardPatch.referenceBindings || existing.referenceBindings || [])
         || Number(existing.duration || 0) !== storyboard.duration || existing.storyboardModeEnabled !== true
         || referenceBindings.length !== (Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0)
-        || storyboardPatch.prompt !== undefined) {
+        || storyboardPatch.prompt !== undefined || storyboardPatch.productionClipProjection !== undefined) {
         if (op.canvasEdit && (existing.resultStorageKey || existing.result)) storyboardPatch.inputOutdated = true;
         ctx.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{ type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId, patch: storyboardPatch }], {
             operationId: `${crypto.randomUUID()}:clip-storyboard-writeback`, runtimeWrite: true, withinTransaction: true, deferredCommits: ctx.canvasCommits,
@@ -139,15 +184,128 @@ export function writeClipStoryboard(
     }
 }
 
-export function replaceSceneStoryboard(draft: EpisodeProductionData, op: Op<"replace_director_scene_storyboard">) {
+const asRecord = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
+const asRows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value.map(asRecord) : [];
+const asText = (value: unknown): string => String(value ?? "").trim();
+const shortHash = (value: string): string => crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
+
+/**
+ * MCP 拆镜写入后的资产桥接：分镜设计的场景在写入同批次登记 scene_registry / asset_plan(kind=scene)
+ * / subject_registry，并把画布实体节点与共享源节点的真图同步到可派生的资产位置。
+ * 只填空、不覆盖已有场景卡与用户手工图片；共享源按稳定来源身份对齐，不按名称猜测。
+ */
+export function alignStoryboardSceneAssets(
+    director: NonNullable<EpisodeProductionData["director"]>,
+    op: { sceneId: string; shots: Array<Record<string, any>> },
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
+    const source = asRecord(director.source);
+    const canvasId = asText(ctx.canvasId() || (ctx.owner.kind === "canvas" ? ctx.owner.id : ""));
+    const canvas = canvasId ? ctx.db.getCanvasProject(canvasId) : null;
+    const sceneNodes = new Map<string, Record<string, any>>();
+    for (const node of asRows(canvas?.nodes)) {
+        const md = asRecord(node.metadata);
+        const entity = asRecord(md.productionEntity);
+        const entityId = asText(entity.entityId);
+        if (entityId && (String(entity.kind || "") === "scene" || node.type === "scene")) sceneNodes.set(entityId, node);
+    }
+    const shots = asRows(op.shots);
+    const planRows = asRows(source.asset_plan);
+    const registryRows = asRows(source.scene_registry);
+    const subjectRows = asRows(source.subject_registry);
+    const sceneAssetByEntity = new Map<string, string>();
+    const touchedSceneIds = [...new Set(shots.map(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId)).filter(Boolean))];
+
+    for (const sceneId of touchedSceneIds) {
+        const node = sceneNodes.get(sceneId);
+        const md = asRecord(node?.metadata);
+        const reg = registryRows.find(row => asText(row.id) === sceneId);
+        const sceneShots = shots.filter(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId) === sceneId);
+        const designed = (sceneShots.map(shot => asText(shot.imagePrompt || shot.visual || shot.action)).find(Boolean) || "").slice(0, 600);
+        const sceneName = asText(md.sceneName || reg?.name || node?.title) || sceneId;
+        const existingPlan = planRows.find(row => asText(row.kind || row.asset_kind).toLowerCase() === "scene" && asText(row.entity_id || row.entityId) === sceneId);
+        const assetId = asText(existingPlan?.id || existingPlan?.asset_id) || `asset-scene-${shortHash(sceneId)}`;
+        sceneAssetByEntity.set(sceneId, assetId);
+
+        if (!existingPlan) {
+            planRows.push({
+                id: assetId, kind: "scene", entity_id: sceneId, asset_name: sceneName,
+                description: designed, purpose: designed, depends_on: [],
+                status: imageStorageKey(md) ? "ready" : "planned",
+            });
+        }
+        if (!reg) registryRows.push({ id: sceneId, name: sceneName, location: sceneName, ...(designed ? { description: designed } : {}) });
+        else if (!asText(reg.description) && designed) reg.description = designed;
+
+        if (!subjectRows.some(row => asText(row.kind).toLowerCase() === "scene" && asText(asRecord(row.entityRef).id) === sceneId)) {
+            const subjectId = sceneId;
+            const key = imageStorageKey(md);
+            subjectRows.push({
+                id: subjectId, kind: "scene",
+                entityRef: { ownerKind: ctx.owner.kind, ownerId: ctx.owner.id, kind: "scene", id: sceneId },
+                pictureBindings: key ? [{
+                    id: `pb-${subjectId}`, assetId,
+                    sourceNode: { projectId: canvasId, nodeId: asText(node?.id) },
+                    selection: { mode: "node_selection" },
+                    provides: ["environment"], retain: [], exclude: [],
+                    applicableState: {}, defaultFor: ["environment"],
+                }] : [],
+            });
+        }
+        const key = imageStorageKey(md);
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+    }
+
+    for (const shot of shots) {
+        const shotId = asText(shot.id);
+        const assetId = sceneAssetByEntity.get(asText(shot.scene_id || shot.source_scene_id || op.sceneId));
+        if (!shotId || !assetId) continue;
+        const input = asRecord(director.shotInputs[shotId]);
+        if (!asText(input.sceneAssetId)) director.shotInputs[shotId] = { keyframePolicy: "none", assetIds: [], ...input, sceneAssetId: assetId } as any;
+    }
+
+    // 共享源真图按稳定来源身份同步：分集实体节点是 write-through 引用，图在共享画布 canonical 节点上。
+    const sharedByProject = new Map<string, Array<Record<string, any>>>();
+    for (const plan of planRows) {
+        const ref = asRecord(plan.sharedSource);
+        const sourceProjectId = asText(ref.sourceProjectId);
+        const sourceNodeId = asText(ref.sourceNodeId);
+        const assetId = asText(plan.id || plan.asset_id);
+        if (!sourceProjectId || !sourceNodeId || !assetId) continue;
+        let nodes = sharedByProject.get(sourceProjectId);
+        if (!nodes) {
+            nodes = asRows(ctx.db.getCanvasProject(sourceProjectId)?.nodes);
+            sharedByProject.set(sourceProjectId, nodes);
+        }
+        const key = imageStorageKey(asRecord(nodes.find(node => asText(node.id) === sourceNodeId)?.metadata));
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+    }
+
+    source.asset_plan = planRows;
+    source.scene_registry = registryRows;
+    source.subject_registry = subjectRows;
+    director.sourceHash = directorHash(source);
+}
+
+export function replaceSceneStoryboard(
+    draft: EpisodeProductionData,
+    op: Op<"replace_director_scene_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     replaceDirectorSceneStoryboard(draft.director, op);
+    alignStoryboardSceneAssets(draft.director, op, ctx);
     projectDirector(draft);
 }
 
-export function rebuildSceneStoryboard(draft: EpisodeProductionData, op: Op<"rebuild_director_scene_storyboard">) {
+export function rebuildSceneStoryboard(
+    draft: EpisodeProductionData,
+    op: Op<"rebuild_director_scene_storyboard">,
+    ctx: Pick<EditContext, "db" | "owner" | "canvasId">,
+) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     rebuildDirectorSceneStoryboard(draft.director, op);
+    alignStoryboardSceneAssets(draft.director, op, ctx);
     projectDirector(draft);
 }
 

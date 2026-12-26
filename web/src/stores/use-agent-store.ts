@@ -80,6 +80,8 @@ type AgentStore = {
     url: string;
     token: string;
     connected: boolean;
+    learnedRulesRevision: number;
+    invalidateLearnedRules: () => void;
     enabled: boolean;
     silentConnect: boolean;
     fragmentBootstrap: boolean;
@@ -171,6 +173,8 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     url: viteBackendAgentEndpoint(getBackendUrl()),
     token: "",
     connected: false,
+    learnedRulesRevision: 0,
+    invalidateLearnedRules: () => set((state) => ({ learnedRulesRevision: state.learnedRulesRevision + 1 })),
     enabled: false,
     silentConnect: false,
     fragmentBootstrap: false,

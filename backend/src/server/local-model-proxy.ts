@@ -115,6 +115,10 @@ export function registerLocalModelProxyRoutes(app: Express, fetchUpstream: typeo
         let url: URL;
         try {
             url = buildLocalModelDetailUrl(req.body?.baseUrl, req.body?.model);
+            if (req.body?.videoWorkflowPlan === true) {
+                url.searchParams.set("video_workflow_plan", "1");
+                url.searchParams.set("reference_count", "0");
+            }
         } catch (error) {
             return void res.status(400).json({ ok: false, error: error instanceof Error ? error.message : "本地模型地址无效" });
         }

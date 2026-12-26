@@ -1,3 +1,6 @@
+import { buildShotCamera, type ShotCamera, type ShotFraming } from "@basketikun/canvas-agent/drama/chapter-storyboard";
+import { normalizeReferenceRole, type ReferenceRole } from "@basketikun/canvas-agent/reference-contract";
+
 /**
  * 导演包（`.mmxpack.zip`）互通层：与导演大师的 `minimax-h3-director-pack` v1 同格式。
  *
@@ -16,7 +19,7 @@ export const DIRECTOR_PACK_VERSION = 1;
 export const DIRECTOR_PACK_TASK_TYPE = "r2v — 参考主体生视频(Reference to Video)";
 
 export type DirectorPackOutput = { width: number; height: number; fps: number; continuityEnabled: boolean; continuityOverlapFrames: number };
-export type DirectorPackRef = { index: number; fileName: string; type: "input"; subfolder: string; imageFile: string };
+export type DirectorPackRef = { index: number; role?: ReferenceRole; fileName: string; type: "input"; subfolder: string; imageFile: string };
 export type DirectorPackSegment = {
     id: string;
     prompt: string;
@@ -30,6 +33,8 @@ export type DirectorPackSegment = {
     refAudios: string[];
     refVideos: string[];
     continuityFromPrev: boolean;
+    motionContextFromPrev?: boolean;
+    videoContinuationFromPrev?: boolean;
 };
 export type DirectorPackTimeline = {
     global: { commonEnabled: boolean; commonCollapsed: boolean; prompt: string; refs: DirectorPackRef[]; refAudios: string[]; refVideos: string[]; taskType: string };
@@ -41,7 +46,7 @@ export type DirectorPack = {
     pack: { format: string; formatVersion: number; taskType: string; widgets: { task_type: string }; output: DirectorPackOutput };
     timeline: DirectorPackTimeline;
     sharedParams: DirectorPackTimeline["global"];
-    groups: Array<{ index: number; segment: DirectorPackSegment; images: Array<{ name: string; bytes: Uint8Array }> }>;
+    groups: Array<{ index: number; segment: DirectorPackSegment; images: Array<{ name: string; bytes: Uint8Array; role?: ReferenceRole }> }>;
 };
 
 /** 草稿里的 camera/景别可能是对象（编译器产出的运镜计划），直接 String() 会变 [object Object]。 */
@@ -123,10 +128,11 @@ export function buildDirectorPack(input: {
     title: string;
     output: DirectorPackOutput;
     segments: DirectorPackSegment[];
+    shots?: DirectorPackShot[];
 }): DirectorPack {
     const output = { ...input.output, fps: Math.max(1, Math.round(input.output.fps || 24)) };
     const global = { commonEnabled: false, commonCollapsed: false, prompt: "", refs: [], refAudios: [], refVideos: [], taskType: DIRECTOR_PACK_TASK_TYPE };
-    const timeline: DirectorPackTimeline = { global, output, segments: input.segments, shots: [] };
+    const timeline: DirectorPackTimeline = { global, output, segments: input.segments, shots: input.shots ?? [] };
     return {
         pack: {
             format: DIRECTOR_PACK_FORMAT,
@@ -146,7 +152,7 @@ export function parseDirectorPack(files: {
     pack: Record<string, unknown>;
     timeline: Record<string, unknown>;
     sharedParams?: Record<string, unknown>;
-    groups?: Map<number, { segment: Record<string, unknown>; images: Array<{ name: string; bytes: Uint8Array }> }>;
+    groups?: Map<number, { segment: Record<string, unknown>; images: Array<{ name: string; bytes: Uint8Array; role?: ReferenceRole }> }>;
 }): DirectorPack {
     const format = String(files.pack.format || "");
     if (format && format !== DIRECTOR_PACK_FORMAT) throw new Error(`不是导演包：format=${format}`);
@@ -169,7 +175,9 @@ export function parseDirectorPack(files: {
             refs: (Array.isArray(raw.refs) ? raw.refs : []) as DirectorPackRef[],
             refAudios: (Array.isArray(raw.refAudios) ? raw.refAudios : []) as string[],
             refVideos: (Array.isArray(raw.refVideos) ? raw.refVideos : []) as string[],
-            continuityFromPrev: Boolean(raw.continuityFromPrev),
+            continuityFromPrev: raw.continuityFromPrev === true,
+            ...(raw.motionContextFromPrev === true && { motionContextFromPrev: true }),
+            ...(raw.videoContinuationFromPrev === true && { videoContinuationFromPrev: true }),
         };
     });
     const outputValue: DirectorPackOutput = {
@@ -180,6 +188,7 @@ export function parseDirectorPack(files: {
         continuityOverlapFrames: Math.round(num(output.continuityOverlapFrames, 22)),
     };
     const global = (files.sharedParams || timeline.global || {}) as Record<string, unknown>;
+    for (const mode of [files.pack.taskType, (files.pack.widgets as Record<string, unknown>)?.task_type, global.taskType, ...segments.map(segment => segment.taskType)]) assertPackMode(mode);
     const sharedParams = { commonEnabled: Boolean(global.commonEnabled), commonCollapsed: Boolean(global.commonCollapsed), prompt: String(global.prompt || ""), refs: (Array.isArray(global.refs) ? global.refs : []) as DirectorPackRef[], refAudios: (Array.isArray(global.refAudios) ? global.refAudios : []) as string[], refVideos: (Array.isArray(global.refVideos) ? global.refVideos : []) as string[], taskType: String(global.taskType || DIRECTOR_PACK_TASK_TYPE) };
     return {
         pack: { format: DIRECTOR_PACK_FORMAT, formatVersion: DIRECTOR_PACK_VERSION, taskType: DIRECTOR_PACK_TASK_TYPE, widgets: { task_type: DIRECTOR_PACK_TASK_TYPE }, output: outputValue },
@@ -207,7 +216,7 @@ export function packSegmentsToShotRows(segments: DirectorPackSegment[], fps = 24
         if (!prompt) return;
         const beats = splitTimedLines(prompt);
         if (!beats.length) {
-            const seconds = Math.max(0.5, Math.round((segment.frameCount || Math.round(segment.durationSec * fpsValue)) / fpsValue * 10) / 10);
+            const seconds = (segment.frameCount || Math.round(segment.durationSec * fpsValue)) / fpsValue;
             rows.push({ title: `第 ${rows.length + 1} 段`, visual: prompt, camera: "", seconds, group, segmentId: segment.id });
             return;
         }
@@ -272,4 +281,118 @@ export function packSummary(pack: DirectorPack) {
     const totalSeconds = segments.reduce((sum, segment) => sum + segment.durationSec, 0);
     const withRefs = segments.filter((segment) => segment.refs.length > 0).length;
     return { segmentCount: segments.length, totalSeconds: Math.round(totalSeconds * 10) / 10, withRefs, output: pack.timeline.output };
+}
+
+/** v1 允许 timeline.shots 为任意数组。只读自己的版本，不把外部运行状态带入新剧集。 */
+export const PACK_SHOT_FORMAT = "infinite-canvas-shot-v1";
+export type DirectorPackShot = {
+    format: typeof PACK_SHOT_FORMAT;
+    segmentId: string;
+    sceneIndex: number;
+    sceneName: string;
+    title: string;
+    visual: string;
+    action: string;
+    camera: ShotCamera;
+    imagePrompt: string;
+    videoPrompt: string;
+    durationFrames: number;
+    dialogues: Array<{ speaker: string; text: string }>;
+};
+
+export function toPackShot(shot: Record<string, unknown>, segmentId: string, sceneIndex: number, sceneName: string, durationFrames: number): DirectorPackShot {
+    const raw = (shot.camera ?? {}) as Partial<ShotCamera>;
+    const framing = ["EWS", "WS", "FS", "MS", "MCU", "CU", "ECU"].includes(raw.framing || "") ? raw.framing as ShotFraming : undefined;
+    const camera = buildShotCamera({ camera: textOf(shot.camera), visual: textOf(shot.visual), framing, rationale: textOf(raw.editorial_reason) });
+    if (typeof raw.lens_mm === "number" && raw.lens_mm > 0) camera.lens_mm = raw.lens_mm;
+    if (textOf(raw.sensor_basis)) camera.sensor_basis = textOf(raw.sensor_basis);
+    if (typeof raw.shutter_angle === "number" && raw.shutter_angle > 0) camera.shutter_angle = raw.shutter_angle;
+    const dialogues = Array.isArray(shot.dialogues) ? shot.dialogues.map((line) => {
+        if (typeof line?.text !== "string" || line.speaker != null && typeof line.speaker !== "string") throw new Error("镜头对白格式无效");
+        return { speaker: line.speaker || "", text: line.text };
+    }) : [];
+    return {
+        format: PACK_SHOT_FORMAT, segmentId, sceneIndex, sceneName, durationFrames, dialogues,
+        title: textOf(shot.title), visual: textOf(shot.visual), camera,
+        action: textOf(shot.action), imagePrompt: textOf(shot.imagePrompt), videoPrompt: textOf(shot.videoPrompt),
+    };
+}
+
+/** 先校验镜头边界，再上传图片。旧包才允许从时间行恢复，绝不悄悄吞掉不完整的新结构。 */
+export function packStoryboard(timeline: DirectorPackTimeline): DirectorPackShot[] {
+    const { segments, shots, output } = timeline;
+    const ids = new Set(segments.map(segment => segment.id));
+    if (!segments.length || ids.size !== segments.length || segments.some(segment => !segment.id.trim() || !segment.prompt.trim())) {
+        throw new Error("导演包没有有效段落、段号重复或提示词为空；仅含素材的包请只选参考图");
+    }
+    let result: DirectorPackShot[];
+    if (shots.some(shot => String((shot as { format?: string })?.format || "").startsWith("infinite-canvas-shot-"))) {
+        result = shots.map((value, i) => {
+            const shot = value as Record<string, unknown>;
+            if (shot?.format !== PACK_SHOT_FORMAT || typeof shot.segmentId !== "string" || !ids.has(shot.segmentId)
+                || !Number.isSafeInteger(shot.durationFrames) || Number(shot.durationFrames) <= 0
+                || !Number.isSafeInteger(shot.sceneIndex) || Number(shot.sceneIndex) < 0
+                || typeof shot.sceneName !== "string" || !Array.isArray(shot.dialogues)) {
+                throw new Error(`第 ${i + 1} 镜结构无效或版本不受支持`);
+            }
+            return toPackShot(shot, shot.segmentId, Number(shot.sceneIndex), shot.sceneName, Number(shot.durationFrames));
+        });
+    } else {
+        const fps = output.fps;
+        result = packSegmentsToShotRows(segments, fps).map(row => toPackShot(row, row.segmentId, 0, "导入场景", Math.round(row.seconds * fps)));
+    }
+    let cursor = 0;
+    for (const segment of segments) {
+        let frames = 0;
+        while (result[cursor]?.segmentId === segment.id) frames += result[cursor++].durationFrames;
+        if (!frames || frames !== segment.frameCount) throw new Error(`段 ${segment.id} 的镜头顺序或帧数与分段不一致`);
+    }
+    if (cursor !== result.length) throw new Error("镜头没有归入对应片段");
+    return result;
+}
+
+export function packImageType(bytes: Uint8Array): { mime: string; extension: string } {
+    const starts = (values: number[], offset = 0) => values.every((v, i) => bytes[offset + i] === v);
+    if (starts([137, 80, 78, 71, 13, 10, 26, 10])) return { mime: "image/png", extension: "png" };
+    if (starts([255, 216, 255])) return { mime: "image/jpeg", extension: "jpg" };
+    if (starts([82, 73, 70, 70]) && starts([87, 69, 66, 80], 8)) return { mime: "image/webp", extension: "webp" };
+    throw new Error("仅支持 PNG、JPEG、WebP 参考图；文件为空、格式不符或已损坏");
+}
+
+/** 按引用清单找文件，不能依赖 ZIP 条目顺序，否则 <Picture N> 会指错图片。 */
+export function orderedPackGroups(pack: DirectorPack): DirectorPack["groups"] {
+    const global = pack.timeline.global;
+    if (global.refs.length || global.refAudios.length || global.refVideos.length) throw new Error("暂不支持共享参考素材，请改用逐段参考图");
+    return pack.groups.map(group => {
+        const { segment } = group;
+        if (segment.refAudios.length || segment.refVideos.length) throw new Error(`第 ${group.index} 段含暂不支持的音视频参考`);
+        const files = new Map(group.images.map(image => [image.name, image]));
+        if (files.size !== group.images.length) throw new Error(`第 ${group.index} 段存在同名参考图`);
+        for (const file of files.values()) packImageType(file.bytes);
+        const refs = [...segment.refs].sort((a, b) => a.index - b.index);
+        const images = refs.length ? refs.map((ref, index) => {
+            if (ref.index !== index) throw new Error(`第 ${group.index} 段参考图序号重复或缺失`);
+            const image = files.get(ref.fileName || ref.imageFile?.split("/").pop() || "");
+            if (!image) throw new Error(`第 ${group.index} 段缺少参考图 ${ref.fileName || ref.imageFile}`);
+            return { ...image, role: normalizeReferenceRole(ref.role) };
+        }) : [...group.images].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+        if (new Set(images.map(image => image.name)).size !== files.size) throw new Error(`第 ${group.index} 段的参考图与清单不一致`);
+        return { ...group, images };
+    });
+}
+
+export function assertPackMode(mode: unknown) {
+    const value = String(mode || "").trim();
+    if (value && !/^(?:ref2va|r2v|reference_to_video)(?:\s|$)/i.test(value)) {
+        throw new Error(`目前导演包仅支持 Ref2VA 参考主体生视频，不能将 ${value} 自动转为此模式`);
+    }
+}
+
+/** 包上的承接开关属于下一段；正式稿与 H3 则属于上一段的出口。 */
+export function packBoundaries(segments: DirectorPackSegment[]) {
+    return segments.slice(1).map((next, index) => ({
+        from: segments[index].id, to: next.id,
+        tailFrame: next.continuityFromPrev, motionContext: next.motionContextFromPrev === true,
+        videoContinuation: next.videoContinuationFromPrev === true, reason: "恢复导演包中相邻段的承接设置",
+    }));
 }

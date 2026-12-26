@@ -16,7 +16,7 @@ Canvas Agent 是 Infinite Canvas Backend 内置的导演会话运行时。**新�
 
 ### 选择导演运行时
 
-- **Codex CLI**：在运行 Backend 的电脑上安装并登录 Codex CLI。仓库声明的可选依赖版本为 `@openai/codex@0.160.0`；例如 `npm install -g @openai/codex@0.160.0`。导演会话按需使用本机的 `codex app-server --stdio`。
+- **Codex CLI**：基础安装不会下载 Codex CLI。需要 Codex 对话或以 Codex 为运行时的导演会话时，在运行 Backend 的电脑上复用 PATH 上已安装并登录的 CLI；尚未安装时可用 `npm install -g @openai/codex@0.160.0`。会话按需运行 `codex app-server --stdio`。
 - **Hermes**：Backend 所在机器须有可运行的 `hermes acp`；通过 PATH 查找，也可按需指定 `HERMES_ACP_COMMAND` 或 `HERMES_BIN`。Hermes 的模型与凭据按其自身配置准备。
 - **自托管 Agent Loop**：在渠道中配置可访问的文本模型。选择运行时后，在导演面板选该渠道的模型。
 

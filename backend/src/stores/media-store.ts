@@ -29,6 +29,20 @@ function sniffMediaMime(data: Buffer): string | null {
     return null;
 }
 
+const OCTET_STREAM = "application/octet-stream";
+
+function declaredMediaMime(mime: string | null | undefined): string | undefined {
+    const normalized = mime?.trim();
+    return normalized && normalized.split(";", 1)[0].trim().toLowerCase() !== OCTET_STREAM ? normalized : undefined;
+}
+
+function archiveMediaFormat(name: string, prefix: Buffer, mime?: string | null, resolvedMime?: string | null) {
+    const mimeType = declaredMediaMime(resolvedMime) ?? declaredMediaMime(mime) ?? sniffMediaMime(prefix) ?? OCTET_STREAM;
+    const suffix = path.extname(name).replace(/[^a-z0-9.]/gi, "").slice(0, 12);
+    const extension = suffix && suffix.toLowerCase() !== ".bin" ? suffix : extensionForMime(mimeType);
+    return { mimeType, extension };
+}
+
 /**
  * 内容寻址去重：同 sha256、同字节数、且文件仍在盘上时，复用同一份物理文件，
  * 只登记新的 storageKey（文件不重复落盘）。
@@ -37,9 +51,9 @@ function sniffMediaMime(data: Buffer): string | null {
  * 画布/回执/编译产物引用的是 key，不是路径；同一份内容被多个 key 引用是正常的。
  * 因此删除（`delete()`）必须先确认没有其它 key 还指向该文件。
  */
-function reusablePath(db: BackendDatabase, sha256: string, bytes: number): string | null {
-    const existing = db.getMediaFileByDigest(sha256);
-    if (!existing || existing.bytes !== bytes) return null;
+function reusablePath(db: BackendDatabase, sha256: string, bytes: number, extension: string): string | null {
+    const existing = db.getMediaFileByDigest(sha256, extension);
+    if (!existing || existing.bytes !== bytes || path.extname(existing.filePath).toLowerCase() !== extension.toLowerCase()) return null;
     try { return fs.statSync(existing.filePath).size === bytes ? existing.filePath : null; }
     catch { return null; // 老文件已丢失，按新内容重新落盘
     }
@@ -56,7 +70,7 @@ function immutableArchiveMedia(db: BackendDatabase, key: string, data: Buffer): 
 }
 
 /** 媒体 store：media_files 表 + runtime-media/{input,output,library} 文件系统。 */
-export function createMediaStore(db: BackendDatabase): MediaStore {
+export function createMediaStore(db: BackendDatabase, mediaDir = MEDIA_DIR): MediaStore {
     const kindFor = (mime: string, fileName = "") => mediaKindForMime(mime, fileName);
 
     return {
@@ -64,21 +78,18 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
         store(data, options) {
             if (!data.length) throw new Error("媒体为空");
             if (data.length > MAX_MEDIA_BYTES) throw new Error("媒体超过 200 MB 限制");
-            const declaredMime = options.mimeType && options.mimeType !== "application/octet-stream" ? options.mimeType : sniffMediaMime(data);
-            const mimeType = declaredMime || options.mimeType || "application/octet-stream";
             const name = path.basename(options.name || "media.bin");
+            const { mimeType, extension } = archiveMediaFormat(name, data, options.mimeType);
             const storageKey = options.storageKey || `${kindFor(mimeType, name)}:${randomUUID()}`;
-            const extension = path.extname(name).replace(/[^a-z0-9.]/gi, "").slice(0, 12) || extensionForMime(mimeType);
             const category = safeCategory(options.category);
-            const categoryDir = path.join(MEDIA_DIR, category);
+            const categoryDir = path.join(mediaDir, category);
             const preserveExisting = options.preserveExisting === true && Boolean(options.storageKey);
             const existing = preserveExisting ? immutableArchiveMedia(db, storageKey, data) : null;
             if (existing) return existing;
             const sha256 = createHash("sha256").update(data).digest("hex");
             // 只复用扩展名一致的物理文件：早期以 .bin 落盘的同一份内容被复用后，
             // 编译仍会拿 .bin 去当参考图并被拒，宁可多存一份也不复用错扩展名。
-            const candidate = reusablePath(db, sha256, data.length);
-            const reuse = candidate && path.extname(candidate).toLowerCase() === extension.toLowerCase() ? candidate : null;
+            const reuse = reusablePath(db, sha256, data.length, extension);
             const filePath = reuse ?? path.join(categoryDir, `${randomUUID()}${extension}`);
             if (!reuse) {
                 fs.mkdirSync(categoryDir, { recursive: true, mode: 0o700 });
@@ -111,7 +122,7 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
 
         async storeStream(source, options) {
             const name = path.basename(options.name || "media.bin");
-            const categoryDir = path.join(MEDIA_DIR, safeCategory(options.category));
+            const categoryDir = path.join(mediaDir, safeCategory(options.category));
             const tempPath = path.join(categoryDir, `.incoming-${randomUUID()}.tmp`);
             fs.mkdirSync(categoryDir, { recursive: true, mode: 0o700 });
             let bytes = 0;
@@ -134,11 +145,10 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
             try {
                 await pipeline(source, limit, fs.createWriteStream(tempPath, { flags: "wx", mode: 0o600 }));
                 if (!bytes) throw new Error("媒体为空");
-                const mimeType = options.resolveMimeType?.(prefix, bytes) || options.mimeType || "application/octet-stream";
+                const { mimeType, extension } = archiveMediaFormat(name, prefix, options.mimeType, options.resolveMimeType?.(prefix, bytes));
                 const storageKey = options.storageKey || `${kindFor(mimeType, name)}:${randomUUID()}`;
-                const extension = path.extname(name).replace(/[^a-z0-9.]/gi, "").slice(0, 12) || extensionForMime(mimeType);
                 const sha256 = digest.digest("hex");
-                const reuse = reusablePath(db, sha256, bytes);
+                const reuse = reusablePath(db, sha256, bytes, extension);
                 if (reuse) {
                     // 已有同内容文件：丢弃刚落盘的临时文件，登记同一份物理文件。
                     filePath = reuse;
@@ -194,14 +204,14 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
             if (!safeName || safeName.includes("..")) throw new Error("运行时媒体文件名无效");
             const id = cryptoStableId(`runtime-media:${safeName}`);
             const createdAt = new Date().toISOString();
-            const filePath = path.join(MEDIA_DIR, safeName);
+            const filePath = path.join(mediaDir, safeName);
             const sha256 = createHash("sha256").update(data).digest("hex");
             if (fs.existsSync(filePath) && fs.statSync(filePath).size === data.length
                 && createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") === sha256) {
                 db.upsertMediaFile({ storageKey: id, filePath, mimeType, bytes: data.length, width: null, height: null, durationMs: null, createdAt, sha256 });
                 return { id, name: safeName, path: filePath, size: data.length, bytes: data.length, mimeType, url: runtimeMediaUrl(safeName) };
             }
-            fs.mkdirSync(MEDIA_DIR, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
             fs.writeFileSync(filePath, data, { mode: 0o600 });
             db.upsertMediaFile({ storageKey: id, filePath, mimeType, bytes: data.length, width: null, height: null, durationMs: null, createdAt, sha256 });
             return { id, name: safeName, path: filePath, size: data.length, bytes: data.length, mimeType, url: runtimeMediaUrl(safeName) };
@@ -224,7 +234,7 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
         readNamed(name: string): Buffer {
             const safeName = path.basename(name);
             if (!safeName || safeName.includes("..")) throw new Error("运行时媒体文件名无效");
-            return fs.readFileSync(path.join(MEDIA_DIR, safeName));
+            return fs.readFileSync(path.join(mediaDir, safeName));
         },
 
         url: (m) => `/media/${encodeURIComponent(m.storageKey)}`,

@@ -4,6 +4,7 @@
  * 与原生续写相关的 6 个用例随能力一起删除，保留并发的编排/错误落点用例。
  */
 import assert from "node:assert/strict";
+import { styleTemplateText } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import test, { type TestContext } from "node:test";
 
 import { BackendDatabase } from "../db.js";
@@ -111,11 +112,16 @@ test("同一 H3 节点的两个 Clip 可同时运行，并各自保存父任务�
     assert.equal(segment("clip-b").parentTaskId, "");
 });
 
-test("Backend 保存的视觉风格模板默认值进入实际 H3 提示词", async (t: TestContext) => {
+for (const prewritten of [false, true]) test(prewritten
+    ? "H3 分发原样保留撰写期可见的风格正文，不重复添加默认模板"
+    : "H3 分发不把已选的默认风格偷偷补进既有正文", async (t: TestContext) => {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
+    const style = styleTemplateText("soft-light");
+    assert.match(style, /gentle photographic diffusion/);
+    const saved = "integrated_multimodal_description:\n人物在夜色中走过桥。" + (prewritten ? `\n${style}` : "");
     db.createCanvasProject({ id: "style-default", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [
-        { id: "clip", mode: "t2v", taskMode: "t2v", prompt: "integrated_multimodal_description:\n人物在夜色中走过桥。", duration: 5 },
+        { id: "clip", mode: "t2v", taskMode: "t2v", prompt: saved, duration: 5 },
     ] } }], connections: [] });
     const stores = createStores(db);
     stores.settings.set("plugin:minimax-h3:defaults:v1", { megapixels: 0.6, styleTemplateId: "soft-light" });
@@ -134,8 +140,8 @@ test("Backend 保存的视觉风格模板默认值进入实际 H3 提示词", as
     const parent = runner.start({ projectId: "style-default", nodeId: "n", segmentId: "clip" }, "style-parent");
     for (let i = 0; i < 100 && submitted.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(submitted.length, 1);
-    // 自选模型执行链不再下发 H3 原生参数；风格模板只体现在最终提示词里（下面这条断言）。
-    assert.match(String(submitted[0].input.prompt), /gentle photographic diffusion/);
+    assert.equal(submitted[0].input.prompt, saved, "最终提交的正文必须与可见正文完全一致");
+    assert.equal(saved.split(style).length - 1, prewritten ? 1 : 0);
     for (let i = 0; i < 100 && !["failed", "succeeded", "cancelled"].includes(db.getTask(parent.id)?.status || ""); i++) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(db.getTask(parent.id)?.status, "failed");
 });

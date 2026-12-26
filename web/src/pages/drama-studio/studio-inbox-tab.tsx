@@ -1,5 +1,7 @@
 import { App } from "antd";
 import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import type { ScriptReviewTarget } from "./studio-script-review";
 import {
     CircleAlert, CheckCheck, Eye, Play, Sparkles, TriangleAlert, Inbox, RotateCcw, Settings, Unlock,
     UserRound, Film,
@@ -30,13 +32,16 @@ import { groupInboxFailures, inboxBulkRetryableCount, type InboxGroup } from "./
  */
 
 import { studioRetryCandidates } from "./studio-inbox-retry";
+import { TextModelQuickSwap } from "./text-model-quick-swap";
 
 type Group = InboxGroup;
 type GroupKind = Group["kind"];
 
 
-export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount }: {
+export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount }: {
     inbox: StudioInboxItem[];
+    scriptReviews?: readonly ScriptReviewTarget[];
+    onScriptReview?: (episodeId: string) => void;
     episodes: StudioEpisode[];
     busy: boolean;
     /** 只等待与待处理项有关的首读；已有事项照常显示。 */
@@ -62,6 +67,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     bulkRetryableCount?: number;
 }) {
     const { modal } = App.useApp();
+    const { t } = useTranslation();
+    const reviewEpisodeIds = useMemo(() => new Set(scriptReviews.map(review => review.episodeId)), [scriptReviews]);
     // 「全部开始生成」确认弹窗（对齐影策 detail.tsx:320「为 N 集开始生成视频？/全部开始/再看看」）
     const confirmStartVideo = (count: number) => {
         modal.confirm({
@@ -73,7 +80,11 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         });
     };
     const groups = useMemo<Group[]>(() => {
-        const out: Group[] = [];
+        const out: Group[] = scriptReviews.map(review => ({
+            key: `script-review:${review.jobId}`, kind: "review", severity: "info",
+            title: t("studioScriptReview.inboxTitle", { no: episodes.find(ep => ep.id === review.episodeId)?.no ?? "?" }),
+            detail: t("studioScriptReview.inboxDetail"), items: [], episodeId: review.episodeId,
+        }));
         // 影策 panels.tsx:624 paused 分组：制作停派发时进「待处理」，给「去设置」而不是继续按钮。
         if (paused) {
             out.push({
@@ -85,7 +96,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         }
         // 1) 剧本与分镜已就绪（stage=shots）：有分镜、无视频提示词、未发布成片 → 去画布开始生成画面
         // 归档集一律不提示：用户已认定这集做完，不再要求审阅（与状态派生、待处理过滤同一口径）。
-        const readyEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
+        const readyEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
         if (readyEps.length) {
             out.push({
                 key: "media_ready", kind: "review" as GroupKind, severity: "info",
@@ -95,7 +106,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
             });
         }
         // 2) 视频提示词待审阅：segments 已生成但还没发布成片 → 去审阅各段提示词与参考图
-        const reviewEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
+        const reviewEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
         if (reviewEps.length) {
             out.push({
                 key: "review", kind: "review", severity: "info",
@@ -107,7 +118,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         // 3) 失败：对齐影策 groupInbox，按「kind + 具体原因」拆卡（纯函数在 studio-inbox-failures.ts）
         out.push(...groupInboxFailures(inbox));
         return out;
-    }, [inbox, episodes, paused, pauseReason]);
+    }, [inbox, episodes, paused, pauseReason, scriptReviews, reviewEpisodeIds, t]);
 
     const failCount = unlistedRetryJobs + inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 可重试口径与按钮入参同一集合：仅真作业行（job_failed 或带 jobId 且非 logOnly）；
@@ -118,8 +129,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
     const listedRetryableCount = groups.reduce((n, g) => n + inboxBulkRetryableCount(g.items.slice(0, 8)), 0);
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
-    const reviewCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
-    const readyEpisodeCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
+    const reviewCount = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
+    const readyEpisodeCount = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
 
     const isRefreshing = busy || loading;
     const statsPending = loading || unavailable;
@@ -176,6 +187,10 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         return <Eye className="size-4" />;
     };
     const actionFor = (g: Group) => {
+        if (g.key.startsWith("script-review:")) return { label: t("studioScriptReview.inspect"), fn: () => g.episodeId && onScriptReview?.(g.episodeId) };
+        if (g.episodeId && onOpenAssets && g.items.some(item => /\bCHARACTER_SHARED_SOURCE_AMBIGUOUS\b/.test(item.detail))) {
+            return { label: t("studioSource.openAssets"), fn: () => onOpenAssets(g.episodeId) };
+        }
         if (g.kind === "episode_error") {
             // 已删除分集的作业没有可跳转的存活集：展示本组全部受影响 ID，而不是跳到空白页。
             if (g.reason?.includes("分集不存在")) return {
@@ -249,6 +264,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                             <CircleAlert className="size-3.5" /> {retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}
                         </span>
                     ) : null}
+                    {scriptReviews.length ? <span className="inline-flex h-6 items-center gap-1 rounded-full bg-amber-500/10 px-2 text-xs text-foreground"><Eye className="size-3.5" />{t("studioScriptReview.inboxCount", { count: reviewEpisodeIds.size })}</span> : null}
                     {!statsPending && reviewCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-accent px-2 text-xs text-primary">
                             {/* 影策 panels.tsx:694 审阅用 CheckCheck（不是 Clock3）。 */}
@@ -313,6 +329,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                                     {g.reason ? <div className="mt-2 rounded-md border border-border/60 bg-background/50 p-2 text-[11px] leading-relaxed text-muted-foreground" title={g.reason}>
                                         <span className="align-middle">{g.reason}</span>
                                     </div> : null}
+                                    {/* 文字模型缺失（渠道弃用等）就地给换模型入口，省一次去设置页的往返 */}
+                                    <TextModelQuickSwap text={g.reason || g.detail} />
                                     {g.items.length > 1 ? (
                                         <div className="mt-2 flex flex-wrap gap-1.5">
                                             {g.items.slice(0, 8).map((it) => (

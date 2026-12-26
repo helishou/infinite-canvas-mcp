@@ -54,6 +54,7 @@ test("行级租约：单实例持有、过期接管、token 不匹配不释放",
 
         // 过期后 B 可接管（模拟崩溃后 TTL 自然到期）
         f.raw.prepare("UPDATE drama_pipelines SET lease_until=? WHERE drama_id=?").run(new Date(Date.now() - 1000).toISOString(), DRAMA);
+        assert.equal(f.store.renewLease(DRAMA, "proc-A", a!, 60_000), false, "过期租约不能复活");
         const b = f.store.tryAcquireLease(DRAMA, "proc-B", 60_000);
         assert.ok(b, "租约过期后 B 可接管");
         assert.equal(f.store.get(DRAMA)!.lease_owner, "proc-B");
@@ -94,6 +95,18 @@ test("付费结果回收：script 作业 task 成功且有凭证 → 直接收�
         assert.equal(f.store.job("j-script")!.status, "succeeded", "task 成功且凭证匹配 → 直接收敛");
         assert.equal(taskCalls, 1);
         assert.ok((f.store.logs(DRAMA, 10) as Array<Record<string, any>>).some(row => String(row.message).includes("付费结果回收")));
+        // Manual rewrites defer invalidation until confirmed split+projection; raw model success is insufficient.
+        f.store.enqueue({ id: "j-manual", dramaId: DRAMA, episodeId: "ep2", kind: "script", stage: "script", dedupeKey: "km",
+            payload: { episodeNumber: 2, manualRescriptId: "manual-op" } });
+        const manual = f.store.claimById("j-manual")!;
+        f.store.markRunning(manual.id, "t-script");
+        await (p as any).reconcileRunningJobs(DRAMA);
+        const recovered = f.store.job(manual.id)!;
+        assert.equal(recovered.task_id, "t-script");
+        assert.equal(recovered.status, "failed");
+        assert.match(recovered.error || "", /SCRIPT_PROJECTION_UNVERIFIED/);
+        assert.equal(f.store.jobPayload(recovered).retryAfter, undefined);
+        assert.equal(taskCalls, 2);
     } finally { p.stop(); await new Promise<void>(resolve => server.close(() => resolve())); f.close(); }
 });
 
@@ -102,15 +115,54 @@ test("任务终态即时唤醒：按 taskId 反查剧目并清掉节流，无关
     try {
         f.store.enqueue({ id: "j", dramaId: DRAMA, episodeId: "ep1", kind: "video", stage: "video", dedupeKey: "k" });
         f.store.markRunning(f.store.claimById("j")!.id, "task-wake");
+        const lease = f.store.tryAcquireLease(DRAMA, "other-worker", 60_000);
+        assert.ok(lease);
         // 先让内存节流生效，模拟刚 tick 完
         (f.pipeline as any).leases.set(DRAMA, Date.now());
         assert.equal(f.pipeline.wakeForTask("task-wake"), true);
         assert.equal((f.pipeline as any).leases.has(DRAMA), false, "唤醒应清掉该剧目的节流");
+        assert.equal(f.store.get(DRAMA)?.lease_token, lease, "唤醒不能释放其他进程的租约");
         assert.equal(f.pipeline.wakeForTask("unrelated-task"), false);
     } finally { f.close(); }
 });
 
-const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
+test("推进中唤醒不会释放租约，失去租约后旧实例不派发", async () => {
+    const f = fixture();
+    const p = f.pipeline as any;
+    let enter!: () => void;
+    let unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    let dispatches = 0;
+    p.reconcileReviewApprovals = async () => {};
+    p.reconcileExternalBudget = async () => {};
+    p.reconcileRunningJobs = async () => {};
+    p.plan = async () => { enter(); await blocked; };
+    p.dispatch = () => { dispatches++; };
+    const tick = p.tick();
+    try {
+        await entered;
+        const original = f.store.get(DRAMA)?.lease_token;
+        assert.ok(original);
+        p.wake(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.lease_token, original);
+        assert.equal(f.store.tryAcquireLease(DRAMA, "other-worker", 60_000), null);
+        f.raw.prepare("UPDATE drama_pipelines SET lease_until=? WHERE drama_id=?")
+            .run("2020-01-01T00:00:00.000Z", DRAMA);
+        const replacement = f.store.tryAcquireLease(DRAMA, "other-worker", 60_000);
+        assert.ok(replacement);
+        unblock();
+        await tick;
+        assert.equal(dispatches, 0);
+        assert.equal(f.store.get(DRAMA)?.lease_token, replacement);
+    } finally {
+        unblock();
+        await tick;
+        f.close();
+    }
+});
+
+const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:01 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
 
 function promptRecoveryFixture(promptText: string) {
     const f = fixture();
@@ -157,14 +209,38 @@ test("付费结果回收：段提示词任务成功后必须用原文本补写�
     const f = promptRecoveryFixture(H3_PROMPT);
     let llmCalls = 0;
     (f.pipeline as any).generateText = async () => { llmCalls += 1; throw new Error("不应重复调用 LLM"); };
+    const current = () => (f.pipeline.status(DRAMA) as any).segmentJobs.find((row: any) => row.jobId === "j-prompt");
+    assert.equal(current().waitKind, null, "a saved receipt alone does not mean recovery is executing");
+    const request = (f.pipeline as any).request;
+    (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, any>) => {
+        if (method === "POST" && url.endsWith("/ops")) {
+            assert.equal(current().status, "running", "display classification cannot alter lifecycle");
+            assert.equal(current().waitKind, "restoring", "the observed result is being applied to Canvas");
+        }
+        return request(method, url, body);
+    };
     try {
         await (f.pipeline as any).reconcileRunningJobs(DRAMA);
         assert.equal(f.store.job("j-prompt")!.status, "succeeded", "补写成功后作业才收敛");
+        assert.equal(current().waitKind, null, "completed repair has no active wait");
         assert.equal(llmCalls, 0, "回收文本必须原样复用，不得再次付费");
         const patch = f.ops.find(op => Array.isArray(op.operations) && op.operations.some((o: any) => o.type === "update_h3_segment")) as any;
         assert.ok(patch, "必须向画布写 update_h3_segment");
         assert.equal(patch.operations[0].patch.prompt, H3_PROMPT.trim(), "写回的必须是已付费文本");
         assert.ok((f.store.logs(DRAMA, 20) as Array<Record<string, any>>).some(row => String(row.message).includes("复用已完成文本任务结果补写画布")));
+    } finally { f.close(); }
+});
+
+test("recovery refuses an otherwise complete model result for a different cut without asking the model again", async () => {
+    const f = promptRecoveryFixture(H3_PROMPT.replace("00:00-00:01", "00:00-00:02"));
+    let calls = 0;
+    (f.pipeline as any).generateText = async () => { calls++; throw new Error("unexpected extra request"); };
+    try {
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        assert.equal(f.store.job("j-prompt")!.status, "failed");
+        assert.match(String(f.store.job("j-prompt")!.error), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+        assert.equal(calls, 0);
+        assert.deepEqual(f.ops, []);
     } finally { f.close(); }
 });
 
@@ -189,7 +265,10 @@ test("取消：排队作业可取消；已派发作业不写假 canceled", () =>
         assert.equal(q.canceled, true);
         assert.equal(f.store.job("j-q")!.status, "canceled");
 
+        const tokens: Map<string, string> = (f.pipeline as any).runTokens;
+        tokens.set("j-r", "active-execution");
         const r = f.pipeline.cancelJobManually(DRAMA, "j-r");
+        assert.equal(tokens.get("j-r"), "active-execution", "未取消就不能丢弃原作业的终态");
         assert.equal(r.canceled, false);
         assert.equal(f.store.job("j-r")!.status, "running", "已派发作业状态不能被流水线改成 canceled");
     } finally { f.close(); }
@@ -219,6 +298,7 @@ test("property: direct-write takeover before the final canvas CAS suppresses bot
                 return response;
             };
             if (mode === "local") {
+                (f.pipeline as any).runTokens.set("j-prompt", "local-claim");
                 await assert.rejects(() => p.runSegmentPrompt("ep1", DRAMA, f.store.job("j-prompt")), /SUPERSEDED/);
             } else {
                 await p.reconcileRunningJobs(DRAMA);

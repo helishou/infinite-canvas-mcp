@@ -7,7 +7,9 @@ import { compilationHash, compilationScopeInput, currentCompilationArtifact, pro
 import { directorProductionSchema, directorSceneWorkSchema, directorSharedReviewWorkSchema, productionSceneEntries, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
-import { ProductionCompilationService } from "./compilation.js";
+import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { effectiveTargetInput } from "./canvas-inputs.js";
+import type { CanvasOperation } from "../canvas/project-ops.js";
 import type { EpisodeProductionRunner } from "./production-runner.js";
 import { directorArtifact, directorAdoption, directorWorkPolicy, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { productionWorkPackage, verifyWorkRuntime, loadWorkContract } from "./director-work-package.js";
@@ -22,8 +24,9 @@ const requiredSceneAssets = (projected: DirectorProduction, skipFrames: boolean)
 };
 const workers = new ProductionAgentPool();
 process.once("exit", () => workers.stop());
-const responseSchema = z.object({ status: z.enum(["complete", "partial", "needs_human"]), sourceJson: z.string(), shotInputsJson: z.string(), boundariesJson: z.string(), evidence: z.array(z.string()), unresolved: z.array(z.string()), cursor: z.string() }).strict();
-const outputSchema = { type: "object", additionalProperties: false, properties: { status: { type: "string", enum: ["complete", "partial", "needs_human"] }, sourceJson: { type: "string" }, shotInputsJson: { type: "string" }, boundariesJson: { type: "string" }, evidence: { type: "array", items: { type: "string" } }, unresolved: { type: "array", items: { type: "string" } }, cursor: { type: "string" } }, required: ["status", "sourceJson", "shotInputsJson", "boundariesJson", "evidence", "unresolved", "cursor"] };
+const clipPromptSchema = z.object({ segmentId: z.string().trim().min(1), prompt: z.string().trim().min(1) }).strict();
+const responseSchema = z.object({ status: z.enum(["complete", "partial", "needs_human"]), sourceJson: z.string(), shotInputsJson: z.string(), boundariesJson: z.string(), clipPrompts: z.array(clipPromptSchema).optional(), evidence: z.array(z.string()), unresolved: z.array(z.string()), cursor: z.string() }).strict();
+const outputSchema = { type: "object", additionalProperties: false, properties: { status: { type: "string", enum: ["complete", "partial", "needs_human"] }, sourceJson: { type: "string" }, shotInputsJson: { type: "string" }, boundariesJson: { type: "string" }, clipPrompts: { type: "array", items: { type: "object", additionalProperties: false, properties: { segmentId: { type: "string" }, prompt: { type: "string" } }, required: ["segmentId", "prompt"] } }, evidence: { type: "array", items: { type: "string" } }, unresolved: { type: "array", items: { type: "string" } }, cursor: { type: "string" } }, required: ["status", "sourceJson", "shotInputsJson", "boundariesJson", "clipPrompts", "evidence", "unresolved", "cursor"] };
 const reviewSchema = z.object({ verdict: z.enum(["approved", "rejected", "needs_human"]), evidence: z.string().trim().min(1), inspectedMedia: z.array(z.string()), unresolved: z.array(z.string()) }).strict();
 const reviewOutputSchema = { type: "object", additionalProperties: false, properties: { verdict: { type: "string", enum: ["approved", "rejected", "needs_human"] }, evidence: { type: "string" }, inspectedMedia: { type: "array", items: { type: "string" } }, unresolved: { type: "array", items: { type: "string" } } }, required: ["verdict", "evidence", "inspectedMedia", "unresolved"] };
 
@@ -42,6 +45,13 @@ export function mergeSceneSource(current: DirectorProduction, work: SceneWork, r
     const otherShots = new Set(rows(current.source.shots).filter(shot => !rows(baseline.director.source.shots).some(item => objectId(item) === objectId(shot))).map(objectId));
     if ([...shotIds].some(id => otherShots.has(id))) throw new Error("SCENE_WRITE_OUTSIDE_SCOPE: 镜头 ID 属于其他场次");
     const segments = rows(source.segments), segmentIds = new Set(segments.map(objectId));
+    const authoredIds = new Set(result.clipPrompts?.map(clip => clip.segmentId));
+    if (authoredIds.size !== (result.clipPrompts?.length || 0) || [...authoredIds].some(id => !segmentIds.has(id))) throw new Error("SCENE_WRITE_OUTSIDE_SCOPE: Clip 正文必须唯一归属本场 Segment");
+    for (const { segmentId, prompt } of result.clipPrompts || []) {
+        if (/<Picture\s+\d+\s*>/i.test(prompt)) throw new Error(`SCENE_CLIP_PICTURE_UNRESOLVED: ${segmentId} 的参考图序号须由当前画布绑定生成，不能由源稿推测`);
+        const checked = validateH3SixSectionPrompt(prompt);
+        if (!checked.ok) throw new Error(`SCENE_CLIP_PROMPT_INVALID: ${segmentId}：${checked.error}`);
+    }
     if (segments.some(segment => !segment.shot_ids?.length || segment.shot_ids.some((id: string) => !shotIds.has(id)))) throw new Error("SCENE_WRITE_OUTSIDE_SCOPE: Segment 引用了其他场次");
     const newPlans = rows(source.asset_plan);
     for (const plan of newPlans) {
@@ -117,7 +127,7 @@ export function mergeSceneSource(current: DirectorProduction, work: SceneWork, r
 export class SceneWorkCoordinator {
     private active = new Set<string>();
     private root: string;
-    constructor(private service: EpisodeProductionService, private compilations: ProductionCompilationService, private runner: EpisodeProductionRunner | undefined, private owner: string, private agent: Pick<ProductionAgentPool, "run"> = workers) {
+    constructor(private service: EpisodeProductionService, private runner: EpisodeProductionRunner | undefined, private owner: string, private agent: Pick<ProductionAgentPool, "run"> = workers) {
         this.root = path.join(service.compilationRoot(), "scene-work");
     }
     private save(id: string, work: SceneWork, operationId = `scene-state:${work.workId}:${compilationHash(work)}`) {
@@ -424,7 +434,7 @@ export class SceneWorkCoordinator {
         }
         if (work) {
             const next = { ...work, status: work.status === "paused" ? "paused" as const : input.verdict === "approved" ? "pending" as const : "failed" as const, error: input.verdict === "approved" ? null : input.evidence, updatedAt: checkedAt,
-                ...(input.assetIds ? { stage: "assets" as const, compilationId: undefined, assetReviews: [...(work.assetReviews || []), review] } : { review, stage: input.verdict === "approved" ? "compile" as const : "review" as const }) };
+                ...(input.assetIds ? { stage: "assets" as const, assetReviews: [...(work.assetReviews || []), review] } : { review, stage: input.verdict === "approved" ? "assets" as const : "review" as const }) };
             ops.push({ type: "set_director_workflow", patch: { sceneWorks: { ...director.workflow.sceneWorks, [work.workId]: next } } });
         } else {
             const sharedReviewWorks = { ...director.workflow.sharedReviewWorks };
@@ -496,7 +506,7 @@ export class SceneWorkCoordinator {
         this.active.add(activeId);
         try {
             let current = this.service.get(id), work = current.draft.director!.workflow.sceneWorks![workId];
-            if (!work || ["paused", "succeeded", "failed", "blocked"].includes(work.status)) return;
+            if (current.archivedAt || !work || ["paused", "succeeded", "failed", "blocked"].includes(work.status)) return;
             if (work.stage === "create") {
                 this.update(id, workId, { status: "running" });
                 const projection = compilationScopeInput({ ...current.draft.director!, engine: work.inputEngine || current.draft.director!.engine }, { sceneId: work.sceneId });
@@ -511,7 +521,7 @@ export class SceneWorkCoordinator {
                     if (!work.workPackage) this.update(id, workId, { workPackage: packet });
                     const contract = { engine: packet.runtimeId, sourceContract: runtime.sourceContract };
                     raw = (await this.agent.run({ workId, cwd: process.cwd(), readRoots: [path.dirname(runtime.skillPath)], threadId: work.agentThreadId, recoverOutput: work.recoveryPending, turnId: work.agentTurnId, onTurn: agentTurnId => { this.update(id, workId, { agentTurnId }); }, model: work.model, effort: work.effort as ProductionAgentRequest["effort"], schema: outputSchema,
-                        prompt: `读取 ${runtime.skillPath} 与当前需要的专业模块。根据当前激活 Acheng 合同完成当前场次的详细分镜、表演、动作、资产卡和 Segment 源稿。不得改变剧本、共同事实或其他场次。若有 priorFeedback，按退回意见定位本场源字段并返修，不提交媒体或自动重生成。所有镜头 source_scene_id 必须为 ${work.sceneId}；专用资产 canvas_scope=episode 并写 shot_ids。返回完整输入源稿的 JSON 字符串 sourceJson，镜头映射 shotInputsJson 与本场相邻边界 boundariesJson。只有 shots/segments/asset_plan/asset_cards 和本场 ledger.events/requirements/coverage 可改；事实、时间线、初态及其他字段逐字保留。若缺共同连续性骨架，返回 needs_human，不新建或猜测事实。每镜写 timeline_id/story_order，本场剧本块登记真实覆盖，保持完整详细度。必载模块已预载，依固定工作包执行，不重复读取入口选择题，其他引用按需读取。续写游标：${work.cursor || "首次"}。\n${loaded.text}\n${JSON.stringify({ workPackage: packet, source: packet.director.source, priorFeedback: Object.values(current.draft.director!.workflow.sceneWorks || {}).filter(item => item.sceneId === work.sceneId && item.workId !== workId).map(item => ({ workId: item.workId, review: item.review, error: item.error })), approvedAssets: packet.director.assets, settings: current.draft.settings, engine: contract.engine, contract: contract.sourceContract })}`,
+                        prompt: `读取 ${runtime.skillPath} 与当前需要的专业模块。根据当前激活 Acheng 合同完成当前场次的详细分镜、表演、动作、资产卡和 Segment 源稿。不得改变剧本、共同事实或其他场次。若有 priorFeedback，按退回意见定位本场源字段并返修，不提交媒体或自动重生成。所有镜头 source_scene_id 必须为 ${work.sceneId}；专用资产 canvas_scope=episode 并写 shot_ids。返回完整输入源稿的 JSON 字符串 sourceJson，镜头映射 shotInputsJson 与本场相邻边界 boundariesJson。另用 clipPrompts 返回每个本场 Segment 的完整 H3 正文（segmentId 与实际分组一一对应，不能在 source.segments 内另存 prompt）。依次写 subject_definitions、summary、retention_analysis、detailed_description、overall_soundscape、non_diegetic_music 六段，按实际分镜顺序写 [Shot N] 并逐字保留 <d>[Chinese]对白</d>。以正式主体名描述对象，不猜测 <Picture N> 序号；画布绑定准备后，生成请求会依据正式参考顺序单独提交图片。素材卡中写好正式图片提示词。未完成时返回 partial 与游标。只有 shots/segments/asset_plan/asset_cards 和本场 ledger.events/requirements/coverage 可改；事实、时间线、初态及其他字段逐字保留。若缺共同连续性骨架，返回 needs_human，不新建或猜测事实。每镜写 timeline_id/story_order，本场剧本块登记真实覆盖，保持完整详细度。必载模块已预载，依固定工作包执行，不重复读取入口选择题，其他引用按需读取。续写游标：${work.cursor || "首次"}。\n${loaded.text}\n${JSON.stringify({ workPackage: packet, source: packet.director.source, priorFeedback: Object.values(current.draft.director!.workflow.sceneWorks || {}).filter(item => item.sceneId === work.sceneId && item.workId !== workId).map(item => ({ workId: item.workId, review: item.review, error: item.error })), approvedAssets: packet.director.assets, settings: current.draft.settings, engine: contract.engine, contract: contract.sourceContract })}`,
                         onThread: threadId => { this.update(id, workId, { agentThreadId: threadId }); } })).output;
                     fs.mkdirSync(this.root, { recursive: true }); const temporary = `${resultFile}.${randomUUID()}.pending`; fs.writeFileSync(temporary, JSON.stringify(raw), { flag: "wx" }); fs.renameSync(temporary, resultFile);
                 }
@@ -526,57 +536,156 @@ export class SceneWorkCoordinator {
                 merged.director.workflow = beforeMerge.draft.director!.workflow;
                 const operationId = `scene-merge:${workId}:${compilationHash(raw)}`;
                 const ops: ProductionOperation[] = [{ type: "set_director_production", director: merged.director }];
-                const adopted = directorAdoption(operationId, beforeMerge.revision + 1, merged.director.sourceHash, ops, artifact.artifactHash);
-                const mergedWork = merged.director.workflow.sceneWorks![workId];
-                mergedWork.workAdoptions = { ...mergedWork.workAdoptions, [artifact.artifactHash]: adopted };
-                this.service.edit(id, { operationId, expectedRevision: beforeMerge.revision, ops }, undefined, true);
-                const fresh = this.service.get(id);
-                if (this.runner) {
-                    const projection = compilationScopeInput(fresh.draft.director!, { sceneId: work.sceneId });
-                    const targets = [
-                        ...rows(projection.director.source.asset_plan).filter(item => item.canvas_scope !== "shared").map(item => `asset:${objectId(item)}`),
-                        ...rows(projection.director.source.segments).map(item => `segment:${objectId(item)}`),
-                    ];
-                    if (targets.length) await this.runner.prepareTargets(id, fresh.revision, targets, `scene-layout:${workId}:${fresh.draft.director!.sourceHash}`, { sceneId: work.sceneId, inputHash: projection.inputHash });
+                // Whole-source replacement intentionally preserves runtime maps; adopt
+                // the validated scene inputs and adjacent boundaries with their own ops.
+                const ownedShots = rows(merged.director.source.shots).filter(shot => String(shot.source_scene_id) === work.sceneId);
+                const shotPatch: Record<string, Record<string, unknown>> = {};
+                for (const shot of ownedShots) {
+                    const shotId = objectId(shot), next = merged.director.shotInputs[shotId];
+                    if (!next) continue;
+                    const prior = beforeMerge.draft.director!.shotInputs[shotId] || {};
+                    if (compilationHash(next) !== compilationHash(prior)) shotPatch[shotId] = {
+                        ...Object.fromEntries(Object.keys(prior).filter(key => !Object.hasOwn(next, key)).map(key => [key, null])), ...next,
+                    };
                 }
-                const prepared = this.service.get(id);
-                this.update(id, workId, { stage: "assets", status: "pending", recoveryPending: false, sourceHash: prepared.draft.director!.sourceHash, inputHash: compilationScopeInput(prepared.draft.director!, { sceneId: work.sceneId }).inputHash });
+                if (Object.keys(shotPatch).length) ops.push({ type: "patch_shot_inputs", patch: shotPatch });
+                for (const boundary of merged.director.boundaries) if (
+                    !beforeMerge.draft.director!.boundaries.some(prior => compilationHash(prior) === compilationHash(boundary))
+                ) ops.push({ type:"set_director_boundary", boundary });
+                const mergedWork = merged.director.workflow.sceneWorks![workId];
+                Object.assign(mergedWork, { stage: "assets", status: "pending", recoveryPending: false, sourceHash: merged.director.sourceHash,
+                    inputHash: compilationScopeInput(merged.director, { sceneId: work.sceneId }).inputHash });
+                ops.push({ type: "set_director_workflow", patch: { sceneWorks: merged.director.workflow.sceneWorks } });
+                const adopted = directorAdoption(operationId, beforeMerge.revision + 1, merged.director.sourceHash, ops, artifact.artifactHash);
+                mergedWork.workAdoptions = { ...mergedWork.workAdoptions, [artifact.artifactHash]: adopted };
+                await this.service.edit(id, { operationId, expectedRevision: beforeMerge.revision, orchestrationIntentHash: compilationHash({ scope: work.inputHash, artifact: artifact.artifactHash }), ops }, undefined, true);
             }
             await this.continueProduction(id, workId);
         } catch (error) {
-            const state = this.service.get(id).draft.director?.workflow.sceneWorks?.[workId];
+            const record = this.service.get(id); if (record.archivedAt) return;
+            const state = record.draft.director?.workflow.sceneWorks?.[workId];
             const failedMedia = state?.runIds.some(runId => this.service.getBatch(id, runId)?.status === "failed");
             this.update(id, workId, { status: failedMedia ? "failed" : "blocked", error: error instanceof Error ? error.message : String(error) });
         }
         finally {
             this.active.delete(activeId);
-            if (this.service.get(id).draft.director?.workflow.sceneWorks?.[workId]?.status === "pending") queueMicrotask(() => { void this.advance(id, workId); });
+            const latest = this.service.get(id);
+            if (!latest.archivedAt && latest.draft.director?.workflow.sceneWorks?.[workId]?.status === "pending") queueMicrotask(() => { void this.advance(id, workId); });
         }
+    }
+    /** Seed only untouched image inputs owned by this scene. The graph then remains
+     * authoritative; a later wake must not repair or replace an editor's selection. */
+    private prepareSceneImageInputs(id: string, work: SceneWork, targetIds: string[]) {
+        const current = this.service.get(id);
+        if (current.archivedAt || current.draft.director?.workflow.sceneWorks?.[work.workId]?.status === "paused") return;
+        const director = current.draft.director!, db = this.service.storageDatabase();
+        const canvasId = this.service.episodeInfo(id).canvasId, project = canvasId && db.getCanvasProject(canvasId);
+        if (!project) throw new Error("场次画布不可用");
+        const nodes = rows(project.nodes), ops: CanvasOperation[] = [], touched = new Set<string>();
+        for (const target of targetIds.filter(t => !t.startsWith("segment:"))) {
+            const key = target.slice(target.indexOf(":") + 1);
+            const assetId = target.startsWith("frame:") ? director.shotInputs[key]?.keyframeAssetId : key;
+            if (!assetId) continue;
+            const plan = rows(director.source.asset_plan).find(item => objectId(item) === assetId);
+            const card = rows(director.source.asset_cards).find(item => objectId(item) === assetId);
+            const asset = director.assets[assetId];
+            if (!plan || plan.sharedSource || plan.canvas_scope === "shared" || !asset?.nodeId || asset.storageKey || !String(card?.prompt || "").trim()) continue;
+            const input = effectiveTargetInput(project, asset.nodeId);
+            const source = nodes.find(node => node.id === input.sourceNodeId);
+            if (!source || source.metadata?.sharedAssetOrigin || touched.has(source.id) || input.prompt.trim() || String(source.metadata?.composerContent || "").trim()) continue;
+            if (this.service.targetOccupancy(id, [target]).length) continue;
+            const dependencies = [...new Set<string>([...(plan.depends_on || []), ...rows(card!.references).map(ref => ref.asset_id)].filter(Boolean).map(String))];
+            const dependenciesByNode = dependencies.map(ref => director.assets[ref]?.nodeId);
+            if (dependenciesByNode.some(nodeId => !nodeId || nodeId === source.id || !nodes.some(node => node.id === nodeId))) {
+                throw new Error(`SCENE_IMAGE_DEPENDENCY_UNBOUND: ${assetId} 的参考资产尚未绑定当前画布，请先绑定后恢复`);
+            }
+            if (input.referenceNodes?.length && dependenciesByNode.some(nodeId => !input.referenceNodes!.includes(nodeId))) {
+                throw new Error(`SCENE_IMAGE_REFERENCE_CONFLICT: ${assetId} 的手选参考与源稿不同，保留手选，请核对后恢复`);
+            }
+            touched.add(source.id);
+            ops.push({ type: "update_node", id: source.id, metadata: { prompt: card!.prompt, ...(source.metadata?.smart ? { composerContent: card!.prompt } : {}) } });
+            if (!input.referenceNodes?.length) [...new Set(dependenciesByNode)].forEach((nodeId, order) => ops.push({ type: "connect_nodes", id: `scene-input-${compilationHash({ from: nodeId, to: source.id }).slice(0, 24)}`, fromNodeId: nodeId!, toNodeId: source.id, order }));
+        }
+        if (ops.length) db.applyCanvasProjectOperations(project.id, Number(project.revision), ops);
+    }
+    private async writeScenePrompts(id: string, work: SceneWork, projected: DirectorProduction) {
+        const segments = rows(projected.source.segments);
+        const artifact = work.workArtifacts?.slice().reverse().find(item => !!work.workAdoptions?.[String(item.artifactHash)]);
+        const authored = responseSchema.safeParse(artifact?.output);
+        const op = artifact && work.workAdoptions?.[String(artifact.artifactHash)]?.operationId;
+        let original: DirectorProduction["source"] | undefined;
+        const prompts = new Map((authored.success ? authored.data.clipPrompts || [] : []).map(row => [row.segmentId, row.prompt]));
+        const live = new Map(this.service.canvasEditorialState(id, segments.map(segment => `segment:${objectId(segment)}`)).map(row => [row.targetId, row]));
+        const writes: ProductionOperation[] = [];
+        const before = this.service.get(id);
+        for (const segment of segments) {
+            const targetId = objectId(segment);
+            const row = live.get(targetId);
+            if (!row?.nodeId || !row.segmentId) throw new Error(`SCENE_CLIP_UNBOUND: ${targetId} 未绑定当前画布`);
+            if (String(row.current.prompt || "").trim()) {
+                const checked = validateH3SixSectionPrompt(String(row.current.prompt));
+                if (!checked.ok) throw new Error(`SCENE_CLIP_PROMPT_INVALID: ${targetId}：${checked.error}；请修正当前画布正文后恢复`);
+                continue;
+            } // The current canvas text belongs to its editor.
+            const prompt = prompts.get(targetId);
+            if (!prompt) throw new Error(`SCENE_CLIP_PROMPT_REQUIRED: 请用 set_director_clip_prompt 为 ${targetId} 写入正式正文后恢复本场`);
+            if (authored.success) {
+                if (!original && op) {
+                    const adopted = this.service.operationReceipt(id, op)?.draft.director;
+                    if (adopted) original = compilationScopeInput(adopted, { sceneId: work.sceneId }).director.source;
+                }
+                if (!original) throw new Error(`SCENE_BASELINE_UNAVAILABLE: ${targetId} 的源稿采纳基线不可核验，请核对并直接撰写`);
+                // Source validation materializes an empty pictureBindingIds list on a
+                // default usage when the entity receives its first picture. This is not
+                // an author edit; preserve non-empty choices and every creative field.
+                const fingerprint = (source: DirectorProduction["source"], field: string, ids: Set<string>) =>
+                    compilationHash(rows(source[field]).filter(row => ids.has(objectId(row))).map(row => field !== "shots" ? row : {
+                        ...row, subject_usages: rows(row.subject_usages).map(usage => ({ ...usage, pictureBindingIds: usage.pictureBindingIds ?? [] })),
+                    }));
+                const matches = (field: string, ids: Set<string>) => fingerprint(original!, field, ids) === fingerprint(projected.source, field, ids);
+                if (!matches("shots", new Set(segment.shot_ids)) || !matches("segments", new Set([targetId]))) {
+                    throw new Error(`SCENE_INPUT_CHANGED: ${targetId} 的源镜头已变化，保留建议；请核对后直接撰写正文`);
+                }
+            }
+            writes.push({ type: "set_director_clip_prompt", nodeId: row.nodeId, segmentId: row.segmentId, prompt, confirmed: true, ...(!writes.length ? { canvasRevision: Number(row.canvasRevision) } : {}) });
+        }
+        if (writes.length) await this.service.edit(id, { operationId: `scene-author:${work.workId}:${compilationHash(writes)}`, expectedRevision: before.revision, orchestrationIntentHash: compilationHash(writes), ops: writes });
     }
     private async continueProduction(id: string, workId: string) {
         let current = this.service.get(id), work = current.draft.director!.workflow.sceneWorks![workId];
         if (work.status === "paused") return;
+        // "compile" is an archived cursor. Never enqueue, apply, or rewrite its receipt.
         if (work.stage === "assets" || work.stage === "compile") {
-            const operationId = `scene-compile:${workId}:${work.stage}:${compilationScopeInput(current.draft.director!, { sceneId: work.sceneId }).inputHash}`;
-            let job: ReturnType<typeof this.compilations.getCompilation> | undefined;
-            try { job = this.compilations.getCompilation(id, this.owner, operationId); } catch { job = undefined; }
-            if (work.compilationId !== operationId || !job) {
-                this.compilations.enqueue(id, this.owner, operationId, current.revision, undefined, { sceneId: work.sceneId });
-                this.update(id, workId, { compilationId: operationId, status: "awaiting_media" });
-                job = this.compilations.getCompilation(id, this.owner, operationId);
+            const runs = work.runIds.map(runId => this.service.getBatch(id, runId));
+            if (runs.some(run => run && ["pending", "running", "paused", "awaiting_review"].includes(run.status))) {
+                this.update(id, workId, { status: "awaiting_media" }); return;
             }
-            if (["queued", "running"].includes(job.status)) return;
-            if (job.status !== "succeeded" || !job.preparedId) throw new Error(`编译 ${job.status}，请按诊断修改源稿`);
-            await this.compilations.apply(id, this.owner, job.preparedId);
+            if (!this.runner) throw new Error("场次画布执行器不可用，无法准备正式目标");
+            const projection = compilationScopeInput(current.draft.director!, { sceneId: work.sceneId });
+            const segments = rows(projection.director.source.segments);
+            const skipFrames = current.draft.settings.storyboardImageMode === "skip";
+            const frameIds = new Set(Object.values(projection.director.shotInputs).map(input => input.keyframeAssetId));
+            const targetIds = [
+                ...rows(projection.director.source.asset_plan).filter(asset => !asset.sharedSource && asset.canvas_scope !== "shared" &&
+                    !frameIds.has(objectId(asset)) && !(skipFrames && asset.kind === "keyframe")).map(asset => `asset:${objectId(asset)}`),
+                ...Object.entries(projection.director.shotInputs).filter(([, input]) => !skipFrames && input.keyframeAssetId).map(([shot]) => `frame:${shot}`),
+            ];
+            if (!segments.length) throw new Error("本场还没有正式 Clip，请先完成镜头分组");
+            // Prepare images first. Materialize Clips with the final reference graph
+            // in review; an empty provisional input must not choose their mode.
+            const prepareId = `scene-direct:${workId}:${work.stage}:${projection.inputHash}:${current.revision}`;
+            if (targetIds.length) await this.runner.prepareTargets(id, current.revision, targetIds, prepareId,
+                { sceneId: work.sceneId, inputHash: projection.inputHash }, { directClipSync: true });
             current = this.service.get(id); work = current.draft.director!.workflow.sceneWorks![workId];
-            await this.service.publish(id, { operationId: `scene-publish:${operationId}`, expectedRevision: current.revision, stage: "director", scope: { sceneId: work.sceneId } });
-            this.update(id, workId, { stage: work.stage === "assets" ? "review" : "produce", status: "pending", artifactIds: this.service.get(id).draft.director!.artifacts.filter(item => compilationScopeInput(this.service.get(id).draft.director!, { sceneId: work.sceneId }).targetIds.includes(item.targetId)).map(item => item.id) });
+            if (work.status === "paused") return;
+            this.prepareSceneImageInputs(id, work, targetIds);
+            this.update(id, workId, { stage: "review", status: "pending", error: null });
         }
         current = this.service.get(id); work = current.draft.director!.workflow.sceneWorks![workId];
         const projection = compilationScopeInput(current.draft.director!, { sceneId: work.sceneId });
         const allowed = new Set(projection.targetIds);
         const shotIds = new Set(rows(projection.director.source.shots).map(objectId));
-        const ready = this.service.workflowReadiness(id, "published");
+        const ready = this.service.workflowReadiness(id, "draft");
         const targets = ready.targets.filter(item => item.status === "ready" && (work.stage === "produce" ? item.kind === "segment" && allowed.has(item.targetId) : item.kind !== "segment" && (allowed.has(item.targetId) || shotIds.has(item.targetId))));
         if (targets.length && work.generationAuthorized && this.runner) {
             const runIds = [...work.runIds];
@@ -588,42 +697,60 @@ export class SceneWorkCoordinator {
                     const predecessor = current.draft.director!.boundaries.find(item => item.to === target.targetId && item.tailFrame && !item.motionContext);
                     if (predecessor && ready.targets.find(item => item.id === `segment:${predecessor.from}`)?.status !== "complete") continue;
                 }
-                const runId = `scene-run:${workId}:${compilationHash({ target: target.id, hash: compilationScopeInput(current.published!.director!, { targetIds: [target.targetId] }).inputHash }).slice(0, 24)}`;
+                const { planHash } = this.service.canvasExecution(id, [target.id]);
+                const runId = `scene-run:${workId}:${compilationHash({ target: target.id, hash: planHash }).slice(0, 24)}`;
                 if (runIds.includes(runId)) continue;
-                const fresh = this.service.get(id);
-                const sceneInputHash = compilationScopeInput(fresh.draft.director!, { sceneId: work.sceneId }).inputHash;
-                await this.runner.prepareTargets(id, fresh.revision, [target.id], `scene-prepare:${runId}`, { sceneId: work.sceneId, inputHash: sceneInputHash });
                 const prepared = this.service.get(id);
-                const batch = await this.service.startBatch(id, { runId, idempotencyKey: runId, expectedRevision: prepared.revision, version: prepared.publishedVersion, targets: [target.id], scope: "selected" });
+                const batch = await this.service.startBatch(id, { runId, idempotencyKey: runId, expectedRevision: prepared.revision, version: prepared.publishedVersion, inputBasis: "canvas", expectedPlanHash: planHash, targets: [target.id], scope: "selected" });
                 for (const targetId of batch.targets) claimed.add(targetId);
-                runIds.push(runId); this.update(id, workId, { runIds, status: "awaiting_media" });
+                runIds.push(runId);
+                const paused = this.service.get(id).draft.director?.workflow.sceneWorks?.[workId]?.status === "paused";
+                this.update(id, workId, { runIds, status: paused ? "paused" : "awaiting_media" });
+                if (paused) { this.service.pauseBatch(id, runId); return; }
                 void this.runner.runBatch(id, runId);
             }
             if (runIds.length > work.runIds.length) return;
         }
         const batches = work.runIds.map(runId => this.service.getBatch(id, runId)).filter(Boolean);
         if (batches.some(batch => batch!.status === "failed")) throw new Error("场次媒体任务失败；保留其他成果，须显式返修");
-        if (batches.some(batch => ["pending", "running"].includes(batch!.status))) { this.update(id, workId, { status: "awaiting_media" }); return; }
+        if (work.generationAuthorized && batches.some(batch => batch!.status === "cancelled")) { this.update(id, workId, { status: "blocked", error: "场次已有取消的媒体任务；请核对后显式处理，不自动重新提交" }); return; }
+        if (batches.some(batch => ["pending", "running", "paused", "awaiting_review"].includes(batch!.status))) { this.update(id, workId, { status: "awaiting_media" }); return; }
         if (work.stage === "review") {
             const missing = requiredSceneAssets(projection.director, current.draft.settings.storyboardImageMode === "skip").filter(assetId => !current.draft.director!.assets[assetId]?.storageKey);
             if (missing.length) {
-                if (!work.generationAuthorized) {
-                    this.update(id, workId, { stage: "complete", status: "succeeded", error: "源稿和提示词已交付；本次未授权生成媒体" });
+                if (work.generationAuthorized) {
+                    const reasons = ready.targets.filter(target => target.kind !== "segment" && (missing.includes(target.targetId) || shotIds.has(target.targetId))).flatMap(target => target.blockers);
+                    this.update(id, workId, { status: "awaiting_media", error: [`本场所需媒体未归档：${missing.join("、")}`, ...new Set(reasons)].join("；") });
                     return;
                 }
-                this.update(id, workId, { status: "awaiting_media", error: "本场所需媒体尚未归档或绑定" });
-                return;
             }
+            // Refresh the scoped reference projection after the image wave, before the first
+            // authoring transaction. Source-only work may still deliver text without buying media.
+            if (this.runner && projection.targetIds.length) {
+                const clips = rows(projection.director.source.segments).map(segment => `segment:${objectId(segment)}`);
+                if (clips.length) await this.runner.prepareTargets(id, current.revision, clips, `scene-inputs:${workId}:${projection.inputHash}:${current.revision}`,
+                    { sceneId: work.sceneId, inputHash: projection.inputHash }, { directClipSync: true });
+            }
+            const fresh = this.service.get(id);
+            work = fresh.draft.director!.workflow.sceneWorks![workId];
+            if (work.status === "paused") return;
+            await this.writeScenePrompts(id, work, compilationScopeInput(fresh.draft.director!, { sceneId: work.sceneId }).director);
             this.update(id, workId, { stage: "produce", status: "pending", error: null });
             await this.continueProduction(id, workId);
         } else if (work.stage === "produce") {
             const segmentTargets = ready.targets.filter(item => item.kind === "segment" && allowed.has(item.targetId));
             if (segmentTargets.length && segmentTargets.every(item => item.status === "complete")) this.update(id, workId, { stage: "complete", status: "succeeded", inputHash: compilationScopeInput(this.service.get(id).draft.director!, { sceneId: work.sceneId }).inputHash, sourceHash: this.service.get(id).draft.director!.sourceHash, error: null });
-            else if (!work.generationAuthorized) this.update(id, workId, { stage: "complete", status: "succeeded", error: "H3 提示词已编译；本次未授权生成媒体" });
-            else this.update(id, workId, { status: "awaiting_media", error: segmentTargets.flatMap(item => item.blockers).join("；") || "等待 H3 媒体任务" });
+            else if (!segmentTargets.length) this.update(id, workId, { status: "blocked", error: "SCENE_CLIP_UNBOUND: 未找到本场可核验的 Clip，请先核对正式分组" });
+            else if (segmentTargets.some(item => item.diagnostics?.some(check => !check.passed && ["clip_binding", "clip_prompt"].includes(check.gate)))) {
+                this.update(id, workId, { status: "blocked", error: segmentTargets.flatMap(item => item.blockers).join("；") });
+            } else if (!work.generationAuthorized) this.update(id, workId, { stage: "complete", status: "succeeded", error: "本场 H3 正文已写入画布；本次未授权生成媒体" });
+            else if (segmentTargets.some(target => target.status !== "complete" && batches.some(batch => batch?.status === "succeeded" && batch.targets.includes(target.id)))) {
+                this.update(id, workId, { status: "blocked", error: "SCENE_RESULT_CHANGED: 已完成批次的输入或归档与当前 Clip 不一致，请核对；不会自动重新生成" });
+            } else this.update(id, workId, { status: "awaiting_media", error: segmentTargets.flatMap(item => item.blockers).join("；") || "等待 H3 媒体任务" });
         }
     }
     wake(id: string) {
+        if (this.service.get(id).archivedAt) return;
         this.continueSharedReview(id);
         const director = this.service.get(id).draft.director;
         for (const work of Object.values(director?.workflow.sharedReviewWorks || {}))
@@ -632,6 +759,7 @@ export class SceneWorkCoordinator {
             if (["pending", "awaiting_media"].includes(work.status)) void this.advance(id, work.workId);
     }
     recover(id: string) {
+        if (this.service.get(id).archivedAt) return;
         for (const audit of Object.values(this.service.get(id).draft.director?.workflow.sharedReviewWorks || {})) if (audit.status === "running") {
             if (fs.existsSync(this.file(audit.workId))) this.updateSharedWork(id, audit.workId, { status: "pending", recoveryPending: false });
             else {

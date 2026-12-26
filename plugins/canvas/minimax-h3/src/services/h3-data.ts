@@ -2,7 +2,7 @@ import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import type { H3CharacterGroup, H3CharacterGroupEditPatch, H3CharacterOutfit, H3CharacterVoice, H3Ref, H3ReferenceBinding, H3ReferenceRole, H3Segment } from "../types";
 import { sameRef } from "./h3-compatibility";
 import { H3_RUNTIME_REF_LIMITS } from "./h3-refs";
-import { characterGroupBindings, resolveCharacterGroupBindings, syncH3CharacterGroupSource } from "../../../../../canvas-agent/src/canvas/reference-contract";
+import { characterGroupBindings, compileReferenceSubmission, resolveCharacterGroupBindings, syncH3CharacterGroupSource } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { applyReferenceOrder, orderReferencesForSubmission } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 
 /** Bound Clips always use the authored ordinal. Missing mappings must not become node indices. */
@@ -37,7 +37,7 @@ function storedRefsForSegment(segment: H3Segment): H3Ref[] {
         return bindings.filter((binding) => (binding.url || binding.storageKey)).map((binding) => ({
             url: binding.url || "", type: inferH3ReferenceMediaType(binding), name: binding.label,
             storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId, role: binding.role,
-            subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
+            subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, pictureBindingId: binding.pictureBindingId, resultSelectionPolicy: binding.resultSelectionPolicy, mediaBinding: binding.mediaBinding, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
             groupId: binding.groupId, outfitId: binding.outfitId,
         } as H3Ref));
     }
@@ -67,7 +67,30 @@ export function refsForSegment(segment: H3Segment): H3Ref[] {
         return ref ? [ref] : [];
     });
     const unique = refs.filter((ref, index) => refs.findIndex((other) => sameReferenceEntry(other, ref)) === index);
-    return applyReferenceOrder(unique, segment.referenceOrder, (ref) => ref.bindingId);
+    // ordered 已由 resolveCharacterGroupBindings 按别名重排后的 referenceOrder 排好序；
+    // 这里不能再用原始 referenceOrder + 派生 bindingId 重排：派生行 id 与保存的 id
+    // 不同，查不到位置会全部沉到数组尾，角色组行与普通行顺序错位（Picture 2/3 互换）。
+    return unique;
+}
+
+/** Ordinary resolved images may follow a live node/catalog cover; the overlay is never persisted or used to number slots. */
+export function editableImageDisplayBinding(binding: H3ReferenceBinding) {
+    return binding.enabled !== false && inferH3ReferenceMediaType(binding) === "image" && !binding.groupId
+        && !["storyboard", "keyframe"].includes(binding.role) && binding.mediaBinding !== "fixed_archive";
+}
+
+export function effectiveImageDisplay(project: Record<string, unknown>, segment: H3Segment) {
+    const eligible = new Set((segment.referenceBindings || []).filter(editableImageDisplayBinding).map(binding => binding.id));
+    const result = new Map<string, Pick<H3Ref, "storageKey" | "url" | "mimeType">>();
+    if (!eligible.size) return result;
+    // A malformed legacy binding must not take down the canvas while displaying it.
+    let compiled: ReturnType<typeof compileReferenceSubmission>;
+    try { compiled = compileReferenceSubmission(project, segment); } catch { return result; }
+    for (const ref of compiled.references) {
+        if (ref.mediaType !== "image" || !eligible.has(ref.id)) continue;
+        result.set(ref.id, { storageKey: ref.storageKey, url: ref.url || "", mimeType: ref.mimeType });
+    }
+    return result;
 }
 
 /** Prompt Picture ordinals follow the same storyboard-first order used by H3 submission. */
@@ -116,12 +139,13 @@ export function inferReferenceRole(ref: Pick<H3Ref, "name" | "role" | "type">): 
 }
 
 function refToBinding(ref: H3Ref): H3ReferenceBinding {
-    return { id: ref.bindingId!, assetId: ref.assetId!, label: ref.name, role: inferReferenceRole(ref), tags: ref.tags || [], picturePurpose: ref.picturePurpose, description: ref.description, enabled: ref.enabled !== false, usage: ref.usage || "reference", retentionLevel: ref.retentionLevel, subjectId: ref.subjectId, storyboardSubjectIds: ref.storyboardSubjectIds, mediaType: ref.type, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType, sourceNodeId: ref.nodeId, groupId: ref.groupId, outfitId: ref.outfitId };
+    return { id: ref.bindingId!, assetId: ref.assetId!, label: ref.name, role: inferReferenceRole(ref), tags: ref.tags || [], picturePurpose: ref.picturePurpose, pictureBindingId: ref.pictureBindingId, resultSelectionPolicy: ref.resultSelectionPolicy, mediaBinding: ref.mediaBinding, description: ref.description, enabled: ref.enabled !== false, usage: ref.usage || "reference", retentionLevel: ref.retentionLevel, subjectId: ref.subjectId, storyboardSubjectIds: ref.storyboardSubjectIds, mediaType: ref.type, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType, sourceNodeId: ref.nodeId, groupId: ref.groupId, outfitId: ref.outfitId };
 }
 
 function ensureReferenceIdentity(ref: H3Ref, index: number): H3Ref {
     const identity = inferReferenceRole(ref) === "scene" && ref.nodeId ? `scene:${ref.nodeId}` : ref.storageKey || ref.url || ref.nodeId || `${ref.name}-${index}`;
-    return { ...ref, bindingId: ref.bindingId || stableId("binding", `${identity}:${index}`), assetId: ref.assetId || stableId("asset", identity), role: inferReferenceRole(ref), tags: ref.tags || [], enabled: ref.enabled !== false, usage: ref.usage || "reference" };
+    const assetIdentity = ref.mediaBinding === "fixed_archive" ? `fixed-archive:${identity}` : identity;
+    return { ...ref, bindingId: ref.bindingId || stableId("binding", `${identity}:${index}`), assetId: ref.assetId || stableId("asset", assetIdentity), role: inferReferenceRole(ref), tags: ref.tags || [], enabled: ref.enabled !== false, usage: ref.usage || "reference" };
 }
 
 function stableId(prefix: string, value: string) {
@@ -138,6 +162,42 @@ export function inferH3ReferenceMediaType(value: { storageKey?: unknown; mediaTy
 
 function inferRefType(value: string): H3Ref["type"] {
     return /video|\.(mp4|webm|mov)(?:$|\?)/i.test(value) ? "video" : /audio|\.(mp3|wav|m4a|flac)(?:$|\?)/i.test(value) ? "audio" : "image";
+}
+
+/** Mark only newly chosen ordinary archived images. Formal frames and real scene/character sources keep their own binders. */
+export function fixedManualArchiveImage(ref: H3Ref, linkedScene = false): H3Ref {
+    if (linkedScene || ref.type !== "image" || !ref.storageKey || ref.groupId
+        || ["storyboard", "keyframe"].includes(inferReferenceRole(ref))) return ref;
+    const { nodeId: _nodeId, assetId: _assetId, pictureBindingId: _picture, resultSelectionPolicy: _resultPolicy, ...image } = ref;
+    return { ...image, mediaBinding: "fixed_archive" };
+}
+
+/** In a production Clip, only the Shot track creates formal Shot anchors.
+ * An image named "分镜" picked or copied into the ordinary reference lane
+ * is still usable there, even when another Shot uses the same archived file. */
+export function referenceLaneInput(target: H3Segment, ref: H3Ref, linkedScene = false): H3Ref {
+    if (target.productionClipProjection?.targetId && ref.type === "image" && !ref.groupId
+        && ["storyboard", "keyframe"].includes(inferReferenceRole(ref))) {
+        const { bindingId: _oldSlot, storyboardSubjectIds: _frameSubjects, ...image } = ref;
+        return fixedManualArchiveImage({ ...image, role: linkedScene ? "scene" : "other", usage: "reference" }, linkedScene);
+    }
+    return fixedManualArchiveImage(ref, linkedScene);
+}
+
+/** An archived file can be used in separate roles or as a first/last frame. */
+export function sameReferenceUse(left: H3Ref, right: H3Ref) {
+    return left.type === right.type && inferReferenceRole(left) === inferReferenceRole(right)
+        && (left.usage || "reference") === (right.usage || "reference")
+        && (Boolean(left.storageKey && left.storageKey === right.storageKey)
+            || Boolean((left.storageKey || left.url) && (right.storageKey || right.url) && sameRef(left, right)));
+}
+
+export function newReferenceCandidates(current: H3Ref[], candidates: H3Ref[]) {
+    const accepted: H3Ref[] = [];
+    for (const candidate of candidates) {
+        if (!current.some(ref => sameReferenceUse(ref, candidate)) && !accepted.some(ref => sameReferenceUse(ref, candidate))) accepted.push(candidate);
+    }
+    return accepted;
 }
 
 export function withSegmentRefs(segment: H3Segment, refs: H3Ref[]): H3Segment {
@@ -220,7 +280,7 @@ function reconcileStoryboardTrack(previous: H3Segment, next: H3Segment): H3Segme
  * <Picture N> 都留在原位，只换素材本身；候选多于 1 张时其余顺序插在原槽之后。
  * 无可用候选（例如选了已经在本 Clip 里的素材）返回原 segment，由调用方提示。
  */
-export function replaceSegmentReference(segment: H3Segment, reference: H3Ref, candidates: H3Ref[]): H3Segment {
+export function replaceSegmentReference(segment: H3Segment, reference: H3Ref, candidates: H3Ref[], linkedScene = false): H3Segment {
     const current = refsForSegment(segment);
     const oldIndex = current.findIndex((ref) => reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference));
     if (oldIndex < 0) return segment;
@@ -229,19 +289,21 @@ export function replaceSegmentReference(segment: H3Segment, reference: H3Ref, ca
         ? applyCharacterGroupEdits(segment, old.groupId, reference.type === "audio" ? { voiceEnabled: false } : { outfitEnabledById: old.outfitId ? { [old.outfitId]: false } : undefined })
         : segment;
     const baseRefs = refsForSegment(base).filter((ref) => !(old.bindingId ? ref.bindingId === old.bindingId : sameRef(ref, old)));
-    const replacements = candidates
-        .filter((candidate) => !baseRefs.some((ref) => sameRef(ref, candidate)))
-        .map((candidate, index) => ({
+    // Preserve the storyboard rule: do not fill a storyboard panel from
+    // an image already present in this Clip. Other slots compare final use.
+    const eligible = inferReferenceRole(old) === "storyboard"
+        ? candidates.filter(candidate => !baseRefs.some(ref => sameRef(ref, candidate)))
+        : candidates;
+    const replacements = newReferenceCandidates(baseRefs, eligible.map(candidate => fixedManualArchiveImage({
             ...candidate,
-            ...(index === 0 && old.bindingId ? { bindingId: old.bindingId } : {}),
             role: old.role || candidate.role,
             usage: old.usage || candidate.usage,
             retentionLevel: old.retentionLevel,
             storyboardSubjectIds: old.storyboardSubjectIds || candidate.storyboardSubjectIds,
             enabled: true,
-        }))
-        .filter((ref, index, all) => all.findIndex((other) => sameRef(other, ref)) === index);
+        }, linkedScene)));
     if (!replacements.length) return segment;
+    if (old.bindingId) replacements[0] = { ...replacements[0], bindingId: old.bindingId };
     const at = Math.min(oldIndex, baseRefs.length);
     return withSegmentRefs(base, [...baseRefs.slice(0, at), ...replacements, ...baseRefs.slice(at)]);
 }
@@ -327,7 +389,7 @@ export function refsFromCharacterGroup(group: H3CharacterGroup): H3Ref[] {
     return bindings.map((binding) => ({
         url: binding.url || "", type: binding.mediaType || "image", name: binding.label,
         storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId,
-        role: binding.role, picturePurpose: binding.picturePurpose, subjectId: binding.subjectId, groupId: binding.groupId, outfitId: binding.outfitId,
+        role: binding.role, picturePurpose: binding.picturePurpose, pictureBindingId: binding.pictureBindingId, resultSelectionPolicy: binding.resultSelectionPolicy, mediaBinding: binding.mediaBinding, subjectId: binding.subjectId, groupId: binding.groupId, outfitId: binding.outfitId,
         bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, enabled: binding.enabled, usage: binding.usage,
     }));
 }

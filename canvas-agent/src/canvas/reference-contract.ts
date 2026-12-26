@@ -1,8 +1,18 @@
-import { validateH3CharacterGroups } from "./character-reference-contract.js";
+import { savedReferencePromptIssues } from "./reference-prompt-edit.js";
+export { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, referencePromptEditPatch, referencePromptCorrectionPatch, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline } from "./reference-prompt-edit.js";
+export { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
+import { canonicalProduction } from "../drama/production-canonical.js";
+import { authoredShotOutfitDirectives, outfitSubjectOrdinals, isOutfitCharacterReference } from "./outfit-subject-scope.js";
+import { validateH3CharacterGroups, type CharacterGroupValidationIssue } from "./character-reference-contract.js";
+export { authoredPromptForWrite, authoredReferenceIssues } from "./reference-authoring.js";
+export { mapH3PromptOutsideDialogue, noDialogue } from "./h3-subject-map.js";
 export { productionImageInput, type ProductionImageInput, type ProductionImageReference } from "./production-image-input.js";
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
 
 import { applyReferenceOrder, orderReferencesForSubmission, remapPictureTags } from "./storyboard-reference-order.js";
+import { createH3SubjectMap, mapH3PromptOutsideDialogue, noDialogue, resolveH3AuthoredReferences, type H3SubmissionSubject } from "./h3-subject-map.js";
 import { buildLabelMap, labelMapHash, validateReferenceIdentity, type ReferenceLabelMap } from "./reference-identity.js";
 
 export const REFERENCE_ROLES = [
@@ -60,12 +70,16 @@ export type ReferenceBinding = {
     groupId?: string;
     outfitId?: string;
     resultSelectionPolicy?: NodeImageSelectionPolicy;
+    /** A manually chosen archive is immutable even if its original canvas node or catalog cover changes. */
+    mediaBinding?: "fixed_archive";
 };
 
-export type ReferenceIssue = { severity: "error" | "warning"; code: string; message: string; bindingId?: string };
+export type ReferenceIssue = CharacterGroupValidationIssue;
 export type CompiledReference = ReferenceBinding & { mediaType: ReferenceMediaType; ordinal: number; token: string };
 export type ReferenceCompilation = {
     semanticPrompt: string;
+    authoredReferencePrompt?: string;
+    subjectMap: H3SubmissionSubject[];
     compiledPrompt: string;
     bindings: ReferenceBinding[];
     references: CompiledReference[];
@@ -77,6 +91,8 @@ export type ReferenceCompilation = {
     /** Editor binding IDs coalesced into a canonical submitted scene binding. */
     sceneReferenceAliases?: Readonly<Record<string, string>>;
     sceneAuthoredOrdinals?: Readonly<Record<string, number>>;
+    /** Present only for old unbound prose numbered against its raw pre-storyboard binding array. */
+    legacyPromptPictureOrdinals?: Readonly<Record<string, number>>;
 };
 
 export function normalizeReferenceRole(value: unknown, fallback: ReferenceRole = "other"): ReferenceRole {
@@ -114,15 +130,7 @@ export function inferReferenceMediaType(value: { mediaType?: unknown; type?: unk
     return "image";
 }
 
-/**
- * 参考槽位身份：只按「媒体身份」认图，不看绑定 id、不看是否来自角色组、不看角色。
- *
- * 同一张图可以有两条绑定来源：制作稿投影的独立绑定（id 形如 `binding-xxxxx`）与
- * 角色组造型派生的绑定（id 形如 `outfit-binding-xxxxx`）。两者 id 天然不同，
- * 只按 id 判重会让同一张图占两个 Picture 槽位（实测段卡 2 张、实际提交 4 张）。
- *
- * 按用户 2026-12-08 的决定：同图多角色也只算一个槽位，因此键里不含 subjectId/role。
- */
+/** Physical media identity. Shared bytes alone do not identify an authored Picture slot. */
 export function referenceSlotKey(value: {
     mediaType?: unknown; type?: unknown; kind?: unknown;
     storageKey?: unknown; url?: unknown; mimeType?: unknown; name?: unknown;
@@ -136,6 +144,69 @@ export function stableReferenceId(prefix: "asset" | "binding", value: string, in
     let hash = 2166136261;
     for (const char of `${value}:${index}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
     return `${prefix}-${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * 正式 Subject 图片绑定的 entity 基础身份：去掉角色组造型 / 选图等派生限定后缀，回到
+ * `picture:<subjectId>:<enc(projectId)>:<enc(entityNodeId)>`。
+ *
+ * 正式 id 由 backend/shared-subject-picture、production-edit/segments、entity-nodes、
+ * subjects 与 web 同一套规则生成：基础段固定 4 段，之后可接派生限定后缀——
+ *   `:outfit:<enc(outfitKey)>` 角色组造型展开（shared-subject-picture）；
+ *   `:look:<enc(imageKey)>`     指定选图（production-edit/segments）；
+ *   旧版裸 `:<enc(storageKey)>` 单图绑定（web director-panel）。
+ * project/node 与限定值都经 encodeURIComponent（冒号变 %3A，不含字面 `:`），subjectId
+ * 为无冒号的 SUB slug，因此前 4 段就是基础身份，其后的限定段整体剥离（含可能的叠加后缀）。
+ * 无法解析为正式 picture id 时返回 undefined，调用方退回严格相等，不做猜测性合并。
+ */
+export function formalPictureBindingBase(pictureBindingId: unknown): string | undefined {
+    const id = String(pictureBindingId || "").trim();
+    if (!id.startsWith("picture:")) return undefined;
+    const parts = id.split(":");
+    if (parts.length < 4 || !parts[1] || !parts[2] || !parts[3]) return undefined;
+    return parts.slice(0, 4).join(":");
+}
+
+/**
+ * 两个 pictureBindingId 是否指向同一个正式 owner（同 subject/project/entity 基础前缀），
+ * 允许一方是 entity 基础 id、另一方仅多了 `:outfit:`/`:look:` 等派生限定后缀。
+ *
+ * 保守边界：任一 id 为空/无法解析、或基础前缀不同（不同 subject、project 或 entityNodeId
+ * ——即不同正式 owner 合法共用同一媒体文件 / 多人合影）时返回 false；调用方原有的严格相等
+ * 短路与 subjectId 闸门继续生效，避免把合法共用同一 storageKey 的多条正式图片误并成一条。
+ */
+export function sameFormalPictureBindingId(a: unknown, b: unknown): boolean {
+    const idA = String(a || "").trim();
+    const idB = String(b || "").trim();
+    if (!idA || !idB) return false;
+    if (idA === idB) return true;
+    const baseA = formalPictureBindingBase(idA);
+    const baseB = formalPictureBindingBase(idB);
+    return Boolean(baseA && baseB && baseA === baseB);
+}
+
+/** Only an unambiguous group projection can absorb an independent legacy snapshot.
+ * Scene, prop, frame and explicit archive/selection bindings keep their own slots
+ * even when they use the exact same image as the actor's face or wardrobe. */
+export function findCharacterGroupTwin<T extends Record<string, unknown>>(row: Record<string, unknown>, groups: readonly T[]): T | undefined {
+    if (row.groupId || row.enabled === false || (row.usage && row.usage !== "reference") || row.mediaBinding) return;
+    const selection = recordOf(row.resultSelectionPolicy);
+    const media = referenceSlotKey(row);
+    if (!media) return;
+    const role = inferReferenceRole(row);
+    if (!["character_identity", "character_turnaround", "character_voice", "other"].includes(role)) return;
+    const candidates = groups.filter(candidate => {
+        if (!candidate.groupId || candidate.enabled === false || (candidate.usage && candidate.usage !== "reference")
+            || referenceSlotKey(candidate) !== media || (row.subjectId && row.subjectId !== candidate.subjectId)) return false;
+        // Do not replace a historical selection on the strength of a stale storageKey snapshot.
+        if (selection.mode === "selected_result" && selection.resultId !== candidate.storageKey
+            && selection.resultId !== `${candidate.sourceNodeId}:character-image:${candidate.storageKey}`) return false;
+        if (role === "other" && !row.pictureBindingId && !row.subjectId &&
+            !(row.sourceNodeId && row.sourceNodeId === candidate.sourceNodeId)) return false;
+        if (row.pictureBindingId && candidate.pictureBindingId && !sameFormalPictureBindingId(row.pictureBindingId, candidate.pictureBindingId)) return false;
+        return !row.retentionLevel || row.retentionLevel === candidate.retentionLevel;
+    });
+    return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 export function referenceCatalogOf(project: Record<string, unknown>): ProjectReferenceAsset[] {
@@ -196,6 +267,7 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
             role: inferReferenceRole(outfit),
             tags: ["character-group", String(outfit.role || "character_turnaround"), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [])],
             ...(Array.isArray(outfit.picturePurpose) && outfit.picturePurpose.length ? { picturePurpose: outfit.picturePurpose.map(String) } : {}),
+            ...(typeof outfit.pictureBindingId === "string" && outfit.pictureBindingId ? { pictureBindingId: outfit.pictureBindingId } : {}),
             enabled: true,
             usage: "reference",
             subjectId,
@@ -244,24 +316,18 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
         const mediaType = binding.mediaType || inferReferenceMediaType(binding);
         if (!binding.groupId) {
             if (derivedIds.has(binding.id)) return [];
-            // 制作稿投影来的独立绑定天然没有 groupId，而同一张图往往正挂在角色组的造型里
-            // （referenceBindings 与 h3CharacterGroups 是两条互不知情的写入通道）。
-            // 判重统一走 referenceSlotKey：只按媒体身份认，不看绑定 id。
-            const slot = referenceSlotKey(binding);
-            if (slot) {
-                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot);
-                if (twin) {
-                    used.add(twin.id);
-                    orderAliases.set(binding.id, twin.id);
-                    // 身份归角色组，展示字段（label/Picture 编号、pictureBindingId）沿用制作稿给出的那份。
-                    const authored = binding as ReferenceBinding & { order?: number };
-                    return [{
-                        ...twin,
-                        ...(authored.label ? { label: authored.label } : {}),
-                        ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
-                        ...(authored.order !== undefined ? { order: authored.order } : {}),
-                    } as ReferenceBinding];
-                }
+            const twin = findCharacterGroupTwin(binding, derived);
+            if (twin) {
+                orderAliases.set(binding.id, twin.id);
+                if (used.has(twin.id)) return [];
+                used.add(twin.id);
+                const authored = binding as ReferenceBinding & { order?: number };
+                return [{
+                    ...twin,
+                    ...(authored.label ? { label: authored.label } : {}),
+                    ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                    ...(authored.order !== undefined ? { order: authored.order } : {}),
+                } as ReferenceBinding];
             }
             return [binding];
         }
@@ -287,7 +353,7 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
     return resolveCharacterGroupSlots(bindings, segment).bindings;
 }
 
-export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
+export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; strictAuthoredReferences?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
     const catalog = new Map(referenceCatalogOf(project).map((asset) => [asset.id, asset]));
     const { bindings: rawBindings, migratedLegacyRefs } = referenceBindingsOf(segment);
     const { bindings: originalBindings, referenceOrder } = resolveCharacterGroupSlots(rawBindings, segment);
@@ -300,29 +366,27 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         && binding.role !== "storyboard"
         && (binding.mediaType || inferReferenceMediaType(binding)) === "image"
         && Boolean(binding.subjectId || binding.groupId), referenceOrder);
-    const issues: ReferenceIssue[] = [...validateH3CharacterGroups(project, { ...segment, referenceBindings: bindings })];
+    const issues: ReferenceIssue[] = validateH3CharacterGroups(project, segment);
     const counters: Record<ReferenceMediaType, number> = { image: 0, video: 0, audio: 0 };
     const references = bindings.filter((binding) => binding.enabled).flatMap((binding): CompiledReference[] => {
         const asset = catalog.get(binding.assetId);
+        if (binding.mediaBinding === "fixed_archive" && binding.mediaType === "image" && binding.storageKey) {
+            const ordinal = ++counters.image;
+            return [{ ...binding, sourceNodeId: undefined, mediaType: "image", ordinal, token: `<Picture ${ordinal}>`,
+                url: `/media/${encodeURIComponent(binding.storageKey)}` }];
+        }
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
         const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
-        // 选图单一数据源（2026 根治三副本不一致）：同一「选了哪张图」只认一个权威源，
-        // binding.storageKey 快照与 binding.url 一律不参与选图判定。优先级：
-        // 1) look 显式选造型：pictureBindingId 尾部 :look: 解码出的 storageKey（唯一权威）；
-        //    角色组造型绑定（groupId+outfitId）等价于显式选造型，权威为造型目录中该 outfit 的
-        //    storageKey（目录本体即权威，派生绑定快照 url/storageKey 不参与）。
-        // 2) 默认绑定（无 :look:、无造型组）：资产主图权威——即 catalog / 源节点媒体解析出的
-        //    effectiveStorageKey，使资产换主图时默认绑定跟随（overridden 警告保留其正当语义）。
-        // 3) 兜底：两权威源都取不到时才用 binding.storageKey 快照；仍无则沿用下方告警/报错，
-        //    不静默选别的图。输出 url 恒由权威 storageKey 派生 /media/<encodeURIComponent(key)>，
-        //    永不读 binding.url（h3-runner resolveRef 以 storageKey 优先，派生 url 仅作展示/兜底）。
-        const resolved = resolveBindingMedia(binding, segment, resolvedSourceMedia, asset);
+        // Check explicit looks before asset defaults. Only a derived character-group
+        // row is authoritative for a group; saved binding fields remain display snapshots.
+        const resolved = resolveBindingMedia(binding, resolvedSourceMedia, asset);
         const merged = {
             ...binding,
             ...(asset || {}),
             ...resolvedSourceMedia,
-            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` } : {}),
+            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` }
+                : resolved.url ? { storageKey: undefined, url: resolved.url } : {}),
             id: binding.id,
             assetId: binding.assetId,
             enabled: binding.enabled,
@@ -393,28 +457,58 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             if (!bySubjectId.has(id)) registerSubject(reference, [id]);
         });
     });
-    // Structured production prompts already name storyboard frames by their local Shot
-    // and entity pictures by Subject. Those declarations are the stable binding map; do
-    // not reinterpret their Picture numbers using a stale referenceBindings array order.
-    // For legacy/free-form prompts without a complete map, retain the historical
-    // binding-identity remap below.
-    const pictureOrderIsExplicit = promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId);
-    const orderedPrompt = !pictureOrderIsExplicit && bindings.some((binding, index) => binding.id !== originalBindings[index]?.id)
-        ? remapPictureTags(semanticPrompt, originalBindings.filter((binding) => binding.enabled), bindings.filter((binding) => binding.enabled),
-            (binding) => binding.id, (binding) => (binding.mediaType || inferReferenceMediaType(binding)) === "image")
-        : semanticPrompt;
-    // Subject is a semantic prompt token, not a media-slot reference. It may
-    // describe a character, prop, scene, object, or an entity defined elsewhere;
-    // never validate it against character bindings or enabled media count.
-    validatePromptReferences(semanticPrompt, references, undefined, issues);
-    const compiledPrompt = orderedPrompt
+    const characterNames = new Map<string, string>();
+    for (const item of Object.values(recordOf(segment.h3CharacterGroups))) {
+        const group = recordOf(item);
+        const id = String(group.subjectId || group.characterNodeId || "").trim();
+        const name = String(group.characterName || "").trim();
+        if (id && name) characterNames.set(id, name);
+    }
+    const subjectMap = createH3SubjectMap(references, characterNames);
+    const actualById = new Map(references.map(ref => [ref.id, ref]));
+    const priorPictureSlots = new Map<number, CompiledReference>();
+    let priorOrdinal = 0;
+    for (const ref of originalBindings) {
+        if (!ref.enabled || (ref.mediaType || inferReferenceMediaType(ref)) !== "image") continue;
+        const actual = actualById.get(ref.id);
+        priorOrdinal++;
+        if (actual) priorPictureSlots.set(priorOrdinal, actual);
+    }
+    const authored = resolveH3AuthoredReferences(semanticPrompt, references, priorPictureSlots, subjectMap,
+        options.strictAuthoredReferences === true, Boolean(recordOf(segment.productionClipProjection).targetId));
+    issues.push(...authored.issues);
+    // Old free-form prompts retain the historical binding move. Structured,
+    // witnessed identities instead take precedence over every numeric snapshot.
+    // Formal editors already number the canonical manifest (including storyboard-first placement).
+    // Only legacy unbound nodes can contain free text authored against raw binding-array positions.
+    const usesLegacyOrder = !recordOf(segment.productionClipProjection).targetId && !authored.recognized && !promptUsesSubmissionPictureOrder(semanticPrompt, segment, references, bySubjectId)
+        && bindings.some((binding, index) => binding.id !== originalBindings[index]?.id);
+    const legacyPromptPictureOrdinals = usesLegacyOrder ? Object.fromEntries([...priorPictureSlots].map(([n, ref]) => [ref.id, n])) : undefined;
+    issues.push(...savedReferencePromptIssues(segment, { references, subjectMap, legacyPromptPictureOrdinals }));
+    const orderedPrompt = usesLegacyOrder
+        ? mapH3PromptOutsideDialogue(semanticPrompt, part => remapPictureTags(part, originalBindings.filter((binding) => binding.enabled), bindings.filter((binding) => binding.enabled),
+            (binding) => binding.id, (binding) => (binding.mediaType || inferReferenceMediaType(binding)) === "image"))
+        : authored.prompt;
+    validatePromptReferences(noDialogue(orderedPrompt), references, undefined, issues);
+    const compiledPrompt = mapH3PromptOutsideDialogue(orderedPrompt, part => part
         .replace(/<(subject|picture|video|audio)\s+(\d+)>/giu, (_marker, kind: string, ordinal: string) => `<${kind[0].toUpperCase()}${kind.slice(1).toLowerCase()} ${ordinal}>`)
-        .replace(/(<Subject\s+\d+>)(?=[\p{L}\p{N}(])/gu, "$1 ");
-    const promptWithBoundSubjects = bindLiteralSubjectsToPictures(compiledPrompt, references, bySubjectId);
-    const promptWithBoundOutfits = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment, references, bySubjectId);
+        .replace(/(<Subject\s+\d+>)(?=[\p{L}\p{N}(])/gu, "$1 "));
+    // 正文即最终正文：Subject↔Picture 关系由撰写期写进 subject_definitions，
+    // 编译期只做引用编号映射与标签规范化，不向已有正文补写任何定义或说明。
+    const promptWithBoundSubjects = compiledPrompt;
+    const projection = recordOf(segment.productionClipProjection);
+    if (projection.outfitPromptConflict && projection.outfitPromptConflict === bytesToHex(sha256(new TextEncoder().encode(semanticPrompt)))) {
+        issues.push({ severity: "error", code: "shot_outfit_prompt_stale", message: "旧提示词引用的造型图槽已改变，无法唯一换算。请在这个 Clip 中修正旧 Picture 引用后再提交。" });
+    }
+    const planned = projection.shotOutfits;
+    const schedule = Array.isArray(planned) ? planned.map(recordOf) : [];
+    const wearerOrdinals = authored.issues.length ? new Map<string, number>()
+        : new Map([...outfitSubjectOrdinals(compiledPrompt, references), ...authored.authored]);
+    if (projection.targetId) authoredShotOutfitDirectives(compiledPrompt, references, wearerOrdinals, schedule, issues);
+    validateShotOutfitSchedule(schedule, references, wearerOrdinals, issues);
     const sceneProjection = !options.collapseSceneSlots
-        ? { references, prompt: promptWithBoundOutfits, aliases: {} }
-        : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits, options.sceneDigest);
+        ? { references, prompt: promptWithBoundSubjects, aliases: {} }
+        : collapseDuplicateScenePictures(segment, references, promptWithBoundSubjects, options.sceneDigest);
     if (sceneProjection.references !== references) {
         for (let i = issues.length - 1; i >= 0; i--) {
             const issue = issues[i];
@@ -425,12 +519,133 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     validateLimits(segment, semanticPrompt, sceneProjection.references, issues);
     // 逻辑编号 ↔ 稳定身份：只读校验，只追加 warning，不改正文、不阻断生成。
     // assertReferenceCompilation 只过滤 severity==="error"，issues 由 h3_get_clip_references 原样透传。
-    const labelMap = buildLabelMap(references);
-    issues.push(...validateReferenceIdentity(semanticPrompt, labelMap));
-    const submissionLabelMap = sceneProjection.references === references ? labelMap : buildLabelMap(sceneProjection.references);
-    return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: sceneProjection.references, issues, migratedLegacyRefs, labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
+    const finalReferences = sceneProjection.references.map(ref => ({ ...ref,
+        label: ref.label.replace(/<(?:Picture|Video|Audio)\s+\d+>/giu, ref.token)
+    }));
+    const finalById = new Map(finalReferences.map(ref => [ref.id, ref]));
+    const originalByPicture = new Map(references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref]));
+    const projectedSubjects = subjectMap.map(row => ({ ...row, pictures: [...new Set(row.pictures.flatMap(slot => {
+        const source = originalByPicture.get(slot);
+        const output = source && finalById.get(sceneProjection.aliases[source.id] || source.id);
+        return output ? [output.ordinal] : [];
+    }))] }));
+    const submissionLabelMap = buildLabelMap(finalReferences);
+    issues.push(...validateReferenceIdentity(sceneProjection.prompt, submissionLabelMap));
+    return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: finalReferences, issues, migratedLegacyRefs,
+        subjectMap: projectedSubjects, ...(legacyPromptPictureOrdinals ? { legacyPromptPictureOrdinals } : {}), ...(authored.recognized && !authored.issues.length ? { authoredReferencePrompt: authored.prompt } : {}),
+        labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
         ...(Object.keys(sceneProjection.aliases).length ? { sceneReferenceAliases: sceneProjection.aliases,
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
+}
+
+/** Explicit frame role or first/last-frame usage; ordinary references are not removable here. */
+export function isClipStoryboardFrame(ref: Record<string, unknown>) {
+    return (ref.mediaType || "image") === "image"
+        && (ref.role === "storyboard" || ref.role === "keyframe"
+            || ref.usage === "first_frame" || ref.usage === "last_frame");
+}
+
+/** An older Clip may store its first/last frame under an ordinary role. Route
+ * only removal of such rows through the detach command; role/usage edits stay ordinary. */
+export function removesLegacyClipAnchor(before: Record<string, unknown>, after: Record<string, unknown>) {
+    const refs = (segment: Record<string, unknown>) =>
+        (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(recordOf);
+    const remaining = new Set(refs(after).map(ref => ref.id));
+    return refs(before).some(ref => ref.id && !remaining.has(ref.id)
+        && ref.role !== "storyboard" && ref.role !== "keyframe" && isClipStoryboardFrame(ref));
+}
+
+/** Only authored Shot slot values: archive URLs, UI labels and unrelated references are not edit identities. */
+export function clipStoryboardEditState(segment: Record<string, unknown>, includeLegacyAnchors = false) {
+    const rows = Array.isArray(segment.storyboardShots) ? segment.storyboardShots.map(recordOf) : [];
+    const refs = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(recordOf)
+        .filter(ref => isClipStoryboardFrame(ref) && (includeLegacyAnchors || ref.role === "storyboard" || ref.role === "keyframe"));
+    const byId = new Map(refs.map(ref => [String(ref.id || ""), ref]));
+    const boundIds = new Set(rows.map(slot => String(slot.referenceBindingId || "")));
+    const media = (ref: Record<string, unknown> = {}) => [
+        String(ref.id || ""), String(ref.storageKey || ref.url || ""), String(ref.sourceNodeId || ""),
+        String(ref.assetId || ""), ref.enabled !== false, String(ref.role || ""), includeLegacyAnchors ? String(ref.usage || "") : "",
+    ];
+    return {
+        layout: canonicalProduction(rows.map(slot => [String(slot.id || ""), Number(slot.duration)])),
+        slots: new Map(rows.map(slot => {
+            const id = String(slot.referenceBindingId || "");
+            return [String(slot.id || ""), canonicalProduction([id, media(byId.get(id))])] as const;
+        })),
+        unbound: canonicalProduction(refs.filter(ref => !boundIds.has(String(ref.id || ""))).map(media)
+            .sort((a, b) => String(a[0]).localeCompare(String(b[0])))),
+    };
+}
+
+/** Capture the source selectors paired with the *displayed* H3 references, never a later GET. */
+export function observedSegmentLook(projectionValue: unknown, subjectId: string): import("../drama/production-contract.js").SegmentLookBaseline | undefined {
+    const projection = recordOf(projectionValue);
+    const shots = recordOf(recordOf(projection.lookBaselines)[subjectId]);
+    if (Object.keys(shots).length && Object.values(shots).every(value => typeof value === "string")) {
+        return { shots: { ...shots } as Record<string, string> };
+    }
+    if (typeof projection.sourceHash === "string" && projection.sourceHash) return { sourceHash: projection.sourceHash };
+}
+
+/** Production policy scopes archived media by its authored use, not only its bytes or regenerated binding ID. */
+export function referencePolicyMediaKey(binding: Record<string, unknown>) {
+    const key = String(binding.storageKey || "").trim();
+    if (!key) return "";
+    const usage = ["first_frame", "last_frame"].includes(String(binding.usage)) ? binding.usage : "reference";
+    return JSON.stringify([key, inferReferenceRole(binding), usage, binding.mediaBinding || "", binding.subjectId || "", binding.pictureBindingId || "",
+        binding.retentionLevel || "", Array.isArray(binding.picturePurpose) ? [...new Set(binding.picturePurpose)].sort() : []]);
+}
+
+// Select only authored fields. The display can regenerate url, ordinal, order,
+// defaults and transport metadata even when the user touched a different slot.
+export const referenceEditContentKey = (r: Record<string, unknown>) => canonicalProduction([
+    r.id, r.assetId, r.storageKey || r.url || "", r.role || "other", r.usage || "reference", inferReferenceMediaType(r),
+    r.sourceNodeId, r.resultSelectionPolicy, r.mediaBinding, r.subjectId, r.pictureBindingId, r.picturePurpose,
+    r.retentionLevel, r.label, r.description, r.tags || [], r.storyboardSubjectIds, r.groupId, r.outfitId,
+]);
+
+/** Baseline of the ordinary slots an H3 full-list edit can overwrite. */
+export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
+    const ordinary = referenceBindingsOf(segment).bindings.filter(ref => !["storyboard", "keyframe"].includes(ref.role));
+    const groups = Object.values(recordOf(segment.h3CharacterGroups)).flatMap(group => characterGroupBindings(recordOf(group)));
+    const known = new Set([...ordinary, ...groups].map(ref => ref.id));
+    const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).filter(id => known.has(id));
+    const normalized = applyReferenceOrder(ordinary, order, ref => ref.id).map(ref => {
+        // A stored character-group row is a cache of a live group. Protect its slot
+        // identity/position, not obsolete media/labels that this edit never writes.
+        if (ref.groupId) return [ref.id, ref.groupId, ref.outfitId || "", ref.mediaType || inferReferenceMediaType(ref)];
+        // UI numbering and the transport URL of an archived image are derived.
+        const { order: _order, ordinal: _ordinal, url, ...binding } = ref as ReferenceBinding & { order?: unknown; ordinal?: unknown };
+        return { ...binding, ...(!binding.storageKey && url ? { url } : {}) };
+    });
+    return canonicalProduction([[...new Set([...order, ...known])], normalized]);
+}
+
+/** A standalone reference policy write can replace the displayed ordinary slots and the
+ * authored overrides. Capture both: a canvas revision can advance for unrelated work,
+ * while a source exclusion can change without visibly changing today's thumbnail list. */
+export function clipReferencePolicyBaseline(clip: Record<string, unknown>, sourceSegment: Record<string, unknown>) {
+    return bytesToHex(sha256(new TextEncoder().encode(canonicalProduction([
+        sourceSegment.id, sourceSegment.shot_ids, sourceSegment.referenceOverrides ?? {},
+        clipReferenceEditFingerprint(clip),
+    ]))));
+}
+
+/** Scope a server-only digest/sheet plan to the authored Clip inputs which can alter it.
+ * Unrelated canvas edits (a node move, resolution, another Clip) do not invalidate the plan. */
+export function referenceGroupingInputHash(segment: Record<string, unknown>, refs: readonly CompiledReference[]) {
+    if (String(segment.taskMode || segment.mode || "ref2va").toLowerCase() !== "ref2va") return;
+    const sheet = segment.storyboardCompositeEnabled === true;
+    if (!sheet && refs.filter(isOrdinaryScenePicture).length < 2) return;
+    const images = refs.filter(ref => ref.mediaType === "image").map(ref => [
+        ref.id, ref.assetId, ref.storageKey || ref.url, ref.role, ref.usage, ref.groupId, ref.outfitId,
+        ref.subjectId, ref.retentionLevel, [...new Set(ref.picturePurpose)].sort(),
+    ]);
+    // Sheet selection reads [Shot]/Picture markers in raw binding order, before H3's reordering.
+    const sheetInputs = sheet && [String(segment.prompt || ""), referenceBindingsOf(segment).bindings
+        .filter(ref => ref.enabled && (ref.mediaType || inferReferenceMediaType(ref)) === "image" && (ref.storageKey || ref.url))
+        .map(ref => [ref.id, ref.role])];
+    return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([images, sheetInputs]))));
 }
 
 /** Only ordinary archived scene images are interchangeable. Never merge first/last frames, look slots or by title. */
@@ -464,8 +679,8 @@ function collapseDuplicateScenePictures(segment: Record<string, unknown>, refere
         kept.push(next);
     }
     if (!Object.keys(aliases).length) return { references, prompt, aliases };
-    return { references: kept, aliases, prompt: prompt.replace(/<Picture\s+(\d+)>/giu,
-        (tag, ordinal: string) => mapping.has(Number(ordinal)) ? `<Picture ${mapping.get(Number(ordinal))}>` : tag) };
+    return { references: kept, aliases, prompt: mapH3PromptOutsideDialogue(prompt, part => part.replace(/<Picture\s+(\d+)>/giu,
+        (tag, ordinal: string) => mapping.has(Number(ordinal)) ? `<Picture ${mapping.get(Number(ordinal))}>` : tag)) };
 }
 
 function isOrdinaryScenePicture(ref: CompiledReference) {
@@ -542,6 +757,8 @@ function promptUsesSubmissionPictureOrder(
  * 单一选图解析器：返回权威 storageKey 与权威源类型。
  * - `look`：pictureBindingId 尾部 :look: 解码 storageKey（唯一权威，忽略快照/url）。
  *   角色组造型绑定（groupId+outfitId）同理：权威为造型目录该 outfit 的 storageKey。
+ *   `:outfit:<造型名>` 绑定同理：后缀已锁定具体造型，快照 storageKey 即该造型图，
+ *   必须以快照为准——否则主图一变，界面看到的选图与实际提交的图就错位。
  * - `asset-primary`：默认绑定无 look/造型组权威时，跟随资产主图（catalog 或源节点媒体）。
  *   注意现行资产解析（catalog.assetId → asset.storageKey、sourceMediaOf 源节点）即主图权威的
  *   既有实现；此处仅消费已解析的 asset/sourceMedia，不另行按 characterPrimaryIndex 重算，
@@ -550,29 +767,37 @@ function promptUsesSubmissionPictureOrder(
  */
 function resolveBindingMedia(
     binding: ReferenceBinding,
-    segment: Record<string, unknown>,
     resolvedSourceMedia: Record<string, unknown>,
     asset: ProjectReferenceAsset | undefined,
-): { storageKey: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
-    // 1) 显式选造型：:look: 后缀是唯一权威（2026 根治：不再要求与快照/url 一致）。
+): { storageKey: string; url?: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
+    // This row is derived from the Clip group, never from its older binding snapshot.
+    // The checker separately verifies its exact key against the source character catalog.
+    if (binding.groupId && binding.outfitId) {
+        const storageKey = String(binding.storageKey || "").trim();
+        const url = String(binding.url || "").trim();
+        return { storageKey, ...(url ? { url } : {}), authority: "look" };
+    }
+    // 独立的正式造型绑定只认 :look: 后缀，不用主图或展示快照改写其选图。
     const pictureBindingId = String(binding.pictureBindingId || "").trim();
     if (pictureBindingId.startsWith("picture:")) {
-        const lookMarker = ":look:";
-        const lookIndex = pictureBindingId.lastIndexOf(lookMarker);
+        const lookIndex = pictureBindingId.lastIndexOf(":look:");
         if (lookIndex >= 0) {
             let lookStorageKey = "";
-            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + lookMarker.length)).trim(); } catch { lookStorageKey = ""; }
+            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + ":look:".length)).trim(); } catch { lookStorageKey = ""; }
             if (lookStorageKey) return { storageKey: lookStorageKey, authority: "look" };
         }
-    }
-    // 1b) 角色组造型绑定：目录本体为权威（派生绑定快照不参与）。
-    if (binding.groupId && binding.outfitId) {
-        const group = recordOf(recordOf(segment.h3CharacterGroups)[binding.groupId]);
-        const outfit = (Array.isArray(group.outfits) ? group.outfits : []).find((row) => String(recordOf(row).id || "") === String(binding.outfitId));
-        if (outfit) {
-            const outfitKey = String(recordOf(outfit).storageKey || "").trim();
-            if (outfitKey) return { storageKey: outfitKey, authority: "look" };
+        // :outfit:<造型名> 已锁定具体造型：快照 storageKey 就是该造型图，主图变化不该改写选图。
+        const outfitIndex = pictureBindingId.lastIndexOf(":outfit:");
+        if (outfitIndex >= 0 && pictureBindingId.length > outfitIndex + ":outfit:".length) {
+            const snapshot = String(binding.storageKey || "").trim();
+            if (snapshot) return { storageKey: snapshot, authority: "look" };
         }
+    }
+    // A pinned formal picture already resolved by the production binding
+    // must not be replaced by the node/catalog cover.
+    if (binding.pictureBindingId && binding.resultSelectionPolicy?.mode === "selected_result") {
+        const pinned = String(resolvedSourceMedia.storageKey || binding.storageKey || "").trim();
+        if (pinned) return { storageKey: pinned, authority: "look" };
     }
     // 2) 默认绑定：资产主图权威（源节点媒体优先于 catalog，与既有合并次序一致）。
     const assetKey = String(recordOf(resolvedSourceMedia).storageKey || asset?.storageKey || "").trim();
@@ -602,63 +827,25 @@ function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBindi
     return { ...(storageKey ? { storageKey } : {}), ...(url ? { url } : {}), ...(media.mimeType ? { mimeType: String(media.mimeType) } : {}) };
 }
 
-function bindOutfitReferenceDetails(
-    prompt: string,
-    project: Record<string, unknown>,
-    segment: Record<string, unknown>,
-    references: CompiledReference[],
-    bySubjectId: Map<string, { reference: CompiledReference; ordinal: number }>,
-) {
-    const groups = Object.values(recordOf(segment.h3CharacterGroups));
-    const nodes = Array.isArray(project.nodes) ? project.nodes.map(recordOf) : [];
-    const additions = new Map<number, Array<{ token: string; instruction: string }>>();
-    for (const reference of references) {
-        if (reference.mediaType !== "image" || !reference.outfitId) continue;
-        const group = groups.map(recordOf).find((item) =>
-            String(item.id || "") === String(reference.groupId || "")
-            || String(item.subjectId || "") === String(reference.subjectId || "")
-            || String(item.characterNodeId || "") === String(reference.sourceNodeId || ""));
-        if (!group) continue;
-        const subject = [reference.subjectId, reference.groupId, reference.id]
-            .map((id) => id ? bySubjectId.get(id) : undefined)
-            .find(Boolean);
-        if (!subject) continue;
-        const outfits = Array.isArray(group.outfits) ? group.outfits.map(recordOf) : [];
-        const outfit = outfits.find((item) => String(item.id || "") === reference.outfitId);
-        if (!outfit || outfit.enabled === false) continue;
-        const characterNodeId = String(group.characterNodeId || reference.sourceNodeId || "");
-        const characterNode = nodes.find((item) => String(item.id || "") === characterNodeId);
-        const metadata = recordOf(characterNode?.metadata);
-        const images = Array.isArray(metadata.characterImages) ? metadata.characterImages.map(recordOf) : [];
-        const outfitImage = images.find((item) => String(item.storageKey || "") === String(reference.storageKey || ""))
-            || images.find((item) => String(item.outfit || item.name || "") === String(outfit.name || ""));
-        const description = String(outfitImage?.outfitDescription || outfit.outfitDescription || outfit.description || "").trim();
-        const purposes = [...(Array.isArray(reference.picturePurpose) ? reference.picturePurpose : []), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose : [])].map(String);
-        // A character image can be present in the outfit group while serving only as
-        // the identity reference. Add wardrobe instructions only when that role is
-        // explicit or the user supplied an outfit description for this image.
-        if (purposes.length && !purposes.includes("wardrobe")) continue;
-        if (!purposes.includes("wardrobe") && !description) continue;
-        const instruction = description
-            ? `Authored outfit description: ${description}. Match these details and the exact visible design; do not substitute or redesign it.`
-            : "This is the exact outfit reference for this Subject. Reproduce its visible clothing design without substitution, simplification, or invented details.";
-        const items = additions.get(subject.ordinal) || [];
-        items.push({ token: reference.token, instruction });
-        additions.set(subject.ordinal, items);
+/** Shot choices constrain submitted media only. A look may represent anatomy, not clothing. */
+function validateShotOutfitSchedule(schedule: Record<string, unknown>[], references: CompiledReference[],
+    wearerOrdinals: ReadonlyMap<string, number>, issues: ReferenceIssue[]) {
+    for (const choice of schedule) {
+        const matches = references.filter(ref => isOutfitCharacterReference(ref) && ref.subjectId === choice.subjectId
+            && ref.storageKey && ref.storageKey === choice.storageKey && ref.pictureBindingId && ref.pictureBindingId === choice.pictureBindingId);
+        if (matches.length !== 1) {
+            issues.push({ severity: "error", code: "shot_outfit_reference_mismatch",
+                message: `镜头 ${choice.shot} 的造型 ${choice.pictureBindingId} 未对应唯一启用的角色参考图；请检查本段参考策略。` });
+            continue;
+        }
+        const ref = matches[0];
+        const ordinal = wearerOrdinals.get(String(choice.subjectId));
+        if (!ordinal) {
+            issues.push({ severity: "warning", code: "shot_outfit_subject_ambiguous", bindingId: ref.id,
+                message: `镜头 ${choice.shot} 的造型图 ${ref.token} 无法唯一对应正文中的角色 Subject。` });
+            continue;
+        }
     }
-    if (!additions.size) return prompt;
-    const sectionPattern = /(^subject_definitions\s*[:：]\s*\r?\n)([\s\S]*?)(?=^\s*(?:summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music|storyboard_timeline)\s*[:：]|$(?![\s\S]))/im;
-    const section = sectionPattern.exec(prompt);
-    if (!section) return prompt;
-    const linkedSection = section[2].replace(/<Subject\s+(\d+)>[^\r\n]*/g, (line, ordinalText: string) => {
-        const items = additions.get(Number(ordinalText));
-        if (!items?.length) return line;
-        const missing = items.filter(({ token }) => !line.includes(token));
-        if (missing.length) return line;
-        const detail = items.map(({ instruction }) => instruction).join(" ");
-        return `${line.trimEnd().replace(/[.。]+$/u, "")}; ${detail}`;
-    });
-    return `${prompt.slice(0, section.index)}${section[1]}${linkedSection}${prompt.slice(section.index + section[0].length)}`;
 }
 
 /** Resolve one image for a formal binding. Existing clips retain their legacy primary-image rule. */
@@ -711,61 +898,6 @@ export function selectSmartImageResult(metadataValue: unknown, policy?: NodeImag
     const legacy = images.find(item => item.id === metadata.primaryImageId && (item.content || item.storageKey))
         || images.find(item => item.content || item.storageKey);
     return legacy ? { image: legacy } : { image: metadata };
-}
-
-function bindLiteralSubjectsToPictures(
-    prompt: string,
-    references: CompiledReference[],
-    bySubjectId: Map<string, { reference: CompiledReference; ordinal: number }>,
-) {
-    const sources = new Map<number, { ordinal: number; pictures: string[] }>();
-    for (const reference of references) {
-        if (reference.mediaType !== "image" || reference.role === "storyboard" || (!reference.subjectId && !reference.groupId)) continue;
-        const subject = [reference.subjectId, reference.groupId, reference.id]
-            .map((id) => id ? bySubjectId.get(id) : undefined)
-            .find(Boolean);
-        if (!subject) continue;
-        const source = sources.get(subject.ordinal) || { ordinal: subject.ordinal, pictures: [] };
-        if (!source.pictures.includes(reference.token)) source.pictures.push(reference.token);
-        sources.set(subject.ordinal, source);
-    }
-    if (!sources.size) return prompt;
-
-    const sectionPattern = /(^subject_definitions\s*[:：]\s*\r?\n)([\s\S]*?)(?=^\s*(?:summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music|storyboard_timeline)\s*[:：]|$(?![\s\S]))/im;
-    const section = sectionPattern.exec(prompt);
-    if (!section) return prompt;
-    const labels = [...new Set([...section[2].matchAll(/<Subject\s+(\d+)>/g)].map((match) => Number(match[1])))];
-    const orderedSources = [...sources.values()].sort((a, b) => a.ordinal - b.ordinal);
-    const subjectMap = new Map<number, { ordinal: number; pictures: string[] }>();
-    if (labels.length === orderedSources.length) {
-        labels.forEach((label, index) => subjectMap.set(label, orderedSources[index]));
-    } else {
-        for (const source of orderedSources) {
-            for (const picture of source.pictures) {
-                const pictureNumber = Number(picture.match(/\d+/)?.[0]);
-                if (labels.includes(pictureNumber) && !subjectMap.has(pictureNumber)) subjectMap.set(pictureNumber, source);
-            }
-        }
-    }
-    if (!subjectMap.size) return prompt;
-
-    const linkedSection = section[2].replace(/<Subject\s+(\d+)>[^\r\n]*/g, (line, labelText: string) => {
-        // An authored Picture citation owns this definition, including non-character
-        // Subjects such as environments. Only fill a definition with no image anchor;
-        // a partial character registry must not add a conflicting positional guess.
-        if (/<Picture\s+\d+>/u.test(line)) return line;
-        const source = subjectMap.get(Number(labelText));
-        if (!source) return line;
-        const existingPictures = new Set([...line.matchAll(/<Picture\s+(\d+)>/g)].map((match) => `<Picture ${match[1]}>`));
-        const missingPictures = source.pictures.filter((picture) => !existingPictures.has(picture));
-        if (!missingPictures.length) return line;
-        const pictureList = missingPictures.length === 1
-            ? missingPictures[0]
-            : `${missingPictures.slice(0, -1).join(", ")} and ${missingPictures.at(-1)}`;
-        return `${line.trimEnd().replace(/[.。]+$/u, "")} (${pictureList}).`;
-    });
-    // Subject labels are semantic identities, independent of Picture slot numbers.
-    return `${prompt.slice(0, section.index)}${section[1]}${linkedSection}${prompt.slice(section.index + section[0].length)}`;
 }
 
 export class ReferenceCompilationError extends Error {

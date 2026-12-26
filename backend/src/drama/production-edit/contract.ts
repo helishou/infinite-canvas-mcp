@@ -17,10 +17,17 @@ export interface EditContext {
     readonly db: BackendDatabase;
     readonly canvasCommits: CanvasCommit[];
     readonly sourceVersion: number;
+    readonly productionRevision: number;
+    hasClipHistory(targetId: string): boolean;
     readonly allowMissingSourceEntityCreate: boolean;
     readonly overwriteCompiledPromptTargets?: ReadonlySet<string>;
     readonly sceneRuntime: boolean;
+    /** An explicitly supplied final prompt will replace only this Clip's old prose in the same transaction. */
+    readonly supersededClipPromptTarget?: string;
+    readonly storyboardPromptBase?: Record<string, unknown>;
     canvasId(): string | null | undefined;
+    repairClipPromptTarget(draft: EpisodeProductionData, shotId: string): void;
+    noteClipPromptWrite(targetId: string, prompt: string, sourceHash: string): void;
     canvasNode(nodeId: string): Record<string, unknown>;
     assertTargetsIdle(kind: "CLIP" | "SCENE", targets: string[]): void;
     assertPlanningTopic(action: string): void;

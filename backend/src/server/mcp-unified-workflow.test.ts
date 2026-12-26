@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import express from "express";
-import express from "express";
 import { BackendDatabase } from "../db.js";
 import { startServer } from "../server.js";
 import { EpisodeProductionService } from "../drama/production.js";
@@ -14,8 +13,8 @@ import { registerBackendMcpHttpRoutes } from "../mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-test("HTTP production compilation rejects requests without a stable operationId", async t => {
-    const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "compile-operation-id-"));
+test("HTTP retires manual compilation and rejects compile preflight", async t => {
+    const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "retired-production-routes-"));
     const db = new BackendDatabase(path.join(temporary, "fixture.sqlite"));
     const app = express(); app.use(express.json());
     registerDramaProductionRoutes(app, new EpisodeProductionService(db, undefined, temporary));
@@ -24,10 +23,13 @@ test("HTTP production compilation rejects requests without a stable operationId"
         server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
         db.close(); await fs.rm(temporary, { recursive: true, force: true });
     });
-    const response = await fetch(`http://127.0.0.1:${(server.address() as any).port}/drama/episodes/missing/production/compile`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 0 }),
+    const base = `http://127.0.0.1:${(server.address() as any).port}/drama/episodes/missing/production`;
+    const post = (endpoint: string, body: unknown) => fetch(`${base}/${endpoint}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     });
-    assert.equal(response.status, 400);
+    assert.equal((await post("compile", { expectedRevision: 0, operationId: "retired" })).status, 404);
+    assert.equal((await post("apply-compilation", { preparedId: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa" })).status, 404);
+    assert.equal((await post("preflight", { action: "compile", request: { expectedRevision: 0 } })).status, 400);
 });
 
 test("unified MCP keeps same-ID owners isolated across sessions and completes edit/check/publish/read/recover without generation", async t => {

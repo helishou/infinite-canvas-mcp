@@ -22,6 +22,8 @@ import {
     SegmentShotsForVideo,
     segmentLimits,
     customDialogueRule,
+    dialogueRuleFor,
+    type DialogueRule,
     ShotTarget,
     LineTarget,
     type CustomDialogueParams,
@@ -37,6 +39,10 @@ export type ChapterBeat = {
     camera?: string;
     /** 时长（秒，允许小数）；按 fps 量化成帧。 */
     seconds: number;
+    /** 模型抄录的原表镜号，只用于对齐，绝不单独锁定时长。 */
+    sourceShotNumber?: number;
+    /** 仅由服务端完整核对原表后设置，不从模型回包读取。 */
+    timedSource?: { seconds: number; dialogues: Array<{ speaker: string; text: string }> };
     /** 本镜台词全文；与 speaker 同时给出时才写入。 */
     dialogue?: string;
     /** 台词说话人称呼（契约里 speakerName 路径，不需要先登记 Subject）。 */
@@ -151,6 +157,7 @@ export type PlannedShot = {
     duration_frames: number;
     duration_seconds: number;
     dialogue?: { speaker: string; text: string };
+    dialogues?: Array<{ speaker: string; text: string }>;
     /** 本镜出场角色 ID（白名单过滤后），写进 op.shots[].characters。 */
     characters?: string[];
     /** 本镜道具资产 ID（asset_cards.id, kind=prop，白名单过滤后），写进 shotInputs.assetIds。 */
@@ -300,8 +307,10 @@ export function planStoryboardWriteOps(input: {
     opType?: "replace_director_scene_storyboard" | "rebuild_director_scene_storyboard";
     /** 没有现成 Clip ID 时的目标段数；与 clipIds 二选一，优先 clipIds.length。 */
     clipCount?: number;
+    /** MCP duration search: find the closest greedy Clip count without rebuilding Shots for each trial. */
+    fitClipCount?: number;
 }) {
-    const plan = planChapterStoryboard({
+    const planningInput: ChapterStoryboardInput = {
         chapterId: input.chapterId,
         scenes: [input.scene],
         fps: input.fps,
@@ -310,14 +319,38 @@ export function planStoryboardWriteOps(input: {
         pacing: input.pacing,
         dialogueMode: input.dialogueMode,
         executionMode: input.executionMode,
-    });
+    };
+    let plan = planChapterStoryboard(planningInput);
+    const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
+    const preferredCount = input.fitClipCount;
+    if (preferredCount && plan.segments.length !== preferredCount) {
+        const initialFrames = storyboardClipFrames(input.clipSeconds, fps);
+        const testedFrames = new Set([initialFrames]);
+        let bestDiff = Math.abs(plan.segments.length - preferredCount);
+        // Preserve the old first match / closest match policy and 0.05s search grid.
+        // The grouping predicate only reacts to integer-frame thresholds.
+        for (let hundredths = 400; hundredths < 1500; hundredths += 5) {
+            const candidateSeconds = hundredths / 100;
+            const candidateFrames = storyboardClipFrames(candidateSeconds, fps);
+            if (testedFrames.has(candidateFrames)) continue;
+            testedFrames.add(candidateFrames);
+            const count = groupSceneShots(plan.shots, candidateFrames, fps).length;
+            const diff = Math.abs(count - preferredCount);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                planningInput.clipSeconds = candidateSeconds;
+                if (!diff) break;
+            }
+        }
+        if (storyboardClipFrames(planningInput.clipSeconds, fps) !== initialFrames)
+            plan = planChapterStoryboard(planningInput);
+    }
     const environmentId = String(input.scene.environmentId || "").trim();
     // 分段对齐：pacing 会把 5s hint 拉长到 7s 左右，贪心装箱就会切出比目标更多的段。
     // 有目标段数时先按「每段均分镜数」收窄单镜时长，再重新装箱，让段数正好等于目标。
     const target = input.clipIds?.length ?? input.clipCount;
     if (target && plan.shots.length >= target) {
-        const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
-        const maxFrames = Math.round((input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
+        const maxFrames = Math.round((planningInput.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
         const per = Math.ceil(plan.shots.length / target);
         const each = Math.floor(maxFrames / per);
         if (each >= Math.round(0.5 * fps)) {
@@ -366,7 +399,7 @@ export function planStoryboardWriteOps(input: {
         }
         segments.forEach((segment, index) => { segment.id = input.clipIds![index]; });
     }
-    const totalSeconds = Number((plan.shots.reduce((sum, shot) => sum + shot.duration_frames, 0) / Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS))).toFixed(3));
+    const totalSeconds = Number((plan.shots.reduce((sum, shot) => sum + shot.duration_frames, 0) / fps).toFixed(3));
     return {
         ops,
         preview: {
@@ -386,7 +419,7 @@ export function planStoryboardWriteOps(input: {
  */
 export function planChapterStoryboard(input: ChapterStoryboardInput): StoryboardPlan {
     const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
-    const clipFrames = Math.max(1, Math.round(Math.max(0.5, input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps));
+    const clipFrames = storyboardClipFrames(input.clipSeconds, fps);
     const minFrames = Math.max(1, Math.round(Math.max(0.1, input.minShotSeconds ?? DEFAULT_MIN_SHOT_SECONDS) * fps));
     const timelineId = (input.timelineId || "main").trim() || "main";
     // 编译器只认 T2VA/I2VA/FL2VA/L2VA/Ref2VA；新版工作台段默认走 Ref2VA
@@ -413,7 +446,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         const environmentId = String(scene.environmentId || "").trim();
         if (!environmentId) throw new Error(`CHAPTER_STORYBOARD_ENVIRONMENT: 场次 ${scene.sceneKey || "(未命名)"} 缺少 environmentId`);
         // 影策分镜没有「画面描述」字段：画面正文写在 action；visual 兼容存量数据，两者有一即可。
-        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim());
+        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim())
+            .flatMap(beat => splitSpokenBeat(beat, customRule ?? dialogueRuleFor(resolvedDialogueMode), diagnostics));
         if (!beats.length) throw new Error(`CHAPTER_STORYBOARD_BEATS: 场次 ${scene.sceneKey || environmentId} 没有可用镜头`);
         // 场景切换断开用得到：优先场景名，其次场次键 / 环境 ID。
         const sceneLabel = String(scene.sceneName || scene.sceneKey || environmentId).trim() || environmentId;
@@ -434,7 +468,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 resolvedDialogueMode,
                 customRule,
             );
-            const rawFrames = Math.round(shotMs / 1000 * fps);
+            // 原表的时码是已排定的镜头长度，不能再按对白字符数拉伸。
+            const rawFrames = Math.round((beat.timedSource?.seconds ?? shotMs / 1000) * fps);
             // H3 单段硬上限 15 秒：影策通用 fitDialogue 上限是 60 秒，台词一长就会拟合出
             // 16~23 秒的镜头，分段层的 maxClipFrames 只切多镜、切不开单镜自身超长，
             // 到编译器才被 4–15 秒校验拒收。这里在转帧处钳到 15 秒并留诊断，让问题前移到拆镜阶段。
@@ -485,7 +520,12 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             };
             const speaker = String(beat.speaker || "").trim();
             const text = String(beat.dialogue || "").trim();
-            if (speaker && text) shot.dialogue = { speaker, text };
+            if (beat.timedSource) {
+                if (beat.timedSource.dialogues.length) {
+                    shot.dialogues = beat.timedSource.dialogues;
+                    shot.dialogue = shot.dialogues[0]; // 兼容只读单句的调用方
+                }
+            } else if (speaker && text) shot.dialogue = { speaker, text };
             else if (text && !speaker) diagnostics.push(`镜头「${beat.title}」有台词但没说话人，未写入对白`);
             // 分镜可拍性诊断：字段缺失不阻断（老数据仍能编译），但必须在 diagnostics 里看得见，
             // 否则又会回到「面板齐全、实际没内容」的假象。
@@ -519,7 +559,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         const targetSeconds = Number(input.episodeSeconds);
         const shotTarget = ShotTarget(targetSeconds, resolvedPacing);
         const lineTarget = LineTarget(targetSeconds, resolvedDialogueMode);
-        const actualLines = shots.filter(shot => shot.dialogue).length;
+        const actualLines = shots.reduce((count, shot) => count + (shot.dialogues?.length ?? Number(!!shot.dialogue)), 0);
         episodeTargets = {
             episodeSeconds: targetSeconds,
             shotTarget,
@@ -552,56 +592,86 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
  * Clip 时长由 Shots 派生，且硬性落在 4–15 秒（编译器校验，越界直接拒）。
  * 切段策略：目标 5 秒一段；没到 4 秒下限就不切（继续装下一镜）；尾段不足 4 秒并入前一段。
  */
-function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number): PlannedSegment[] {
-    const minClipFrames = Math.round(4 * fps);
-    const maxClipFrames = Math.round(15 * fps);
-    const segments: PlannedSegment[] = [];
-    let current: PlannedShot[] = [];
-    let currentFrames = 0;
-    const flush = () => {
-        if (!current.length) return;
-        const shotIds = current.map(shot => shot.id);
-        segments.push({ id: stableId("clip", chapterId, scene.sceneKey || scene.environmentId, shotIds.join(",")), shot_ids: shotIds, mode });
-        current = [];
-        currentFrames = 0;
-    };
-    for (const shot of shots) {
-        // 「装下这一镜会超目标」时才考虑切；但当前段还没到 4 秒下限就继续装
-        //（除非装下会突破 15 秒硬上限，那时只能硬切并靠诊断提示）。
-        const wouldOverflowTarget = currentFrames + shot.duration_frames > clipFrames;
-        const wouldOverflowHard = currentFrames + shot.duration_frames > maxClipFrames;
-        if (current.length && wouldOverflowHard) flush();
-        else if (current.length && wouldOverflowTarget && currentFrames >= minClipFrames) flush();
-        current.push(shot);
-        currentFrames += shot.duration_frames;
+/** 只拆未锁定时码的自动分镜。气口也占镜头时间，不能把整段对白硬塞进 15 秒。 */
+function splitSpokenBeat(beat: ChapterBeat, rule: DialogueRule, diagnostics: string[]): ChapterBeat[] {
+    const line = beat.dialogue?.trim();
+    if (beat.timedSource || !line || !beat.speaker?.trim()) return [beat];
+    const capacity = Math.floor((15 - rule.pauseMs / 1000) * rule.charsPerSecond);
+    const chars = Array.from(line);
+    if (chars.length <= capacity || capacity < 1) return [beat];
+    const boundaries = new Set<number>();
+    let end = 0;
+    for (const part of new Intl.Segmenter("zh", { granularity: "word" }).segment(line)) {
+        end += Array.from(part.segment).length;
+        boundaries.add(end);
     }
-    flush();
-    // 尾段不足 4 秒：并回前一段（合并后仍在 15 秒内）或者整体重排 —— 简单起见直接并回。
-    if (segments.length >= 2) {
-        const last = segments[segments.length - 1];
-        if (last.shot_ids.length) {
-            const lastFrames = shots.filter(shot => last.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-            if (lastFrames < minClipFrames) {
-                const previous = segments[segments.length - 2];
-                const previousFrames = shots.filter(shot => previous.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-                if (previousFrames + lastFrames <= maxClipFrames) {
-                    previous.shot_ids = [...previous.shot_ids, ...last.shot_ids];
-                    segments.pop();
-                    diagnostics.push(`末段只有 ${(lastFrames / fps).toFixed(1)} 秒，低于 4 秒下限，已并入前一段`);
-                }
+    const pieces: ChapterBeat[] = [];
+    const min = Math.max(1, Math.ceil((4 - rule.pauseMs / 1000) * rule.charsPerSecond));
+    for (let start = 0; start < chars.length;) {
+        let cut = Math.min(start + capacity, chars.length);
+        if (cut < chars.length) {
+            // 尾段也留出最短可拍时间。优先整句、其次短句，最后按词边界切。
+            cut = Math.min(cut, chars.length - min);
+            let best = 0;
+            for (let i = cut; i >= start + min; i--) {
+                const rank = /[。！？!?；;]/u.test(chars[i - 1]) ? 3
+                    : /[，、,：:]/u.test(chars[i - 1]) ? 2 : boundaries.has(i) ? 1 : 0;
+                if (rank > best) { cut = i; best = rank; }
+                if (best === 3) break;
             }
         }
+        const dialogue = chars.slice(start, cut).join("").trim();
+        if (dialogue) pieces.push({ ...beat, dialogue, sourceQuote: dialogue,
+            ...(start ? { title: `${beat.title}（续）`, videoPrompt: "承接前镜落幅和说话状态，延续原动作，不重复起手或已说台词。" } : {}) });
+        start = cut;
     }
-    for (const segment of segments) {
-        const frames = shots.filter(shot => segment.shot_ids.includes(shot.id)).reduce((sum, shot) => sum + shot.duration_frames, 0);
-        if (frames < minClipFrames) diagnostics.push(`Clip ${(frames / fps).toFixed(1)} 秒低于 4 秒下限，编译会被拒；请加长镜头或增加镜头数`);
-        if (frames > maxClipFrames) diagnostics.push(`Clip ${(frames / fps).toFixed(1)} 秒超过 15 秒上限，编译会被拒；请拆分镜头`);
+    diagnostics.push(`镜头「${beat.title}」对白超过 H3 单段上限 15s，已按原文拆成 ${pieces.length} 镜`);
+    return pieces;
+}
+
+function storyboardClipFrames(seconds: number | undefined, fps: number) {
+    return Math.max(1, Math.round(Math.max(0.5, seconds ?? DEFAULT_CLIP_SECONDS) * fps));
+}
+
+function groupSceneShots(shots: PlannedShot[], clipFrames: number, fps: number) {
+    const minClipFrames = Math.round(4 * fps);
+    const maxClipFrames = Math.round(15 * fps);
+    const groups: Array<{ start: number; end: number; seedEnd: number; frames: number; mergedTailFrames?: number }> = [];
+    let start = 0, frames = 0;
+    for (const [index, shot] of shots.entries()) {
+        const nextFrames = frames + shot.duration_frames;
+        if (index > start && (nextFrames > maxClipFrames || nextFrames > clipFrames && frames >= minClipFrames)) {
+            groups.push({ start, end: index, seedEnd: index, frames });
+            start = index;
+            frames = 0;
+        }
+        frames += shot.duration_frames;
     }
-    if (segments.length) {
-        const covered = new Set(segments.flatMap(segment => segment.shot_ids));
-        if (covered.size !== shots.length) diagnostics.push(`场次 ${scene.sceneKey || scene.environmentId} 的 Clip 未完整覆盖镜头`);
+    if (start < shots.length) groups.push({ start, end: shots.length, seedEnd: shots.length, frames });
+    const tail = groups.at(-1), previous = groups.at(-2);
+    if (tail && previous && tail.frames < minClipFrames && previous.frames + tail.frames <= maxClipFrames) {
+        previous.end = tail.end;
+        previous.frames += tail.frames;
+        previous.mergedTailFrames = tail.frames;
+        groups.pop();
     }
-    return segments;
+    return groups;
+}
+
+function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number): PlannedSegment[] {
+    const groups = groupSceneShots(shots, clipFrames, fps);
+    const mergedTailFrames = groups.at(-1)?.mergedTailFrames;
+    if (mergedTailFrames !== undefined)
+        diagnostics.push(`末段只有 ${(mergedTailFrames / fps).toFixed(1)} 秒，低于 4 秒下限，已并入前一段`);
+    const minClipFrames = Math.round(4 * fps), maxClipFrames = Math.round(15 * fps);
+    return groups.map(group => {
+        if (group.frames < minClipFrames) diagnostics.push(`Clip ${(group.frames / fps).toFixed(1)} 秒低于 4 秒下限，编译会被拒；请加长镜头或增加镜头数`);
+        if (group.frames > maxClipFrames) diagnostics.push(`Clip ${(group.frames / fps).toFixed(1)} 秒超过 15 秒上限，编译会被拒；请拆分镜头`);
+        const shot_ids = shots.slice(group.start, group.end).map(shot => shot.id);
+        // Recover the original ID after merging a short tail, as before.
+        const seed = shot_ids.slice(0, group.seedEnd - group.start).join(",");
+        return { id: stableId("clip", chapterId, scene.sceneKey || scene.environmentId, seed), shot_ids, mode };
+    });
 }
 
 /**
@@ -704,7 +774,9 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                 duration_frames: shot.duration_frames,
                 // 台词必须跟着镜头落库，否则对白逐字核查拿不到任何镜头台词。
                 // 契约白名单字段是复数 dialogues，结构 Array<{speaker,text}>（与 demand-beats 一致）。
-                ...(shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
+                ...(shot.dialogues?.length
+                    ? { dialogues: shot.dialogues.map(({ speaker, text }) => ({ speaker, text })) }
+                    : shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
                 // shot.characters 是 shot 级白名单字段（production-contract.ts）；非空才写。
                 ...(shot.characters?.length ? { characters: shot.characters } : {}),
                 // 分镜可拍性字段（影策 shot 级标注）：只在模型真的给了内容时才写，

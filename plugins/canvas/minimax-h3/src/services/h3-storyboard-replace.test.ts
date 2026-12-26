@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { refsForSegment, replaceSegmentReference, withSegmentRefs } from "./h3-data";
-import { assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, rebindStoryboardShot, reorderStoryboardShots, removeStoryboardImageReference, removeStoryboardShot, storyboardTrackItems } from "./h3-storyboard-track";
+import { clipFrameAnchorLabel, unboundClipFrames, assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, rebindStoryboardShot, reorderStoryboardShots, removeStoryboardImageReference, removeStoryboardShot, storyboardTrackItems } from "./h3-storyboard-track";
 import { remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 import type { H3Ref, H3Segment } from "../types";
 
@@ -178,6 +178,60 @@ test("删除已经脱离分镜卡的残留 storyboard 引用时仍从运行参�
     ]);
 });
 
+test("删除分镜图只解除选中的绑定，保留同图的其他镜头与普通参考", () => {
+    const base = storyboardSegment();
+    const first = refsForSegment(base)[0];
+    const ordered = [first, { ...first, bindingId: "second-frame" },
+        { ...first, bindingId: "scene-use", role: "scene" as const }];
+    const segment = { ...withSegmentRefs(base, ordered), storyboardShots: [
+        { id: "first", duration: 3, referenceBindingId: first.bindingId },
+        { id: "second", duration: 5, referenceBindingId: "second-frame" },
+    ] };
+    const updated = removeStoryboardImageReference(segment, first);
+    assert.deepEqual(refsForSegment(updated).map(ref => ref.bindingId), ["second-frame", "scene-use"]);
+    assert.deepEqual(boardsOf(updated), [
+        { id: "first", image: undefined, duration: 3 },
+        { id: "second", image: first.storageKey, duration: 5 },
+    ]);
+});
+
+test("两个格子共用同一个绑定时，格内清图只解除所选格，直到最后一格才删除引用", () => {
+    const base = storyboardSegment();
+    const target = refsForSegment(base)[0];
+    const segment = { ...base, storyboardShots: [
+        { id: "first", duration: 3, referenceBindingId: target.bindingId },
+        { id: "second", duration: 5, referenceBindingId: target.bindingId },
+    ] };
+    const cleared = removeStoryboardImageReference(segment, target, "first");
+    assert.deepEqual(boardsOf(cleared).map(item => item.image), [undefined, target.storageKey]);
+    assert.equal(refsForSegment(cleared).some(ref => ref.bindingId === target.bindingId), true);
+    assert.equal(removeStoryboardImageReference(cleared, target, "first"), cleared);
+    const last = removeStoryboardImageReference(cleared, target, "second");
+    assert.deepEqual(boardsOf(last).map(item => [item.image, item.duration]), [[undefined, 3], [undefined, 5]]);
+    assert.equal(refsForSegment(last).some(ref => ref.bindingId === target.bindingId), false);
+});
+
+test("格子通过绑定继承分镜时长时，清图也保留时间分配", () => {
+    const base = storyboardSegment();
+    const target = refsForSegment(base)[0];
+    const segment = { ...base, storyboardShots: [
+        { id: "first", referenceBindingId: target.bindingId },
+        { id: "second" },
+    ] };
+    assert.deepEqual(boardsOf(segment).map(item => item.duration), [3, 5]);
+    const updated = removeStoryboardImageReference(segment, target, "first");
+    assert.deepEqual(boardsOf(updated).map(item => item.duration), [3, 5]);
+});
+
+test("旧分镜轨清图也保留原来的格子、时长和顺序", () => {
+    const { storyboardShots: _shots, ...legacy } = storyboardSegment();
+    const [target] = refsForSegment(legacy);
+    const expected = boardsOf(legacy).map((item, index) => index === 0 ? { ...item, image: undefined } : item);
+    const updated = removeStoryboardImageReference(legacy, target);
+    assert.deepEqual(boardsOf(updated), expected);
+    assert.equal(refsForSegment(updated).some(ref => ref.bindingId === target.bindingId), false);
+});
+
 test("删除分镜卡时同步删掉它的参考素材，不该残留在 ref 区", () => {
     const segment = storyboardSegment();
     const updated = removeStoryboardShot(segment, "shot-1");
@@ -205,4 +259,89 @@ test("替换出的第一个候选沿用原 bindingId，后续候选顺序插在�
     assert.equal(refs[1].storageKey, "image:other");
     assert.equal(refs[1].bindingId, target.bindingId);
     assert.equal(refs[2].storageKey, "image:extra");
+});
+
+test("同一张图可替换尾帧，已存在的同用途候选则不重复占槽", () => {
+    const img = (id: string, key: string, usage: H3Ref["usage"], enabled = true) => ({
+        id, assetId: key, label: id, role: "scene" as const, storageKey: key, usage, enabled, mediaType: "image" as const, tags: [],
+    });
+    const segment: H3Segment = {
+        id: "clip", taskMode: "ref2va", prompt: "尾帧 <Picture 1>，场景 <Picture 2>，另一个尾帧 <Picture 3>",
+        referenceBindings: [
+            img("reference", "image:same", "reference"), img("tail", "image:original", "last_frame"),
+            img("another-tail", "image:in-use", "last_frame"), img("disabled", "image:disabled", "reference", false),
+        ],
+        referenceOrder: ["tail", "reference", "disabled", "another-tail"],
+    };
+    const target = refsForSegment(segment).find(ref => ref.bindingId === "tail")!;
+    const candidate = (storageKey: string): H3Ref => ({ url: "", storageKey, type: "image", name: "画布图", role: "scene", usage: "reference" });
+    // Both candidates originate as ordinary images. Compare duplicates only after
+    // adopting the destination's last-frame role/use, not before.
+    assert.equal(replaceSegmentReference(segment, target, [candidate("image:in-use")]), segment);
+    const updated = replaceSegmentReference(segment, target, [candidate("image:in-use"), candidate("image:same"), candidate("image:same")]);
+    assert.deepEqual(refsForSegment(updated).map(ref => [ref.bindingId, ref.storageKey, ref.usage, ref.enabled]), [
+        ["tail", "image:same", "last_frame", true], ["reference", "image:same", "reference", true],
+        ["another-tail", "image:in-use", "last_frame", true],
+    ]);
+    assert.deepEqual(updated.referenceOrder, segment.referenceOrder);
+    assert.equal(updated.referenceBindings?.find(ref => ref.id === "disabled")?.enabled, false);
+    assert.equal(updated.prompt, segment.prompt);
+});
+
+
+test("正式分镜按绑定身份读取关键帧；独立首尾帧、同图其他用途和禁用帧不填空镜头", () => {
+    const ref = (id: string, role: "keyframe" | "scene", usage: "reference" | "first_frame" | "last_frame", enabled = true) => ({
+        id, assetId: id, label: id, role, usage, enabled, mediaType: "image" as const, storageKey: "image:shared", tags: [],
+    });
+    const clip: H3Segment = { id: "clip", duration: 9, productionClipProjection: { targetId: "clip" },
+        storyboardShots: [{ id: "first", duration: 2 }, { id: "second", duration: 4, referenceBindingId: "owned" },
+            { id: "last", duration: 3, referenceBindingId: "disabled" }],
+        referenceBindings: [ref("intro", "scene", "first_frame"), ref("owned", "keyframe", "reference"),
+            ref("outro", "keyframe", "last_frame"), ref("independent", "keyframe", "reference"), ref("disabled", "keyframe", "reference", false)],
+    };
+    const original = structuredClone(clip);
+    assert.deepEqual(storyboardTrackItems(clip).map(row => [row.id, row.ref?.bindingId]), [
+        ["first", undefined], ["second", "owned"], ["last", undefined],
+    ]);
+    const anchors = unboundClipFrames(refsForSegment(clip), storyboardTrackItems(clip));
+    assert.deepEqual(anchors.map(ref => [ref.bindingId, clipFrameAnchorLabel(ref)]), [
+        ["intro", "Clip 首帧"], ["outro", "Clip 尾帧"], ["independent", "Clip 关键帧"],
+    ]);
+    assert.equal(dropUnboundStoryboardReferences(clip).storyboardShots?.[1].referenceBindingId, "owned");
+    assert.deepEqual(clip, original);
+});
+
+
+test("standalone reference edits leave the prompt text document untouched, including storyboard swaps and replacement", async () => {
+    const { syncStoryboardPrompt } = await import("./h3-storyboard-track");
+    const previous = storyboardSegment();
+    const refs = refsForSegment(previous);
+    const ctx = { node: { id: "H3" }, textDocument() { assert.fail("reference saves must not even flush/read the prompt document"); } };
+    const [first, second] = storyboardTrackItems(previous);
+    const changes = [
+        withSegmentRefs(previous, [...refs, { url: "/prop", storageKey: "image:prop", name: "道具", type: "image" }]),
+        withSegmentRefs(previous, refs.filter(ref => ref !== refs[0])),
+        withSegmentRefs(previous, refs.map((ref, n) => n ? ref : { ...ref, storageKey: "image:replaced", url: "/replaced" })),
+        reorderStoryboardShots(previous, first.id, second.id),
+    ];
+    for (const changed of changes) assert.equal(await syncStoryboardPrompt(ctx as never, changed, previous), true);
+});
+
+test("assigning an existing image to two Shots preserves the ordinary reference and allows independent replacement", () => {
+    const base = storyboardSegment();
+    const [a,b] = storyboardTrackItems(base);
+    const ordinary = refsForSegment(base).find(ref => ref.storageKey === "image:scene")!;
+    const empty = { ...base, storyboardShots: [{ id: a.id, duration: a.duration }, { id: b.id, duration: b.duration }] };
+    const one = assignStoryboardShotRef(empty, a.id, ordinary);
+    const both = assignStoryboardShotRef(one, b.id, ordinary);
+    const [first, second] = storyboardTrackItems(both);
+    assert.notEqual(first.referenceBindingId, second.referenceBindingId);
+    assert.equal(first.ref?.storageKey, ordinary.storageKey);
+    assert.equal(second.ref?.storageKey, ordinary.storageKey);
+    assert.equal(refsForSegment(both).find(ref => ref.bindingId === ordinary.bindingId)?.role, ordinary.role);
+    assert.equal(assignStoryboardShotRef(both, b.id, ordinary), both);
+    const replaced = assignStoryboardShotRef(both, b.id, { type: "image", name: "new", url: "", storageKey: "image:other" });
+    assert.deepEqual(storyboardTrackItems(replaced).map(item => [item.id,item.duration,item.ref?.storageKey]),
+        [[a.id,a.duration,ordinary.storageKey],[b.id,b.duration,"image:other"]]);
+    assert.equal(storyboardTrackItems(replaced)[1].referenceBindingId, second.referenceBindingId);
 });

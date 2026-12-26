@@ -51,7 +51,7 @@ async function fixture() {
     const pipeline = new DramaPipeline({ store, token: "t", baseUrl });
     return {
         pipeline, store, calls, setTaskStatus: (s: string) => { taskStatus = s; },
-        close: async () => { pipeline.stop(); await new Promise<void>((r) => setTimeout(r, 100)); await new Promise<void>((r) => server.close(() => r())); store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
+        close: async () => { await pipeline.stop(); await new Promise<void>((r) => server.close(() => r())); store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
     };
 }
 

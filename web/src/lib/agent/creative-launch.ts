@@ -12,7 +12,7 @@ export function findProjectAchengDirectorSkill(skills: readonly AgentSkillSummar
 export function creativeLaunchPrompt(launch: Pick<AgentCreativeLaunch, "id" | "mode" | "text">) {
     const kind = launch.mode === "drama" ? "剧目创作" : "资产创作";
     const module = launch.mode === "drama" ? "story" : "assets";
-    const planning = launch.mode === "drama" ? "剧目创作先停留在剧目规划页：先讨论并保存全剧大纲、制作要求、分镜图生成或跳过的选择，以及角色／服装、场景、道具、风格图、分镜／关键帧各类别的图片模型、视频模型和成片画幅。跳过分镜图时不要求配置关键帧图片模型，但仍要保留文字镜头表。创建剧目后使用 site_navigate({path:\"/drama-studio?dramaId=<真实剧目 ID>\"}) 打开剧目总览（工作台「剧目」页签），交由用户保存并确认剧目规划。只有用户明确选择某一集、开始本集制作时，才准备绑定画布并执行下文的分集制作导航。不要因创建剧目、讨论大纲或修改参数自动打开画布；不要把自由画布转成制作 SOP 项目。\n" : "";
+    const planning = launch.mode === "drama" ? "剧目创作使用新版制作台：先讨论并保存全剧大纲、制作要求、分镜图生成或跳过的选择，以及角色／服装、场景、道具、风格图、分镜／关键帧各类别的图片模型、视频模型和成片画幅。跳过分镜图时不要求配置关键帧图片模型，但仍要保留文字镜头表。创建剧目后使用 site_navigate({path:\"/drama-studio?dramaId=<真实剧目 ID>\"}) 打开新版制作台。作品资料在「设置 → 作品」修改，章节和分镜在「制作」处理。只有用户明确选择某一集、开始本集制作时，才准备绑定画布并执行下文的分集制作导航。不要因创建剧目、讨论大纲或修改参数自动打开画布；不要把自由画布转成制作 SOP 项目。\n" : "";
     return `【制作中心创意入口：${kind}】
 请以项目 Skill $acheng-director 的 Acheng 七模块规范主导创作。处理画布对象时再读取项目适配 Skill canvas-video-production-sop：它只负责 Backend 正式数据、原生 MCP 执行、参考绑定和媒体归档，不取代 Acheng 的创作权属。${ACHENG_CANVAS_LANGUAGE_RULE}
 当前制作 workId=${launch.id}；在同一制作会话的各模块间保持此 workId，用户明确开始另一份制作时才更换。

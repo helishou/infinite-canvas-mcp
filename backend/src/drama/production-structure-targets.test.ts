@@ -25,7 +25,7 @@ test("repartition_director_clips 涉及的段进入强制投影集合", () => {
 test("非结构编辑的 op 不进入强制投影集合", () => {
     const ops = [
         { type: "set_director_brief", brief: "x" },
-        { type: "request_director_clip_refresh", segmentId: "seg-r" },
+        { type: "set_director_workflow", patch: {} },
     ];
     assert.equal(structureEditTargetIds(ops as any).size, 0);
 });

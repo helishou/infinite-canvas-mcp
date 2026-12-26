@@ -114,7 +114,7 @@ export const H3_GET_CLIP_REFERENCES_TOOL = {
     id: "h3_get_clip_references", annotations: { title: "H3 读取片段参考", readOnlyHint: true },
     version: "1.1.0",
     name: "H3 读取片段参考",
-    description: "按需读取指定 H3 Clip 编译后的参考素材、角色组和引用预检问题。segmentId 兼容画布 Clip ID 与制作段 ID（productionClipProjection.targetId）；nodeId 省略或片段不在所指节点时按 segmentId 自动定位，返回的 nodeId 为片段实际所在节点。绑定快照与提交生效媒体不一致时，issues 给出 binding_storage_key_overridden 警告说明覆盖来源。",
+    description: "按需读取指定 H3 Clip 编译后的参考素材、角色组和引用预检问题。编写或修正正式正文前，按 subjectMap 的 id/name/ordinal/pictures 对齐主体和本段可编辑 Picture 编号；可用 {{subject:主体ID}}、{{picture:绑定ID}} 或 {{picture:pictureBindingId}}，由当前绑定解析；不要按出场顺序猜编号。合成分镜与合并场景后的最终提交槽位须读执行预览。segmentId 兼容画布 Clip ID 与制作段 ID（productionClipProjection.targetId）；nodeId 省略或片段不在所指节点时按 segmentId 自动定位，返回的 nodeId 为片段实际所在节点。绑定快照与提交生效媒体不一致时，issues 给出 binding_storage_key_overridden 警告说明覆盖来源。",
     inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string", description: "画布节点 id；省略或片段不在此节点时按 segmentId 自动定位" }, segmentId: { type: "string", description: "画布 Clip ID 或制作段 ID" } }, required: ["projectId", "segmentId"] },
 } as const;
 

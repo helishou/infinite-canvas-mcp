@@ -1,6 +1,7 @@
 import type { H3Segment } from "../types";
 import { compactSegmentStarts, H3_DEFAULT_SELECTED_VIDEO_MODEL } from "../hooks/useH3Segments";
 import { readDefaultParams } from "./h3-defaults";
+import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER } from "@basketikun/canvas-agent/drama/video-resolution";
 import { resolveH3Runtime, withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
 // Null records a cleared field so a later Clip does not inherit its previous value.
@@ -59,11 +60,20 @@ export function patchH3GlobalSettings(metadata: Record<string, unknown>, patch: 
 
 function mergeModelSizeFields(base: unknown, sizes: NonNullable<H3Segment["selectedVideoModelFieldValues"]>) {
     const existing = base && typeof base === "object" && !Array.isArray(base) ? base as NonNullable<H3Segment["selectedVideoModelFieldValues"]> : {};
-    return { ...existing, ...Object.fromEntries(Object.entries(sizes).map(([key, value]) => {
+    const next = { ...existing, ...Object.fromEntries(Object.entries(sizes).map(([key, value]) => {
         const scope = key.lastIndexOf("::");
         const prior = existing[key] ?? existing[key.slice(scope + 2)] ?? existing[key.slice(0, scope)];
         return [key, { ...prior, ...value }];
     })) };
+    for (const [key, size] of Object.entries(sizes)) {
+        if (size[H3_EXPLICIT_WORKFLOW_SIZE] !== true) continue;
+        const model = key.slice(0, key.lastIndexOf("::"));
+        if (!next[model] || !Object.hasOwn(next[model], H3_WORKFLOW_RESOLUTION_TIER)) continue;
+        const fields = { ...next[model] };
+        delete fields[H3_WORKFLOW_RESOLUTION_TIER];
+        next[model] = fields;
+    }
+    return next;
 }
 
 export function patchAllH3Clips(metadata: Record<string, unknown>, segments: H3Segment[], patch: Partial<H3Segment>, mergeSizeFields = false): Record<string, unknown> & { h3GlobalSettings: Record<string, unknown>; segments: H3Segment[]; h3LastSelectedVideoModel?: string } {

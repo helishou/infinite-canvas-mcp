@@ -11,6 +11,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useAgentStore, type AgentCanvasReference, type AgentChatItem, type AgentPendingApproval, type AgentSkillReference } from "@/stores/use-agent-store";
 import { useMediaPreviewStore } from "@/stores/use-media-preview-store";
 import { resolveAgentMessageAssetUrl, revealAgentLocalFile } from "@/services/api/canvas-agent";
+import { toolPresentation } from "./agent-event-formatters";
 import { AgentCanvasReferencePreview, canvasReferenceIcon, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
 import { agentInlineTokenClass, agentInlineTokenIconClass, agentInlineTokenMediaClass, agentReferenceMarker, parseAgentInlineTokens } from "./agent-chat-inline-tokens";
 
@@ -145,20 +146,27 @@ export function AgentPromptTimeout({ item, original, theme }: { item: AgentChatI
 
 /** 连续工具调用合成一条可展开活动行；影策式默认折叠，流式中的目标仍单独显示。 */
 export function AgentToolRunGroup({ items, theme }: { items: Array<{ id: string; title?: string; text?: string; detail?: unknown; streamId?: string }>; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
-    const done = items.filter((item) => {
-        const status = String((item.detail as { status?: unknown } | undefined)?.status || "").toLowerCase();
-        return ["completed", "succeeded", "success"].includes(status);
-    }).length;
-    const running = items.some((item) => Boolean(item.streamId) || ["running", "pending", "inprogress", "in_progress"].includes(String((item.detail as { status?: unknown } | undefined)?.status || "").toLowerCase()));
+    const { t } = useTranslation();
+    const statuses = items.map((item) => String(objectField(item.detail, "status") || "").toLowerCase());
+    const done = statuses.filter((status) => ["completed", "succeeded", "success"].includes(status)).length;
+    const failed = statuses.filter((status) => ["failed", "error"].includes(status)).length;
+    const titles = items.map((item) => toolPresentation(item.title || "", item.detail).label);
+    const label = titles[0] && titles.every((title) => title === titles[0]) ? titles[0] : t("agent.chat.toolCalls");
     return (
-        <details open={running} className="group min-w-0 rounded-xl border px-3 py-2 text-left" style={{ borderColor: theme.node.stroke, color: theme.node.text }}>
-            <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 text-sm leading-5">
-                <Wrench aria-hidden className="size-4 shrink-0" style={{ color: theme.node.muted }} />
-                <span className="min-w-0 flex-1 truncate font-medium">{items[0]?.title}</span>
-                <span className="shrink-0 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>{done}/{items.length}</span>
-                <ChevronDown className="size-3.5 shrink-0 opacity-60 transition-transform group-open:rotate-180" />
+        <details className="group/run min-w-0 rounded-lg border text-left" style={{ borderColor: theme.node.stroke, color: theme.node.text }}>
+            <summary className="cursor-pointer list-none rounded-lg focus-visible:outline-2 focus-visible:outline-current [&::-webkit-details-marker]:hidden">
+                {/* The app reset sets summary to display:list-item. Lay out its children, not summary itself. */}
+                <span className="flex min-h-8 min-w-0 items-center gap-2 px-2.5 py-1 text-[13px] leading-5">
+                    <Wrench aria-hidden className="size-3.5 shrink-0" style={{ color: theme.node.muted }} />
+                    <span className="min-w-0 flex-1 truncate font-medium" title={label}>{label}</span>
+                    {failed > 0 && <span className="shrink-0 text-[11px] text-red-600 dark:text-red-400">{t("agent.chat.failedCalls", { count: failed })}</span>}
+                    <span className="shrink-0 whitespace-nowrap rounded-full px-2 text-[11px] font-medium tabular-nums" style={{ background: theme.toolbar.activeBg, color: theme.node.text }}>
+                        <span className="sr-only">{t("agent.events.completed")} </span>{done}/{items.length}
+                    </span>
+                    <ChevronDown aria-hidden className="size-3.5 shrink-0 transition-transform group-open/run:rotate-180" style={{ color: theme.node.muted }} />
+                </span>
             </summary>
-            <div className="mt-2 space-y-1.5 border-t pt-2" style={{ borderColor: theme.node.stroke }}>
+            <div className="space-y-1.5 border-t p-2" style={{ borderColor: theme.node.stroke }}>
                 {items.map((item) => <AgentToolCard key={item.id} title={item.title || ""} text={item.text || ""} detail={item.detail} theme={theme} />)}
             </div>
         </details>
@@ -171,12 +179,12 @@ export function AgentErrorGroup({ items, theme }: { items: Array<{ id: string; t
     const first = items[0];
     return (
         <details className="group min-w-0 rounded-xl border px-3 py-2 text-left" style={{ borderColor: "rgba(220,38,38,.28)", background: "rgba(220,38,38,.025)", color: theme.node.text }}>
-            <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 text-sm leading-5">
+            <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"><span className="flex min-w-0 items-center gap-2 text-sm leading-5">
                 <CircleAlert aria-hidden className="size-4 shrink-0 text-red-600" />
                 <span className="min-w-0 flex-1 truncate font-medium">{first.title || t("agent.message.failed")}</span>
                 <span className="shrink-0 rounded-full bg-red-500/10 px-1.5 text-[10px] tabular-nums text-red-600">{items.length}</span>
                 <ChevronDown className="size-3.5 shrink-0 opacity-60 transition-transform group-open:rotate-180" />
-            </summary>
+            </span></summary>
             <div className="mt-2 space-y-1.5 border-t pt-2 text-xs leading-5" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
                 {items.map((item) => <p key={item.id} className="break-words"><span className="font-medium" style={{ color: theme.node.text }}>{item.title || t("agent.message.failed")}</span>{item.text ? ` · ${item.text}` : ""}</p>)}
             </div>
@@ -365,8 +373,9 @@ export function AgentToolCard({ title, text, detail, theme }: { title: string; t
     const kind = String(objectField(detail, "kind") || "");
     if (kind === "reasoning") return <AgentReasoningSummary text={text} detail={detail} theme={theme} />;
     if (kind === "command") return <AgentCommandGroup items={[{ id: title, text, detail }]} theme={theme} />;
-    const state = toolCardState(title, text, detail);
-    const view = userDetail(detail);
+    const { label, name } = toolPresentation(title, detail);
+    const state = toolCardState(label, text, detail);
+    const view = userDetail(detail, name);
     const characters = toolCharacters(detail);
     // 影策式紧凑活动行：工具标题已含完整摘要时不再重复一遍正文。
     const trimmedTitle = title.trim(), trimmedText = text.trim();
@@ -378,7 +387,7 @@ export function AgentToolCard({ title, text, detail, theme }: { title: string; t
         <>
             <div className="flex min-w-0 items-center gap-2 text-sm leading-5">
                 <span className="shrink-0" style={{ color: state.color }}>{toolIcon(kind, state.icon)}</span>
-                <span className="min-w-0 truncate font-medium">{title}</span>
+                <span className="min-w-0 truncate font-medium" title={label}>{label}</span>
                 <span className="shrink-0 text-[11px]" style={{ color: state.color }}>{state.label}</span>
                 {characters ? <span className="ml-auto shrink-0 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>{[
                     typeof characters.input === "number" ? i18n.t("agent.chat.toolInputCharacters", { count: characters.input.toLocaleString() }) : "",
@@ -387,7 +396,7 @@ export function AgentToolCard({ title, text, detail, theme }: { title: string; t
                 {view ? <ChevronDown className="ml-auto size-3.5 shrink-0 transition-transform group-open:rotate-180" style={{ color: theme.node.muted }} /> : null}
             </div>
             {showText ? (
-                <div className={`mt-1 whitespace-pre-wrap break-words pl-6 text-sm leading-5 ${kind === "command" ? "font-mono text-[12px]" : ""}`} style={{ color: state.isError ? state.color : theme.node.muted }}>
+                <div className={`mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] pl-6 text-sm leading-5 ${kind === "command" ? "font-mono text-[12px]" : ""}`} style={{ color: state.isError ? state.color : theme.node.muted }}>
                     {text}
                 </div>
             ) : null}
@@ -513,13 +522,13 @@ function AgentPlanCard({ title, plan, theme }: { title: string; plan: PlanDetail
     const state = planCardState(plan, completed);
     return (
         <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)} className="group min-w-0 flex-1 rounded-xl border px-3 py-2.5 text-left" style={{ borderColor: theme.node.stroke, background: "transparent", color: theme.node.text }}>
-            <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2.5">
+            <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"><span className="flex min-w-0 items-center gap-2.5">
                 <ListChecks className="size-4 shrink-0" style={{ color: state.color }} />
                 <span className="min-w-0 flex-1 truncate text-sm font-medium">{title}</span>
                 <span className="shrink-0 text-[11px]" style={{ color: state.color }}>{state.label}</span>
                 <span aria-live="polite" className="shrink-0 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>{completed}/{plan.tasks.length}</span>
                 <ChevronDown className="size-3.5 shrink-0 transition-transform group-open:rotate-180" style={{ color: theme.node.muted }} />
-            </summary>
+            </span></summary>
             {plan.explanation ? <div className="mt-1.5 text-xs leading-5" style={{ color: theme.node.muted }}>{plan.explanation}</div> : null}
             <div className="mt-2.5 space-y-2 border-t pt-2.5" style={{ borderColor: theme.node.stroke }}>
                 {plan.tasks.map((item, index) => {
@@ -603,7 +612,7 @@ function AgentDetailBlock({ detail, theme }: { detail: UserDetail; theme: (typeo
                     {detail.rows.map((row) => (
                         <div key={`${row.label}-${row.value}`} className="grid grid-cols-[64px_minmax(0,1fr)] gap-2">
                             <dt className="opacity-60">{row.label}</dt>
-                            <dd className="min-w-0 break-words" style={{ color: theme.node.text }}>{row.value}</dd>
+                            <dd className="min-w-0 [overflow-wrap:anywhere]" style={{ color: theme.node.text }}>{row.value}</dd>
                         </div>
                     ))}
                 </dl>
@@ -717,9 +726,8 @@ function planDetail(value: unknown): PlanDetail | null {
     return { status: String(objectField(value, "status") || "inProgress"), tasks, ...(explanation ? { explanation } : {}) };
 }
 
-function userDetail(value: unknown): UserDetail | null {
-    if (!value || typeof value !== "object") return null;
-    const detail = value as Record<string, unknown>;
+function userDetail(value: unknown, toolName?: string): UserDetail | null {
+    const detail = value && typeof value === "object" ? value as Record<string, unknown> : {};
     const rows = Array.isArray(detail.rows)
         ? detail.rows.flatMap((row) => {
               if (!row || typeof row !== "object") return [];
@@ -728,6 +736,7 @@ function userDetail(value: unknown): UserDetail | null {
               return label && value ? [{ label, value }] : [];
           })
         : [];
+    if (toolName) rows.push({ label: i18n.t("agent.chat.toolId"), value: toolName });
     const files = Array.isArray(detail.files)
         ? detail.files.flatMap((file) => {
               if (!file || typeof file !== "object") return [];

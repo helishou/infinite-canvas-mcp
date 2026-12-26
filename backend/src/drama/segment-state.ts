@@ -40,7 +40,7 @@ export type SegmentPromptWriteTask = {
 };
 
 /** 画布段 status 的规范化态；空 / idle 等不可确证的出片态不下发（undefined）。 */
-export type VideoStatus = "ready" | "failed" | "running" | "queued" | "cancelled" | "stale";
+export type VideoStatus = "ready" | "failed" | "running" | "queued" | "cancelled" | "stale" | "unverified" | "history_only" | "archive_missing";
 
 /** 提交请求的可观测真值；任何字段没有来源就缺省，不编造。 */
 export type SegmentRequestState = {
@@ -55,7 +55,9 @@ export type SegmentRequestState = {
 };
 
 /** 画布 H3 段的真实字段（只读拷贝）。 */
+type SelectedVideo = { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; dimensions?: { width: number; height: number }; state: import("../canvas/h3-run-planner.js").H3SelectedOutputState | "none"; reviewReason?: import("../canvas/h3-run-planner.js").H3SelectedOutputReviewReason };
 export type SegmentStateClip = {
+    selectedVideo?: SelectedVideo;
     status?: string;
     /** 画布段上直写的提示词（新版制作台不再编译，提示词真值就在画布段）。 */
     prompt?: string;
@@ -70,7 +72,7 @@ export type SegmentStateClip = {
     taskMode?: string;
     /** 段卡和队列共用的有效参考图，包括读取时派生的占位。 */
     referenceBindings?: SegmentStateBinding[];
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
+    sceneSubmission?: { inputHash?: string; aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
     /** Current task identity and status, as resolved against the exact Clip. */
@@ -113,6 +115,7 @@ export type SegmentReferenceState = {
 };
 
 export type SegmentState = {
+    selectedVideo?: SelectedVideo;
     promptStatus: PromptStatus;
     sceneSubmission?: SegmentStateClip["sceneSubmission"];
     _promptStateFallback?: true;
@@ -264,7 +267,17 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
 /** 画布段 status → 规范化视频态；空 / idle / 未列举的态不下发。 */
 function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | undefined {
     if (!clip) return undefined;
-    if ((!clip.execution?.status || clip.execution.status === "succeeded") && clip.inputOutdated === true) return "stale";
+    const execution = clip.execution?.status;
+    if (execution === "queued" || execution === "awaiting_confirmation") return "queued";
+    if (execution === "running") return "running";
+    if (execution === "cancelled") return "cancelled";
+    if (execution === "failed") return "failed";
+    if (clip.status === "cancelled" && execution !== "succeeded") return "cancelled";
+    if ((!execution || execution === "succeeded") && clip.inputOutdated === true) return "stale";
+    if (clip.selectedVideo && !["error", "failed", "loading", "running", "queued", "awaiting_confirmation", "cancelled"].includes(String(clip.status))) {
+        const state = clip.selectedVideo.state;
+        return state === "current" ? "ready" : state === "outdated" ? "stale" : state === "none" ? undefined : state;
+    }
     switch (str(clip.status).trim().toLowerCase()) {
         case "success":
         case "succeeded":
@@ -289,6 +302,7 @@ function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | un
 /** 上一段视频是否已有可用成片；只在画布 clip 有真值时给布尔，否则 undefined。 */
 function previousVideoReadyOf(clip: SegmentStateClip | undefined): boolean | undefined {
     if (!clip) return undefined;
+    if (clip.selectedVideo) return clip.selectedVideo.state === "current";
     if (clip.inputOutdated === true) return false;
     const status = str(clip.status).trim().toLowerCase();
     if (status === "success" || status === "succeeded" || status === "ready") return true;
@@ -299,7 +313,7 @@ function previousVideoReadyOf(clip: SegmentStateClip | undefined): boolean | und
 
 /** 提交操作类型只从 taskMode 真值与「是否有承接首帧」派生。 */
 function deriveOperation(clip: SegmentStateClip | undefined, hasFirstFrame: boolean): string | undefined {
-    if (hasFirstFrame) return "image_to_video";
+    if (hasFirstFrame) return "reference_to_video";
     const mode = str(clip?.taskMode).toLowerCase().replace(/[\s_-]/g, "");
     if (mode === "ref2va" || mode === "r2v" || mode === "ref2video" || mode === "referencetovideo") return "reference_to_video";
     if (mode === "t2v" || mode === "t2va" || mode === "t2video" || mode === "texttovideo") return "text_to_video";
@@ -374,6 +388,7 @@ export function deriveSegmentState(
     if (waitReason) base.waitReason = waitReason;
 
     // 视频态 / 请求真值与提示词 artifact 无关，任何状态下都按段真实 clip 字段下发。
+    if (clip?.selectedVideo) base.selectedVideo = clip.selectedVideo;
     const videoStatus = deriveVideoStatus(clip);
     if (videoStatus) base.videoStatus = videoStatus;
     if (clip?.execution) {
@@ -499,6 +514,8 @@ export function deriveSegmentStates(
     const segments = draft?.director?.source?.segments;
     const result = new Map<string, SegmentState>();
     if (!Array.isArray(segments)) return result;
+    const edges = new Map<string, boolean>((Array.isArray(draft.director.boundaries) ? draft.director.boundaries : [])
+        .map((edge: any) => [JSON.stringify([edge.from, edge.to]), edge.tailFrame === true] as const));
     for (const [index, segment] of segments.entries()) {
         const id = str(segment?.id);
         if (!id) continue;
@@ -511,7 +528,7 @@ export function deriveSegmentStates(
             ...own,
             segmentIndex: own?.segmentIndex ?? index,
             // 画布语义：上一段 clip 的尾帧标记决定本段是否承接首帧；上一段无真值时才回退本段声明。
-            incomingTailFrameContinuation: own?.incomingTailFrameContinuation ?? previousTail ?? own?.clipState?.tailFrameContinuation,
+            incomingTailFrameContinuation: own?.incomingTailFrameContinuation ?? edges.get(JSON.stringify([previousId, id])) ?? (edges.size ? false : previousTail ?? (typeof own?.clipState?.tailFrameContinuation === "boolean" ? own.clipState.tailFrameContinuation : undefined)),
             previousVideoReady: own?.previousVideoReady ?? previousVideoReadyOf(previousClip),
             previousClipState: own?.previousClipState ?? previousClip,
         };

@@ -62,6 +62,13 @@ function fixture(t: test.TestContext, persisted = false) {
 
 test('unpublished edited Clip and image run from current saved input with unapproved references', t => {
     const f = fixture(t);
+    const project = f.project();
+    const original = (project.nodes as Record<string, any>[]).find(node => node.id === 'reference')!;
+    const scene = { ...original, type: 'scene', metadata: { sceneImage: { storageKey: 'ref' }, sceneColorCardPrompt: 'Unused palette notes', sceneColorPalette: ['#112233'] } };
+    const projected = { ...project, nodes: (project.nodes as Record<string, any>[]).map(node => node === original ? scene : node) };
+    const frozen = captureCanvasInputs(projected, f.data, ['asset:A'], {}, key => f.db.getMediaFile(key));
+    assert.equal(frozen.targets[0].command.prompt, 'My image prompt');
+    assert.deepEqual(frozen.targets[0].command.references?.map(ref => ref.storageKey), ['ref']);
     const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller prompt', model: 'stale caller model' });
     assert.equal(image.command.prompt, 'My image prompt');
     assert.equal(image.command.model, 'test-image');
@@ -72,6 +79,18 @@ test('unpublished edited Clip and image run from current saved input with unappr
     assert.equal(clip.context?.targets[0].targetId, 'G');
     assert.equal(f.stores.tasks.list().length, 0);
     assert.throws(() => f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', expectedCanvasRevision: 999 }), /版本/);
+});
+
+test('formal smart image generation reads the current prompt editor, not a stale prompt mirror', t => {
+    const f = fixture(t);
+    const prompt = '  A still photograph.\n  ';
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', patch: { type: 'config' },
+        metadata: { smart: true, generationMode: 'image', composerContent: prompt, prompt: 'Old image\n全片统一画风：an old style' } }]);
+    const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller text' });
+    assert.equal(image.command.prompt, prompt);
+    assert.deepEqual(image.command.references?.map(ref => ref.storageKey), ['ref']);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', metadata: { composerContent: '' } }]);
+    assert.equal(effectiveTargetInput(f.project(), 'image').prompt, '', 'clearing the editor must not revive old text');
 });
 
 test('three-way merge preserves manual prompt and atomic references while updating unrelated fields', () => {
@@ -150,8 +169,56 @@ function queuedH3Fixture(t: test.TestContext) {
     ], { runtimeWrite: true });
     const request = { runId: 'queued', idempotencyKey: 'queued', expectedRevision: 0, targets: ['segment:G'] };
     const runner = new EpisodeProductionRunner(f.service, f.stores, generation);
-    return { ...f, runner, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
+    return { ...f, runner, generation, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
 }
+
+for (const scenario of ['same-scene', 'distinct-scene', 'changed-legacy-archive']) test(`queued H3 projects late scene references: ${scenario}`, async t => {
+    const f = queuedH3Fixture(t);
+    const saved = f.stores.media.store(Buffer.from('same scene'), { name: 'scene.png', storageKey: 'image:saved', mimeType: 'image/png' });
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'add_node', id: 'current-scene', nodeType: 'image', metadata: { storageKey: saved.storageKey } },
+        { type: 'update_node', id: 'reference', metadata: { prompt: 'Generate the room', model: 'test-image' }, metadataDelete: ['storageKey'] },
+        { type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: {
+            taskMode: 'ref2va', mode: 'ref2va', prompt: 'Match <Picture 1> and <Picture 2>.',
+            tailFrameContinuation: false,
+            referenceBindings: [
+                { id: 'saved', assetId: 'saved', storageKey: 'image:obsolete', sourceNodeId: 'current-scene' },
+                { id: 'ready-later', assetId: 'ready-later', sourceNodeId: 'reference' },
+            ].map(ref => ({ ...ref, role: 'scene', mediaType: 'image', label: 'Room', usage: 'reference', enabled: true, tags: [] })),
+        } },
+    ], { runtimeWrite: true });
+    const start = f.generation.start.bind(f.generation);
+    t.mock.method(f.generation, 'start', async (command: any, options: any) => {
+        if (command.mode === 'image') {
+            const asset = f.stores.media.store(Buffer.from(scenario === 'same-scene' ? 'same scene' : 'other view'),
+                { name: 'fresh.png', storageKey: 'image:late', mimeType: 'image/png' });
+            if (scenario === 'changed-legacy-archive') f.db.db.prepare("UPDATE media_files SET sha256=NULL WHERE storage_key=?").run(asset.storageKey);
+            const task = f.stores.tasks.create(command.idempotencyKey, 'canvas-image', command, {});
+            f.stores.tasks.update(task.id, { status: 'succeeded', result: { media: [{ storageKey: asset.storageKey, url: '/media/image:late' }] } });
+            return { taskId: task.id };
+        }
+        // Change a legacy file only after the completed upstream task was resolved,
+        // but before H3 planning would otherwise adopt the replacement bytes.
+        if (scenario === 'changed-legacy-archive') fs.writeFileSync(f.stores.media.meta('image:late')!.filePath, 'different bytes');
+        return start(command, options);
+    });
+    const batch = await f.service.startBatch('ep', { ...f.request, targets: ['segment:G', 'asset:R'] });
+    assert.equal(batch.executionSnapshot?.targets.find(target => target.id === 'segment:G')?.dependencies[0].targetId, 'asset:R', JSON.stringify(batch.executionSnapshot?.blockedTargets));
+    assert.deepEqual(batch.executionSnapshot?.project.canvasReferenceDigests, { 'image:saved': saved.sha256 });
+    await f.runner.runBatch('ep', batch.runId);
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    if (scenario === 'changed-legacy-archive') {
+        assert.equal(finished.status, 'failed');
+        assert.match(finished.error || '', /参考文件在提交前已变化：image:late/);
+        assert.equal(f.dispatched.length, 0);
+        return;
+    }
+    assert.equal(finished.status, 'succeeded', finished.error || '');
+    assert.equal(f.dispatched.length, 1);
+    assert.deepEqual(f.dispatched[0].references?.map(ref => ref.storageKey), scenario === 'same-scene'
+        ? ['image:saved'] : ['image:saved', 'image:late']);
+    if (scenario === 'same-scene') assert.match(f.dispatched[0].prompt, /Match <Picture 1> and <Picture 1>/);
+});
 
 for (const edit of ['none', 'prompt', 'model']) test(`queued H3 batch uses saved Clip and model at video dispatch, later edit=${edit}`, async t => {
     const changed = edit !== 'none';
@@ -482,4 +549,62 @@ test('restoring an image prompt to the director baseline clears current conflict
     assert.deepEqual(service.canvasEditorialState('ep', ['A'])[0].directorChanges, []);
     assert.deepEqual(service.canvasEditorialState('ep', ['A'])[0].manualFields, []);
     assert.equal(db.getCanvasProject('canvas')!.revision, before);
+});
+
+test('native production observer keeps identical Clip input reusable across new scheduled task keys', async t => {
+    const f = queuedH3Fixture(t);
+    f.generation.observeProduction(f.observer);
+    const command = { mode: 'video' as const, operation: 'h3-run' as const, projectId: 'canvas', nodeId: 'h3',
+        segmentId: 'clip', segmentIds: ['clip'] };
+    const wait = async (id: string) => {
+        for (let i = 0; i < 200; i++) {
+            const task = f.stores.tasks.get(id);
+            if (task && ['succeeded', 'failed'].includes(task.status)) return task;
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.fail('H3 parent did not settle');
+    };
+    const first = await f.generation.start({ ...command, skipCompleted: false, idempotencyKey: 'native-observer-original' });
+    const submitted = await wait(first.taskId);
+    assert.equal(submitted.status, 'succeeded', submitted.error || '');
+    assert.ok((submitted.input.params as any)?.canvasProductionTarget, 'real observer must register the production target');
+    assert.equal(f.dispatched.length, 1);
+    const frozenSegment = (submitted.input.runPlan as any).project.nodes.find((node: any) => node.id === 'h3').metadata.segments[0];
+    const activeSegment = () => (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    for (const key of ['motionContextEnabled', 'tailFrameContinuation', 'videoContinuation']) {
+        assert.equal(frozenSegment[key], undefined, 'the original task omitted the disabled switch');
+        assert.equal(activeSegment()[key], false, 'native writeback materialized explicit false');
+    }
+    const second = await f.generation.start({ ...command, skipCompleted: true, idempotencyKey: 'native-observer-reuse' });
+    const replay = await wait(second.taskId);
+    assert.equal(replay.status, 'succeeded', replay.error || '');
+    assert.notEqual((replay.input.params as any)?.canvasCallerHash, (submitted.input.params as any)?.canvasCallerHash);
+    assert.equal(f.dispatched.length, 1, 'same semantic input must not call the video dispatcher again');
+    assert.deepEqual(replay.result?.plans, [], 'strict skip must hold even with a different native observer receipt');
+    const { H3ClipInputs } = await import('../canvas/h3-clip-inputs.js');
+    const current = structuredClone(f.project());
+    const edited = (current.nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    edited.tailFrameContinuation = true;
+    const clips = new H3ClipInputs(f.stores, { project: current, defaults: new H3ClipInputs(f.stores).defaults() });
+    const next = clips.cacheState({ projectId: 'canvas' }, { nodeId: 'h3', segmentId: 'clip', segmentIndex: 0 }, {}, new Map());
+    assert.notEqual(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'explicit true is never equivalent to off');
+});
+
+test('production preflight distinguishes partial and blocked without running write-side preparation', async t => {
+    const f = fixture(t);
+    const bind = t.mock.method(f.service, 'autoBindClipReferences', () => { throw Error('preview attempted binding'); });
+    const push = t.mock.method(f.service, 'pushSharedAssetMetadata', () => { throw Error('preview attempted asset sync'); });
+    fs.unlinkSync(path.join(f.directory, 'reference.png'));
+    const request = { runId: 'run', idempotencyKey: 'run', expectedRevision: 0, targets: ['asset:A', 'segment:G'] };
+    const preview = await f.service.preflight('ep', { action: 'generate', request });
+    assert.deepEqual(preview.batch, { status: 'partial', readyCount: 1, blockedCount: 1, targetCount: 2 });
+    assert.equal(preview.valid, false);
+    assert.equal(preview.generationReady, false);
+    assert.deepEqual(preview.readyTargets, ['segment:G']);
+    assert.equal(preview.blockedTargets?.[0].targetId, 'asset:A');
+    const blocked = await f.service.preflight('ep', { action: 'generate', request: { ...request, targets: ['asset:A'] } });
+    assert.equal(blocked.batch?.status, 'blocked');
+    assert.equal(bind.mock.callCount(), 0);
+    assert.equal(push.mock.callCount(), 0);
+    assert.equal(f.stores.tasks.list().length, 0);
 });

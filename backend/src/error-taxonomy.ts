@@ -99,6 +99,8 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   PRODUCTION_RUN_ALREADY_ENDED: "conflict",
   PRODUCTION_RUN_NOT_RESUMABLE: "conflict",
   // 瞬时：进程、网络、超时、回执未就绪。沿原幂等身份恢复。
+  ENGINE_VIDEO_STATUS_UNVERIFIED: "transient",
+  ENGINE_VIDEO_RECEIPT_ARCHIVED: "conflict",
   BACKEND_TIMEOUT: "transient",
   BACKEND_NETWORK_ERROR: "transient",
   BACKEND_INVALID_RESPONSE: "transient",
@@ -142,6 +144,8 @@ const MODEL_FILE_PATTERN = /\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)\b/i;
 export function detectCodeFromMessage(message: string): string | undefined {
   const text = String(message || "");
   if (!text) return undefined;
+  if (text.startsWith("ENGINE_VIDEO_RECEIPT_ARCHIVED:")) return "ENGINE_VIDEO_RECEIPT_ARCHIVED";
+  if (text.includes("ENGINE_VIDEO_STATUS_UNVERIFIED")) return "ENGINE_VIDEO_STATUS_UNVERIFIED";
   if (MEDIA_TOOL_PATTERN.test(text) && MISSING_BINARY_PATTERN.test(text)) return "MEDIA_TOOL_MISSING";
   if (MODEL_FILE_PATTERN.test(text) && MISSING_FILE_PATTERN.test(text)) return "MODEL_FILE_MISSING";
   if (/out of memory|OOM|显存不足|CUDA error/i.test(text)) return "DEVICE_OUT_OF_MEMORY";
@@ -157,6 +161,10 @@ export function detectCodeFromMessage(message: string): string | undefined {
 
 function fixForCode(code: string, message: string, tool?: string): ErrorFix | undefined {
   switch (code) {
+    case "ENGINE_VIDEO_STATUS_UNVERIFIED":
+      return { summary: "原任务正在等回执；查看该任务的自动核对进度，不重复提交", tool: "canvas_task_status" };
+    case "ENGINE_VIDEO_RECEIPT_ARCHIVED":
+      return { summary: "原回执已归档，该段已释放。原请求是否执行仍未知；只有明确要求另生成一次时才新开任务。" };
     case "MEDIA_TOOL_MISSING": {
       const binary = /ffprobe/i.test(message) ? "ffprobe" : "ffmpeg";
       const envKey = binary === "ffmpeg" ? "FFMPEG_PATH" : "FFPROBE_PATH";
@@ -219,8 +227,9 @@ export function classifyErrorDisposition(input: {
   const scope = scopeForCode(code);
   const fix = fixForCode(code, message, input.tool);
   // 任务侧能提供真实提交记录时以它为准；否则只按错误码给出建议类别。
-  const retryClass = input.retryClass || retryClassForCode(code);
-  return { code, scope, doNotRetry: SCOPE_DO_NOT_RETRY[scope], ...(retryClass ? { retryClass } : {}), ...(fix ? { fix } : {}) };
+  const archived = code === "ENGINE_VIDEO_RECEIPT_ARCHIVED";
+  const retryClass = archived ? "new_generation_authorization" : input.retryClass || retryClassForCode(code);
+  return { code, scope, doNotRetry: archived || code === "ENGINE_VIDEO_STATUS_UNVERIFIED" || SCOPE_DO_NOT_RETRY[scope], ...(retryClass ? { retryClass } : {}), ...(fix ? { fix } : {}) };
 }
 
 /**

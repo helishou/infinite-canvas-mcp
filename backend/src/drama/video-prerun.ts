@@ -12,6 +12,8 @@
  *
  * 纯函数：不 import DB / fs / service，媒体就绪状态由调用方（路由层）注入，便于单测穷举分支。
  */
+import type { DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
+
 export const PRERUN_PROMPT_MAX_CHARS = 16000;
 /** H3 单段时长上限（秒）；超出只警告，不阻止生成。 */
 export const PRERUN_MAX_DURATION_SECONDS = 60;
@@ -39,10 +41,35 @@ export type PrerunReference = {
     media?: PrerunMediaState;
 };
 
+export type PrerunVideoGeometry = {
+    requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string; firstPassEstimate?: { width: number; height: number } };
+    previous: { width: number; height: number; durationMs: number | null } | null;
+};
+
+export type PrerunEngineCheck = {
+    model: string;
+    status: "verified_model" | "missing" | "unverified" | "incompatible";
+    resolvedModel?: string;
+    workflowRevision?: string;
+    /** A model descriptor does not attest the installed node set of the eventual execution worker. */
+    runner: "not_verified";
+};
+
 export type PrerunSegment = {
+    engineCheck?: PrerunEngineCheck;
     /** Position in the episode, independent of the requested subset. */
     episodeIndex?: number;
     dependencyIssue?: string;
+    compilationIssues?: string[];
+    inputWarnings?: string[];
+    dialogueWarnings?: DialogueAwareWarning[];
+    videoGeometry?: PrerunVideoGeometry;
+    resolutionIntent?: { tier: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier; aspectRatio: unknown };
+    /** Concrete size supplied by an explicit episode/batch request, not a default estimate. */
+    resolutionRequest?: { width: number; height: number };
+    /** A planned runtime tail frame already owns its final slot, before upload exists. */
+    runtimeImageCount?: number;
+    taskMode?: string;
     nodeId: string;
     segmentId: string;
     /** 画布 Clip 段 id（与 segmentId 不同源时可分别定位制作台段卡与画布节点）。 */
@@ -60,6 +87,7 @@ export type PrerunSegment = {
 };
 
 export type PrerunItem = {
+    engineCheck?: PrerunEngineCheck;
     index: number;
     nodeId: string;
     segmentId: string;
@@ -70,9 +98,12 @@ export type PrerunItem = {
     episodeId?: string;
     /** 本段启用的参考图绑定数（ Picture 标签缺失类失败项的定位信息）。 */
     referenceCount?: number;
+    videoGeometry?: PrerunVideoGeometry;
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
+    /** Exact original lines and internal locator IDs accompany shortened display issues. */
+    dialogueWarnings?: DialogueAwareWarning[];
     /** 影策 spec：模型 + 时长等可读规格。 */
     spec?: string;
     /** 影策 quote：本地无计价，标注跳过，不伪造数字。 */
@@ -81,6 +112,8 @@ export type PrerunItem = {
 };
 
 export type PrerunReport = {
+    /** Exact batch execution identity, issued only for a successful Studio preflight. */
+    planHash?: string;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -143,20 +176,33 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
     for (const [index, segment] of input.segments.entries()) {
         let level: "ok" | "warning" | "error" = "ok";
         const issues: string[] = [];
-        const fail = (message: string) => { issues.push(truncateRunes(message, 160)); level = "error"; };
-        const warn = (message: string) => {
+        const dialogueMessages = new Set(segment.dialogueWarnings?.map(row => row.message));
+        const seen = new Set<string>();
+        const recordIssue = (message: string) => {
+            if (seen.has(message) || dialogueMessages.has(message)) return;
+            seen.add(message);
             issues.push(truncateRunes(message, 160));
+        };
+        const fail = (message: string) => { recordIssue(message); level = "error"; };
+        const warn = (message: string) => {
+            recordIssue(message);
             if (level === "ok") level = "warning";
         };
 
         if (segment.dependencyIssue) fail(segment.dependencyIssue);
+        segment.compilationIssues?.forEach(fail);
+        segment.inputWarnings?.forEach(warn);
+        // Preserve the old warning level, even if another hard issue makes
+        // this entire segment red. Structured warnings render separately.
+        if (segment.dialogueWarnings?.length && level === "ok") level = "warning";
 
         const references = (Array.isArray(segment.references) ? segment.references : []).filter(ref => ref && ref.enabled !== false);
-        const imageReferences = references.filter(isImage);
+        const runtimeImageCount = segment.runtimeImageCount || 0;
+        const imageReferenceCount = references.filter(isImage).length + runtimeImageCount;
 
         // 1. 参考连线可用性：与影策 cloudAgentMediaReference 同款，失败即 error。
         //    只为「可用」的引用计数，与影策 counts[field]++ 只在成功分支执行一致。
-        const fieldCounts = { images: 0, videos: 0, audios: 0 };
+        const fieldCounts = { images: runtimeImageCount, videos: 0, audios: 0 };
         for (const reference of references) {
             const label = truncateRunes(String(reference.label || reference.storageKey || "未命名参考"), 30);
             const media = reference.media;
@@ -189,13 +235,11 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         const prompt = String(segment.prompt ?? "");
         const used = pictureOrdinals(prompt);
         for (const ordinal of used) {
-            if (ordinal > fieldCounts.images) fail(`提示词里的 <Picture ${ordinal}> 没有对应的参考连线`);
+            if (ordinal < 1 || ordinal > fieldCounts.images) fail(`提示词里的 <Picture ${ordinal}> 没有对应的参考连线`);
         }
-        if (imageReferences.length > 0 && used.length === 0) {
-            fail(`已绑定 ${imageReferences.length} 张参考图，但提示词没有 <Picture N> 标签，参考图不会进入视频`);
-        } else if (used.length > 0 && used.length < imageReferences.length) {
-            const unused = Array.from({ length: imageReferences.length }, (_, i) => i + 1).filter(ordinal => !used.includes(ordinal));
-            warn(`本段绑定了 ${imageReferences.length} 张参考图，提示词未引用 <Picture ${unused.join(">、<Picture ")}>，这些参考图可能不进入视频`);
+        if (imageReferenceCount && used.length < imageReferenceCount) {
+            const unused = Array.from({ length: imageReferenceCount }, (_, i) => i + 1).filter(ordinal => !used.includes(ordinal));
+            warn(`提示词未点名 <Picture ${unused.join(">、<Picture ")}>；这些图仍会随请求提交，建议说明各图用途。`);
         }
 
         // 3. 提示词长度（影策阈值 16000 字符，按 Unicode 码点计）。
@@ -203,7 +247,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         if (Array.from(prompt).length > limit) fail(`提示词超过 ${limit} 字符`);
 
         // 4. 无参考图判定（影策 video/image 两种 mode）。
-        if (mode === "video" && imageReferences.length === 0) {
+        if (mode === "video" && imageReferenceCount === 0 && segment.taskMode !== "t2v") {
             if (input.hasAvailableAssets) {
                 // 资产页已有可用参考图，段却 0 绑定 = 「参考图就绪但没绑进段」断链。
                 // 这是最该拦截的组合：放行会让参考图永远不进视频（对齐用户"参考图压根没进视频"投诉）。
@@ -222,17 +266,23 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         const model = String(segment.model || input.model || "");
         const spec = [model, duration > 0 && Number.isFinite(duration) ? `${duration}秒` : ""].filter(Boolean).join(" · ");
         const item: PrerunItem = {
+            ...(segment.engineCheck ? { engineCheck: segment.engineCheck } : {}),
             index: segment.episodeIndex ?? index,
             nodeId: String(segment.nodeId || ""),
             segmentId: String(segment.segmentId || ""),
             ...(segment.clipId ? { clipId: String(segment.clipId) } : {}),
             ...(segment.targetId ? { targetId: String(segment.targetId) } : {}),
             ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
-            referenceCount: imageReferences.length,
+            referenceCount: imageReferenceCount,
+            ...(segment.videoGeometry ? { videoGeometry: segment.videoGeometry } : {}),
             title: truncateRunes(String(segment.title || `第 ${index + 1} 段`), 60),
             status: level,
         };
         if (issues.length) item.issues = issues;
+        if (segment.dialogueWarnings?.length) {
+            const unique = new Map(segment.dialogueWarnings.map(row => [JSON.stringify([row.code, row.dialogue?.utteranceId, row.dialogue?.shots, row.message]), row]));
+            item.dialogueWarnings = [...unique.values()];
+        }
         if (spec) item.spec = spec;
         if (model) item.quote = "跳过：本地无计价准入，不产生费用";
         if (model || input.pricingSkipped) item.note = "本地无计价/准入试算，跳过；体检不创建任务、不扣费";

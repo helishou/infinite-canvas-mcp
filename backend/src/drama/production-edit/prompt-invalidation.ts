@@ -1,6 +1,6 @@
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../../db.js";
-import { cascadeSerialSegmentInvalidation, markSegmentInputChanged } from "../../segment-prompt-events.js";
+import { markSegmentInputChanged } from "../../segment-prompt-events.js";
 import { record } from "./contract.js";
 
 type Source = DirectorProduction["source"];
@@ -31,6 +31,13 @@ function changedIds(previous: Row[], current: ReadonlyMap<string, Row>) {
 export function planPromptInvalidation(before: Source, after: Source) {
     const shots = index(rows(after.shots));
     const changedShots = changedIds(rows(before.shots), shots);
+    const changedUtterances = changedIds(rows(before.utterances), index(rows(after.utterances)));
+    for (const [id, shot] of shots) {
+        if (Array.isArray(shot.utterance_refs) && shot.utterance_refs.some(ref => {
+            const key = typeof ref === "string" ? ref : String(record(ref).utterance_id || record(ref).utteranceId || record(ref).id || "");
+            return changedUtterances.has(key);
+        })) changedShots.add(id);
+    }
     const changedSubjects = changedIds(rows(before.subject_registry), index(rows(after.subject_registry)));
     if (changedSubjects.size) for (const [id, shot] of shots) {
         if (rows(shot.subject_usages).some(use => changedSubjects.has(String(use.subjectId || "")))) changedShots.add(id);
@@ -54,20 +61,15 @@ export function planPromptInvalidation(before: Source, after: Source) {
 /** Called only inside the episode production write transaction. */
 export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string, before?: Source, after?: Source) {
     if (!before || !after) return;
-    const { segmentIds, direct, lastChanged } = planPromptInvalidation(before, after);
-    if (!direct.length) return;
+    const { segmentIds, direct } = planPromptInvalidation(before, after);
+    const live = new Set(segmentIds);
+    const deleted = rows(before.segments).map(segment => String(segment.id || "")).filter(id => id && !live.has(id));
+    if (!direct.length && !deleted.length) return;
     try {
-        for (const id of direct) markSegmentInputChanged(db.db, episodeId, id);
-        const dramaId = db.getDramaEpisode(episodeId)?.dramaId;
-        if (dramaId && record(db.getSetting(`drama.pipeline.options.${dramaId}`)).independent === true) return;
-        cascadeSerialSegmentInvalidation(db.db, episodeId, lastChanged, segmentIds, new Map());
-        if (lastChanged === segmentIds.length - 1) return;
-        const now = new Date().toISOString();
-        const cancel = db.db.prepare(`UPDATE drama_pipeline_jobs SET status='canceled', error=NULL, task_id=NULL, finished_at=?, updated_at=?
-            WHERE episode_id=? AND kind='segment_prompt' AND status='queued' AND dedupe_key=?`);
-        for (const id of segmentIds.slice(lastChanged + 1)) cancel.run(now, now, episodeId, `${episodeId}|${id}`);
+        for (const id of [...direct, ...deleted]) markSegmentInputChanged(db.db, episodeId, id);
+        // Do not cancel other segments just because they follow the edited one.
+        // Actual video dependencies are reevaluated by QueueIndex.
     } catch (error) {
-        // Pre-54 databases have no prompt-state table. Any other failure MUST roll the edit back.
         if (!(error instanceof Error) || !/no such table: episode_segment_prompt_states/i.test(error.message)) throw error;
     }
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -142,7 +143,7 @@ function imageSourceFixture() {
     const now = new Date().toISOString();
     db.upsertMediaFile({ storageKey: "image:src", filePath: file, mimeType: "image/png", bytes: bytes.length,
         width: 8, height: 8, durationMs: null, createdAt: now,
-        sha256: "0".repeat(64) });
+        sha256: createHash("sha256").update(bytes).digest("hex") });
     db.upsertCanvasFolder({ id: "drama", name: "剧目", isDrama: true, createdAt: now });
     const shared = ensureProductionCanvas(db, "shared-assets", "drama");
     db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "add_node", id: "shared-char", nodeType: "character",

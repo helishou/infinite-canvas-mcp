@@ -27,6 +27,8 @@ export type ChapterDemandRef = { id: string; name: string };
 export type ChapterDemandPromptInput = {
     chapterTitle: string;
     chapterBody: string;
+    /** 已核验的时码表行数；普通小说不传。 */
+    timedShotCount?: number;
     /**
      * 节奏档位（rapid/fast/standard/relaxed/slow，或中文档名）：决定拆镜提示词里的单镜时长带，
      * 与 planChapterStoryboard 的 ShotMs 硬夹共用同一套 pacingRules。不传按 relaxed（与拆镜默认一致）。
@@ -60,6 +62,14 @@ export type ChapterDemandPromptInput = {
     cliffhanger?: string;
     /** 本集场次与时间信息（影策 time/setting 提示），帮助模型分场。 */
     sceneHints?: string;
+    /** 拆镜技能槽名（技能块与工具指令的显示名）。 */
+    skillName?: string;
+    /**
+     * 技能正文：调用方已解析出全文时直接内联进提示词，不再让模型跑 skill_view 工具回合。
+     * 静默会话（silent session）里工具回合实测会停摆到 ACP 看门狗上限（30 分钟零流式事件），
+     * 而纯文本回合分钟级完成；正文已在手时多这一跳只是把正常生成拖死。
+     */
+    skillContent?: string;
 };
 
 const DEFAULT_MAX_SHOT_SECONDS = 5; // H3 单段上限 15 秒；单镜压到 5 秒，才能让一段装下 2–3 个镜头而不是一镜独占一段
@@ -87,16 +97,21 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
     const scenes = input.sceneRefs?.length
         ? input.sceneRefs.map(item => `- scene_id: "${item.id}"（场景名：${item.name}）`).join("\n")
         : environments;
+    const numbered = !!input.timedShotCount;
+    const skillName = String(input.skillName || "").trim();
+    const skillContent = String(input.skillContent || "").trim();
     const systemLines = [
-        "你可以调用工具。写镜头正文前，先调用 skill_view(name=\"mr-li-shot-craft\") 读取镜头规则（站位、文戏/动作戏镜头语法、过肩句式、一镜一事等），按其中的规则写镜头；需要具体技法（摄影机运动、景别、轴线、运镜动作）时，再用 skill_view(name=\"mr-li-shot-craft\", file_path=\"references/cinematic-technique.json\") 按语义检索相关技法卡，只取所需条目化进镜头，不整文件引用。读完技能后再输出下面的 JSON。",
         "你是短剧分镜编剧。把给定章节改写成可拍摄的分镜草案，只输出一个 JSON 对象，不要解释、不要 Markdown 围栏。",
         "JSON 结构：",
-        '{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}',
+        `{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{${numbered ? '"sourceShotNumber":原表镜号整数,' : ""}"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}`,
         "硬性要求：",
-        `1. 每个 beat 的 seconds 是时长提示：${pacingBandText}单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
-        "3b. 单镜台词超过约 16 字时，必须拆成两个或更多连续 beat，每个 beat 只带其中一段逐字台词并给出 speaker，各自配独立的画面与景别；不要把一个长句塞进一个 beat 并把 seconds 拉到 6 秒以上。",
+        numbered ? `1. 原文含有已排定时码的分镜表。每一行只生成一个 beat，严格按原镜号顺序逐一填写 sourceShotNumber，首镜为 1。seconds 抄录每行时长。总镜数：${input.timedShotCount}。`
+            : `1. 每个 beat 的 seconds 是时长提示：${pacingBandText}单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
+        numbered ? `3b. 禁止增删、调序、拆镜或并镜，包括长台词和多人对白。`
+            : "3b. 单镜约 16 字是语速参考，不能按字数截断。长句沿句号、分号或自然停顿拆成连续 beat，不拆开词语、姓名、数字与单位。每镜写 speaker 和原文的连续片段，各自配独立的画面与景别。顺序拼回必须逐字等于整句，尤其保留停顿后的后半句和句尾。",
         "2. environmentId 只能填下面场景清单里 environmentId: 后面引号中的 ID 原值（只填 ID，不要带引号、场景名或「｜」）；清单为空时才允许留空串。",
-        "3. 原文里每段引号内的对白都必须逐字提取到某个 beat 的 dialogue，并同时给出 speaker；这是硬要求，不是可选项。宁可把带对白的段落拆成独立镜头，也不要把台词省略或只写进 visual 叙述。",
+        numbered ? `3. 只从本行台词列取第一句逐字对白及 speaker，多句由系统按原表完整写入；只有音效则留空。不要把简介、动作和提示词的引号当成台词。`
+            : "3. 原文里每段引号内的对白都必须逐字提取到某个 beat 的 dialogue，并同时给出 speaker；这是硬要求，不是可选项。宁可把带对白的段落拆成独立镜头，也不要把台词省略或只写进 visual 叙述。",
         "3c. 旁白（画外音）默认不用，是稀有例外而非凑台词数的手段：只有原文明示由叙述者讲述、或承担时间跳跃/因果交代且画面无法表达的句子才可设旁白；绝不自动新增旁白、不用旁白复述画面或补充解说——无对白的镜头就静音。旁白只能逐字摘取原文已有叙述句、speaker 填「旁白」，不得自写或编造。特别注意：角色说的话、惊呼、系统提示、问答，无论多短，都是角色对白，必须用真实角色名作 speaker，禁止标成「旁白」；判断依据是这句话在原文里是谁说的，不是它像不像叙述。",
         "4. demand 是给人看的需求正文：【场景：X】与【时间：Y】各占一行（不要写在同一行），每个镜头用【镜头 N】单独起行，镜头正文原样叙述，不要写 JSON。",
         "5. 不要新增原文没有的人物关系；不要写音乐、字幕、转场特效。",
@@ -117,6 +132,16 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         const targetSeconds = Number(input.episodeSeconds);
         systemLines.push(
             `7. 目标单集约 ${targetSeconds} 秒：影策估算约 ${ShotTarget(targetSeconds, PacingRelaxed)} 镜、${LineTarget(targetSeconds, DialogueStandard)} 条角色台词（不含旁白）。这是软参考，按剧情实际需要取舍；原文没几句对白就宁可少，不要靠新增旁白凑数。`,
+        );
+    }
+    // 技能注入单点：正文已在手就内联（免工具回合），只有名字才留 skill_view 指令，都没有就不提技能。
+    if (skillContent) {
+        systemLines.push(
+            `【分镜技能：${skillName || "镜头设计"}】\n按下面的方法写镜头（技能讲的是方法，最终输出结构一律以本提示词给定的 JSON schema 为准，不要改用技能里的字段名）：\n<skill>\n${skillContent}\n</skill>`,
+        );
+    } else if (skillName) {
+        systemLines.push(
+            `你可以调用工具。写镜头正文前，先调用 skill_view(name="${skillName}") 读取镜头规则（站位、文戏/动作戏镜头语法、过肩句式、一镜一事等），按其中的规则写镜头；需要具体技法（摄影机运动、景别、轴线、运镜动作）时，再按语义检索技能参考文件，只取所需条目化进镜头，不整文件引用。读完技能后再输出下面的 JSON。`,
         );
     }
     systemLines.push("角色清单：", characters);
@@ -251,6 +276,57 @@ function filterRefIds(value: unknown, allowed?: Set<string>, refs?: ChapterDeman
  * `environments` 给定时会校验 environmentId 是否在清单内（模型最容易在这里瞎编）。
  * 结构化引用 id 同样走白名单：编造的 character_ids / prop_ids / scene_id 一律丢弃。
  */
+/** Remove only commas before a closing container, outside quoted strings.
+ * Parsing afterward is still strict, with no synthetic closing delimiters.
+ */
+export function normalizeChapterDemandTrailingCommas(text: string): string {
+    let result = "", quoted = false, escaped = false;
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (quoted) {
+            result += char;
+            if (escaped) escaped = false;
+            else if (char === "\\") escaped = true;
+            else if (char === '"') quoted = false;
+            continue;
+        }
+        if (char === '"') quoted = true;
+        if (char === ",") {
+            let next = i + 1;
+            while (next < text.length && /\s/.test(text[next])) next++;
+            if (text[next] === "}" || text[next] === "]") continue;
+        }
+        result += char;
+    }
+    return result;
+}
+
+/** Repair only missing presentation text in an otherwise complete storyboard.
+ * This does not invent shots, alter dialogue, or relax the strict normal parser.
+ */
+export function restoreMissingChapterDemandText(text: string): string | null {
+    const record = parseDemandRecord(String(text ?? ""));
+    if (!record || asText(record.demand) || !Array.isArray(record.scenes) || !record.scenes.length) return null;
+    const lines: string[] = [];
+    let ordinal = 0;
+    for (const item of record.scenes) {
+        if (!item || typeof item !== "object") return null;
+        const scene = item as Record<string, unknown>;
+        const name = asText(scene.sceneName) || asText(scene.environmentId);
+        if (!name || !Array.isArray(scene.beats) || !scene.beats.length) return null;
+        lines.push(`【场景：${name}】`);
+        for (const item of scene.beats) {
+            if (!item || typeof item !== "object") return null;
+            const beat = item as Record<string, unknown>;
+            const visual = asText(beat.action) || asText(beat.visual);
+            if (!visual) return null;
+            const dialogue = asText(beat.dialogue), speaker = asText(beat.speaker);
+            lines.push(`【镜头 ${++ordinal}】`, visual, ...(dialogue ? [`${speaker ? speaker + "：" : ""}${dialogue}`] : []));
+        }
+    }
+    return JSON.stringify({ ...record, demand: lines.join("\n") });
+}
+
 export function parseChapterDemand(text: string, options: ChapterDemandParseOptions = {}): ChapterDemandDraft {
     const record = parseDemandRecord(String(text ?? ""));
     if (!record) throw new Error("CHAPTER_DEMAND_JSON: 回包里没有可解析的 scenes JSON 对象");
@@ -280,6 +356,10 @@ export function parseChapterDemand(text: string, options: ChapterDemandParseOpti
             if (rawSceneId.includes("｜") && options.allowedSceneIds && !options.allowedSceneIds.has(rawSceneId)) rawSceneId = rawSceneId.split("｜")[0].trim();
             const sceneId = options.allowedSceneIds && rawSceneId && !options.allowedSceneIds.has(rawSceneId) ? "" : rawSceneId;
             return {
+                // 一旦回填了镜号，非法值也要保留为不匹配，不能降级成无编号匹配。
+                ...(row.sourceShotNumber !== undefined
+                    ? { sourceShotNumber: Number.isSafeInteger(row.sourceShotNumber) ? Number(row.sourceShotNumber) : 0 }
+                    : {}),
                 title: asText(row.title) || `镜头 ${beatIndex + 1}`,
                 visual: asText(row.visual),
                 camera: asText(row.camera),

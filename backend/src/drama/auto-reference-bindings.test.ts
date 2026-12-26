@@ -61,3 +61,11 @@ test("duplicate <Picture N> labels are renumbered after the current max without 
     assert.deepEqual(merged.map(item => item.label), ["<Picture 1>", "<Picture 2>", "<Picture 4>", "<Picture 3>"], "kept labels stay, duplicate shifts after max");
     assert.deepEqual(merged.map(item => item.assetId), ["A", "B", "C", "D"]);
 });
+test("formal pictures do not collapse multiple outfits for one asset or different Subjects sharing media", () => {
+    const first = { id: "host-winter", assetId: "shared", subjectId: "host", pictureBindingId: "winter", storageKey: "image:white", sourceNodeId: "lender" };
+    const second = { ...first, id: "host-summer", pictureBindingId: "summer", storageKey: "image:black" };
+    const lender = { ...first, id: "lender-white", subjectId: "lender", pictureBindingId: "portrait" };
+    const result = mergeAutoReferenceBindings([first], [second, lender, first]);
+    assert.deepEqual(result.map(row => row.id), [first.id, second.id, lender.id]);
+    assert.deepEqual(mergeAutoReferenceBindings(result, [first, second, lender]), result);
+});

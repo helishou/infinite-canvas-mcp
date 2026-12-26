@@ -7,8 +7,10 @@ import { CANVAS_GENERATION_PATH, canvasTaskActionPath, canvasTaskPath } from "@b
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
+import { buildMediaCheckpoint } from "../drama/media-recovery.js";
 import { CanvasAudioDispatcher } from "../canvas/audio-dispatcher.js";
 import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
+import { CanvasH3Runner } from "../canvas/h3-runner.js";
 import { CanvasVideoDispatcher } from "../canvas/video-dispatcher.js";
 import { channelConcurrency } from "../canvas/channel-concurrency.js";
 import { CanvasGenerationService } from "../canvas/generation-service.js";
@@ -45,8 +47,10 @@ async function fixture(t: TestContext) {
     app.use(express.json());
     registerCanvasGenerationRoutes(app, new CanvasGenerationService({} as never, stores, events, text, video, undefined, audio));
     registerGenerationLogHttpRoutes(app, { db, stores, events });
+    const runner = new CanvasH3Runner(stores, events, video);
+    let cancelH3: ((id: string) => ReturnType<typeof stores.tasks.create>) | undefined;
     registerTaskLifecycleHttpRoutes(app, { db, stores, events, deps: {
-        cancelTask: task => task.kind === "canvas-video" ? video.cancel(task.id) : task.kind === "canvas-text" ? text.cancel(task.id) : audio.cancel(task.id),
+        cancelTask: task => task.kind === "canvas-h3-run" ? (cancelH3 ? cancelH3(task.id) : runner.cancel(task.id)) : task.kind === "canvas-video" ? video.cancel(task.id) : task.kind === "canvas-text" ? text.cancel(task.id) : audio.cancel(task.id),
         retryTask: task => audio.retry(task),
     } });
     const server = app.listen(0, "127.0.0.1");
@@ -63,7 +67,7 @@ async function fixture(t: TestContext) {
         assert.equal(response.status, status, result.error);
         return result;
     }
-    return { db, stores, calls, request, video };
+    return { db, stores, calls, request, video, setH3Cancel: (fn: typeof cancelH3) => { cancelH3 = fn; } };
 }
 
 for (const [mode, model, bucket] of [
@@ -104,7 +108,8 @@ for (const [mode, model, bucket] of [
             assert.deepEqual(logs, [closed]);
             assert.deepEqual(logs.map((log: { status: string }) => log.status), ["cancelled"]);
             assert.equal(logs[0].waitReason, undefined);
-            assert.equal((await request(canvasTaskActionPath(id, "cancel"), {}, 409)).code, "TASK_TERMINAL");
+            if (mode === "video") assert.equal((await request(canvasTaskActionPath(id, "cancel"), {})).task.status, "cancelled");
+            else assert.equal((await request(canvasTaskActionPath(id, "cancel"), {}, 409)).code, "TASK_TERMINAL");
         } finally { release(); await flush(); }
     });
 }
@@ -112,7 +117,7 @@ for (const [mode, model, bucket] of [
 test("视频选路 await 中取消也不能复活或请求引擎", async t => {
     const { db, calls, video } = await fixture(t);
     const { taskId } = video.start({ projectId: "p", nodeId: "source", prompt: "movie", model: "local::movie" });
-    video.cancel(taskId);
+    await video.cancel(taskId);
     await flush();
     assert.deepEqual(calls, []);
     assert.equal(db.getTask(taskId)?.status, "cancelled");
@@ -174,4 +179,128 @@ test("音频成功回执可重放，已清理任务 ID 和不匹配请求不能�
     assert.equal(gone.code, "TASK_HISTORY_PRUNED");
     assert.equal(db.getTask("audio-pruned"), null);
     assert.deepEqual(calls, ["audio-child-audio-key"]);
+});
+
+test("核对原任务回执时只读取持久状态，不读取事件历史或引擎预览", async t => {
+    const { stores, request } = await fixture(t);
+    const id = "receipt-while-engine-unavailable";
+    stores.tasks.create(id, "canvas-video", { projectId: "p", nodeId: "source", segmentId: "clip" }, {});
+    const history = t.mock.method(stores.tasks, "events", () => {
+        throw new Error("receipt must not consult the event store");
+    });
+    const result = await request(canvasTaskPath(id) + "?view=receipt");
+    assert.equal(result.task.id, id);
+    assert.equal(result.task.status, "queued");
+    assert.equal(result.task.projectId, "p");
+    assert.equal(result.task.segmentId, "clip");
+    assert.equal("preview" in result, false);
+    assert.equal("events" in result, false);
+    assert.equal(history.mock.callCount(), 0);
+    t.mock.restoreAll();
+
+    // Failed archival remains distinguishable from a failed generation.
+    const checkpoint = buildMediaCheckpoint({ media: [{ storageKey: "video:fixture", mimeType: "video/mp4" }] }, "archive")!;
+    stores.tasks.update(id, { status: "failed", params: { mediaRecovery: checkpoint }, error: "save failed" });
+    const failed = await request(canvasTaskPath(id) + "?view=receipt");
+    assert.equal(failed.task.canRecoverMedia, true);
+    assert.equal(failed.task.recoveryStage, "archive");
+    assert.equal("mediaRecovery" in failed.task.params, false);
+    assert.equal((await request(canvasTaskPath("missing") + "?view=receipt", undefined, 404)).code, "TASK_NOT_FOUND");
+});
+
+test("轻量任务轮询不加载正文，保留终态与原任务不存在语义", async t => {
+    const { db, stores, request } = await fixture(t);
+    const id = "studio-prompt-status-only";
+    stores.tasks.create(id, "canvas-text", { prompt: "大量制作稿".repeat(10_000) }, {});
+    const taskRead = t.mock.method(db, "getTask", () => { throw new Error("must not hydrate task"); });
+    const statusPath = canvasTaskPath(id) + "/status";
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "queued" } });
+    db.db.prepare("UPDATE tasks SET status='succeeded' WHERE id=?").run(id);
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "succeeded" } });
+    const absent = await request(canvasTaskPath("missing") + "/status", undefined, 404);
+    assert.equal(absent.code, "TASK_NOT_FOUND");
+    assert.equal(taskRead.mock.callCount(), 0);
+});
+
+test("H3 停止 HTTP 回执以本地持久状态为准", async t => {
+    const { stores, calls, request, setH3Cancel } = await fixture(t);
+    const id = "h3-batch";
+    stores.tasks.create(id, "canvas-h3-run", { projectId: "p" }, {});
+    const old = stores.tasks.update(id, { status: "running", result: { stopAfterCurrent: true } });
+    setH3Cancel(() => old);
+    const path = canvasTaskActionPath(id, "cancel");
+    const pending = await request(path, {}, 409);
+    assert.equal(pending.code, "TASK_CANCEL_NOT_APPLIED");
+    assert.deepEqual(pending.task, { id, status: "running" });
+
+    setH3Cancel(target => { stores.tasks.cancel(target); return old; });
+    const response = await request(path, {});
+    assert.equal(response.task.id, id);
+    assert.equal(response.task.status, "cancelled");
+    assert.deepEqual((await request(canvasTaskPath(id) + "/status")).task, { id, status: "cancelled" });
+    assert.deepEqual(calls, []);
+});
+
+test("停止请求经过真实 H3 runner，旧 Tela 停止挂起的父子任务也能在画布收口", async t => {
+    const { db, stores, calls, request } = await fixture(t);
+    const parentId = "legacy-tela-batch";
+    const childId = "legacy-tela-video";
+    const plan = { nodeId: "h3", segmentId: "clip" };
+    db.createCanvasProject({ id: "tela", nodes: [{
+        id: plan.nodeId, type: "minimax-h3", metadata: {
+            status: "loading", runtimeTaskId: parentId, segments: [
+                { id: plan.segmentId, status: "loading", parentTaskId: parentId, runtimeTaskId: childId },
+                { id: "next", status: "queued", parentTaskId: parentId },
+            ],
+        },
+    }], connections: [] });
+    stores.tasks.create(parentId, "canvas-h3-run", { projectId: "tela", nodeId: plan.nodeId }, {});
+    stores.tasks.update(parentId, { status: "running", result: { plans: [plan], currentChildTaskId: childId, stopAfterCurrent: true } });
+    stores.tasks.create(childId, "canvas-video", {}, { parentTaskId: parentId, canvasBinding: { projectId: "tela", ...plan } });
+    stores.tasks.update(childId, { status: "running" });
+    stores.tasks.addEvent(childId, "engine_submitted", { engineTaskId: "remote", model: "tela-h3", baseUrl: "http://127.0.0.1:0" });
+    const path = canvasTaskActionPath(parentId, "cancel");
+    for (let attempt = 0; attempt < 2; attempt++) assert.equal((await request(path, {})).task.status, "cancelled");
+    assert.equal(stores.tasks.get(childId)?.status, "cancelled");
+    const [node] = stores.projects.get("tela")!.nodes as Array<{ metadata: { runtimeTaskId: string; segments: Array<{ status: string; runtimeTaskId?: string }> } }>;
+    assert.equal(node.metadata.runtimeTaskId, "");
+    assert.deepEqual(node.metadata.segments.map(clip => clip.status), ["cancelled", "cancelled"]);
+    assert.deepEqual(calls, []);
+});
+
+test("H3 本地停止：缺失父任务只解除原 Clip 旧绑定，活动子任务、换绑和相邻成片保持原样", async t => {
+    const { db, stores, request, calls } = await fixture(t);
+    const old = "absent-parent", path = canvasTaskActionPath(old, "cancel");
+    const binding = { projectId: "orphan-canvas", nodeId: "h3", segmentId: "a", childTaskId: "child" };
+    const clip = { id: "a", start: 0, duration: 5, parentTaskId: old, runtimeTaskId: "child", status: "loading", prompt: "保留正文", resultStorageKey: "keep.mp4" };
+    const other = { id: "b", start: 5, duration: 5, parentTaskId: "live", runtimeTaskId: "", status: "queued" };
+    db.createCanvasProject({ id: binding.projectId, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: {
+        runtimeTaskId: old, status: "loading", segments: [clip, other],
+    } }], connections: [] });
+    const saved = () => stores.projects.get(binding.projectId)!;
+    const snap = saved();
+    await request(path, {}, 404);
+    for (const mismatch of [{ segmentId: "b" }, { nodeId: "wrong" }, { projectId: "p" }, { childTaskId: "newer" }]) {
+        assert.equal((await request(path, { binding: { ...binding, ...mismatch } }, 409)).code, "TASK_BINDING_CHANGED");
+    }
+    stores.tasks.create("child", "canvas-video", { ...binding, parentTaskId: old }, {});
+    assert.equal((await request(path, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+    assert.deepEqual(saved(), snap);
+    stores.tasks.cancel("child");
+    const response = await request(path, { binding });
+    assert.equal(response.task, undefined, "do not invent a cancelled task");
+    assert.deepEqual(response.releasedBinding, { projectId: binding.projectId, nodeId: "h3", segmentId: "a", taskId: old });
+    const [node] = saved().nodes as Array<{ metadata: { runtimeTaskId: string; segments: any[] } }>;
+    assert.equal(node.metadata.runtimeTaskId, "live");
+    assert.deepEqual(node.metadata.segments[1], other);
+    assert.deepEqual(node.metadata.segments[0], { ...clip, runtimeTaskId: "", parentTaskId: "", status: "idle", progress: 0 });
+    assert.equal(stores.tasks.get(old), null);
+    assert.equal((await request(path, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+
+    const livePath = canvasTaskActionPath("live", "cancel");
+    stores.tasks.create("live", "canvas-h3-run", { projectId: binding.projectId, nodeId: "h3", segmentId: "b" }, {});
+    assert.equal((await request(livePath, { binding }, 409)).code, "TASK_BINDING_CHANGED");
+    assert.equal(stores.tasks.get("live")?.status, "queued");
+    assert.equal((await request(livePath, { binding: { ...binding, segmentId: "b", childTaskId: "" } })).task.status, "cancelled");
+    assert.deepEqual(calls, []);
 });

@@ -24,6 +24,31 @@ export function workflowAspectOption(field: WorkflowField, current: unknown, rou
 }
 
 /**
+ * 引擎渠道模型（/v1/models/{id} 上报字段）也展示通用参数：画布标准尺寸/宽高比
+ * 要同步进它上报的 width/height 字段值，否则后端会按「字段与目标尺寸冲突」拒绝，
+ * 或引擎按旧字段值出图。无宽高字段、尺寸为 auto（dimensions 为 null）或已一致时原样返回。
+ */
+export function syncEngineDimensionValues(
+    fields: WorkflowField[],
+    values: Record<string, unknown> | undefined,
+    dimensions: { width: number; height: number } | null,
+): Record<string, unknown> | undefined {
+    if (!dimensions || dimensions.width <= 0 || dimensions.height <= 0) return values;
+    const widthField = fields.find((field) => field.input === "width");
+    const heightField = fields.find((field) => field.input === "height");
+    if (!widthField && !heightField) return values;
+    const current = values || {};
+    const changed = (widthField && Number(current[widthField.id]) !== dimensions.width)
+        || (heightField && Number(current[heightField.id]) !== dimensions.height);
+    if (!changed) return values;
+    return {
+        ...current,
+        ...(widthField ? { [widthField.id]: dimensions.width } : {}),
+        ...(heightField ? { [heightField.id]: dimensions.height } : {}),
+    };
+}
+
+/**
  * 工作流若把 width / height 直接映射到节点输入，这两个字段就是最终像素尺寸。
  * 返回可直接写入画布 metadata.size 的 WxH；缺一项或值非法时返回 undefined。
  */

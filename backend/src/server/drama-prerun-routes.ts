@@ -1,3 +1,4 @@
+import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../canvas/h3-boundary-source.js";
 /**
  * 视频生成前只读体检的 HTTP 路由（忠实移植影策 cloudAgentHandleCanvasPreflight 的入口语义）。
  *
@@ -5,8 +6,18 @@
  * 不创建任务、不预留积分、不改 draft_json / canvas / media_files，带模型也不做计价试算。
  */
 import fs from "node:fs";
+import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
+import { h3VideoSettings } from "../canvas/h3-video-request.js";
+import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { projectH3Submission } from "../canvas/h3-child-submission.js";
+import { extractParams, type H3Segment } from "../canvas/h3-run-input.js";
+import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
+import { storyboardTargetKey } from "../drama/storyboard-track.js";
+import { createStores } from "../stores/index.js";
 import { type Request, type Response, type Router } from "express";
 import { z } from "zod";
+import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 
 import type { EpisodeProductionService } from "../drama/production.js";
 import {
@@ -15,6 +26,7 @@ import {
     type PrerunReference,
     type PrerunReport,
     type PrerunSegment,
+    type PrerunVideoGeometry,
 } from "../drama/video-prerun.js";
 
 const explicitTargetsSchema = z.array(z.object({
@@ -22,7 +34,8 @@ const explicitTargetsSchema = z.array(z.object({
     segmentId: z.string().min(1),
 }).strict()).min(1).max(200);
 type PrerunTarget = z.infer<typeof explicitTargetsSchema>[number];
-type PrerunOptions = { model?: string; includeAll?: boolean; targets?: PrerunTarget[] };
+const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true }).strict();
+type PrerunOptions = { model?: string; includeAll?: boolean; targets?: PrerunTarget[]; execution?: z.infer<typeof batchExecutionSchema> };
 
 const clipKey = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
 
@@ -72,22 +85,27 @@ export function collectVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
     options: PrerunOptions & { mediaOf?: (storageKey: string) => unknown } = {},
-): PrerunReport {
+): Promise<PrerunReport> {
     const resolveMedia = options.mediaOf || ((storageKey: string) => service.storageDatabase().getMediaFile(storageKey));
     return buildVideoPrerunReport(service, episodeId, options, resolveMedia);
 }
 
-function buildVideoPrerunReport(
+async function buildVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
     options: PrerunOptions,
     resolveMedia: (storageKey: string) => unknown,
-): PrerunReport {
+): Promise<PrerunReport> {
     const info = service.episodeInfo(episodeId);
     const canvasId = text(info.canvasId);
     if (!canvasId) throw new Error("PRERUN_CANVAS_MISSING: 本集尚未绑定画布，无法体检");
     const db = service.storageDatabase();
-    const project = db.getCanvasProject(canvasId);
+    const stores = createStores(db);
+    const planner = new H3RunPlanner(stores);
+    const derived = planner.projectWithDerivedStoryboard(canvasId);
+    const { project, stale, missingTiming, scheduleIssues, dialogueWarnings } = derived;
+    const defaults = planner.clips.defaults();
+    const aiConfig = stores.settings.get("ai.config");
     if (!project) throw new Error(`PRERUN_CANVAS_MISSING: 画布不存在 ${canvasId}`);
 
     const catalog = list((project as any).referenceCatalog);
@@ -129,19 +147,53 @@ function buildVideoPrerunReport(
             if (targets && checked.has(key)) throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 在画布中有重复身份，请刷新画布后重试");
             checked.add(key);
             let dependencyIssue: string | undefined;
-            const previous = clips[index - 1];
-            if (targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
-                const previousSelected = targets.has(clipKey(nodeId, text(previous.id)));
+            let dependencyWarning: string | undefined;
+            const dependency = h3PreviousClip(project, nodeId, segmentId, clips[index - 1] as H3Segment | undefined);
+            const previous = dependency.previous;
+            // Exact execution preflight owns dependency diagnostics and warnings.
+            // Legacy read-only checks still evaluate the same shared contract.
+            if (!options.execution && targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
+                const previousSelected = targets.has(clipKey(dependency.nodeId, text(previous.id)));
                 // Tail-frame execution already waits on that exact predecessor in a live task.
-                const waitingForTail = previous.tailFrameContinuation === true && Boolean(previous.parentTaskId)
-                    && ["queued", "loading"].includes(text(previous.status).toLowerCase());
-                if (!previousSelected && !waitingForTail && !text(previous.result).trim()) {
-                    const predecessorName = text(previous.title || previous.id);
-                    dependencyIssue = `本段启用了${previous.tailFrameContinuation === true ? "尾帧" : "视频"}续接，依赖上一段「${predecessorName}」的已归档视频。请先生成上一段，或核对衔接设置`;
+                if (!previousSelected && !planner.clips.canWaitForTail(canvasId, dependency.nodeId, previous)) {
+                    const archiveExists = (key: string) => planner.clips.hasSelectedArchive({ resultStorageKey: key });
+                    const problem = h3SourceMediaProblem(previous, archiveExists);
+                    const name = text(previous.title || previous.id || dependency.sourceTargetId || "未绑定");
+                    if (problem) dependencyIssue = `本段依赖上一段「${name}」：${problem}。请先核对该段，再复查本段。`;
+                    else {
+                        const warning = h3SourceMediaWarning(previous, archiveExists);
+                        if (warning) dependencyWarning = `本段依赖上一段「${name}」：${warning}`;
+                    }
                 }
             }
             const references: PrerunReference[] = [];
-            for (const binding of list(raw.referenceBindings)) {
+            const compilationIssues: string[] = [];
+            const authoredPrompt = text(raw.prompt);
+            let projectedPrompt = authoredPrompt;
+            let taskMode: string | undefined;
+            let runtimeImageCount = 0;
+            let manifest = list(raw.referenceBindings);
+            const params = extractParams(raw as H3Segment, options.execution?.params ?? {}, metadata, defaults);
+            const trackKey = storyboardTargetKey(nodeId, segmentId);
+            const dialogue = dialogueWarnings.get(trackKey) || [];
+            const inputWarnings: string[] = [];
+            if (dependencyWarning) inputWarnings.push(dependencyWarning);
+            const schedule = scheduleIssues.get(trackKey);
+            if (schedule) compilationIssues.push(schedule.message);
+            if (stale.includes(trackKey)) compilationIssues.push("分镜槽已变化，请更新本段提示词后再生成");
+            if (missingTiming.includes(trackKey)) compilationIssues.push("无法从正式镜头推导 Clip 时长，请核对镜头分组、帧数与帧率");
+            try {
+                const plan = projectH3Submission({ project, segment: raw as H3Segment, defaults,
+                    sceneDigest: key => stores.media.meta(key)?.sha256 || undefined }, params, aiConfig, previous as H3Segment | undefined);
+                const { selected, composite, editableReferences, useTailFrame } = plan;
+                taskMode = useTailFrame ? "ref2va" : plan.taskMode;
+                if (useTailFrame) inputWarnings.push("尾帧将作为 Ref2VA 运动参考提交，不会锁定首帧。请核对本段开场姿势、站位和持物。");
+                manifest = [...selected.imageRefs, ...selected.videoRefs, ...selected.audioRefs];
+                runtimeImageCount = useTailFrame ? 1 : 0;
+                projectedPrompt = authoredPrompt.trim() ? plan.prompt : authoredPrompt;
+                if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
+            } catch (error) { compilationIssues.push((error as Error).message); }
+            for (const binding of manifest) {
                 const assetId = text(binding.assetId);
                 let storageKey = text(binding.storageKey).trim();
                 if (!storageKey && assetId) storageKey = text(catalog.find(asset => text(asset.id) === assetId)?.storageKey).trim();
@@ -158,6 +210,14 @@ function buildVideoPrerunReport(
                     media: mediaState(storageKey, assetStatus, resolveMedia),
                 });
             }
+            let resolutionIntent: PrerunSegment["resolutionIntent"];
+            let resolutionRequest: PrerunSegment["resolutionRequest"];
+            try {
+                const settings = h3VideoSettings(raw as H3Segment, metadata, params, taskMode ?? "ref2va");
+                const tier = settings.params[H3_WORKFLOW_RESOLUTION_TIER];
+                if (isDramaVideoResolutionTier(tier)) resolutionIntent = { tier, aspectRatio: settings.params[H3_WORKFLOW_RESOLUTION_RATIO] };
+                else resolutionRequest = parseVideoPixelSize(settings.params.size) ?? undefined;
+            } catch { /* Formal timing diagnostics are emitted by the shared planner. */ }
             segments.push({
                 nodeId,
                 segmentId: segmentId || `${nodeId}:${index}`,
@@ -165,11 +225,12 @@ function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
+                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent, resolutionRequest,
                 title: text(raw.title || node.title),
-                prompt: text(raw.prompt || raw.promptText),
+                prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),
-                model: text(raw.modelName || raw.model) || undefined,
-                aspectRatio: text(raw.aspectRatio) || undefined,
+                model: text(options.execution ? params.selectedVideoModel : raw.selectedVideoModel || raw.modelName || raw.model || options.model || params.selectedVideoModel) || undefined,
+                aspectRatio: text(options.execution ? params.aspectRatio : raw.aspectRatio) || undefined,
                 references,
             });
         }
@@ -177,6 +238,51 @@ function buildVideoPrerunReport(
 
     if (targets && checked.size !== targets.size) {
         throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 已移除、改变归属或未同步，请刷新制作台后重试");
+    }
+
+    if (options.execution && !options.targets?.length) throw new Error("PRERUN_TARGETS_INVALID: 生成体检必须提供精确 Clip 范围");
+    const execution = options.execution && options.targets ? planner.preview({
+        projectId: canvasId,
+        nodeIds: [...new Set(options.targets.map(target => target.nodeId))],
+        segmentIds: [...new Set(options.targets.map(target => target.segmentId))],
+        requireMatchingOutput: true,
+        ...options.execution,
+    }, undefined, derived) : undefined;
+    if (execution) {
+        const byTarget = new Map(segments.map(segment => [clipKey(segment.nodeId, segment.segmentId), segment]));
+        const nodes = new Map(list(project.nodes).map(node => [text(node.id), list(record(node.metadata).segments)]));
+        for (const clip of execution.clips) {
+            const planned = clip.submissionVideo;
+            const row = byTarget.get(clipKey(clip.nodeId, clip.segmentId));
+            if (!row || !planned || (!row.resolutionIntent && (!planned.width || !planned.height))) continue;
+            const segment = nodes.get(clip.nodeId)?.find(candidate => candidate.id === clip.segmentId);
+            const key = text(segment?.resultStorageKey);
+            const tx = segment?.generationLogId ? stores.logs.get(text(segment.generationLogId)) : null;
+            const validReceipt = tx?.projectId === canvasId && tx.nodeId === clip.nodeId
+                && tx.segmentId === clip.segmentId && tx.status === "success" && tx.outputs.some(item => item.storageKey === key);
+            const prior = validReceipt && key ? stores.media.meta(key) : null;
+            const previous: PrerunVideoGeometry["previous"] = prior?.mimeType.startsWith("video/") && prior.width && prior.height
+                ? { width: prior.width, height: prior.height, durationMs: prior.durationMs } : null;
+            row.videoGeometry = {
+                requested: { width: planned.width ?? null, height: planned.height ?? null, mode: planned.mode, seconds: planned.durationSeconds,
+                    ...(row.resolutionIntent ? { tier: row.resolutionIntent.tier } : {}) },
+                previous,
+            };
+        }
+        for (const warning of execution.warnings) {
+            const segment = byTarget.get(clipKey(warning.nodeId, warning.segmentId));
+            if (!segment) throw new Error("PRERUN_TARGETS_INVALID: 执行计划与所选 Clip 不一致");
+            if (warning.dialogue) {
+                const list = segment.dialogueWarnings ??= [];
+                if (!list.some(row => row.code === warning.code && row.message === warning.message
+                    && row.dialogue?.utteranceId === warning.dialogue?.utteranceId)) list.push(warning);
+            } else if (!segment.inputWarnings?.includes(warning.message)) segment.inputWarnings?.push(warning.message);
+        }
+        for (const issue of execution.diagnostics) {
+            const segment = byTarget.get(clipKey(issue.nodeId, issue.segmentId));
+            if (!segment) throw new Error("PRERUN_TARGETS_INVALID: 执行计划与所选 Clip 不一致");
+            if (!segment.compilationIssues?.includes(issue.message)) segment.compilationIssues?.push(issue.message);
+        }
     }
 
     // 本集资产页是否有可用参考图：任一资产有 storageKey 且媒体就绪。
@@ -188,6 +294,10 @@ function buildVideoPrerunReport(
         return Boolean(state?.fileExists);
     });
 
+    // Cached/reused Clips need no new provider work. Keep the static material checks for those Clips.
+    const toExecute = execution && new Set(execution.clips.map(clip => clipKey(clip.nodeId, clip.segmentId)));
+    const checkedWorkflows = toExecute ? segments.filter(segment => toExecute.has(clipKey(segment.nodeId, segment.segmentId))) : segments;
+    await checkPrerunEngineWorkflows(checkedWorkflows, aiConfig);
     const report = planVideoPrerun({
         episodeId,
         segments,
@@ -198,8 +308,12 @@ function buildVideoPrerunReport(
         hasAvailableAssets,
         aspectRatio: text(record(draft.settings).videoAspectRatio) || undefined,
     });
+    if (checkedWorkflows.length) {
+        report.notes.push("只读核对本段目标渠道公布的模型工作流和参考槽；实际执行实例及其已安装节点未核验，不代表已试跑。");
+        report.next = report.ok ? "未发现已检查项目的阻断项；执行实例和必需节点仍需单独核验" : "请修正各段列出的失败项，或恢复目标引擎连接后重新体检";
+    }
     if (skipped > 0) report.notes.push(`${skipped} 段已有成功结果，按 skipCompleted 口径跳过体检`);
-    return report;
+    return report.ok && execution ? { ...report, planHash: execution.planHash } : report;
 }
 
 function handlePrerunError(res: Response, error: unknown) {
@@ -220,15 +334,17 @@ function handlePrerunError(res: Response, error: unknown) {
 }
 
 export function registerDramaPrerunRoutes(router: Router, service: EpisodeProductionService) {
-    const run = (req: Request, res: Response) => {
+    const run = async (req: Request, res: Response) => {
         try {
             const source = req.method === "GET" ? record(req.query) : record(req.body);
             const model = text(source.model).slice(0, 200);
             const includeAll = source.includeAll === true || source.includeAll === "1" || source.includeAll === "true";
             const selection = source.targets === undefined ? undefined : explicitTargetsSchema.safeParse(source.targets);
             if (selection?.success === false) throw new Error("PRERUN_TARGETS_INVALID: 请选择有效的画布节点和 Clip");
-            res.json(collectVideoPrerunReport(service, String(req.params.episodeId || ""), {
-                model: model || undefined, includeAll, targets: selection?.data,
+            const execution = source.execution === undefined ? undefined : batchExecutionSchema.safeParse(source.execution);
+            if (execution?.success === false || (execution && !selection)) throw new Error("PRERUN_TARGETS_INVALID: 生成体检参数或 Clip 范围无效");
+            res.json(await collectVideoPrerunReport(service, String(req.params.episodeId || ""), {
+                model: model || undefined, includeAll, targets: selection?.data, execution: execution?.data,
             }));
         } catch (error) {
             handlePrerunError(res, error);

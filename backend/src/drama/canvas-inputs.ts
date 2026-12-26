@@ -1,12 +1,14 @@
-import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-generation-context.js";
+import { clipDialogueWarnings } from "./clip-dialogue-window.js";
 import crypto from 'node:crypto';
 import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from '../canvas/h3-run-input.js';
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
+import { compileH3Submission } from '../canvas/h3-clip-compilation.js';
+import { assertStoryboardPanelsAvailable } from '../canvas/storyboard-composite.js';
 import { canonicalProduction, productionImageModel, productionSceneEntries, type EpisodeProductionData } from '@basketikun/canvas-agent/drama/production-contract';
-import { compileReferenceSubmission, assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
+import { assertReferenceCompilation, productionImageInput, REFERENCE_PROMPT_IDENTITY_ISSUE } from '@basketikun/canvas-agent/reference-contract';
 import { resolveH3Runtime, h3StoryboardIssues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
 import { resolveCanvasImageReferencesByIds } from '../canvas/image-references.js';
-import type { CanvasGenerationCommand } from '@basketikun/canvas-agent/generation-contract';
+import type { CanvasGenerationCommand, DialogueAwareWarning } from '@basketikun/canvas-agent/generation-contract';
 import type { CanvasProject } from '../db.js';
 import { productionSceneIdsForShots } from './production-layout.js';
 
@@ -29,7 +31,7 @@ export type CanvasExecutionTarget = {
 export type CanvasExecutionSnapshot = {
     schemaVersion: 1; inputBasis: 'canvas' | 'published'; canvasId: string; canvasRevision: number; sourceHash: string;
     project: CanvasProject; defaults: Record<string, unknown>; targets: CanvasExecutionTarget[];
-    blockedTargets: Array<{ targetId: string; code: string; message: string }>; warnings: Array<{ targetId: string; code: string; message: string }>;
+    blockedTargets: Array<{ targetId: string; code: string; message: string }>; warnings: Array<{ targetId: string } & DialogueAwareWarning>;
     planHash: string;
 };
 
@@ -61,9 +63,14 @@ export function effectiveTargetInput(project: CanvasProject, nodeId: string, seg
         const baseline = baselineReferences.find(baseline => baseline.nodeId === id && baseline.storageKey === ref.storageKey);
         return { ...ref, sourceNodeId: id, ...(baseline ? { role: baseline.role, assetId: baseline.assetId, assetVersion: baseline.assetVersion } : {}) };
     }));
-    const targetPromptEdited = metadata.productionImageProjection?.fieldHashes?.prompt && inputHash(metadata.prompt) !== metadata.productionImageProjection.fieldHashes.prompt;
-    const prompt = String(targetPromptEdited ? metadata.prompt : source.metadata?.prompt ?? source.metadata?.content ?? metadata.prompt ?? '');
-    return { prompt, compiledPrompt: appendScenePalettePrompt(prompt, sceneNodesByIds({ nodes: project.nodes }, referenceNodes)),
+    // The smart image editor writes composerContent, not the legacy prompt mirror.
+    const savedPrompt = (item: typeof node) => item.type === 'config' && item.metadata?.smart === true &&
+        typeof item.metadata.composerContent === 'string' ? item.metadata.composerContent : item.metadata?.prompt;
+    const targetPrompt = savedPrompt(node);
+    const targetPromptEdited = metadata.productionImageProjection?.fieldHashes?.prompt && inputHash(targetPrompt) !== metadata.productionImageProjection.fieldHashes.prompt;
+    const prompt = String(targetPromptEdited ? targetPrompt : savedPrompt(source) ?? source.metadata?.content ?? targetPrompt ?? '');
+    // Preserve the historical fingerprint shape for unaffected images, without deriving new prose.
+    return { prompt, compiledPrompt: prompt,
         model: String(source.metadata?.model || metadata.model || (defaults.canvasImageModels as Record<string, string> | undefined)?.[nodeId] || ''),
         params: { ...(source.metadata?.comfyParams || {}), ...Object.fromEntries(['size', 'quality', 'count', 'width', 'height', 'resolution', 'aspectRatio'].filter(key => source.metadata?.[key] !== undefined).map(key => [key, source.metadata[key]])) },
         references, referenceNodes, sourceNodeId: source.id };
@@ -71,7 +78,12 @@ export function effectiveTargetInput(project: CanvasProject, nodeId: string, seg
 
 /** Freeze saved content without requiring a ready compilation or approved media. */
 export function captureCanvasInputs(project: CanvasProject, data: EpisodeProductionData, targetIds: string[], defaults: Record<string, unknown>,
-    media: (key: string) => { filePath?: string } | null | undefined): CanvasExecutionSnapshot {
+    media: (key: string) => { filePath?: string; sha256?: string | null } | null | undefined): CanvasExecutionSnapshot {
+    const archiveMetadata = new Map<string, ReturnType<typeof media>>();
+    const mediaFor = (key: string) => {
+        if (!archiveMetadata.has(key)) archiveMetadata.set(key, media(key));
+        return archiveMetadata.get(key);
+    };
     defaults = { ...defaults, canvasImageModels: Object.fromEntries(Object.entries(data.director?.assets || {}).filter(([, asset]) => asset.nodeId).map(([id, asset]) => [asset.nodeId!, productionImageModel(data.settings, data.director?.source || {}, id)])) };
     const frozen = structuredClone(project);
     (frozen as any).canvasReferenceDigests = {};
@@ -125,6 +137,7 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
             let command: CanvasGenerationCommand;
             let compiledKeys: string[] | undefined;
             if (segmentId) {
+                for (const warning of clipDialogueWarnings(data.director?.source, id.slice("segment:".length))) warnings.push({ targetId: id, ...warning });
                 const segment = rows(node.metadata?.segments).find(segment => segment.id === segmentId);
                 const runtime = resolveH3Runtime(segment, {}, node.metadata || {}, defaults);
                 const issues = [...runtime.parameterIssues, ...h3StoryboardIssues(segment)];
@@ -132,7 +145,23 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 for (const ref of rows(segment.referenceBindings).filter(ref => ref.enabled !== false)) {
                     if (!ref.storageKey && selectedByNode.has(ref.sourceNodeId)) dependencies.push({ targetId: selectedByNode.get(ref.sourceNodeId)!, nodeId: ref.sourceNodeId, bindingId: ref.id });
                 }
-                if (!dependencies.length) { const compiled = compileReferenceSubmission(frozen, { ...segment, taskMode: runtime.params.taskMode }); assertReferenceCompilation(compiled); compiledKeys = compiled.references.map(ref => String(ref.storageKey || "")).filter(Boolean); }
+                const { compilation, composite, editableReferences } = compileH3Submission(
+                    frozen, segment, String(runtime.params.taskMode), key => mediaFor(key)?.sha256 || undefined);
+                // A future asset may fill an empty dependency, but cannot repair an
+                // authored citation already reassigned to a different binding.
+                const changedCues = compilation.issues.filter(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE);
+                if (changedCues.length) {
+                    blockedTargets.push({ targetId: id, code: REFERENCE_PROMPT_IDENTITY_ISSUE, message: changedCues.map(issue => issue.message).join('；') });
+                    continue;
+                }
+                if (!dependencies.length) {
+                    assertReferenceCompilation(compilation);
+                    if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, { meta: key => mediaFor(key) ?? null });
+                }
+                // Even while a dependency is pending, pin the already resolved input,
+                // not a superseded binding key. Numbering/slot validation waits for
+                // the completed dependency to be projected by the H3 run planner.
+                compiledKeys = [...new Set(editableReferences.flatMap(ref => ref.storageKey ? [ref.storageKey] : []))];
                 // Record even the built-in fallback so an old, unresolved batch can be distinguished from a new one.
                 const model = String(runtime.params.selectedVideoModel || '').trim() || H3_DEFAULT_SELECTED_VIDEO_MODEL;
                 command = { mode: 'video', operation: 'h3-run', projectId: project.id, nodeId, segmentId, model, skipCompleted: false, forceRegenerate: true, params: runtime.params };
@@ -146,17 +175,32 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 const model = image.model || data.settings.imageModels?.[id.slice(id.indexOf(':') + 1)] || data.settings.imageModel;
                 if (!model) throw new Error('请选择图片模型');
                 command = { mode: 'image', projectId: project.id, nodeId, sourceNodeId: image.sourceNodeId, model,
-                    prompt: image.compiledPrompt || image.prompt,
+                    prompt: image.prompt,
                     ...(image.params.size !== undefined ? { size: String(image.params.size) } : {}),
                     ...(image.params.quality !== undefined ? { quality: String(image.params.quality) } : {}),
                     ...(image.params.count !== undefined ? { count: Number(image.params.count) } : {}),
                     ...(image.params.width !== undefined ? { width: Number(image.params.width) } : {}),
                     ...(image.params.height !== undefined ? { height: Number(image.params.height) } : {}),
                     references: structuredClone(image.references), params: { ...image.params, writeBackToTarget: true }, inputBasis: 'canvas' };
+                // 脸锁接线：已建档角色的重 roll 把节点 primary canonical 图（characterPrimaryIndex 缺省 0）挂成参考图，
+                // 让同一角色跨代/跨集复用同一张脸；首代（无既有图）不挂。同 storageKey 已在 references 里时不重复追加。
+                if (String(node.type || '') === 'character') {
+                    const metadata = (node.metadata || {}) as Record<string, any>;
+                    const images = rows(metadata.characterImages);
+                    const rawIndex = Number(metadata.characterPrimaryIndex);
+                    const primaryIndex = Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.min(Math.trunc(rawIndex), Math.max(images.length - 1, 0)) : 0;
+                    const canonical = images[primaryIndex];
+                    const faceKey = canonical && typeof canonical.storageKey === 'string' ? canonical.storageKey.trim() : '';
+                    const references = rows(command.references);
+                    if (faceKey && !references.some(ref => String(ref.storageKey || '').trim() === faceKey)) {
+                        const faceId = canonical.id === undefined || canonical.id === null ? '' : String(canonical.id);
+                        command.references = [...references, { storageKey: faceKey, sourceNodeId: nodeId, ...(faceId ? { id: faceId } : {}) }];
+                    }
+                }
             }
-            const keys = segmentId ? compiledKeys || rows((effective as any).references).map(ref => ref.storageKey || rows(frozen.referenceCatalog).find(asset => asset.id === ref.assetId)?.storageKey).filter(Boolean) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
+            const keys = segmentId ? (compiledKeys ?? []) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
             for (const key of keys) {
-                const sha256 = archivedMediaDigest(media(String(key)));
+                const sha256 = archivedMediaDigest(mediaFor(String(key)));
                 if (!sha256) throw new Error(`参考文件不存在：${key}`);
                 (frozen as any).canvasReferenceDigests[key] = sha256;
                 if (segmentId) {

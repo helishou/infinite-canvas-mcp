@@ -6,7 +6,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { achengEngineIdentity, auditAchengContinuity, compileAchengDirector, getProductionContract, preflightCompilationDirector, preflightDirector, resolveAchengEngine, validateAchengSource } from "./acheng.js";
+import { achengEngineIdentity, auditAchengContinuity, getProductionContract, preflightDirector, resolveAchengEngine, validateAchengSource } from "./acheng.js";
 import { canonicalProduction, type DirectorProduction } from "../drama/production-contract.js";
 
 const hash = (bytes: string | Buffer) => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -49,7 +49,7 @@ function fixture(t: test.TestContext) {
     return { home, old, next, activate, director };
 }
 
-test("old production contracts, preflight, compilation and continuity follow the active runtime", async t => {
+test("old production contracts, preflight and continuity follow the active runtime", async t => {
     const f = fixture(t), before = structuredClone(f.director);
     const contract = getProductionContract(f.old.runtimeId);
     assert.equal(contract.engine.runtimeId, f.next.runtimeId);
@@ -63,24 +63,16 @@ test("old production contracts, preflight, compilation and continuity follow the
     assert.notEqual(brief.contractHash, getProductionContract(undefined, "set_settings").contractHash);
     assert.equal((getProductionContract(undefined, "set_director_brief", undefined, { chunkBytes: 64 }) as any).contractReuse, undefined);
     assert.ok((await validateAchengSource(f.director, "edit")).some(item => item.code === "ACTIVE_b"));
-    const preflight = await preflightCompilationDirector(f.director);
-    assert.equal(preflight.compileReady, true, JSON.stringify(preflight.diagnostics));
+    const preflight = await preflightDirector(f.director);
     assert.equal(preflight.engine?.runtimeId, f.next.runtimeId);
     const continuity = await auditAchengContinuity(f.director);
     assert.equal(continuity.marker, "b");
     assert.equal(continuity.validatorRuntimeId, f.next.runtimeId);
-    const result = compileAchengDirector(f.director, path.join(f.home, "output"));
-    assert.equal(result.director.engine.runtimeId, f.next.runtimeId);
-    assert.ok(result.director.artifacts.length);
-    assert.ok(result.director.artifacts.every(artifact => artifact.receipt.engineRuntimeId === f.next.runtimeId));
     assert.deepEqual(f.director, before);
 
-    // A new formal compile follows the current active runtime even if its source
-    // still carries the identity that was active when the request was composed.
+    // The active runtime identity is resolved at read time even when the
+    // production still carries the identity that was active when it was composed.
     f.activate(f.old);
-    const captured = compileAchengDirector(f.director, path.join(f.home, "captured"), undefined, f.next.runtimeId);
-    assert.equal(captured.director.engine.runtimeId, f.old.runtimeId);
-    assert.equal((await preflightCompilationDirector(f.director, undefined, f.next.runtimeId)).engine?.runtimeId, f.old.runtimeId);
     assert.equal(getProductionContract(f.next.runtimeId).engine.runtimeId, f.old.runtimeId);
 });
 
@@ -88,13 +80,12 @@ test("missing and modified active runtimes diagnose failure without using a prod
     const f = fixture(t);
     fs.appendFileSync(path.join(f.next.path, "scripts", "canvas_source_contract.py"), "# tampered\n");
     assert.ok((await preflightDirector(f.director)).diagnostics.some(item => item.code === "ENGINE_UNAVAILABLE"));
-    assert.equal((await preflightCompilationDirector(f.director)).compileReady, false);
     assert.throws(() => getProductionContract(f.old.runtimeId), /已改变/);
     fs.unlinkSync(path.join(f.home, "skill-runtimes", "acheng-director", "active.json"));
     assert.ok((await preflightDirector(f.director)).diagnostics.some(item => item.code === "ENGINE_UNAVAILABLE"));
 });
 
-test("an incompatible active source contract blocks compilation and preserves the old production", async t => {
+test("an incompatible active source contract preserves the old production", async t => {
     const f = fixture(t), before = structuredClone(f.director);
     const script = path.join(f.next.path, "scripts", "canvas_source_contract.py");
     const payload = { diagnostics: [{ code: "NEW_SOURCE_FIELD_REQUIRED", path: "director.source.new_field", message: "The active contract requires an authored field", severity: "error" }] };
@@ -102,10 +93,8 @@ test("an incompatible active source contract blocks compilation and preserves th
     fs.writeFileSync(script, text);
     const manifestFile = path.join(f.next.path, "canvas-engine.json"), manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
     manifest.files["scripts/canvas_source_contract.py"] = hash(text); fs.writeFileSync(manifestFile, JSON.stringify(manifest));
-    const result = await preflightCompilationDirector(f.director);
-    assert.equal(result.compileReady, false);
-    assert.ok(result.diagnostics.some(issue => issue.code === "NEW_SOURCE_FIELD_REQUIRED"));
-    assert.equal(result.engine?.runtimeId, f.next.runtimeId);
+    const result = await validateAchengSource(f.director, "edit");
+    assert.ok(result.some(issue => issue.code === "NEW_SOURCE_FIELD_REQUIRED"));
     assert.deepEqual(f.director, before);
 });
 

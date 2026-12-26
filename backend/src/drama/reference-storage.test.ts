@@ -38,3 +38,21 @@ test("共享画布节点用 productionAssetId 桥接资产库真图，压过实�
     assert.equal(map.get("asset-character-526xuk"), "image:shared-new");
     assert.equal(map.get("asset-prop-1gt8t1b"), "image:shared-prop");
 });
+
+test("sharedSource 稳定来源身份对齐共享节点真图，节点缺 productionAssetId 也能解析", () => {
+    const nodes = [
+        { id: "library-AST-CHAR-MULI", metadata: { characterImages: [{ storageKey: "image:muli-true" }] } },
+        { id: "library-AST-CHAR-LUCHEN", metadata: { characterImages: [{ storageKey: "image:luchen-true" }] } },
+        { id: "other-node", metadata: { characterImages: [{ storageKey: "image:other" }] } },
+    ];
+    const source = { asset_plan: [
+        { id: "SHARED_shared-canvas_library-AST-CHAR-MULI", kind: "character", entity_id: "CHAR_shared-canvas_library-AST-CHAR-MULI",
+            sharedSource: { dramaId: "drama-1", assetId: "AST-CHAR-MULI", sourceProjectId: "shared-canvas", sourceNodeId: "library-AST-CHAR-MULI" } },
+        { id: "SHARED_shared-canvas_library-AST-CHAR-LUCHEN", kind: "character", entity_id: "CHAR_shared-canvas_library-AST-CHAR-LUCHEN",
+            sharedSource: { dramaId: "drama-1", assetId: "AST-CHAR-LUCHEN", sourceProjectId: "shared-canvas", sourceNodeId: "library-AST-CHAR-LUCHEN" } },
+    ] };
+    const map = entityStorageMap(nodes, source);
+    assert.equal(map.get("SHARED_shared-canvas_library-AST-CHAR-MULI"), "image:muli-true");
+    assert.equal(map.get("SHARED_shared-canvas_library-AST-CHAR-LUCHEN"), "image:luchen-true");
+    assert.equal(map.size, 2, "未登记的共享节点不得被猜测进资产映射");
+});

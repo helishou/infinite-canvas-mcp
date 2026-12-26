@@ -29,13 +29,11 @@ test("clicking the current view is a no-op, switching views is not", () => {
 });
 
 test("the switcher is the single production/canvas entry point", () => {
-    const production = read("../../pages/drama/production.tsx");
-    assert.equal((production.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
-    assert.match(production, /if \(next === "canvas"\) void openWorkspaceCanvas\(\)/, "切换器未接画布入口");
-    assert.match(production, /navigate\(`\/drama-studio\?\$\{query\}`\)/, "画布切回制作台未进新制作台");
-    assert.match(production, /query\.set\("episodeId", episodeId\)/, "切回制作台未带当前分集");
-    assert.ok(!production.includes("icon={<ExternalLink"), "old title-bar open-canvas button must be gone");
-    assert.ok(!production.includes('"director.canvasOverlay.expand"'), "old expand label must be gone");
+    const studio = read("../../pages/drama-studio/index.tsx");
+    assert.equal((studio.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
+    assert.match(studio, /mode=\{canvasHost\?\.visible \? "canvas" : "production"\}/, "切换器未接画布模式");
+    assert.match(studio, /if \(next === "canvas"\) openInCanvas\(\); else canvasHost\?\.collapse\?\.\(\);/, "画布切回制作台未接收起画布");
+    assert.match(studio, /studioAnchor/, "Studio uses the accessible labeled floating switcher");
 
     const workbench = read("../../pages/drama/workbench-canvas.tsx");
     assert.ok(!workbench.includes("PanelBottomClose"), "old overlay close button must be gone");
@@ -57,6 +55,8 @@ test("switcher stays above the canvas overlay and exposes accessible pressed sta
     const component = read("./workspace-view-switcher.tsx");
     assert.match(component, /createPortal\(content, document\.body\)/);
     assert.match(component, /z-\[950\]/);
+    assert.doesNotMatch(component, /header\.style\.height|panel\.style\.height/, "no Studio title-row offset should size the canvas");
+    assert.match(read("../../pages/drama/workbench-canvas.tsx"), /data-workspace-floating-host/);
     assert.match(component, /aria-pressed=\{active\}/);
     assert.match(component, /placement="bottom"/);
     assert.match(component, /data-testid=\{`workspace-view-\$\{value\}`\}/);

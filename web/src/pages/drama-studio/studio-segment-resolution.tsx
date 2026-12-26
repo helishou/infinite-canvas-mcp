@@ -25,7 +25,7 @@ export function StudioSegmentResolution({ backendUrl, episodeId, targetId, reloa
 
     const data = state?.reloadKey === reloadKey ? state?.data : undefined;
     const value = data?.explicit ? data.tier ?? "custom" : "";
-    const knownSize = data?.effective ? `${data.effective.width} × ${data.effective.height}` : "";
+    const knownSize = data?.effective ? `${data.firstPassEstimate ? "请求 " : ""}${data.effective.width} × ${data.effective.height}` : "";
     const follow = knownSize ? `跟随默认 · ${knownSize}` : "跟随默认（尺寸未知）";
     const reason = data?.reason || state?.error;
     const change = async (raw: string) => {
@@ -50,14 +50,15 @@ export function StudioSegmentResolution({ backendUrl, episodeId, targetId, reloa
                 分辨率
                 <select aria-label="本段分辨率" value={value} onChange={event => void change(event.target.value)}
                     className="max-w-[210px] bg-transparent outline-none disabled:opacity-60"
-                    disabled={disabled || pending || !data || (!data.explicit && !data.options.length)}>
+                    disabled={disabled || pending || !data || data.editable === false || (!data.explicit && !data.options.length)}>
                     <option value="">{pending ? "保存中…" : data ? follow : state?.error ? "读取失败" : "读取中…"}</option>
                     {data?.explicit && !data.tier && <option value="custom" disabled>自定义{knownSize ? ` · ${knownSize}` : ""}</option>}
-                    {data?.options.map(option => <option key={option.tier} value={option.tier}>{option.tier} · {option.width} × {option.height}</option>)}
+                    {data?.options.map(option => <option key={option.tier} value={option.tier}>{option.tier}{option.width && option.height ? ` · ${option.firstPassEstimate ? "请求 " : ""}${option.width} × ${option.height}` : " · 待核对"}</option>)}
                 </select>
             </label>
+            {data?.firstPassEstimate && <span className="text-[10px] text-muted-foreground" title="模型首轮尺寸估算，成片尺寸以实际归档为准">首轮约 {data.firstPassEstimate.width} × {data.firstPassEstimate.height}</span>}
             {reason && <span className="text-[10px] text-muted-foreground">{reason}</span>}
-            {state?.error && <button type="button" className="text-primary" onClick={() => setReload(n => n + 1)}>重试</button>}
+            {(state?.error || data?.capability === "unverified") && <button type="button" className="text-primary" onClick={() => setReload(n => n + 1)}>重新核对</button>}
             {writeError && <span role="alert" className="text-[10px] text-rose-500">{writeError}</span>}
         </div>
     );

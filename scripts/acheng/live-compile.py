@@ -4,14 +4,19 @@ from pathlib import Path
 import runpy
 import sys
 
+from compat import fix_speech_remap
 
-def load(name, file):
+
+def load(name, file, transform=None):
     spec = importlib.util.spec_from_file_location(name, file)
     if spec is None or spec.loader is None:
         raise RuntimeError("Cannot load live Acheng compiler overlay: " + str(file))
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    if transform is None:
+        spec.loader.exec_module(module)
+    else:
+        exec(compile(transform(file.read_text(encoding="utf-8")), str(file), "exec"), module.__dict__)
 
 
 def load_live_reference_bindings(file):
@@ -109,10 +114,10 @@ if not compiler.is_file() or not overlay.is_dir():
 
 # Load the current project-owned files before the managed compile_h3.py imports
 # their names. The base compiler and its dependencies stay on the verified runtime.
-runtime_scripts = (Path(arguments[0]).resolve() / "scripts"
-                   if compiler.name == "compile-preflight.py" and arguments else compiler.parent)
+runtime_scripts = compiler.parent
 sys.path.insert(0, str(runtime_scripts))
 load("continuity_v2", runtime_scripts / "continuity_v2.py")
+load("h3_contract", runtime_scripts / "h3_contract.py", fix_speech_remap)
 load("canvas_subject_prompt_v2", overlay / "canvas_subject_prompt_v2.py")
 load("canvas_source_contract", overlay / "source-contract.py")
 if str(runtime_scripts) in sys.path:

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { createDatabaseSnapshot, pruneDatabaseSnapshots } from "./database-snapshots.js";
 
-export const DATABASE_SCHEMA_VERSION = 54;
+export const DATABASE_SCHEMA_VERSION = 55;
 export const MINIMUM_DATABASE_SCHEMA_VERSION = 52;
 
 /** 迁移快照用途族名：`runtime.sqlite.pre-schema-*`。 */

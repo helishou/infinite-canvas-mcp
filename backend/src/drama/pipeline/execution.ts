@@ -1,3 +1,6 @@
+import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../../engine-contract/runner-correction.js";
+import { archivedVideoFailure } from "./video-submission.js";
+import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD } from "./stages.js";
 
@@ -6,12 +9,15 @@ import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD
  * 对齐影策「本体未 ready 不排队」：这类失败不消耗 attempt，只延长退避等下一轮，避免 busy-loop。
  */
 const DEPENDENCY_NOT_READY_CODES = [
+    "RESCRIPT_DOWNSTREAM_ACTIVE", // Wait before splitting while the original episode still has active work.
     "RENDER_NO_VIDEO",          // 成片作业：画布还没有分镜视频
     "RENDER_SEGMENTS_NOT_READY",// 成片作业：还有段没出片或产物已过期，不合成半成品
     "EPISODE_CANVAS_MISSING",   // 提示词/视频：分集还没有画布
     "H3_NODE_MISSING",          // 视频：还没拆镜编译
     "PROMPTS_NO_SEGMENTS",      // 提示词：制作稿还没有段
     "ASSETS_NO_SYNOPSIS",       // 资产：分集还没有剧本
+    "SEGMENT_VIDEO_WAITING_FOR_CLIP",
+    "SEGMENT_PROMPT_WRITER_ACTIVE", // another exact writer already owns the current segment
     "SEGMENT_PROMPT_EMPTY",     // 段视频：本段提示词还没写好，等 prompts 阶段
     "SEGMENT_UNKNOWN_REFERENCES", // 段视频：还有无效参考绑定，等资产/提示词阶段修正
 ] as const;
@@ -39,7 +45,12 @@ export function isLegacyTaskObservationError(error: unknown): boolean {
 }
 
 /** Lost the claim before submission, or while awaiting its exact task. */
+export class ScriptProposalReviewRequired extends Error {
+    constructor(readonly operationId: string) { super("SCRIPT_PROPOSAL_REVIEW_REQUIRED"); }
+}
+
 export class StaleClaimError extends Error {}
+export class RejectedVideoSubmission extends Error {}
 
 export class StaleRetryError extends Error {
     constructor() { super("作业状态或失败记录已变化，请刷新后核对"); }
@@ -54,6 +65,12 @@ export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefi
 }
 
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
+    if (job.kind === "segment_prompt" && /^(PROMPT_SUBMISSION_UNVERIFIED|PROMPT_RECOVERY_WRITEBACK_FAILED):/.test(job.error || ""))
+        return "原撰写请求未核实或已返回正文；请在当前段核对结果，明确重新撰写";
+    if (job.kind === "segment_prompt" && job.error?.startsWith("DIRECT_WRITE_NOT_COMMITTED:")) {
+        return "请在制作台当前 Clip 重新撰写或手动保存提示词";
+    }
+    if (job.kind === "render" && job.error?.startsWith("EPISODE_RUN_INVALIDATED:")) return "请按当前制作稿重新登记整集，原批次不能混用新版成片";
     if (job.kind === "render" && job.error?.startsWith("RENDER_SUBMISSION_UNKNOWN:")) return "合成提交结果未知，请先核对任务中心";
     if (!["video", "segment_video"].includes(job.kind)) return null;
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
@@ -61,6 +78,12 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
 }
 
 export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payload: Record<string, unknown>) {
+    if (job.status === "running" && job.task_id && payload.submissionReviewForTaskId === job.task_id) {
+        return "原生成请求等待对账；不占调度位，不重新提交";
+    }
+    if (job.status === "running" && job.task_id && payload.receiptMissingForTaskId === job.task_id) {
+        return "原任务已不可查，本段不占调度位；正在自动核对旧任务与成片，不会重发";
+    }
     return job.status === "running" && job.task_id && payload.awaitingObservationForTaskId === job.task_id
         ? "原任务状态暂不可核验，等待重新查询" : null;
 }
@@ -100,14 +123,20 @@ export function backoffMs(attempt: number) {
 type Outcome =
     | { action: "done"; result: Record<string, unknown> }
     | { action: "observe"; taskId: string }
+    | { action: "script_review"; operationId: string }
     | { action: "deleted" | "exhausted" }
     | { action: "reset" | "circuit"; message: string }
     | { action: "dependency" | "failed"; message: string; delay?: number };
 
 export function classifyFailure(message: string, attempt: number): Outcome {
-    if (/^RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK):/.test(message)) {
+    if (archivedVideoFailure(message) || message.includes("TASK_HISTORY_PRUNED") || /^TASK_CANCEL(?:L)?ED:/.test(message)) return { action: "failed", message };
+    if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }
+    if (message.startsWith("SEGMENT_REVIEW_CHANGED:")) return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
+    if (message.startsWith("PROMPT_SUBMISSION_UNVERIFIED:")) return { action: "failed", message };
+    if (message.startsWith("STORYBOARD_DEMAND_INVALID:")) return { action: "failed", message };
+    if (message.startsWith("RESCRIPT_DOWNSTREAM_CHANGED:")) return { action: "failed", message };
     if (message === PAUSED_BY_USER) return { action: "reset", message };
     if ((DEPENDENCY_NOT_READY_CODES as readonly string[]).includes(message.split(":")[0].trim())) {
         return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
@@ -119,13 +148,41 @@ export function classifyFailure(message: string, attempt: number): Outcome {
 interface ClaimPorts {
     store: Pick<PipelineStore, "liveEpisodeIdsOrNull" | "cancelById" | "log" | "job" | "jobPayload" | "taskStatus"
         | "succeed" | "fail" | "markPaused" | "deferDependency" | "failCircuit" | "setRetryAfter"
-        | "requeue" | "commitCurrentJob" | "setJobRecovery">;
+        | "awaitScriptProposalReview" | "finishManualRescript" | "finishManualRescriptFailure" | "requeue" | "commitCurrentJob" | "setJobRecovery" | "markRunning">;
     execute(): Promise<Record<string, unknown>>;
     ownsClaim(): boolean;
     afterCommit(retryAt?: number): void;
 }
 
 type Store = ClaimPorts["store"];
+
+/** 看门狗判 fail 后的处置分流（纯函数；不碰 DB、不做写回）。
+ * - media-observe：视频/成片沿用 TaskObservationPending，交 recovery 核对原任务/原成片，绝不重提；
+ * - prompt-reclaim：无画布绑定的后台段提示词任务已 succeeded、recoveryTaskId 严格等于当前 taskId、
+ *   且非制作台直写时，同样交 TaskObservationPending→observe→recoverTasks，用已成功结果幂等补写并
+ *   settle（recovery.ts planRecovery 的 succeed+repair），不再 JOB_STALLED→fail+requeue 重派烧 LLM；
+ * - stall：其余一切（制作台直写 directWrite、recoveryTaskId 缺失/不符、任务 failed/cancelled、
+ *   真无终态、延长耗尽仍 running、无 taskId）维持原 JOB_STALLED 硬失败与 classifyFailure 重试语义。
+ * 直写制作台的 CAS/版本守卫/CHARACTER 查重门禁不在此放行（recovery.ts directWrite fail-closed 原样保留）。 */
+export type StallFailDisposition = "media-observe" | "prompt-reclaim" | "stall";
+export function stallFailDisposition(input: {
+    kind: string;
+    taskState: string;
+    taskId: string;
+    directWrite: unknown;
+    recoveryTaskId: unknown;
+}): StallFailDisposition {
+    const { kind, taskState, taskId, directWrite, recoveryTaskId } = input;
+    // 视频/成片：任何看门狗 fail 都交 observation/recovery 核对原任务，保持既有不重提语义。
+    if (taskId && (kind === "segment_video" || kind === "render")) return "media-observe";
+    // 仅当 recovery 一定能幂等回收时才接管：非直写、终态成功、recoveryTaskId 严格匹配（对齐 recovery.ts:97）。
+    const recoveryMatches = recoveryTaskId != null && String(recoveryTaskId) === taskId;
+    if (taskId && kind === "segment_prompt" && !directWrite
+        && recoveryMatches && !["failed", "error", "canceled", "cancelled", "interrupted"].includes(taskState)) {
+        return "prompt-reclaim";
+    }
+    return "stall";
+}
 
 async function withWatchdog(job: JobRow, ports: ClaimPorts) {
     const { store } = ports;
@@ -139,8 +196,21 @@ async function withWatchdog(job: JobRow, ports: ClaimPorts) {
                 const taskState = taskId ? String(store.taskStatus(taskId) || "") : "";
                 const decision = stallWatchdogDecision({ taskState, deadlineMs: deadline, stallMs });
                 if (decision.action === "fail") {
-                    if (taskId && (job.kind === "segment_video" || job.kind === "render")) { reject(new TaskObservationPending(taskId)); return; }
-                    reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
+                    // jobPayload 接收最新 JobRow（jobPayload(row) 解析 row.payload_json）；claim 时的旧 job
+                    // 不含执行期 markRunning 写回的 recoveryTaskId，必须 store.job(id) 取当前行（同 persistOutcome）。
+                    const payload = store.jobPayload(store.job(job.id)!);
+                    const disposition = stallFailDisposition({
+                        kind: job.kind,
+                        taskState,
+                        taskId,
+                        directWrite: payload?.directWrite,
+                        recoveryTaskId: payload?.recoveryTaskId,
+                    });
+                    if (disposition === "media-observe" || disposition === "prompt-reclaim") {
+                        reject(new TaskObservationPending(taskId));
+                        return;
+                    }
+                    reject(new Error(`${job.kind === "segment_prompt" && !taskId ? "PROMPT_SUBMISSION_UNVERIFIED" : "JOB_STALLED"}: ${job.stage}/${job.kind} ${decision.reason}`));
                     return;
                 }
                 deadline += stallMs;
@@ -163,6 +233,10 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
     const log = (message: string, level: "info" | "warn" | "error") =>
         store.log(job.drama_id, message, level, job.episode_id, job.id);
     switch (outcome.action) {
+        case "script_review":
+            store.awaitScriptProposalReview(job.id, outcome.operationId);
+            log(`改编候选待确认 ${label}：保留本集原稿、手动剧情节点和分镜`, "info");
+            break;
         case "observe":
             store.setJobRecovery(job.id, { awaitingObservationForTaskId: outcome.taskId });
             log(`暂停本轮观察 ${label}：原任务 ${outcome.taskId} 状态尚不可核验，不重新提交`, "warn");
@@ -185,6 +259,7 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
             break;
         case "dependency":
             store.deferDependency(job.id);
+            store.setJobRecovery(job.id, { lastDependencyWait: outcome.message });
             log(`等待上游依赖就绪 ${label}：${outcome.message}`, "warn");
             break;
         case "circuit":
@@ -198,6 +273,7 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
             break;
     }
     if (retryAt !== undefined) store.setRetryAfter(job.id, retryAt);
+    if (outcome.action !== "dependency" && store.jobPayload(store.job(job.id)!).lastDependencyWait) store.setJobRecovery(job.id, { lastDependencyWait: undefined });
 }
 
 /** A pause leaves running work intact. Only the execution that still owns this claim may finalize it. */
@@ -205,6 +281,8 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     const { store } = ports;
     const live = store.liveEpisodeIdsOrNull(job.drama_id);
     let outcome: Outcome;
+    let retireVideoSubmission = false;
+    let runnerCorrection = false;
     if (job.episode_id && live?.size && !live.has(job.episode_id)) outcome = { action: "deleted" };
     else if (job.attempt > MAX_ATTEMPTS_HARD) outcome = { action: "exhausted" };
     else {
@@ -213,8 +291,12 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
             outcome = { action: "done", result: (await withWatchdog(job, ports)) || {} };
         } catch (error) {
             if (error instanceof StaleClaimError) return;
+            runnerCorrection = job.kind === "segment_video" && error instanceof MissingRunnerNode;
+            retireVideoSubmission = runnerCorrection || error instanceof RejectedVideoSubmission;
             outcome = error instanceof TaskObservationPending
                 ? { action: "observe", taskId: error.taskId }
+                : job.kind === "script" && error instanceof ScriptProposalReviewRequired ? { action: "script_review", operationId: error.operationId }
+                : runnerCorrection ? { action: "failed", message: (error as Error).message }
                 : classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
         }
     }
@@ -223,15 +305,44 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     if (!ports.ownsClaim() || !current || current.status !== "running" || current.attempt !== job.attempt
         || current.started_at !== job.started_at || current.drama_id !== job.drama_id
         || current.episode_id !== job.episode_id || current.kind !== job.kind
+        || (job.kind === "script" && store.jobPayload(job).manualRescriptId !== store.jobPayload(current).manualRescriptId)
         || store.jobPayload(current).directWrite
         || (outcome.action === "observe" && current.task_id !== outcome.taskId)
-        || (job.kind === "render" && outcome.action === "done" && current.task_id !== outcome.result.taskId)) {
+        || (["render", "segment_video"].includes(job.kind) && outcome.action === "done" && current.task_id !== outcome.result.taskId)) {
         store.log(job.drama_id, `忽略已重置作业的迟到结果 ${job.stage}/${job.kind} (${job.id})`, "warn", job.episode_id, job.id);
         return;
     }
     const retryAt = "delay" in outcome && outcome.delay !== undefined ? Date.now() + outcome.delay : undefined;
     if (store.commitCurrentJob(current, () => {
+        if (job.kind === "segment_video") {
+            if (retireVideoSubmission) {
+                if (!runnerCorrection && !(outcome.action === "failed" && archivedVideoFailure(outcome.message))) store.markRunning(job.id, null);
+                store.setJobRecovery(job.id, {
+                    videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    ...(runnerCorrection ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),
+                    // Only a definitive engine rejection invalidates the pending pin.
+                    // Timeouts still recover the frozen request with its original version.
+                    ...(outcome.action === "failed" && outcome.message.includes(WORKFLOW_REVISION_CHANGED)
+                        ? { expectedWorkflowRevisions: undefined } : {}),
+                });
+            }
+            if (outcome.action === "done") store.setJobRecovery(job.id, {
+                videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined, expectedWorkflowRevisions: undefined,
+            });
+        }
+        if (current.kind === "script" && outcome.action === "done" && store.jobPayload(current).manualRescriptId) {
+            if (!store.finishManualRescript(current)) {
+                persistOutcome(store, current, { action: "failed",
+                    message: "SCRIPT_RESET_NOT_APPLIED: 下游任务状态已变化，保留原作业和回执，未重置流水线。" });
+                store.finishManualRescriptFailure(store.job(job.id)!);
+                return true;
+            }
+        }
         persistOutcome(store, job, outcome, retryAt);
+        if (current.kind === "script" && store.jobPayload(current).manualRescriptId && retryAt === undefined) {
+            const after = store.job(job.id);
+            if (after?.status === "failed" || after?.status === "canceled") store.finishManualRescriptFailure(after);
+        }
         return true;
     })) ports.afterCommit(retryAt);
 }

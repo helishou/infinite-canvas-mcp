@@ -57,3 +57,24 @@ test("批量提交：参数不合法直接拒绝，不建任何任务", async ()
     assert.equal(res.code, 400);
     assert.equal(calls, 0);
 });
+
+test("批量回执按目标对归集冻结计划，不从计划数推断复用", async () => {
+    const a = { nodeId: "n1", segmentId: "shared" };
+    const b = { nodeId: "n2", segmentId: "ready" };
+    const c = { nodeId: "n2", segmentId: "blocked" };
+    const d = { nodeId: "n3", segmentId: "unknown" };
+    const outcomes = [
+        { ...b, status: "scheduled" },
+        { ...a, status: "reused" },
+        { ...c, status: "blocked", reason: "前置连续组不可执行" },
+    ];
+    const submit = harness(async () => ({ taskId: "task", task: {
+        input: { runPlan: { plans: [b], dispatchOutcomes: outcomes } },
+        result: {},
+    } }));
+    const res = await submit({ command: { mode: "video", operation: "h3-run", projectId: "p" }, targets: [a, b, c, d] });
+    assert.equal(res.code, 201);
+    const receipt = (res.body as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    assert.equal(receipt.plans, 1);
+    assert.deepEqual(receipt.outcomes, [outcomes[1], outcomes[0], outcomes[2], { ...d, status: "unconfirmed" }]);
+});

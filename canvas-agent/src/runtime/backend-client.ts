@@ -23,6 +23,8 @@ export type BackendClientErrorKind =
   | "cancelled"
   | "invalid_response";
 
+export type H3StatusQuery = { h3: true; scope?: { projectId: string; nodeId: string; segmentId: string } };
+
 export class BackendClientError extends Error {
   readonly kind: BackendClientErrorKind;
   readonly method: string;
@@ -319,6 +321,18 @@ export class BackendClient {
       episodes?: Record<string, unknown>[];
     }>(`/drama/projects/${encodeURIComponent(dramaId)}/episodes`);
     return Array.isArray(data.episodes) ? data.episodes : [];
+  }
+
+  async searchDramaEpisodes(keyword: string, page = 1, pageSize = 20, dramaId?: string) {
+    const params = new URLSearchParams({ keyword, page: String(page), pageSize: String(pageSize) });
+    if (dramaId) params.set("dramaId", dramaId);
+    return this.get<{
+      ok: boolean; keyword: string; page: number; pageSize: number; hasMore: boolean;
+      matches: Array<{
+        dramaId: string; dramaName: string; episodeId: string | null; episodeNumber: number | null;
+        episodeTitle: string | null; canvasId: string | null; matchedBy: "drama-name" | "episode-title" | "drama-tag" | "outline-text";
+      }>;
+    }>(`/drama/projects/search?${params}`);
   }
 
   async listDramaEpisodeSummaries(dramaId: string, page: number, pageSize: number) {
@@ -873,14 +887,15 @@ export class BackendClient {
 
   // ── ComfyUI Bridge（总后台权威 /comfy/*） ─────────────────────────────
 
-  async comfyStatus(): Promise<Record<string, unknown>> {
+  async comfyStatus(query?: H3StatusQuery): Promise<Record<string, unknown>> {
+    const search = query ? `?${new URLSearchParams({ h3: "1", ...query.scope })}` : "";
     const data = await this.get<{
       ok: boolean;
       connected?: boolean;
       url?: string;
       error?: string | null;
       [k: string]: unknown;
-    }>("/comfy/status");
+    }>(`/comfy/status${search}`);
     return data as Record<string, unknown>;
   }
 

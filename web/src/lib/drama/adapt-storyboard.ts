@@ -241,62 +241,19 @@ export function shotIssues(rows: readonly DraftShot[]) {
  * 步骤幂等：segment 全部 ready 时跳过编译发布，直接准备与同步。
  */
 export type PromoteStoryboardDeps = {
-    /** 所有 segment 目标的就绪状态。 */
-    segmentTargets: () => Promise<Array<{ id: string; status: string; blockers?: string[] }>>;
-    /** 发布当前 draft（stage=director），返回新 pubVer。 */
-    publish: () => Promise<{ publishedVersion: number }>;
-    /** 提交编译，返回可轮询的 operationId。 */
-    compile: () => Promise<{ operationId: string }>;
-    /** 轮询一次编译状态；status 为 succeeded/failed/blocked 时调用方停止轮询。 */
-    pollCompilation: (operationId: string) => Promise<{ status: string; preparedId?: string; blockedMessage?: string }>;
-    /** 应用编译产物（preparedId 来自编译回执 nextAction.input）。 */
-    applyCompilation: (preparedId: string) => Promise<void>;
-    /** 在画布上准备 segment 对应的节点。 */
-    prepareTargets: (targets: string[]) => Promise<void>;
-    /** 把正式 Clip 输入同步进画布节点。 */
-    syncClips: () => Promise<void>;
+    segmentIds: () => Promise<string[]>;
+    ensureCanvas: () => Promise<void>;
+    publish: () => Promise<void>;
+    syncClips: (options: { allowBlocked: true; allowEmptySegment: true }) => Promise<void>;
 };
 
-const COMPILE_POLL_INTERVAL_MS = 3000;
-const COMPILE_POLL_LIMIT = 60;
-
-export async function promoteStoryboardToCanvas(deps: PromoteStoryboardDeps, onStep?: (message: string) => void) {
-    const notify = (message: string) => onStep?.(message);
-    const targets = await deps.segmentTargets();
-    if (!targets.length) throw new Error("制作稿里还没有 Clip：先写分镜再接入画布");
-    const readyOf = (rows: Array<{ id: string; status: string; blockers?: string[] }>) =>
-        rows.filter(item => item.status === "ready" || item.status === "complete");
-
-    if (readyOf(targets).length !== targets.length) {
-        notify("发布制作稿");
-        await deps.publish();
-        notify("提交编译");
-        const { operationId } = await deps.compile();
-        let last: Awaited<ReturnType<typeof deps.pollCompilation>> | null = null;
-        for (let poll = 0; poll < COMPILE_POLL_LIMIT; poll++) {
-            await new Promise(resolve => setTimeout(resolve, COMPILE_POLL_INTERVAL_MS));
-            last = await deps.pollCompilation(operationId);
-            if (["succeeded", "failed", "blocked"].includes(last.status)) break;
-        }
-        if (!last || last.status !== "succeeded") {
-            throw new Error(last?.blockedMessage || `编译没有成功（${last?.status || "unknown"}）`);
-        }
-        if (!last.preparedId) throw new Error("编译成功但没有返回 preparedId，无法应用");
-        notify("应用编译产物");
-        await deps.applyCompilation(last.preparedId);
-        notify("重新发布");
-        await deps.publish();
-    }
-
-    const fresh = await deps.segmentTargets();
-    const blocked = fresh.filter(item => item.status !== "ready" && item.status !== "complete");
-    if (blocked.length) {
-        throw new Error(`仍有 ${blocked.length} 个 Clip 未就绪：${blocked.map(item => item.blockers?.[0] || item.id).join("；")}`);
-    }
-
-    notify("准备画布节点");
-    await deps.prepareTargets(fresh.map(item => item.id));
-    notify("同步 Clip 到画布");
-    await deps.syncClips();
-    return { segments: fresh.length };
+export async function promoteStoryboardToCanvas(deps: PromoteStoryboardDeps) {
+    const ids = await deps.segmentIds();
+    if (!ids.length) throw new Error("制作稿里还没有 Clip：先写分镜再同步到画布");
+    await deps.ensureCanvas();
+    await deps.publish();
+    // Create editable Clip shells even before their prompts or references are ready.
+    // Submission still checks the actual requirements for generation.
+    await deps.syncClips({ allowBlocked: true, allowEmptySegment: true });
+    return { segments: ids.length };
 }

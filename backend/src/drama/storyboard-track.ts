@@ -1,3 +1,7 @@
+import { clipDialogueWarnings } from "./clip-dialogue-window.js";
+import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
+import { storyboardImageEnabled } from "./storyboard-media.js";
+import { sourceClipTiming } from "./clip-timing.js";
 import { isSubjectPromptAssembly, shotStoryboardKeyframe, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 
 /**
@@ -15,8 +19,14 @@ import { isSubjectPromptAssembly, shotStoryboardKeyframe, type EpisodeProduction
 const recordOf = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 const rowsOf = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value.map(recordOf) : [];
 
+/** Physical segment IDs are local to each canvas node. */
+export const storyboardTargetKey = (nodeId: unknown, segmentId: unknown) => JSON.stringify([nodeId, segmentId]);
+
 export type StoryboardSlot = { id: string; duration: number; referenceBindingId?: string };
 export type StoryboardTrack = {
+    /** Read-only diagnostic for this saved prompt. Never project onto the canvas segment. */
+    dialogueWarnings?: ReturnType<typeof clipDialogueWarnings>;
+    promptScheduleIssue?: NonNullable<ReturnType<typeof formalClipScheduleIssue>>;
     duration: number;
     storyboardModeEnabled: true;
     storyboardShots: StoryboardSlot[];
@@ -33,13 +43,8 @@ const isShotFrameBinding = (reference: Record<string, any>) =>
 export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: string[] }, existing: Record<string, any> = {}): StoryboardTrack | undefined {
     const director = recordOf(data.director);
     const source = recordOf(director.source);
-    const sourceShots = rowsOf(source.shots);
-    const shotIds = (Array.isArray(group.shotIds) ? group.shotIds : []).map(String);
-    if (!shotIds.length) return undefined;
-    const shots = shotIds.map(id => sourceShots.find(shot => String(shot.id) === id));
-    if (shots.some(shot => !shot)) return undefined;
-    const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1);
-    if (!Number.isFinite(fps) || fps <= 0) return undefined;
+    const timing = sourceClipTiming(source, group);
+    if (!timing) return undefined;
     const subjectAssembly = isSubjectPromptAssembly(source as Record<string, unknown>);
     const assets = recordOf((director as Record<string, any>).assets);
     const shotInputs = recordOf((director as Record<string, any>).shotInputs);
@@ -56,15 +61,12 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
 
     const slotBindings: Array<Record<string, any>> = [];
     const storyboardShots: StoryboardSlot[] = [];
-    for (const shot of shots as Array<Record<string, any>>) {
-        const frames = Number(shot.duration_frames), start = Number(shot.start_frame), end = Number(shot.end_frame);
-        const duration = Number.isFinite(frames) && frames > 0 ? frames / fps
-            : Number.isFinite(start) && Number.isFinite(end) && end > start ? (end - start) / fps : 0;
+    for (const { sourceShot: shot, duration } of timing.shots) {
         const frame = frameFor(shot);
         const asset = frame ? recordOf(assets[String(frame.assetId || frame.id || "")]) : {};
-        const priorBindingId = String(existingSlots.find(slot => String(slot.id || "") === String(shot.id))?.referenceBindingId
-            || asset.canvasReferenceBindingId || "");
-        if (!frame || !asset.storageKey) {
+        const priorBindingId = String(asset.canvasReferenceBindingId
+            || existingSlots.find(slot => String(slot.id || "") === String(shot.id))?.referenceBindingId || "");
+        if (!frame || !asset.storageKey || !storyboardImageEnabled(recordOf(data.settings), asset, frame)) {
             storyboardShots.push({ id: String(shot.id), duration });
             continue;
         }
@@ -78,18 +80,28 @@ export function deriveStoryboardTrack(data: ProductionLike, group: { shotIds: st
             label: String(prior.label || `Shot ${String(shot.id)} storyboard`),
             role: "storyboard", mediaType: "image", enabled: true, usage: String(prior.usage || "reference"),
             storageKey: String(asset.storageKey),
-            ...(sourceNodeId ? { sourceNodeId } : {}),
+            ...(sourceNodeId ? { sourceNodeId } : { sourceNodeId: undefined }),
+            ...(asset.manualStoryboardSelection === true ? { mediaBinding: "fixed_archive" } : {}),
         });
         storyboardShots.push({ id: String(shot.id), duration, referenceBindingId: bindingId });
     }
 
     // 只替换「被分镜格占用的图引用」，角色/场景/普通参考原样保留；指向已消失格子的旧分镜图一并清掉。
-    const referenceBindings = [
-        ...existingRefs.filter(reference => !isShotFrameBinding(reference) || !existingSlotBindingIds.has(String(reference.id || ""))),
-        ...slotBindings,
-    ];
+    const activeSlots = new Map(slotBindings.map(binding => [String(binding.id), binding]));
+    const knownSlotIds = new Set([...existingSlotBindingIds, ...activeSlots.keys()]);
+    const referenceBindings = existingRefs.flatMap(reference => {
+        const id = String(reference.id || "");
+        if (!isShotFrameBinding(reference)) return [reference];
+        const projected = activeSlots.get(id);
+        if (projected) {
+            activeSlots.delete(id);
+            return [projected];
+        }
+        return knownSlotIds.has(id) ? [] : [reference];
+    });
+    referenceBindings.push(...activeSlots.values());
     return {
-        duration: storyboardShots.reduce((sum, slot) => sum + Number(slot.duration || 0), 0),
+        duration: timing.duration,
         storyboardModeEnabled: true,
         storyboardShots,
         referenceBindings,
@@ -115,17 +127,25 @@ export function productionDraftForCanvas(db: { db: { prepare(sql: string): { get
  * 只处理带 `productionClipProjection.targetId` 的编译型 Segment；手工片段保持原样。
  */
 export function derivedStoryboardTracks(data: ProductionLike, segments: Array<Record<string, any>>): Record<string, StoryboardTrack> {
-    const groups = rowsOf((data as Record<string, any>).clipGroups);
+    const sourceGroups = new Map(rowsOf(recordOf(data.director?.source).segments).map(row => [String(row.id), row]));
+    const groups = new Map(rowsOf(data.clipGroups).map(row => [String(row.id), row]));
     const tracks: Record<string, StoryboardTrack> = {};
     for (const segment of segments) {
         const targetId = String(recordOf(segment.productionClipProjection).targetId || "");
         if (!targetId) continue;
-        const group = groups.find(item => String(item.id || "") === targetId && Array.isArray(item.shotIds));
-        // 草稿行不存 clipGroups（读取时才由画布反推），此时用 Segment 自己记录的镜头成员。
-        const shotIds = group ? (group.shotIds as string[]).map(String) : String(segment.sourceShotId || "").split("~").filter(Boolean);
+        // The physical canvas row can still list the old members after a split/merge.
+        const group = sourceGroups.get(targetId);
+        const ids = group ? group.shot_ids : groups.get(targetId)?.shotIds;
+        const shotIds = Array.isArray(ids) ? ids.map(String) : [];
         if (!shotIds.length) continue;
         const track = deriveStoryboardTrack(data, { shotIds }, segment);
-        if (track) tracks[String(segment.id || targetId)] = track;
+        if (track) {
+            const issue = formalClipScheduleIssue(data.director?.source, targetId, String(segment.prompt || ""));
+            if (issue) track.promptScheduleIssue = issue;
+            const dialogue = clipDialogueWarnings(data.director?.source, targetId);
+            if (dialogue.length) track.dialogueWarnings = dialogue;
+            tracks[String(segment.id || targetId)] = track;
+        }
     }
     return tracks;
 }
@@ -142,16 +162,14 @@ export function applyStoryboardTracks(project: Record<string, any>, tracks: Reco
             const track = tracks[String(segment.id || "")];
             if (!track) continue;
             const sameSlots = JSON.stringify(segment.storyboardShots || []) === JSON.stringify(track.storyboardShots);
-            // 方案3：段自身 duration 是唯一权威，storyboard track 不得覆盖。
-            // 覆盖会让出片冻结快照读回旧 sourceShotId 派生的时长（合并后缺段）。
-            // 分镜格图片/绑定仍要同步，只有段时长缺失时才用 track 兜底（兼容无制作台的老画布）。
-            const hasOwnDuration = Number.isFinite(Number(segment.duration)) && Number(segment.duration) > 0;
-            if (sameSlots && JSON.stringify(segment.referenceBindings || []) === JSON.stringify(track.referenceBindings)
+            const own = Number(segment.duration);
+            const duration = recordOf(segment.productionClipProjection).targetId || !(Number.isFinite(own) && own > 0) ? track.duration : own;
+            if (sameSlots && Number(segment.duration) === duration && JSON.stringify(segment.referenceBindings || []) === JSON.stringify(track.referenceBindings)
                 && segment.storyboardModeEnabled === true) continue;
             segment.storyboardModeEnabled = true;
             segment.storyboardShots = track.storyboardShots;
             segment.referenceBindings = track.referenceBindings;
-            if (!hasOwnDuration) segment.duration = track.duration;
+            segment.duration = duration;
             changed.push(String(segment.id || ""));
             nodeChanged = true;
         }
@@ -192,6 +210,7 @@ export function splitStoryboardTracks(segments: Array<Record<string, any>>, trac
         // 也不该要求先编译；直接吸收派生，否则每次拆分/新建段都会被门禁挡死。
         const livePanels = Array.isArray(segment.storyboardShots) ? segment.storyboardShots : [];
         if (!livePanels.length
+            || (!livePanels.some(slot => slot?.referenceBindingId) && !track.storyboardShots.some(slot => slot.referenceBindingId))
             || storyboardTrackIdentity(segment) === storyboardTrackIdentity(track)
             || storyboardTrackBindingIdentity(segment) === storyboardTrackBindingIdentity(track)) applicable[id] = track;
         else stale.push(id);
@@ -210,9 +229,9 @@ export function withDerivedStoryboardTracks<T extends Record<string, any>>(db: {
     if (!snapshot) return { project, changed: [] };
     let data: ProductionLike;
     try { data = JSON.parse(String(snapshot.snapshot)) as ProductionLike; } catch { return { project, changed: [] }; }
-    const segments = rowsOf((project as Record<string, any>).nodes).flatMap(node => rowsOf(recordOf(node.metadata).segments));
-    if (!segments.length) return { project, changed: [] };
-    const tracks = derivedStoryboardTracks(data, segments);
-    if (!Object.keys(tracks).length) return { project, changed: [] };
-    return { project, changed: applyStoryboardTracks(project as Record<string, any>, tracks) };
+    const changed = rowsOf(project.nodes).flatMap(node => {
+        const segments = rowsOf(recordOf(node.metadata).segments);
+        return segments.length ? applyStoryboardTracks({ nodes: [node] }, derivedStoryboardTracks(data, segments)) : [];
+    });
+    return { project, changed };
 }

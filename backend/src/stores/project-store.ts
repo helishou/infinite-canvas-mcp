@@ -1,3 +1,4 @@
+import { archiveClipShots } from "../drama/history-clip-inputs.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase, CanvasProject } from "../db.js";
 import { derivedStoryboardTracks, productionDraftForCanvas } from "../drama/storyboard-track.js";
@@ -33,7 +34,18 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         const declaredGroups = Array.isArray(snapshot.clipGroups) ? snapshot.clipGroups : [];
         const groups = declaredGroups.length ? declaredGroups
             : draftGroups(snapshot, project?.id === projectId ? project : db.getCanvasProject(projectId));
-        return { ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
+        const sourceSegments = Array.isArray(snapshot.director?.source?.segments) ? snapshot.director.source.segments : [];
+        const declaredEdges = new Map<string, { tailFrame?: boolean; videoContinuation?: boolean }>();
+        for (const edge of Array.isArray(snapshot.director?.boundaries) ? snapshot.director.boundaries : []) {
+            if (edge?.from && edge?.to) declaredEdges.set(JSON.stringify([edge.from, edge.to]), edge);
+        }
+        const boundaries = sourceSegments.slice(1).flatMap((segment: any, i: number) => {
+            const from = sourceSegments[i]?.id, to = segment?.id;
+            if (typeof from !== "string" || typeof to !== "string" || from === to) return [];
+            const edge = declaredEdges.get(JSON.stringify([from, to]));
+            return [{ from, to, tailFrame: edge?.tailFrame === true, videoContinuation: edge?.videoContinuation === true }];
+        });
+        return { boundaries, ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
             clips: groups.filter((group: any) => group.nodeId && group.segmentId).map((group: any) => ({ nodeId: group.nodeId, segmentId: group.segmentId, targetId: String(group.id || ""),
                 numbering: numbering.clips.find(clip => clip.segmentId === group.id),
                 storyboardRequired: group.shotIds.length > 0 && group.shotIds.every((id: string) => {
@@ -41,6 +53,8 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
                     return input?.keyframeAssetId && input.keyframePolicy !== "none";
                 }),
                 sourceHash: snapshot.director?.sourceHash,
+                shotSnapshot: column === "draft_json" && snapshot.director?.source
+                    ? archiveClipShots(snapshot.director.source, { id: group.id, shotIds: group.shotIds }) : undefined,
                 literalDialogues: h3ExpectedDialogues(snapshot.director?.source || {}, group.shotIds),
                 promptContentHash: (() => { const artifact = snapshot.director?.artifacts?.find((item: any) => item.kind === 'h3' && item.targetId === group.id); return artifact ? createHash('sha256').update(h3PromptContent(artifact.prompt)).digest('hex') : undefined; })(),
                 shots: group.shotIds.map((id: string) => (snapshot.shots || []).find((shot: any) => shot.id === id)).filter(Boolean).map((shot: any) => ({ id: shot.id, duration: shot.duration })) })) };
@@ -53,15 +67,12 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         getH3ProductionRequirements: (projectId, project) => requirementsFrom(projectId, "published_json", project),
         getH3DraftRequirements: (projectId, project) => requirementsFrom(projectId, "draft_json", project),
         // 分镜格 = 制作稿 shot.keyframes 的派生视图：每次读取时现算，画布上的副本不作为权威。
-        getStoryboardTracks: (projectId) => {
+        getStoryboardTrackResolver: (projectId) => {
             const snapshot = productionDraftForCanvas(db, projectId);
             if (!snapshot) return undefined;
-            const project = db.getCanvasProject(projectId);
-            const segments = ((project?.nodes || []) as any[]).flatMap(node => (Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Array<Record<string, any>>);
-            if (!segments.length) return undefined;
             let data: Record<string, any>;
             try { data = JSON.parse(String(snapshot.snapshot)) as Record<string, any>; } catch { return undefined; }
-            return derivedStoryboardTracks(data as any, segments);
+            return segments => derivedStoryboardTracks(data as any, segments);
         },
         create: (project) => db.createCanvasProject(project),
         delete: (id) => db.deleteCanvasProject(id),

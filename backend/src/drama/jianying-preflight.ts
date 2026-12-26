@@ -32,6 +32,7 @@ export type DramaJianyingDraftPreview = {
     durationMs: number;
     mediaBytes: number;
     captionCount: number;
+    canvas?: { width: number; height: number };
     segments: DramaJianyingSegmentPreview[];
     warnings: string[];
 };
@@ -61,11 +62,29 @@ export function mediaReadable(filePath: string, expectedBytes: number): boolean 
     }
 }
 
-/** 无 kind 字段时，用 mime 或 storageKey 扩展名确认这是视频，不用“有 URL”冒充视频。 */
-export function isVideoMedia(media: Pick<MediaFile, "mimeType" | "storageKey">): boolean {
-    if (String(media.mimeType || "").toLowerCase().startsWith("video/")) return true;
-    const generic = !media.mimeType || /^(application\/octet-stream|binary\/octet-stream)$/i.test(media.mimeType);
-    return generic && /\.(mp4|m4v|mov|webm|mkv|avi|mpeg|mpg)$/i.test(String(media.storageKey || "").split(/[?#]/, 1)[0]);
+type VideoFileInfo = { storageKey: string; filePath?: string; mimeType?: string | null };
+
+const videoSuffixes: Record<string, string[]> = {
+    "video/mp4": ["mp4", "m4v", "mov"], "video/x-m4v": ["m4v"], "video/quicktime": ["mov"],
+    "video/webm": ["webm"], "video/x-matroska": ["mkv"], "video/x-msvideo": ["avi"], "video/avi": ["avi"],
+    "video/mpeg": ["mpeg", "mpg"], "video/mp2t": ["ts", "mts", "m2ts"], "video/ogg": ["ogv"],
+    "video/x-ms-wmv": ["wmv"], "video/x-flv": ["flv"], "video/3gpp": ["3gp"], "video/3gpp2": ["3g2"],
+};
+const knownVideoSuffixes = new Set(Object.values(videoSuffixes).flat());
+const videoMime = (media: VideoFileInfo) => (media.mimeType || "").split(";", 1)[0].trim().toLowerCase();
+
+/** MediaStore keys are normally opaque. A known MIME takes precedence over a conflicting filename. */
+export function jianyingVideoSuffix(media: VideoFileInfo): string {
+    const suffixes = [media.filePath, media.storageKey].map(value =>
+        /\.([a-z0-9]+)$/i.exec(String(value || "").split(/[?#]/, 1)[0])?.[1].toLowerCase() || "");
+    const expected = videoSuffixes[videoMime(media)];
+    return expected ? suffixes.find(ext => expected.includes(ext)) || expected[0]
+        : suffixes.find(ext => knownVideoSuffixes.has(ext)) || "";
+}
+
+export function isVideoMedia(media: VideoFileInfo): boolean {
+    const mime = videoMime(media);
+    return mime.startsWith("video/") || ((!mime || mime === "application/octet-stream" || mime === "binary/octet-stream") && Boolean(jianyingVideoSuffix(media)));
 }
 
 /** 复刻前端 productionSubtitleTracks 的 cue 计数口径，只统计被纳入段的镜头。 */
@@ -110,7 +129,7 @@ export type JianyingPreflightSegmentInput = {
     stale: boolean;
     /** 同一段在画布上匹配到多个 H3 Clip，身份不唯一，按未就绪处理。 */
     ambiguousResult?: boolean;
-    media: Pick<MediaFile, "storageKey" | "filePath" | "mimeType" | "bytes" | "durationMs" | "sha256"> | null;
+    media: Pick<MediaFile, "storageKey" | "filePath" | "mimeType" | "bytes" | "durationMs" | "sha256"> & Partial<Pick<MediaFile, "width" | "height">> | null;
     readable: boolean;
 };
 
@@ -121,6 +140,7 @@ export type JianyingPreflightPlanInput = {
     draftRoot?: string;
     captions?: boolean;
     segments: JianyingPreflightSegmentInput[];
+    aspectRatio?: string | null;
     /** 源稿，用于统计纳入段的台词字幕条数；不传则 captionCount=0。 */
     source?: unknown;
 };
@@ -147,6 +167,7 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
     const fingerprints: unknown[] = [];
     let overArchiveLimit = false;
     let anyEstimated = false;
+    const mediaSizes: Array<{ width: number; height: number }> = [];
 
     for (const [index, seg] of input.segments.entries()) {
         const item: DramaJianyingSegmentPreview = {
@@ -168,6 +189,8 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
         } else {
             if (!media || !isVideoMedia(media) || !(media.bytes > 0)) {
                 reason = "视频资源不可用";
+            } else if (!jianyingVideoSuffix(media)) {
+                reason = "无法确认视频封装格式，请核对归档素材的文件类型";
             } else {
                 const measured = Number(media.durationMs || 0);
                 if (measured > 0) {
@@ -199,13 +222,31 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
         if (item.durationEstimated) anyEstimated = true;
         preview.durationMs += item.durationMs;
         preview.mediaBytes += media?.bytes || 0;
+        const width = Number(media?.width), height = Number(media?.height);
+        if (Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0) mediaSizes.push({ width, height });
         for (const shotId of seg.shotIds) includedShotIds.add(String(shotId));
         preview.segments.push(item);
         fingerprints.push({ item, id: seg.id, resultStorageKey: seg.resultStorageKey,
-            sha256: media?.sha256 || "", bytes: media?.bytes || 0, title: item.title });
+            sha256: media?.sha256 || "", bytes: media?.bytes || 0, title: item.title, suffix: media && jianyingVideoSuffix(media) });
     }
 
     if (input.captions) preview.captionCount = countSubtitleCues(input.source, includedShotIds);
+
+    const ratioParts = /^([1-9]\d*):([1-9]\d*)$/.exec(input.aspectRatio || "")?.slice(1).map(Number);
+    const ratio = ratioParts ? ratioParts[0] / ratioParts[1] : 0;
+    const authoredRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 0;
+    const near = (size: { width: number; height: number }, target: number) => Math.abs(size.width / size.height / target - 1) <= 0.02;
+    const first = mediaSizes[0];
+    const short = first ? Math.min(first.width, first.height) : 1080;
+    preview.canvas = authoredRatio
+        ? mediaSizes.find(size => near(size, authoredRatio)) ?? {
+            width: authoredRatio >= 1 ? Math.round(short * authoredRatio) : short,
+            height: authoredRatio < 1 ? Math.round(short / authoredRatio) : short,
+        }
+        : first ?? { width: 1920, height: 1080 };
+    if (mediaSizes.some(size => !near(size, preview.canvas!.width / preview.canvas!.height))) {
+        preview.warnings.push("部分视频与草稿画幅不同，导入后请核对画面构图");
+    }
 
     if (preview.missingSegments > 0) preview.warnings.push(`${preview.missingSegments} 个剧情段将被跳过；剩余视频按原顺序相接，导出不完整`);
     if (preview.staleSegments > 0) preview.warnings.push(`${preview.staleSegments} 个剧情段使用修改前的视频，不代表当前分镜已重新生成`);
@@ -216,7 +257,7 @@ export function planJianyingDraftPreview(input: JianyingPreflightPlanInput): Dra
     // 指纹只覆盖交付相关字段：制作稿修订/源稿哈希/段结果身份与元数据/分类结论。
     // 不含任务日志、轮询时间、草稿目录之外的临时状态；草稿目录与字幕开关由请求携带，参与指纹。
     const payload = [input.episodeId, input.productionRevision, input.sourceHash,
-        String(input.draftRoot || ""), input.captions === true, fingerprints, preview.captionCount];
+        String(input.draftRoot || ""), input.captions === true, fingerprints, preview.captionCount, preview.canvas, mediaSizes];
     preview.revision = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
     return preview;
 }

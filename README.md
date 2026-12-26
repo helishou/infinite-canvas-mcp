@@ -82,7 +82,7 @@ Node 下限依据是 [`DatabaseSync.isTransaction`](https://nodejs.org/download/
 | Acheng 导演编译 | **Python 3.10+**、Git 与已激活的 Acheng 运行包；JSON 编译/审计使用 Python 标准库 |
 | 视频镜头切分检测 | Python + [镜头检测依赖清单](backend/workers/requirements-video-shot-detection.txt)（固定 `scenedetect-headless`） |
 | 图片风格迁移 worker | Python + [风格迁移依赖清单](backend/workers/requirements-style-transfer.txt)（NumPy、OpenCV headless） |
-| 侧边栏 Codex 对话 | **`@openai/codex@0.160.0`**，安装后登录；基础画布与外部 MCP 不要求安装 |
+| 侧边栏 Codex 对话 | 默认不下载。需要时复用 PATH 上已登录的 Codex CLI，或另行安装 **`@openai/codex@0.160.0`**；基础画布与外部 MCP 不要求安装 |
 
 已有可用 Python 或 ComfyUI 环境可以复用，按功能指定解释器，无需重装整套环境。Python 安装示例、解释器选择及 Docker 已包含的依赖见[快速开始](docs/content/docs/overview/quick-start.zh-CN.mdx#可选-python-环境)。
 

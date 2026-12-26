@@ -83,6 +83,10 @@ test("rebuildRuntimeState 从 DB 重建池计数与退避（模拟重启后新�
         (fresh as any).rebuildRuntimeState();
         assert.equal((fresh as any).poolRunning.text, 1, "script 占 text 池");
         assert.equal((fresh as any).poolRunning.video, 1, "segment_video 占 video 池");
+        const owners = (fresh as any).poolOwners.text as Array<Record<string, unknown>>;
+        assert.equal(owners.length, 1, "占用者明细与计数同源");
+        assert.equal(owners[0].kind, "script");
+        assert.equal(owners[0].dramaId, "d1");
         assert.equal((fresh as any).active, 2);
         assert.equal((fresh as any).retryAt.get("j3"), after, "退避时间从 DB 恢复");
         fresh.stop();

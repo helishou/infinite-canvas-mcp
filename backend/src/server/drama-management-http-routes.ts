@@ -52,6 +52,31 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     res.json({ ok: true, deleted, deletedAssets });
   });
   // ── Drama episodes：剧目 → 分集 → 画布 ───────────────────────────────
+  app.get("/drama/projects/search", (req, res) => {
+    const keyword = typeof req.query.keyword === "string" ? req.query.keyword.trim().slice(0, 100) : "";
+    if (!keyword) return void res.status(400).json({ ok: false, code: "SEARCH_KEYWORD_REQUIRED", error: "请提供剧目名或分集标题" });
+    const requestedPage = Number(req.query.page ?? 1);
+    const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 && requestedPage <= 1_000_000 ? requestedPage : 1;
+    const requestedSize = Number(req.query.pageSize ?? req.query.limit ?? 20);
+    const pageSize = Math.max(1, Math.min(req.query.pageSize === undefined ? 50 : 100, Number.isFinite(requestedSize) ? Math.floor(requestedSize) || 20 : 20));
+    const dramaId = typeof req.query.dramaId === "string" ? req.query.dramaId : "";
+    const matches = db.db.prepare(`SELECT f.id AS dramaId, f.name AS dramaName,
+        e.id AS episodeId, e.episode_number AS episodeNumber, e.title AS episodeTitle, e.canvas_id AS canvasId,
+        CASE WHEN instr(lower(COALESCE(e.title, '')), lower(?)) > 0 THEN 'episode-title'
+             WHEN instr(lower(f.name), lower(?)) > 0 THEN 'drama-name'
+             WHEN EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0)
+               THEN 'drama-tag' ELSE 'outline-text' END AS matchedBy
+      FROM drama_projects d JOIN canvas_folders f ON f.id=d.folder_id
+      LEFT JOIN drama_episodes e ON e.drama_id=f.id
+      WHERE (? = '' OR f.id = ?) AND (instr(lower(f.name), lower(?)) > 0
+          OR instr(lower(COALESCE(e.title, '')), lower(?)) > 0
+          OR EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0)
+          OR instr(lower(COALESCE(d.outline, '')), lower(?)) > 0)
+      ORDER BY CASE matchedBy WHEN 'episode-title' THEN 0 WHEN 'drama-name' THEN 1 WHEN 'drama-tag' THEN 2 ELSE 3 END,
+               f.name, f.id, e.episode_number, e.id LIMIT ? OFFSET ?`)
+      .all(keyword, keyword, keyword, dramaId, dramaId, keyword, keyword, keyword, keyword, pageSize + 1, (page - 1) * pageSize);
+    res.json({ ok: true, keyword, matches: matches.slice(0, pageSize), hasMore: matches.length > pageSize, page, pageSize });
+  });
   app.get("/drama/projects/:dramaId", (req, res) => {
     const drama = db.listCanvasFolders(String(req.params.dramaId))[0];
     if (!drama?.isDrama) return void res.status(404).json({ ok: false, code: "DRAMA_NOT_FOUND", error: "剧目不存在" });
@@ -166,6 +191,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       fullPlot?: unknown;
       sourceFormat?: unknown;
       sourceText?: unknown;
+      chapterIds?: unknown;
       canvasId?: unknown;
     };
     const episodeNumber = Number(body.episodeNumber);
@@ -178,7 +204,20 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       return void res.status(400).json({ ok: false, error: "集标题不能超过 60 字" });
     const synopsis = String(body.synopsis ?? "");
     // 影策 AddEpisodeModal 的三种素材类型；未知/空值按 novel 归一（对齐影策 NormalizeSourceFormat）。
-    const requestedFormat = String(body.sourceFormat ?? "").trim();
+    if (body.chapterIds !== undefined && (!Array.isArray(body.chapterIds) || !body.chapterIds.length ||
+      body.chapterIds.length > 12 || body.chapterIds.some((id) => typeof id !== "string" || !id) ||
+      new Set(body.chapterIds).size !== body.chapterIds.length)) {
+      return void res.status(400).json({ ok: false, error: "chapterIds 必须是 1 至 12 个不重复的章节 ID" });
+    }
+    const requestedChapterIds = (body.chapterIds ?? []) as string[];
+    const requestedChapters = requestedChapterIds.map((id) => db.getSourceChapter(id, dramaId));
+    if (requestedChapters.some((chapter) => !chapter)) {
+      return void res.status(400).json({ ok: false, error: "章节不存在或不属于当前剧目" });
+    }
+    if (requestedChapterIds.length && String(body.sourceText ?? "").trim()) {
+      return void res.status(400).json({ ok: false, error: "章节引用与分集原文不能同时提交" });
+    }
+    const requestedFormat = String(requestedChapters[0]?.sourceFormat || body.sourceFormat || "").trim();
     const sourceFormat = ["novel", "script", "storyboard"].includes(requestedFormat) ? requestedFormat : "novel";
     const sourceText = String(body.sourceText ?? "").replace(/\r\n/g, "\n").trim();
     const sourceChars = [...sourceText.replace(/\s/g, "")].length;
@@ -216,7 +255,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       // 规划中的章节由 commitGrouping 的游标 CAS 保护，重复集号仍由上面的校验拦住。
       // 批量建集（原剧本页逐集调本路由）会绕过 commitGrouping，导致 source_chapters
       // 从未同步；后续 script 阶段拿不到章节原文。建集时若章节为空，先按真值同步一次。
-      if (!db.listSourceChapters(dramaId).length) {
+      if (!requestedChapterIds.length && !db.listSourceChapters(dramaId).length) {
         const plan = (drama as unknown as { productionPlan?: Record<string, unknown> }).productionPlan;
         const sourceScript = String(plan?.sourceScript || "");
         if (sourceScript.trim()) {
@@ -236,6 +275,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
         fullPlot,
         sourceFormat,
         sourceText,
+        chapterIds: requestedChapterIds,
         canvasId,
       });
       events.publish({
@@ -261,18 +301,22 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     const canvasView = req.query.canvasView === undefined ? "full" : String(req.query.canvasView);
     if (canvasView !== "ref" && canvasView !== "full")
       return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "canvasView 必须是 ref 或 full" });
-    const episode = db.getDramaEpisode(req.params.episodeId);
-    if (!episode)
+    const saved = db.getDramaEpisode(req.params.episodeId);
+    if (!saved)
       return void res.status(404).json({ ok: false, error: "分集不存在" });
+    const cut = db.finalFromProduction(saved.id);
+    const finalResource = cut.resource || saved.finalResource;
+    const episode = { ...saved, finalResource, finalDurationMs: finalResource ? db.getMediaFile(finalResource)?.durationMs ?? null : null,
+      ...(cut.resource && cut.resource !== saved.finalResource ? { finalStale: true, subtitleSrt: cut.srt } : {}) };
+    if (view === "summary") {
+      const { fullPlot: _fullPlot, sourceText: _sourceText, ...summary } = episode;
+      return void res.json({ ok: true, episode: summary });
+    }
     // 制作台段卡与画布面板/生成准备读同一份派生视图：分镜关键帧 + 人工排序/启停即时生效，
     // 不再把画布上那份可能停在旧编译的副本当真值。ref 视图没有节点正文，无需派生。
     const readCanvas = episode.canvasId && canvasView === "full"
       ? withDerivedStoryboardTracks(db, episode.canvasId, db.getCanvasProject(episode.canvasId)).project ?? null
       : (episode.canvasId ? db.getCanvasProject(episode.canvasId) : null);
-    if (view === "summary") {
-      const { fullPlot: _fullPlot, sourceText: _sourceText, ...summary } = episode;
-      return void res.json({ ok: true, episode: summary });
-    }
     if (req.query.plotChunkBytes !== undefined) {
       const chunkBytes = Number(req.query.plotChunkBytes);
       if (!Number.isInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > 65536)

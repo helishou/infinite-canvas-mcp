@@ -65,7 +65,7 @@ test("锚点已匹配视频时不重复抽帧，直接成功", async () => {
         // 造画布段，已有匹配锚点
         db.createCanvasProject({ id: "p1", title: "p", nodes: [
             { id: "n1", type: "h3", metadata: { segments: [{
-                id: "seg-a", resultStorageKey: "video:v1", tailFrameAnchor: { storageKey: "tail:old", sourceStorageKey: "video:v1" },
+                id: "seg-a", resultStorageKey: "video:v1", tailFrameAnchor: { captureMethod: "last-decoded-v1", storageKey: "tail:old", sourceStorageKey: "video:v1" },
             }] } },
         ], connections: [] });
         enqueue(db, "video:v1");
@@ -97,4 +97,24 @@ test("抽帧失败进入 failed 且 next_at 延后；4 次后 dead", async () =>
         assert.equal(row.attempts, 4);
         worker.stop();
     } finally { db.close(); }
+});
+
+test("a legacy sample is replaced only as a live cache; old take, selected receipt and references stay unchanged", async t => {
+    const { db, worker } = fixture(async () => ({ storageKey: "tail:exact" }));
+    t.after(() => db.close());
+    const results = [{ storageKey: "video:v1", generationLogId: "log1" }];
+    db.createCanvasProject({ id: "p1", title: "p", nodes: [{ id: "n1", type: "minimax-h3", metadata: { segments: [{
+        id: "seg-a", status: "success", resultStorageKey: "video:v1", generationLogId: "log1", results,
+        tailFrameAnchor: { sourceStorageKey: "video:v1", storageKey: "tail:old" },
+    }] } }], connections: [] });
+    const refs = [{ usage: "continuity_reference", storageKey: "tail:old", sourceResultStorageKey: "video:v1" }];
+    const log = db.createGenerationLog({ projectId: "p1", nodeId: "n1", segmentId: "seg-b", platform: "video-model", status: "success",
+        outputs: [{ storageKey: "video:b" }], startedAt: new Date().toISOString(), inputCounts: {}, references: refs, params: {} });
+    enqueue(db, "video:v1");
+    assert.equal(await worker.runOne(), true);
+    const [seg] = (db.getCanvasProject("p1")!.nodes as any)[0].metadata.segments;
+    assert.equal(seg.tailFrameAnchor.storageKey, "tail:exact");
+    assert.equal(seg.tailFrameAnchor.captureMethod, "last-decoded-v1");
+    assert.deepEqual([seg.status, seg.resultStorageKey, seg.generationLogId, seg.results], ["success", "video:v1", "log1", results]);
+    assert.deepEqual(db.getGenerationLog(log.id)?.references, refs);
 });

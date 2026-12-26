@@ -40,6 +40,7 @@ import {
   generatedMediaStorageKey,
 } from "../drama/pipeline-asset-image.js";
 import { productionCanvasContext } from "../drama/production-canvas.js";
+import { resolveExactSharedIdentity, type ExactSource, type SharedKind } from "../drama/shared-identity.js";
 import {
   applyRestylePlan,
   makeActiveTaskChecker,
@@ -67,9 +68,9 @@ export const DEFAULT_REFERENCE_IMAGE_MODEL = "engine-local::2.1";
 export const DEFAULT_REFERENCE_IMAGE_SIZE = "1536x864";
 
 export const regenerateReferenceSchema = z.object({
-    /** 显式提示词：整体覆盖资产卡提示词（画风仍会按需拼接）。 */
+    /** 显式提示词：整体覆盖资产卡提示词（不自动套用剧目画风）。 */
     prompt: z.string().max(8000).optional(),
-    /** 画风：缺省取剧目 topic.artStyle（生成服务也会按项目再拼一次，内部去重）。 */
+    /** 画风：缺省取剧目 topic.artStyle，仅供模板撰写使用；显式提示词仅应用同一请求显式指定的样式。 */
     artStyle: z.string().max(500).optional(),
     size: z.string().regex(/^\d{2,5}x\d{2,5}$/).optional(),
     model: z.string().min(1).optional(),
@@ -145,7 +146,8 @@ type LocatedAsset = {
      * 已接共享来源的资产：生成必须落在共享画布 canonical 节点，再由 adopt 回源传播到各集，
      * 不能写进分集引用节点（generation-service 也会拒绝 writeBackToTarget）。
      */
-    sharedSource?: { sourceProjectId: string; sourceNodeId: string };
+    sharedSource?: ExactSource;
+    sharedSources?: ExactSource[];
 };
 
 const KINDS = ["character", "scene", "prop"] as const;
@@ -224,17 +226,23 @@ export function locateDramaAssetForRegeneration(db: BackendDatabase, dramaId: st
             const scheme = (rawScheme && schemeAppliesTo(rawScheme as AssetSchemeId, kind)
                 ? rawScheme : defaultSchemeFor(kind)) as AssetSchemeId;
             const appearance = pick(merged.prompt, merged.description, merged.purpose, plan.description, plan.prompt);
-            // sharedSource 只写在 asset_plan 上；asset_cards 的空壳条目也要认，所以按同 ID 任意条目取。
-            const rawShared = sameIdRows.map(item => item.sharedSource).find(value => value && typeof value === "object") as Row | undefined;
-            const sharedSource = rawShared && str(rawShared.sourceProjectId) && str(rawShared.sourceNodeId)
-                ? { sourceProjectId: str(rawShared.sourceProjectId), sourceNodeId: str(rawShared.sourceNodeId) }
-                : undefined;
+            // Retain the complete stored shared identity. The episode asset's ID is generally
+            // not the shared library ID. A malformed reference cannot fall back to local generation.
+            const sharedSources = sameIdRows.filter(item => item.sharedSource != null).map(item => {
+                const raw = obj(item.sharedSource);
+                const source: ExactSource = { dramaId: str(raw.dramaId), assetId: str(raw.assetId),
+                    sourceProjectId: str(raw.sourceProjectId), sourceNodeId: str(raw.sourceNodeId) };
+                if (!source.dramaId || !source.assetId || !source.sourceProjectId || !source.sourceNodeId)
+                    throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 已接共享资产缺少完整来源标识", 409);
+                return source;
+            });
+            const sharedSource = sharedSources[0];
             return {
                 episodeId: episode.id, canvasId, nodeId: resolvedNodeId, kind,
                 name: pick(merged.asset_name, merged.name, merged.assetName, merged.title, assetId),
                 appearance, scheme,
                 groupId: pick(merged.groupId, merged.group_id, merged.characterAssetId),
-                ...(sharedSource ? { sharedSource } : {}),
+                ...(sharedSource ? { sharedSource, sharedSources } : {}),
             };
         }
     }
@@ -245,8 +253,7 @@ export function locateDramaAssetForRegeneration(db: BackendDatabase, dramaId: st
 /** 组装真实出图提示词：显式 prompt 直接覆盖；否则按剧目模板（缺省回退内置方案模板）拼装资产卡设定。 */
 export function buildRegeneratePrompt(located: LocatedAsset, input: RegenerateReferenceInput,
     artStyle: string, language: string, templates?: AssetPromptTemplates): string {
-    const explicit = str(input.prompt);
-    if (explicit) return withArtStyle(explicit, artStyle, language);
+    if (input.prompt?.trim()) return withArtStyle(input.prompt, input.artStyle, language);
     const schemeInfo = ASSET_SCHEMES.find((s) => s.id === located.scheme);
     const rendered = renderAssetPromptWithTemplate(located.kind, located.name, located.appearance, located.scheme,
         templates ?? input.assetPromptTemplates, {
@@ -298,6 +305,21 @@ async function waitImage(stores: Stores, taskId: string, timeoutMs: number, poll
     throw new RegenerateReferenceError(`REGEN_IMAGE_TIMEOUT: 任务 ${taskId} 等待 ${timeoutMs}ms 仍未完成`, 504, { taskId });
 }
 
+/**
+ * 脸锁接线：角色节点 characterImages 的 primary 图（canonical 正脸，characterPrimaryIndex 缺省 0）。
+ * 重 roll 时作为参考图，让同一角色跨代/跨集复用同一张脸；首代（无既有图）返回 undefined。
+ */
+function characterFaceReference(metadata: Row, nodeId: string): Row | undefined {
+    const images = rows(metadata.characterImages);
+    const rawIndex = Number(metadata.characterPrimaryIndex);
+    const primaryIndex = Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.min(Math.trunc(rawIndex), Math.max(images.length - 1, 0)) : 0;
+    const canonical = images[primaryIndex];
+    const storageKey = canonical && typeof canonical.storageKey === 'string' ? canonical.storageKey.trim() : '';
+    if (!storageKey) return undefined;
+    const id = canonical.id === undefined || canonical.id === null ? '' : String(canonical.id);
+    return { storageKey, sourceNodeId: nodeId, ...(id ? { id } : {}) };
+}
+
 /** 单资产「按当前方案一键重做参考图」完整链路。失败不写回、不标脏。 */
 export async function regenerateDramaAssetReference(deps: RegenerateReferenceDeps, input: RegenerateReferenceInput,
     options: RegenerateReferenceOptions = {}): Promise<RegenerateReferenceResult> {
@@ -320,19 +342,28 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
             `REGEN_PROMPT_EMPTY: 资产 ${input.assetId} 的设定描述为空，请先补充资产卡提示词`, 400);
     }
 
-    // 影策 RegenerateDramaCast → requestDramaWork：真出图前先恢复暂停，校验失败抛错并保持暂停。
-    deps.requestWork?.(input.dramaId);
-
-    // 已接共享来源：生成落在共享画布 canonical 节点，adopt 后由派生同步回写各集资产与 H3 段。
-    // 不能写分集引用节点——generation-service 会以「共享引用不能原位生成」拒绝。
+    // 已接共享来源：生成前以正式分集和完整来源四元组验证。不得用分集计划 ID 冒充库 ID。
     if (located.sharedSource) {
+        const resolveEpisodeSource = () => {
+            const latest = locateDramaAssetForRegeneration(db, input.dramaId, input.assetId, located.episodeId);
+            if (!latest.sharedSource) throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 分集已解除共享来源", 409);
+            const sources = (latest.sharedSources || [latest.sharedSource]).map(source => verifiedSharedSource(db,
+                source, located.kind, { kind: "episode", id: located.episodeId }));
+            if (sources.some(source => !sameIdentity(source.canonical, sources[0].canonical)))
+                throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 分集资产记录的共享来源不一致", 409);
+            return sources[0];
+        };
+        const source = resolveEpisodeSource();
         const shared = await regenerateSharedCanvasAsset(deps, input.dramaId, {
-            assetId: input.assetId,
-            canvasId: located.sharedSource.sourceProjectId,
-            nodeId: located.sharedSource.sourceNodeId,
+            assetId: source.canonical.assetId,
+            canvasId: source.canonical.sourceProjectId,
+            nodeId: source.canonical.sourceNodeId,
             prompt,
             kind: located.kind,
-        }, { artStyle: str(input.artStyle), model: input.model, size: input.size } as Parameters<typeof regenerateSharedCanvasAsset>[3], options, located.appearance);
+        }, { artStyle: str(input.artStyle), model: input.model, size: input.size } as Parameters<typeof regenerateSharedCanvasAsset>[3], options, located.appearance, () => {
+            if (!sameIdentity(resolveEpisodeSource().canonical, source.canonical))
+                throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 生成期间分集共享来源发生变化", 409);
+        });
         let affectedSegments = 0;
         if (input.restyleSegments !== false) {
             const plan = planRestyle(db, {
@@ -345,7 +376,12 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
             nodeId: shared.nodeId, assetId: input.assetId, taskId: shared.taskId, affectedSegments };
     }
 
+    // 真出图前先恢复暂停；共享分支在完整身份验证后才恢复。
+    deps.requestWork?.(input.dramaId);
     // 每次点击都是一次真实重做；idempotencyKey 用本次请求的随机值，只保护提交阶段的重试。
+    // 脸锁接线：实体节点已有 canonical 正脸时挂成参考图，重 roll 复用同一张脸；首代无图则不挂。
+    const faceNode = (db.getCanvasProject(located.canvasId)?.nodes as Row[] || []).find(item => String(item.id) === located.nodeId);
+    const faceReference = faceNode ? characterFaceReference(obj(faceNode.metadata), located.nodeId) : undefined;
     const command: CanvasGenerationCommand = {
         mode: "image",
         projectId: located.canvasId,
@@ -355,6 +391,7 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
         count: 1,
         size: str(input.size) || DEFAULT_REFERENCE_IMAGE_SIZE,
         idempotencyKey: `drama-asset-regen:${crypto.randomUUID()}`,
+        ...(faceReference ? { references: [faceReference] } : {}),
     };
     const taskId = await startImage(generation, command, options.startRetries ?? 2);
     const task = await waitImage(stores, taskId, options.timeoutMs ?? 10 * 60 * 1000, options.pollIntervalMs ?? 2000);
@@ -481,43 +518,82 @@ function withoutArtStyleSuffix(prompt: string): string {
  * 共享资产参考图必须在剧目共享资产画布的 canonical 节点上生成，再 adopt 回源节点并传播到分集；
  * 不能写进分集的 sharedAssetOrigin 引用节点（generation-service 也会拒绝 writeBackToTarget）。
  */
+function sameIdentity(a: ExactSource, b: ExactSource) {
+    return a.dramaId === b.dramaId && a.assetId === b.assetId && a.sourceProjectId === b.sourceProjectId && a.sourceNodeId === b.sourceNodeId;
+}
+function verifiedSharedSource(db: BackendDatabase, source: ExactSource, kind: SharedKind, consumerOwner: { kind: "episode" | "canvas"; id: string }) {
+    const proof = resolveExactSharedIdentity(db, { ...source, kind, consumerOwner });
+    if (proof.status !== "resolved") throw new RegenerateReferenceError(`${proof.code}: 共享资产身份未核实，未提交新任务`, 409);
+    return proof;
+}
 async function regenerateSharedCanvasAsset(deps: RegenerateReferenceDeps, dramaId: string, target: SharedTarget,
-    input: z.infer<typeof regenerateAllSchema>, options: RegenerateReferenceOptions, descriptionOverride?: string) {
-    const canvasId = target.canvasId;
-    if (productionCanvasContext(deps.db, canvasId).role !== "shared-assets"
-        || deps.db.getDramaIdByCanvasId(canvasId) !== dramaId) {
-        throw new Error("SHARED_REGEN_NOT_SHARED_CANVAS: 目标不是本剧目的共享资产画布");
+    input: z.infer<typeof regenerateAllSchema>, options: RegenerateReferenceOptions, descriptionOverride?: string,
+    verifyConsumer?: () => void) {
+    if (productionCanvasContext(deps.db, target.canvasId).role !== "shared-assets"
+        || deps.db.getDramaIdByCanvasId(target.canvasId) !== dramaId) {
+        throw new RegenerateReferenceError("SHARED_REGEN_NOT_SHARED_CANVAS: 目标不是本剧目的共享资产画布", 409);
     }
-    const node = (deps.db.getCanvasProject(canvasId)?.nodes as Row[] || []).find(item => String(item.id) === target.nodeId);
-    if (!node) throw new Error("SHARED_REGEN_NODE_MISSING: 共享资产画布上找不到该节点");
-    const kind = kindOf(String(node.type || "")) || target.kind;
-    if (!kind) throw new Error("SHARED_REGEN_NODE_TYPE: 共享资产节点类型不受支持");
+    const requested = (deps.db.getCanvasProject(target.canvasId)?.nodes as Row[] || []).find(item => String(item.id) === target.nodeId);
+    const kind = target.kind || kindOf(String(requested?.type || ""));
+    if (!kind) throw new RegenerateReferenceError("SHARED_REGEN_NODE_TYPE: 共享资产节点类型不受支持", 409);
+    const supplied: ExactSource = { dramaId, assetId: target.assetId, sourceProjectId: target.canvasId, sourceNodeId: target.nodeId };
+    const owner = { kind: "canvas" as const, id: target.canvasId };
+    const proof = verifiedSharedSource(deps.db, supplied, kind, owner);
+    const { sourceProjectId: canvasId, sourceNodeId: nodeId } = proof.canonical;
+    const canonicalNode = () => (deps.db.getCanvasProject(canvasId)?.nodes as Row[] || []).find(item => String(item.id) === nodeId);
+    const node = canonicalNode();
+    if (!node || node.type !== kind) throw new RegenerateReferenceError("SHARED_REGEN_NODE_TYPE: 正式共享资产节点类型不受支持", 409);
+    const verifySource = () => {
+        const current = verifiedSharedSource(deps.db, supplied, kind, owner);
+        if (!sameIdentity(current.canonical, proof.canonical) || current.identityRevision !== proof.identityRevision)
+            throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 生成期间共享源身份已变化", 409);
+        verifyConsumer?.();
+        return current;
+    };
     const metadata = obj(node.metadata);
-    const base = str(target.prompt) || pick(metadata[`${kind}Description`], metadata.prompt, metadata.title, node.title);
+    const explicit = target.prompt?.trim() ? target.prompt : undefined;
+    const base = explicit ?? pick(metadata[`${kind}Description`], metadata.prompt, metadata.title, node.title);
     if (!base) throw new Error("SHARED_REGEN_PROMPT_EMPTY: 共享资产没有可用提示词或设定描述");
-    const profile = resolveDramaArtStyleByDb(deps.db, dramaId);
-    const prompt = withArtStyle(base, str(input.artStyle) || profile.artStyle);
+    const prompt = withArtStyle(base, str(input.artStyle) || (explicit ? "" : resolveDramaArtStyleByDb(deps.db, dramaId).artStyle));
+    // 脸锁接线：共享画布 canonical 节点已有正脸时同样挂成参考图（共享节点就在本画布上取）。
+    const faceReference = characterFaceReference(metadata, nodeId);
     const command: CanvasGenerationCommand = {
-        mode: "image", projectId: canvasId, nodeId: target.nodeId,
+        mode: "image", projectId: canvasId, nodeId,
         model: str(input.model) || DEFAULT_REFERENCE_IMAGE_MODEL,
         prompt, count: 1, size: str(input.size) || DEFAULT_REFERENCE_IMAGE_SIZE,
         idempotencyKey: `drama-shared-regen:${crypto.randomUUID()}`,
+        ...(faceReference ? { references: [faceReference] } : {}),
     };
+    deps.requestWork?.(dramaId);
+    verifySource();
     const taskId = await startImage(deps.generation, command, options.startRetries ?? 2);
     const task = await waitImage(deps.stores, taskId, options.timeoutMs ?? 10 * 60 * 1000, options.pollIntervalMs ?? 2000);
     const storageKey = generatedMediaStorageKey(task);
     if (!storageKey) throw new Error("SHARED_REGEN_NO_MEDIA: 任务没有产出 storageKey");
-    const adopted = adoptSharedAssetImage(deps.db, {
-        projectId: canvasId, nodeId: target.nodeId, storageKey, assetId: target.assetId, taskId,
-    });
+    // A generation might already have written the requested output through the dispatcher;
+    // otherwise, do not replace a newer source selection made while the engine was running.
+    let after: ReturnType<typeof verifySource>;
+    try { after = verifySource(); }
+    catch (error) {
+        if (error instanceof RegenerateReferenceError) throw new RegenerateReferenceError(error.message,error.status,{taskId,storageKey});
+        throw error;
+    }
+    const currentMetadata = obj(canonicalNode()?.metadata);
+    const currentPrimary = kind === "character" ? currentMetadata.characterImages?.[Number(currentMetadata.characterPrimaryIndex || 0)]
+        : currentMetadata[kind === "scene" ? "sceneImage" : "propImage"];
+    if (after.sourceRevision !== proof.sourceRevision && currentPrimary?.storageKey !== storageKey)
+        throw new RegenerateReferenceError("SHARED_SOURCE_CONFLICT: 生成期间共享源内容已变化，保留归档图片，不覆盖现有选择", 409, { taskId, storageKey });
+    // The image dispatcher may have adopted this same task already (using the verified address).
+    // Keep its exact task intent fingerprint: the full source tuple has just been proven above.
+    const adopted = adoptSharedAssetImage(deps.db, { projectId: canvasId, nodeId, storageKey, taskId });
     // 提示词回写共享节点：分集里改过的设定要落到 canonical 节点（唯一内容源），
     // 由派生同步再传给各集。只写设定本体（去画风后缀），不写渲染后的整段模板。
     const description = withoutArtStyleSuffix(str(descriptionOverride) || base);
     const descField = `${kind}Description`;
-    if (description && description !== str(metadata[descField])) {
+    if (!adopted.currentSelectionChanged && description && description !== str(metadata[descField]) && str(currentMetadata[descField]) === str(metadata[descField])) {
         try {
             deps.db.applyCanvasProjectOperations(canvasId, undefined, [{
-                type: "update_node", id: target.nodeId,
+                type: "update_node", id: nodeId,
                 metadata: { [descField]: description, description },
             } as never], {
                 operationId: `shared-regen-desc:${taskId}`, runtimeWrite: true,
@@ -525,7 +601,7 @@ async function regenerateSharedCanvasAsset(deps: RegenerateReferenceDeps, dramaI
             });
         } catch { /* 描述回写失败不影响已归档的图；下次生成仍按资产卡提示词 */ }
     }
-    return { storageKey, taskId, nodeId: target.nodeId, canvasRevision: adopted.canvasRevision };
+    return { storageKey, taskId, nodeId, canvasRevision: adopted.canvasRevision };
 }
 
 export async function regenerateAllDramaAssetReferences(deps: RegenerateReferenceDeps, dramaId: string,
@@ -563,11 +639,11 @@ export async function regenerateAllDramaAssetReferences(deps: RegenerateReferenc
             } catch (error) {
                 results.push({ ok: false, scope: item.scope, assetId: item.target.assetId,
                     ...(item.scope === "shared" ? { canvasId: item.target.canvasId } : { episodeId: item.target.episodeId }),
-                    error: error instanceof Error ? error.message : String(error) });
+                    error: error instanceof Error ? error.message : String(error),
+                    ...(error instanceof RegenerateReferenceError ? error.details : {}) });
             }
         }
     };
-    if (work.length) deps.requestWork?.(dramaId);
     await Promise.all(Array.from({ length: Math.min(input.maxConcurrency, work.length || 1) }, () => worker()));
     const succeeded = results.filter(item => item.ok).length;
     return { ok: true, total: episodeTargets.length + (input.sharedTargets?.length || 0), succeeded,

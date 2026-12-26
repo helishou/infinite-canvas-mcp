@@ -28,6 +28,7 @@ import {
     type PromptShotRef,
 } from "./pipeline.js";
 import { buildSegmentWriterPrompt, buildSegmentCondensePrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { compileReferenceSubmission, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { PipelineStore } from "./pipeline-store.js";
 
 // 双 runner：项目自带 node:test 与验收用 `npx vitest run` 都能收集。
@@ -224,7 +225,8 @@ test("蟒妻真实 fixture：无对白 → knownCharacterNames 从 script_scenes
     const h = await harness({
         source,
         canvasSegments: source.segments.map((seg: any) => ({ id: `cs-${seg.id}`, targetId: String(seg.id), prompt: "" })),
-        respond: (prompt) => prompt.includes("你是短剧对白编剧") ? DIALOGUE_RESPONSE : WRITER_TEXT,
+        respond: (prompt, i) => prompt.includes("你是短剧对白编剧") ? DIALOGUE_RESPONSE
+            : sixSectionWith(source.segments[i - 1].shot_ids.map((_: string, n: number) => `[Shot ${n + 1}] The actor waits.`).join("\n")),
     });
     try {
         const result = await (h.p as any).runPrompts(EP, DRAMA);
@@ -294,7 +296,7 @@ test("无真参考图：模板禁用编号写法，输出侧清除模型编造�
 
 test("有真绑定：模板与 condense 保留原写法，写回时中文编号对齐为 <Picture N> 且不被 sanitize", async () => {
     const WITH_REF = sixSectionWith("姓名（参考图N）＋参考图1-5：空间锁定（场景名并标注参考图编号）");
-    const ALIGNED_WITH_REF = sixSectionWith("姓名（参考图N）＋<Picture 1>-5：空间锁定（场景名并标注参考图编号）");
+    const ALIGNED_WITH_REF = sixSectionWith("[Shot 1] 0–2s — 姓名（参考图N）＋<Picture 1>-5：空间锁定（场景名并标注参考图编号）");
     const input = {
         index: 0, count: 1, title: "第一段", totalSec: 2,
         shots: [{ startSec: 0, endSec: 2, visual: "二人相视", references: [1] }],
@@ -409,4 +411,59 @@ test("parseDerivedUtterances：旁白/画外音/Narrator 说话人保留为「�
     assert.equal(derived.length, 1);
     assert.equal(derived[0].speaker, "旁白");
     assert.equal(derived[0].text, "多年以后。");
+});
+
+test("writer and submission use the same Picture ordinal after disabling the scene and ordering voice first", async () => {
+    const source = simpleSource([{ start: { shotId: "shot-a" }, speaker: "妻", text: "我在" }]);
+    source.asset_plan = [
+        { id: "room", kind: "scene", asset_name: "寝殿", entity_id: "ENV" },
+        { id: "actor", kind: "character", asset_name: "贵妃", entity_id: "ACTOR" },
+    ];
+    source.shots[0] = { ...source.shots[0], scene_id: "ENV", characters: ["ACTOR"] };
+    const roomBinding = stableReferenceId("binding", "seg-a:room");
+    source.segments[0].referenceOverrides = {
+        mode: "manual", order: ["voice", roomBinding], disabled: [roomBinding],
+        additions: [{ id: "voice", assetId: "voice", label: "声线", role: "character_voice", storageKey: "audio:voice" }],
+    };
+    const h = await harness({
+        source, director: { assets: { room: { storageKey: "image:room" }, actor: { storageKey: "image:actor" } } },
+        canvasSegments: [{ id: "cs-a", targetId: "seg-a" }], respond: () => sixSectionWith("参考图1出场"),
+    });
+    try {
+        await (h.p as any).runPrompts(EP, DRAMA);
+        const prompt = h.state.generationPrompts[0];
+        assert.match(prompt, /<Picture 1>：贵妃/);
+        assert.ok(!prompt.includes("<Picture 2>：") && !prompt.includes("<Picture 3>："));
+        assert.match(prompt, /参考：参考图1(?![、，,0-9])/);
+        const patch = h.state.ops[0].patch;
+        assert.deepEqual((patch.referenceBindings as any[]).map(b => [b.storageKey, b.enabled]), [
+            ["audio:voice", true], ["image:room", false], ["image:actor", true],
+        ]);
+        assert.deepEqual(compileReferenceSubmission({}, patch).references.map(b => [b.token, b.storageKey]), [
+            ["<Audio 1>", "audio:voice"], ["<Picture 1>", "image:actor"],
+        ]);
+    } finally { await h.close(); }
+});
+
+test("automatic writer derives Clip-local windows from formal order and never skips or overwrites a contradictory stored cut", async () => {
+    const source = simpleSource([{ start: { shotId: "shot-a" }, speaker: "甲", text: "等候。" }]);
+    source.fps_num = 24000; source.fps_den = 1001;
+    source.shots.push({ ...source.shots[0], id: "shot-b", duration_frames: 72 });
+    source.segments[0].shot_ids = ["shot-b", "shot-a"];
+    const raw = sixSectionWith("[Shot 1] A hand opens.\n[Shot 2] Rain settles.");
+    const invalid = raw.replace("[Shot 2]", "[Shot 3]");
+    for (const [existing, model, ok] of [["", raw, true], ["", invalid, false], [invalid, raw, false]] as const) {
+        const h = await harness({ source, canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: existing }], respond: () => model });
+        try {
+            const run = (h.p as any).runPrompts(EP, DRAMA);
+            if (ok) {
+                await run;
+                assert.match(String(h.state.ops[0].patch.prompt), /\[Shot 1\] 0–3.003s — A hand opens\.\n\[Shot 2\] 3.003–5.005s — Rain settles\./);
+            } else {
+                await assert.rejects(run, /CLIP_SHOT_SCHEDULE_MISMATCH/);
+                assert.equal(h.state.ops.length, 0);
+            }
+            assert.equal(h.state.generationPrompts.length, existing ? 0 : 1);
+        } finally { await h.close(); }
+    }
 });

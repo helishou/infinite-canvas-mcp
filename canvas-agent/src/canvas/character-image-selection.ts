@@ -167,8 +167,9 @@ export function h3CharacterSourceFromNode(node: Node): H3CharacterSource | null 
     };
 }
 
-function h3OutfitKey(outfit: H3CharacterOutfitSource) {
-    return outfit.storageKey || outfit.url;
+/** The source node scopes this exact media identity. Outfit titles and slot IDs are not media keys. */
+export function h3OutfitMediaKey(outfit: { storageKey?: unknown; url?: unknown }) {
+    return String(outfit.storageKey || "").trim() || String(outfit.url || "").trim();
 }
 
 function stableOutfitId(characterNodeId: string, key: string) {
@@ -181,24 +182,30 @@ function stableOutfitId(characterNodeId: string, key: string) {
 export function syncH3CharacterGroupSource<T extends H3CharacterGroup>(existing: T, source: H3CharacterSource): T | null {
     if (existing.characterNodeId !== source.characterNodeId) return existing;
     if (!source.outfits.length && !source.voice) return null;
-    const incomingKeys = new Set(source.outfits.map(h3OutfitKey));
-    const existingByKey = new Map(existing.outfits.map((outfit) => [h3OutfitKey(outfit), outfit]));
+    const incomingKeys = new Set(source.outfits.map(h3OutfitMediaKey));
+    const existingByKey = new Map(existing.outfits.map((outfit) => [h3OutfitMediaKey(outfit), outfit]));
     const usedIds = new Set<string>();
     const outfits = source.outfits.map((outfit, index) => {
-        const key = h3OutfitKey(outfit);
+        const key = h3OutfitMediaKey(outfit);
         let previous = existingByKey.get(key);
         if (previous && usedIds.has(previous.id)) previous = undefined;
         if (!previous && source.outfits.length === existing.outfits.length) {
             const slot = existing.outfits[index];
-            if (slot && !incomingKeys.has(h3OutfitKey(slot)) && !usedIds.has(slot.id)) previous = slot;
+            if (slot && !incomingKeys.has(h3OutfitMediaKey(slot)) && !usedIds.has(slot.id)) previous = slot;
         }
         if (previous) usedIds.add(previous.id);
-        return { ...outfit, id: previous?.id || stableOutfitId(source.characterNodeId, key), enabled: previous?.enabled ?? false };
+        return { ...outfit, id: previous?.id || stableOutfitId(source.characterNodeId, key), enabled: previous ? previous.enabled !== false : false };
     });
-    if (existing.outfitEnabled !== false && existing.outfits.some((outfit) => outfit.enabled) && outfits.length && !outfits.some((outfit) => outfit.enabled)) {
+    if (existing.outfitEnabled !== false && existing.outfits.some((outfit) => outfit.enabled !== false) && outfits.length && !outfits.some((outfit) => outfit.enabled)) {
         const index = Math.min(Math.max(source.characterPrimaryIndex || 0, 0), outfits.length - 1);
         outfits[index] = { ...outfits[index], enabled: true };
     }
+    // Existing enabled rows keep their relative submission order even when the
+    // full source catalog is reordered to add a costume. Disabled entries consume no Picture slot.
+    const priorOrder = new Map(existing.outfits.map((outfit, index) => [outfit.id, index]));
+    const enabled = outfits.filter(outfit => outfit.enabled)
+        .sort((left, right) => (priorOrder.get(left.id) ?? existing.outfits.length) - (priorOrder.get(right.id) ?? existing.outfits.length));
+    let nextEnabled = 0;
     const next = {
         ...existing,
         characterName: source.characterName || existing.characterName,
@@ -206,8 +213,8 @@ export function syncH3CharacterGroupSource<T extends H3CharacterGroup>(existing:
         characterNodeId: source.characterNodeId,
         subjectId: existing.subjectId || source.characterNodeId,
         voice: source.voice,
-        outfits,
-        outfitEnabled: outfits.length > 0 && (existing.outfitEnabled ?? outfits.some((outfit) => outfit.enabled)),
+        outfits: outfits.map(outfit => outfit.enabled ? enabled[nextEnabled++] : outfit),
+        outfitEnabled: outfits.length > 0 && (existing.outfitEnabled ?? enabled.length > 0),
         voiceEnabled: source.voice ? (existing.voice ? existing.voiceEnabled : true) : false,
     } as T;
     return JSON.stringify(next) === JSON.stringify(existing) ? existing : next;

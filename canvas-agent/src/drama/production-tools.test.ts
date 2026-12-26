@@ -10,11 +10,8 @@ test("unified run routing preserves canvas defaults and explicit published input
     const edit = productionToolRequest("production_edit", { kind: "canvas", id: "canvas", operationId: "adopt", expectedRevision: 2,
         ops: [{ type: "patch_director_source", entity: "brief", patch: { value: "accepted" } }], adoptions: [{ taskId: "task", artifactHash: "a".repeat(64) }] });
     assert.deepEqual((edit as { body: any }).body.adoptions, [{ taskId: "task", artifactHash: "a".repeat(64) }]);
-    const shotRefresh = productionToolRequest("production_edit", { kind: "episode", id: "episode", operationId: "shot-refresh", expectedRevision: 5,
-        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }] });
-    assert.deepEqual((shotRefresh as { body: any }).body.ops, [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }]);
-    assert.equal(productionToolSchemas.production_edit.safeParse({ kind: "episode", id: "episode", operationId: "duplicate-shot-refresh", expectedRevision: 5,
-        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_A"] }] }).success, false);
+    assert.equal(productionToolSchemas.production_edit.safeParse({ kind: "episode", id: "episode", operationId: "shot-refresh", expectedRevision: 5,
+        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }] }).success, false);
 });
 import assert from "node:assert/strict";
 import { productionToolNames, productionToolRequest, productionToolSchemas, executeProductionTool, isProductionTool } from "./production-tools.js";
@@ -100,25 +97,31 @@ test("production_patch_lines dryRun 零写入 / 错 oldText 拒写 / revision �
         segments: [{ id: "SEG1", shot_ids: ["SH1"] }],
         utterances: [{ id: "U1", speakerName: "陆沉", text: "旧台词。", voiceover: false, start: { shotId: "SH1", localFrame: 48 }, end: { shotId: "SH1", localFrame: 96 } }],
     };
+    // Spoken legacy patches and structured dialogue edits have different
+    // authority; keep both, instead of asking the legacy tool to bypass refs.
+    source.shots.push({ ...source.shots[0], id: "LEGACY", utterance_refs: [] });
     let posts = 0;
     const api: any = {
         get: async () => ({ revision: 10, sources: { shots: source.shots, segments: source.segments, utterances: source.utterances } }),
         post: async () => { posts++; return { production: { revision: 11 } }; },
     };
-    const dry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-dry", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    const dry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-dry", expectedRevision: 10, dryRun: true, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
     assert.equal(dry.dryRun, true);
     assert.equal(dry.applied, false);
     assert.equal(posts, 0, "dryRun 零写入");
     assert.equal(dry.lines[0].hit, "HIT");
 
-    const miss: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-miss", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "不存在。", newText: "x" }] });
+    const miss: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-miss", expectedRevision: 10, dryRun: true, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "不存在。", newText: "x" }] });
     assert.equal(miss.lines[0].hit, "MISS");
     assert.equal(miss.lines[0].status, "rejected");
     assert.equal(posts, 0);
 
-    const conflict: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-c", expectedRevision: 9, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    const conflict: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-c", expectedRevision: 9, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
     assert.equal(conflict.status, "REVISION_CONFLICT");
     assert.equal(posts, 0, "revision 冲突拒写");
+
+    const structured: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-structured", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    assert.match(structured.lines[0].reason, /STRUCTURED_DIALOGUE_EDIT_REQUIRED/);
 
     const osDry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-os", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "os", speakerName: "陆沉", newText: "心里想。", localStartFrame: 0, localEndFrame: 48 }] });
     assert.equal(osDry.lines[0].hit, "HIT");
@@ -173,10 +176,10 @@ test("production preflight preserves structured shared-asset binding diagnostics
     const result = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async (path) => {
         assert.equal(path, "/drama/episodes/ep/production/preflight");
         return payload;
-    } }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 } });
+    } }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 } });
     assert.deepEqual((result as any).preflight.counts, { diagnostics: 1, readyTargets: 0, blockedTargets: 0, warnings: 0 });
     assert.equal((result as any).preflight.diagnostics, undefined);
-    const full: any = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async () => payload }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const full: any = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async () => payload }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(full.preflight.items[0].details.expectedSourceNodeId, "shared-role");
 });
 
@@ -184,27 +187,27 @@ test("production preflight pages bind cursors to request and revision", async ()
     let revision = 7;
     const payload = () => ({ preflight: { valid: false, revision, diagnostics: Array.from({ length: 47 }, (_, i) => ({ code: `D${i}`, message: `diagnostic-${i}`, severity: "warning" })) } });
     const post = async () => payload();
-    const first: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const first: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(first.preflight.items.length, 20);
-    const second: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor });
+    const second: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor });
     assert.equal(second.preflight.items[0].code, "D20");
     assert.equal(second.preflight.items.length, 20);
-    const third: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: second.preflight.nextCursor });
+    const third: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: second.preflight.nextCursor });
     assert.deepEqual([...first.preflight.items, ...second.preflight.items, ...third.preflight.items].map((item: any) => item.code), Array.from({ length: 47 }, (_, i) => `D${i}`));
-    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 4 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
+    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 4 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
     revision++;
-    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
+    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
 });
 
 test("production preflight returns oversized diagnostics through the same tool in verified chunks", async () => {
     const payload = { preflight: { valid: false, revision: 3, diagnostics: [{ code: "LARGE", message: "敏感正文".repeat(25000) }] } };
     const post = async () => payload;
-    const page: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const page: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(JSON.stringify(page).length < 100000, true);
     assert.equal(page.preflight.items.length, 0);
     let cursor = page.preflight.nextCursor, assembled = "", firstHash = "";
     while (cursor) {
-        const chunk: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor, chunkBytes: 32768 });
+        const chunk: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor, chunkBytes: 32768 });
         assert.equal(Buffer.byteLength(chunk.preflight.diagnosticChunk.text, "utf8") <= 32768, true);
         firstHash ||= chunk.preflight.diagnosticChunk.sha256;
         assert.equal(chunk.preflight.diagnosticChunk.sha256, firstHash);
@@ -212,4 +215,35 @@ test("production preflight returns oversized diagnostics through the same tool i
         cursor = chunk.preflight.diagnosticChunk.nextCursor;
     }
     assert.equal(JSON.parse(assembled).message, "敏感正文".repeat(25000));
+});
+
+test("expired production GET chunks restart the exact tool, scope and historical version; writes never enter read recovery", async () => {
+    const error = Object.assign(new Error("READ_CURSOR_EXPIRED"), { code: "READ_CURSOR_EXPIRED" });
+    const calls: string[] = [];
+    const api = { get: async (url: string) => { calls.push(url); throw error; }, post: async (url: string) => { calls.push(url); throw error; } };
+    const scope = { kind: "episode", id: "ep", targetId: "clip-1", version: 4, snapshot: "published", chunkBytes: 1024 };
+    await assert.rejects(executeProductionTool(api, "production_get_version_artifact", { ...scope, cursor: "outdated" }), (err: any) => {
+        assert.equal(err.code, "READ_CURSOR_EXPIRED");
+        assert.equal(err.nextActions[0].tool, "production_get_version_artifact");
+        assert.deepEqual(err.nextActions[0].input, scope);
+        assert.deepEqual(err.details, { discardPartial: true });
+        return true;
+    });
+    assert.equal(calls.length, 1);
+    await assert.rejects(executeProductionTool(api, "production_edit", { kind: "episode", id: "ep", operationId: "o", expectedRevision: 3, ops: [{ type: "set_settings", patch: { parallelScenes: false } }] }), err => err === error);
+    assert.equal(calls.length, 2);
+});
+
+test("warning-only generation summary links directly to full readable dialogue warnings", async () => {
+    const warning = { targetId: "segment:C11", code: "DIALOGUE_WINDOW_TIGHT",
+        message: "第3镜 · 林舟：对白时窗只有 4.50 秒，估算需 5.92 秒。原台词：『门为什么打不开？』",
+        dialogue: { utteranceId: "UTT:3:1", text: "门为什么打不开？", speakerName: "林舟", voiceover: true, shots: [{ shotId: "s3", shotNumber: 3 }], availableSeconds: 4.5, estimatedSeconds: 5.92 } };
+    const transport = { get: async () => ({}), post: async () => ({ preflight: { valid: true, generationReady: true,
+        revision: 3, readyTargets: ["segment:C11"], blockedTargets: [], warnings: [warning], diagnostics: [] } }) };
+    const input = { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "summary" };
+    const summary: any = await executeProductionTool(transport, "production_preflight", input);
+    assert.equal(summary.preflight.counts.warnings, 1);
+    assert.equal(summary.preflight.nextRead.input.view, "targets");
+    const full: any = await executeProductionTool(transport, "production_preflight", summary.preflight.nextRead.input);
+    assert.deepEqual(full.preflight.items.find((row: any) => row.status === "warning"), { ...warning, status: "warning" });
 });

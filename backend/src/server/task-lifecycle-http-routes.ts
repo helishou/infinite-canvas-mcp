@@ -1,3 +1,4 @@
+import { checkH3StopBinding } from "../canvas/h3-stop-binding.js";
 import { publicRecoverySummary } from "../drama/media-recovery.js";
 import type { RuntimeTaskStatus } from "../db.js";
 import type { Stores } from "../stores/types.js";
@@ -67,7 +68,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     res.json({ ok: true, tasks });
   });
   app.get(`${CANVAS_TASK_ROUTE}/status`, (req, res) => {
-    const task = stores.tasks.get(req.params.id);
+    const task = db.getTaskStatus(req.params.id);
     if (!task)
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
     res.json({ ok: true, task: { id: task.id, status: task.status } });
@@ -84,9 +85,11 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     res.json({
       ok: true,
       task: publicTask,
-      // 生成态预览帧现取自执行引擎（engine_submitted → /api/tasks/:id），只随任务详情下发。
-      preview: await resolveTaskLivePreview(stores, req.params.id),
-      events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),
+      // 状态核对只读持久任务和恢复摘要，不等待引擎预览，也不加载任务事件历史。
+      ...(req.query.view === "receipt" ? {} : {
+        preview: await resolveTaskLivePreview(stores, req.params.id),
+        events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),
+      }),
     });
   });
   app.post(`${CANVAS_TASKS_PATH}/:id/h3-confirmation`, (req, res) => {
@@ -148,18 +151,33 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       res.status(404).json({ ok: false, error: (error as Error).message });
     }
   });
-  app.post(canvasTaskActionRoute("cancel"), (req, res) => {
+  app.post(canvasTaskActionRoute("cancel"), async (req, res) => {
     let current: ReturnType<typeof stores.tasks.get> | undefined;
     try {
       const taskId = String(req.params.id);
       current = stores.tasks.get(taskId);
+      if (req.body?.binding !== undefined) {
+        const releasedBinding = checkH3StopBinding(stores, taskId, current ?? null, req.body.binding);
+        if (releasedBinding) return void res.json({ ok: true, releasedBinding });
+      }
       if (!current)
         return void res
           .status(404)
           .json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
-      const task = deps.cancelTask
-        ? deps.cancelTask(current)
+      const requested = deps.cancelTask
+        ? await deps.cancelTask(current)
         : stores.tasks.cancel(taskId);
+      const localVideo = current.kind === "canvas-h3-run" || current.kind === "canvas-video";
+      const task = localVideo ? stores.tasks.get(taskId) : requested;
+      if (!task || (localVideo && task.status !== "cancelled")) {
+        const terminal = task?.status === "succeeded" || task?.status === "failed";
+        return void res.status(409).json({
+          ok: false,
+          code: terminal ? "TASK_TERMINAL" : "TASK_CANCEL_NOT_APPLIED",
+          error: terminal ? "任务已结束" : "画布任务尚未取消",
+          task: { id: taskId, status: task?.status },
+        });
+      }
       const h3TaskSummary = current.kind === "canvas-h3-run" ? {
         id: task.id,
         kind: task.kind,
@@ -179,6 +197,10 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       const message = error instanceof Error ? error.message : String(error);
       // 终态任务（succeeded/failed/cancelled）不可取消：409 附带 code+task，
       // 前端据此重新对账并退出生成中，而不是只弹 toast 后原地卡住。
+      if ((error as { code?: string })?.code === "TASK_BINDING_CHANGED") {
+        return void res.status(409).json({ ok: false, error: message, code: "TASK_BINDING_CHANGED" });
+      }
+      if (current) current = stores.tasks.get(current.id);
       const terminal = current && ["succeeded", "failed", "cancelled"].includes(String(current.status));
       if (terminal) {
         return void res.status(409).json({ ok: false, error: message, code: "TASK_TERMINAL", task: current });
@@ -196,7 +218,9 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       events.publish({ type: "task.updated", entityId: task.id, payload: task });
       res.json({ ok: true, task });
     } catch (error) {
-      res.status(409).json({ ok: false, error: (error as Error).message });
+      const failure = error as Error & { code?: string; taskId?: string };
+      res.status(409).json({ ok: false, error: failure.message, ...(failure.code ? { code: failure.code } : {}),
+        ...(failure.taskId ? { taskId: failure.taskId } : {}) });
     }
   });
   app.post(canvasTaskActionRoute("retry"), async (req, res) => {

@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { H3ClipInputs } from "../canvas/h3-clip-inputs.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { BackendDatabase } from "../db.js";
+import { createStores } from "../stores/index.js";
+import { listTakes } from "./clip-video-versions.js";
+import { directorHash } from "./director.js";
+import { DramaPipeline } from "./pipeline.js";
+import { PipelineStore, type JobRow } from "./pipeline-store.js";
+import { executeClaim } from "./pipeline/execution.js";
+import { renderCommit } from "./pipeline/render-commit.js";
+import { ensureProductionCanvas } from "./production-canvas.js";
+import { EpisodeProductionService } from "./production.js";
+
+type Row = Record<string, any>;
+
+async function fixture(t: TestContext) {
+    const dir = mkdtempSync(join(tmpdir(), "scheduled-render-"));
+    const file = join(dir, "runtime.sqlite");
+    const db = new BackendDatabase(file);
+    const store = new PipelineStore(file);
+    t.after(() => { store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    db.upsertCanvasFolder({ id: "d", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
+    db.upsertDramaEpisode({ id: "e", dramaId: "d", episodeNumber: 1, title: "Episode", synopsis: "" });
+    const canvasId = ensureProductionCanvas(db, "episode", "e").project.id;
+    const production = new EpisodeProductionService(db, undefined, dir, false, () => {});
+    const source = { version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+        subject_registry: [], character_registry: [], asset_plan: [], scene_registry: [{ id: "room", name: "Room" }],
+        script_scenes: [{ id: "arrival", scene_id: "room", scene_name: "Arrival", text: "Hello", beat_ids: ["beat"] }],
+        shots: ["a", "b"].map((id, i) => ({ id, scene_id: "room", timeline_id: "main", story_beat_ids: ["beat"],
+            story_order: i, duration_frames: (2 + i) * 24, visual: "Enter", camera: "static", utterance_refs: [] })),
+        utterances: [],
+        segments: ["a", "b"].map(id => ({ id: "seg-" + id, timeline_id: "main", shot_ids: [id], mode: "T2VA" })),
+        ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] } };
+    const director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test-engine", version: "4.3.9" },
+        source, sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: {},
+        boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
+    await production.edit("e", { operationId: "seed", ops: [{ type: "set_director_production", director }] });
+    const groups = production.get("e").draft.clipGroups;
+    const stores = createStores(db);
+    const planner = new H3RunPlanner(stores);
+    function archive(key: string) {
+        const filePath = join(dir, key);
+        writeFileSync(filePath, key);
+        db.upsertMediaFile({ storageKey: key, filePath, mimeType: "video/mp4", bytes: key.length, width: 16, height: 9,
+            durationMs: 5000, createdAt: new Date().toISOString() });
+    }
+    function clipPatch(i: number, patch: Row) {
+        const group = groups[i];
+        db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!,
+            segmentId: group.segmentId!, patch }], { runtimeWrite: true });
+    }
+    function select(i: number, storageKey: string, taskId: string) {
+        archive(storageKey);
+        const group = groups[i], nodeId = group.nodeId!, segmentId = group.segmentId!;
+        db.createTask(taskId, "canvas-video", { projectId: canvasId, nodeId, segmentId }, {});
+        db.updateTask(taskId, { status: "succeeded", result: { videos: [{ storageKey, mimeType: "video/mp4" }] } });
+        const log = db.createGenerationLog({ projectId: canvasId, nodeId, segmentId, platform: "video-model", status: "success",
+            model: "fixture", runtimeTaskId: taskId, references: [], inputCounts: {}, startedAt: new Date().toISOString(),
+            durationMs: 0, outputs: [{ storageKey, mimeType: "video/mp4" }], params: {} });
+        const take = { storageKey, generationLogId: log.id, taskId };
+        const previous = (db.getCanvasProject(canvasId)!.nodes as Row[]).find(node => node.id === nodeId)!.metadata.segments.find((clip: Row) => clip.id === segmentId);
+        clipPatch(i, { prompt: "An actor enters.", status: "success", result: "/media/" + storageKey, resultStorageKey: storageKey,
+            generationLogId: log.id, results: [...(previous.results || []), take], inputOutdated: false, tailFrameContinuation: false });
+        const project = planner.projectWithDerivedStoryboard(canvasId).project!;
+        const node = (project.nodes as Row[]).find(row => row.id === nodeId)!;
+        const segmentIndex = node.metadata.segments.findIndex((clip: Row) => clip.id === segmentId);
+        const state = new H3ClipInputs(stores, { project, defaults: new H3ClipInputs(stores).defaults() }).cacheState(
+            { projectId: canvasId, requireMatchingOutput: true }, { nodeId, segmentId, segmentIndex }, {}, new Map());
+        clipPatch(i, { cacheFingerprint: state.matchingOutputFingerprint });
+    }
+    select(0, "A", "log-task-A");
+    select(1, "B", "log-task-B");
+    assert.deepEqual(planner.selectedOutputStates(db.getCanvasProject(canvasId)!).map(row => row.state), ["current", "current"]);
+    store.upsert({ dramaId: "d", status: "running" });
+    store.enqueue({ id: "render", kind: "render", stage: "render", dramaId: "d", episodeId: "e",
+        dedupeKey: "render", payload: { episodeId: "e" } });
+    const submitted: Row[] = [];
+    const state = { offline: false };
+    const commit = renderCommit(db, production, store);
+    function runtime() {
+        const connection = new PipelineStore(file);
+        t.after(() => connection.close());
+        const pipeline = new DramaPipeline({ store: connection, token: "test", baseUrl: "http://127.0.0.1:9",
+            commitRender: renderCommit(db, production, connection) });
+        pipeline.stop();
+        const p = pipeline as unknown as { request(method: string, url: string, body?: Row): Promise<Row>;
+            execute(job: JobRow): Promise<Row>; reconcileRunningJobs(id: string): Promise<void> };
+        p.request = async (method, url, body) => {
+            if (method === "POST" && url === "/agent/video-concat/tasks") {
+                submitted.push(body!);
+                const taskId = submitted.length === 1 ? "concat" : `concat-${submitted.length}`;
+                const task = db.createTask(taskId, "video-concat", { videos: body!.videos, durations: body!.durations }, { layout: body!.layout });
+                archive("final.mp4");
+                db.updateTask(task.id, { status: "succeeded", result: { media: { storageKey: "final.mp4" } } });
+                return { task };
+            }
+            if (url.startsWith("/tasks/concat") || url.startsWith("/agent/runtime/tasks/concat")) {
+                if (state.offline) throw new TypeError("fetch failed");
+                return { task: db.getTask(url.split("/").at(-1)!) };
+            }
+            if (url === "/drama/pipeline/assets/restore") return { ok: true };
+            throw new Error("unexpected request: " + method + " " + url);
+        };
+        return { execute: (claim = store.claimById("render")!) => executeClaim(claim, {
+            store: connection, execute: () => p.execute(claim), ownsClaim: () => true, afterCommit() {},
+        }), reconcile: () => p.reconcileRunningJobs("d") };
+    }
+    const final = () => db.getDramaEpisode("e")!.finalResource;
+    const takes = () => listTakes(db, "e", "final:e", "final");
+    return { db, canvasId, groups, store, commit, production, runtime, submitted, state, final, takes, clipPatch, select };
+}
+
+for (const [name, patch] of [
+    ["outdated", { inputOutdated: true }],
+    ["history-only", { result: "", resultStorageKey: "", generationLogId: "" }],
+    ["unverified", { cacheFingerprint: "historic-fingerprint" }],
+] as const) {
+    test(`scheduled render does not submit a concat with Clip state ${name}`, async t => {
+        const f = await fixture(t);
+        f.clipPatch(1, patch);
+        await f.runtime().execute();
+        const job = f.store.job("render")!;
+        assert.equal(job.status, "queued", job.error || "");
+        assert.equal(job.attempt, 0);
+        assert.deepEqual(f.submitted, []);
+        assert.equal(f.final(), "");
+        assert.deepEqual(f.takes(), []);
+    });
+}
+
+test("scheduled render submits in formal order, and freezes exact take identities even for shared bytes", async t => {
+    const f = await fixture(t);
+    f.select(1, "A", "B-with-same-media");
+    const [a, b] = f.groups;
+    assert.equal(a.nodeId, b.nodeId);
+    f.db.applyCanvasProjectOperations(f.canvasId, undefined, [
+        { type: "move_h3_segment", nodeId: a.nodeId!, segmentId: b.segmentId!, beforeSegmentId: a.segmentId! },
+    ], { runtimeWrite: true });
+    const project = f.db.getCanvasProject(f.canvasId)!;
+    assert.deepEqual((project.nodes as Row[]).find(node => node.id === a.nodeId)!.metadata.segments.map((seg: Row) => seg.id), [b.segmentId, a.segmentId]);
+    await f.runtime().execute();
+    const row = f.store.job("render")!;
+    assert.equal(row.status, "succeeded", row.error || "");
+    assert.deepEqual(f.submitted.map(({ videos, durations }) => ({ videos, durations })), [{ videos: ["A", "A"], durations: [2, 3] }]);
+    const frozen = (f.store.jobPayload(row).renderInput as Row).clips;
+    assert.deepEqual(frozen.map(({ targetId, sourceTaskId }: Row) => [targetId, sourceTaskId]), [["seg-a", "log-task-A"], ["seg-b", "B-with-same-media"]]);
+    assert.notEqual(frozen[0].generationLogId, frozen[1].generationLogId);
+    assert.equal(f.final(), "final.mp4");
+});
+
+test("switching the chosen take without changing media key or duration rejects the interrupted concat", async t => {
+    const f = await fixture(t);
+    f.state.offline = true;
+    await f.runtime().execute();
+    assert.equal(f.store.job("render")!.status, "running");
+    const revision = f.production.get("e").revision;
+    f.select(1, "B", "different-task-same-media-B");
+    assert.equal(f.production.get("e").revision, revision);
+    f.state.offline = false;
+    await f.runtime().reconcile();
+    assert.match(f.store.job("render")!.error || "", /RENDER_RECOVERY_WRITEBACK_FAILED.*所选视频版本/);
+    assert.equal(f.submitted.length, 1);
+    assert.equal(f.db.getMediaFile("final.mp4")?.storageKey, "final.mp4");
+    assert.equal(f.final(), "");
+    assert.deepEqual(f.takes(), []);
+});
+
+for (const alreadyCommitted of [false, true]) {
+    test(`upgrade of a legacy render ${alreadyCommitted ? "only finishes bookkeeping for an already committed final" : "preserves the original archive and does not resubmit or adopt it"}`, async t => {
+        const f = await fixture(t);
+        f.state.offline = true;
+        await f.runtime().execute();
+        const current = f.store.job("render")!;
+        const { taskId, revision, canvasId, previousFinal } = f.store.jobPayload(current).renderInput as Row;
+        if (alreadyCommitted) await f.commit(current);
+        f.store.setJobRecovery("render", { renderInput: { taskId, revision, canvasId, previousFinal } });
+        f.state.offline = false;
+        if (!alreadyCommitted) {
+            // Simulate an older retry/reload that cleared the job's task_id.
+            f.store.requeueForRetry("render");
+            await f.runtime().execute();
+        } else await f.runtime().reconcile();
+        const result = f.store.job("render")!;
+        assert.equal(result.task_id, "concat");
+        assert.equal(f.submitted.length, 1);
+        assert.equal(f.db.getMediaFile("final.mp4")?.storageKey, "final.mp4");
+        if (alreadyCommitted) {
+            assert.equal(result.status, "succeeded", result.error || "");
+            assert.equal(f.final(), "final.mp4");
+            assert.equal(f.takes().length, 1);
+        } else {
+            assert.match(result.error || "", /RENDER_INPUT_UNVERIFIED/);
+            assert.equal(f.final(), "");
+            assert.deepEqual(f.takes(), []);
+        }
+    });
+}
+
+test("same-media selection changed just before the render transaction rolls back both final pointers", async t => {
+    const f = await fixture(t);
+    f.state.offline = true;
+    await f.runtime().execute();
+    f.state.offline = false;
+    const revision = f.production.get("e").revision;
+    const edit = f.production.edit.bind(f.production);
+    f.production.edit = (...args) => {
+        f.select(1, "B", "racing-task-same-media-B");
+        return edit(...args);
+    };
+    await f.runtime().reconcile();
+    assert.match(f.store.job("render")!.error || "", /RENDER_RECOVERY_WRITEBACK_FAILED.*所选视频版本/);
+    assert.equal(f.production.get("e").revision, revision);
+    assert.equal(f.production.get("e").draft.director!.workflow.finalResource, undefined);
+    assert.equal(f.final(), "");
+    assert.equal(f.db.getMediaFile("final.mp4")?.storageKey, "final.mp4");
+    assert.equal(f.submitted.length, 1);
+    assert.deepEqual(f.takes(), []);
+});
+
+for (const [name, error] of [["unverified observation", "TASK_OBSERVATION_PENDING"], ["definitive render failure", "ffmpeg failed"]]) {
+    test(`scheduled retry distinguishes a ${name} on its exact prior task`, async t => {
+        const f = await fixture(t);
+        f.state.offline = true;
+        await f.runtime().execute();
+        assert.equal(f.store.job("render")!.status, "running");
+        f.db.updateTask("concat", { status: "failed", error });
+        f.store.requeueForRetry("render");
+        f.state.offline = false;
+        await f.runtime().execute();
+        const row = f.store.job("render")!;
+        if (name === "unverified observation") {
+            assert.equal(row.status, "running");
+            assert.equal(row.task_id, "concat");
+            assert.equal(f.submitted.length, 1);
+            assert.equal(f.final(), "");
+        } else {
+            assert.equal(row.status, "succeeded", row.error || "");
+            assert.equal(row.task_id, "concat-2");
+            assert.equal(f.submitted.length, 2);
+            assert.equal(f.final(), "final.mp4");
+        }
+    });
+}

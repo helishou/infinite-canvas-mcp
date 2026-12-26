@@ -41,9 +41,12 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(tools.every(tool => isToolInProfile(profile, tool.name)));
         for (const name of ["canvas_get_state", "mcp_get_command_receipt", "canvas_wait_tasks", "production_get_artifact_index"]) assert.ok(names.has(name), `${profile} missing ${name}`);
         // 全量目录基线以当前可调用工具为准；精简画像仍须严格少于全量。
-        assert.equal(names.has("production_get_compilation"), profile === "full");
-        if (profile === "full") assert.equal(tools.length, 163);
-        else assert.ok(tools.length < 163);
+        assert.ok(!names.has("production_get_clip_refresh"));
+        assert.ok(!names.has("production_diagnose_clips"));
+        assert.ok(!names.has("production_compile"));
+        assert.ok(!names.has("production_apply_compilation"));
+        const expectedCounts = { full: 160, canvas: 79, h3: 75, production: 95, diagnostics: 49 } as const;
+        assert.equal(tools.length, expectedCounts[profile], `${profile} catalog size`);
         if (profile === "full") {
             const imageOps = await client.callTool({ name: "canvas_image_ops", arguments: { op: "colors", storageKey: "image:fixture" } });
             assert.notEqual(imageOps.isError, true);

@@ -257,8 +257,13 @@ test("一采就绪使同一父任务持久暂停，保留绑定且不提前提�
     assert.equal(node().runtimeTaskId, task.id);
     assert.ok(db.getTask(task.id)!.progress < 1);
     assert.equal(runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1", runFromCurrent: true }, "another").id, task.id);
-    assert.throws(() => runner.cancel(task.id), /不可取消|待确认/);
-    assert.equal(db.getTask(task.id)?.status, "awaiting_confirmation");
+    assert.equal((await runner.cancel(task.id)).status, "cancelled");
+    assert.equal((await runner.cancel(task.id)).status, "cancelled");
+    assert.equal(db.getTask(task.id)?.status, "cancelled");
+    assert.equal(segment().status, "cancelled");
+    assert.equal(segment().runtimeTaskId, "");
+    assert.equal(segment().firstPassReady, false);
+    assert.equal(submitted.length, 1);
 });
 
 test("两个窗口同时提交相同 H3 命令时接回同一活动父任务", async (t) => {
@@ -456,5 +461,42 @@ test("固定种子明确重新生成绕过缓存，普通再次运行仍可复�
     assert.equal(submitted.length, 1);
     const forced = runner.start({ projectId: "p", nodeId: "n", forceRegenerate: true }, "forced");
     await settle(forced.id, "awaiting_confirmation");
+    assert.equal(submitted.length, 2);
+});
+
+test("completed output includes second-pass settings, while its existing first pass stays confirmable", async t => {
+    const { db, stores, runner, submitted, settle } = fixture(t);
+    pinSeeds(stores);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip-1", skipCompleted: true, requireMatchingOutput: true };
+    runner.start(input, "phase-receipt");
+    await settle("phase-receipt", "awaiting_confirmation");
+    runner.resolveConfirmation("phase-receipt", decision(db, "phase-receipt", "confirm"));
+    await settle("phase-receipt", "succeeded");
+    assert.deepEqual(runner.preview(input).clips, []);
+    // A changed global or execution setting need not set an editorial stale flag.
+    stores.projects.applyOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n", segmentId: "clip-1",
+        patch: { faceRefineDenoise: 0.19, h3ParameterOverrides: ["faceRefineDenoise", "noiseSeedMode", "seed"], inputOutdated: false } }], { runtimeWrite: true });
+    assert.deepEqual(runner.preview(input).clips.map(clip => clip.segmentId), ["clip-1"]);
+    assert.equal(submitted.length, 2);
+});
+
+test("replaying a discarded confirmation does not replace a newer owner or selected take", async t => {
+    const { db, stores, runner, segment, settle, submitted } = fixture(t, 1, true);
+    const first = runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1" }, "discarded");
+    await settle(first.id, "awaiting_confirmation");
+    const cancelled = runner.resolveConfirmation(first.id, decision(db, first.id, "discard"));
+    assert.equal(segment().resultStorageKey, "old:key");
+    const second = runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-1", forceRegenerate: true }, "replacement");
+    await settle(second.id, "awaiting_confirmation");
+    const before = structuredClone(segment());
+    await runner.reconcileTerminal(cancelled);
+    assert.deepEqual(segment(), before);
+    runner.resolveConfirmation(second.id, decision(db, second.id, "keep_first_pass"));
+    await settle(second.id, "succeeded");
+    const kept = structuredClone(segment());
+    const revision = stores.projects.get("p")!.revision;
+    await runner.reconcileTerminal(cancelled);
+    assert.deepEqual(segment(), kept);
+    assert.equal(stores.projects.get("p")!.revision, revision);
     assert.equal(submitted.length, 2);
 });

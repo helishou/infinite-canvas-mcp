@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { clipAuditScript, compareClipDialogue } from "./clip-dialogue-audit.js";
+import type { ClipTranscript } from "../runtime/subtitle-transcribe.js";
+
+const at = (shotId: string, localFrame: number) => ({ shotId, localFrame });
+const u = (id: string, text: string, start = at("a", 0), end = at("a", 50)) => ({ id, text, start, end });
+const src = (...utterances: ReturnType<typeof u>[]) => ({ fps_num: 25, fps_den: 1,
+    shots: [{ id: "a", duration_frames: 50 }, { id: "b", duration_frames: 50 }, { id: "c", duration_frames: 100 }],
+    segments: [{ id: "ab", shot_ids: ["a", "b"] }, { id: "c", shot_ids: ["c"] }], utterances });
+const script = (...lines: ReturnType<typeof u>[]) => clipAuditScript(src(...lines), "ab")!;
+const w = (word: string, start: number, end: number, probability = 0.98) => ({ word, start, end, probability });
+const tr = (...words: ReturnType<typeof w>[]): ClipTranscript => ({ words, durationSeconds: 4, warnings: [], text: "", storageKey: "video",
+    noSpeechProbability: 0.05, language: "zh" });
+
+test("uses Clip-relative frames, canonical lines once across cuts, exact full audio match and a legacy fallback", () => {
+    const source = src(u("first", "等我，回来。", at("a", 37), at("b", 19)), u("next-clip", "邻段", at("c", 0), at("c", 24)));
+    const a = clipAuditScript(source, "ab")!;
+    assert.equal(a.length, 1);
+    const r = compareClipDialogue(a, tr(w("等我", 1.48, 1.9), w("回来", 2.13, 2.65)));
+    assert.equal(r.status, "matched");
+    assert.deepEqual([r.lines[0].expectedStart, r.lines[0].expectedEnd, r.lines[0].heardStart, r.lines[0].heardEnd], [1.48, 2.76, 1.48, 2.65]);
+    const old = src(); Object.assign(old.shots[1], { dialogues: [{ text: "Hello world" }] });
+    const l = compareClipDialogue(clipAuditScript(old, "ab")!, tr(w("HELLO", 2, 2.4), w("World!", 2.5, 3)));
+    assert.equal(l.status, "matched");
+    assert.equal(l.lines[0].expectedStart, null);
+    assert.deepEqual(clipAuditScript({ ...old, fps_num: 0 }, "ab"), undefined);
+    assert.equal(compareClipDialogue([]).status, "no_dialogue");
+});
+
+test("recognised prefix ending at the media boundary, unmatched line and late onset have distinct evidence", () => {
+    const result = compareClipDialogue(script(u("missing", "站住"), u("late", "跟着我"), u("tail", "别把我留下", at("b", 20), at("b", 50))),
+        tr(w("跟着我", 1.0, 1.5), w("别把我", 3.5, 3.97)));
+    assert.deepEqual(result.lines.map(l => [l.id, l.status]), [["missing", "suspected_omission"], ["late", "timing_mismatch"], ["tail", "suspected_truncation"]]);
+    assert.equal(result.lines[0].heardStart, null);
+    assert.deepEqual([result.lines[2].heardStart, result.lines[2].heardEnd], [3.5, 3.97]);
+    assert.equal(result.status, "review");
+});
+
+test("low confidence, ambiguous partial wording and absent timestamps cannot prove an omission or a cut", () => {
+    const s = script(u("1", "现在快走"));
+    for (const transcript of [tr(), tr(w("现在", 3.6, 3.96, 0.2)), tr(w("现在", 1, 1.3)), tr(w("先快走", 0, 1)),
+        { ...tr(w("现在快走", 0, 1)), noSpeechProbability: 0.91 },
+        tr(w("现在快走", 1, 1)), tr(w("现在快走", -1, 1)), tr(w("现在快走", 0, 8))]) {
+        assert.equal(compareClipDialogue(s, transcript).status, "inconclusive");
+    }
+    const cross = src(u("cross", "别把我留下", at("b", 43), at("c", 12)));
+    assert.equal(compareClipDialogue(clipAuditScript(cross, "ab")!, tr(w("其他", 0, 1))).status, "inconclusive");
+    assert.equal(compareClipDialogue(clipAuditScript(cross, "c")!, tr(w("其他", 0, 1))).status, "inconclusive");
+});
+
+test("one recording of a repeated line cannot clear both occurrences; prefer the authored time", () => {
+    const r = compareClipDialogue(script(u("early", "回来"), u("late", "回来", at("b", 20), at("b", 45))),
+        tr(w("别走", 0, 1), w("回来", 2.88, 3.8)));
+    assert.deepEqual(r.lines.map(l => l.status), ["suspected_omission", "matched"]);
+});
+
+
+test("incoming cross-Clip dialogue referenced by an intermediate Shot is not silence and is not counted twice", () => {
+    const s = src(u("spanning", "还没有说完", at("before", 20), at("c", 12)));
+    Object.assign(s.shots[0], { utterance_refs: [{ utteranceId: "spanning" }], dialogues: [{ text: "还没有说完" }] });
+    const lines = clipAuditScript(s, "ab")!;
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].id, "spanning");
+    assert.equal(compareClipDialogue(lines).status, "inconclusive");
+});
+
+test("a whole-line match preserves its status and gives the guarded ASR interval to replay", () => {
+    const s = script(u("1", "且慢，动手。", at("a", 0), at("b", 50)));
+    const gapped = compareClipDialogue(s, tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)));
+    assert.equal(gapped.status, "review");
+    assert.equal(gapped.lines[0].status, "matched");
+    assert.equal(gapped.lines[0].heardText, "且慢 动手");
+    assert.deepEqual(gapped.lines[0].reviewCues, [{ kind: "intra_line_gap", start: 0.48, end: 3.61 }]);
+
+    // Same tokens at natural cadence; a single timestamp covering many characters cannot be subdivided.
+    for (const transcript of [tr(w("且慢", 0.2, 0.48), w("动手", 0.64, 0.98)), tr(w("且慢动手", 0.2, 3.88))]) {
+        const r = compareClipDialogue(s, transcript);
+        assert.equal(r.status, "matched");
+        assert.deepEqual(r.lines[0].reviewCues, []);
+    }
+    // The threshold is inclusive; the cue does not displace an existing authored-window mismatch.
+    const boundary = (start: number) => compareClipDialogue(script(u("1", "且慢动手")), tr(w("且慢", 0, 0.5), w("动手", start, 2.8))).lines[0];
+    assert.deepEqual(boundary(2.49).reviewCues, []);
+    assert.equal(boundary(2.5).status, "timing_mismatch");
+    assert.deepEqual(boundary(2.5).reviewCues, [{ kind: "intra_line_gap", start: 0.5, end: 2.5 }]);
+    // Separating two scripted utterances isn't a within-line cue.
+    const two = script(u("1", "且慢"), u("2", "动手", at("b", 40), at("b", 50)));
+    assert.deepEqual(compareClipDialogue(two, tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88))).lines.map(l => l.reviewCues), [[], []]);
+});
+
+test("uncertain, partial, skipped and overlapping timing evidence cannot create review cues", () => {
+    const s = script(u("1", "且慢动手", at("a", 0), at("b", 50)));
+    for (const transcript of [
+        tr(w("且慢", 0.2, 0.48, 0.2), w("动手", 3.61, 3.88)),
+        tr(w("且慢", 0.2, 0.48, 0.5), w("动手", 3.61, 3.88)),
+        { ...tr(w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)), noSpeechProbability: 0.91 },
+        tr(w("且", 0.2, 0.48), w("慢动", 3.61, 3.88)), // partial prefix
+        tr(w("且慢", 0.2, 0.48), w("另", -1, 2), w("动手", 3.61, 3.88)),
+        tr(w("且", 0.2, 3.7), w("慢", 0.3, 0.48), w("动手", 3.61, 3.88)),
+        tr(w("啊", 0, 3.7), w("且慢", 0.2, 0.48), w("动手", 3.61, 3.88)), // outside this line but covers the gap
+    ]) assert.deepEqual(compareClipDialogue(s, transcript).lines[0].reviewCues, []);
+});
+
+test("reliable unaligned text prompts review without turning a matched line into an accusation", () => {
+    const planned = script(u("1", "先别走"));
+    const result = compareClipDialogue(planned, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1)));
+    assert.equal(result.status, "review");
+    assert.equal(result.lines[0].status, "matched");
+    assert.deepEqual(result.unmatchedSpeech, [{ start: 2.5, end: 3.1, text: "去哪里" }]);
+    assert.deepEqual(compareClipDialogue(planned, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1, 0.5))).unmatchedSpeech, []);
+    assert.deepEqual(compareClipDialogue(planned, tr(w("先别走去哪里", 0.1, 0.8))).unmatchedSpeech, [],
+        "never invent a separate playback interval for characters from the same recognized word");
+    const cross = [...planned, { ...planned[0], id: "cross", crossBoundary: true }];
+    assert.deepEqual(compareClipDialogue(cross, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1))).unmatchedSpeech, [],
+        "the extra-looking text may be continuation from another Clip");
+    assert.equal(compareClipDialogue([], tr(w("去哪里", 2.5, 3.1))).status, "no_dialogue");
+});

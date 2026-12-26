@@ -99,7 +99,7 @@ test("property: recovery follows the currently bound task, falling back to a rec
                     },
                     episodeIds: async () => [], segmentIds: async () => undefined,
                     locallyRunning: () => false, repairResult: async () => assert.fail(trace),
-                    recordVideo: () => assert.fail(trace), retryTime: () => assert.fail(trace),
+                    prepareVideo: async () => assert.fail(trace), accountVideo: () => assert.fail(trace), retryTime: () => assert.fail(trace),
                     afterCommit: () => assert.fail(trace),
                 };
                 await recoverTasks(dramaId, ports);

@@ -1,6 +1,11 @@
+import { segmentLookBaselines, shotOutfits } from "./shot-outfits.js";
+import { referencePolicyMediaKey } from "./reference-policy-media.js";
+import { storyboardImageEnabled } from "./storyboard-media.js";
+import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { entityStorageMap } from "./reference-storage.js";
 import { hasExecutableH3Prompt, inputHash } from "./canvas-inputs.js";
 import { outgoingDirectorBoundary } from "@basketikun/canvas-agent/drama/production-validation";
 import { isH3StyleTemplateId } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
@@ -10,13 +15,17 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { characterGroupBindings, referenceSlotKey } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, findCharacterGroupTwin, inferReferenceRole, isClipStoryboardFrame, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
-import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
+import { assertReferenceCompilation, compileReferenceSubmission, referencePromptEditPatch, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import { normalizeTaskMode } from "../canvas/h3-run-input.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { directorArtifact } from "./director.js";
 import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
+import { productionNodePosition } from "./production-layout-geometry.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
 const stableId = (kind: string, ...parts: string[]) => `${kind}-${crypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
 const object = (value: any): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -32,6 +41,8 @@ export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable
     return [...new Set([...requested, ...ordinary])].filter(id => active.has(id));
 }
 
+export { referencePolicyMediaKey } from "./reference-policy-media.js";
+
 /**
  * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip。
  * 单一数据源口径：段参考绑定只有一份权威清单 —— director.source.shots 的结构化引用
@@ -43,8 +54,8 @@ export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable
  * segment.referenceBindings/referenceOrder 后返回同一对象。
  * 重排/启停编译已产出的绑定身份；excluded 是画布手工删除的派生绑定，投影时必须真正过滤掉，
  * 否则每次 prepare 都会把已删的场景/角色图派生回来（实测：删 Picture 1 后 prepare 投影复活）。
- * 排除只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、新图 key
- * 不在排除集里不会被误杀；assetId/binding id 不参与判定（同资产换图/同 id 替换都会误杀新图）。
+ * 排除按归档键和原用途匹配：同一素材作为首尾帧、场景、构图等不同用途不会彼此误删。
+ * 不用 assetId/binding id 代替媒体身份：同资产换图或重投影后，旧图排除、新图保留。
  * auto 且无新增/排除时不干预自动派生。order/disabled 是 H3 Clip 上稳定的 binding ID；
  * 未列入 order 的绑定保持原相对顺序排在末尾。
  */
@@ -57,28 +68,51 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
     const excluded = (Array.isArray(policy.excluded) ? policy.excluded : []).map(object);
     // auto 且无新增/排除时完全不干预（既有契约：自动派生不改写排序/启停）。
     if (policy.mode !== "manual" && !additions.length && !excluded.length) return segment;
-    const excludedKeys = new Set(excluded.map(binding => String(binding.storageKey || "")).filter(Boolean));
-    // 身份口径只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、
-    // 新图 key 不在排除集里不会被误杀。assetId/binding id 不参与排除判定（同资产换图/同 id 替换都会误杀新图）。
-    const isExcluded = (binding: Record<string, any>) => {
-        const key = String(binding.storageKey || "");
-        return Boolean(key) && excludedKeys.has(key);
-    };
-    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object).filter(binding => !isExcluded(binding));
-    const seenIds = new Set(existing.map(binding => String(binding.id || "")));
-    const seenKeys = new Set(existing.map(binding => String(binding.storageKey || "")));
-    const appended = additions.filter(binding => {
-        const key = String(binding.storageKey || "");
-        // additions 是用户本次明确加入的清单：只按 storageKey 排除（同图重加即恢复），
-        // 不按 id/assetId 连带排除替换进来的新图。
-        if (key && excludedKeys.has(key)) return false;
-        const id = String(binding.id || "");
-        if (!id || !key || seenIds.has(id) || seenKeys.has(key)) return false;
-        seenIds.add(id); seenKeys.add(key); return true;
+    const excludedKeys = new Set(excluded.map(referencePolicyMediaKey).filter(Boolean));
+    // Before scoped exclusions were persisted, the archived key alone addressed
+    // an ordinary reference. Do not apply those legacy entries to anchors or
+    // structured Subject pictures, which have their own independent identities.
+    const legacyOrdinary = new Set(excluded.filter(row => Object.keys(row).every(key => key === "storageKey"))
+        .map(row => String(row.storageKey || "").trim()).filter(Boolean));
+    const isExcluded = (binding: Record<string, any>) => excludedKeys.has(referencePolicyMediaKey(binding))
+        || (legacyOrdinary.has(String(binding.storageKey || "").trim()) && !binding.subjectId && !binding.pictureBindingId
+            && !["first_frame", "last_frame"].includes(String(binding.usage))
+            && !["storyboard", "keyframe", "continuity_anchor"].includes(inferReferenceRole(binding)));
+    // A saved manual addition replaces a projected row with the same stable
+    // ID. Otherwise the old canvas row could win and reappear on prepare.
+    const authored = additions.filter(binding => binding.id && referencePolicyMediaKey(binding) && !isExcluded(binding));
+    const authoredById = new Map(authored.map(binding => [String(binding.id), binding]));
+    const projected = (segment.referenceBindings as Array<Record<string, any>>).map(object)
+        .map(binding => authoredById.get(String(binding.id || "")) ?? binding)
+        .filter(binding => !isExcluded(binding));
+    const seenIds = new Set(projected.map(binding => String(binding.id || "")));
+    const seenUses = new Set(projected.map(referencePolicyMediaKey));
+    const appended = authored.filter(binding => {
+        const id = String(binding.id), use = referencePolicyMediaKey(binding);
+        if (seenIds.has(id) || seenUses.has(use)) return false;
+        seenIds.add(id);
+        seenUses.add(use);
+        return true;
     });
-    const disabled = new Set(policy.mode === "manual" ? (Array.isArray(policy.disabled) ? policy.disabled : []).map(String) : []);
-    const position = new Map(policy.mode === "manual" ? (Array.isArray(policy.order) ? policy.order : []).map(String).map((id, index) => [id, index]) : []);
-    const bindings: Array<Record<string, any>> = [...existing, ...appended].map(binding => ({
+    const kept = [...projected, ...appended];
+    // Manual policies predating formal Subject pictures address a derived slot by
+    // hash(Clip,asset). Translate that ID only while the live asset has exactly one
+    // formal slot. The new IDs themselves must remain stable as users add other looks.
+    const legacySlots = new Map<string, string | undefined>();
+    const currentIds = new Set(kept.map(binding => String(binding.id || "")));
+    if (policy.mode === "manual") for (const binding of kept) {
+        if (!binding.assetId) continue;
+        const legacy = stableReferenceId("binding", `${targetId}:${binding.assetId}`);
+        legacySlots.set(legacy, !legacySlots.has(legacy) && binding.subjectId && binding.pictureBindingId
+            ? String(binding.id || "") : undefined);
+    }
+    const liveId = (value: unknown) => {
+        const id = String(value);
+        return currentIds.has(id) ? id : legacySlots.get(id) || id;
+    };
+    const disabled = new Set(policy.mode === "manual" ? (Array.isArray(policy.disabled) ? policy.disabled : []).map(liveId) : []);
+    const position = new Map(policy.mode === "manual" ? (Array.isArray(policy.order) ? policy.order : []).map(liveId).map((id, index) => [id, index]) : []);
+    const bindings: Array<Record<string, any>> = kept.map(binding => ({
         ...binding,
         enabled: policy.mode === "manual" ? !disabled.has(String(binding.id || "")) : binding.enabled !== false,
     }));
@@ -92,7 +126,8 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
     }
     return segment;
 }
-export type ReferenceSync = { targetId: string; status: "ready" | "blocked"; referenceCount: number; inputHash?: string; diagnostics: Array<{ code: string; message: string }> };
+export type ReferenceSync = { targetId: string; status: "ready" | "blocked"; referenceCount: number; inputHash?: string; projected?: boolean; diagnostics: Array<{ code: string; message: string }> };
+export const REGROUPED_CLIP_ARCHIVE_LABEL = "Clip 重组：保留原视频和历史结果";
 export const CLIP_PROJECTION_FIELDS = ["sourceShotId", "title", "duration", "taskMode", "prompt", "referenceBindings", "referenceOrder", "tailFrameContinuation", "motionContextEnabled", "videoContinuation", "directorEngine", "directorSourceHash", "styleTemplateId", "h3CharacterGroups", "storyboardShots", "aspectRatio", "modelName", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"];
 const ACTIVE_H3_SEGMENT_STATUSES = new Set(["pending", "queued", "loading", "running", "generating", "awaiting_confirmation", "awaiting_review", "paused", "cancelling"]);
 const TERMINAL_H3_SEGMENT_STATUSES = new Set(["idle", "success", "succeeded", "failed", "error", "cancelled", "canceled", "complete", "completed"]);
@@ -100,7 +135,7 @@ type SharedClipImage = { storageKey?: string; url?: string; mimeType?: string; n
 function hasActiveH3SegmentTask(segment: Record<string, any>) {
     const status = String(segment.status || "").toLowerCase();
     if (ACTIVE_H3_SEGMENT_STATUSES.has(status)) return true;
-    const hasTaskState = Boolean(segment.runtimeTaskId || segment.taskId) || Number(segment.progress || 0) > 0;
+    const hasTaskState = Boolean(segment.runtimeTaskId || segment.taskId || segment.parentTaskId || segment.runtimeRunId) || Number(segment.progress || 0) > 0;
     return hasTaskState && !TERMINAL_H3_SEGMENT_STATUSES.has(status);
 }
 function normalizeProjectedReferenceRoles(value: unknown) {
@@ -138,13 +173,64 @@ function referenceBindingMatch(left: Record<string, any>, right: Record<string, 
  */
 export function remapEditedClipPictureTags(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
     const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
-    if (!/<Picture\s+\d+>/iu.test(prompt)) return prompt;
-    // Always compare editor slots. Dispatch-only scene aliases, panel sheets,
-    // generated outfit guidance and normalized prose must never be persisted.
-    const pictures = (clip: Record<string, unknown>) => compileReferenceSubmission(project, clip)
-        .references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
-    const before = pictures(previous), after = pictures(next);
-    if (before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
+    if (!/<(?:Picture|Subject)\s+\d+>/iu.test(prompt)) return prompt;
+    // Use editable ordinals only. Derived scene sheets and injected outfit text
+    // belong in the dispatched request, never in the user's stored draft.
+    const beforeMap = compileReferenceSubmission(project, previous);
+    const afterMap = compileReferenceSubmission(project, { ...next, prompt: "" });
+    const pictures = (resolution: typeof beforeMap) => resolution.references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
+    const before = pictures(beforeMap), after = pictures(afterMap);
+    // A projection may replace a physical row without changing the formal
+    // Subject picture. Match only a unique, unchanged media/semantic identity.
+    const formalPictures = (resolution: typeof beforeMap) => {
+        const byKey = new Map<string, string[]>();
+        for (const ref of resolution.references) {
+            if (ref.mediaType !== "image" || !ref.pictureBindingId) continue;
+            const owner = resolution.subjectMap.find(row => row.pictures.includes(ref.ordinal));
+            const media = ref.storageKey || ref.url;
+            if (!owner || !media) continue;
+            const key = JSON.stringify([owner.id, ref.pictureBindingId, media, ref.role, ref.usage,
+                ref.retentionLevel, [...(ref.picturePurpose || [])].sort()]);
+            const ids = byKey.get(key) || [];
+            ids.push(ref.id);
+            byKey.set(key, ids);
+        }
+        return byKey;
+    };
+    const formal = Boolean(object(previous.productionClipProjection).targetId);
+    const reminted = new Map<string, string>();
+    if (formal && before.some(id => !after.includes(id))) {
+        const newPictures = formalPictures(afterMap), priorIds = new Set(before), liveIds = new Set(after);
+        for (const [key, oldIds] of formalPictures(beforeMap)) {
+            const newIds = newPictures.get(key);
+            if (oldIds.length === 1 && newIds?.length === 1 && !liveIds.has(oldIds[0]) && !priorIds.has(newIds[0])) {
+                reminted.set(oldIds[0], newIds[0]);
+            }
+        }
+    }
+    const changedSubjects = formal && JSON.stringify(beforeMap.subjectMap.map(row => row.id)) !== JSON.stringify(afterMap.subjectMap.map(row => row.id));
+    // A replacement can keep every binding ID and ordinal while transferring
+    // a cited picture to a different Subject. Compare owners, not image bytes:
+    // changing the donor image is valid if its wearer remains the same.
+    if (formal && beforeMap.authoredReferencePrompt !== undefined) {
+        const cited = new Set([...noDialogue(beforeMap.authoredReferencePrompt).matchAll(/<Picture\s+(\d+)>/giu)].map(match => Number(match[1])));
+        const nextSlots = new Map(after.map((id, index) => [id, index + 1]));
+        for (const ordinal of cited) {
+            const id = before[ordinal - 1], nextSlot = nextSlots.get(reminted.get(id) || id);
+            if (!nextSlot) continue; // The removal check below reports a disappeared binding.
+            const owner = beforeMap.subjectMap.find(row => row.pictures.includes(ordinal));
+            const nextOwner = afterMap.subjectMap.find(row => row.pictures.includes(nextSlot));
+            if (owner && owner.id !== nextOwner?.id) {
+                throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${owner.name} 的 <Picture ${ordinal}>（${id}）在替换后${nextOwner ? "属于" + nextOwner.name : "不再绑定该主体"}；请先修正正文中的该引用`),
+                    { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: ordinal, subjectId: owner.id });
+            }
+        }
+    }
+    if (!changedSubjects && before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
+    const clash = beforeMap.issues.find(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_directive_conflict");
+    if (formal && clash) throw Object.assign(new Error(clash.message), { code: "CLIP_PICTURE_CONFLICT" });
+    const original = beforeMap.authoredReferencePrompt ?? prompt;
+    const authored = formal ? withoutGeneratedLegend(original, beforeMap.references) : original;
     const duplicate = new Set<string>();
     const indexSlots = (ids: string[]) => {
         const byId = new Map<string, number>();
@@ -156,31 +242,58 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     };
     indexSlots(before);
     const targets = indexSlots(after);
-    return prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+    const subjectByOld = new Map(beforeMap.subjectMap.map(row => [row.ordinal, row.id]));
+    const subjectById = new Map(afterMap.subjectMap.map(row => [row.id, row.ordinal]));
+    const reservedSubjects = new Set(afterMap.subjectMap.map(row => row.ordinal));
+    const rebased = mapH3PromptOutsideDialogue(authored, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
         const index = Number(number) - 1, id = before[index];
         if (!id && !after[index]) return tag; // unrelated, already unresolved
-        const target = targets.get(id);
-        if (!id || target === undefined || duplicate.has(id)) {
+        const destination = reminted.get(id) || id;
+        const target = targets.get(destination);
+        if (!id || target === undefined || duplicate.has(id) || duplicate.has(destination)) {
             throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 引用的图片无法唯一保留（${id || "原编号无绑定"}），请先修改正文中的该标签`),
                 { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: Number(number) });
         }
         return target === index ? tag : tag.replace(number, String(target + 1));
-    });
+    }));
+    const withLegend = (body: string) => authored === original ? body : ensurePictureTagsForBindings(body, afterMap.references);
+    if (!changedSubjects || beforeMap.authoredReferencePrompt === undefined) return withLegend(rebased);
+    const defined = new Set([...noDialogue(rebased).matchAll(/^[ \t]*<Subject\s+(\d+)>/gmiu)].map(match => Number(match[1])));
+    return withLegend(mapH3PromptOutsideDialogue(rebased, part => part.replace(/<Subject\s+(\d+)>/giu, (tag, number: string) => {
+        const n = Number(number), subject = subjectByOld.get(n), target = subject && subjectById.get(subject);
+        if (!subject && !reservedSubjects.has(n)) return tag;
+        if (!target || (target !== n && defined.has(target) && !subjectByOld.has(target))) {
+            throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 对应的主体不能安全保留，请先核对原稿主体定义`), { code: "CLIP_PICTURE_CONFLICT" });
+        }
+        return target === n ? tag : `<Subject ${target}>`;
+    })));
 }
 
 /** Apply the policy to a matching prompt/binding pair, never the stored compiler receipt. */
 function projectReferencePolicy(project: Record<string, any>, segment: Record<string, any>, data: EpisodeProductionData,
     targetId: string, previous: Record<string, any> = segment) {
     const segments = data.director?.source.segments;
-    if (!Array.isArray(segments) || !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
+    const schedule = object(segment.productionClipProjection).shotOutfits;
+    const scheduled = Array.isArray(schedule) && schedule.length > 0;
+    // Preparing an unchanged legacy Clip may repair a shadowing display group. Only
+    // authored reference policies, Shot look selections, and outstanding citations
+    // change the prompt/reference relationship here. Explicit canvas edits are paired
+    // at their own write boundary.
+    if (!Array.isArray(segments) || !scheduled && !object(previous.productionClipProjection).referencePromptBaseline
+        && !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
     const before = { ...previous };
-    // A new look occupies the same logical slot. Rebase only subsequent ordering changes.
     const source = data.director!.source;
-    applyClipLookSelection(before, source, targetId);
     applySegmentReferenceOverrides(segment, segments, targetId, segment.h3CharacterGroups ?? before.h3CharacterGroups);
     applyClipLookSelection(segment, source, targetId);
+    if (scheduled) {
+        const owners = new Set(schedule.map((row: any) => String(row.subjectId)));
+        const groups = object(segment.h3CharacterGroups);
+        const scoped = Object.fromEntries(Object.entries(groups).filter(([, value]) => owners.has(object(value).subjectId)));
+        if (Object.keys(scoped).length) segment.h3CharacterGroups = { ...groups,
+            ...object(reconcileCharacterGroupOutfitSelection(scoped, segment.referenceBindings)) };
+    }
     if (before.prompt && before.prompt === segment.prompt) {
-        segment.prompt = remapEditedClipPictureTags(project, before, { ...before, ...segment });
+        Object.assign(segment, referencePromptEditPatch(project, before, { ...before, ...segment }));
     }
 }
 
@@ -240,6 +353,12 @@ export function reconcileCharacterGroupOutfitSelection(groupsValue: unknown, bin
                 const sameSource = Boolean(nodeId && String(binding.sourceNodeId || "") === nodeId
                     && ((storageKey && String(binding.storageKey || "") === storageKey)
                         || (!storageKey && url && String(binding.url || "") === url)));
+                const outfitBindingId = String(outfit.pictureBindingId || "");
+                const selectedBindingId = String(binding.pictureBindingId || "");
+                const groupSubjectId = String(group.subjectId || "");
+                const bindingSubjectId = String(binding.subjectId || "");
+                if (outfitBindingId && selectedBindingId && outfitBindingId !== selectedBindingId) return false;
+                if (groupSubjectId && bindingSubjectId && groupSubjectId !== bindingSubjectId) return false;
                 return sameSlot || sameSource;
             });
             return { ...outfit, enabled: selected };
@@ -313,16 +432,19 @@ function initialProjectionBaseline(existing: Record<string, any>, next: Record<s
 export function clipInputHash(segment: Record<string, any>) {
     const fields: Array<[string, unknown]> = CLIP_PROJECTION_FIELDS.map(key => [key, segment[key] ?? null]);
     if (segment.productionClipProjection?.styleTemplateDeclared === true) fields.push(["styleTemplateDeclared", true]);
+    if (segment.productionClipProjection?.shotOutfits?.length) fields.push(["shotOutfits", segment.productionClipProjection.shotOutfits]);
     return clipFieldHash(fields);
 }
 
 /** Rebase only H3 media fields that point at the changed shared entity source. */
 export function sharedAssetClipInputOperations(project: Record<string, any>, source: { sourceProjectId: string; sourceNodeId: string },
-    media: SharedSubjectPictureMedia[]): CanvasOperation[] {
+    media: SharedSubjectPictureMedia[], protectedBindings: ReadonlySet<string> = new Set()): CanvasOperation[] {
     if (!media.length) return [];
     const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
     const nodeById = new Map(nodes.map(node => [String(node.id || ""), node]));
     const mediaByBindingId = new Map(media.map(item => [item.bindingId, item]));
+    const isProtected = (item: Record<string,any>) => protectedBindings.has(String(item.pictureBindingId || ""))
+        || item.resultSelectionPolicy?.mode === "selected_result";
     const linkedNode = (nodeId: string) => {
         const node = nodeById.get(nodeId), metadata = object(node?.metadata);
         const ref = object(metadata.sharedAssetReference || metadata.sharedAssetOrigin);
@@ -357,7 +479,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
         for (const segment of clipSegments) {
             for (const reference of Array.isArray(segment.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : []) {
                 const groupId = String(reference.groupId || ""), outfitId = String(reference.outfitId || ""), sourceNodeId = String(reference.sourceNodeId || "");
-                if (!groupId || !outfitId || !linkedNode(sourceNodeId)) continue;
+                if (!groupId || !outfitId || isProtected(reference) || !linkedNode(sourceNodeId)) continue;
                 const image = characterImageFor(reference, linkedNode(sourceNodeId));
                 if (!image?.storageKey) continue;
                 const slot = `${sourceNodeId}\0${groupId}\0${outfitId}`;
@@ -369,7 +491,10 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
     }
     const mediaFor = (reference: Record<string, any>, nodeId: string): SharedClipImage | undefined => {
         const direct = String(reference.pictureBindingId || "");
-        if (direct && mediaByBindingId.has(direct)) return mediaByBindingId.get(direct);
+        if (direct && mediaByBindingId.has(direct)) {
+            const matched = mediaByBindingId.get(direct);
+            return matched?.nodeId === nodeId ? matched : undefined;
+        }
         const nodeCandidates = media.filter(item => item.nodeId === nodeId);
         const subjectCandidates = reference.subjectId ? nodeCandidates.filter(item => item.subjectId === String(reference.subjectId)) : [];
         // Older Clip snapshots sometimes store the stable production entity ID in
@@ -393,11 +518,11 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
             const referenceBindings: Array<Record<string, any>> = refs.map(reference => {
                 const sourceNodeId = String(reference.sourceNodeId || "");
                 const sourceNode = linkedNode(sourceNodeId);
-                if (!sourceNode) return reference;
+                if (!sourceNode || isProtected(reference)) return reference;
                 const selected = characterImageFor(reference, sourceNode) || mediaFor(reference, sourceNodeId);
                 const next = selected
                     ? { ...reference, storageKey: selected.storageKey, url: selected.url || "", mimeType: selected.mimeType,
-                        sourceNodeId, pictureBindingId: reference.pictureBindingId || selected.bindingId, enabled: true }
+                        sourceNodeId, pictureBindingId: reference.pictureBindingId || selected.bindingId }
                     : { ...reference, storageKey: "", url: "", sourceNodeId };
                 if (canonicalProduction(reference) !== canonicalProduction(next)) changed = true;
                 return next;
@@ -407,12 +532,13 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 const group = object(raw), sourceNodeId = String(group.characterNodeId || ""), characterNode = linkedNode(sourceNodeId);
                 if (!characterNode) return [groupId, raw];
                 const metadata = object(characterNode.metadata);
-                const groupEnabled = new Map(referenceBindings.filter(reference => String(reference.groupId || "") === groupId)
-                    .map(reference => [String(reference.outfitId || ""), reference.enabled !== false]));
+                // The group's Clip-local selection is authoritative; snapshots follow media only.
                 const outfits = (Array.isArray(group.outfits) ? group.outfits : []).map((rawOutfit: unknown) => {
                     const outfit = object(rawOutfit);
+                    if (isProtected(outfit)) return rawOutfit;
                     const linkedReference = referenceBindings.find(reference => String(reference.groupId || "") === groupId
                         && String(reference.outfitId || "") === String(outfit.id || ""));
+                    if (linkedReference && isProtected(linkedReference)) return rawOutfit;
                     const siblingImages = outfitImageBySlot.get(`${sourceNodeId}\0${groupId}\0${String(outfit.id || "")}`);
                     const siblingImage = siblingImages?.size === 1 ? [...siblingImages.values()][0] : undefined;
                     const selected = (linkedReference ? characterImageFor(linkedReference, characterNode) : undefined)
@@ -420,8 +546,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                         || mediaFor({ ...outfit, subjectId: group.subjectId, role: outfit.role }, sourceNodeId);
                     const next = selected
                         ? { ...outfit, url: selected.url || "", storageKey: selected.storageKey, mimeType: selected.mimeType, name: selected.name,
-                            pictureBindingId: outfit.pictureBindingId || selected.bindingId,
-                            ...(groupEnabled.has(String(outfit.id || "")) ? { enabled: groupEnabled.get(String(outfit.id || "")) } : {}) }
+                            pictureBindingId: outfit.pictureBindingId || selected.bindingId }
                         : { ...outfit, url: "", storageKey: "" };
                     if (canonicalProduction(outfit) !== canonicalProduction(next)) changed = true;
                     return next;
@@ -435,8 +560,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 return [groupId, nextGroup];
             }));
             if (!changed) continue;
-            // 写入前按参考槽位归并：同一张图（referenceSlotKey 相同）只留一条，避免
-            // 「独立绑定 + 角色组造型行」各存一份，提交时占两个 Picture 槽位。
+            // Use the same group-twin identity as the editor/compiler; distinct roles can share media.
             const deduped = dedupeReferenceSlotRows(referenceBindings as Array<Record<string, any>>);
             if (deduped.length !== referenceBindings.length) changed = true;
             const nextSegment: Record<string, any> = { ...segment, referenceBindings: deduped, h3CharacterGroups };
@@ -453,29 +577,37 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
     }
     return operations;
 }
-/**
- * 按参考槽位归并绑定：`referenceSlotKey` 相同即同一张图，只留第一条（角色组身份优先，
- * 因为它带 groupId/outfitId，换装与音色要靠它）。
- * 保留者若缺展示字段（label/pictureBindingId/order），用被丢弃的那条补齐。
- */
-function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
-    const kept = new Map<string, Record<string, any>>();
-    const passthrough: Record<string, any>[] = [];
+/** Refresh only redundant group snapshots, preserving the first position and each independent authored use. */
+export function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
+    const groups = rows.filter(row => row.groupId);
+    const emitted = new Map<Record<string, any>, number>();
+    const ordinary = new Set<string>();
+    const result: Array<Record<string, any>> = [];
     for (const row of rows) {
-        const slot = referenceSlotKey(row);
-        if (!slot) { passthrough.push(row); continue; }
-        const prior = kept.get(slot);
-        if (!prior) { kept.set(slot, row); continue; }
-        // 角色组派生行优先；若新来的才带组身份，则用它替换并回填展示字段。
-        const preferNew = !prior.groupId && Boolean(row.groupId);
-        const winner = preferNew ? { ...row } : prior;
-        const loser = preferNew ? prior : row;
-        if (!winner.label && loser.label) winner.label = loser.label;
-        if (!winner.pictureBindingId && loser.pictureBindingId) winner.pictureBindingId = loser.pictureBindingId;
-        if (winner.order === undefined && loser.order !== undefined) winner.order = loser.order;
-        kept.set(slot, winner);
+        const twin = row.groupId ? row : findCharacterGroupTwin(row, groups);
+        if (!twin) {
+            // Two legacy aliases of the same ordinary source/use may be retired on refresh.
+            // Never collapse distinct Shot anchors, fixed archives or explicit picture bindings.
+            const key = referencePolicyMediaKey(row);
+            if (key && row.assetId && row.sourceNodeId && !isClipStoryboardFrame(row) && !row.pictureBindingId && !row.mediaBinding) {
+                const alias = canonicalProduction([key, row.assetId, row.sourceNodeId, row.role, row.enabled !== false,
+                    row.resultSelectionPolicy, row.storyboardSubjectIds, row.tags, row.label, row.description]);
+                if (ordinary.has(alias)) continue;
+                ordinary.add(alias);
+            }
+            result.push(row);
+            continue;
+        }
+        const index = emitted.get(twin) ?? result.length;
+        const winner = result[index] ?? twin;
+        result[index] = (row === twin) ? winner : { ...winner,
+            ...(!winner.label && row.label ? { label: row.label } : {}),
+            ...(!winner.pictureBindingId && row.pictureBindingId ? { pictureBindingId: row.pictureBindingId } : {}),
+            ...(winner.order === undefined && row.order !== undefined ? { order: row.order } : {}),
+        };
+        emitted.set(twin, index);
     }
-    return [...passthrough, ...kept.values()];
+    return result;
 }
 
 function hasMissingPromptReferenceBindings(segment: Record<string, any>) {
@@ -603,7 +735,27 @@ function formalSubjectIdForCharacterGroup(value: unknown, subjectsById: Map<stri
     if (subjectsById.has(subjectId)) return subjectId;
     const nodeId = String(characterGroup.characterNodeId || "").trim();
     const candidates = subjectIdsBySourceNode.get(nodeId);
-    return candidates?.size === 1 ? [...candidates][0] : "";
+    if (candidates?.size === 1) return [...candidates][0];
+    // Borrowing a node adds a second consumer; its unique registered entity
+    // owner still identifies old groups whose subjectId was the node ID.
+    const owners = [...(candidates || [])].filter(id => String(object(subjectsById.get(id)?.entityRef).id || "") === nodeId);
+    return owners.length === 1 ? owners[0] : "";
+}
+/** Project only registry-backed groups. Manual outfits need no snapshot to remain enabled. */
+export function reconcileFormalCharacterGroupSelections(groupsValue: unknown, bindings: unknown, subjectsValue: unknown): Record<string, any> {
+    const groups = object(groupsValue);
+    const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(Array.isArray(subjectsValue) ? subjectsValue.map(object) : []);
+    const ownerOf = (group: unknown) => formalSubjectIdForCharacterGroup(group, subjectsById, subjectIdsBySourceNode);
+    const normalizedBindings = (Array.isArray(bindings) ? bindings : []).map(object).map(binding => {
+        if (!binding.subjectId || subjectsById.has(String(binding.subjectId))) return binding;
+        const subjectId = ownerOf({ subjectId: binding.subjectId, characterNodeId: binding.sourceNodeId });
+        return subjectId ? { ...binding, subjectId } : binding;
+    });
+    const formal = Object.fromEntries(Object.entries(groups).flatMap(([id, value]) => {
+        const subjectId = ownerOf(value);
+        return subjectId ? [[id, { ...object(value), subjectId }]] : [];
+    }));
+    return Object.keys(formal).length ? { ...groups, ...object(reconcileCharacterGroupOutfitSelection(formal, normalizedBindings)) } : groups;
 }
 function pictureBindingSelectsMedia(picture: Record<string, any>, key: string) {
     if (!key) return false;
@@ -629,13 +781,14 @@ function applyClipLookSelection(segment: Record<string, any>, source: Record<str
     const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(subjects);
     let bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(object);
     const groups = { ...object(segment.h3CharacterGroups) };
+    const { owners: shotOwners } = shotOutfits(source, Array.isArray(sourceSegment?.shot_ids) ? sourceSegment.shot_ids.map(String) : []);
     let changed = false, groupsChanged = false;
     const order = Array.isArray(segment.referenceOrder) ? segment.referenceOrder.map(String) : [];
     const aliases = new Map<string, string>();
     for (const raw of overrides) {
         const entry = object(raw), from = String(entry.fromStorageKey || ""), to = String(entry.toStorageKey || "");
         const subjectId = String(entry.subjectId || ""), subject = subjectsById.get(subjectId);
-        if (!subject || !from || !to || from === to) continue;
+        if (!subject || shotOwners.has(subjectId) || !from || !to || from === to) continue;
         const pictures = (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object);
         const pictureIds = new Set(pictures.map(picture => String(picture.id || "")).filter(Boolean));
         const newPictures = pictures.filter(picture => pictureBindingSelectsMedia(picture, to));
@@ -709,23 +862,36 @@ function applyClipLookSelection(segment: Record<string, any>, source: Record<str
     }
 }
 
-function reconcileSubjectImageReferences(segment: Record<string, any>, director: NonNullable<EpisodeProductionData["director"]>, group: EpisodeProductionData["clipGroups"][number], compiledBindings?: unknown) {
+function reconcileSubjectImageReferences(segment: Record<string, any>, director: NonNullable<EpisodeProductionData["director"]>,
+    group: EpisodeProductionData["clipGroups"][number], compiledBindings?: unknown, legacyArtifactBindings: readonly Record<string, any>[] = []) {
     if (!isSubjectPromptAssembly(director.source)) return;
     const subjects = (Array.isArray(director.source.subject_registry) ? director.source.subject_registry : []).map(object);
     const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(subjects);
     const bindingsById = new Map<string, { subjectId: string; binding: Record<string, any> }>();
     const bindingsByNodeId = new Map<string, { subjectId: string; binding: Record<string, any> }[]>();
+    const bindingsByAssetId = new Map<string, { subjectId: string; binding: Record<string, any> }[]>();
     for (const subject of subjects) for (const binding of (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)) {
         const subjectId = String(subject.id || ""), bindingId = String(binding.id || "");
         if (bindingId) bindingsById.set(bindingId, { subjectId, binding });
         const nodeId = String(object(binding.sourceNode).nodeId || "");
         if (nodeId) bindingsByNodeId.set(nodeId, [...(bindingsByNodeId.get(nodeId) || []), { subjectId, binding }]);
+        const assetId = String(binding.assetId || "");
+        if (assetId && bindingId) bindingsByAssetId.set(assetId, [...(bindingsByAssetId.get(assetId) || []), { subjectId, binding }]);
     }
-    const sourceShots = (Array.isArray(director.source.shots) ? director.source.shots : []).map(object);
+    const sourceShots = new Map((Array.isArray(director.source.shots) ? director.source.shots : []).map(object).map(shot => [String(shot.id || ""), shot]));
+    const clipShots = group.shotIds.map(id => sourceShots.get(id));
+    // Older artifacts can explicitly carry an approved standalone picture while
+    // their Shots lack Subject-picture metadata. An omitted field isn't an
+    // explicit empty list. Keep only the exact original artifact binding, not
+    // any legacy group snapshot, another outfit, or a same-name replacement.
+    const bindingProof = (row: Record<string, any>) => row.id && row.sourceNodeId && row.storageKey
+        ? JSON.stringify([row.id, row.sourceNodeId, row.storageKey, row.pictureBindingId || ""]) : "";
+    const legacyPictures = clipShots.length && clipShots.every(shot => shot && !Array.isArray(shot.subject_usages))
+        ? new Set(legacyArtifactBindings.filter(row => row.enabled !== false && !row.groupId && row.mediaType === "image").map(bindingProof).filter(Boolean))
+        : new Set<string>();
     const usedBindingIds = new Set<string>();
     const visuallyUsedSubjectIds = new Set<string>();
-    for (const shotId of group.shotIds) {
-        const shot = sourceShots.find(item => String(item.id || "") === shotId);
+    for (const shot of clipShots) {
         for (const usage of (Array.isArray(shot?.subject_usages) ? shot.subject_usages : []).map(object)) {
             const subjectId = String(usage.subjectId || ""), subject = subjectsById.get(subjectId);
             if (!subject) continue;
@@ -734,7 +900,12 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
             if (usage.presentation === "visible" && resolved.bindingIds.length) visuallyUsedSubjectIds.add(subjectId);
         }
     }
+    const sourceSegment = (Array.isArray(director.source.segments) ? director.source.segments : []).map(object)
+        .find(segment => String(segment.id || "") === String(group.id));
+    const additions = object(sourceSegment?.referenceOverrides).additions;
+    const manualIds = new Set((Array.isArray(additions) ? additions : []).map(row => String(object(row).id || "")).filter(Boolean));
     const referenceIsUsed = (reference: Record<string, any>): boolean | undefined => {
+        if (manualIds.has(String(reference.id || "")) || (!reference.groupId && legacyPictures.has(bindingProof(reference)))) return true;
         const explicitSubjectId = String(reference.subjectId || "");
         const nodeId = String(reference.sourceNodeId || reference.nodeId || "");
         const nodeBindings = bindingsByNodeId.get(nodeId) || [];
@@ -743,13 +914,28 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
         // node ID as subjectId. Resolve those only through the exact source node and
         // then the Shot's explicitly selected pictureBindingIds; never by display name.
         if (explicitSubjectId && !knownSubjectId && !nodeBindings.length) return false;
-        const bindingId = String(reference.outfitId || reference.pictureBindingId || "");
+        const bindingId = String(reference.pictureBindingId || reference.outfitId || "");
         const byId = bindingsById.get(bindingId);
         if (byId) return usedBindingIds.has(bindingId);
         const subjectId = knownSubjectId
             ? knownSubjectId
             : new Set(nodeBindings.map(item => item.subjectId)).size === 1 ? nodeBindings[0]?.subjectId || "" : "";
-        if (!subjectId) return undefined;
+        if (!subjectId) {
+            // A legacy character snapshot may have only the asset-plan ID.
+            // Don't infer from media, unrelated manual roles, or an ambiguous asset.
+            if (!explicitSubjectId && !nodeId && !bindingId && !reference.groupId
+                && ["character", "character_identity", "character_turnaround"].includes(String(reference.role || ""))) {
+                const candidates = bindingsByAssetId.get(String(reference.assetId || "")) || [];
+                if (candidates.length === 1) {
+                    const id = String(candidates[0].binding.id);
+                    // If a formal row already occupies this logical slot, don't keep its legacy twin.
+                    if (usedBindingIds.has(id) && references.some(other => other !== reference && other.enabled !== false
+                        && other.subjectId === candidates[0].subjectId && other.pictureBindingId === id)) return false;
+                    return usedBindingIds.has(id);
+                }
+            }
+            return undefined;
+        }
         const pictureBindingIds = nodeBindings.filter(item => item.subjectId === subjectId).map(item => String(item.binding.id || ""));
         return pictureBindingIds.length ? pictureBindingIds.some(id => usedBindingIds.has(id)) : visuallyUsedSubjectIds.has(subjectId);
     };
@@ -761,7 +947,8 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
         const used = referenceIsUsed(reference);
         return used === undefined || used;
     });
-    const groups = reconcileCharacterGroupOutfitSelection(segment.h3CharacterGroups, compiledBindings ?? segment.referenceBindings) as Record<string, any>;
+    if (!segment.h3CharacterGroups) return;
+    const groups = reconcileFormalCharacterGroupSelections(segment.h3CharacterGroups, compiledBindings ?? segment.referenceBindings, subjects);
     segment.h3CharacterGroups = groups;
     for (const [id, value] of Object.entries(groups)) {
         const characterGroup = object(value);
@@ -815,6 +1002,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     const d = published.director!;
     if (!currentCompilationArtifact(d, authored) || authored.receipt.promptHash !== authored.sha256) throw new Error("编译回执已过期，请修改源稿后重新编译");
     const planned = (d.source.segments as Array<Record<string, any>>).find(s => s.id === group.id)!;
+    const timing = sourceClipTiming(d.source, group);
+    if (!timing) throw new Error("Clip 镜头或帧率不完整，无法编译");
     const styleTemplateId = planned.styleTemplateId ?? null;
     if (styleTemplateId !== null && !(isH3StyleTemplateId(styleTemplateId) || typeof styleTemplateId === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(styleTemplateId))) throw new Error(`无效 H3 风格模板 ID：${styleTemplateId}`);
     const subjectIdsByAsset = new Map<string, Set<string>>();
@@ -857,7 +1046,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" ? undefined
             : String(rawRef.subjectId || "") || (rawSubjectIds?.size === 1 ? [...rawSubjectIds][0] : undefined);
         const binding = pictureBindingFor(rawRef, subjectId);
-        const ref = binding?.selection?.mode === "selected_result" ? rawRef : chapterRef(rawRef);
+        const ref = binding?.selection?.mode === "selected_result" || binding?.provides?.some((purpose: string) => purpose === "clothing" || purpose === "wardrobe")
+            ? rawRef : chapterRef(rawRef);
         const selected: Record<string, any> & typeof rawRef = { ...rawRef, ...ref, ...(subjectId ? { subjectId } : {}) };
         return { ref: selected, subjectId, pictureBinding: binding };
     });
@@ -892,6 +1082,9 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     const selectedRows = selectedReferences.map(({ ref }) => ref);
     for (const characterNodeId of new Set(selectedRows.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
         const refs = selectedRows.filter(ref => ref.nodeId === characterNodeId);
+        // A source node may lend its image to another formal Subject. An H3
+        // group can carry only one Subject; keep exact snapshots if ownership is mixed.
+        if (new Set(refs.map(ref => ref.subjectId).filter(Boolean)).size > 1) continue;
         const characterNode = nodes.find(n => n.id === characterNodeId)!;
         // Some formal Subject bindings reference an archived image directly. A
         // projected `character` node can exist without a characterImages outfit
@@ -956,15 +1149,14 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     // Production Shot identity must survive independently of generated/approved keyframe media.
     // H3 renders unbound cells as placeholders; storyboardImageMode controls image references,
     // never the Shot-to-cell mapping itself.
-    const storyboardShots = shots.map(shot => {
+    const storyboardShots = timing.shots.map(shot => {
         const duration = Number(shot.duration || 0);
-        if (settings.storyboardImageMode === "skip") return { id: shot.id, duration };
         if (subjectAssembly) {
             // Subject Prompt v2 owns keyframes on source.shots[].keyframes. The
             // legacy shotInputs projection can be stale or empty and must not
             // override that source (or block an otherwise valid Clip sync).
             const frame = requiredSubjectStoryboardFrame(d, String(shot.id));
-            if (!frame) return { id: shot.id, duration };
+            if (!frame || !storyboardImageEnabled(settings, d.assets[String(frame.assetId || frame.id || "")], frame)) return { id: shot.id, duration };
             const binding = bindings.find(ref => (ref.role === "keyframe" || ref.role === "storyboard") && referenceMatchesSubjectFrame(d, frame, ref));
             if (!binding) throw new Error(`镜头 ${shot.id} 绑定的关键帧图片未进入当前分段引用`);
             binding.role = "storyboard";
@@ -973,14 +1165,15 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const input = d.shotInputs[shot.id];
         if (input?.keyframePolicy === "none" || !input?.keyframeAssetId) return { id: shot.id, duration };
         const asset = d.assets[input.keyframeAssetId];
+        if (!storyboardImageEnabled(settings, asset)) return { id: shot.id, duration };
         const sourceNodeId = asset?.nodeId || input.keyframeAssetId;
         const binding = bindings.find(ref => ref.sourceNodeId === sourceNodeId);
         if (!binding) throw new Error(`镜头 ${shot.id} 绑定的关键帧图片未进入当前分段引用`);
         binding.role = "storyboard";
         return { id: shot.id, referenceBindingId: String(binding.id), duration };
     });
-    const segment: Record<string, any> = { id: segmentId, sourceShotId: group.shotIds.join("~"), title: shots.map(shot => shot.title).join(" / "),
-        duration: storyboardShots.reduce((sum, shot) => sum + Number(shot.duration || 0), 0), taskMode, prompt, referenceBindings: bindings,
+    const segment: Record<string, any> = { id: segmentId, sourceShotId: timing.shots.map(shot => shot.id).join("~"), title: shots.map(shot => shot.title).join(" / "),
+        duration: timing.duration, taskMode, prompt, referenceBindings: bindings,
         // Keep the formal artifact's stable binding order explicit. Otherwise a
         // newly-created Clip can inherit a different order when standalone scene
         // references and derived character-group images are merged by the H3 UI.
@@ -1024,28 +1217,16 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     segment.prompt = prompt;
     segment.referenceBindings = normalizedPreflight.bindings;
     segment.referenceOrder = normalizedPreflight.bindings.map(binding => String(binding.id || "")).filter(Boolean);
-    const incomingBoundary = d.boundaries.find(edge => edge.to === group.id && edge.tailFrame === true);
-    if (incomingBoundary) {
-        const prevGroup = published.clipGroups.find(g => g.id === incomingBoundary.from);
-        const prevNode = prevGroup ? nodes.find((n: any) => n.id === prevGroup.nodeId) : undefined;
-        const prevSegment = prevNode && prevGroup?.segmentId ? (object(prevNode.metadata).segments || []).find((s: any) => s.id === prevGroup.segmentId) : undefined;
-        const anchor = object(prevSegment?.tailFrameAnchor);
-        if (anchor.storageKey) {
-            const anchorBinding = { id: stableId("anchor", group.id, String(anchor.storageKey)), assetId: stableId("asset", "tail-anchor", String(anchor.storageKey)),
-                label: `<Picture ${segment.referenceBindings.length + 1}> 尾帧空间锚点`, role: "continuity_anchor", tags: [], enabled: true, usage: "continuity_reference",
-                mediaType: "image", storageKey: String(anchor.storageKey), order: segment.referenceBindings.length, sourceSegmentId: incomingBoundary.from };
-            segment.referenceBindings = [...segment.referenceBindings, anchorBinding];
-            segment.referenceOrder = [...segment.referenceOrder, anchorBinding.id];
-            segment.tailFrameAnchor = { storageKey: String(anchor.storageKey), sourceSegmentId: incomingBoundary.from,
-                ...(anchor.sourceStorageKey ? { sourceStorageKey: String(anchor.sourceStorageKey) } : {}) };
-        }
-    }
-    projectReferencePolicy(project, segment, published, group.id);
+    // Tail frames belong to the source take and are appended by the H3 runtime only.
     const promptSourceMap = promptSourceMapSchema.safeParse((authored.receipt as Record<string, any>).sourceMap);
-    segment.productionClipProjection = { targetId: group.id, sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(d.source, group.shotIds), sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
         promptAssemblyVersion: isSubjectPromptAssembly(d.source) ? 2 : 1, promptSourceMapAvailable: authored.status === "ready" && isSubjectPromptAssembly(d.source) && promptSourceMap.success && promptSourceMap.data.entries.length > 0,
         styleTemplateDeclared: Object.hasOwn(planned, "styleTemplateId"),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
+    const schedule = shotOutfits(d.source, group.shotIds).schedule;
+    if (schedule.length) segment.productionClipProjection.shotOutfits = schedule;
+    projectReferencePolicy(project, segment, published, group.id);
+    segment.productionClipProjection.fieldHashes = Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])]));
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;
 }
@@ -1071,11 +1252,8 @@ export function buildPublishedProductionClip(project: Record<string, any>, publi
 export function formalStoryboardTrack(data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], existing: Record<string, any>, referenceCatalog: unknown[] = []) {
     const director = data.director;
     if (!director) return undefined;
-    const sourceShots = (Array.isArray(director.source.shots) ? director.source.shots : []).map(object);
-    const shots = group.shotIds.map(id => sourceShots.find(shot => String(shot.id) === id));
-    if (!shots.length || shots.some(shot => !shot)) return undefined;
-    const fps = Number(director.source.fps_num || 24) / Number(director.source.fps_den || 1);
-    if (!Number.isFinite(fps) || fps <= 0) return undefined;
+    const timing = sourceClipTiming(director.source, group);
+    if (!timing) return undefined;
     const refs = Array.isArray(existing.referenceBindings) ? existing.referenceBindings as Array<Record<string, any>> : [];
     const isShotFrameBinding = (reference: Record<string, any>) =>
         ["storyboard", "keyframe"].includes(String(reference.role || ""))
@@ -1112,30 +1290,28 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
         referencesChanged = true;
         return binding;
     };
-    const storyboardShots = (shots as Record<string, any>[]).map(shot => {
-        const frames = Number(shot.duration_frames), start = Number(shot.start_frame), end = Number(shot.end_frame);
-        const duration = Number.isFinite(frames) && frames > 0 ? frames / fps
-            : Number.isFinite(start) && Number.isFinite(end) && end > start ? (end - start) / fps
-                : Number(data.shots.find(item => item.id === shot.id)?.duration || 0);
+    const storyboardShots = timing.shots.map(({ sourceShot: shot, duration }) => {
         const subjectAssembly = isSubjectPromptAssembly(director.source);
         const frame = subjectAssembly ? requiredSubjectStoryboardFrame(director, String(shot.id)) : undefined;
         const input = subjectAssembly ? undefined : director.shotInputs[shot.id];
         const asset = input?.keyframePolicy !== "none" && input?.keyframeAssetId ? director.assets[input.keyframeAssetId] : undefined;
         const subjectFrameAsset = frame ? director.assets[String(frame.assetId || frame.id || "")] : undefined;
-        const priorTrackBindingId = String((Array.isArray(existing.storyboardShots) ? existing.storyboardShots : []).find(item => String(object(item).id || "") === String(shot.id))?.referenceBindingId
-            || subjectFrameAsset?.canvasReferenceBindingId || "");
+        if (!storyboardImageEnabled(data.settings, subjectAssembly ? subjectFrameAsset : asset, frame)) return { id: String(shot.id), duration };
+        const priorTrackBindingId = String(subjectFrameAsset?.canvasReferenceBindingId
+            || (Array.isArray(existing.storyboardShots) ? existing.storyboardShots : []).find(item => String(object(item).id || "") === String(shot.id))?.referenceBindingId || "");
         const bindToExistingTrackSlot = () => {
             if (!frame || !subjectFrameAsset?.storageKey || !priorTrackBindingId) return undefined;
             const catalog = catalogRefs.find(ref => String(ref.storageKey || "") === String(subjectFrameAsset.storageKey));
             const binding = {
                 ...(catalog || {}), id: priorTrackBindingId,
-                assetId: String(catalog?.assetId || frame.assetId || frame.id || priorTrackBindingId),
+                assetId: String(frame.assetId || frame.id || priorTrackBindingId),
                 label: String(catalog?.label || catalog?.name || `Shot ${shot.id} storyboard`),
                 role: "storyboard", tags: Array.isArray(catalog?.tags) ? catalog.tags : [],
                 enabled: catalog?.enabled !== false, usage: String(catalog?.usage || "reference"), mediaType: "image",
                 storageKey: String(subjectFrameAsset.storageKey),
                 url: String(catalog?.url || ""),
                 sourceNodeId: frame.sourceNode?.nodeId ? String(frame.sourceNode.nodeId) : undefined,
+                ...(subjectFrameAsset.manualStoryboardSelection === true ? { mediaBinding: "fixed_archive" } : {}),
             };
             const slotIndex = projectedRefs.findIndex(reference => String(reference.id || "") === priorTrackBindingId);
             if (slotIndex < 0) projectedRefs.push(binding);
@@ -1159,12 +1335,22 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
         || !priorSlotIds.has(String(reference.id || "")) || currentSlotIds.has(String(reference.id || "")));
     if (activeRefs.length !== projectedRefs.length) referencesChanged = true;
     return {
-        storyboardModeEnabled: true, storyboardShots, duration: storyboardShots.reduce((sum, shot) => sum + shot.duration, 0),
+        storyboardModeEnabled: true, storyboardShots, duration: timing.duration,
         ...(referencesChanged ? { referenceBindings: activeRefs } : {}),
     };
 }
 
-export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false) {
+// Inspect the final merged inputs, including manual text and outfit overrides.
+// Keep the editable segment even when its submission is blocked.
+function inspectProjectedReferences(project: Record<string, any>, segment: Record<string, any>, result: ReferenceSync) {
+    const { compilation } = compileH3Submission(project, segment, normalizeTaskMode(segment.taskMode || segment.mode));
+    result.referenceCount = compilation.references.length;
+    const error = compilation.issues.find(issue => issue.severity === "error");
+    result.status = error ? "blocked" : "ready";
+    if (error) result.diagnostics.push({ code: "REFERENCE_INVALID", message: error.message });
+}
+
+export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false, refreshReferences = false) {
     const result: ReferenceSync = { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] };
     try {
         // A deliberately applied receipt must go through the three-way merge,
@@ -1173,7 +1359,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         const artifact = data.director?.artifacts?.find(item => item.kind === "h3" && item.targetId === group.id);
         const compiled = artifact && !allowEmpty && (overwriteCompiledPrompt
             || (!existing?.promptSourceHash && (existing?.directorEngine || !existing?.productionClipProjection || !existing?.prompt)));
-        const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
+        const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty, refreshReferences);
         if (direct) {
             // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
             projectReferencePolicy(project, direct, data, group.id, existing);
@@ -1184,8 +1370,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                     fieldHashes: { ...object(proj.fieldHashes), prompt: clipFieldHash(direct.prompt), h3CharacterGroups: clipFieldHash(direct.h3CharacterGroups), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
                     inputHash: clipInputHash(direct) };
             }
-            result.status = "ready";
-            result.referenceCount = compileReferenceSubmission(project, direct).references.length;
+            inspectProjectedReferences(project, direct, result);
             result.inputHash = String(object(direct.productionClipProjection).inputHash || "");
             return { segment: direct, result };
         }
@@ -1361,7 +1546,9 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 mergedSegment.motionContextEnabled = segment.motionContextEnabled;
                 mergedSegment.videoContinuation = segment.videoContinuation;
             }
-            reconcileSubjectImageReferences(mergedSegment, data.director!, group, segment.referenceBindings);
+            const legacyArtifactBindings = mergedSegment.prompt === segment.prompt &&
+                object(segment.productionClipProjection).promptSourceMapAvailable === false ? compiledReferenceBindings : undefined;
+            reconcileSubjectImageReferences(mergedSegment, data.director!, group, segment.referenceBindings, legacyArtifactBindings);
             if (preserveManualCharacterGroups) {
                 const reconciledGroups = object(mergedSegment.h3CharacterGroups);
                 const formalGroups = Object.fromEntries(Object.entries(reconciledGroups).filter(([, value]) => isFormalCharacterGroup(value)));
@@ -1402,20 +1589,17 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                     mergedSegment.prompt = segment.prompt;
                 }
             }
-            // Keep the archived result attached; only mark it old when its projected input changes.
+            // User-authored panel bindings may survive a three-way merge, but their
+            // timing and membership must never replace the current source Shot list.
+            const timing = sourceClipTiming(data.director!.source, group);
+            if (timing) {
+                mergedSegment.storyboardShots = timedStoryboardSlots(timing, mergedSegment.storyboardShots);
+                mergedSegment.duration = timing.duration;
+            }
             const inputChanged = clipInputHash(existing) !== clipInputHash(mergedSegment);
             const inputOutdated = existing.inputOutdated === true || Boolean(existing.resultStorageKey && inputChanged);
-            const storyboardDurations = Array.isArray(mergedSegment.storyboardShots)
-                ? mergedSegment.storyboardShots.map((shot: any) => Number(object(shot).duration)) : [];
-            const storyboardTotal = storyboardDurations.reduce((sum: number, duration: number) => sum + duration, 0);
-            const repairDuration = storyboardDurations.length > 0
-                && storyboardDurations.every((duration: number) => Number.isFinite(duration) && duration > 0)
-                && Number(mergedSegment.duration) !== storyboardTotal;
-            if (repairDuration) mergedSegment.duration = storyboardTotal;
-            const conflicts = (repairDuration ? merged.conflicts.filter(field => field !== "duration") : merged.conflicts)
-                .filter(field => canonicalProduction(mergedSegment[field] ?? null) !== canonicalProduction(segment[field] ?? null));
-            const manualFields = (repairDuration ? merged.manualFields.filter(field => field !== "duration") : merged.manualFields)
-                .filter(field => canonicalProduction(mergedSegment[field] ?? null) !== canonicalProduction(segment[field] ?? null));
+            const conflicts = merged.conflicts.filter(field => canonicalProduction(mergedSegment[field] ?? null) !== canonicalProduction(segment[field] ?? null));
+            const manualFields = merged.manualFields.filter(field => canonicalProduction(mergedSegment[field] ?? null) !== canonicalProduction(segment[field] ?? null));
             const projectionGroups = groups.flatMap(fields => fields.includes("referenceBindings")
                 ? [["referenceBindings", "prompt"], fields.filter(field => field !== "referenceBindings" && field !== "prompt")]
                 : fields.includes("prompt") ? [] : [fields]).filter(fields => fields.length > 0);
@@ -1442,7 +1626,6 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
             nextValues.autoVoiceGroupIds = mergedSegment.autoVoiceGroupIds;
             nextValues.voiceOverrides = preservedVoiceOverrides;
             const projection = { ...segment.productionClipProjection,
-                ...(repairDuration ? { fieldHashes: { ...segment.productionClipProjection.fieldHashes, duration: clipFieldHash(storyboardTotal) } } : {}),
                 nextValues, fieldGroups: projectionGroups, conflicts, manualFields };
             segment = { ...mergedSegment, inputOutdated, productionClipProjection: projection };
             projectReferencePolicy(project, segment, data, group.id,
@@ -1461,10 +1644,14 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         }
         // A same-field manual edit stays on the canvas while independent compiler fields
         // still synchronize. The conflict is diagnostic; it does not freeze the whole Clip.
-        result.status = "ready";
-        result.referenceCount = compileReferenceSubmission(project, segment).references.length; result.inputHash = segment.productionClipProjection.inputHash;
-        return { segment, result };
+        inspectProjectedReferences(project, segment, result);
+        result.inputHash = segment.productionClipProjection.inputHash;
+        const compiledPrompt = result.status === "ready" && overwriteCompiledPrompt && compiled && typeof segment.prompt === "string"
+            && segment.prompt.trim() && !object(segment.productionClipProjection).conflicts?.includes("prompt")
+            ? segment.prompt : undefined;
+        return { segment, result, compiledPrompt };
     } catch (error) {
+        result.status = "blocked";
         const compilation = error as { code?: string; staleReason?: string };
         result.diagnostics.push({ code: compilation.code === "CLIP_PICTURE_CONFLICT" || compilation.code?.startsWith("COMPILATION_ARTIFACT_") ? compilation.code : "CLIP_INPUT_BLOCKED",
             message: error instanceof Error ? error.message : String(error), ...(compilation.staleReason ? { staleReason: compilation.staleReason } : {}) });
@@ -1474,16 +1661,9 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
 function emptyProductionClip(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, defaults: Record<string, unknown>) {
     const director = data.director!;
     const sourceSegment = (Array.isArray(director.source.segments) ? director.source.segments : []).map(object).find(item => item.id === group.id) || {};
-    const sourceShots = (Array.isArray(director.source.shots) ? director.source.shots : []).map(object);
-    const shots = group.shotIds.map(id => sourceShots.find(shot => String(shot.id) === id)).filter(Boolean) as Array<Record<string, any>>;
-    const fps = Number(director.source.fps_num || 24) / Number(director.source.fps_den || 1);
-    const durationOf = (shot: Record<string, any>) => {
-        const frames = Number(shot.duration_frames), start = Number(shot.start_frame), end = Number(shot.end_frame);
-        if (Number.isFinite(frames) && frames > 0 && fps > 0) return frames / fps;
-        if (Number.isFinite(start) && Number.isFinite(end) && end > start && fps > 0) return (end - start) / fps;
-        return Number(data.shots.find(item => item.id === shot.id)?.duration || 0);
-    };
-    const storyboardShots = shots.map(shot => ({ id: String(shot.id), duration: durationOf(shot) }));
+    const timing = sourceClipTiming(director.source, group);
+    const shots = timing?.shots.map(item => item.sourceShot) ?? [];
+    const storyboardShots = timing ? timedStoryboardSlots(timing, []) : [];
     const sourceSubjects = (Array.isArray(director.source.subject_registry) ? director.source.subject_registry : []).map(object);
     const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(sourceSubjects);
     const presentationsBySubject = new Map<string, Set<string>>();
@@ -1546,8 +1726,8 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
         return [[id, characterGroup]];
     }));
     const segment: Record<string, any> = {
-        id: segmentId, sourceShotId: group.shotIds.join("~"), title: shots.map(shot => String(shot.title || shot.id)).join(" / "),
-        duration: storyboardShots.reduce((sum, shot) => sum + shot.duration, 0), taskMode, prompt: "", referenceBindings: structuredClone(inheritedBindings),
+        id: segmentId, sourceShotId: (timing?.shots.map(shot => shot.id) ?? group.shotIds).join("~"), title: shots.map(shot => String(shot.title || shot.id)).join(" / "),
+        duration: timing?.duration ?? 0, taskMode, prompt: "", referenceBindings: structuredClone(inheritedBindings),
         storyboardModeEnabled: true, storyboardShots, tailFrameContinuation: false, motionContextEnabled: false,
         directorSourceHash: director.sourceHash, styleTemplateId: sourceSegment.styleTemplateId ?? null,
         h3CharacterGroups: structuredClone(scopedInheritedGroups), aspectRatio: object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
@@ -1555,7 +1735,7 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
     };
     // 单一数据源：空段继承的场景图也必须过覆写投影，已删场景图不能借新段复活。
     applySegmentReferenceOverrides(segment, director.source.segments, group.id);
-    segment.productionClipProjection = { targetId: group.id, sourceHash: director.sourceHash,
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(director.source, group.shotIds), sourceHash: director.sourceHash,
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;
@@ -1567,10 +1747,12 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
  * 源稿段没有任何可执行数据（prompt 与绑定都空，典型如尚未改编的 ep3）时返回 undefined，
  * 调用方据此保持 blocked，画布段现状不被空壳覆盖——保护未经授权改动的剧集/集。
  */
-export function sourceDirectSegment(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing: Record<string, any> | undefined, h3Defaults: Record<string, unknown> | undefined, allowEmpty = false): Record<string, any> | undefined {
+export function sourceDirectSegment(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing: Record<string, any> | undefined, h3Defaults: Record<string, unknown> | undefined, allowEmpty = false, refreshReferences = false): Record<string, any> | undefined {
     const director = data.director;
     if (!director) return undefined;
     const source = object(director.source);
+    // 段绑定派生以画布实体节点真图为权威，不依赖可被 compile/apply 清空的 director.assets 缓存。
+    const storageOverride = entityStorageMap(project.nodes, source);
     const srcSegment = (Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [])
         .map(object).find(item => String(item.id || "") === String(group.id));
     if (!srcSegment) return undefined;
@@ -1614,7 +1796,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 不改动其它调用方依赖的「源稿空 → blocked」保护。
     if (!bindings.length && allowEmpty) {
         const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
-            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : []);
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride);
         bindings = derived.bindings.filter(binding => String(binding.storageKey || "").trim());
     }
     // 段还没有提示词时，镜头结构化引用才是权威：重拆镜后画布段可能残留「只有一张场景图」的半套绑定
@@ -1622,39 +1804,93 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 只把用户手动加进来、派生不出同类资产的条目按原顺序追加在后，既不丢手选也不留半套。
     if (!String(object(existing).prompt || "").trim()) {
         const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
-            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [])
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride)
             .bindings.filter(binding => String(binding.storageKey || "").trim());
         if (derived.length) {
-            const derivedAssetIds = new Set(derived.map(binding => String(binding.assetId || "")));
+            const derivedIds = new Set(derived.map(binding => String(binding.id || "")));
+            const derivedAssetIds = new Set(derived.filter(binding => !binding.pictureBindingId).map(binding => String(binding.assetId || "")));
+            const derivedPictures = new Set(derived.filter(binding => binding.pictureBindingId).map(binding =>
+                JSON.stringify([String(binding.subjectId || ""), String(binding.pictureBindingId)])));
             const extras = bindings.filter(binding => {
-                const assetId = String(binding.assetId || "");
-                return String(binding.storageKey || "").trim() && (!assetId || !derivedAssetIds.has(assetId));
+                if (!String(binding.storageKey || "").trim() || derivedIds.has(String(binding.id || ""))) return false;
+                if (binding.pictureBindingId) return !derivedPictures.has(JSON.stringify([String(binding.subjectId || ""), String(binding.pictureBindingId)]));
+                return !derivedAssetIds.has(String(binding.assetId || ""));
             });
             bindings = [...derived, ...extras];
         }
     }
+    if (refreshReferences && prompt.trim()) {
+        const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [], storageOverride);
+        // Only fill empty or new formal slots. Do not replace explicit canvas
+        // selections or move existing Picture positions under authored text.
+        bindings = mergeAutoReferenceBindings(bindings, derived.bindings.filter(binding => binding.storageKey));
+    }
+    const looks = shotOutfits(source, group.shotIds);
+    const selectedGroups = { ...object(existing?.h3CharacterGroups) };
+    if (looks.owners.size) {
+        // Reconcile just the affected formal slots even when an authored prompt already exists.
+        // Other Subjects, storyboard frames, scene, sound, and unattached manual slots retain their order.
+        const selected = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds, source.shots, storageOverride)
+            .bindings.filter(row => looks.owners.has(row.subjectId) && row.pictureBindingId && row.storageKey);
+        const subjects = (source.subject_registry as Array<Record<string, any>>).map(object);
+        const indexes = formalSubjectIndexes(subjects);
+        const pictureOwners = new Map(subjects.flatMap(sub => (sub.pictureBindings || []).map((p: any) => [String(p.id), String(sub.id)] as const)));
+        const ownerOf = (r: Record<string, any>) => {
+            if (String(r.mediaType || "image") !== "image" || ["scene", "environment", "prop", "storyboard", "keyframe", "continuity_anchor"].includes(r.role)) return "";
+            return String(r.subjectId && indexes.subjectsById.has(r.subjectId) ? r.subjectId : pictureOwners.get(r.pictureBindingId)
+                || formalSubjectIdForCharacterGroup({characterNodeId:r.sourceNodeId}, indexes.subjectsById, indexes.subjectIdsBySourceNode));
+        };
+        const placed = new Set<string>();
+        bindings = bindings.flatMap(row => {
+            const owner = ownerOf(row);
+            if (!looks.owners.has(owner)) return [row];
+            const match = selected.find(item => item.subjectId === owner && (row.pictureBindingId
+                ? item.pictureBindingId === row.pictureBindingId : item.storageKey === row.storageKey));
+            if (!match || placed.has(match.id)) return [];
+            placed.add(match.id);
+            return [{ ...row, ...match, id: row.id || match.id, enabled: row.enabled !== false }];
+        });
+        bindings.push(...selected.filter(item => !placed.has(item.id)));
+        for (const sourceNodeId of new Set(selected.map(row => row.sourceNodeId).filter(Boolean))) {
+            const refs = selected.filter(row => row.sourceNodeId === sourceNodeId);
+            const owners = new Set(refs.map(row => row.subjectId));
+            if (owners.size !== 1 || new Set(refs.map(row => row.storageKey)).size !== refs.length) continue;
+            const subjectId = refs[0].subjectId;
+            const groupEntries = Object.entries(selectedGroups).filter(([, value]) =>
+                object(value).characterNodeId === sourceNodeId && formalSubjectIdForCharacterGroup(value, indexes.subjectsById, indexes.subjectIdsBySourceNode) === subjectId);
+            if (!groupEntries.length) {
+                const node = (project.nodes || []).find((n: Record<string, any>) => n.id === sourceNodeId && n.type === "character");
+                const images = object(node?.metadata).characterImages;
+                // Missing catalogs (including shared read-through nodes) still have their pinned archived picture.
+                if (!node?.metadata?.characterAssetId || !Array.isArray(images) || !images.every(im => im.url && im.storageKey)
+                    || refs.some(ref => !images.some(im => im.storageKey === ref.storageKey))) continue;
+                const { group: built } = buildCharacterGroupFromExistingNode(node, { subjectId, selectedOutfitStorageKeys: refs.map(ref => ref.storageKey), voiceEnabled: false });
+                if (Object.hasOwn(selectedGroups, built.id)) continue;
+                groupEntries.push([built.id, built]);
+            }
+            for (const [id, raw] of groupEntries) {
+                const character = object(raw);
+                selectedGroups[id] = { ...character, outfits: (Array.isArray(character.outfits) ? character.outfits : []).map((outfit: Record<string, any>) => {
+                    const ref = refs.find(ref => ref.storageKey === outfit.storageKey);
+                    return ref ? { ...outfit, pictureBindingId: ref.pictureBindingId, picturePurpose: ref.picturePurpose } : outfit;
+                }) };
+            }
+        }
+
+    }
     // 源稿既无可执行提示词也无可用参考图：默认不当作可投数据，保留画布现状（保护未改编集）。
     // script 阶段重拆镜后段本就只有结构、prompt 留给 prompts 阶段填，此时 allowEmpty=true
     // 允许投影空段结构，让 prompts 阶段有 segmentId 可写回。
-    if (!prompt && !bindings.length && !allowEmpty) return undefined;
+    if (!prompt && !bindings.length && !allowEmpty && !looks.owners.size) return undefined;
     const outgoing = Array.isArray(director.boundaries) ? outgoingDirectorBoundary(director, group.id) : undefined;
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item: any) => String(item.id || "") === String(group.nodeId));
     const taskMode = canonicalH3TaskMode(srcSegment.mode || object(existing).taskMode || object(existing).mode || "ref2va") || "ref2va";
+    const timing = sourceClipTiming(source, group);
     const segment: Record<string, any> = {
-        id: segmentId, sourceShotId: group.shotIds.join("~"),
+        id: segmentId, sourceShotId: (timing?.shots.map(shot => shot.id) ?? group.shotIds).join("~"),
         title: String(srcSegment.title || (Array.isArray(source.shots) ? source.shots : []).filter((shot: any) => group.shotIds.includes(String(shot.id))).map((shot: any) => String(shot.title || shot.id)).join(" / ")),
-        // 段时长权威是 shot.duration_frames ÷ fps（v2 段本身不带 duration 字段，
-        // 直接读 srcSegment.duration 恒为 0 → h3-run 兜底 5 秒）。这里按段内镜头帧数汇总。
-        duration: (() => {
-            const own = Number(srcSegment.duration);
-            if (Number.isFinite(own) && own > 0) return own;
-            const fpsNum = Number(source.fps_num || 24), fpsDen = Number(source.fps_den || 1);
-            const fps = fpsDen > 0 ? fpsNum / fpsDen : 24;
-            const frames = (Array.isArray(source.shots) ? source.shots : []).filter((shot: any) =>
-                group.shotIds.includes(String(shot.id)))
-                .reduce((sum: number, shot: any) => sum + Number(shot.duration_frames || 0), 0);
-            return Number.isFinite(fps) && fps > 0 && frames > 0 ? Number((frames / fps).toFixed(3)) : 0;
-        })(), taskMode, prompt,
+        duration: timing?.duration ?? 0, taskMode, prompt,
         referenceBindings: dedupeReferenceBindings(bindings),
         referenceOrder: bindings.map(binding => String(binding.id || "")).filter(Boolean),
         tailFrameContinuation: outgoing?.tailFrame === true,
@@ -1664,16 +1900,33 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         ...(existing?.h3CharacterGroups && Array.isArray(object(srcSegment.referenceOverrides).lookOverrides)
             ? { h3CharacterGroups: existing.h3CharacterGroups } : {}),
         storyboardModeEnabled: true,
-        storyboardShots: Array.isArray(srcSegment.storyboardShots) ? srcSegment.storyboardShots : undefined,
+        storyboardShots: timing ? timedStoryboardSlots(timing, existing?.storyboardShots ?? srcSegment.storyboardShots)
+            : undefined,
         aspectRatio: object(existing).aspectRatio || data.settings?.videoAspectRatio || object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
         modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
     };
+    const hasFormalShotUsages = (Array.isArray(source.shots) ? source.shots : []).some((shot: Record<string, any>) =>
+        group.shotIds.includes(String(shot.id || "")) && Array.isArray(shot.subject_usages) && shot.subject_usages.length > 0);
+    if ((!prompt || looks.owners.size) && hasFormalShotUsages && isSubjectPromptAssembly(source)) {
+        // Re-deriving an empty Clip may have appended an old formal snapshot
+        // as an extra. Keep the Shot selection, not the stale image.
+        if (looks.owners.size || existing?.h3CharacterGroups) segment.h3CharacterGroups = selectedGroups;
+        reconcileSubjectImageReferences(segment, director, group);
+        const bindingIds = segment.referenceBindings.map((binding: Record<string, any>) => String(binding.id || "")).filter(Boolean);
+        segment.referenceOrder = clipReferenceOrder(segment.referenceOrder, bindingIds, segment.h3CharacterGroups);
+    }
     applyClipLookSelection(segment, source, group.id);
     if (!segment.storyboardShots) delete segment.storyboardShots;
     // 提示词出处随段一起落地：段状态用它判定「镜头改过、提示词还是旧稿」。
     if (promptSourceHash) segment.promptSourceHash = promptSourceHash;
-    segment.productionClipProjection = { targetId: group.id, sourceHash: String(director.sourceHash || ""),
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(source, group.shotIds), sourceHash: String(director.sourceHash || ""),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
+    if (looks.schedule.length) segment.productionClipProjection.shotOutfits = looks.schedule;
+    const conflict = object(existing?.productionClipProjection).outfitPromptConflict;
+    if (looks.schedule.length && conflict && conflict === crypto.createHash("sha256").update(prompt).digest("hex")) {
+        segment.productionClipProjection.outfitPromptConflict = conflict;
+    }
+    if (looks.owners.size && existing?.resultStorageKey && clipInputHash(existing) !== clipInputHash(segment)) segment.inputOutdated = true;
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;
 }
@@ -1740,8 +1993,9 @@ export function claimableProductionClipNodes(project: Record<string, any>, data:
 // cannot reconstruct it on the opposite row. Work on the original node snapshot
 // so either drag direction is independent of the operation application order.
 function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboardTrack>>,
-    bindings: Record<string, any>[], peers: Record<string, any>[]) {
+    bindings: Record<string, any>[], peers: Record<string, any>[], onlySelected = false) {
     for (const shot of track.storyboardShots) {
+        if (onlySelected && !shot.referenceBindingId) continue;
         const matches = peers.flatMap(peer => (Array.isArray(peer.storyboardShots) ? peer.storyboardShots : [])
             .filter((item: any) => item.id === shot.id && item.referenceBindingId)
             .map((item: any) => ({ peer, id: String(item.referenceBindingId) })));
@@ -1758,10 +2012,22 @@ function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboa
 }
 
 export function clipInputOperations(project: Record<string, any>, data: EpisodeProductionData, layout: ProductionLayoutPlan,
-    defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = []) {
+    defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [],
+    structure?: { targets: ReadonlySet<string>; freshTargets?: ReadonlySet<string> }) {
     const operations: CanvasOperation[] = [], referenceSync: ReferenceSync[] = [];
+    const compiledPrompts = new Map<string, string>();
     const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
     const pendingNodes = new Map<string, CanvasOperation>();
+    const archivePositions: Record<string, any>[] = [];
+    const rebuiltTargetByRow = new Map<Record<string, any>, string>();
+    const structuralShots = new Set(data.clipGroups.filter(group => structure?.targets.has(group.id)).flatMap(group => group.shotIds));
+    const projectedShotIds = (segment: Record<string, any>) => String(segment.sourceShotId
+        || object(object(segment.productionClipProjection).nextValues).sourceShotId || "").split("~").filter(Boolean);
+    const activeTargets = new Set(data.clipGroups.map(group => group.id));
+    const isStructuralOrphan = (segment: Record<string, any>) => {
+        const target = String(object(segment.productionClipProjection).targetId || "");
+        return Boolean(target && !activeTargets.has(target) && projectedShotIds(segment).some(id => structuralShots.has(id)));
+    };
     const retainedProjectedSegments = new Map<string, Set<string>>();
     const unitForGroup = (group: EpisodeProductionData["clipGroups"][number]) => layout.units.find(unit => unit.targets.includes(`segment:${group.id}`) && unit.members.some(member => member.role === "video"));
     // Ownership metadata is a claim, not the identity of a Clip row: fall back to the
@@ -1787,6 +2053,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const segments = Array.isArray(object(node?.metadata).segments) ? object(node?.metadata).segments as Array<Record<string, any>> : [];
         const activeTargetIds = new Set(groups.map(group => group.id));
         const candidates = groups.flatMap(group => {
+            if ((onlyTargets && !onlyTargets.has(group.id)) || structure?.freshTargets?.has(group.id)) return [];
             const bound = segments.some(segment => String(segment.id) === String(group.segmentId || "")
                 || String(object(segment.productionClipProjection).targetId || "") === group.id);
             if (bound) return [];
@@ -1822,8 +2089,12 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const existing = existingSegments.find(segment => segment.id === segmentId || segment.productionClipProjection?.targetId === group.id);
         // A newly minted target needs its actual row and Shot track immediately.
         // Pending Prompt authoring must only defer prose, never ownership or timing.
-        if (existing?.productionClipProjection?.targetId && forceBoundaryTargets?.has(group.id)
-            && existing.productionClipProjection.targetId !== group.id && data.director) {
+        const structural = structure?.targets.has(group.id);
+        const formalTiming = structural && data.director ? sourceClipTiming(data.director.source, group) : undefined;
+        if (existing?.productionClipProjection?.targetId && data.director && (
+            structural && !matchesSourceClipTiming(existing, formalTiming)
+            || forceBoundaryTargets?.has(group.id) && existing.productionClipProjection.targetId !== group.id
+        )) {
             if (hasActiveH3SegmentTask(existing)) throw new Error("Clip 正在执行任务，请在任务结束后调整边界");
             const catalog = Array.isArray(project.referenceCatalog) ? project.referenceCatalog : [];
             const track = formalStoryboardTrack(data, group, existing, catalog);
@@ -1832,8 +2103,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             const derived = deriveSegmentReferenceBindings(source, data.director, group.id, group.shotIds,
                 Array.isArray(source.shots) ? source.shots : []).bindings.filter(binding => binding.storageKey);
             const bindings = mergeAutoReferenceBindings(track.referenceBindings ?? existing.referenceBindings, derived);
-            const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && forceBoundaryTargets.has(item.id)).map(item => item.segmentId));
-            retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id)));
+            const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && (forceBoundaryTargets?.has(item.id) || structure?.targets.has(item.id))).map(item => item.segmentId));
+            retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id) || isStructuralOrphan(item)),
+                data.settings.storyboardImageMode === "skip");
             const boundary = data.director.boundaries.find(item => item.from === group.id);
             const patch: Record<string, any> = {
                 tailFrameContinuation: boundary?.tailFrame === true,
@@ -1851,9 +2123,10 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             const hashes = { ...object(projection.fieldHashes) };
             for (const key of CLIP_PROJECTION_FIELDS) if (Object.hasOwn(patch, key)) hashes[key] = clipFieldHash(patch[key]);
             patch.productionClipProjection = {
-                targetId: group.id, sourceHash: data.director.sourceHash, fieldHashes: hashes,
+                targetId: group.id, lookBaselines: segmentLookBaselines(data.director.source, group.shotIds), sourceHash: data.director.sourceHash, fieldHashes: hashes,
                 ...(projection.styleTemplateDeclared ? { styleTemplateDeclared: true } : {}),
             };
+            Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
             patch.productionClipProjection.inputHash = clipInputHash({ ...existing, ...patch });
             // An old take remains available in version history, never as the new
             // cut's selected output or a source for downstream tail frames.
@@ -1868,19 +2141,25 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             patch.status = "idle";
             operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch,
                 patchDelete: ["resultStorageKey", "result", "tailFrameAnchor", "runtimeTaskId", "taskId", "parentTaskId", "generationLogId",
-                    "archivedResultOrigin", "progress", "errorDetails", "cacheFingerprint", "firstPassReady"] });
+                    "archivedResultOrigin", "progress", "errorDetails", "cacheFingerprint", "runtimeRunId",
+                    "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint"] });
             if (existing.resultStorageKey && existing.resultStorageKey === nodeMetadata.storageKey) {
                 operations.push({ type: "update_node", id: nodeId, metadata: {}, metadataDelete: ["storageKey", "content"] });
             }
+            rebuiltTargetByRow.set(existing, group.id);
             const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
             retained.add(String(existing.id));
             retainedProjectedSegments.set(nodeId, retained);
             continue;
         }
         const pendingCompilation = pendingCompilationTargets?.has(group.id) === true;
-        const projected: ReturnType<typeof productionClipProjection> = pendingCompilation
+        const structuralScaffold = !existing && structural === true;
+        // A pending prompt must not hide the structural reference projection.
+        // New rows have no executable text to overwrite.
+
+        const projected: ReturnType<typeof productionClipProjection> = pendingCompilation && !structuralScaffold
             ? { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] } }
-            : productionClipProjection(project, data, group, segmentId, existing, overwriteCompiledPromptTargets?.has(group.id) === true, defaults, maxAudiosResolver, episodeChapters);
+            : productionClipProjection(project, data, group, segmentId, existing, overwriteCompiledPromptTargets?.has(group.id) === true, defaults, maxAudiosResolver, episodeChapters, structuralScaffold);
         if (existing && forceBoundaryTargets?.has(group.id)) {
             const boundary = data.director?.boundaries.find(item => item.from === group.id);
             const boundaryPatch = {
@@ -1897,6 +2176,11 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             }
         }
         if (!pendingCompilation) referenceSync.push(projected.result);
+        if (projected.compiledPrompt) {
+            // Record the final projected text (Picture tags may have been remapped),
+            // not just the existence of a ready artifact or a pre-existing prompt.
+            compiledPrompts.set(group.id, projected.compiledPrompt);
+        }
         const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
         if (existing) retained.add(String(existing.id));
         retainedProjectedSegments.set(nodeId, retained);
@@ -1934,7 +2218,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             if (!member || !unit) continue;
             const sceneId = unit.sceneId || layoutSceneForClip(data, group);
             const scene = sceneId && data.director ? productionSceneEntries(data.director.source).find(item => item.id === sceneId) : undefined;
-            const metadata = { ...createH3NodeMetadata(defaults, { segments: [segment] }), ...(sceneId ? { productionSceneId: sceneId, productionOwnerKind: layout.owner.kind, productionOwnerId: layout.owner.id } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size };
+            const metadata = { ...createH3NodeMetadata(defaults, { segments: [segment] }), productionOwnerKind: layout.owner.kind, productionOwnerId: layout.owner.id, ...(sceneId ? { productionSceneId: sceneId } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size };
             const operation = { type: "add_node", id: nodeId, nodeType: member.nodeType, title: `${scene?.title || sceneId || "场次"} · H3`, position: member.position, width: member.size.width, height: member.size.height, metadata } as Extract<CanvasOperation, { type: "add_node" }>;
             pendingNodes.set(nodeId, operation);
             operations.push(operation);
@@ -1967,11 +2251,13 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
     for (const node of nodes) {
         const nodeId = String(node.id || "");
         const metadata = object(node.metadata);
-        if (!nodeId || pendingNodes.has(nodeId) || metadata.productionOwnerId !== layout.owner.id) continue;
+        if (!nodeId || pendingNodes.has(nodeId) || metadata.productionArchiveLabel
+            || metadata.productionOwnerId !== layout.owner.id || metadata.productionOwnerKind !== layout.owner.kind) continue;
         // A scoped projection never reconciles nodes outside its targets. Sweeping
         // them here would leave their intact Clips with an empty retain set and
         // delete them as orphans on an unrelated Shot edit.
-        if (touchedNodeIds && !touchedNodeIds.has(nodeId)) continue;
+        if (touchedNodeIds && !touchedNodeIds.has(nodeId)
+            && !(Array.isArray(metadata.segments) && metadata.segments.some(isStructuralOrphan))) continue;
         managedNodeIds.add(nodeId);
     }
     for (const nodeId of managedNodeIds) {
@@ -1983,6 +2269,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         for (const segment of segments) {
             const projection = object(segment.productionClipProjection);
             if (!Object.keys(projection).length || retained.has(String(segment.id || ""))) continue;
+            const structuralOrphan = isStructuralOrphan(segment);
+            if (structure && onlyTargets && !structuralOrphan) continue;
+            if (structuralOrphan && hasActiveH3SegmentTask(segment)) throw new Error("旧 Clip 正在执行任务，请在任务结束后重组");
             const manuallyChanged = hasManualProjectionEdits(segment);
             const supersededByCurrentProduction = String(segment.sourceShotId || object(projection.nextValues).sourceShotId || "")
                 .split("~").some(shotId => currentProductionShotIds.has(shotId));
@@ -1993,6 +2282,25 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             // remain as a duplicate active Clip after the new rows are applied.
             // Rows without a current replacement, plus active tasks, stay put.
             if (manuallyChanged && !supersededByCurrentProduction || hasActiveH3SegmentTask(segment)) continue;
+            if (structuralOrphan && (segment.result || segment.resultStorageKey || segment.results?.length)) {
+                const metadata = object(node.metadata);
+                const archiveKey = stableId("retired-clip", layout.owner.id, nodeId, String(segment.id));
+                let id = archiveKey;
+                for (let version = 2; nodes.some(item => item.id === id); version++) id = `${archiveKey}-${version}`;
+                const width = Number(node.width || 1960), height = Number(node.height || 1080);
+                const position = productionNodePosition([...nodes, ...archivePositions], {
+                    x: Number(object(node.position).x || 0), y: Number(object(node.position).y || 0) + height + 96,
+                }, width, height);
+                archivePositions.push({ position, width, height });
+                operations.push({ type: "add_node", id, nodeType: String(node.type),
+                    title: `${String(segment.title || node.title || "Clip")} · 原视频归档`, position, width, height,
+                    metadata: { ...createH3NodeMetadata(defaults), segments: [segment],
+                        productionOwnerId: layout.owner.id, productionOwnerKind: layout.owner.kind,
+                        productionArchiveLabel: REGROUPED_CLIP_ARCHIVE_LABEL },
+                });
+                if (segment.resultStorageKey && segment.resultStorageKey === metadata.storageKey)
+                    operations.push({ type: "update_node", id: nodeId, metadata: {}, metadataDelete: ["storageKey", "content"] });
+            }
             operations.push({ type: "delete_h3_segment", nodeId, segmentId: String(segment.id || "") });
         }
     }
@@ -2025,5 +2333,5 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
     }
     // Self-heal ownership drift first: an adopted node must be bound by its owner tag
     // on the next read, so projection stops depending on the carrier fallback alone.
-    return { operations: [...claim.ownershipOperations, ...operations], referenceSync };
+    return { operations: [...claim.ownershipOperations, ...operations], referenceSync, compiledPrompts };
 }

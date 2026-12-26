@@ -130,7 +130,7 @@
     {
       "id": 22,
       "prompt": "这 18 段都改完了，帮我编译并落地到画布，别让我一个个点。",
-      "expected_output": "用 production_compile({apply:true}) 一次走到落地：编译成功由 Backend 作业自动应用，只沿原 operationId 轮询 applyStatus；pending 继续等、applied 即落地、failed 读 application 诊断。不要拿 preparedId 去多次调用 apply，也不要在 404 时换 operationId 重发（同 ID 重发才幂等）。落地后核对 segment.productionClipProjection.promptHash 与产物 sha256。",
+      "expected_output": "读取受影响 Clip 的当前源稿与参考，通过 production_edit 中的 set_director_clip_prompt 批量保存完整提示词，按回执核对 H3 正文与参考；保存不自动生成视频。",
       "files": []
     },
     {

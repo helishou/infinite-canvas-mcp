@@ -33,12 +33,20 @@ export function applyRuntimeSkillOverlay(directory) {
     text = `${text.slice(0, start)}### 长内容交付方式\n\n新建一次长内容生产运行时，首次响应发送以下长内容交付方式选择题，不开始正文生产：${text.slice(questionStart + question.length, footerStart)}${text.slice(executionStart)}`;
     text = text.replace('后续所有输出严禁重复携带上述开场横幅与末尾免责声明。', '');
   }
-  const heading = fragment.split('\n', 1)[0];
-  if (text.includes(heading)) {
-    // Preserve a project-authored Canvas kickoff that has diverged from the
-    // template; this function only inserts the section when it is absent.
-    return;
-  }
+  // Upstream snapshots may already contain Canvas-specific instructions,
+  // including obsolete compile/translation gates. Replace those sections
+  // instead of treating a matching kickoff title as proof of compatibility.
+  const canvasHeadings = new Set([
+    ...fragment.split('\n').filter(line => line.startsWith('### ')),
+    '### Infinite Canvas 集成：Subject Prompt Assembly 与编译',
+    '### Infinite Canvas 集成：新制作台的编辑与直写提示词（默认路径）',
+    '### Infinite Canvas 集成：生成前编译门禁（只读、幂等）',
+  ]);
+  let skipping = false;
+  text = text.split('\n').filter(line => {
+    if (/^#{1,3} /.test(line)) skipping = canvasHeadings.has(line.trim());
+    return !skipping;
+  }).join('\n');
   const marker = '你是总导演及生产合同的唯一写入者。';
   if (text.split(marker).length !== 2) throw new Error('Acheng director entry changed; cannot place the Canvas kickoff overlay');
   const start = text.indexOf(marker);
@@ -46,7 +54,17 @@ export function applyRuntimeSkillOverlay(directory) {
   const end = paragraphEnd >= 0 ? paragraphEnd : text.indexOf('\n', start);
   if (end < 0) throw new Error('Acheng director entry has no paragraph boundary for the Canvas kickoff overlay');
   text = `${text.slice(0, end)}\n\n${fragment}${text.slice(end)}`;
+  text = text
+    .replace('Infinite Canvas 新制作台的编译与英文翻译由 Backend 承接，Agent 不重复手工编译或翻译；生成前先按“生成前编译门禁”核对就绪，未就绪不得提交生成', '此命令只用于离线交付；Infinite Canvas 新版制作台按上方正式操作直写 H3 提示词')
+    .replace('不是新制作台的编译路径。制作台上的正式制作不要把 `production.json` 交给 `compile_h3.py` 再手工 apply：结构化编辑由 `production_edit` 登记刷新，Backend 在当前激活运行包内完成编译、应用与翻译。', '不参与新版制作台的编辑、提示词写入或生成。');
   fs.writeFileSync(entry, text.replaceAll('\n', newline), 'utf8');
+  const visibilityAudit = path.join(directory, 'references', '120-precompile-shot-visibility-audit.md');
+  if (fs.existsSync(visibilityAudit)) {
+    const audit = fs.readFileSync(visibilityAudit, 'utf8');
+    const updated = audit.replace(/^本复核在本次范围的[^\r\n]*production_compile[^\r\n]*/m,
+      '本复核在本次范围的镜头画面、表演与动作设计和连续性确定后执行。新版制作台只复核新增或受影响的 Shot；保存后通过正式制作工具直写 H3 Clip 正文并回读，按就绪状态推进生成。独立文件交付仍按本包的离线流程执行。既有内容未改动时复用已有复核证据。');
+    if (updated !== audit) fs.writeFileSync(visibilityAudit, updated, 'utf8');
+  }
 }
 export function inventory(root, directory = root) {
   return Object.fromEntries(fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {

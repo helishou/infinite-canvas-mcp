@@ -353,11 +353,12 @@ def validate_subject_prompt_v2(source, stage="edit", validation_scope=None):
 
 
 def validate(source, stage="edit"):
-    from audit_storyboard_quality import substantive
     validation_scope = source.get("_canvas_source_validation_scope") if isinstance(source, dict) and isinstance(source.get("_canvas_source_validation_scope"), dict) else None
     selected_shot_ids = set(map(str, validation_scope.get("shotIds", []))) if validation_scope else set()
     if isinstance(source, dict) and source.get("prompt_assembly", {}).get("version") == 2:
         return validate_subject_prompt_v2(source, stage, validation_scope)
+    # Only legacy validation requires the optional creative/compile package.
+    from audit_storyboard_quality import substantive
     issues = []
     def issue(path, message, target=None, missing=False):
         issues.append({"code": "SOURCE_INCOMPLETE" if missing else "INVALID_SOURCE", "path": "director.source." + path, "message": message, "severity": "warning" if missing and stage == "edit" else "error", **({"targetId": target} if target else {})})

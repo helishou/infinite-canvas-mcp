@@ -3,8 +3,7 @@ import fs from "node:fs";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { productionCanvasContext } from "./production-canvas.js";
-import { reconcileSharedAssetConsumers } from "../canvas/drama-asset-library.js";
-import { normalizeAssetName } from "@basketikun/canvas-agent/drama/asset-extract";
+import { resolveExactSharedIdentity, identityAt, isSharedKind, registerSharedIdentity } from "./shared-identity.js";
 
 export type ApprovedSharedAsset = { id: string; dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string; sourceVersion: number;
     storageKey: string; sha256: string; evidence: string; reviewStatus: "unreviewed" | "approved"; snapshot: Record<string, any>; createdAt: string };
@@ -24,11 +23,33 @@ export function sharedAssetHistory(db: BackendDatabase, dramaId: string) {
 
 /** 单个资产的版本历史（只读真值，按 asset_id 过滤，供设定详情版本记录展示）。 */
 export function sharedAssetVersionsForAsset(db: BackendDatabase, dramaId: string, assetId: string) {
+    // Historical rows may carry the director asset ID, distinct from the library's ID.
+    // Relate them by an exact verified address on read, retaining the original version evidence.
+    const project=db.db.prepare("SELECT shared_asset_canvas_id AS id FROM drama_projects WHERE folder_id=?").get(dramaId);
+    const kind=db.getAssetRecord(assetId)?.kind;
+    if (!project?.id) return [];
+    const kinds=isSharedKind(String(kind||""))?[String(kind) as "character"|"scene"|"prop"]:["character","scene","prop"] as const;
+    const resolved=kinds.map(k=>resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:String(project.id)},kind:k,dramaId,assetId}))
+        .filter(r=>r.status==="resolved");
+    if (resolved.length===1) {
+        const c=resolved[0].canonical;
+        return (db.db.prepare(`SELECT * FROM drama_asset_versions WHERE drama_id=? AND
+            (asset_id=? OR (source_project_id=? AND source_node_id=?)) ORDER BY rowid DESC`)
+            .all(dramaId,assetId,c.sourceProjectId,c.sourceNodeId) as Record<string,any>[]).map(fromRow);
+    }
     return (db.db.prepare("SELECT * FROM drama_asset_versions WHERE drama_id=? AND asset_id=? ORDER BY rowid DESC").all(dramaId, assetId) as Record<string, any>[]).map(fromRow);
 }
 
 /** Register a usable media version; review evidence is optional historical metadata. */
 export function registerSharedAssetVersion(db: BackendDatabase, projectId: string, version: number, assetId: string, director: DirectorProduction) {
+    const outer=db.db.isTransaction;
+    db.db.exec(outer?"SAVEPOINT shared_media_registration":"BEGIN IMMEDIATE");
+    try {
+        registerMediaInTransaction(db,projectId,version,assetId,director);
+        db.db.exec(outer?"RELEASE shared_media_registration":"COMMIT");
+    } catch(error) {db.db.exec(outer?"ROLLBACK TO shared_media_registration; RELEASE shared_media_registration":"ROLLBACK"); throw error;}
+}
+function registerMediaInTransaction(db:BackendDatabase,projectId:string,version:number,assetId:string,director:DirectorProduction) {
     const drama = db.db.prepare("SELECT folder_id FROM drama_projects WHERE shared_asset_canvas_id=?").get(projectId) as { folder_id: string } | undefined;
     const asset = director.assets[assetId];
     const reviewed = asset?.status === "approved" && Boolean(asset.evidence?.trim());
@@ -54,8 +75,15 @@ export function registerSharedAssetVersion(db: BackendDatabase, projectId: strin
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, drama.folder_id, assetId, projectId, asset.nodeId, version, asset.storageKey, asset.sha256, JSON.stringify(snapshot), reviewed ? asset.evidence || "" : "", now);
     // The reviewed node already is the canonical shared instance. This caller owns the
     // production transaction; bind the directory directly, without creating a second node.
-    const existingLibrary = db.listSharedAssetRecordsForProject(projectId).find(item => (item.metadata.sharedAssetSource as { sourceNodeId: string }).sourceNodeId === asset.nodeId);
-    const libraryId = existingLibrary?.id || `shared-${stable(drama.folder_id, assetId)}`;
+    const here = db.listSharedAssetRecordsForProject(projectId).filter(item => (item.metadata.sharedAssetSource as { sourceNodeId: string }).sourceNodeId === asset.nodeId);
+    const identity = identityAt(db,projectId,asset.nodeId);
+    const preferred = here.find(a=>a.id===node.metadata?.sharedLibraryAssetId);
+    if ((identity && identity.state!=="active") || (!identity && here.length>1 && !preferred)) throw new Error("共享素材版本没有唯一权威来源；未登记");
+    const existingLibrary = identity ? here.find(a=>a.id===identity.canonical_asset_id) : preferred || here[0];
+    const libraryId = identity?.canonical_asset_id || existingLibrary?.id || `shared-${stable(drama.folder_id, assetId)}`;
+    const formalPlan=(Array.isArray(director.source.asset_plan)?director.source.asset_plan:[] as any[]).find((p:any)=>String(p.id||p.asset_id)===assetId) as any;
+    const sourceKind=isSharedKind(node.type)?node.type:(node.type==="config" && node.metadata?.productionAssetId===assetId ? String(formalPlan?.kind||"") : "");
+    if(isSharedKind(sourceKind)) registerSharedIdentity(db,sourceKind,{dramaId:drama.folder_id,assetId:libraryId,sourceProjectId:projectId,sourceNodeId:asset.nodeId},"verified-media-version");
     db.upsertAssetRecord({ id: libraryId, kind: roleNode ? node.type : "image", title: String(snapshot.title), coverUrl: "", tags: existingLibrary?.tags || ["shared"],
         folderId: existingLibrary?.folderId || null, dramaId: drama.folder_id, source: existingLibrary?.source || "production-shared", note: existingLibrary?.note || null,
         data: {},
@@ -93,12 +121,6 @@ export type SharedIdentityResolution = { productionAssetId: string; canonicalNam
 export type SharedIdentitySource = { dramaId?: string; assetId?: string; sourceProjectId?: string; sourceNodeId?: string };
 export type SharedIdentityResolver = (kind: "character" | "scene" | "prop", name: string, aliases: string[], source?: SharedIdentitySource) => SharedIdentityResolution | undefined;
 
-const identityName = (value: string) => normalizeAssetName(value).replace(/[（(].*$/, "");
-const identityKeysOf = (value: string): string[] => {
-    const normalized = identityName(value);
-    const deFormed = normalized.replace(/(?:蟒身|蛇身)$/, "");
-    return Array.from(new Set([normalized, deFormed].filter(Boolean)));
-};
 const sharedPaid = (metadata: Record<string, any>, kind: "character" | "scene" | "prop") => String(
     metadata.productionAssetId
     || (kind === "character" ? metadata.characterAssetId : kind === "scene" ? (metadata.sceneAssetId || metadata.assetId) : metadata.assetId)
@@ -106,78 +128,17 @@ const sharedPaid = (metadata: Record<string, any>, kind: "character" | "scene" |
 const sharedAliases = (metadata: Record<string, any>, kind: "character" | "scene" | "prop") =>
     Array.isArray(metadata[`${kind}Aliases`]) ? metadata[`${kind}Aliases`].map(String).filter(Boolean) : [];
 
-/**
- * 写时回填的共享身份真值。只读同剧目共享画布上已有的节点：
- * 1) source 指向明确的共享节点时，按该节点 metadata.productionAssetId 取（形态卡按 lookOf/别名指回主卡）；
- * 2) 兜底用 normalizeAssetName 对 [name, canonicalName, ...aliases] 建 identityKeys 匹配共享主卡。
- * 匹配不到返回 undefined，绝不编造身份，也不触碰 storageKey / 引用绑定 / 成片绑定。
- */
-export function resolveSharedIdentity(db: BackendDatabase, dramaId: string, kind: "character" | "scene" | "prop",
-    name: string, aliases: string[] = [], source?: SharedIdentitySource): SharedIdentityResolution | undefined {
-    const effectiveDramaId = String(source?.dramaId || dramaId || "");
-    if (!effectiveDramaId || !["character", "scene", "prop"].includes(kind)) return undefined;
-    const projectIds = new Set<string>();
-    if (source?.sourceProjectId) projectIds.add(source.sourceProjectId);
-    for (const asset of listApprovedSharedAssets(db, effectiveDramaId)) if (asset.sourceProjectId) projectIds.add(asset.sourceProjectId);
-    if (!projectIds.size) return undefined;
-    const sharedNodes: Array<{ projectId: string; node: Record<string, any> }> = [];
-    for (const projectId of projectIds) {
-        const trustedSource = Boolean(source?.sourceProjectId === projectId && source?.dramaId === effectiveDramaId);
-        const context = productionCanvasContext(db, projectId);
-        if (!trustedSource && !(context.role === "shared-assets" && context.dramaId === effectiveDramaId)) continue;
-        for (const node of (db.getCanvasProject(projectId)?.nodes as Record<string, any>[] || [])) {
-            if (["character", "scene", "prop"].includes(String(node.type))) sharedNodes.push({ projectId, node });
-        }
-    }
-    const candidates = sharedNodes.map(({ node }) => {
-        const metadata = record(node.metadata);
-        return { metadata, paid: sharedPaid(metadata, kind), lookOf: String(metadata.characterLookOf || metadata.lookOf || ""),
-            names: [String(metadata[`${kind}Name`] || node.title || ""), String(metadata[`${kind}CanonicalName`] || ""), ...sharedAliases(metadata, kind)] };
-    }).filter(item => Boolean(item.paid));
-    if (!candidates.length) return undefined;
-    const byId = new Map(candidates.map(item => [item.paid, item]));
-    const keys = new Map<string, { paid: string; priority: number }>();
-    const register = (item: typeof candidates[number], paid: string, priority: number) => {
-        for (const value of item.names) for (const key of identityKeysOf(value)) {
-            const current = keys.get(key);
-            if (!current || priority > current.priority) keys.set(key, { paid, priority });
-        }
-    };
-    // 主卡先登记（priority=1），形态卡后登记（priority=0），保证别名始终指回主卡。
-    // 主卡之间按「有 canonicalName」优先，避免只有别名的形态卡抢注主卡名。
-    const mains = candidates.filter(item => !item.lookOf).sort((a, b) =>
-        Number(Boolean(String(b.metadata[`${kind}CanonicalName`] || ""))) - Number(Boolean(String(a.metadata[`${kind}CanonicalName`] || ""))));
-    for (const item of mains) register(item, item.paid, 1);
-    for (const item of candidates.filter(item => item.lookOf)) {
-        const looked = byId.get(item.lookOf)
-            || (() => {
-                const resolved = identityKeysOf(item.lookOf).flatMap(key => [keys.get(key)?.paid]).find(Boolean);
-                return resolved ? byId.get(resolved) : undefined;
-            })();
-        if (looked) register(item, looked.paid, 0);
-    }
-    const resolutionOf = (item: typeof candidates[number]): SharedIdentityResolution => ({
-        productionAssetId: item.paid,
-        canonicalName: String(item.metadata[`${kind}CanonicalName`] || ""),
-        aliases: sharedAliases(item.metadata, kind),
-    });
-    // 优先：显式来源节点的 ID 权威。
-    if (source?.sourceProjectId && source.sourceNodeId) {
-        const hit = sharedNodes.find(item => item.projectId === source.sourceProjectId && String(item.node.id) === source.sourceNodeId);
-        if (hit) {
-            const metadata = record(hit.node.metadata);
-            const lookOf = String(metadata.characterLookOf || metadata.lookOf || "");
-            const main = lookOf ? (byId.get(lookOf) || (() => {
-                const resolved = identityKeysOf(lookOf).flatMap(key => [keys.get(key)?.paid]).find(Boolean);
-                return resolved ? byId.get(resolved) : undefined;
-            })()) : byId.get(sharedPaid(metadata, kind));
-            if (main) return resolutionOf(main);
-        }
-    }
-    // 兜底：identityKeys 命中共享身份。
-    const hitPaid = [name, ...aliases].flatMap(identityKeysOf).flatMap(key => [keys.get(key)?.paid]).find(Boolean);
-    const main = hitPaid ? byId.get(hitPaid) : undefined;
-    return main ? resolutionOf(main) : undefined;
+/** Presentation fields are copied only from an exact, verified source. No name-based writes. */
+export function resolveSharedIdentity(db:BackendDatabase,dramaId:string,kind:"character"|"scene"|"prop",
+    _name:string,_aliases:string[]=[],source?:SharedIdentitySource):SharedIdentityResolution|undefined {
+    if (!dramaId || !source?.sourceProjectId || !source.sourceNodeId || source.dramaId && dramaId!==source.dramaId) return;
+    const r=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:source.sourceProjectId},kind,...source,dramaId});
+    if(r.status!=="resolved")return;
+    const n=(db.getCanvasProject(r.canonical.sourceProjectId)?.nodes as Record<string,any>[]||[]).find(n=>n.id===r.canonical.sourceNodeId);
+    if(!n)return;
+    const m=record(n.metadata),productionAssetId=sharedPaid(m,kind);
+    if(!productionAssetId)return;
+    return {productionAssetId,canonicalName:String(m[kind+"CanonicalName"]||""),aliases:sharedAliases(m,kind)};
 }
 
 /** Validate a particular node's identity without requiring its ID to equal another projection's ID. */
@@ -189,6 +150,14 @@ export function validateSharedAssetNodeSource(db: BackendDatabase, projectId: st
     return { sourceNode, node };
 }
 
+/** A changed or newly attached identity needs corroboration for all four fields. Historical
+ * unchanged identities keep their original read/restore contract; no read rewrites a snapshot. */
+export function requireNewSharedAssetSource(db:BackendDatabase,projectId:string,source:SharedAssetIdentity,kind:string) {
+    if(!isSharedKind(kind)) throw new Error("共享来源必须声明角色、场景或道具类型");
+    const r=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:projectId},kind,...source});
+    if(r.status!=="resolved")throw Object.assign(new Error("无法验证共享资产 ID、来源节点和剧目是否指向同一对象"),{code:r.code,status:409});
+    return r.canonical;
+}
 /** Check the one authoritative source pointer without requiring a copied or adopted media node. */
 export function validateSharedAssetSourceIdentity(db: BackendDatabase, projectId: string, source: SharedAssetIdentity) {
     const episode = db.getDramaEpisodeByCanvasId(projectId);
@@ -210,54 +179,8 @@ export function validateSharedAssetSourceIdentity(db: BackendDatabase, projectId
     return sourceNode;
 }
 
+/** Startup is read-only for historical sources. The projection worker handles only recorded changes. */
 export class SharedAssetCoordinator {
-    constructor(private db: BackendDatabase) {}
-    start() {
-        this.reconcileExistingSharedConsumers();
-        return () => {};
-    }
-    private reconcileExistingSharedConsumers() {
-        const forceMarker = "maintenance.shared-asset-consumers.v1";
-        const repairMarker = "maintenance.shared-asset-consumers.v2";
-        const h3OutfitRepairMarker = "maintenance.shared-asset-consumers.v3";
-        const h3SiblingOutfitRepairMarker = "maintenance.shared-asset-consumers.v4";
-        if (this.db.getSetting(forceMarker) && this.db.getSetting(repairMarker) && this.db.getSetting(h3OutfitRepairMarker)
-            && this.db.getSetting(h3SiblingOutfitRepairMarker)) return;
-        try {
-            const projectIds = (this.db.db.prepare(`SELECT DISTINCT json_extract(metadata_json, '$.sharedAssetSource.sourceProjectId') AS projectId
-                FROM assets WHERE json_extract(metadata_json, '$.sharedAssetSource.sourceProjectId') IS NOT NULL`).all() as Array<{ projectId: string | null }>)
-                .map(row => String(row.projectId || "")).filter(Boolean);
-            if (!this.db.getSetting(forceMarker)) {
-                const backup = projectIds.length ? this.db.snapshotForMaintenance("pre-shared-asset-rebind") : undefined;
-                const results = projectIds.map(projectId => reconcileSharedAssetConsumers(this.db, projectId, true));
-                this.db.setSetting(forceMarker, { completedAt: new Date().toISOString(), sharedProjects: projectIds.length,
-                    updatedEpisodes: results.reduce((count, result) => count + result.productionUpdates.length, 0), ...(backup ? { backup } : {}) });
-            }
-            if (!this.db.getSetting(repairMarker)) {
-                // Repair blank legacy H3 media slots after the forced identity rebind.
-                // This pass preserves current picture selections while mapping by exact source node.
-                const backup = projectIds.length ? this.db.snapshotForMaintenance("pre-shared-asset-rebind-v2") : undefined;
-                const results = projectIds.map(projectId => reconcileSharedAssetConsumers(this.db, projectId, false));
-                this.db.setSetting(repairMarker, { completedAt: new Date().toISOString(), sharedProjects: projectIds.length,
-                    updatedEpisodes: results.reduce((count, result) => count + result.productionUpdates.length, 0), ...(backup ? { backup } : {}) });
-            }
-            if (!this.db.getSetting(h3OutfitRepairMarker)) {
-                // Correct character outfits by their exact shared source node and persisted H3 labels.
-                const backup = projectIds.length ? this.db.snapshotForMaintenance("pre-shared-asset-h3-outfit-rebind") : undefined;
-                const results = projectIds.map(projectId => reconcileSharedAssetConsumers(this.db, projectId, false));
-                this.db.setSetting(h3OutfitRepairMarker, { completedAt: new Date().toISOString(), sharedProjects: projectIds.length,
-                    updatedEpisodes: results.reduce((count, result) => count + result.productionUpdates.length, 0), ...(backup ? { backup } : {}) });
-            }
-            if (!this.db.getSetting(h3SiblingOutfitRepairMarker)) {
-                // Repair Clips whose role group lacks local reference rows by borrowing only
-                // exact sibling slots backed by the same shared source node and outfit ID.
-                const backup = projectIds.length ? this.db.snapshotForMaintenance("pre-shared-asset-h3-sibling-outfit-rebind") : undefined;
-                const results = projectIds.map(projectId => reconcileSharedAssetConsumers(this.db, projectId, false));
-                this.db.setSetting(h3SiblingOutfitRepairMarker, { completedAt: new Date().toISOString(), sharedProjects: projectIds.length,
-                    updatedEpisodes: results.reduce((count, result) => count + result.productionUpdates.length, 0), ...(backup ? { backup } : {}) });
-            }
-        } catch (error) {
-            console.error("[shared-assets] initial consumer reconciliation failed; it will retry on the next Backend start", error);
-        }
-    }
+    constructor(_db:BackendDatabase) {}
+    start() { return () => {}; }
 }

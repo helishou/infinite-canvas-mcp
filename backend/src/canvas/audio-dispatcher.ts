@@ -85,21 +85,22 @@ export class CanvasAudioDispatcher {
     }
 
     resume(task: RuntimeTask) {
-        if (task.kind !== "canvas-audio" || !["queued", "running"].includes(task.status)) return;
+        if (this.children.has(task.id) || task.kind !== "canvas-audio" || !["queued", "running"].includes(task.status)) return;
         const input = task.input as CanvasAudioGenerationInput;
         try {
             const project = this.target(input);
             const node = project && (project.nodes as Array<Record<string, any>>).find((item) => item.id === input.nodeId);
             if (project && node?.metadata?.runtimeTaskId !== task.id) throw new Error("音频任务已失去节点绑定，不恢复旧任务");
             const logId = this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0]?.id || null;
-            void withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
+            return withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
         } catch (error) { this.fail(task, input, error); }
     }
 
     cancel(id: string) {
         const task = this.stores.tasks.get(id);
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
-        const child = this.children.get(id);
+        const storedChild = this.stores.tasks.get(`audio-child-${id}`);
+        const child = this.children.get(id) || (storedChild?.kind === "direct-audio" && storedChild.parentTaskId === id ? storedChild.id : undefined);
         if (child) try { if (task.executor !== "comfyui") this.directAudio?.cancel(child); } catch {}
         const cancelled = this.stores.tasks.cancel(id);
         const input = task.input as CanvasAudioGenerationInput;
@@ -115,8 +116,14 @@ export class CanvasAudioDispatcher {
         this.children.set(task.id, childId);
         try {
             if (input.executor === "comfyui") throw new Error("本地 ComfyUI 音频执行已下线：请改用执行引擎的音频模型");
+            const existing = this.stores.tasks.get(childId);
+            if (!existing && this.stores.tasks.getTombstone?.(childId))
+                throw new Error("原音频子任务已归档；未自动重跑");
+            if (existing && (existing.kind !== "direct-audio" || existing.parentTaskId !== task.id))
+                throw new Error("音频子任务归属不符；已保留原记录，未接管或重跑");
             const child = this.directAudio!.run(input, childId, { parentTaskId: task.id, channelId: input.channelId });
             for (;;) {
+                if (this.stores.tasks.get(task.id)?.status !== "running") return;
                 const current = this.stores.tasks.get(child.id);
                 if (!current) throw new Error("音频子任务不存在");
                 if (current.status === "succeeded") {

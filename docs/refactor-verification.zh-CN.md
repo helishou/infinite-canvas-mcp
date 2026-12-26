@@ -35,7 +35,7 @@
 - 独立制作台让分镜、Clip、连续性、生成及交付的控制项适应小屏，工作区切换重置页面滚动；Clip 仍支持编辑、组合和拖动。
 - Studio 小屏资产页改用可点触的列表和全宽详情；返回列表保留未保存草稿。日夜主题与中英文均有自动化覆盖。
 - 24 集夹具，5 次制作台操作的 GET 从 240 降至 5；针对性 Chromium 仪表测试通过。数字只代表相同模拟数据下的请求链路。
-- 在 `web` 运行：`CHROMIUM_PATH=/path/to/chromium node tests/production-responsive.mjs`；`CHROMIUM_PATH=/path/to/chromium node tests/studio-refresh.mjs --layout`；后者加 `--dark` 复测夜间主题。服务端请求为夹具，未运行真实媒体生成。此轮 Chromium 触控模拟不能替代 Android 真机与系统返回键测试。
+- 在 `web` 运行：`CHROMIUM_PATH=/path/to/chromium node tests/studio-refresh.mjs --layout`，加 `--dark` 复测夜间主题。服务端请求为夹具，未运行真实媒体生成。旧制作台专用浏览器夹具（`production-responsive.mjs` 等）随旧工作台一并删除。此轮 Chromium 触控模拟不能替代 Android 真机与系统返回键测试。
 
 ## CI：区分提交内容与校验故障
 

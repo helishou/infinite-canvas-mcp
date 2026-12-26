@@ -56,7 +56,7 @@ export type AgentEventItem = {
     revisedPrompt?: unknown;
     toolCharacters?: { input?: number; output?: number };
 };
-export type AgentUserDetail = { kind: string; status: string; compilationStatus?: string; rows?: Array<{ label: string; value: string }>; output?: string; files?: Array<{ path: string; action?: string }>; tasks?: Array<{ step: string; status: string }>; explanation?: string };
+export type AgentUserDetail = { kind: string; status: string; toolName?: string; compilationStatus?: string; rows?: Array<{ label: string; value: string }>; output?: string; files?: Array<{ path: string; action?: string }>; tasks?: Array<{ step: string; status: string }>; explanation?: string };
 
 export type AgentLogContext = { endpoint: string; connected: boolean; enabled: boolean; activity: string; waiting: boolean; sending: boolean; messages: number; pendingTool?: string };
 
@@ -379,11 +379,20 @@ export function toolName(name: string) {
     return bare ? tr("toolNamed", { name: bare }) : tr("toolOperation");
 }
 
+// Older server history retains the fallback title but not the structured tool name.
+export function toolPresentation(title: string, detail?: unknown) {
+    const legacyName = /^(?:调用工具[：:]\s*|Call tool:\s*)([\w.-]+)$/i.exec(title)?.[1];
+    const raw = objectField(detail, "toolName");
+    const name = typeof raw === "string" && raw ? raw : legacyName;
+    // Preserve more specific receipt titles, e.g. compilation success vs preflight.
+    return { label: legacyName ? toolName(name || legacyName) : title, name };
+}
+
 const toolTranslationKeys: Record<string, string> = {
-    director_subagent: "subagentTasks",
+    drama_set_active_project: "setActiveDrama", director_subagent: "subagentTasks",
     production_preflight: "productionPreflight", production_get: "productionRead", production_get_source: "productionRead", production_get_version_source: "productionVersion", production_get_artifact_index: "productionRead", production_get_version_artifact_index: "productionVersion", production_get_artifact: "productionRead", production_get_version_artifact: "productionVersion", production_get_workbench: "productionRead", production_get_readiness: "productionReadiness", production_start_run: "productionStart", production_get_batch: "productionBatch", production_pause_run: "productionPause", production_resume_run: "productionResume", production_list_versions: "productionVersions", production_get_version: "productionVersion", production_preview_impact: "productionImpact", production_edit: "productionEdit", production_publish: "productionPublish", production_restore: "productionRestore", production_sync_clips: "productionSync", production_get_run: "productionRun", production_export_markdown: "productionExport",
     // 新版制作台（production_*）里其余常用工具：不映射就会退化成原始 snake_case 名字。
-    production_get_contract: "productionContract", production_get_continuity: "productionContinuity", production_check_continuity: "productionContinuity", production_compile: "productionCompile", production_get_compilation: "productionCompilation", production_apply_compilation: "productionApplyCompilation", production_diagnose_bindings: "productionDiagnose", production_diagnose_clips: "productionDiagnose", production_arrange_scene: "productionArrangeScene", production_hash_source: "productionHashSource", production_initialize_from_current_demand: "productionInitialize", production_get_scene_production: "productionScene", production_get_scene_version: "productionScene", production_operation_keys: "productionOperationKeys", production_list_legacy: "productionLegacy",
+    production_get_contract: "productionContract", production_get_continuity: "productionContinuity", production_check_continuity: "productionContinuity", production_diagnose_bindings: "productionDiagnose", production_arrange_scene: "productionArrangeScene", production_hash_source: "productionHashSource", production_initialize_from_current_demand: "productionInitialize", production_get_scene_production: "productionScene", production_get_scene_version: "productionScene", production_operation_keys: "productionOperationKeys", production_list_legacy: "productionLegacy",
     canvas_apply_ops: "canvasOps", canvas_get_state: "readCanvas", canvas_get_selection: "readSelection", canvas_export_snapshot: "exportSnapshot", canvas_create_node: "createSmartNode", canvas_create_config_node: "createSmartNode", canvas_create_image_prompt_flow: "createImageFlow", canvas_create_generation_flow: "createGenerationFlow", canvas_generate_text: "generateText", canvas_generate_image: "generateImage", canvas_generate_video: "generateVideo", canvas_generate_audio: "generateAudio", canvas_update_node: "updateNode", canvas_update_node_text: "updateText", canvas_move_nodes: "moveNodes", canvas_resize_node: "resizeNode", canvas_delete_nodes: "deleteNodes", canvas_connect_nodes: "connectNodes", canvas_set_generation_references: "setGenerationReferences", canvas_select_nodes: "selectNodes", canvas_run_generation: "runGeneration", mcp_get_command_receipt: "getCommandReceipt", site_navigate: "openPage",
 };
 
@@ -411,12 +420,12 @@ export function toolDetail(item: AgentEventItem | undefined, status: string): Ag
     const name = String(item?.tool || "");
     const failure = toolResultFailure(item);
     const compilation = compilationToolView(item);
-    if (compilation) return { kind: "tool", status, compilationStatus: compilation.status, rows: compilationDetailRows(compilation).map(row => ({ label: tr(row.key), value: row.value })), output: describeCompilation(compilation, tr) };
-    return { kind: "tool", status, rows: toolInputRows(name, item?.arguments), ...(failure.failed ? { output: toolFailureText(item) } : {}) };
+    if (compilation) return { kind: "tool", status, toolName: name, compilationStatus: compilation.status, rows: compilationDetailRows(compilation).map(row => ({ label: tr(row.key), value: row.value })), output: describeCompilation(compilation, tr) };
+    return { kind: "tool", status, toolName: name, rows: toolInputRows(name, item?.arguments), ...(failure.failed ? { output: toolFailureText(item) } : {}) };
 }
 
 export function toolCallDetail(name: string, input: unknown, status: string, error = ""): AgentUserDetail {
-    return { kind: "tool", status, rows: toolInputRows(name, input), ...(error ? { output: error } : {}) };
+    return { kind: "tool", status, toolName: name, rows: toolInputRows(name, input), ...(error ? { output: error } : {}) };
 }
 
 function toolInputRows(name: string, input: unknown) {

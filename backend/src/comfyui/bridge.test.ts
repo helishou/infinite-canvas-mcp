@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import path from "node:path";
 
 import { collectOutputMedia, ComfyUiBackend, attachH3ActualSubmission, buildNativeNanFengV15Workflow as buildH3Entry, exactHistoryEntry, h3WatchdogState, localComfyInputName, readComfyHistory, summarizeH3Workflow, type ComfyUiDeps } from "@basketikun/media-engine/comfyui/bridge";
-import { appendTailFramePrompt, routeTailFrameInput } from "../canvas/h3-runner.js";
+import { routeTailFrameInput } from "../canvas/h3-runner.js";
 import { estimateH3Dimensions } from "../canvas/h3-params.js";
 import { MEDIA_DIR } from "../config.js";
 
@@ -223,7 +223,7 @@ test("Ref2VA尾帧参考保留本段分镜图1和Shot1的构图指令", async t 
     const routed = routeTailFrameInput("ref2va", ["saved-board.png", "saved-next.png"], [
         { id: "board-1", role: "storyboard", type: "image" }, { id: "board-2", role: "storyboard", type: "image" },
     ], { resolved: "captured-tail.png" });
-    const prompt = appendTailFramePrompt("detailed_description:\n[Shot 1] Use the approved old board from <Picture 1> as the target composition reference for this shot. Move.\n[Shot 2] Continue with <Picture 2>.", "Clip 1", routed.tailImageOrdinal);
+    const prompt = "detailed_description:\n[Shot 1] Use the approved old board from <Picture 1> as the target composition reference for this shot. Move.\n[Shot 2] Continue with <Picture 2>.";
     const graph = await buildMergedNanFengV15Workflow(
         { prompt, references: routed.images }, { mode: routed.taskMode, taskMode: routed.taskMode, seed: 123 }, upload, "http://comfy.local", new AbortController().signal,
     );
@@ -231,7 +231,7 @@ test("Ref2VA尾帧参考保留本段分镜图1和Shot1的构图指令", async t 
     assert.equal(graph.nf_v15.inputs["图片2"], "uploaded-saved-next.png");
     assert.equal(graph.nf_v15.inputs["图片3"], "uploaded-captured-tail.png");
     assert.match(prompt, /\[Shot 1\] Use the approved old board from <Picture 1>/);
-    assert.match(prompt, /Start this segment from the physical state shown in <Picture 3> from Clip 1/);
+    assert.doesNotMatch(prompt, /Start this segment from the physical state shown in <Picture 3>/);
     assert.deepEqual(summarizeH3Workflow(graph, promptA).mediaInputs?.images, ["uploaded-saved-board.png", "uploaded-saved-next.png", "uploaded-captured-tail.png"]);
 });
 

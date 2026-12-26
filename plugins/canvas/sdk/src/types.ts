@@ -5,6 +5,7 @@
 //
 // 生成协议直接复用 canvas-agent 的跨进程契约，其余 UI 类型仍与宿主保持一致。
 
+import type { SegmentLookBaseline } from "@basketikun/canvas-agent/drama/production-contract";
 import type { ComponentType, ReactNode } from "react";
 import type { CanvasGenerationCommand, CanvasGenerationMode, CanvasGenerationTask } from "@basketikun/canvas-agent/generation-contract";
 
@@ -190,7 +191,7 @@ export type GenerateTextResult = {
 export type LocalH3ActualSubmission = { promptId: string; seed?: number; frames?: number; width?: number; height?: number; loras?: Array<{ name: string; strength: number }>; attention?: string; sigma?: string; mediaInputs?: { images: string[]; videos: string[]; audios: string[] } };
 export type LocalH3Result = { url: string; storageKey?: string; mimeType: string; taskId?: string; width?: number; height?: number; durationMs?: number; actualSubmission?: LocalH3ActualSubmission; segments?: Array<{ media?: Array<{ url: string; storageKey?: string; mimeType: string }> }> };
 export type LocalH3Options = { signal?: AbortSignal; onTaskId?: (taskId: string) => void };
-export type LocalH3Preview = { promptId: string; dataUrl: string; step?: number; total?: number; mime?: string };
+export type LocalH3Preview = { dataUrl: string; mime?: string; promptId?: string; step?: number; total?: number; sourceTaskId?: string; parentTaskId?: string; projectId?: string; canvasNodeId?: string; segmentId?: string };
 export type LocalH3Task = { id: string; status: "queued" | "running" | "awaiting_confirmation" | "succeeded" | "failed" | "cancelled"; progress: number; preview?: LocalH3Preview | null; result?: (LocalH3Result & { currentChildTaskId?: string; currentChildKind?: string; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string }> } }) | null; error?: string | null };
 export type LocalVideoConcatResult = { url: string; storageKey?: string; mimeType: string; taskId?: string };
 
@@ -216,7 +217,7 @@ export type CanvasPluginAi = {
     getLocalH3Task: (taskId: string) => Promise<LocalH3Task>;
     getCanvasH3TaskStatus: (taskId: string) => Promise<{ status: string }>;
     getCanvasH3Task: (taskId: string) => Promise<LocalH3Task>;
-    cancelCanvasH3Task: (taskId: string) => Promise<Pick<LocalH3Task, "id" | "status">>;
+    cancelCanvasH3Task: (taskId: string, binding?: { nodeId: string; segmentId: string; childTaskId: string }) => Promise<Pick<LocalH3Task, "id" | "status"> | { id: string; status: "binding_released" }>;
     restoreH3Output: (input: { nodeId: string; segmentId: string; generationLogId: string; storageKey?: string; settings: Record<string, unknown> }) => Promise<void>;
     runVideoConcat: (videos: Array<{ name: string; url?: string; storageKey?: string }>, options?: LocalH3Options) => Promise<LocalVideoConcatResult>;
     listLocalH3Models: () => Promise<{
@@ -346,6 +347,8 @@ export type CanvasProductionStoryboardEditor = {
   nodeId: string;
   segmentId: string;
   segment: Record<string, unknown>;
+  /** Exact displayed Clip before the user changed a Shot. */
+  baselineSegment: Record<string, unknown>;
   /** Preserve the authoritative Shot timing when this edit only changes frame bindings. */
   preserveShotDurations?: boolean;
   /** Skip the full canvas readback when the caller only needs the save receipt. */
@@ -360,6 +363,8 @@ export type CanvasStoryboardTracks = {
 export type CanvasProductionEditing = {
     /** Current authored Clip ordinals keyed by stable source Segment ID. */
     clipNumbers?: Readonly<Record<string, number>>;
+    /** Backend archive evidence scoped by physical [node ID, segment ID], independent of task status. */
+    clipOutputStates?: Readonly<Record<string, "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none">>;
     /** Per-target compilation readiness keyed by production target ID (segment). */
     clipReadiness?: Readonly<Record<string, "ready" | "blocked" | "needs_review" | "complete">>;
     /**
@@ -368,11 +373,10 @@ export type CanvasProductionEditing = {
      */
     getStoryboardTrack?: (input: { nodeId?: string }) => Promise<CanvasStoryboardTracks>;
     /** 段级参考清单回写制作稿：正式 Clip 的手工参考编辑经此入口收敛到 source.segments[].referenceOverrides。excluded 是本次全量清单中已删除的派生绑定，投影时据此排除，防 prepare 复活。 */
-    setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; order: string[]; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
+    setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; referenceBaseline: string; order: string[]; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
     /** 段级换造型：把本段该角色显式切到指定造型图，真值写制作稿 shot.subject_usages 并重新 prepare 投影。 */
-    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => Promise<{ sourceSaved: boolean }>;
+    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string; lookBaseline: SegmentLookBaseline }) => Promise<{ sourceSaved: boolean; projectionSynced?: boolean }>;
     reverseSyncPrompt: (input: { nodeId: string; segmentId: string; prompt: string; artifactId: string; sourceHash: string; basePromptHash: string }) => Promise<{ sourceSaved: boolean }>;
-    compilePrompt: (input: { nodeId: string; segmentId: string }) => Promise<{ prompt: string }>;
     replaceStoryboardTrack: (input: CanvasProductionStoryboardEditor) => Promise<{ sourceSaved: boolean; segment?: Record<string, unknown> }>;
     addClipAtBoundary?: (input: { nodeId: string; segmentId: string; position: "before" | "after" }) => Promise<{ sourceSaved: boolean; targetId?: string }>;
     deleteClip?: (input: { nodeId: string; segmentId: string }) => Promise<{ sourceSaved: boolean; targetId?: string }>;

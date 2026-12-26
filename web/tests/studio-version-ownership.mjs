@@ -6,20 +6,21 @@ const source = {
 };
 const currentKey = id => "video:" + id;
 const nodes = ["A1", "A2"].map(id => ({
-    id: "node-" + id, type: "minimax-h3:video", metadata: { segments: [{
-        id: "same-local-id", status: "success", duration: 2, prompt: "镜头准备好",
+    id: "node-" + id, type: "minimax-h3:video", metadata: { ...(id === "A2" ? { status: "loading", runtimeTaskId: "in-flight-parent" } : {}), segments: [{
+        id: "same-local-id", status: id === "A2" ? "loading" : "success", ...(id === "A2" ? { parentTaskId: "in-flight-parent", runtimeTaskId: "in-flight-child" } : {}), duration: 2, prompt: "镜头准备好",
         productionClipProjection: { targetId: id }, resultStorageKey: currentKey(id),
         results: [{ storageKey: currentKey(id) }, ...(id === "A1" ? [{ storageKey: "video:kept-no-log" }] : [])],
     }] },
 }));
 const log = (id, time) => ({
     id: "log-" + id, nodeId: "node-" + id, segmentId: "same-local-id", projectId: "canvas0",
-    status: "success", platform: "minimax-h3", model: "MODEL-" + id, startedAt: time,
+    status: "success", platform: "minimax-h3", model: "MODEL-" + id, startedAt: time, runtimeTaskId: "task-" + id,
     outputs: [{ mimeType: "video/mp4", storageKey: currentKey(id), durationMs: id === "A1" ? 1500 : 4500 }],
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [], previews = [];
+    const reads = [], previews = [], restores = [];
+    const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
     const compiledPrompt = "Draft River <Picture 1> <Picture 1>, bell <Picture 2>.";
@@ -51,6 +52,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const logs = [
         { ...log("A2", "2026-01-04T10:00:00Z"), id: "log-A2-later" },
         log("A2", "2026-01-03T10:00:00Z"),
+        { ...log("A2", "2026-01-01T10:00:00Z"), id: "log-detached", runtimeTaskId: undefined },
+        { ...log("A2", "2026-01-05T10:00:00Z"), id: "log-failed", status: "failed" },
         log("A1", "2026-01-02T10:00:00Z"),
     ];
     await page.route("**/*", async route => {
@@ -61,11 +64,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         if (url.pathname.endsWith("/segment-video-models")) return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
         if (url.pathname === "/drama/episodes/ep0" || url.pathname === "/canvas/projects/canvas0") {
             reads.push(url.pathname);
-            return route.fulfill({ json: { ok: true, canvas: { id: "canvas0", nodes: fixtureNodes, revision: 7 }, project: { id: "canvas0", nodes: fixtureNodes, revision: 7 } } });
+            return route.fulfill({ json: { ok: true, canvas: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length }, project: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length } } });
         }
         if (url.pathname === "/drama/episodes/ep0/production") {
             reads.push(url.pathname);
-            return route.fulfill({ json: { ok: true, production: { episodeId: "ep0", revision: 1, draft: { director: { source } } } } });
+            return route.fulfill({ json: { ok: true, production: { episodeId: "ep0", revision: 1 + restores.length, draft: { director: { source } } } } });
         }
         if (url.pathname === "/drama/episodes/ep0/production/segment-submission-preview") {
             previews.push(route.request().postDataJSON());
@@ -73,6 +76,13 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
             return route.fulfill({ json: { ok: true, mediaSubmitted: false, compiledPrompt, images: [
                 { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
             ] } });
+        }
+        if (url.pathname === "/drama/episodes/ep0/production/ops" && route.request().method() === "POST") {
+            restores.push(route.request().postDataJSON());
+            secondClip.generationLogId = "log-A2-later";
+            secondClip.prompt = restoredPrompt;
+            source.shots[1].visual = "版本专属分镜";
+            return route.fulfill({ json: { ok: true, production: { episodeId: "ep0", revision: 2, draft: { director: { source } } } } });
         }
         if (url.pathname === "/generation-logs") {
             reads.push(url.pathname + url.search);
@@ -83,6 +93,21 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         return route.fallback();
     });
     await page.goto(origin + "/tests/studio-version-ownership.html?dramaId=demo&episodeId=ep0&theme=" + theme, { waitUntil: "commit" });
+    if (process.argv.includes("--active-history")) {
+        page.setDefaultTimeout(120_000);
+        await page.getByRole("button", { name: "分镜", exact: true }).click();
+        await page.getByRole("button", { name: "打开第 2 段", exact: true }).click();
+        const row = page.locator('[data-studio-version="log-A2-later"]');
+        await row.getByRole("button", { name: "设为当前", exact: true }).click();
+        await page.locator(".ant-popconfirm").getByRole("button", { name: "设为当前", exact: true }).click();
+        await row.getByText("当前", { exact: true }).waitFor();
+        assert.equal(restores.length, 1);
+        assert.equal(restores[0].ops[0].generationLogId, "log-A2-later");
+        await page.waitForFunction(text => [...document.querySelectorAll("[data-studio-seg-prompt-input]")].some(el =>
+            el.textContent === text || el.value === text), restoredPrompt);
+        console.log("Studio: selected archived version during generation; one formal POST, current badge and original prompt read back.");
+        return;
+    }
     await page.locator('[data-studio-panel="script"]').waitFor({ timeout: 60_000 });
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const open = async (n, id) => {
@@ -99,6 +124,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const second = await open(2, "A2");
     assert.equal(await page.locator('[data-studio-version="log-A1"]').count(), 0);
     assert.ok((await second.innerText()).includes("4.5 秒"));
+    const detached = page.locator('[data-studio-version="log-detached"]');
+    await detached.getByText("仅可预览：此版本没有关联生成任务").waitFor();
+    assert.equal(await detached.locator("[data-studio-version-set-current]").count(), 0);
+    assert.ok(await detached.locator("[data-studio-version-preview]").isVisible());
+    assert.equal(await page.locator('[data-studio-version="log-failed"]').count(), 0);
     const later = page.locator('[data-studio-version="log-A2-later"]');
     await later.getByRole("button", { name: "设为当前" }).waitFor();
     assert.equal(await later.getByText("当前", { exact: true }).count(), 0);
@@ -117,13 +147,22 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
     assert.equal(previews.length, 2);
     await editor.fill(stored);
-    await page.locator("[data-studio-seg-next]").click();
-    await page.locator("[data-studio-seg-refine]").click();
-    await page.locator(".ant-message-notice-title").getByText("本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定", { exact: true }).waitFor();
-    assert.ok(await page.locator("[data-studio-seg-refine]").isVisible(), "refine must not leave the ambiguous Clip editor");
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 1);
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 1);
     assert.equal(reads.filter(path => path === "/canvas/projects/canvas0").length, 0);
     assert.deepEqual(reads.filter(path => path.includes("mediaDuration=true")).map(path => new URL(path, origin).searchParams.get("nodeId")), ["node-A1", "node-A2"]);
-    console.log("Studio result history uses the already-read episode canvas and production; each node owns its own versions/duration.");
+    await later.getByRole("button", { name: "设为当前", exact: true }).click();
+    await page.locator(".ant-popconfirm").getByRole("button", { name: "设为当前", exact: true }).click();
+    await later.getByText("当前", { exact: true }).waitFor();
+    assert.equal(restores.length, 1, "one selection sends one formal operation");
+    assert.equal(restores[0].expectedRevision, 1);
+    assert.deepEqual(restores[0].ops, [{ type: "select_director_result", targetKind: "segment", targetId: "A2",
+        nodeId: "node-A2", generationLogId: "log-A2-later", storageKey: currentKey("A2"), canvasRevision: 7 }]);
+    await page.waitForFunction(text => document.querySelector("[data-studio-seg-prompt-input]")?.textContent === text
+        || document.querySelector("[data-studio-seg-prompt-input]")?.value === text, restoredPrompt);
+    await page.locator("[data-studio-seg-next]").click();
+    await page.locator("[data-studio-seg-refine]").click();
+    await page.locator(".ant-message-notice-title").getByText("本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定", { exact: true }).waitFor();
+    assert.ok(await page.locator("[data-studio-seg-refine]").isVisible(), "refine must not leave the ambiguous Clip editor");
+    console.log("Studio preview-only and failed rows, one confirmed formal selection, refreshed current badge and take prompt verified.");
 }

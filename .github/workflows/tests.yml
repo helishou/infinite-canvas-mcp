@@ -39,7 +39,9 @@ jobs:
       - name: Test Media Engine
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test
       - run: pnpm --filter infinite-canvas run typecheck
-      - run: pnpm --filter @helishou/infinite-canvas-backend run build
+      - name: Build Backend
+        id: backend_build
+        run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
@@ -51,10 +53,15 @@ jobs:
         working-directory: web
         run: |
           node tests/studio-refresh.mjs --covers
+          node tests/studio-refresh.mjs --covers --dark
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --final
+          node tests/studio-dialogue-playback.mjs
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
+          node tests/studio-refresh.mjs --voice
+          node tests/studio-refresh.mjs --voice --dark
           node tests/studio-refresh.mjs --script-perf
           node tests/canvas-minimap-performance.mjs
           CANVAS_TEST_VITE_CACHE="$RUNNER_TEMP/canvas-workbench-back-vite" node tests/workbench-back.mjs
@@ -62,6 +69,8 @@ jobs:
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
           node tests/director-studio-navigation.mjs
+          node tests/agent-panel-activity.mjs
+          node tests/agent-skill-demand-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
           node tests/continuity-workbench-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/continuity-sqlite-check.mjs
@@ -69,7 +78,15 @@ jobs:
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
+          node tests/studio-episode-review.mjs
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --sqlite
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --adoption
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-import-source-browser.mjs --real-route
           node tests/studio-exact-cancel.mjs
+          node tests/studio-queue-stop.mjs
+          node tests/studio-status-summary.mjs --real-route
+          node tests/studio-command-header.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs
           node tests/canvas-drag-release.mjs
@@ -77,14 +94,19 @@ jobs:
           node tests/canvas-touch.mjs --h3 --desktop
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
+          node tests/studio-refresh.mjs --batch-generation
+          node tests/studio-progress.mjs
           node tests/studio-clip-boundary.mjs
           node tests/h3-quality-presets-check.mjs
           node tests/h3-storyboard-boundary.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs --surface=standalone
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-tela-live-preview.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-video-live-state.mjs --production
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-draft-mode-check.mjs
       - name: Test Backend
+        if: ${{ !cancelled() && steps.backend_build.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
@@ -98,6 +120,8 @@ jobs:
         run: node scripts/run-canvas-browser-tests.mjs usability
       - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs new-drama
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

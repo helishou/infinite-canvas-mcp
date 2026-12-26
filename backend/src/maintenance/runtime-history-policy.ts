@@ -41,6 +41,7 @@ export type RetentionReason =
     | "referenced-by-preparation"
     | "referenced-by-history-batch"
     | "has-active-family-member"
+    | "submission-reconciliation-pending"
     | "unknown-status"
     | "invalid-time"
     | "unparseable-json"
@@ -275,6 +276,18 @@ export function evaluateRetention(db: DatabaseSync, config: HistoryPolicyConfig)
     for (const id of invalidParamsTaskIds) {
         protectedTasks.add(id);
         addReason(id, "unparseable-json");
+    }
+
+    // A locally stopped task is not safe to prune while its remote request
+    // remains unresolved. Its identity also guards against a duplicate POST.
+    if (rawTasks.some(row => row.kind === "canvas-video" || row.kind === "canvas-h3-run")) {
+        for (const row of db.prepare(`SELECT id FROM tasks
+            WHERE kind IN ('canvas-video','canvas-h3-run') AND json_valid(result_json)
+            AND (json_extract(result_json, '$.engineSubmissionPending') = 1
+              OR json_type(result_json, '$.submissionReviewChildTaskId') = 'text')`).all() as Array<{ id: string }>) {
+            protectedTasks.add(row.id);
+            addReason(row.id, "submission-reconciliation-pending");
+        }
     }
 
     // 4a. production_task_bindings（所有状态）

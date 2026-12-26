@@ -8,18 +8,25 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     const file = fileURLToPath(new URL("./index.tsx", import.meta.url));
     const source = readFileSync(file, "utf8");
 
-    // 单一真值：3s 轮询用后端 pause 校正 UI，不再只同步一次。
-    assert.match(source, /if \(pause && pause\.paused !== undefined\) setPaused\(Boolean\(pause\.paused\)\)/);
+    // 单一真值：每轮直接读后端暂停投影，不用 localStorage 存储第二份状态。
+    assert.match(source, /const paused = pipelineState === "paused" \|\| pipeline\?\.pause\?\.paused === true/);
+    assert.doesNotMatch(source, /drama-studio:paused:|setPausedPersist/);
     assert.doesNotMatch(source, /pauseSyncedRef/);
 
-    // 产出类动作（重新改编、全部放行、媒体放行、审批、重试）都先走 resumeIfPaused。
+    // 普通产出动作先恢复；重新改编例外：后端原子临时放行这一集的 script，
+    // 浏览器先全剧 resume 会使其他集/旧段越过候选确认及暂停边界。
+    const rescript = source.match(/^    const runRescript = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.match(rescript, /await rewriteDramaEpisodeScript\(/);
+    assert.doesNotMatch(rescript, /resumeIfPaused|resumeDramaPipeline/);
     for (const [name, re] of [
-        ["rescript", /await resumeIfPaused\(\);[\s\S]{0,120}rewriteDramaEpisodeScript/],
         ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
-        ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
+
 
     ] as const) assert.match(source, re, `缺少自动恢复调用：${name}`);
 
+    const approval = source.match(/^    const handleApproveVideo = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.match(approval, /await approveDramaPipelineEpisode/);
+    assert.doesNotMatch(approval, /resumeIfPaused|approveEpisodeVideo/);
     const retry = source.match(/^    const handleRetryJobs = [\s\S]*?^    \};/m)?.[0] || "";
     assert.ok(retry.indexOf("await resumeIfPaused();") !== -1
         && retry.indexOf("await retryDramaPipelineJob(") > retry.indexOf("await resumeIfPaused();"),
@@ -36,7 +43,7 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     assert.doesNotMatch(source, /disabled=\{paused\}\n/);
 
     // 恢复失败、内容编辑不自动继续的边界写进横幅。
-    assert.match(source, /模型或预算不可用时会提示并保持暂停；只改内容不会自动继续/);
+    assert.match(source, /const pauseExplanation = pauseReasonLabel\(backendPauseReason\) \|\| t\("studioLayout.pauseExplanation"\)/);
 });
 
 test("严格对齐：三态文案、剩余产出入口、后端 requestDramaWork 与待处理暂停分组", () => {
@@ -87,6 +94,9 @@ test("严格对齐补充：四态投影、reopenDrama、参考图重生的后端
 
     // 重做参考图的后端路由也注入 requestWork，MCP/直调不受前端是否调用影响。
     assert.match(regen, /requestWork\?\.\(input\.dramaId\)/);
-    assert.match(regen, /if \(work\.length\) deps\.requestWork\?\.\(dramaId\)/);
+    // 每个合法目标在精确来源核验之后、提交生成之前恢复；批量外层不得
+    // 仅因为列表非空就恢复无效来源请求（例如已删除/错误剧目节点）。
+    assert.match(regen, /const proof = verifiedSharedSource\([\s\S]*?deps\.requestWork\?\.\(dramaId\);\s*verifySource\(\);\s*const taskId = await startImage/);
+    assert.doesNotMatch(regen, /if \(work\.length\) deps\.requestWork\?\.\(dramaId\)/);
     assert.match(entry, /canvasGeneration, undefined,\s*\(dramaId: string\) => dramaPipeline\.requestDramaWork\(dramaId\)/);
 });

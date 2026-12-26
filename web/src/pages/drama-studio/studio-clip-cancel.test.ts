@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel.js";
+import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel.js";
 import type { BackendRuntimeTask } from "@/services/backend-api";
 import type { StudioClipMedia } from "./use-studio-data";
 
@@ -30,4 +30,34 @@ test("exact child or its proven batch can be stopped; a terminal or other node c
     assert.equal(await verifyStudioClipStopTarget(selected, async () => [{ ...batch, parentTaskId: "different-parent" }]), undefined);
     const wrongScope = { ...parent, input: { projectId: "C", runPlan: { plans: [{ nodeId: "N2", segmentId: "same" }] } } };
     assert.equal(await verifyStudioClipStopTarget(selected, async (id) => id === child.id ? [batch] : [wrongScope]), undefined);
+});
+
+test("a queued parent can be stopped before a child exists, but must own the selected Clip", async () => {
+    const queued: BackendRuntimeTask = { ...parent, status: "queued" };
+    const intent = { ...selected, childTaskId: queued.id };
+    assert.deepEqual(await verifyStudioClipStopTarget(intent, async () => [queued]), { taskId: queued.id, batch: true, plannedClips: 2 });
+    assert.equal(await verifyStudioClipStopTarget({ ...intent, nodeId: "wrong" }, async () => [queued]), undefined);
+    assert.equal(await verifyStudioClipStopTarget(intent, async () => [{ ...queued, input: { projectId: "C" } }]), undefined);
+    const succeededChild: BackendRuntimeTask = { ...child, status: "succeeded", params: { parentTaskId: parent.id } };
+    assert.deepEqual(await verifyStudioClipStopTarget(selected, async id => id === child.id ? [succeededChild] : [parent]), { taskId: parent.id, batch: true, plannedClips: 2 });
+});
+
+test("待确认的一采仍可停止其所属批次", async () => {
+    const pending = { ...parent, status: "awaiting_confirmation" as const };
+    assert.deepEqual(await verifyStudioClipStopTarget({ ...selected, childTaskId: parent.id }, async () => [pending]),
+        { taskId: parent.id, batch: true, plannedClips: 2 });
+});
+
+test("本地取消回执立即生效；不能误认其他任务的回执", async () => {
+    const noRead = async () => { throw new Error("unexpected read"); };
+    assert.equal(await settleStudioClipStop("wanted", { id: "wanted", status: "cancelled" }, noRead), "cancelled");
+    await assert.rejects(settleStudioClipStop("wanted", { id: "other", status: "cancelled" }, noRead), /原任务/);
+});
+
+test("旧版仍在运行的回执不等于取消，回查只认原任务", async () => {
+    const legacy = { id: "wanted", status: "running", stopAfterCurrent: true };
+    assert.equal(await settleStudioClipStop("wanted", legacy, async id => ({ id, status: "running" })), "legacy_pending");
+    assert.equal(await settleStudioClipStop("wanted", legacy, async id => ({ id, status: "cancelled" })), "cancelled");
+    assert.equal(await settleStudioClipStop("wanted", legacy, async id => ({ id, status: "succeeded" })), "already_terminal");
+    await assert.rejects(settleStudioClipStop("wanted", legacy, async () => ({ id: "other", status: "cancelled" })), /原任务/);
 });

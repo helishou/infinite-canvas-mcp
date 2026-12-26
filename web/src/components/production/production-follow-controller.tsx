@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
-import { markProductionEntry, productionPresentationPath, productionTarget, productionLocationKey } from "@/lib/production-navigation";
+import { productionPresentationPath, productionTarget, productionLocationKey } from "@/lib/production-navigation";
 import { fetchProductionReadiness } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
@@ -51,7 +51,6 @@ export function ProductionFollowController() {
                 id: canvas.dataset.canvasProjectId || "",
                 path: productionLocationKey(location.pathname, location.search),
             } : undefined, active.destination);
-            if (path.startsWith("/director/")) markProductionEntry();
             if (path !== productionLocationKey(location.pathname, location.search)) {
                 latest.expectPath(path);
                 navigate(path, { replace: true });

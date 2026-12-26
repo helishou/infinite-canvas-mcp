@@ -394,8 +394,19 @@ export class LoopAgent {
     }
 
     private async callMcpTool(name: string, argumentsJson: JsonRecord, signal: AbortSignal) {
-        const client = await this.mcpClient();
         if (signal.aborted) throw new Error("本轮已被中断");
+        try {
+            return await this.invokeMcpTool(await this.mcpClient(), name, argumentsJson);
+        } catch (error) {
+            // 后端 dev watch 重启会清空内存里的 MCP 会话表，缓存客户端攥着的 sessionId 随即作废（HTTP 404）。
+            // 会话失效不是业务失败，且 404 表示请求未被处理：丢弃缓存客户端、重建会话后原样重放一次，重放安全。
+            if (!isMcpSessionInvalidated(error) || signal.aborted) throw error;
+            this.mcp = undefined;
+            return await this.invokeMcpTool(await this.mcpClient(), name, argumentsJson);
+        }
+    }
+
+    private async invokeMcpTool(client: Client, name: string, argumentsJson: JsonRecord) {
         const result = await client.callTool({ name, arguments: argumentsJson });
         if (result.isError) {
             const text = Array.isArray(result.content) ? result.content.map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text?: unknown }).text ?? "") : "")).join("\n") : "";
@@ -429,6 +440,15 @@ export class LoopAgent {
         }
         return parseChatCompletionsStream(response.body);
     }
+}
+
+/** 后端会话被重启/回收作废时的错误特征。命中才可安全重放：404 表示请求未被处理，重建会话后重放不会重复执行。 */
+function isMcpSessionInvalidated(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/session is no longer available|session not found|Mcp-Session-Id/i.test(message)) return true;
+    // SDK 的 StreamableHTTPError 把 HTTP 状态码放在 .code；兼容可能被包装的情况再查 status/statusCode。
+    const e = error as { code?: unknown; status?: unknown; statusCode?: unknown } | null;
+    return e?.code === 404 || e?.status === 404 || e?.statusCode === 404;
 }
 
 function parseValidated(text: string, validate: (value: unknown) => boolean) {

@@ -1,15 +1,63 @@
 import { statSync } from "node:fs";
+import { dramaVideoResolutionToH3, dramaVideoPixels } from "@basketikun/canvas-agent/drama/video-resolution";
+import type { EpisodeVideoRequest } from "../pipeline.js";
+import { isDeepStrictEqual } from "node:util";
+import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
+import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
-import { collectFinalClips, productionRenderManifest, renderReadiness } from "../final-composer.js";
+import { finalClipManifest } from "../final-compose-guards.js";
+import { resolveCurrentFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import type { EpisodeProductionService } from "../production.js";
+import { isLegacyTaskObservationError } from "./execution.js";
 
-/** Only a completed, archived concat of this exact episode's current ordered Clips
- * may become its final. No task submission is reachable from this function. */
+
+export const RENDER_INPUT_VERSION = 1;
+
+/** Submission and adoption share the same authority for ordered, current Clip inputs. */
 export function renderCommit(db: BackendDatabase, production: EpisodeProductionService, store: PipelineStore) {
-    return async (job: JobRow) => {
+    const planner = new H3RunPlanner(createStores(db));
+    const readEpisode = (episodeId: string) => db.db.prepare("SELECT drama_id, canvas_id, final_resource FROM drama_episodes WHERE id=?")
+        .get(episodeId) as { drama_id: string; canvas_id: string | null; final_resource: string | null } | undefined;
+    function readInputs(job: JobRow) {
+        const episodeId = job.episode_id;
+        const episode = episodeId && readEpisode(episodeId);
+        if (!episodeId || !episode || !episode.canvas_id || episode.drama_id !== job.drama_id) {
+            throw new Error("RENDER_OWNER_MISMATCH: 分集或画布归属不一致");
+        }
+        const current = production.get(episodeId);
+        const selection = resolveCurrentFinalSelection(episodeId, current, db.getCanvasProject(episode.canvas_id), planner);
+        if (selection.reason || !selection.clips.length) {
+            throw new Error(`RENDER_SEGMENTS_NOT_READY: 正式分段缺少可核验的当前视频（${selection.reason || "no-videos"}），暂不合成`);
+        }
+        const payload = store.jobPayload(job);
+        const plan = payload.episodeRun as EpisodeVideoRequest & { canvasId: string; sourceHash?: string } | undefined;
+        let verification;
+        if (plan) {
+            if (episode.canvas_id !== plan.canvasId || (plan.sourceHash && plan.sourceHash !== current.draft.director?.sourceHash)
+                || !isDeepStrictEqual(payload.renderTargets, selection.clips.map(c => c.targetId))) throw new Error("整集生成后分镜或画布已变化，请核对本集");
+            const nativeFrames = selection.clips.map(clip => {
+                const file = db.getMediaFile(clip.storageKey);
+                if (!file?.width || !file.height) throw new Error("缺少原片尺寸，无法核实交付规格");
+                return { width: file.width, height: file.height };
+            });
+            const horizontal = nativeFrames[0].width >= nativeFrames[0].height;
+            const tier = plan.resolution && dramaVideoResolutionToH3(plan.resolution, horizontal ? "16:9" : "9:16");
+            if (tier) {
+                const expected = dramaVideoPixels(tier.aspectRatio, tier.megapixels);
+                if (!expected || nativeFrames.some(f => f.width !== expected.width || f.height !== expected.height))
+                    throw new Error("段视频与指定分辨率不一致，未合成");
+                const short = tier.shortSide, long = Math.round(short * 8 / 9) * 2;
+                verification = { nativeFrames, frame: horizontal ? { width: long, height: short } : { width: short, height: long } };
+            } else verification = { nativeFrames };
+        }
+        return { version: RENDER_INPUT_VERSION, canvasId: episode.canvas_id, revision: current.revision, ...(verification ? {verification} : {}),
+            previousFinal: episode.final_resource || "", clips: selection.clips };
+    }
+
+    async function commit(job: JobRow) {
         const episodeId = job.episode_id, taskId = job.task_id;
         const payload = store.jobPayload(job);
         const input = payload.renderInput as Record<string, unknown> | undefined;
@@ -26,59 +74,85 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             || !storageKey || (payload.renderRecoveryStorageKey && (payload.renderRecoveryTaskId !== taskId
                 || payload.renderRecoveryStorageKey !== storageKey))) throw new Error("合成任务与成片凭证不一致");
 
-        const manifest = productionRenderManifest(current);
         const operationId = "pipeline-render-" + taskId;
         const prior = current.draft.director?.workflow.finalResource as Record<string, unknown> | undefined;
         const committed = prior?.taskId === taskId && prior?.storageKey === storageKey
             && current.revision === Number(input.revision) + 1 && !!production.operationReceipt(episodeId, operationId);
-        if (!committed && current.revision !== input.revision) throw new Error("制作稿已变更，保留当前成片");
+        const verifyOwner = (expectedFinal: unknown) => {
+            const episode = readEpisode(episodeId);
+            if (!store.isCurrentJob(job) || !episode?.canvas_id || episode.drama_id !== job.drama_id
+                || episode.canvas_id !== input.canvasId || (episode.final_resource || "") !== expectedFinal) {
+                throw new Error("合成归属或成片已变更，保留当前结果");
+            }
+            return episode.canvas_id;
+        };
+        const verifyArchive = () => {
+            const archived = db.getMediaFile(storageKey);
+            const file = archived && statSync(archived.filePath, { throwIfNoEntry: false });
+            if (!file?.isFile() || !archived?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== archived.bytes) {
+                throw new Error("成片未完整归档，无法写回");
+            }
+        };
+        // Old receipts can finish bookkeeping for an already committed final.
+        // Never retrofit a snapshot for a task that has not been adopted.
+        if (committed) {
+            verifyOwner(storageKey);
+            verifyArchive();
+            return { taskId, storageKey, videos: Array.isArray(task.input.videos) ? task.input.videos.length : 0 };
+        }
+        if (input.version !== RENDER_INPUT_VERSION || !Array.isArray(input.clips) || !input.clips.length) {
+            throw new Error("RENDER_INPUT_UNVERIFIED: 原任务缺少提交时的片段与所选版本凭证，归档已保留，未采用为当前成片");
+        }
+        if (current.revision !== input.revision) throw new Error("制作稿已变更，保留当前成片");
 
-        // EpisodeProductionService accepts stale bases for ordinary edits. Recheck inside
-        // its write transaction too, including changes that don't bump production.revision.
-        const verify = () => {
-            const episode = db.getDramaEpisode(episodeId);
-            if (!store.isCurrentJob(job) || !episode?.canvasId || episode.dramaId !== job.drama_id
-                || episode.canvasId !== input.canvasId || (episode.finalResource !== storageKey
-                    && (committed || episode.finalResource !== input.previousFinal))) throw new Error("合成归属或成片已变更，保留当前结果");
-            const canvas = db.getCanvasProject(episode.canvasId);
-            const clips = collectFinalClips(canvas, manifest);
+        // Recheck inside the write transaction, including canvas-only edits and
+        // switching between takes that share the same archived bytes.
+        const verify = (snapshot: ReturnType<EpisodeProductionService["get"]>) => {
+            const canvasId = verifyOwner(input.previousFinal);
+            const selection = resolveCurrentFinalSelection(episodeId, snapshot, db.getCanvasProject(canvasId), planner);
             const liveTask = db.getTask(taskId);
             if (liveTask?.kind !== "video-concat" || liveTask.status !== "succeeded" || liveTask.params.layout !== "sequence"
                 || (liveTask.result?.media as Record<string, unknown> | undefined)?.storageKey !== storageKey) {
                 throw new Error("合成任务回执已变更，停止写回");
             }
             const { videos, durations } = liveTask.input;
-            if (!clips.length || (manifest && renderReadiness(canvas, manifest.groups, manifest.sources).missing)
+            if (selection.reason || !isDeepStrictEqual(selection.clips, input.clips)
                 || !Array.isArray(videos) || !Array.isArray(durations)
-                || videos.length !== clips.length || durations.length !== clips.length
-                || clips.some(({ storageKey, duration }, i) => videos[i] !== storageKey || durations[i] !== duration)) {
-                throw new Error("分段视频、顺序或时长已变更，保留当前结果");
+                || videos.length !== selection.clips.length || durations.length !== selection.clips.length
+                || selection.clips.some(({ storageKey, duration }, i) => videos[i] !== storageKey || durations[i] !== duration)) {
+                throw new Error("分段顺序、时长或所选视频版本已变更，保留当前结果");
             }
-            const archived = db.getMediaFile(storageKey);
-            const file = archived && statSync(archived.filePath, { throwIfNoEntry: false });
-            if (!file?.isFile() || !archived?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== archived.bytes) {
-                throw new Error("成片未完整归档，无法写回");
-            }
-            return clips.length;
+            verifyArchive();
+            return selection.clips.length;
         };
-        const videos = verify();
-        if (!committed) {
-            const source = current.draft.director?.source || current.published?.director?.source || {};
-            const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
-            const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt };
-            await production.edit(episodeId, {
-                operationId, expectedRevision: current.revision,
-                ops: [{ type: "set_director_workflow", patch: { finalResource } }],
-            }, undefined, false, next => {
-                const written = next.draft.director?.workflow.finalResource as Record<string, unknown> | undefined;
-                if (next.revision !== current.revision + 1 || written?.taskId !== taskId || written?.storageKey !== storageKey) {
-                    throw new Error("合成期间制作稿已变化，停止写回");
-                }
-                verify();
-                db.setEpisodeFinalResource(episodeId, { storageKey, stale: false, subtitleSrt });
-                recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey, taskId });
-            });
-        }
+        const videos = verify(current);
+        const source = current.draft.director?.source || current.published?.director?.source || {};
+        const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
+        const selected = input.clips as SelectedRenderClip[];
+        const manifest = finalClipManifest(selected);
+        const proof = task.result?.technicalVerification as {durationMs?: number; sha256?: string; hasAudio?: boolean} | undefined;
+        if (payload.episodeRun && (!proof?.durationMs || !proof.hasAudio || !proof.sha256 || proof.sha256 !== db.getMediaFile(storageKey)?.sha256
+            || !isDeepStrictEqual(input.verification, task.params.verification))) throw new Error("合成文件与交付校验记录不符");
+        const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt, clipManifest: manifest,
+            ...(proof?.durationMs ? {durationSec: proof.durationMs / 1000, technicalVerification: proof} : {}) };
+        await production.edit(episodeId, {
+            operationId, expectedRevision: current.revision,
+            ops: [{ type: "set_director_workflow", patch: { finalResource } }],
+        }, undefined, false, next => {
+            const written = next.draft.director?.workflow.finalResource as Record<string, unknown> | undefined;
+            if (next.revision !== current.revision + 1 || written?.taskId !== taskId || written?.storageKey !== storageKey) {
+                throw new Error("合成期间制作稿已变化，停止写回");
+            }
+            verify(next);
+            db.setEpisodeFinalResource(episodeId, { storageKey, stale: false, subtitleSrt });
+            recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey, taskId });
+        });
         return { taskId, storageKey, videos };
-    };
+    }
+    function taskDefinitelyFailed(taskId: string) {
+        const task = db.getTask(taskId);
+        return task?.kind === "video-concat" && (task.status === "failed" || task.status === "cancelled")
+            && !isLegacyTaskObservationError(task.error);
+    }
+    return Object.assign(commit, { readInputs, taskDefinitelyFailed });
 }

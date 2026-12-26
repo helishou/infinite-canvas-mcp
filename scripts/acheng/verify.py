@@ -175,3 +175,13 @@ for invalid in (
     except ValueError:
         pass
 print("Canvas Acheng compatibility: PASS")
+
+# A speaker registered elsewhere in the episode must not break a Clip with
+# different speakers. Remap episode-wide labels only for Clip-local identities.
+from h3_contract import remap_speech_references
+speech_fixture = {"shots": [
+    {"id": "dialogue-1", "dialogues": [{"speaker_id": "S2", "character_id": "local-speaker", "start": 0}]},
+    {"id": "dialogue-2", "dialogues": [{"speaker_id": "S3", "character_id": "off-clip-speaker", "start": 0}]},
+]}
+assert remap_speech_references("Speaker (S2) speaks", speech_fixture, {"shot_ids": ["dialogue-1"]}) == "Speaker (S1) speaks"
+assert remap_speech_references("No dialogue", speech_fixture, {"shot_ids": []}) == "No dialogue"

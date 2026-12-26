@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry.js";
+import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry.js";
 import type { BackendRuntimeTask } from "@/services/backend-api";
 
 const episodes = [{ id: "E", no: 4, title: "第4集", canvasId: "C" }];
@@ -47,6 +47,25 @@ test("checking historical runtime uses exact provenance for video and episode-le
     assert.equal(matchesStudioOriginalTask({ ...task, kind: "drama-hermes-author", input: { dramaId: "D", episodeId: "E" } }, base, "D"), true);
 });
 
+test("checking an original video requires a matching segment even when the task has only a node binding", () => {
+    const item = { id: "L", title: "段", detail: "fetch failed", severity: "error" as const, kind: "segment_failed" as const,
+        canvasId: "C", episodeId: "E", nodeId: "N", segmentId: "source-clip", runtimeTaskId: "T" };
+    const task = { id: "T", kind: "canvas-video", projectId: "C", nodeId: "N", progress: 0, status: "failed" } as const;
+    assert.equal(matchesStudioOriginalTask(task, item, "D"), false);
+    assert.equal(matchesStudioOriginalTask({ ...task, segmentId: "other" }, item, "D"), false);
+    assert.equal(matchesStudioOriginalTask({ ...task, segmentId: "canvas-clip" }, { ...item, currentSegmentId: "canvas-clip" }, "D"), true);
+});
+
+test("a receipt with archived media or an observation error never advises a new submission", () => {
+    const item = { id: "L", title: "段", detail: "fetch failed", severity: "error" as const, kind: "segment_failed" as const };
+    const task = { id: "T", status: "failed", progress: 0, error: "fetch failed" } as const;
+    assert.equal(describeStudioOriginalTask(task, item).state, "unknown");
+    assert.equal(describeStudioOriginalTask({ ...task, status: "succeeded" }, item).state, "succeeded");
+    assert.equal(describeStudioOriginalTask({ ...task, canRecoverMedia: true }, item).state, "recover_media");
+    assert.equal(describeStudioOriginalTask({ ...task, error: "Invalid model", params: { waitReason: "网络查询失败" } }, { ...item, observationOnly: true }).state, "ended");
+    assert.equal(describeStudioOriginalTask({ ...task, status: "queued", error: undefined }, item).state, "active");
+});
+
 test("lost retry receipt observes exact job without treating a status as a POST acknowledgement", () => {
     const snapshot = {
         ok: true,
@@ -72,4 +91,13 @@ test("a shared reference-image parent is retried once, without swapping a confir
     assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryVersion: undefined }), false);
     assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryTargetId: "other" }), false);
     assert.equal(sameRetryFailure(confirmed, { ...confirmed }), true);
+});
+
+test("无集时作品圣经与分集规划失败属于剧目，不虚构集号或露出阶段码", () => {
+    const items = pipelineRecoveryItems({
+        ok: true,
+        jobs: [{ stage: "bible", id: "B", status: "failed" }, { stage: "plan", id: "P", status: "failed" }],
+        inbox: [{ jobId: "B", kind: "episode_error", severity: "error", title: "第?集 · 作品圣经失败" }],
+    }, []);
+    assert.deepEqual(items.map(item => item.title), ["剧目 · 作品圣经失败", "剧目 · 分集规划失败"]);
 });

@@ -265,6 +265,21 @@ test("real MCP -> generation HTTP -> runner preserves idempotency conflict code 
 });
 
 
+test("real MCP reports the original engine receipt and does not suggest changing inputs or re-submitting", async t => {
+    const f = await fixture(t), id = "exact-original-video";
+    f.db.createTask(id, "canvas-video", { projectId: f.args.projectId, nodeId: f.args.nodeId }, { canvasBinding: f.args });
+    f.db.updateTask(id, { status: "failed", result: { engineSubmissionPending: true } });
+    const result = await f.client.callTool({ name: "h3_run_clip", arguments: { ...f.args } });
+    assert.equal(result.isError, true);
+    const response = payload(result), failure = response.error;
+    assert.equal(failure.code, "ENGINE_VIDEO_STATUS_UNVERIFIED");
+    assert.equal(failure.retryPolicy, "observe_original");
+    assert.equal(failure.doNotRetry, true);
+    assert.equal(response.suggestedAction.tool, "canvas_task_status");
+    assert.deepEqual(response.suggestedAction.input, { taskId: id });
+    assert.equal(f.db.listTasks({}).length, 1);
+});
+
 test("real HTTP schema rejection names nested unknown fields before the plugin handler runs", async (t) => {
     const f = await fixture(t);
     const result = await f.prepare({ characters: [{ characterNodeId: "character", selectedOutfitStorageKeys: ["image:actor"], bogusTag: "wrong" }] });

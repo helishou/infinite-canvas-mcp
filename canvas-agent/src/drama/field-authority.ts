@@ -34,12 +34,12 @@ export const CLIP_FIELD_AUTHORITY: Readonly<Record<string, FieldAuthority>> = {
     prompt: {
         owner: "director-source",
         scope: "clip",
-        entry: "改源稿对应 Shot 的 visual 后重新编译；或在制作台「采用导演稿」走 production_edit(ops:[{type:'adopt_director_fields',fields:['prompt']}])；若已写好完整 Ref2VA 六字段提示词需显式覆盖，走 production_edit(ops:[{type:'set_director_clip_prompt',shotId(或 nodeId+segmentId),prompt,confirmed:true}]，canvasRevision 可省略)",
+        entry: "用 production_edit 的 set_director_clip_prompt 按 shotId（或 nodeId + segmentId）写入完整六段正文，confirmed:true；未发布且未出片的空白 Clip 首次写入无需覆盖授权。覆盖已有内容、已发布或出片的 Clip 须传 allowDirectClipEdit:true 和至少 8 字的 reason；对白以源稿为准",
     },
     referenceBindings: {
         owner: "director-source",
         scope: "clip",
-        entry: "改 Shot 的 subject_usages / Picture 绑定后重新编译；或 production_edit(ops:[{type:'adopt_director_fields',fields:['referenceBindings']}])",
+        entry: "改 Shot 的 subject_usages / Picture 绑定（production_edit 的 patch_director_source），由 Backend 投影到 Clip；或 production_edit(ops:[{type:'adopt_director_fields',fields:['referenceBindings']}]) 采用画布手选",
     },
     storyboardShots: {
         owner: "director-source",
@@ -54,22 +54,22 @@ export const CLIP_FIELD_AUTHORITY: Readonly<Record<string, FieldAuthority>> = {
     directorEngine: {
         owner: "backend-projection",
         scope: "both",
-        entry: "编译身份由 Backend 在编译回执里写入，任何入口都不能直改；要换引擎请重新编译",
+        entry: "制作身份由 Backend 在投影与回执里写入，任何入口都不能直改",
     },
     directorSourceHash: {
         owner: "backend-projection",
         scope: "both",
-        entry: "源稿哈希由 Backend 维护，任何入口都不能直改；源稿变化后重新编译会更新它",
+        entry: "源稿哈希由 Backend 维护，任何入口都不能直改；源稿变化时由 Backend 重算",
     },
     productionClipProjection: {
         owner: "backend-projection",
         scope: "node",
-        entry: "制作投影摘要由 Backend 在编译应用时写入，任何入口都不能直改；需要更新请重新编译并应用",
+        entry: "制作投影摘要由 Backend 在投影与准备目标时写入，任何入口都不能直改；需要更新请走 production_prepare_targets 或再次投影",
     },
     tailFrameContinuation: {
         owner: "either",
         scope: "clip",
-        entry: "画布 ClipSettings 或制作台的「续段衔接」都能改；重新编译时三方合并保留人工值",
+        entry: "画布 ClipSettings 或制作台的「续段衔接」都能改；以源稿为准投影到画布并保留人工值",
     },
     motionContextEnabled: {
         owner: "either",

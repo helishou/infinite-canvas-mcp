@@ -1,8 +1,8 @@
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, normalizeReferenceRole } from "@basketikun/canvas-agent/reference-contract";
 
 import { backendMediaUrl, fetchBackendProject } from "@/services/backend-api";
 
-import type { DirectorPackRef } from "./director-pack";
+import { assertPackMode, packImageType, type DirectorPackRef } from "./director-pack";
 
 /**
  * 导出侧：画布 H3 节点才是「这一集能不能生成」的权威。
@@ -15,7 +15,7 @@ import type { DirectorPackRef } from "./director-pack";
  */
 
 export type PackClipImage = { storageKey: string; ordinal: number; role: string; label: string };
-export type PackClipInput = { targetId: string; nodeId: string; segmentId: string; prompt: string; images: PackClipImage[] };
+export type PackClipInput = { targetId: string; nodeId: string; segmentId: string; prompt: string; images: PackClipImage[]; tailFrame?: boolean; motionContext?: boolean; videoContinuation?: boolean };
 
 const rows = (value: unknown): Array<Record<string, unknown>> => (Array.isArray(value) ? value as Array<Record<string, unknown>> : []);
 const str = (value: unknown) => String(value ?? "");
@@ -28,29 +28,16 @@ const str = (value: unknown) => String(value ?? "");
  * 直接跑同一个编译函数，编号与实际提交、与提示词完全一致。
  */
 function orderedImages(project: Record<string, unknown>, segment: Record<string, unknown>): PackClipImage[] {
-    try {
-        const compiled = compileReferenceSubmission(project, { ...segment, taskMode: segment.taskMode });
-        return compiled.references
-            .filter((reference) => reference.mediaType === "image" && str(reference.storageKey))
-            .sort((left, right) => left.ordinal - right.ordinal)
-            .map((reference) => ({
-                storageKey: str(reference.storageKey),
-                ordinal: reference.ordinal,
-                role: str(reference.role),
-                label: str(reference.label || reference.subjectId || reference.groupId),
-            }));
-    } catch {
-        // 工程上下文不完整时退回已保存的绑定顺序：仍然是这一段的真实参考图，只是编号按 order。
-        return rows(segment.referenceBindings)
-            .filter((binding) => binding.enabled !== false && str(binding.mediaType || "image") === "image" && str(binding.storageKey))
-            .sort((left, right) => Number(left.order ?? 0) - Number(right.order ?? 0))
-            .map((binding, index) => ({
-                storageKey: str(binding.storageKey),
-                ordinal: index + 1,
-                role: str(binding.role),
-                label: str(binding.label || binding.subjectId),
-            }));
+    const compiled = compileReferenceSubmission(project, { ...segment, taskMode: segment.taskMode });
+    if (compiled.references.some(ref => ref.mediaType !== "image" || !str(ref.storageKey))) {
+        throw new Error("段落含音视频或没有入库的参考素材，当前只支持图片打包");
     }
+    return compiled.references
+        .sort((left, right) => left.ordinal - right.ordinal)
+        .map(reference => ({
+            storageKey: str(reference.storageKey), ordinal: reference.ordinal,
+            role: str(reference.role), label: str(reference.label || reference.subjectId || reference.groupId),
+        }));
 }
 
 /** 画布工程 → 制作稿 Clip ID 对应的视频提示词与参考图（纯函数，导出与测试共用）。 */
@@ -62,6 +49,7 @@ export function packClipsFromProject(project: Record<string, unknown>): Map<stri
             const projection = (segment.productionClipProjection || {}) as Record<string, unknown>;
             const targetId = str(projection.targetId);
             if (!targetId) continue;
+            assertPackMode(segment.taskMode);
             const prompt = str(segment.prompt).trim();
             const previous = clips.get(targetId);
             // 同一 Clip 可能被多个 H3 节点投影：只有「已有投影没提示词、这段有」时才替换。
@@ -72,6 +60,9 @@ export function packClipsFromProject(project: Record<string, unknown>): Map<stri
                 segmentId: str(segment.id),
                 prompt,
                 images: orderedImages(project, segment),
+                ...(typeof segment.tailFrameContinuation === "boolean" && { tailFrame: segment.tailFrameContinuation }),
+                ...(typeof segment.motionContextEnabled === "boolean" && { motionContext: segment.motionContextEnabled }),
+                ...(typeof segment.videoContinuation === "boolean" && { videoContinuation: segment.videoContinuation }),
             });
         }
     }
@@ -99,12 +90,13 @@ export async function buildPackGroupMedia(input: { groupIndex: number; images: P
             const response = await fetch(backendMediaUrl(image.storageKey));
             if (!response.ok) { missing += 1; continue; }
             const bytes = new Uint8Array(await response.arrayBuffer());
-            const name = `Picture${images.length + 1}.png`;
+            const name = `Picture${image.ordinal}.${packImageType(bytes).extension}`;
             images.push({ name, bytes });
-            refs.push({ index: images.length - 1, fileName: name, type: "input", subfolder, imageFile: `${subfolder}/${name}` });
+            refs.push({ role: normalizeReferenceRole(image.role), index: images.length - 1, fileName: name, type: "input", subfolder, imageFile: `${subfolder}/${name}` });
         } catch {
             missing += 1;
         }
     }
+    if (missing) throw new Error(`第 ${input.groupIndex} 段有 ${missing} 张图片无法读取或不支持，已停止打包以免图片错位`);
     return { images, refs, missing };
 }

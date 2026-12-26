@@ -4,12 +4,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import express from "express";
+import { once } from "node:events";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
+import { registerBackendMcpHttpRoutes } from "../mcp.js";
 import { directorModules, directorProductionSchema, productionWriteReceipt, projectProductionRead, resolveSubjectPictureBindingIds, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
-import { directorHash, promptHash } from "./director.js";
+import { directorHash } from "./director.js";
 import { h3Prompt } from "../../tests/h3-prompt.js";
+import { createStores } from "../stores/index.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
 import { ClipRefreshCoordinator } from "./clip-refresh.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
 
@@ -57,6 +65,16 @@ function directorV2(): DirectorProduction {
     return director;
 }
 
+function directorWithTwoClips() {
+    const director = directorV2();
+    (director.source.shots as any[]).push({ ...(director.source.shots as any[])[0], id: "S2", story_order: 1,
+        subject_usages: [], visual: "An unrelated empty doorway." });
+    (director.source.segments as any[]).push({ id: "C2", shot_ids: ["S2"], mode: "T2VA" });
+    director.shotInputs.S2 = { keyframePolicy: "none", assetIds: [] };
+    director.sourceHash = directorHash(director.source);
+    return director;
+}
+
 const promptWrite = (shotId: string, body: string) => ({
     type: "set_director_clip_prompt", shotId, prompt: h3Prompt(body), confirmed: true,
     allowDirectClipEdit: true, reason: "Fixture author approved the complete Clip prompt.",
@@ -68,7 +86,7 @@ function stateRows(db: BackendDatabase) {
 
 test("Subject, Shot and Clip workbenches read one V2 source and write only the selected Clip", t => {
     let database!: BackendDatabase;
-    const service = fixture(t, true, db => { database = db; }), director = directorV2();
+    const service = fixture(t, true, db => { database = db; }), director = directorWithTwoClips();
     const created = service.get("ep");
     const saved = service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
     assert.equal(saved.revision, created.revision + 1);
@@ -91,21 +109,36 @@ test("Subject, Shot and Clip workbenches read one V2 source and write only the s
     assert.ok(targetBytes < fullBytes, `target workbench ${targetBytes} bytes should be smaller than full read ${fullBytes} bytes`);
 
     const current = service.get("ep");
+    const canvasClip = (groupId: string) => {
+        const group = current.draft.clipGroups.find(group => group.id === groupId)!;
+        const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.id === group.nodeId);
+        return node.metadata.segments.find((clip: any) => clip.id === group.segmentId);
+    };
+    const otherPrompt = canvasClip("C2").prompt;
     const edited = service.edit("ep", { operationId: "edit-shot-refresh", expectedRevision: current.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character leans toward the window, listening." } },
         promptWrite("S1", "The character leans toward the window, listening."),
     ] });
     assert.equal(edited.revision, current.revision + 1);
-    // The canvas write succeeds, then the same-batch source diff conservatively invalidates its prompt.
-    const target = edited.draft.clipGroups.find(group => group.id === "C1")!;
-    const config = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.id === target.nodeId);
-    assert.equal(config.metadata.segments.find((clip: any) => clip.id === target.segmentId).prompt, h3Prompt("The character leans toward the window, listening."));
-    assert.deepEqual(stateRows(database), [["C1", "stale"]]);
+    // The last write targets the edited source: both its H3 text and its ready state must survive commit.
+    assert.equal(canvasClip("C1").prompt, h3Prompt("The character leans toward the window, listening."));
+    assert.equal(canvasClip("C1").promptSourceHash, edited.draft.director!.sourceHash);
+    assert.equal(canvasClip("C2").prompt, otherPrompt);
+    assert.deepEqual(stateRows(database), [["C1", "ready"]]);
     assert.equal(service.clipRefreshStore("ep").pending().length, 0);
     const receipt = productionWriteReceipt({ ok: true, production: edited }, { tool: "production_edit", input: { operationId: "edit-shot-refresh" } });
     console.log(JSON.stringify({ scenario: "single-shot edit and Clip prompt write", nonStatusCalls: 2, targetWorkbenchBytes: targetBytes,
         fullProductionBytes: fullBytes, targetReadRatio: Number((targetBytes / fullBytes).toFixed(3)), writeReceiptBytes: Buffer.byteLength(JSON.stringify(receipt)),
         clipWorkbenchElapsedMs: Number(clipReadElapsedMs.toFixed(2)), selectedTargets: stateRows(database).map(row => row[0]), mediaSubmitted: (receipt as any).production?.clipRefresh?.mediaSubmitted ?? (receipt as any).mediaSubmitted }));
+    // Reversing the operations leaves text for the prior source; a later Shot edit must invalidate it.
+    const reversed = service.edit("ep", { operationId: "write-before-shot-edit", expectedRevision: edited.revision, ops: [
+        promptWrite("S1", "The character listens."),
+        { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character steps away from the window." } },
+    ] });
+    assert.equal(canvasClip("C1").prompt, h3Prompt("The character listens."));
+    assert.notEqual(canvasClip("C1").promptSourceHash, reversed.draft.director!.sourceHash);
+    assert.deepEqual(stateRows(database), [["C1", "stale"]]);
+    assert.equal(canvasClip("C2").prompt, otherPrompt);
 });
 
 test("saving visible Shot text is allowed while its required identity image is still missing", t => {
@@ -129,12 +162,7 @@ test("independent Shot saves invalidate exactly one prompt and replay the saved 
     const service = fixture(t, true, db => {
         database = db;
         db.setSetting("drama.pipeline.options.drama", { independent: true });
-    }), director = directorV2();
-    (director.source.shots as any[]).push({ ...(director.source.shots as any[])[0], id: "S2", story_order: 1,
-        subject_usages: [], visual: "An unrelated empty doorway." });
-    (director.source.segments as any[]).push({ id: "C2", shot_ids: ["S2"], mode: "T2VA" });
-    director.shotInputs.S2 = { keyframePolicy: "none", assetIds: [] };
-    director.sourceHash = directorHash(director.source);
+    }), director = directorWithTwoClips();
     const initial = service.edit("ep", { operationId: "auto-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
     const seeded = service.edit("ep", { operationId: "seed-prompts", expectedRevision: initial.revision,
@@ -156,13 +184,14 @@ test("independent Shot saves invalidate exactly one prompt and replay the saved 
     assert.equal(database.db.prepare("SELECT count(*) AS n FROM drama_pipeline_jobs WHERE episode_id='ep'").get()!.n, 0);
 });
 
-test("locked Clip saves do not enqueue doomed automatic or explicit refresh jobs", t => {
+test("locked Clip saves do not enqueue automatic or legacy refresh jobs", t => {
     const service = fixture(t), director = directorV2();
     (director.source.segments as any[])[0].locked = true;
     const initial = service.edit("ep", { operationId: "locked-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
+    // 旧返修 op 已从合同移除；提交旧形状在 schema 解析阶段即被拒绝，不推进 revision。
     assert.throws(() => service.edit("ep", { operationId: "locked-refresh", expectedRevision: initial.revision,
-        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线/);
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] } as any));
     assert.equal(service.get("ep").revision, initial.revision);
     const saved = service.edit("ep", { operationId: "locked-save", expectedRevision: initial.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "A new camera composition." } },
@@ -177,7 +206,7 @@ test("explicit Clip repair uses a complete direct prompt; retired refresh cannot
     const initial = service.edit("ep", { operationId: "refresh-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
     assert.throws(() => service.edit("ep", { operationId: "legacy-refresh", expectedRevision: initial.revision,
-        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线.*set_director_clip_prompt/);
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] } as any));
     assert.equal(service.get("ep").revision, initial.revision);
     const write = promptWrite("S1", "The visitor waits outside.");
     const saved = service.edit("ep", { operationId: "refresh-missing", expectedRevision: initial.revision, ops: [write] });
@@ -198,7 +227,7 @@ test("saving unchanged Shot content neither recompiles nor reports existing miss
     assert.deepEqual(saved.referenceSync || [], []);
 });
 
-test("a persisted legacy refresh recovers and applies compiled input once without submitting media", async t => {
+test("a persisted legacy refresh uses direct preparation and preserves the authored H3 prompt", async t => {
     let database!: BackendDatabase;
     const service = fixture(t, true, db => { database = db; }), director = directorV2();
     director.source.subject_registry = [];
@@ -217,35 +246,23 @@ test("a persisted legacy refresh recovers and applies compiled input once withou
     assert.equal(saved.clipRefresh, undefined, "new edits do not queue retired compiler jobs");
     const frozen = service.resolveSubjectPictureInputs("ep", saved.draft.director, ["C1"], true);
     const archived = service.clipRefreshStore("ep").register("pipeline-edit", saved.revision, initial.draft.director!, frozen, "C1");
-    let enqueues = 0, applications = 0;
     const prompt = "integrated_multimodal_description:\n[Shot 1] The door opens slowly.\n\noverall_soundscape:\nRoom tone.\n\nnon_diegetic_music:\nNone.\n";
-    const compilations = {
-        enqueue: () => { enqueues++; return { status: "succeeded", preparedId: "pipeline-prepared" }; },
-        getCompilation: (_id: string, _owner: string, _key: string, view?: string) => view === "targets"
-            ? { items: [{ targetId: "C1", status: "ready" }], total: 1 } : { status: "succeeded" },
-        apply: () => {
-            applications++;
-            const current = service.get("ep"), compiled = structuredClone(current.draft.director!);
-            const sha256 = promptHash(prompt);
-            compiled.artifacts = [{ id: "h3-C1", targetId: "C1", kind: "h3", status: "ready", prompt, sha256,
-                sourceHash: compiled.sourceHash, references: [], receipt: { sourceHash: compiled.sourceHash,
-                    promptHash: sha256, engineRuntimeId: compiled.engine.runtimeId, validator: "fixture" } }];
-            return service.edit("ep", { operationId: "pipeline-apply", expectedRevision: current.revision,
-                ops: [{ type: "set_director_production", director: compiled }] }, undefined, false, undefined, undefined, new Set(["C1"]));
-        },
-    };
-    const coordinator = new ClipRefreshCoordinator(service, compilations as any, "fixture");
+    const runner = new EpisodeProductionRunner(service, createStores(database), {} as any);
+    await runner.prepareTargets("ep", service.get("ep").revision, ["segment:C1"], "seed-h3-node");
+    const group = service.get("ep").draft.clipGroups.find(g => g.id === "C1")!;
+    database.applyCanvasProjectOperations("CANVAS_EP", undefined, [
+        { type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId, patch: { prompt } },
+    ], { runtimeWrite: true });
+    const coordinator = new ClipRefreshCoordinator(service, runner, "fixture");
     coordinator.wake("ep");
     await new Promise<void>(resolve => setImmediate(resolve));
     const job = service.clipRefreshStore("ep").get(archived.operationId)!;
     assert.equal(job.status, "succeeded");
-    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.deepEqual(job.application.referenceSync.map((item: any) => [item.targetId, item.status]), [["C1", "ready"]]);
     const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.type === "minimax-h3:video");
     assert.equal(node.metadata.segments[0].prompt, prompt);
-    assert.equal(service.clipRefreshStore("ep").byEditAll("pipeline-apply").length, 0, "applying compiled input must not queue another compile");
+    assert.deepEqual(service.get("ep").draft.director!.artifacts, [], "direct refresh must not create compiled artifacts");
     coordinator.wake("ep");
-    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.equal((productionWriteReceipt({ ok: true, production: { ...saved, clipRefreshes: [job] } }, { tool: "production_edit", input: { operationId: "pipeline-edit" } }) as any).mediaSubmitted, false);
 });
 
@@ -766,11 +783,18 @@ test("switching to an entity used by another Subject swaps bindings and preserve
     const current = service.get("ep"), subject = (current.draft.director!.source.subject_registry as any[]).find(item => item.id === "P")!;
     const selectedNode = productionLayoutStableId("production-entity", "episode", "ep", "character", "P2");
     const nextBinding = { id: "P_SELECTED_P2", assetId: "A2", sourceNode: { projectId: "CANVAS_EP", nodeId: selectedNode }, selection: { mode: "node_selection" }, provides: ["identity"], retain: ["selected identity"], exclude: [], applicableState: {}, defaultFor: ["identity"] };
-    const saved = service.edit("ep", { operationId: "swap-subject-bindings", expectedRevision: current.revision, ops: [{ type: "upsert_director_subject", subject: { ...subject, entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "P2" }, pictureBindings: [nextBinding] } }] });
+    const invalid = {operationId:"implicit-swap",expectedRevision:current.revision,ops:[{type:"upsert_director_subject",subject:{...subject,entityRef:{ownerKind:"episode",ownerId:"ep",kind:"character",id:"P2"},pictureBindings:[nextBinding]}}]};
+    assert.throws(()=>service.edit("ep",invalid), /SHARED_SOURCE_OCCUPIED/);
+    assert.deepEqual(service.get("ep").draft,current.draft);
+    const oldSecond = (current.draft.director!.source.subject_registry as any[]).find(s=>s.id === "OTHER");
+    const saved = service.edit("ep", {operationId:"swap-subject-bindings",expectedRevision:current.revision,ops:[{type:"swap_subject_entities_v2",
+        left:{subjectId:"P",assetPlanId:"A1",entityRef:subject.entityRef,source:null,pictureBindings:subject.pictureBindings},
+        right:{subjectId:"OTHER",assetPlanId:"A2",entityRef:oldSecond.entityRef,source:null,pictureBindings:oldSecond.pictureBindings},leftSelection:null,rightSelection:null,
+        picturePairs:[{leftId:"P_ID",rightId:"P2_ID"}],confirmed:true}] });
     const subjects = saved.draft.director!.source.subject_registry as any[];
     assert.equal(subjects.find(item => item.id === "P")!.entityRef.id, "P2");
     assert.equal(subjects.find(item => item.id === "OTHER")!.entityRef.id, "P");
-    assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["P_SELECTED_P2"]);
+    assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["P2_ID"]);
     assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[1].pictureBindingIds, ["P_ID"]);
 });
 
@@ -903,4 +927,245 @@ test("v2 Shot saves existing picture bindings and keyframes through separate sou
     assert.deepEqual(explicitClear.context.resolvedSubjectUsages[0].pictureBindings, []);
     assert.deepEqual(resolveSubjectPictureBindingIds(explicitSubject, explicitUsage).bindingIds, []);
     assert.deepEqual((service.get("ep").draft.director!.source.subject_registry as any[])[0].pictureBindings.map((binding: any) => binding.id).sort(), ["P_ALT", "P_ID"]);
+});
+
+test("formal Shot Picture edits distinguish planned source nodes from claims on an exact archived result", async t => {
+    const service = fixture(t, true, (db, directory) => {
+        const filePath = path.join(directory, "valid.png");
+        fs.writeFileSync(filePath, Buffer.from("picture"));
+        db.upsertMediaFile({ storageKey: "image:chosen", filePath, mimeType: "image/png", bytes: 7, width: 1, height: 1, durationMs: null, createdAt: new Date().toISOString() });
+        const images = [{ id: "valid", storageKey: "image:chosen" }];
+        db.applyCanvasProjectOperations("CANVAS_EP", undefined, [
+            { type: "add_node", id: "EMPTY", nodeType: "character", position: { x: 0, y: 0 }, metadata: { characterImages: [] } },
+            { type: "add_node", id: "FILLED", nodeType: "character", position: { x: 0, y: 0 }, metadata: { characterImages: images, characterPrimaryIndex: 0 } },
+        ], { runtimeWrite: true });
+    });
+    const director = directorV2(), source = director.source as any;
+    const subject = source.subject_registry[0], base = subject.pictureBindings[0];
+    subject.pictureBindings = [
+        { ...base, id: "planned", assetId: "DRAFT", sourceNode: { projectId: "CANVAS_EP", nodeId: "EMPTY" }, selection: { mode: "node_selection" } },
+        { ...base, id: "gone", assetId: "EXACT", sourceNode: { projectId: "CANVAS_EP", nodeId: "EMPTY" }, selection: { mode: "selected_result", resultId: "absent" }, defaultFor: [] },
+        { ...base, id: "valid", assetId: "VALID", sourceNode: { projectId: "CANVAS_EP", nodeId: "FILLED" }, selection: { mode: "selected_result", resultId: "valid" }, defaultFor: [] },
+    ];
+    const usage = { ...source.shots[0].subject_usages[0], pictureBindingMode: "explicit", pictureBindingIds: [] };
+    source.shots[0].subject_usages = [usage];
+    director.sourceHash = directorHash(source);
+    const saved = await service.edit("ep", { operationId: "seed-selection-options", ops: [{ type: "set_director_production", director }] });
+    const request = (operationId: string, selected: string[]) => ({ operationId, ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { subject_usages: [{ ...usage, pictureBindingIds: selected }] } }] });
+    const planned = request("planned-selection", ["planned"]);
+    const advisory = await service.preflight("ep", { action: "edit", request: planned });
+    assert.equal(advisory.valid, true);
+    assert.ok(advisory.diagnostics.some(item => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.severity === "warning" && item.path.includes("planned")));
+    const committed = await service.edit("ep", planned);
+    assert.equal(committed.revision, saved.revision + 1);
+    assert.ok(productionWriteReceipt(committed).writeDiagnostics?.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("planned")));
+    const broken = request("pinned-selection", ["planned", "gone"]);
+    const rejected = await service.preflight("ep", { action: "edit", request: broken });
+    assert.equal(rejected.valid, false);
+    assert.ok(rejected.diagnostics.some(item => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("gone")));
+    await assert.rejects(async () => service.edit("ep", broken), (error: any) => error.diagnostics.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING" && item.path.includes("gone")));
+    assert.equal(service.get("ep").revision, committed.revision);
+    const scopedReplace = { operationId: "same-selection-via-scoped-replace", ops: [{ type: "replace_director_clip_storyboard", segmentId: "C1",
+        patch: true, shots: [{ id: "S1", subject_usages: [{ ...usage, pictureBindingIds: ["gone"] }] }] }] };
+    await assert.rejects(async () => service.edit("ep", scopedReplace), (error: any) => error.diagnostics.some((item: any) => item.code === "SUBJECT_IMAGE_RESULT_MISSING"));
+    assert.equal(service.get("ep").revision, committed.revision);
+    const fixed = await service.edit("ep", request("pinned-selection", ["planned", "valid"]));
+    assert.equal(fixed.revision, committed.revision + 1);
+    assert.equal(productionWriteReceipt(fixed).writeDiagnostics, undefined, "unchanged planned selections do not warn again");
+    assert.deepEqual((fixed.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["planned", "valid"]);
+    const text = await service.edit("ep", { operationId: "unrelated", ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { title: "Another title" } }] });
+    assert.equal(productionWriteReceipt(text).writeDiagnostics, undefined);
+});
+
+
+test("HTTP MCP draft readiness offers exact identity repairs and applies two selected Clip shots atomically", async t => {
+    let db!: BackendDatabase;
+    const service = fixture(t, true, (database, directory) => {
+        db = database;
+        const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO7sAAAAASUVORK5CYII=", "base64");
+        const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+        for (const [nodeId, storageKey] of [["IMAGE_P", "image:identity"], ["WARDROBE", "image:costume"], ["COUPLED", "image:coupled"]]) {
+            const filePath = path.join(directory, nodeId + ".png");
+            fs.writeFileSync(filePath, bytes);
+            db.upsertMediaFile({ storageKey, filePath, mimeType: "image/png", bytes: bytes.length, sha256: digest, width: 1, height: 1, durationMs: null, createdAt: new Date().toISOString() });
+            db.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "add_node", id: nodeId, nodeType: "image", position: { x: 0, y: 0 }, metadata: { storageKey } }], { runtimeWrite: true });
+        }
+    });
+    const director = directorWithTwoClips(), source = director.source as any;
+    const [identity] = source.subject_registry[0].pictureBindings;
+    identity.selection = { mode: "node_selection" };
+    identity.applicableState = { F1: "outside" };
+    source.subject_registry[0].pictureBindings.push(
+        { ...identity, id: "P_OUTFIT", assetId: "A_OUTFIT", sourceNode: { projectId: "CANVAS_EP", nodeId: "WARDROBE" },
+            provides: ["clothing"], defaultFor: ["clothing"], applicableState: {} },
+        { ...identity, id: "P_COUPLED", assetId: "A_COUPLED", sourceNode: { projectId: "CANVAS_EP", nodeId: "COUPLED" },
+            provides: ["identity", "clothing"], defaultFor: [], applicableState: { F1: "inside" } },
+    );
+    source.ledger.facts[0].allowed_values.push("inside");
+    source.ledger.facts[0].value_descriptions.inside = "The character is inside.";
+    const outside = { ...source.shots[0].subject_usages[0], pictureBindingIds: ["P_OUTFIT"],
+        referencePurpose: ["identity", "clothing"], stateRequirements: [{ factId: "F1", value: "outside" }] };
+    source.shots[0].subject_usages = [outside];
+    source.shots[1].subject_usages = [structuredClone(outside)];
+    source.shots[0].duration_frames = source.shots[1].duration_frames = 120;
+    source.segments[1].mode = "Ref2VA";
+    const coupled = { ...structuredClone(outside), pictureBindingIds: ["P_COUPLED"], stateRequirements: [{ factId: "F1", value: "inside" }] };
+    source.shots.push({ ...source.shots[1], id: "S3", story_order: 2, subject_usages: [coupled] });
+    source.segments.push({ id: "C3", shot_ids: ["S3"], mode: "Ref2VA" });
+    director.sourceHash = directorHash(director.source);
+    const initial = service.edit("ep", { operationId: "identity-fixture", ops: [{ type: "set_director_production", director }] });
+    const existingCostume = { id: "costume-slot", assetId: "A_OUTFIT", subjectId: "P", pictureBindingId: "P_OUTFIT", picturePurpose: ["clothing"],
+        storageKey: "image:costume", sourceNodeId: "WARDROBE", label: "<Picture 1>", role: "character_identity",
+        mediaType: "image", usage: "reference", enabled: true };
+    const authoredPrompt = h3Prompt("0–5s: The visitor keeps the clothing shown in <Picture 1>.");
+    const targetGroups = initial.draft.clipGroups.filter(group => group.id !== "C3");
+    const canvasClips = () => targetGroups.map(group => {
+        const node = (db.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(item => item.id === group.nodeId);
+        return node.metadata.segments.find((item: any) => item.id === group.segmentId);
+    });
+    db.applyCanvasProjectOperations("CANVAS_EP", undefined, targetGroups.map(group => ({
+        type: "update_h3_segment" as const, nodeId: group.nodeId!, segmentId: group.segmentId!,
+        patch: { taskMode: "ref2va", prompt: authoredPrompt, referenceBindings: [existingCostume], referenceOrder: ["costume-slot"] },
+    })), { runtimeWrite: true });
+    const app = express(); app.use(express.json());
+    app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [] }));
+    registerDramaProductionRoutes(app, service);
+    const config = { url: "", token: "fixture", port: 0, origins: [] };
+    const routes = registerBackendMcpHttpRoutes(app, config);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    config.url = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`;
+    const client = new Client({ name: "identity-suggestions", version: "1" });
+    t.after(async () => {
+        await client.close(); await routes.closeAll(); server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    });
+    await client.connect(new StreamableHTTPClientTransport(new URL(config.url + "/mcp?profile=production")));
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === "production_edit"));
+    const call = async (name: string, input: Record<string, unknown>) => {
+        const result = await client.callTool({ name, arguments: { kind: "episode", id: "ep", ...input } });
+        assert.notEqual(result.isError, true, JSON.stringify(result));
+        return JSON.parse((result.content as any[])[0].text);
+    };
+    const summary = (await call("production_get_readiness", { pageSize: 1 })).readiness;
+    assert.equal(summary.identityPictureSuggestionCount, 2);
+    assert.equal(summary.nextIdentityPictureRead.tool, "production_get_readiness");
+    assert.equal(summary.nextIdentityPictureRead.input.view, "identity_suggestions");
+    const firstPage = (await call(summary.nextIdentityPictureRead.tool, summary.nextIdentityPictureRead.input)).readiness;
+    assert.deepEqual(firstPage.targets.map((row: any) => row.id), ["segment:C1"]);
+    assert.ok(firstPage.nextCursor);
+    const secondPage = (await call("production_get_readiness", { view: "identity_suggestions", pageSize: 1, cursor: firstPage.nextCursor })).readiness;
+    assert.deepEqual(secondPage.targets.map((row: any) => row.id), ["segment:C2"]);
+    assert.equal(secondPage.nextCursor, null);
+    const scoped = (await call("production_get_readiness", { view: "identity_suggestions", targetIds: ["segment:C2", "segment:gone"] })).readiness;
+    assert.deepEqual(scoped.targets.map((row: any) => row.id), ["segment:C2"]);
+    assert.deepEqual(scoped.unmatchedTargetIds, ["segment:gone"]);
+    const readiness = (await call("production_get_readiness", { view: "targets" })).readiness as ReturnType<typeof service.workflowReadiness>;
+    const targets = readiness.targets.filter(target => target.kind === "segment");
+    const suggestions = [...firstPage.targets, ...secondPage.targets]
+        .flatMap((target: typeof targets[number]) => target.identityPictureSuggestions ?? []);
+    const blockedRequest = { runId: "refuses-missing-identity", idempotencyKey: "refuses-missing-identity", expectedRevision: initial.revision,
+        inputBasis: "canvas", targets: ["segment:C1"] };
+    const generationPreview = (await call("production_preflight", { action: "generate", request: blockedRequest })).preflight;
+    assert.equal(generationPreview.generationReady, false);
+    assert.equal(generationPreview.batch.status, "blocked");
+    assert.ok(generationPreview.nextActions.some((action: any) => action.tool === "production_get_readiness"
+        && action.input.view === "identity_suggestions" && action.input.targetIds.join(",") === "segment:C1"));
+    assert.throws(() => service.startBatch("ep", { ...blockedRequest, expectedPlanHash: generationPreview.planHash }),
+        error => (error as any).diagnostics?.some((item: any) => item.code === "PRODUCTION_MEDIA_DEPENDENCY" && item.targetId === "segment:C1"));
+    assert.equal(service.listBatches("ep").length, 0);
+    assert.deepEqual(suggestions.map(item => [item.segmentId, item.shotId, item.subjectId, item.pictureBindingId, item.expectedPictureBindingIds]),
+        [["C1", "S1", "P", "P_ID", ["P_OUTFIT"]], ["C2", "S2", "P", "P_ID", ["P_OUTFIT"]]]);
+    assert.equal(targets.find(target => target.targetId === "C1")?.status, "blocked");
+    assert.ok(targets.find(target => target.targetId === "C1")?.blockers.some(message => message.includes("已选图片绑定")));
+
+    const write = (operationId: string, selected: typeof suggestions) => ({
+        operationId, expectedRevision: initial.revision, ops: [{ type: "apply_director_identity_picture_suggestions", suggestions: selected }],
+    });
+    const currentUsages = () => (service.get("ep").draft.director!.source.shots as any[]).map(shot => shot.subject_usages[0]);
+    const before = currentUsages();
+    const canvasRevision = db.getCanvasProjectRevision("CANVAS_EP");
+    const stale = write("outfit-conflict", [suggestions[0], { ...suggestions[1], expectedPictureBindingIds: ["P_COUPLED"] }]);
+    assert.throws(() => service.edit("ep", stale), /建议已变化/);
+    const wrongEpisode = write("wrong-episode", [suggestions[0], { ...suggestions[1], shotId: "EP4-S2" }]);
+    assert.throws(() => service.edit("ep", wrongEpisode), /标记为第 4 集/);
+    assert.deepEqual(currentUsages(), before);
+    assert.equal(service.get("ep").revision, initial.revision);
+    assert.equal(db.getCanvasProjectRevision("CANVAS_EP"), canvasRevision);
+    assert.equal(service.operationReceipt("ep", stale.operationId), undefined);
+
+    const requested = write("exact-identity-batch", suggestions);
+    const mixed = { ...requested, operationId: "mixed-identity", ops: [...requested.ops, { type: "set_settings", patch: { parallelScenes: true } }] };
+    const mixedPreview = (await call("production_preflight", { action: "edit", request: mixed, view: "diagnostics" })).preflight;
+    assert.equal(mixedPreview.valid, false);
+    assert.ok(JSON.stringify(mixedPreview).includes("IDENTITY_SUGGESTION_MIXED_EDIT"));
+    assert.throws(() => service.edit("ep", mixed), /同一个操作中单独提交/);
+    const preview = (await call("production_preflight", { action: "edit", request: requested })).preflight;
+    assert.equal(preview.valid, true);
+    assert.equal(preview.generationReady, false);
+    assert.deepEqual(preview.identityPicturePreview, { suggestionCount: 2, shotCount: 2, targetCount: 2,
+        updatedCanvasTargetCount: 2, alreadyBoundCanvasTargetCount: 0, sourceOnlyTargetCount: 0 });
+    assert.deepEqual(currentUsages(), before);
+    assert.equal(service.get("ep").revision, initial.revision);
+    assert.equal(db.getCanvasProjectRevision("CANVAS_EP"), canvasRevision);
+    assert.equal(service.operationReceipt("ep", requested.operationId), undefined);
+    const archived = db.getMediaFile("image:identity")!;
+    const imageBytes = fs.readFileSync(archived.filePath);
+    fs.unlinkSync(archived.filePath);
+    const missingPreview = (await call("production_preflight", { action: "edit", request: requested, view: "diagnostics" })).preflight;
+    assert.equal(missingPreview.valid, false);
+    assert.equal(missingPreview.identityPicturePreview, undefined);
+    assert.ok(JSON.stringify(missingPreview).includes("SUBJECT_IMAGE_NOT_ARCHIVED"));
+    assert.throws(() => service.edit("ep", requested), /尚未归档/);
+    assert.deepEqual(currentUsages(), before);
+    assert.equal(db.getCanvasProjectRevision("CANVAS_EP"), canvasRevision);
+    assert.equal(service.operationReceipt("ep", requested.operationId), undefined);
+    fs.writeFileSync(archived.filePath, imageBytes);
+    const writeResult = await call("production_edit", requested);
+    const receipt = writeResult.production;
+    assert.equal(writeResult.nextRead.tool, "production_get_readiness");
+    assert.deepEqual(writeResult.nextRead.input.targetIds, ["segment:C1", "segment:C2"]);
+    const updated = service.get("ep");
+    assert.equal(receipt.revision, initial.revision + 1);
+    assert.ok(!JSON.stringify(receipt).includes("unrelated archived production notes"));
+    assert.equal(updated.revision, receipt.revision);
+    assert.ok(Number(db.getCanvasProjectRevision("CANVAS_EP")) > Number(canvasRevision));
+    for (const clip of canvasClips()) {
+        assert.equal(clip.prompt, authoredPrompt);
+        assert.deepEqual(clip.referenceBindings.map((binding: any) => [binding.pictureBindingId, binding.storageKey]), [
+            ["P_OUTFIT", "image:costume"], ["P_ID", "image:identity"],
+        ]);
+        assert.equal(clip.referenceOrder[0], "costume-slot");
+    }
+    assert.equal(updated.draft.director?.assets.A1.storageKey, "image:identity");
+    assert.deepEqual(currentUsages(), [
+        { ...before[0], pictureBindingMode: "explicit", pictureBindingIds: ["P_OUTFIT", "P_ID"] },
+        { ...before[1], pictureBindingMode: "explicit", pictureBindingIds: ["P_OUTFIT", "P_ID"] },
+        before[2],
+    ]);
+    const verified = (await call(writeResult.nextRead.tool, writeResult.nextRead.input)).readiness as ReturnType<typeof service.workflowReadiness>;
+    assert.deepEqual(verified.targets.map(target => target.id), ["segment:C1", "segment:C2"]);
+    assert.ok(verified.targets.every(target => !target.identityPictureSuggestions?.length));
+    const noSuggestions = (await call("production_get_readiness", { view: "identity_suggestions" })).readiness;
+    assert.equal(noSuggestions.identityPictureSuggestionCount, 0);
+    const expired = await client.callTool({ name: "production_get_readiness", arguments: { kind: "episode", id: "ep",
+        view: "identity_suggestions", pageSize: 1, cursor: firstPage.nextCursor } });
+    assert.equal(expired.isError, true);
+    assert.match(JSON.stringify(expired), /READ_CURSOR_EXPIRED/);
+    assert.equal((await call("production_edit", requested)).production.replayed, true);
+    assert.equal(service.get("ep").revision, updated.revision);
+    assert.equal(db.db.prepare("SELECT COUNT(*) AS count FROM tasks").get()?.count, 0);
+});
+
+test("identity suggestion cannot promote clothes, guess a candidate, or add a competing coupled outfit", () => {
+    const usage = { presentation: "visible", referencePurpose: ["identity", "clothing"], pictureBindingIds: ["COSTUME"] };
+    const binding = (id: string, provides: string[], applicableState = {}) => ({ id, provides, applicableState });
+    const costume = binding("COSTUME", ["clothing"]), identity = binding("PERSON", ["identity"]);
+    const select = (pictureBindings: unknown[], context = usage) => resolveSubjectPictureBindingIds({ id: "P", kind: "character", pictureBindings }, context);
+    assert.equal(select([costume, identity]).identitySuggestion, "PERSON");
+    assert.equal(select([costume]).identitySuggestion, undefined);
+    assert.equal(select([costume, identity, binding("SECOND", ["identity"])]).identitySuggestion, undefined);
+    assert.equal(select([costume, binding("WRONG_STATE", ["identity"], { stage: "future" })]).identitySuggestion, undefined);
+    assert.equal(select([costume, binding("COUPLED", ["identity", "clothing"])]).identitySuggestion, undefined);
+    assert.equal(select([costume, identity], { ...usage, pictureBindingIds: ["ABSENT", "COSTUME"] }).identitySuggestion, undefined);
+    assert.equal(select([costume, identity], { ...usage, pictureBindingIds: [], pictureBindingMode: "explicit" } as typeof usage).identitySuggestion, undefined);
 });

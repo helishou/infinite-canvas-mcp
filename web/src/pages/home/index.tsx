@@ -435,7 +435,7 @@ function HomeWorkbench() {
         return () => { document.body.style.overflow = previous; };
     }, [threadOverlayOpen]);
     // 画布覆盖层（z-900）打开时同样给出制作台/画布视图切换器：首页没有制作台工作台，
-    // 「切回制作台视图」按当前画布归属导航——分集画布进分集制作台，共享资产画布进剧目规划。
+    // 「切回制作台视图」按当前画布归属导航——分集画布进分集制作台，共享资产画布进新版制作台。
     const overlayOwner = overlayProjectId ? data.canvasOwners.get(overlayProjectId) : undefined;
     const overlayEpisode = overlayProjectId ? data.canvasEpisodes.get(overlayProjectId) : undefined;
     const canSwitchToProduction = Boolean(canvasHost?.visible && overlayProjectId && (overlayOwner || overlayEpisode));

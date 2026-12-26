@@ -86,6 +86,15 @@ try {
         if (pathname === "/settings/data/prompt-sources") json.value = { sources: [], schedule: { intervalMinutes: 0 } };
         if (pathname === "/drama/projects/recent/episodes") json.episodes = [recent];
         if (pathname === "/drama/projects/older/episodes") json.episodes = [unbound, episode];
+        if (pathname === "/canvas/folders" && request.method() === "POST") {
+            const body = request.postDataJSON();
+            assert.equal(body.id, "older"); assert.equal(body.expectedPlanningUpdatedAt, folders[1].updatedAt);
+            assert.deepEqual(body.productionPlan.topic.themes, ["仙侠", "奇幻"]);
+            assert.equal(body.sharedAssetCanvasId, "shared");
+            Object.assign(folders[1], body); json.folder = folders[1];
+        }
+        if (pathname === "/drama/older/planning/chapters") json.chapters = [{ id: "canonical-chapter", chapterIndex: 1, title: "雨巷", body: "按章保存的原文", revision: 2 }];
+        if (pathname.endsWith("/stage")) Object.assign(json, { states: [], next: { stage: "topic", action: "补齐选题", skill: "", skillPath: "", gaps: [] } });
         if (pathname === "/drama/episodes/ep1") Object.assign(json, { episode: unbound, canvas: null });
         if (pathname === "/drama/episodes/ep2") Object.assign(json, { episode, canvas: { id: episode.canvasId, nodes: [], connections: [] } });
         if (pathname === "/canvas/projects/shared") json.project = { id: "shared", revision: 1, nodes: [
@@ -110,6 +119,37 @@ try {
         } };
         await route.fulfill({ json });
     });
+
+    for (const alias of ["/production", "/drama", "/director", "/drama/scenes/old-scene/production", "/drama/episodes/ep2/production"]) {
+        await page.goto(origin + alias + "?dramaId=older&episodeId=ep2&workspace=shots#resume", { waitUntil: "domcontentloaded" });
+        await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("dramaId") === "older"
+            && url.searchParams.get("episodeId") === "ep2" && url.searchParams.get("workspace") === "shots" && url.hash === "#resume");
+        await page.locator("[data-studio-episode-header] h2").filter({ hasText: episode.title }).waitFor();
+        assert.equal(await page.getByRole("tab", { name: "Clip组合", exact: true }).count(), 0);
+    }
+    // Source-import landing and planning-topic recovery are rendered inside Studio.
+    await page.goto(origin + "/production?dramaId=older&episodeId=ep2&workspace=series&seriesView=planning&seriesTab=source", { waitUntil: "domcontentloaded" });
+    await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("episodeId") === "ep2"
+        && url.searchParams.get("workspace") === "story" && !url.searchParams.has("seriesView"));
+    assert.equal(await page.getByRole("dialog", { name: "剧目规划" }).count(), 0);
+    await page.goto(origin + "/production?dramaId=older&episodeId=ep2&workspace=series&seriesView=planning&seriesTab=topic", { waitUntil: "domcontentloaded" });
+    const work = page.locator("[data-studio-work-details]");
+    await work.getByRole("textbox", { name: "一句话故事" }).waitFor();
+    await work.getByText("原著章节", { exact: true }).click();
+    await work.getByRole("textbox", { name: "章节正文" }).waitFor();
+    assert.equal(await work.getByRole("textbox", { name: "章节正文" }).inputValue(), "按章保存的原文");
+    assert.equal(await page.getByRole("dialog").count(), 0);
+    await work.getByRole("textbox", { name: "一句话故事" }).fill("验收作品资料");
+    await work.getByRole("textbox", { name: "题材" }).fill("仙侠、奇幻");
+    await work.getByRole("button", { name: "保存作品资料" }).click();
+    await work.getByRole("button", { name: "编辑作品资料" }).waitFor();
+    assert.deepEqual(writes.splice(0), ["/canvas/folders"]);
+    await page.reload();
+    await work.getByRole("textbox", { name: "一句话故事" }).waitFor();
+    assert.equal(await work.getByRole("textbox", { name: "一句话故事" }).inputValue(), "验收作品资料");
+    await page.goto(origin + "/director/canvas2?workspace=assets#resume", { waitUntil: "domcontentloaded" });
+    await page.waitForURL(url => url.pathname === "/canvas/canvas2" && url.searchParams.get("workspace") === "assets" && url.hash === "#resume");
+    console.log("PASS retired links use native Studio; work settings survive reload, existing chapters accessible");
 
     await page.goto(origin + "/drama-studio?dramaId=recent&episodeId=recent-ep", { waitUntil: "domcontentloaded" });
     console.log("Opened Studio");
@@ -236,7 +276,7 @@ try {
     assert.deepEqual(writes, []);
     console.log("PASS mismatched context rejected, unbound episode opened and stale follow superseded; no generation or business writes");
 } catch (error) {
-    console.error({ url: page?.url(), results, writes, errors, text: (await page?.locator("body").innerText())?.slice(0, 600) });
+    console.error({ url: page?.url(), results, writes, errors, text: (await page?.locator("body").innerText({ timeout: 2000 }).catch(() => ""))?.slice(0, 1800) });
     throw error;
 } finally {
     await browser?.close();

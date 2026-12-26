@@ -48,12 +48,12 @@ function setup(t: TestContext) {
         reads = 0;
         const result = pipeline.status(dramaId) as {
             jobs: Array<{ id: string; waitReason: string }>;
-            segmentJobs: Array<{ id: string; waitReason: string }>;
+            segmentJobs: Array<{ id: string; waitReason: string; waitKind: string; status: string }>;
         };
         assert.equal(reads, 1);
         return result;
     };
-    return { store, scheduler, dramaId, enqueue, status, dispatch };
+    return { pipeline, store, scheduler, dramaId, enqueue, status, dispatch };
 }
 
 test("领取只能使用当前队列快照，直写任务切换后旧选择失效", t => {
@@ -73,7 +73,12 @@ test("领取只能使用当前队列快照，直写任务切换后旧选择失�
 });
 
 test("等待说明和实际派发共用同集同段提示词、上一段视频与合成门槛", t => {
-    const { store, enqueue, dispatch, status } = setup(t);
+    const { pipeline, store, enqueue, dispatch, status } = setup(t);
+    let promptSaved = false;
+    (pipeline as any).segmentQueueReader = {
+        readPromptInputs: () => new Map([["s1", { clipId: "clip1", issue: promptSaved ? null : { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空" } }]]),
+        readVideoDependencies: () => new Map([["s1", { previousSegmentId: "s0", previousCanvasSegmentId: "clip0", previousReady: store.job("prev")?.status === "succeeded" }]]),
+    };
     for (const kind of ["prompts", "video"]) {
         enqueue(kind, kind);
         store.succeed(kind, {});
@@ -82,12 +87,17 @@ test("等待说明和实际派发共用同集同段提示词、上一段视频�
     store.succeed("other", {});
     enqueue("next", "segment_video", 1);
     enqueue("render", "render");
-    const reason = () => status().segmentJobs.find(row => row.id === "seg:ep1:s1:video")!.waitReason;
+    const current = () => status().segmentJobs.find(row => row.id === "seg:ep1:s1:video")!;
+    const reason = () => current().waitReason;
+    assert.equal(current().waitKind, "input");
+    assert.equal(current().status, "queued");
     assert.match(reason(), /本段视频提示词/);
     assert.deepEqual(dispatch(), []);
     enqueue("prompt", "segment_prompt", 1);
     store.succeed("prompt", {});
-    assert.match(reason(), /上一段/);
+    promptSaved = true;
+    assert.match(reason(), /上一画布 Clip/);
+    assert.equal(current().waitKind, "upstream");
     assert.deepEqual(dispatch(), []);
     enqueue("prev", "segment_video", 0);
     store.succeed("prev", {});

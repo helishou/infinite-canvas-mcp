@@ -1,16 +1,16 @@
 # Clip 规格、生成与连续性
 
-触发：规划 Segment、编译视频、调整 Clip 参数或生成视频。使用当前激活 Acheng 的 shots/model/continuity 合同。4–12 秒窗口和启动画幅见[适配核心](acheng-canvas-adapter.md)；编译见[源稿编译与发布](canvas-compilation.md)，任务操作另读[运行与恢复](canvas-production-runs.md)。
+触发：规划 Segment、撰写 Clip 提示词、调整 Clip 参数或生成视频。使用当前激活 Acheng 的 shots/model/continuity 合同。4–12 秒窗口和启动画幅见[适配核心](acheng-canvas-adapter.md)；提示词写回见[源稿、提示词与发布](canvas-compilation.md)，任务操作另读[运行与恢复](canvas-production-runs.md)。
 
 ## 生成参数与交付规格
 
 用户要求沿用默认参数时，H3 Clip 采用 h3ParameterPolicy=defaults，仅按制作稿指定画幅、时长、模式和连续性边界；模型、VAE、LoRA、采样、分辨率与放大消费 Backend 保存默认值。用户明确调整生成参数时采用 overrides。新节点须加载保存默认值；同步正文和参考不覆盖已有用户配置。每次新运行冻结默认快照，途中修改默认值不改变原批次。
 
-用户确认的视觉风格保存到正式 `segments[].styleTemplateId`，使用登记模板 ID 或 null；不要把模板正文搬进源稿。画布与正式稿冲突时，读取精确 nodeId/segmentId、风格和 canvas revision，经 `adopt_director_clip_style` 明确采用用户修改，并在同批 ops 登记受影响目标刷新，由 Backend 按目标 scope 编译、应用并检查 referenceSync；只有结构性调整或明确独立编译才手工 compile 并预览发布；不能自动覆盖其他人工编辑。编辑、准备和发布工具读取短回执；源对象用 sourceSection/targetIds，连续性条目用 `ledger.facts/events/requirements/coverage` 定向读取，不搬运整稿来修改单条。
+用户确认的视觉风格保存到正式 `segments[].styleTemplateId`，使用登记模板 ID 或 null；不要把模板正文搬进源稿。画布与正式稿冲突时，读取精确 nodeId/segmentId、风格和 canvas revision，经 `adopt_director_clip_style` 明确采用用户修改，，核对受影响目标的参考与 referenceSync，按需直写并回读当前 Clip 正文；不能自动覆盖其他人工编辑。编辑、准备和发布工具读取短回执；源对象用 sourceSection/targetIds，连续性条目用 `ledger.facts/events/requirements/coverage` 定向读取，不搬运整稿来修改单条。
 
 通过 h3_preview_run 或 canvas_validate_generation 核对生效值、来源、预计一采/二采尺寸、正式画幅和参考映射。使用与提交一致的范围与参数，提交携带 expectedPlanHash 和稳定 idempotencyKey；过期预检回读后重新准备，未知提交结果先恢复原幂等键。不擅自换模型、关闭 LoRA/放大、降规格或关闭确认开关来通过检查。
 
-正式镜头 ID、分镜轨顺序/时长、真实节点与 storageKey 必须一致；同图复用保留不同镜头身份。身份参考只继承脸、发型和指定服装，分镜帧只锚定其指定镜头的入镜构图/状态；真实画面与用途需实际查看。修改引用编号时保留完整导演源与逐字对白，用锁定脚本重算相关提示词和回执后再发布，禁止用摘要替代。Backend 核对源稿与正文哈希，并检查镜头覆盖的正式对白是否进入本段。
+正式镜头 ID、分镜轨顺序/时长、真实节点与 storageKey 必须一致；同图复用保留不同镜头身份。身份参考只继承脸、发型和指定服装，分镜帧只锚定其指定镜头的入镜构图/状态；真实画面与用途需实际查看。修改引用编号时保留完整导演源与逐字对白，定向写回并核对实际 Clip 正文及有序参考后再发布，禁止用摘要替代。Backend 核对源稿与正文哈希，并检查镜头覆盖的正式对白是否进入本段。
 
 工作流预计尺寸和归档媒体实测尺寸分别记录，一采和二采按各自规格核对。规格错误或无法测量时保留原媒体与任务，标记失败并停止剩余提交，不替换旧活动成片、不自动返修。参数就绪、已提交、技术收口和用户验收分别报告。
 

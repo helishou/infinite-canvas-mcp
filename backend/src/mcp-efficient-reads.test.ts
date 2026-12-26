@@ -43,6 +43,17 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
     const catalog = (await client.listTools()).tools;
     assert.ok(catalog.find(tool => tool.name === "canvas_get_state")!.inputSchema.properties!.projection);
     assert.ok(catalog.find(tool => tool.name === "h3_get_clip")!.inputSchema.properties!.segmentIds);
+    const graphSnapshot = t.mock.method(db, "getCanvasProject");
+    const graph = value(await call("canvas_get_state", { projectId: "efficient", view: "graph", nodeOffset: 12, nodeLimit: 2 }));
+    assert.deepEqual(graph.nodes.map((node: any) => node.id), ["filler-9", "h3"]);
+    assert.equal(graph.nodeCount, 14);
+    assert.equal(graph.nodeOffset, 12);
+    assert.equal(graph.truncated, false);
+    assert.equal(graph.connections.length, 1);
+    assert.equal(graphSnapshot.mock.callCount(), 0, "layout pages must never load the whole canvas");
+    const graphWire = await (await fetch(url + "/canvas/projects/efficient?view=mcp-graph&nodeOffset=12&nodeLimit=2", { headers: { Authorization: "Bearer fixture" } })).text();
+    assert.ok(Buffer.byteLength(graphWire) < 2048 && !graphWire.includes("private prompt"));
+    graphSnapshot.mock.restore();
     const fullResult = await call("canvas_get_state", { projectId: "efficient", nodeIds: ["actor"] });
     assert.ok(value(fullResult).nodes[0].metadata.history);
     assert.equal(value(fullResult).connections.length, 1);

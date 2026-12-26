@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BackendClient } from "./backend-client.js";
+import { BackendClient, type H3StatusQuery } from "./backend-client.js";
 import type { ComfyModelCatalog, ComfyPreset } from "./comfyui-types.js";
 import type { RuntimeTask, RuntimeTaskEvent } from "./types.js";
 import type { ModelCatalogRead } from "./model-catalog.js";
@@ -33,7 +33,7 @@ export function createBackendClient(backendUrl: string, env: Record<string, stri
 
 /** ComfyUI 能力客户端：Backend 是唯一实现。 */
 export type ComfyUiClient = {
-    status(): Promise<Record<string, unknown>>;
+    status(query?: H3StatusQuery): Promise<Record<string, unknown>>;
     models(signal?: AbortSignal): Promise<ComfyModelCatalog>;
     modelCatalog?(input: ModelCatalogRead): Promise<unknown>;
     presets(): ComfyPreset[];
@@ -46,7 +46,7 @@ export type ComfyUiClient = {
 /** backend 侧 ComfyUI 客户端（HTTP 到总后台 /comfy/*）。 */
 export function backendComfyUi(client: BackendClient, presets: () => ComfyPreset[]): ComfyUiClient {
     return {
-        status: () => client.comfyStatus(),
+        status: (query) => client.comfyStatus(query),
         models: (signal) => client.comfyModels(signal),
         modelCatalog: (input) => {
             const params = new URLSearchParams();

@@ -27,7 +27,7 @@ import { flushAgentPromptQueue, hydrateAgentPromptQueue, useAgentStore, type Age
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { discoverBackendToken, editEpisodeProduction, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionReadiness, type BackendTokenResponse } from "@/services/backend-api";
-import { markProductionEntry, productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
+import { productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { productionObjectForPresentation, productionObjectPath, productionObjectPrompt } from "@/lib/production-object";
@@ -166,7 +166,7 @@ function conversationBootstrapView(conversation: AgentConversationState) {
     return { bootstrapStatus, mcpStartupStatuses };
 }
 
-export function LocalAgentPanel({ embedded, headless, autoConnect, compact, headerAction }: { embedded?: boolean; headless?: boolean; autoConnect?: boolean; compact?: boolean; headerAction?: ReactNode }) {
+export function LocalAgentPanel({ embedded, headless, visible = true, autoConnect, compact, headerAction }: { embedded?: boolean; headless?: boolean; visible?: boolean; autoConnect?: boolean; compact?: boolean; headerAction?: ReactNode }) {
     const configuredChannels = useConfigStore(state => state.config.channels);
     const [legacyHistory, setLegacyHistory] = useState(false);
     const legacyHistoryRef = useRef(false);
@@ -243,6 +243,12 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     const clearSkillSelection = useAgentSkillStore((state) => state.clearSelection);
     const skillCount = useAgentSkillStore((state) => state.skills.length);
     const skillsLoaded = useAgentSkillStore((state) => state.loaded);
+    const chatVisible = visible && !headless && activeTab === "chat";
+    const inheritsDirectorSkill = useAgentStore(state => chatVisible && state.messages.some(item => item.role === "user" && item.skill?.name === ACHENG_DIRECTOR_SKILL_NAME));
+    const selectedSkillInChat = useAgentSkillStore(state => chatVisible && Boolean(state.selectedSkill));
+    const skillDemand = Boolean((visible && !headless && activeTab === "skills") || creativeLaunch || scopedTask || inheritsDirectorSkill || selectedSkillInChat);
+    const skillDemandRef = useRef(skillDemand);
+    useLayoutEffect(() => { skillDemandRef.current = skillDemand; }, [skillDemand]);
     const messageCount = useAgentStore((state) => state.messages.length);
     const canvasContextRef = useRef<AgentCanvasContext | null>(useAgentStore.getState().canvasContext);
     const confirmToolsRef = useRef(confirmTools);
@@ -260,6 +266,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     const [reconnectEpoch, setReconnectEpoch] = useState(0);
     const loadThreadsSequenceRef = useRef(0);
     const threadMessagesRef = useRef(new Map<string, AgentChatItem[]>());
+    const unsentModelRef = useRef<{ threadId: string; model: string } | null>(null);
     const pendingHistoryModelRef = useRef<{ threadId: string; model: string } | null>(null);
     const authoritativeHistoryTurnsRef = useRef(new Set<string>());
     const liveTurnKeysRef = useRef(new Set<string>());
@@ -305,7 +312,9 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             const latest = useAgentStore.getState();
             if (sequence !== loadThreadsSequenceRef.current || latest.activeThreadId !== threadId) return false;
             const historyModel = String(thread.thread?.model || "").trim();
-            if (historyModel) {
+            const unsentModel = unsentModelRef.current;
+            if (historyModel && (!unsentModel || unsentModel.threadId !== threadId || unsentModel.model === historyModel)) {
+                if (unsentModel?.threadId === threadId) unsentModelRef.current = null;
                 const selected = selectAvailableAgentModel(latest.models, historyModel, latest.reasoningEffort);
                 if (selected.model === historyModel) {
                     pendingHistoryModelRef.current = null;
@@ -597,6 +606,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 messages,
                 pendingApprovals,
             });
+            // Refresh open rule lists after reconnecting; change events can be missed while offline.
+            useAgentStore.getState().invalidateLearnedRules();
             if (hello?.runtime) applyRuntimeState(hello.runtime, true);
             if (!busy && previousRuntime.activeThreadId === nextThreadId && previousRuntime.activeTurnId) void loadThreads(false, previousRuntime.activeTurnId);
             void postState(endpoint, token, clientId, canvasContextRef.current?.snapshot || null);
@@ -744,10 +755,14 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             const text = parseEventData<{ text?: unknown }>(event)?.text;
             addEventLog(rt("log"), text, text);
         });
+        source.addEventListener("rules_changed", () => {
+            if (isCurrentConnection() && connectedRef.current) useAgentStore.getState().invalidateLearnedRules();
+        });
         source.addEventListener("skills_changed", (event) => {
             if (!isCurrentConnection()) return;
             const data = parseEventData<{ forceReload?: boolean }>(event);
-            void loadSkills(endpoint, token, Boolean(data?.forceReload));
+            if (skillDemandRef.current) void loadSkills(endpoint, token, Boolean(data?.forceReload));
+            else useAgentSkillStore.getState().invalidate(Boolean(data?.forceReload));
         });
         source.addEventListener("agent_error", (event) => {
             const data = parseEventData<AgentEventPayload>(event);
@@ -805,8 +820,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     }, [connected, loadThreads]);
 
     useEffect(() => {
-        if (connected) void loadSkills(endpoint, token);
-    }, [connected, endpoint, loadSkills, token]);
+        // Status connectivity stays live. A closed drawer must not start a local skill provider.
+        const catalog = useAgentSkillStore.getState();
+        if (connected && skillDemand && !catalog.loaded && !catalog.loading) void loadSkills(endpoint, token);
+    }, [connected, endpoint, loadSkills, skillDemand, skillsLoaded, token]);
 
     // 技能广场「用此技能对话」：强制刷新技能列表后选中对应技能、填入提示并打开面板。
     // 只选中不发送，用户可继续补充要求；不会改动任何生成 prompt。
@@ -980,8 +997,19 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             if (queuedItem) setAgentState({ sending: false });
             return queuedItem && isBusyNow ? { status: "busy" } : queuedItem ? { status: "failed", error: t("agent.queue.sendFailed") } : false;
         }
-        const availableModel = currentBeforeSend.models.find((item) => item.model === currentBeforeSend.model);
-        const requestedEffort = availableModel?.supportedReasoningEfforts.some((item) => item.reasoningEffort === currentBeforeSend.reasoningEffort) ? currentBeforeSend.reasoningEffort : undefined;
+        const requestedModel = queuedPayload?.model ?? currentState.model;
+        const chosenEffort = queuedPayload?.reasoningEffort ?? currentState.reasoningEffort;
+        const availableModel = currentBeforeSend.models.find((item) => item.model === requestedModel);
+        const cannotSendModel = requestedModel && !availableModel
+            ? rt("selectedModelUnavailable", { model: requestedModel })
+            : modelNeedsNewConversation(availableModel, expectedThreadId) ? rt("queuedModelRuntimeChanged") : "";
+        if (cannotSendModel) {
+            setAgentState({ sending: false });
+            if (queuedItem) return { status: "failed", error: cannotSendModel };
+            message.warning(cannotSendModel);
+            return false;
+        }
+        const requestedEffort = availableModel?.supportedReasoningEfforts.some((item) => item.reasoningEffort === chosenEffort) ? chosenEffort : undefined;
         loadThreadsSequenceRef.current += 1;
         const requestThreadId = expectedThreadId;
         setAgentState({ ...(!queuedItem && !scopedTaskInput ? { prompt: "", attachments: [], canvasReferences: [] } : {}), productionTurnObject: object, activity: rt("sending"), sending: true, loadingThreads: false, activeTurnId: "", messages: currentBeforeSend.messages });
@@ -1335,7 +1363,6 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId, destination });
                     follow.setPresentation(presentation);
                     const path = productionPresentationPath(presentation, undefined, destination);
-                    if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
                         if (presentation.canvasId && view !== "studio") {
@@ -1537,6 +1564,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         loadThreadsSequenceRef.current += 1;
         threadMessagesRef.current.clear();
         pendingHistoryModelRef.current = null;
+        unsentModelRef.current = null;
         authoritativeHistoryTurnsRef.current.clear();
         liveTurnKeysRef.current.clear();
         threadOperationRef.current = 0;
@@ -1630,6 +1658,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         // 按该模型所属渠道记住选择，作为该渠道下次新对话的初始模型。
         const modelByEngine = rememberModelByEngine(current.modelByEngine, selected);
         const engine = modelEngine(selected);
+        unsentModelRef.current = { threadId: current.activeThreadId, model };
         setAgentState({ model, reasoningEffort: effort || "", modelByEngine, ...(engine ? { agentEngine: engine } : {}) });
         if (needsConversation && await startNewThread({ preserveSkill: true })) message.info(rt("modelConversationCreated"));
     };

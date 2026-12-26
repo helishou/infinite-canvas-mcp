@@ -1,10 +1,15 @@
+import { referencePromptEditPatch } from "@basketikun/canvas-agent/reference-contract";
 import { repartitionDirectorClips, rows as clipRows } from "../clip-storyboard.js";
+import { lookSubjectIndex, lookSubjectIds, segmentLookBaselines } from "../shot-outfits.js";
+import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
 
-import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, isClothingPictureBinding, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, clipReferenceOrder, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey } from "../clip-inputs.js";
+import { deriveSegmentReferenceBindings } from "../segment-reference-bindings.js";
+import { mergeAutoReferenceBindings } from "../auto-reference-bindings.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -66,8 +71,8 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     const index = segments.findIndex(segment => String(segment.id || "") === op.segmentId);
     if (index < 0) throw new Error(`SEGMENT_REFERENCE_TARGET_UNKNOWN: 段 ${op.segmentId} 不存在于当前源稿`);
     const current = record(segments[index].referenceOverrides);
-    // additions 按稳定 binding id 去重；同一 storageKey 也只保留一条，避免重复占 Picture 槽位。
-    // append（默认）= 制作台追加；replace = 画布手工编辑后的全量清单，删除的绑定才会被移除。
+    // Stable IDs and equal media uses de-duplicate; a frame and a scene may intentionally use the same image.
+    // replace covers authored additions only. Derived rows need an explicit exclusion.
     const sourceRows = op.additionsMode === "replace"
         ? (op.additions || [])
         : [...(Array.isArray(current.additions) ? current.additions : []), ...(op.additions || [])];
@@ -75,48 +80,39 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     const seenKeys = new Set<string>();
     for (const row of sourceRows) {
         const binding = record(row), id = String(binding.id || "");
-        const key = String(binding.storageKey || "");
-        const identity = op.canvasEdit ? [key, binding.role, binding.usage, binding.subjectId].join("\0") : key;
-        if (!id || !key || seenKeys.has(identity) || byId.has(id)) continue;
+        const key = referencePolicyMediaKey(binding);
+        if (!id || !key || seenKeys.has(key) || byId.has(id)) continue;
         byId.set(id, binding);
-        seenKeys.add(identity);
+        seenKeys.add(key);
     }
     const additions = [...byId.values()];
     const withAdditions = additions.length ? { additions } : {};
-    // excluded：画布 replace 全量清单语义下，本次没有送进 additions 的派生绑定视为已删除。
-    // 调用方也可显式传 excluded（与 replace 同批）；append 模式只增不删，传了才记。
-    // 排除按绑定快照整行存，投影时按 id/assetId/storageKey 认身份——binding id 会随派生口径漂移，
-    // 只认 id 会漏掉同图换 id 的派生行。
+    // Store the removed use so re-deriving a binding ID cannot resurrect it.
     const excludedRows = (op.additionsMode === "replace" || op.excluded !== undefined)
         ? [...(Array.isArray(current.excluded) ? current.excluded : []), ...(op.excluded || [])]
         : (Array.isArray(current.excluded) ? current.excluded : []);
     const additionIds = new Set(additions.map(binding => String(binding.id || "")));
-    const additionKeys = new Set(additions.map(binding => String(binding.storageKey || "")).filter(Boolean));
-    const excludedById = new Map<string, Record<string, unknown>>();
-    const excludedKeys = new Set<string>();
+    const additionKeys = new Set(additions.map(referencePolicyMediaKey));
+    const excludedByUse = new Map<string, Record<string, unknown>>();
     for (const row of excludedRows) {
-        const binding = record(row), id = String(binding.id || ""), key = String(binding.storageKey || "");
+        const binding = record(row), id = String(binding.id || ""), key = referencePolicyMediaKey(binding);
         const assetId = String(binding.assetId || "");
-        if (!id && !key && !assetId) continue;
-        // 已被本次清单重新加入的同一张图不再排除；替换时 bindingId 沿用但 storageKey 已换，
-        // 旧行必须保留在 excluded 里（投影按 storageKey 认旧图，不会误杀新图）。
-        if (key && additionKeys.has(key)) continue;
-        if (!key && id && additionIds.has(id)) continue;
-        if (id) excludedById.set(id, binding);
-        if (key) excludedKeys.add(key);
-        if (assetId) excludedKeys.add(`asset:${assetId}`);
-        if (!id && !key && assetId) excludedById.set(`asset:${assetId}`, binding);
+        if (!key && !assetId) continue;
+        // Re-adding the exact use removes its exclusion. Another use or a different image does not.
+        if (key ? additionKeys.has(key) : id && additionIds.has(id)) continue;
+        excludedByUse.set(key || `legacy:${id || assetId}`, binding);
     }
-    const excluded = [...excludedById.values()].filter(binding => String(binding.storageKey || "") || String(binding.assetId || ""));
+    const excluded = [...excludedByUse.values()];
     const withExcluded = excluded.length ? { excluded } : {};
+    const withLooks = Array.isArray(current.lookOverrides) && current.lookOverrides.length ? { lookOverrides: current.lookOverrides } : {};
     if (op.mode === "auto") {
-        // 恢复自动排序/启停，但不丢弃用户显式加入的绑定（它们是创作内容，不是排序策略）；删除排除一并清除，派生图回来。
-        if (additions.length) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions };
+        // Restore automatic order and enablement, without clearing explicit references or character looks.
+        if (additions.length || withLooks.lookOverrides) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions, ...withLooks, ...(op.additionsMode === "append" ? withExcluded : {}) };
         else delete segments[index].referenceOverrides;
     } else {
         const order = op.order !== undefined ? op.order.map(String) : Array.isArray(current.order) ? current.order.map(String) : [];
         const disabled = op.disabled !== undefined ? op.disabled.map(String) : Array.isArray(current.disabled) ? current.disabled.map(String) : [];
-        segments[index].referenceOverrides = { ...(current.lookOverrides ? { lookOverrides: current.lookOverrides } : {}),
+        segments[index].referenceOverrides = { ...withLooks,
             mode: "manual", order, disabled, ...withAdditions, ...withExcluded };
     }
     source.segments = segments;
@@ -133,7 +129,29 @@ type SegmentSubjectLookOperation = Extract<ProductionOperation, { type: "set_seg
     replacementSubjectId?: string;
 };
 
-function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation) {
+function changedLook(shotId?: string): never {
+    throw new ProductionValidationError([{ code: "SEGMENT_LOOK_CONFLICT", path: "lookBaseline", severity: "error",
+        message: `SEGMENT_LOOK_CONFLICT: ${shotId ? "镜头 " + shotId : "当前段"} 的角色造型基线已变化；请重新打开最新参考后再选择，本次未覆盖。` }]);
+}
+
+function assertLookBaseline(director: DirectorProduction, op: SegmentSubjectLookOperation, index: ReturnType<typeof lookSubjectIndex>) {
+    const baseline = op.lookBaseline;
+    if (!baseline) return;
+    if ("sourceHash" in baseline) {
+        if (baseline.sourceHash !== director.sourceHash) changedLook();
+        return;
+    }
+    const subject = index.requested(op.subjectId);
+    if (!subject) changedLook();
+    const segment = clipRows(director.source.segments).find(s => s.id === op.segmentId);
+    const current = segmentLookBaselines(director.source, Array.isArray(segment?.shot_ids) ? segment.shot_ids.map(String) : [], index)[String(subject.id)] || {};
+    // Check all addressed Shots before changing any selector or creating a catalog binding.
+    const ids = op.type === "set_segment_subject_look" && op.shotLooks ? op.shotLooks.map(row => row.shotId)
+        : new Set([...Object.keys(baseline.shots), ...Object.keys(current)]);
+    for (const id of ids) if (!Object.hasOwn(baseline.shots, id) || baseline.shots[id] !== current[id]) changedLook(id);
+}
+
+function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation, index: ReturnType<typeof lookSubjectIndex>, onlyShotId?: string) {
     const source = record(director.source);
     const segments = clipRows(source.segments);
     const segmentIndex = segments.findIndex(segment => String(segment.id || "") === String(op.segmentId || ""));
@@ -141,42 +159,37 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const segment = segments[segmentIndex];
     const shots = clipRows(source.shots);
     const segmentShotIds = new Set(clipRows(segment.shot_ids).map(row => String(row || "")));
-    const subjectRows = clipRows(source.subject_registry);
+    if (onlyShotId && !segmentShotIds.has(onlyShotId)) throw new Error(`SEGMENT_LOOK_SHOT_UNKNOWN: 镜头 ${onlyShotId} 不属于段 ${op.segmentId}`);
+    if (onlyShotId) { segmentShotIds.clear(); segmentShotIds.add(onlyShotId); }
 
-    const subjectIds = (subject: Record<string, unknown>) => {
-        const ids = new Set<string>([String(subject.id || "")]);
-        const entityRef = record(subject.entityRef);
-        if (entityRef.id) ids.add(String(entityRef.id));
-        const sharedAssetId = String(entityRef.sharedAssetId || entityRef.assetId || subject.sharedAssetId || subject.assetId || "");
-        if (sharedAssetId) ids.add(sharedAssetId);
-        for (const binding of clipRows(subject.pictureBindings)) {
-            const nodeId = String(record(binding.sourceNode).nodeId || "");
-            if (nodeId) ids.add(nodeId);
-        }
-        return ids;
-    };
-    const findSubject = (wanted: string) => {
-        const wantedId = String(wanted || "");
-        return subjectRows.find(subject => {
-            const ids = subjectIds(subject);
-            return ids.has(wantedId)
-                || [...ids].some(id => id.endsWith(`_${wantedId}`))
-                || ids.has(`SHARED_${wantedId}`)
-                || [...ids].some(id => id.endsWith(`SHARED_${wantedId}`));
-        });
-    };
-    const subjectUsedInSegment = (subject: Record<string, unknown>) => {
-        const ids = subjectIds(subject);
-        return shots.some(shot => segmentShotIds.has(String(shot.id || ""))
-            && clipRows(shot.subject_usages).some(usage => ids.has(String(usage.subjectId || ""))));
-    };
+    const subjectUsedInSegment = (subject: Record<string, unknown>) => shots.some(shot => segmentShotIds.has(String(shot.id || ""))
+        && clipRows(shot.subject_usages).some(usage => (!onlyShotId || usage.presentation === "visible") && index.byId(String(usage.subjectId)) === subject));
 
-    const requestedSubject = findSubject(op.subjectId);
+    const requestedSubject = index.requested(op.subjectId);
     if (!requestedSubject || !subjectUsedInSegment(requestedSubject)) {
         throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${op.subjectId} 不在段 ${op.segmentId} 的镜头中`);
     }
+    if (!op.lookBaseline && op.fromStorageKey) {
+        // Old clients supplied only the displayed image. A later explicit selection (including
+        // clearing it) is evidence we can still check without treating a projection hint as an ID.
+        const pictures = clipRows(requestedSubject.pictureBindings);
+        for (const shot of shots) {
+            if (!segmentShotIds.has(String(shot.id))) continue;
+            for (const u of clipRows(shot.subject_usages)) {
+                if (index.byId(String(u.subjectId)) !== requestedSubject) continue;
+                const ids = Array.isArray(u.pictureBindingIds) ? u.pictureBindingIds.map(String) : [];
+                const keys = pictures.filter(b => ids.includes(String(b.id)) && isClothingPictureBinding(b))
+                    .map(b => {
+                        const selection = record(b.selection), result = String(selection.resultId || "");
+                        const prefix = String(record(b.sourceNode).nodeId || "") + ":character-image:";
+                        return result.startsWith(prefix) ? result.slice(prefix.length) : String(selection.storageKey || b.storageKey || "");
+                    }).filter(Boolean);
+                if (u.pictureBindingMode === "explicit" && !ids.length || keys.some(key => key !== op.fromStorageKey)) changedLook(String(shot.id));
+            }
+        }
+    }
     const replacementSubjectId = String(op.replacementSubjectId || "");
-    const targetSubject = replacementSubjectId ? findSubject(replacementSubjectId) : requestedSubject;
+    const targetSubject = replacementSubjectId ? index.requested(replacementSubjectId) : requestedSubject;
     if (replacementSubjectId && !targetSubject) {
         throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 替换主体 ${replacementSubjectId} 不存在于当前源稿`);
     }
@@ -187,7 +200,7 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const projectId = String(sourceNodeInfo.projectId || episodeCanvasId);
     let nodeId = String(sourceNodeInfo.nodeId || "");
     if (!nodeId) throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${targetSubject!.id} 无法定位角色节点`);
-    const targetSubjectIds = subjectIds(targetSubject!);
+    const targetSubjectIds = lookSubjectIds(targetSubject!);
     const projectNodes = clipRows(db.getCanvasProject(projectId)?.nodes);
     let localNode = projectNodes.find(item => String(item.id || "") === nodeId);
     if (!localNode) {
@@ -251,7 +264,7 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
         const selection = record(binding.selection);
         if (String(selection.mode || "") !== "selected_result") return false;
         const candidates = new Set([String(selection.resultId || ""), String(selection.storageKey || ""), String(binding.storageKey || "")]);
-        return candidates.has(resultId) || candidates.has(storageKey) || candidates.has(imageKey) || candidates.has(String(image.outfit || ""));
+        return [resultId, storageKey, imageKey, String(image.outfit || "")].some(key => key && candidates.has(key));
     };
     let look = clipRows(targetSubject!.pictureBindings).find(selectedMatches);
     if (!look) {
@@ -260,32 +273,31 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
             assetId: String(clipRows(targetSubject!.pictureBindings).find(binding => String(binding.assetId || ""))?.assetId || ""),
             sourceNode: { projectId, nodeId },
             selection: { mode: "selected_result", resultId },
-            provides: ["clothing"],
-            retain: ["character costume and visual state"],
-            exclude: ["face, pose, camera angle, background, and unrelated composition"],
+            // 角色节点上的一套造型就是这个角色在这张镜头里的身份图（造型解决「这个人是谁」），服装与状态随之带出。
+            provides: ["identity", "clothing"],
+            retain: ["character identity, face, costume and visual state"],
+            exclude: ["pose, camera angle, background, and unrelated composition"],
             applicableState: {},
             defaultFor: [],
         };
         targetSubject!.pictureBindings = [...clipRows(targetSubject!.pictureBindings), look];
     }
 
-    const requestedIds = subjectIds(requestedSubject);
     for (const shot of shots) {
         if (!segmentShotIds.has(String(shot.id || ""))) continue;
         for (const usage of clipRows(shot.subject_usages)) {
-            if (!requestedIds.has(String(usage.subjectId || ""))) continue;
+            if (index.byId(String(usage.subjectId || "")) !== requestedSubject || onlyShotId && usage.presentation !== "visible") continue;
             if (replacementSubjectId) usage.subjectId = String(targetSubject!.id || "");
             usage.pictureBindingMode = "explicit";
             usage.pictureBindingIds = [String(look!.id || "")];
         }
     }
 
-    if (op.fromStorageKey) {
+    if (op.fromStorageKey || Array.isArray(record(segment.referenceOverrides).lookOverrides)) {
         const current = record(segment.referenceOverrides);
         const currentOverrides = clipRows(current.lookOverrides);
-        const nextOverrides = currentOverrides.filter(row => String(row.subjectId || "") !== String(targetSubject!.id || "")
-            || String(row.fromStorageKey || "") !== String(op.fromStorageKey || ""));
-        nextOverrides.push({ subjectId: String(targetSubject!.id || ""), fromStorageKey: String(op.fromStorageKey || ""), toStorageKey: storageKey });
+        const nextOverrides = currentOverrides.filter(row => String(row.subjectId || "") !== String(targetSubject!.id || ""));
+        if (op.fromStorageKey && op.fromStorageKey !== storageKey) nextOverrides.push({ subjectId: String(targetSubject!.id || ""), fromStorageKey: String(op.fromStorageKey || ""), toStorageKey: storageKey });
         segment.referenceOverrides = {
             ...current,
             mode: String(current.mode || "auto"),
@@ -320,66 +332,104 @@ export function changeSegmentSubject(
     ctx: Pick<EditContext, "db" | "canvasId">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
-    applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op);
+    const index = lookSubjectIndex(clipRows(draft.director.source.subject_registry));
+    assertLookBaseline(draft.director, op, index);
+    if (op.type === "set_segment_subject_look" && op.shotLooks) {
+        const ids = op.shotLooks.map(row => row.shotId);
+        if (new Set(ids).size !== ids.length) throw new Error("SEGMENT_LOOK_SHOT_DUPLICATE: 每个镜头只能指定一套造型");
+        for (const row of op.shotLooks) applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, { ...op, storageKey: row.storageKey }, index, row.shotId);
+    } else applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op, index);
     draft.director.sourceHash = directorHash(draft.director.source);
     projectDirector(draft);
 }
 
-/** H3 sends an explicit replacement list. Studio only changes ordering
- * and enablement; it must not replace media or recreate group snapshots. */
-function replaceClipReferences(existing: Record<string, any>, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
+/** Validate and normalize the authored entries before persisting policy.
+ * A supplied canvas address identifies the row to verify; it is not an
+ * alternate writable reference list. */
+function normalizeReferenceAdditions(existing: Record<string, any>, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     const ordinary = (ref: Record<string, any>) => !["storyboard", "keyframe"].includes(String(ref.role));
-    const existingBindings = clipRows(existing.referenceBindings);
-    const current = new Map(existingBindings.map(ref => [String(ref.id), ref]));
-    const excluded = new Set((op.excluded || []).map(ref => String(ref.id || "") + "\0" + String(ref.storageKey || "")));
-    const nextBindings = new Map(existingBindings.filter(ref => !ordinary(ref) || !excluded.has(String(ref.id || "") + "\0" + String(ref.storageKey || "")))
-        .map(ref => [String(ref.id), ref]));
-    for (const ref of op.additions || []) {
+    const current = new Map(clipRows(existing.referenceBindings).map(ref => [String(ref.id), ref]));
+    return (op.additions || []).map(ref => {
         const id = String(ref.id || ""), key = String(ref.storageKey || "");
-        if (!id || !ordinary(ref) || current.has(id) && !ordinary(current.get(id)!)) throw new Error("CLIP_REFERENCE_ROLE_MISMATCH");
         const prior = current.get(id);
+        if (!id || !ordinary(ref) || prior && !ordinary(prior)) throw new Error("CLIP_REFERENCE_ROLE_MISMATCH");
         if (key && key !== prior?.storageKey && !ctx.db.getMediaFile(key)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材尚未入库");
-        // Preserve untouched selection metadata and explicit same-media roles.
-        nextBindings.set(id, { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) });
-    }
-    const referenceOrder = clipReferenceOrder(op.order!, nextBindings.keys(), existing.h3CharacterGroups);
-    const disabled = op.disabled && new Set(op.disabled);
-    const referenceBindings = referenceOrder.filter(id => nextBindings.has(id)).map(id => {
-        const binding = nextBindings.get(id)!;
-        return disabled ? { ...binding, enabled: !disabled.has(id) } : binding;
+        const next = { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) };
+        if (ref.mediaBinding === "fixed_archive") {
+            delete next.sourceNodeId;
+            delete next.resultSelectionPolicy;
+            delete next.pictureBindingId;
+        } else if (ref.sourceNodeId) delete next.mediaBinding;
+        if (!referencePolicyMediaKey(next)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材缺少归档身份");
+        if (op.additionsMode === "append" && prior && referencePolicyMediaKey(prior) !== referencePolicyMediaKey(next))
+            throw new Error("CLIP_REFERENCE_SLOT_OCCUPIED: 新增参考的槽位已被另一素材占用");
+        return next;
     });
-    return { referenceBindings, referenceOrder };
 }
 
 export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    if (op.referenceBaseline && !op.canvasEdit) throw new Error("CLIP_REFERENCE_BASELINE_REQUIRES_ADDRESS");
     const replace = op.canvasEdit && op.additionsMode === "replace";
-    if (op.canvasEdit && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
+    const append = op.canvasEdit && op.additionsMode === "append" && !op.mode && !op.order && !op.disabled && !op.excluded && op.additions?.length;
+    const restore = op.mode === "auto" && !op.additionsMode && !op.order && !op.disabled && !op.additions && !op.excluded;
+    if (op.canvasEdit && !append && !restore && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
         throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
     }
-    setSegmentReferenceOverrides(draft.director, op);
-    draft.director.sourceHash = directorHash(draft.director.source);
-    projectDirector(draft);
-
-    // Legacy Studio clients omit the canvas address. Resolve the exact formal
-    // row under the production write transaction, not a previous UI preview.
+    // Resolve old Studio requests against the current transaction too.
     let address = op.canvasEdit;
-    if (!address) {
+    if (!address && op.mode !== "auto") {
         const group = draft.clipGroups.find(item => item.id === op.segmentId);
         const projectId = ctx.owner.kind === "canvas" ? ctx.owner.id : ctx.canvasId();
-        if (!group?.nodeId || !group.segmentId || !projectId || op.mode === "auto") return;
-        address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
+        if (group?.nodeId && group.segmentId && projectId) {
+            address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
+        }
     }
-    const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, address, ctx);
-    const { referenceOrder, referenceBindings } = replace
-        ? replaceClipReferences(existing, op, ctx)
-        : applySegmentReferenceOverrides({ referenceBindings: clipRows(existing.referenceBindings) }, draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
-    if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
-        && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
-    const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
-    const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...patch });
-    if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
-    if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
+    const target = address ? canvasForClipEdit(draft, op.segmentId, address, ctx, op.referenceBaseline) : undefined;
+    const beforePolicy = record(clipRows(draft.director.source.segments).find(row => row.id === op.segmentId)?.referenceOverrides);
+    const normalized = (replace || append) && target ? {
+        ...op, ...(append ? { mode: beforePolicy.mode === "manual" ? "manual" as const : "auto" as const } : {}),
+        additions: normalizeReferenceAdditions(target.existing, op, ctx),
+    } : op;
+    setSegmentReferenceOverrides(draft.director, normalized);
+    draft.director.sourceHash = directorHash(draft.director.source);
+    projectDirector(draft);
+    if (!target) return;
+
+    const { project, existing, group } = target;
+    // Omitted authored additions are removed before applying the new policy.
+    // Leave legacy canvas-only bindings alone until they are explicitly removed.
+    const retained = new Set((normalized.additions || []).map(ref => String(ref.id)));
+    const rowKey = (ref: Record<string, any>) => JSON.stringify([ref.id, referencePolicyMediaKey(ref)]);
+    const retired = new Set(replace ? clipRows(beforePolicy.additions).filter(ref => !retained.has(String(ref.id))).map(rowKey) : []);
+    let baseline = clipRows(existing.referenceBindings).filter(ref => !retired.has(rowKey(ref)));
+    let requestedOrder = Array.isArray(existing.referenceOrder) ? existing.referenceOrder.map(String) : [];
+    if (restore) {
+        // Release only the old policy's disables. Keep independent disabled rows as they were,
+        // and recover eligible derived rows after discarding the old exclusions.
+        const source = draft.director.source;
+        const derived = deriveSegmentReferenceBindings(source, draft.director, op.segmentId, group.shotIds, clipRows(source.shots)).bindings.filter(ref => ref.storageKey);
+        const wasDisabled = new Set(Array.isArray(beforePolicy.disabled) ? beforePolicy.disabled : []);
+        baseline = mergeAutoReferenceBindings(baseline.map(ref => wasDisabled.has(ref.id) ? { ...ref, enabled: true } : ref), derived);
+        requestedOrder = [...derived.map(ref => ref.id), ...clipRows(beforePolicy.additions).map(ref => ref.id), ...requestedOrder];
+    }
+    const projected = applySegmentReferenceOverrides({ referenceBindings: baseline, referenceOrder: requestedOrder },
+        draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
+    const referenceBindings = projected.referenceBindings;
+    const referenceOrder = restore || append && normalized.mode === "auto"
+        ? clipReferenceOrder(requestedOrder, referenceBindings.map((r: Record<string, any>) => String(r.id)), existing.h3CharacterGroups)
+        : projected.referenceOrder;
+    const refsChanged = canonicalProduction(referenceOrder) !== canonicalProduction(existing.referenceOrder)
+        || canonicalProduction(referenceBindings) !== canonicalProduction(existing.referenceBindings);
+    const patch: Record<string, unknown> = refsChanged ? { referenceBindings, referenceOrder } : {};
+    if (ctx.supersededClipPromptTarget !== op.segmentId
+        && (refsChanged || record(existing.productionClipProjection).referencePromptBaseline)) {
+        // Even an explicitly saved equivalent reference list may repair a stale
+        // witness. Evaluate it with the same conservative authoring rules.
+        Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
+    }
+    if (!Object.keys(patch).some(key => canonicalProduction(patch[key]) !== canonicalProduction(existing[key]))) return;
+    if ((refsChanged || Object.hasOwn(patch, "prompt")) && (existing.resultStorageKey || existing.result)) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{
         type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch,
     }], { operationId: `${crypto.randomUUID()}:clip-references`, runtimeWrite: true, withinTransaction: true,
@@ -393,11 +443,12 @@ export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_b
     if (index < 0 || String(segments[index + 1]?.id || "") !== op.boundary.to) throw new Error("连续性边界必须连接相邻 Segment");
     draft.director.boundaries = [...draft.director.boundaries.filter(item => item.from !== op.boundary.from), op.boundary];
     draft.director.executionAuthorized = false;
-    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && artifact.targetId === op.boundary.from ? { ...artifact, status: "stale" as const } : artifact);
+    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && (artifact.targetId === op.boundary.from || artifact.targetId === op.boundary.to) ? { ...artifact, status: "stale" as const } : artifact);
 }
 
-export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">) {
+export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">, ctx: Pick<EditContext, "assertTargetsIdle">) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    ctx.assertTargetsIdle("CLIP", [op.segmentId, ...op.removeSegmentIds]);
     regroupDirectorSegment(draft.director, op.segmentId, op.shotIds, op.removeSegmentIds);
     projectDirector(draft);
 }

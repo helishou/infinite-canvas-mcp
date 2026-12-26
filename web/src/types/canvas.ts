@@ -105,6 +105,7 @@ export type CanvasNodeMetadata = {
     productionSceneId?: string;
     productionOwnerKind?: "episode" | "canvas";
     productionOwnerId?: string;
+    productionArchiveLabel?: string;
     /** Formal screenplay block and scene identities projected by Backend. */
     productionScriptId?: string;
     productionScriptSceneId?: string;

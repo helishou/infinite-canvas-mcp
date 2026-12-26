@@ -1,10 +1,30 @@
 import { z } from "zod";
+import type { H3SubmissionSubject } from "./h3-subject-map.js";
+
+export function summarizeBatchPreflight(readyCount: number, blockedCount: number) {
+    const status = blockedCount > 0 ? (readyCount > 0 ? "partial" : "blocked") : readyCount > 0 ? "ready" : "empty";
+    return { status, readyCount, blockedCount, targetCount: readyCount + blockedCount } as const;
+}
+export type BatchPreflightSummary = ReturnType<typeof summarizeBatchPreflight>;
+
+/** Dialogue pacing diagnostics carry the exact authored line and current formal shot ordinals. */
+export type DialogueWarningDetails = {
+    utteranceId?: string; speakerSubjectId?: string; speakerName: string; text: string;
+    voiceover: boolean; delivery?: string; clipNumber?: number;
+    shots: Array<{ shotId: string; shotNumber?: number; shotInClip?: number }>;
+    startLocalFrame?: number; endLocalFrame?: number;
+    availableSeconds?: number; estimatedSeconds?: number; tailSeconds?: number;
+};
+export type DialogueAwareWarning = { code: string; message: string; dialogue?: DialogueWarningDetails };
+
+export type H3PreflightCause = { code: string; nodeId: string; segmentId: string; message: string; recoveryTaskId?: string };
+export type H3PreflightIssue = H3PreflightCause & { rootCause?: H3PreflightCause; dialogue?: DialogueWarningDetails };
 
 export type H3ExecutionPreview = {
-    ready: boolean; readyTargets?: Array<{ nodeId: string; segmentId: string }>; blockedTargets?: Array<{ nodeId: string; segmentId: string; code: string; message: string }>; warnings?: Array<{ code: string; message: string }>; revision: number; planHash: string;
+    ready: boolean; batch: BatchPreflightSummary; reusedTargets?: Array<{ nodeId: string; segmentId: string }>; readyTargets?: Array<{ nodeId: string; segmentId: string }>; blockedTargets?: H3PreflightIssue[]; warnings?: DialogueAwareWarning[]; revision: number; planHash: string;
     clips: Array<{ nodeId: string; segmentId: string; savedRuntime: Record<string, unknown>; effectiveRuntime: Record<string, unknown>; parameterSources: Record<string, string>; policy: string;
-        expectedDimensions: { firstPass: { width: number; height: number } | null; final: { width: number; height: number } | null }; promptHash: string; referenceMap: Array<Record<string, unknown>> }>;
-    diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }>;
+        expectedDimensions: { firstPass: { width: number; height: number } | null; final: { width: number; height: number } | null }; promptHash: string; subjectMap?: H3SubmissionSubject[]; referenceMap: Array<Record<string, unknown>> }>;
+    diagnostics: H3PreflightIssue[];
 };
 
 export const h3ExecutionModeSchema = z.enum(["auto", "local", "runninghub"]);

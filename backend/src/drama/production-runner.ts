@@ -1,3 +1,5 @@
+import { prepareClipStructure } from "./prepare-clip-structure.js";
+import { sourceClipTiming } from "./clip-timing.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { formalClipOrderOperations } from "./clip-order.js";
@@ -66,12 +68,12 @@ export class EpisodeProductionRunner {
     }
 
     /** Materialize formal targets from the frozen whole-production layout without publishing or generating. */
-    async prepareTargets(id: string, expectedRevision: number, targetIds: string[], operationId: string, scope?: { sceneId: string; inputHash: string }): Promise<ProductionRecord & { replayed?: boolean; layoutReceipt?: ProductionLayoutReceipt; referenceSync?: ReferenceSync[] }> {
+    async prepareTargets(id: string, expectedRevision: number, targetIds: string[], operationId: string, scope?: { sceneId: string; inputHash: string }, options?: { directClipSync?: true }): Promise<ProductionRecord & { replayed?: boolean; layoutReceipt?: ProductionLayoutReceipt; referenceSync?: ReferenceSync[] }> {
         let validated = false;
         const scopeIsCurrent = (record: ProductionRecord) => Boolean(scope && record.draft.director
             && compilationScopeInput(record.draft.director, { sceneId: scope.sceneId }).inputHash === scope.inputHash);
         const assertRevision = (record: ProductionRecord) => {
-            if (record.revision !== expectedRevision && !scopeIsCurrent(record)) throw new Error("制作稿版本已变化，请回读后准备节点");
+            if (record.revision !== expectedRevision && !scopeIsCurrent(record)) throw Object.assign(new Error("制作稿版本已变化，请回读后准备节点"), { code: "REVISION_CONFLICT" });
         };
         const validate = () => {
             const fresh = this.service.get(id);
@@ -106,7 +108,7 @@ export class EpisodeProductionRunner {
                     if (!group || !planned) throw new Error("Segment 未登记到正式源稿");
                     if (isSubjectPromptAssembly(director.source)) {
                         const association = this.service.resolveDirectorSegmentRuntime(id, targetId);
-                        if (association.status === "ambiguous") throw new Error(`DIRECTOR_SEGMENT_CANVAS_${association.status.toUpperCase()}: Segment ${targetId} 的 Canvas 归属重复；该目标已阻塞，其他 Segment 不受影响`);
+                        if (association.status === "ambiguous") throw Object.assign(new Error(`DIRECTOR_SEGMENT_CANVAS_AMBIGUOUS: Segment ${targetId} 的 Canvas 归属重复；请核对落点后重试`), { code: "CLIP_PROJECTION_CONFLICT", details: { state: "conflict", targetId } });
                     }
                     const scenes = productionSceneEntries(director.source);
                     const sceneIds = productionSceneIdsForShots(scenes, Array.isArray(planned.shot_ids) ? planned.shot_ids.map(String) : group.shotIds);
@@ -121,12 +123,15 @@ export class EpisodeProductionRunner {
             }
             validated = true;
         };
-        const prepared = await this.service.beginPreparation(id, operationId, { expectedRevision, targets: targetIds, scope: scope || null }, validate);
+        const prepared = await this.service.beginPreparation(id, operationId, { expectedRevision, targets: targetIds, scope: scope || null, ...(options?.directClipSync ? { directClipSync: true } : {}) }, validate);
         if (prepared.receipt) return { ...prepared.receipt, replayed: true };
         if (!validated) validate();
         const current = this.service.get(id);
         assertRevision(current);
-        const director = current.draft.director;
+        const rawDirector = current.draft.director;
+        const director = rawDirector && options?.directClipSync
+            ? this.service.resolveSubjectPictureInputs(id, rawDirector, targetIds.map(value => value.slice("segment:".length)))
+            : rawDirector;
         const canvasId = this.service.preparationCanvas(id, true);
         if (!director || !canvasId) throw new Error("缺少正式制作稿或固定画布");
         const scenes = productionSceneEntries(director.source);
@@ -140,12 +145,19 @@ export class EpisodeProductionRunner {
                 .filter(group => productionSceneIdsForShots(scenes, group.shotIds).includes(sceneId))
                 .map(group => `segment:${group.id}`)];
         }))];
-        const project = this.stores.projects.get(canvasId) as (Record<string, unknown> & { nodes: Record<string, any>[] }) | null;
-        if (!project) throw new Error("分集画布不存在");
+        const originalProject = this.stores.projects.get(canvasId) as (Record<string, unknown> & { nodes: Record<string, any>[] }) | null;
+        if (!originalProject) throw new Error("分集画布不存在");
         const bindings: Array<Record<string, unknown>> = [];
         const referenceSync: ReferenceSync[] = [];
         const frozen = this.service.preparationLayout(operationId);
         const compiled = frozen?.plan || this.service.ensureLayoutPlan(id, current);
+
+        const selectedSegments = new Set(effectiveTargetIds.filter(target => target.startsWith("segment:")).map(target => target.slice(8)));
+        const structural = prepareClipStructure(originalProject, current.draft, compiled,
+            isSubjectPromptAssembly(director.source) ? selectedSegments : new Set(), () => ({ defaults: object(this.stores.settings.get(H3_DEFAULTS_KEY)),
+                maxAudios: aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")), chapters: this.service.storageDatabase().resolveEpisodeChapterNumbers(id) }),
+            targets => this.service.targetOccupancy(id, targets.map(target => `segment:${target}`)).length > 0);
+        const project = structural.project;
         const locate = (target: string, role?: string) => compiled.units.find(unit => unit.targets.includes(target) && (!role || unit.members.some(member => member.role === role)));
         const requested = new Map<string, ProductionLayoutUnit>();
         const sceneIds = new Set<string>();
@@ -214,7 +226,7 @@ export class EpisodeProductionRunner {
         for (const sceneId of sceneIds) for (const unit of compiled.units) if (unit.area === "script" && unit.sceneId === sceneId) add(unit);
         const units = frozen?.plan.units || compiled.units;
         const plan = frozen?.plan || compiled;
-        const canvasOps: CanvasOperation[] = [];
+        const canvasOps: CanvasOperation[] = [...structural.operations];
         const plannedNodeIds = new Set(nodesOf(project).map(node => node.id));
         const selectedUnits = [...requested.keys()].map(unitId => units.find(unit => unit.id === unitId)).filter((unit): unit is ProductionLayoutUnit => Boolean(unit));
         canvasOps.push(...productionSceneCreationOperations(
@@ -286,7 +298,7 @@ export class EpisodeProductionRunner {
                 const unit = selectedUnits.find(item => item.targets.includes(target));
                 const member = unit?.members.find(item => item.role === "video");
                 if (!unit || !member) throw new Error(`布局目标 ${target} 没有 H3 节点`);
-                const segmentId = group.segmentId || stableId("clip", id, group.id);
+                const segmentId = structural.addresses?.get(group.id)?.segmentId || group.segmentId || stableId("clip", id, group.id);
                 const existingNode = nodesOf(project).find(node => node.id === member.nodeId);
                 const existingSegments = object(existingNode?.metadata).segments as Array<Record<string, unknown>> || [];
                 const existing = existingSegments.find(item => item.id === segmentId);
@@ -294,14 +306,16 @@ export class EpisodeProductionRunner {
                 let projected = activeClip
                     ? { result: { targetId: group.id, status: "blocked" as const, referenceCount: Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0,
                         diagnostics: [{ code: "TARGET_OCCUPIED", message: `Clip ${group.id} 有在途任务，任务结束前保留当前输入` }] } }
-                    : productionClipProjection(project, current.draft, group, segmentId, existing, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")));
+                    : productionClipProjection(project, { ...current.draft, director }, group, segmentId, existing, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")), [], Boolean(options?.directClipSync), Boolean(options?.directClipSync));
                 if (projected.segment) {
-                    try { this.service.validateClipMedia(id, current.draft.director!, group.id); }
+                    try { this.service.validateClipMedia(id, director, group.id); }
                     catch (error) { projected = { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [{ code: "REFERENCE_NOT_APPROVED", message: String(error) }] } }; }
                 }
-                referenceSync.push(projected.result);
+                // Readiness can be blocked by editable input (e.g. a missing Picture);
+                // callers also need to know whether there was a projection to persist.
+                referenceSync.push({ ...projected.result, projected: Boolean(projected.segment) });
                 const taskMode = ({ T2VA: "t2v", I2VA: "i2v", FL2VA: "fl2v", L2VA: "l2v", Ref2VA: "ref2va" } as Record<string, string>)[String(planned.mode)] || "ref2va";
-                const segment: Record<string, any> = projected.segment || { id: segmentId, title: group.id, duration: Number(planned.generation_clip_duration || 5), prompt: "", referenceBindings: [], status: "idle", taskMode };
+                const segment: Record<string, any> = projected.segment || { id: segmentId, title: group.id, duration: sourceClipTiming(director.source, group)?.duration ?? 0, prompt: "", referenceBindings: [], status: "idle", taskMode };
                 if (!projected.segment && !existing) {
                     // This empty input was created by preparation, not authored by a
                     // user. Preserve its baseline so later compilation can fill it.
@@ -310,14 +324,29 @@ export class EpisodeProductionRunner {
                     segment.productionClipProjection.inputHash = clipInputHash(segment);
                 }
                 if (existing) {
-                    if (projected.segment && (clipInputHash(existing) !== clipInputHash(segment) || !existing.productionClipProjection)) canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId, patch: segment });
+                    if (projected.segment) {
+                        const inputChanged = clipInputHash(existing) !== clipInputHash(segment);
+                        const prior = object(existing.productionClipProjection), next = object(segment.productionClipProjection);
+                        const lookBaselineChanged = prior.sourceHash !== next.sourceHash
+                            || canonicalProduction(prior.lookBaselines ?? null) !== canonicalProduction(next.lookBaselines ?? null)
+                            || canonicalProduction(prior.referencePromptBaseline ?? null) !== canonicalProduction(next.referencePromptBaseline ?? null);
+                        // A source edit can change only the conflict baseline. Persist it
+                        // without rewriting identical generation inputs or result history.
+                        if (inputChanged || !existing.productionClipProjection) {
+                            canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId, patch: segment });
+                        } else if (lookBaselineChanged) {
+                            canvasOps.push({ type: "update_h3_segment", nodeId: member.nodeId, segmentId,
+                                patch: { productionClipProjection: { ...prior, sourceHash: next.sourceHash, lookBaselines: next.lookBaselines,
+                                    referencePromptBaseline: next.referencePromptBaseline } } });
+                        }
+                    }
                 } else if (existingNode || plannedNodeIds.has(member.nodeId)) canvasOps.push({ type: "add_h3_segment", nodeId: member.nodeId, segment });
                 else {
                     const scene = unit.sceneId ? productionSceneEntries(director.source).find(item => item.id === unit.sceneId) : undefined;
                     canvasOps.push({ type: "add_node", id: member.nodeId, nodeType: member.nodeType, title: `${scene?.title || "场次"} · H3 Clips`, position: member.position, width: member.size.width, height: member.size.height, metadata: { ...createH3NodeMetadata(object(this.stores.settings.get(H3_DEFAULTS_KEY)), { segments: [segment] }), ...(scene ? { productionSceneId: scene.id, productionOwnerKind: "episode", productionOwnerId: id } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size } });
                 }
                 plannedNodeIds.add(member.nodeId);
-                if (group.nodeId !== member.nodeId || group.segmentId !== (group.segmentId || stableId("clip", id, group.id))) bindings.push({ type: "bind_director_segment", targetId: group.id, nodeId: member.nodeId, segmentId });
+                if (group.nodeId !== member.nodeId || group.segmentId !== segmentId) bindings.push({ type: "bind_director_segment", targetId: group.id, nodeId: member.nodeId, segmentId });
             }
         }
         // Preparing a complete scene also repairs its physical timeline order.
@@ -325,7 +354,6 @@ export class EpisodeProductionRunner {
         // node. Reorder every formal slot on that node, even when the request
         // selected only one target; otherwise the new Clip remains appended.
         // Published sync remains unchanged; draft repair needs no new publication.
-        const selectedSegments = new Set(effectiveTargetIds.filter(target => target.startsWith("segment:")).map(target => target.slice(8)));
         const selectedNodeByGroup = new Map<string, string>();
         for (const unit of selectedUnits) for (const target of unit.targets.filter(target => target.startsWith("segment:"))) {
             const member = unit.members.find(item => item.role === "video");
@@ -364,8 +392,9 @@ export class EpisodeProductionRunner {
         };
         const receipt: ProductionLayoutReceipt = frozen?.receipt || {
             planHash: plan.planHash, algorithmVersion: plan.algorithmVersion, canvasRevision: Number(project.revision || 0),
-            created: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => !nodesOf(project).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
-            reused: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => nodesOf(project).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            created: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => !nodesOf(originalProject).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            reused: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => nodesOf(originalProject).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            ...(structural.clips.length ? { clips: structural.clips } : {}),
             diagnostics: plan.diagnostics.filter(item => targetIds.some(target => target === item.target)),
         };
         const frozenLayout = frozen || this.service.freezePreparationLayout(id, operationId, Number(project.revision || 0), plan, receipt);
@@ -419,22 +448,33 @@ export class EpisodeProductionRunner {
         for (const run of this.service.pendingRuns()) void this.run(run.episodeId, run.version);
     }
 
-    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number } }> {
+    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number; empty?: boolean } }> {
         let production = this.service.get(episodeId);
         if (production.publishedVersion !== version && runSettings?.parallelScenes && groupIds?.length) {
-            this.service.validateExecution(episodeId, version, groupIds);
+            this.service.validateExecution(episodeId, version, groupIds, true);
             return this.syncClips(episodeId, production.publishedVersion, groupIds, runSettings, allowBlocked, allowEmptySegment);
+        }
+        // 空 published 镜头表（script 假成功 / 资产阶段结构投影）：版本一致、published 存在但 0 镜，
+        // 且调用方显式 allowEmptySegment/allowBlocked（syncCanvasDirect 在 script/assets 后的结构投影）时，
+        // 没有任何 clip/段可同步，安全 no-op 并回 empty 回执；不再把空稿当硬错误、不再让 assets 反复
+        // ASSETS_SYNC_FAILED 并重复 publish 空版本。版本不符、无 flag 的旧调用方、或根本没有 published 版本，
+        // 都继续走下面原硬错——allow 开关只放宽空结构投影，绝不绕过版本守卫。
+        if (production.publishedVersion === version && production.published && !production.published.shots?.length
+            && (allowEmptySegment || allowBlocked)) {
+            return { ...production, syncReceipt: { updated: 0, skipped: 0, bound: 0, reordered: 0, empty: true } };
         }
         if (production.publishedVersion !== version || !production.published?.shots.length) throw new Error("只能同步当前已发布镜头表");
         let published = production.published;
         const syncReceipt = { updated: 0, skipped: 0, bound: 0, reordered: 0 };
         let groups = published.clipGroups.filter((group) => !groupIds || groupIds.includes(group.id));
         let readiness = this.service.workflowReadiness(episodeId, "published");
-        const blocked = groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`)).filter(item => !item || !["ready", "complete"].includes(item.status));
+        const blockedGroups = () => groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`))
+            .filter(item => !item || !["ready", "complete"].includes(item.status));
+        const blocked = blockedGroups();
         // script 阶段 promote 时资产图尚未生成，segment 必然因「依赖资产媒体未就绪」blocked。
         // 此时只同步 Clip 结构，资产就绪由后续 assets/video 阶段校验，不在此处拦截。
         if (blocked.length && !allowBlocked) throw new Error(blocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
-        this.service.validateExecution(episodeId, version, groups.map(group => group.id));
+        this.service.validateExecution(episodeId, version, groups.map(group => group.id), true);
         const episode = this.storesEpisode(episodeId);
         if (!episode.canvasId) throw new Error("分集尚未绑定画布");
         let project = this.stores.projects.get(episode.canvasId!);
@@ -456,9 +496,9 @@ export class EpisodeProductionRunner {
             published = production.published;
             groups = published.clipGroups.filter(group => !groupIds || groupIds.includes(group.id));
             readiness = this.service.workflowReadiness(episodeId, "published");
-            const nowBlocked = groups.map(group => readiness.targets.find(item => item.id === `segment:${group.id}`)).filter(item => !item || item.status !== "ready");
+            const nowBlocked = blockedGroups();
             if (nowBlocked.length && !allowBlocked) throw new Error(nowBlocked.flatMap(item => item?.blockers || ["Segment 缺少就绪视图"] ).join("；"));
-            this.service.validateExecution(episodeId, version, groups.map(group => group.id));
+            this.service.validateExecution(episodeId, version, groups.map(group => group.id), true);
             project = this.stores.projects.get(episode.canvasId!);
             if (!project) throw new Error("分集画布不存在");
             layoutPlan = this.service.ensureLayoutPlan(episodeId, production, project);
@@ -506,38 +546,37 @@ export class EpisodeProductionRunner {
             }
         }
         const synced = this.service.get(episodeId);
-        // 重拆镜后旧投影段会留在画布 H3 节点：syncClips 只 update/add 当前 Clip，
-        // 没有删除逻辑，旧段 targetId 不在当前 published 时间线里就成了孤儿，
-        // 体检会报「绑定参考图但提示词无 Picture 标签」并挡住生成。
-        // 这里按全量 published clipGroups 判定孤儿并删掉。
-        // 旧实现只清「本次涉及的节点」(touchedNodeIds=当前 clipGroups 的 nodeId)，但重拆镜后
-        // 当前段常落到新建的 H3 节点，旧段留在不再被任何当前段占用的旧节点上——这些节点
-        // 永不被 touch，孤儿段永久存活。实测第一集源稿 16 段、画布却积压 57 段，41 个旧段
-        // 带 success 视频被一起 concat 进成片，串进「日式室内大妈/鸟群」等完全无关的旧画面。
-        // 因此改为扫描本画布「所有含 segments 的 H3 节点」。单集画布只服务本集，不会误删其它集；
-        // orphanClipSegmentIds 仍跳过在跑任务与手动编辑段。
-        // v2 单源格式没有 published 版本：当前时间线在 draft.source.segments / shots。
-        // 两种来源都支持，取其一即可；否则这条清理对新格式完全不生效。
-        const draftSource = (synced.draft as unknown as { director?: { source?: Record<string, any> } } | undefined)?.director?.source;
-        // v2 单源格式下 published 版本存在但 clipGroups 为空，当前时间线只在 draft.source.segments。
-        // 优先用 draft source；只有 draft 无段时才退回 published.clipGroups（老格式）。
-        const draftSegs = ((draftSource?.segments || []) as Array<Record<string, unknown>>);
-        const activeSegments: Array<{ id: string }> = draftSegs.length
-            ? draftSegs.map(seg => ({ id: String(seg.id || "") }))
-            : (synced.published?.clipGroups || []).map(group => ({ id: String(group.id) }));
-        const draftShots = ((draftSource?.shots || []) as Array<Record<string, unknown>>);
-        const activeShots: string[] = draftShots.length
-            ? draftShots.map(shot => String(shot.id))
-            : (synced.published?.shots || []).map(shot => String(shot.id));
-        if (activeSegments.length && episode.canvasId) {
-            const activeTargets = new Set(activeSegments.map(s => s.id).filter(Boolean));
-            const currentShotIds = new Set(activeShots);
+        // This method projects a specific published version, not the draft. A
+        // draft regroup can remove every published target before it is published.
+        // Keep both sets of bound targets: draft preparation also uses this canvas.
+        // Without a nonempty published timeline this path cannot prove anything orphaned.
+        const activePublished = synced.publishedVersion === version ? synced.published : null;
+        if (activePublished?.clipGroups.length && episode.canvasId) {
+            const activeGroups = [...activePublished.clipGroups, ...synced.draft.clipGroups];
+            const draftSegments = synced.draft.director?.source.segments;
+            const activeTargets = new Set([
+                ...activeGroups.map(group => group.id),
+                ...(Array.isArray(draftSegments) ? draftSegments.map(segment => String(object(segment).id || "")) : []),
+            ].filter(Boolean));
+            const boundClips = new Map<string, Set<string>>();
+            for (const group of activeGroups) {
+                if (!group.nodeId || !group.segmentId) continue;
+                const ids = boundClips.get(group.nodeId) || new Set<string>();
+                ids.add(group.segmentId);
+                boundClips.set(group.nodeId, ids);
+            }
+            const currentShotIds = new Set(activePublished.shots.map(shot => shot.id));
             const project = this.stores.projects.get(episode.canvasId);
             if (project) {
                 for (const node of nodesOf(project)) {
                     const nodeId = String(node.id || "");
-                    if (!nodeId) continue;
-                    const segments = object(node.metadata).segments as Array<Record<string, unknown>> || [];
+                    const metadata = object(node.metadata);
+                    if (!nodeId || !isH3NodeType(node.type) || metadata.productionArchiveLabel
+                        || (metadata.productionOwnerKind && metadata.productionOwnerKind !== "episode")
+                        || (metadata.productionOwnerId && metadata.productionOwnerId !== episodeId)) continue;
+                    const bound = boundClips.get(nodeId);
+                    const segments = Array.isArray(metadata.segments)
+                        ? (metadata.segments as Array<Record<string, unknown>>).filter(segment => !bound?.has(String(segment.id))) : [];
                     if (!segments.length) continue;
                     const orphans = orphanClipSegmentIds(segments, activeTargets, currentShotIds);
                     if (!orphans.length) continue;
@@ -594,7 +633,7 @@ export class EpisodeProductionRunner {
         const key = `${episodeId}:run:${runId}`;
         if (this.running.has(key)) return;
         const run = this.service.batchForRun(episodeId, runId);
-        if (!run || !["pending", "running"].includes(run.status)) return;
+        if (!run || (!["pending", "running"].includes(run.status))) return;
         this.running.add(key);
         try { await this.execute(episodeId, run.version, run); }
         catch (error) {

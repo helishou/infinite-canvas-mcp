@@ -92,7 +92,7 @@ test("queued sheet-enabled Clips retain their original slots; only new runs can 
         const submission = projectH3Submission(clip, { taskMode: "ref2va", styleTemplateId: null }, {});
         assert.equal(submission.editableReferences.length, 2);
         assert.equal(submission.selected.imageRefs.length, plan === old ? 2 : 1);
-        assert.equal(submission.promptFor(0), plan === old ? segment.prompt : "River <Picture 1> <Picture 1>");
+        assert.equal(submission.prompt, plan === old ? segment.prompt : "River <Picture 1> <Picture 1>");
     }
 });
 
@@ -121,4 +121,35 @@ test("all 120 authored orders preserve each Picture across sheet composition and
             `[Shot 1] <Picture 1>\n[Shot 2] <Picture 1>\nRiver ${river} ${river}, layout <Picture ${ordinal("other")}>`,
         ), order.join(", "));
     }
+});
+
+test("a derived sheet prompt cannot clear an unresolved outfit citation in the actual authored text", () => {
+    const prompt = "  [Shot 1] <Picture 1>\n[Shot 2] <Picture 2>\n";
+    const input = { prompt, storyboardCompositeEnabled: true,
+        productionClipProjection: { outfitPromptConflict: createHash("sha256").update(prompt).digest("hex") },
+        referenceBindings: ["a","b"].map(id => ({id, assetId:id, label:id, storageKey:"image:"+id,
+            role:"storyboard", mediaType:"image", enabled:true, usage:"reference", tags:[]})),
+    };
+    const { compilation, composite } = compileH3Submission({}, input, "ref2va");
+    assert.deepEqual(composite?.sourceBindingIds, ["a","b"]);
+    assert.ok(compilation.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_prompt_stale"));
+});
+
+test("stable authored Picture IDs select composite panels after canonical reference ordering", () => {
+    const references = [
+        { id: "river", role: "scene", label: "澜河河底", subjectId: "scene-river" },
+        { id: "b", role: "storyboard", label: "镜头二" },
+        { id: "a", role: "storyboard", label: "镜头一" },
+    ].map(ref => ({ ...ref, assetId: ref.id, mediaType: "image", storageKey: "image:" + ref.id, enabled: true, usage: "reference", tags: [] }));
+    const prompt = "subject_definitions:\n{{subject:scene-river}} is 澜河河底 in {{picture:river}}.\nsummary:\nThe river.\ndetailed_description:\n[Shot 1] {{picture:a}} over the river.\n[Shot 2] {{picture:b}} by the bank.";
+    const { compilation, composite } = compileH3Submission({}, {
+        id: "clip", prompt, productionClipProjection: { targetId: "formal-clip" },
+        storyboardCompositeEnabled: true, referenceBindings: references,
+        storyboardShots: [{ referenceBindingId: "a" }, { referenceBindingId: "b" }],
+    }, "ref2va");
+    assert.deepEqual(composite?.sourceBindingIds, ["a", "b"]);
+    assert.deepEqual(compilation.references.map(ref => [ref.id, ref.token]), [["a", "<Picture 1>"], ["river", "<Picture 2>"]]);
+    assert.deepEqual(compilation.subjectMap.map(ref => [ref.id, ref.ordinal, ref.pictures]), [["scene-river", 1, [2]]]);
+    assert.match(compilation.compiledPrompt, /\[Shot 1\] <Picture 1> over the river\.\n\[Shot 2\] <Picture 1> by the bank\./);
+    assert.equal(compilation.issues.filter(issue => issue.severity === "error").length, 0);
 });

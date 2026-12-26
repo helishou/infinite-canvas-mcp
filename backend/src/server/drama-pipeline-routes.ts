@@ -1,3 +1,4 @@
+import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
 /**
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
  * 由 index.ts 注入已 startLoop 的 DramaPipeline 实例。
@@ -5,6 +6,7 @@
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { Router } from "express";
 import { z } from "zod";
+import { StaleSegmentStop } from "../drama/pipeline/segment-stop.js";
 import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
@@ -92,8 +94,11 @@ const rewriteScriptSchema = z.object({
     options: z.record(z.unknown()).optional(),
 }).strict();
 
-const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
+const revokeSchema = z.object({ episodeId: z.string().min(1) }).strict();
+const approveSchema = revokeSchema.extend({ kind: z.enum(["content", "sample"]).optional(),
+    expectedFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(), operationId: z.string().min(1).max(128).optional() });
 const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
+const manualStopSchema = jobIdSchema.extend({ stopVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const releaseSchema = z.object({ target: z.enum(["assets", "episodes", "all"]).default("all") }).strict();
 const bindAssetImageSchema = z.object({
@@ -112,6 +117,7 @@ const adoptSharedAssetImageSchema = z.object({
     assetId: z.string().optional(),
     taskId: z.string().optional(),
     imageId: z.string().optional(),
+    operationId: z.string().trim().min(1).max(200).optional(),
 }).strict();
 
 const takeInputSchema = z.object({
@@ -179,6 +185,9 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
+            if (req.query.view === "episode_progress" && typeof req.query.episodeId === "string") {
+                return void res.json({ ok: true, progress: await pipeline.episodeProgress(dramaId, String(req.query.episodeId)) });
+            }
             // A single owner-scoped snapshot filters live jobs and the previous async projection.
             const activeEpisodeIds = db?.activeEpisodeIds(dramaId);
             const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, activeEpisodeIds });
@@ -203,9 +212,25 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
                 // A cached failure or an older task must never replace a live retry identity.
                 if ((live?.status === "failed" || (row.jobId && row.status === "failed"))
                     && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
-                byRowId.set(id, row);
+                if (!live) { byRowId.set(id, row); continue; }
+                // Keep current lifecycle and blocker together; cached details may describe
+                // a previous poll/retry for the same Clip. A channel wait needs the exact receipt.
+                if (live.jobId !== row.jobId || live.status !== row.status || live.attempt !== row.attempt
+                    || (live.runtimeTaskId && live.runtimeTaskId !== row.runtimeTaskId)) continue;
+                const channelWait = row.waitKind === "channel" && !!live.runtimeTaskId
+                    && (!live.waitKind || live.waitKind === "dispatch");
+                byRowId.set(id, {
+                    ...row, ...live, label: row.label || live.label,
+                    runtimeTaskId: live.runtimeTaskId || row.runtimeTaskId,
+                    createdAt: live.createdAt || row.createdAt, startedAt: live.startedAt || row.startedAt,
+                    finishedAt: live.finishedAt || row.finishedAt, durationMs: live.durationMs ?? row.durationMs,
+                    waitKind: channelWait ? row.waitKind : live.waitKind,
+                    waitReason: channelWait ? row.waitReason : live.waitReason || (live.status === "canceled" ? row.waitReason : null),
+                });
             }
-            const mergedSegmentJobs = [...byRowId.values()];
+            const episodeId = typeof req.query.episodeId === "string" ? req.query.episodeId.trim() : "";
+            const mergedSegmentJobs = [...byRowId.values()].filter(row => !episodeId || String(row.episodeId || "") === episodeId);
+            if (episodeId && Array.isArray(result.jobs)) result.jobs = result.jobs.filter(job => String(job.episodeId || "") === episodeId);
             result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
             // 响应后异步刷新段队列缓存（不 await：不阻塞本次状态返回）。
@@ -241,12 +266,18 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
 
     // 手动逐段生成（影策 segments/generate）：服务端统一校验审阅/模型/预算闸门后入队，前端不再直连画布绕过。
     router.post("/drama/:dramaId/pipeline/segments/generate", async (req, res) => {
-        const parsed = z.object({
+        const parsed = z.union([z.object({
             episodeId: z.string().min(1),
             segmentIds: z.array(z.string().min(1)).min(1),
-        }).strict().safeParse(req.body || {});
-        if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 与 segmentIds 必填" });
+        }).strict(), z.object({
+            episodeId: z.string().min(1),
+            delivery: z.object({ operationId: z.string().uuid(), model: z.string().trim().min(1).optional(),
+                resolution: z.enum(["480p","720p","900p","1080p"]).optional(), aspectRatio: z.enum(["16:9","9:16"]).optional(),
+                forceRegenerate: z.boolean().default(false) }).strict(),
+        }).strict()]).safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "请指定分集，并提供段列表或完整的整集生成参数" });
         try {
+            if ("delivery" in parsed.data) return void res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery) });
             res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, parsed.data.segmentIds) });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
@@ -255,13 +286,19 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
     router.post("/drama/:dramaId/pipeline/approve", (req, res) => {
         const parsed = approveSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
-        try { pipeline.approve(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try {
+            const receipt = pipeline.approve(String(req.params.dramaId), parsed.data.episodeId, parsed.data);
+            res.json({ ok: true, receipt });
+        } catch (error) {
+            if (error instanceof ReviewConflict) return void res.status(error.code === "REVIEW_CONTENT_CHANGED" || error.code === "REVIEW_OPERATION_CONFLICT" ? 409 : 400)
+                .json({ ok: false, code: error.code, error: error.message, readiness: error.readiness });
+            res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
     });
 
     // 撤销审批：制作稿 reviewApproval.approved=false / revokedAt 后，流水线闸门同步回退。
     router.post("/drama/:dramaId/pipeline/revoke", (req, res) => {
-        const parsed = approveSchema.safeParse(req.body || {});
+        const parsed = revokeSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try { pipeline.revokeApproval(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
@@ -288,11 +325,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
-    router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
-        const parsed = jobIdSchema.safeParse(req.body || {});
+    router.post("/drama/:dramaId/pipeline/cancel-job", async (req, res) => {
+        const parsed = manualStopSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
-        try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try { res.json(parsed.data.stopVersion
+            ? await pipeline.stopSegmentJob(String(req.params.dramaId), parsed.data.jobId, parsed.data.stopVersion)
+            : pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
+        catch (error) { res.status(error instanceof StaleSegmentStop ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
     // 全自动流水线资产参考图写回：draft/published.director.assets[assetId] + 实体节点 metadata。

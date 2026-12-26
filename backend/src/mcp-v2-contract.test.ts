@@ -37,11 +37,11 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
     requestedMaterialsLimit = String(req.query.limit || "");
     res.json({ ok: true, projectId: "material-project", nodeId: "material-node", materials: [] });
   });
-  backend.get("/drama/episodes/multi/production/compilations/:operationId", (req, res) => {
+  backend.get("/drama/episodes/multi/production/clip-refreshes/:operationId", (req, res) => {
     requestedCompilationId = req.params.operationId;
-    res.json({ ok: true, compilation: { sourceSaved: true, operationId: requestedCompilationId, status: "running", targetCount: 2, targetIds: ["SEG1", "SEG2"],
+    res.json({ ok: true, refresh: { sourceSaved: true, operationId: requestedCompilationId, status: "running", targetCount: 2, targetIds: ["SEG1", "SEG2"],
       counts: { ready: 1, running: 1, blocked: 0, failed: 0 },
-      phases: { source: "saved", compilation: "running", application: "pending", mediaSubmitted: false }, mediaSubmitted: false } });
+      phases: { source: "saved", refresh: "running", application: "pending", mediaSubmitted: false }, mediaSubmitted: false } });
   });
   backend.get("/comfy/tasks/comfy-summary-task", (req, res) => {
     requestedComfyView = String(req.query.view || "");
@@ -92,7 +92,8 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.ok(secondCatalog.tools.some(entry => entry.name === "mcp_get_command_receipt"));
   const tool = (name: string) => catalog.tools.find(entry => entry.name === name)!;
   assert.ok(tool("mcp_get_command_receipt"));
-  assert.match(tool("production_get_compilation").description, /production_edit 的 operationId/);
+  assert.equal(tool("production_get_clip_refresh"), undefined, "旧刷新查询已从目录摘除");
+  assert.equal(tool("production_diagnose_clips"), undefined, "旧编译诊断已从目录摘除");
   assert.ok(tool("assets_get"));
   const modelPageResult = await client.callTool({ name: "models_list", arguments: { capability: "text", page: 2, pageSize: 1 } });
   const modelPage = JSON.parse(textOf(modelPageResult));
@@ -109,12 +110,7 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   const episodePageResult = await client.callTool({ name: "drama_list_episodes", arguments: { dramaId: "drama-large", page: 3, pageSize: 2 } });
   assert.equal(requestedEpisodePage, "3:2:summary");
   assert.equal(JSON.parse(textOf(episodePageResult)).total, 45);
-  const combinedStatusResult = await client.callTool({ name: "production_get_compilation", arguments: { kind: "episode", id: "multi", operationId: "parent-edit" } });
-  const combinedStatus = JSON.parse(textOf(combinedStatusResult));
-  assert.equal(requestedCompilationId, "parent-edit");
-  assert.equal(combinedStatus.compilation.targetCount, 2);
-  assert.equal(combinedStatus.compilation.mediaSubmitted, false);
-  assert.ok(Buffer.byteLength(textOf(combinedStatusResult), "utf8") < 1500, "one aggregate status read stays compact for the two-target task");
+  assert.equal(requestedCompilationId, "", "旧刷新查询已删除，不触达只读历史接口");
   const materialsResult = await client.callTool({ name: "h3_get_node_materials", arguments: { projectId: "material-project", nodeId: "material-node" } });
   assert.equal(requestedMaterialsLimit, "50");
   assert.deepEqual(JSON.parse(textOf(materialsResult)).materials, []);
@@ -124,14 +120,12 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(comfySummaryValue.task.status, "running");
   assert.equal("input" in comfySummaryValue.task, false);
   assert.equal("events" in comfySummaryValue, false);
-  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"]) assert.ok(tool(name));
-  assert.ok((tool("production_compile").inputSchema as any).required.includes("expectedRevision"));
+  for (const name of ["production_diagnose_bindings"]) assert.ok(tool(name));
   const productionCalls = [
-    { name: "production_compile", arguments: { kind: "episode", id: "guarded", expectedRevision: 1, operationId: "compile-original" } },
     { name: "production_start_run", arguments: { kind: "episode", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },
     { name: "production_start_run", arguments: { kind: "canvas", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },
   ];
-  for (const call of productionCalls.slice(1)) {
+  for (const call of productionCalls) {
     const result = await client.callTool(call);
     assert.equal(result.isError, true);
     const blocked = JSON.parse(textOf(result));
@@ -143,21 +137,17 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(productionAttempts, 2, "each authorized start reaches the authoritative Backend boundary exactly once");
   assert.equal(preflightCalls, 0, "MCP must not add a duplicate automatic preflight");
   productionBlocked = false;
-  const prepared = await client.callTool(productionCalls[0]);
-  assert.equal(JSON.parse(textOf(prepared)).compilation.preparedId, "prepared");
-  assert.equal(productionSubmissions, 1);
   simulateProductionRace = true;
-  const raced = await client.callTool(productionCalls[1]);
+  const raced = await client.callTool(productionCalls[0]);
   assert.equal(raced.isError, true, "execution races remain real failures rather than fabricated successful runs");
   const race = JSON.parse(textOf(raced));
   assert.equal(race.error.code, "TARGET_AWAITING_REVIEW");
   assert.equal(race.error.issues[0].path, "request.targets");
   assert.equal(race.error.issues[0].blockingRun.runId, "original");
   assert.equal(race.suggestedAction.tool, "production_get_batch");
-  assert.equal(productionSubmissions, 1, "a race must not create a second production submission");
-  assert.equal(productionAttempts, 4);
+  assert.equal(productionSubmissions, 0, "a race must not create a production submission");
+  assert.equal(productionAttempts, 3);
   assert.equal(preflightCalls, 0);
-  assert.ok((tool("production_apply_compilation").inputSchema as any).required.includes("preparedId"));
   const largeRead = await client.callTool({ name: "production_get", arguments: { kind: "canvas", id: "large" } });
   assert.equal(largeRead.isError, undefined);
   assert.ok(textOf(largeRead).length < 5000);

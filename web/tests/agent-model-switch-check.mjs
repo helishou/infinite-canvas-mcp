@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 
-const browser = await chromium.launch({ channel: "msedge", headless: true });
+const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH, args: ["--no-sandbox"] } : { channel: "msedge" }), headless: true });
 try {
     const page = await browser.newPage({ viewport: { width: 1000, height: 1000 } });
     const errors = [];
@@ -26,13 +26,17 @@ try {
     await settled();
     let state = await read();
     assert.deepEqual(state.resets, ["api::model"]);
-    assert.match(state.thread, /^llm-/);
+    assert.match(state.thread, /^hermes-/);
     assert.deepEqual(draft(state), initial);
     assert.equal(state.turns, 0);
     assert.equal(state.messages.length, 0);
 
     await choose("API two");
     assert.equal((await read()).resets.length, 1);
+    const readsBefore = (await read()).historyReads;
+    await page.evaluate(() => window.modelSwitchFixture.settleOldTurn());
+    await page.waitForFunction(before => { const state = window.modelSwitchFixture.read(); return state.historyReads > before && !state.loading; }, readsBefore);
+    assert.equal((await read()).model, "api::two", "A completed old turn must not replace the selected model");
     await page.evaluate(() => window.modelSwitchFixture.busy(true));
     await choose("CLI model");
     state = await read();
@@ -44,7 +48,7 @@ try {
     await choose("CLI model");
     await settled();
     state = await read();
-    assert.match(state.thread, /^llm-/);
+    assert.match(state.thread, /^hermes-/);
     assert.deepEqual(draft(state), initial);
     await page.evaluate(() => window.modelSwitchFixture.fail(false));
     await page.getByRole("button", { name: "发送", exact: true }).click();
@@ -60,7 +64,7 @@ try {
     assert.deepEqual(draft(await read()), initial);
     await page.evaluate(() => window.modelSwitchFixture.release());
     await settled();
-    assert.match((await read()).thread, /^llm-/);
+    assert.match((await read()).thread, /^hermes-/);
     await page.evaluate(() => window.modelSwitchFixture.mismatch());
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await settled();
@@ -69,5 +73,5 @@ try {
     assert.deepEqual(draft(state), initial);
     assert.equal(state.turns, 0);
     assert.deepEqual(errors, []);
-    console.log("PASS: bidirectional runtime switching, same-runtime reuse, text/images/references/Skill preservation, busy protection, creation failure and retry, SSE-before-response, delayed creation, Chinese/English and no model submission");
+    console.log("PASS: bidirectional runtime switching, same-runtime reuse, stale history protection, text/images/references/Skill preservation, busy protection, creation failure and retry, SSE-before-response, delayed creation, Chinese/English and no model submission");
 } finally { await browser.close(); }

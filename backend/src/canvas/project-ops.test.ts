@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { applyCanvasProjectOperations, type CanvasOperation } from "./project-ops.js";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 
 test("smart image reference selection preserves generation settings and rejects unarchived results", () => {
     const project = { nodes: [{ id: "IMG", type: "config", metadata: { smart: true, generationMode: "image", prompt: "Current prompt", model: "Current model", primaryImageId: "displayed",
@@ -36,6 +37,26 @@ function makeH3Node(overrides: Partial<{ id: string; segments: Array<Record<stri
 function makeProject(nodes: Array<Record<string, unknown>>): Project {
     return { revision: 1, nodes, connections: [] };
 }
+
+test("an unowned H3 Clip saves reference removal as a replayable edit and delays Picture validity until generation", () => {
+    const image = (id: string) => ({ id, assetId: id, mediaType: "image", storageKey: "image:" + id, url: "/media/image%3A" + id, role: "prop", usage: "reference", enabled: true });
+    const project = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "Show <Picture 1>.",
+        referenceBindings: [image("cup"), image("umbrella")], referenceOrder: ["cup", "umbrella"] }] })]);
+    const before = structuredClone(project);
+    const read = () => ((project.nodes[0].metadata as { segments: Array<Record<string, unknown>> }).segments)[0];
+    const op: CanvasOperation = { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { referenceBindings: [image("umbrella")], referenceOrder: ["umbrella"] } };
+    applyCanvasProjectOperations(project, [op], { trackDraftReferenceEdits: true });
+    assert.equal(read().prompt, "Show <Picture 1>.");
+    assert.ok(read().referencePromptBaseline);
+    assert.ok(compileReferenceSubmission(project, read()).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+    const replayed = structuredClone(before);
+    applyCanvasProjectOperations(replayed, [op], { committedReplay: true });
+    assert.deepEqual(replayed, project);
+    applyCanvasProjectOperations(project, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { referenceBindings: [image("cup"), image("umbrella")], referenceOrder: ["cup", "umbrella"] } }], { trackDraftReferenceEdits: true });
+    assert.ok(!compileReferenceSubmission(project, read()).issues.some(issue => issue.code === "prompt_reference_identity_changed"));
+});
 
 test("inserting an unrelated Clip does not inherit the legacy node's Motion Context switch", () => {
     const node = makeH3Node();
@@ -612,4 +633,60 @@ test("referenceBindings CAS 仍在语义字段被真正改写时失败", () => {
     // 期望值里的绑定 role 已被改成 scene，而当前值仍是 character_identity → 应抛 CAS 失败。
     assert.throws(() => applyCanvasProjectOperations(current, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { prompt: "新" },
         expectedFields: { referenceBindings: [{ id: "r1", assetId: "a1", role: "scene", enabled: true, usage: "reference", tags: [], label: "角色" }] } }]), /CAS 失败/);
+});
+
+const testRef = (id: string) => ({ id, assetId: id, role: "prop", mediaType: "image", storageKey: "image:" + id,
+    url: "/media/image%3A" + id, usage: "reference", enabled: true });
+const firstClip = (project: Project) => (project.nodes[0].metadata as any).segments[0];
+const baselineOf = (clip: any) => clip.productionClipProjection?.referencePromptBaseline ?? clip.referencePromptBaseline;
+const drift = (project: Project) => compileReferenceSubmission(project, firstClip(project)).issues
+    .filter(issue => issue.code === "prompt_reference_identity_changed");
+
+for (const type of ["update_h3_segment", "update_node", "replace_h3_segments"]) for (const formal of [false, true]) {
+    test(`${type} keeps authoring baseline and replay correct for ${formal ? "formal" : "unowned"} refs`, () => {
+        const cup = testRef("cup"), umbrella = testRef("umbrella"), order = ["cup", "umbrella"];
+        const project = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "Show cup in <Picture 1>.",
+            referenceBindings: [cup, umbrella], referenceOrder: order,
+            ...(formal ? { productionClipProjection: { targetId: "official", unrelated: "safe" } } : {}),
+        }] })]);
+        const apply = (patch: Record<string, unknown>) => {
+            const before = structuredClone(project);
+            const op: CanvasOperation = type === "update_h3_segment" ? { type, nodeId: "h3-1", segmentId: "s1", patch }
+                : type === "update_node" ? { type, id: "h3-1", metadata: { segments: [{ ...firstClip(project), ...patch }] } }
+                    : { type, nodeId: "h3-1", segments: [{ id: "s1", ...patch }] };
+            applyCanvasProjectOperations(project, [op], { trackDraftReferenceEdits: true });
+            applyCanvasProjectOperations(before, [op], { committedReplay: true });
+            assert.deepEqual(before, project, "committed operation carries the derived edit");
+        };
+        apply({ referenceOrder: ["umbrella", "cup"] });
+        assert.equal(firstClip(project).prompt, "Show cup in <Picture 2>.");
+        apply({ referenceBindings: [umbrella], referenceOrder: ["umbrella"] });
+        assert.equal(firstClip(project).prompt, "Show cup in <Picture 2>.");
+        assert.ok(baselineOf(firstClip(project)));
+        assert.equal(drift(project).length, 1);
+        apply({ referenceBindings: [cup, umbrella], referenceOrder: order });
+        assert.equal(firstClip(project).prompt, "Show cup in <Picture 1>.");
+        assert.deepEqual(drift(project), []);
+        assert.ok(!baselineOf(firstClip(project)));
+        // An explicit combined edit keeps the newly authored prompt instead of
+        // applying the synthetic automatic rewrite of the old one.
+        apply({ referenceBindings: [umbrella], referenceOrder: ["umbrella"], prompt: "Open umbrella in <Picture 1>." });
+        assert.equal(firstClip(project).prompt, "Open umbrella in <Picture 1>.");
+        assert.deepEqual(drift(project), []);
+        assert.ok(!baselineOf(firstClip(project)));
+        if (formal) assert.equal(firstClip(project).productionClipProjection.unrelated, "safe");
+    });
+}
+
+test("runtime-only writes cannot derive away an existing ambiguity", () => {
+    const cup = testRef("cup"), umbrella = testRef("umbrella"), wall = testRef("wall");
+    const project = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "Show cup in <Picture 1>.",
+        productionClipProjection: { targetId: "official" }, referenceBindings: [cup, umbrella], referenceOrder: ["cup", "umbrella"],
+    }] })]);
+    const update = (patch: Record<string, unknown>) => ({ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch });
+    applyCanvasProjectOperations(project, [update({ referenceBindings: [umbrella], referenceOrder: ["umbrella"] })], { trackDraftReferenceEdits: true });
+    const pending = structuredClone(baselineOf(firstClip(project)));
+    applyCanvasProjectOperations(project, [update({ referenceBindings: [wall, umbrella], referenceOrder: ["wall", "umbrella"], status: "success" })]);
+    assert.deepEqual(baselineOf(firstClip(project)), pending);
+    assert.equal(drift(project).length, 1);
 });

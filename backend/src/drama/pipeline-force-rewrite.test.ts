@@ -39,7 +39,7 @@ const OLD_PROMPT = "旧的烂提示词-待重写";
 /** LLM 原始回包（六段式英文段名 + 对白协议；含中文「参考图N」仅测对齐兜底）。 */
 const GENERATED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A 参考图1与参考图2";
 /** 写回画布前的对齐结果：正文里残留的中文编号 → <Picture N>。 */
-const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
+const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] 0–2s — <Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
 const SHOT_VISUAL = "雪夜街道，主角撑伞远去";
 
 type Op = { type: string; nodeId: string; segmentId: string; patch: { prompt?: string; [k: string]: unknown }; patchDelete?: string[] };
@@ -49,6 +49,7 @@ interface Fixture {
     state: {
         generationCalls: number; generationPrompts: string[]; ops: Op[];
         episodeReads: number; revision: number; expectedRevisions: number[];
+        beforeReply?: (url: string) => Promise<void>;
     };
     close: () => Promise<void>;
 }
@@ -104,8 +105,9 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c) => chunks.push(Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
             const url = String(req.url || "").split("?")[0];
+            if (state.beforeReply) await state.beforeReply(url);
             const body = Buffer.concat(chunks).toString("utf8");
             res.setHeader("Content-Type", "application/json");
             const send = (data: unknown, status = 200) => { res.statusCode = status; res.end(JSON.stringify(data)); };
@@ -160,7 +162,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     return {
         p, state,
         close: async () => {
-            p.stop();
+            await p.stop();
             store.close();
             await new Promise<void>((resolve) => server.close(() => resolve()));
             fs.rmSync(dir, { recursive: true, force: true });
@@ -224,7 +226,7 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
     // 故意打乱数组顺序，验证按 start.localFrame 排序而不是「取第一句」或原数组顺序。
     const utterances = [
         { text: "第三句台词", speaker: "丙", start: { shotId: "shot-1", localFrame: 40 } },
-        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 } },
+        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 }, end: { shotId: "shot-1", localFrame: 17 } },
         { text: "第二句台词", speaker: "乙", start: { shotId: "shot-1", localFrame: 20 } },
     ];
     const f = await fixture(utterances);
@@ -240,6 +242,8 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
             "台词：乙：“第二句台词”",
             "台词：丙：“第三句台词”",
         ], "一镜三句全部进提示词，按 localFrame 排序");
+        assert.match(draft, /onset 0\.000s; end 0\.708s/, "保留台词独立帧窗，而非使用整个镜头时长");
+        assert.match(draft, /onset 1\.667s; end unmarked/, "没有终点时不杜撰");
         assert.ok(!draft.includes("绝对无台词"), "有台词时不写「绝对无台词」");
     } finally { await f.close(); }
 });
@@ -358,4 +362,77 @@ test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不
         assert.equal(byId("j-video").attempt, 5, "视频作业 attempt 不被重置");
         assert.equal(byId("j-render").status, "failed", "渲染作业同样不被唤醒");
     } finally { await f.close(); }
+});
+
+
+test("stop waits until real in-flight scheduler reads and their SQLite cleanup finish", async () => {
+    const f = await fixture();
+    let enterBudget!: () => void, releaseBudget!: () => void;
+    const budgetEntered = new Promise<void>(resolve => { enterBudget = resolve; });
+    const budgetBlocked = new Promise<void>(resolve => { releaseBudget = resolve; });
+    let enterListing!: () => void, releaseListing!: () => void;
+    const listingEntered = new Promise<void>(resolve => { enterListing = resolve; });
+    const listingBlocked = new Promise<void>(resolve => { releaseListing = resolve; });
+    f.state.beforeReply = async url => {
+        if (url === "/generation-logs") { enterBudget(); await budgetBlocked; }
+        if (url === `/drama/projects/${DRAMA}/episodes`) { enterListing(); await listingBlocked; }
+    };
+    f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+    f.p.wake(DRAMA);
+    try {
+        await Promise.all([budgetEntered, listingEntered]);
+        let closed = false;
+        const stopping = Promise.resolve(f.p.stop()).then(() => { closed = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "stop must not signal safe DB closure while the scheduler owns a lease or an HTTP read");
+        releaseListing();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "independent budget reconciliation also owns the database until its cleanup");
+        releaseBudget();
+        await stopping;
+        assert.equal(f.p.store.get(DRAMA)?.lease_token, null, "the active scheduler releases its precise lease before close");
+        assert.equal(f.state.generationCalls, 0, "shutdown does not start new generation work");
+    } finally {
+        releaseListing();
+        releaseBudget();
+        await f.close();
+    }
+});
+
+test("shutdown returns a bound video to exact receipt observation without waiting for remote generation", async () => {
+    const f = await fixture();
+    try {
+        f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+        f.p.store.enqueue({ id: "job-video", dramaId: DRAMA, episodeId: EP, kind: "segment_video", stage: "segment_video", dedupeKey: "shutdown-video" });
+        const job = f.p.store.claimById("job-video")!;
+        const p = f.p as any;
+        let entered!: () => void;
+        const polling = new Promise<void>(resolve => { entered = resolve; });
+        let unblock!: () => void;
+        const blocked = new Promise<void>(resolve => { unblock = resolve; });
+        p.request = async (method: string, url: string) => {
+            assert.equal(method, "GET");
+            assert.equal(url, "/tasks/original-remote");
+            entered();
+            await blocked;
+            return { task: { id: "original-remote", status: "running" } };
+        };
+        p.execute = async () => {
+            f.p.store.markRunning(job.id, "original-remote");
+            return p.waitTask("original-remote", false, DRAMA, f.p.store.job(job.id));
+        };
+        // No generation is submitted: this is the original bound remote receipt.
+        p.launchJob(f.p.store.get(DRAMA), job);
+        await polling;
+        const stopped = f.p.stop();
+        unblock();
+        await stopped;
+        assert.equal(f.p.store.job(job.id)?.status, "running");
+        assert.equal(f.p.store.job(job.id)?.task_id, "original-remote");
+        assert.equal(f.p.store.jobPayload(f.p.store.job(job.id)!).awaitingObservationForTaskId, "original-remote");
+        assert.equal(f.p.wakeForTask("original-remote"), false, "stopped pipeline does not read or wake the store");
+        assert.equal(f.state.generationCalls, 0);
+    } finally {
+        await f.close();
+    }
 });

@@ -4,7 +4,7 @@ import { nodePatchSchema } from "./edit-validation.js";
 export { validateNodeUpdate, validateH3Edit, validateH3Metadata } from "./edit-validation.js";
 import { z } from "zod";
 import { productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames } from "../drama/production-workspace-contract.js";
-import { dramaOutlineDetailSchema, dramaTopicSchema, productionEditSchema, productionOperationSchema, productionPreflightSchema, productionContractQuerySchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, type ProductionOperation } from "../drama/production-contract.js";
+import { dramaOutlineDetailSchema, dramaTopicSchema, productionEditSchema, productionOperationSchema, productionPreflightSchema, productionContractQuerySchema, productionReadSchema, type ProductionOperation } from "../drama/production-contract.js";
 import {
   collaborationDescriptions,
   collaborationSchemas,
@@ -117,11 +117,7 @@ export const toolNames = [
   ...productionWorkspaceToolNames,
   ...productionToolNames,
   "director_subagent",
-  "production_compile",
-  "production_get_compilation",
-  "production_apply_compilation",
   "production_diagnose_bindings",
-  "production_diagnose_clips",
 ] as const;
 export type ToolName = (typeof toolNames)[number];
 
@@ -369,6 +365,10 @@ export const toolInputSchemas = {
       .describe("最多返回多少个节点摘要，默认 30，最大 200；节点较多时按需指定更大的 limit"),
   }),
   canvas_next: canvasProjectSchema.extend({
+    section: z.enum(["blockers", "clips", "warnings", "humanReview", "unavailableTasks"]).optional().describe("只读指定明细集合；带 offset/pageSize 时默认 blockers。各集合的总数始终是完整范围"),
+    offset: z.number().int().nonnegative().optional().describe("指定明细集合的零基偏移；也可使用 pages 中与快照绑定的 nextRead"),
+    pageSize: z.number().int().min(1).max(100).optional().describe("每页条数，最多 100"),
+    cursor: z.string().min(1).optional().describe("随同一 section 的 nextRead 原样传回，不与 offset 混用"),
     view: z
       .enum(["compact", "full"])
       .optional()
@@ -789,7 +789,8 @@ export const toolInputSchemas = {
       .string()
       .min(1)
       .optional()
-      .describe("剧目 ID；省略时列出当前网页活动画布所属剧目的分集"),
+      .describe("剧目 ID；省略时列出当前网页活动画布所属剧目的分集；关键词搜索默认跨剧目"),
+    keyword: z.string().trim().min(1).max(100).optional().describe("按剧目名、剧目标签、分集标题或大纲正文分页检索并返回真实 ID"),
     page: z.number().int().min(1).default(1),
     pageSize: z.number().int().min(1).max(100).default(20).describe("每页最多返回 100 集；只含身份、标题、梗概和画布 ID"),
   }),
@@ -870,17 +871,7 @@ export const toolInputSchemas = {
   ...productionWorkspaceSchemas,
   ...productionToolSchemas,
   director_subagent: directorSubagentSchema,
-  production_compile: productionCompileSubmissionSchema.omit({ director: true }).extend({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1) }),
-  production_get_compilation: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), operationId: z.string().min(1), view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.number().int().nonnegative().default(0), pageSize: z.number().int().positive().max(50).default(20) }).strict(),
-  production_apply_compilation: productionApplyCompilationSchema.extend({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1) }),
-  production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
-  production_diagnose_clips: z.object({
-    projectId: z.string().min(1),
-    nodeId: z.string().min(1).optional(),
-    nodeIds: z.array(z.string().min(1)).min(1).optional(),
-    offset: z.number().int().nonnegative().default(0),
-    pageSize: z.number().int().positive().max(1000).default(200),
-  }),
+  production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene", "drama"]), id: z.string().min(1), segmentId: z.string().min(1).optional().describe("只诊断指定活动 Clip（画布 Clip ID 或正式制作段 ID），省略则巡检当前制作对象的全部活动 Clip 和资产"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
 } satisfies Record<ToolName, z.AnyZodObject>;
 
 export const toolDescriptions: Record<ToolName, string> = {
@@ -892,7 +883,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   canvas_inspect:
     "选择画布或读取选区用 view:context，仅返回项目与真实选区，不读模型目录；省略 view 保持完整检查。已知节点 ID 直接定向读取或操作。",
   canvas_next:
-    "一次判明当前画布的生产阶段和唯一下一步：返回 stage（identity/scene/clip-plan/clip-run/deliver）、settled 账本、blockers（含分级与处置）、唯一 nextAction、需要人眼确认的锚点，一次项目快照内派生，不逐项读取。只给建议，不自动执行、不替代提交前预检与人工确认；nextAction 已可执行时直接照做，不要再自行逐个查状态。",
+    "一次判明当前画布的生产阶段和唯一下一步。pages 列出各明细集合的完整数量、本页数量与可直接续读的 nextRead；用 section/offset/pageSize 可按页读取，按 blockerCountsByCode 找出全部阻断原因。返回 stage（identity/scene/clip-plan/clip-run/deliver）、settled 账本、blockers（含分级与处置）、唯一 nextAction、需要人眼确认的锚点，一次项目快照内派生，不逐项读取。只给建议，不自动执行、不替代提交前预检与人工确认；nextAction 已可执行时直接照做，不要再自行逐个查状态。",
   canvas_get_state:
     "读取当前画布。projectId 未指定时优先使用本会话固定画布或浏览器聚焦画布；两者都没有且全库只有一张画布时，自动将它设为本会话活动画布。多张画布时需显式指定 projectId 或先选择活动画布。默认按 100 个节点分页返回目录摘要（id/type/title/generationMode）；用 nextNodeOffset 继续读取到末页。view: graph 同样分页读取布局和相关连线。已知 nodeIds 时用 projection:summary/media/generation 读取基本信息、活动媒体或保存配置，不含正文/历史；显式投影默认不带连线，可用 includeConnections 开启。省略 projection 默认带相关连线，重历史以计数代替；需要完整历史请显式传 projection:full。完整目录读完后可用 projectId + ifRevision 复查是否变化。H3 时间线用 h3_get_node 读取稳定 Clip ID。",
   canvas_get_selection: "读取当前网页画布选区。默认只返回选中节点摘要；需要完整节点正文时传 view='full'，或按返回的 nodeIds 用 canvas_get_state 定向读取。",
@@ -970,7 +961,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "使用稳定 operationId 原子写入一批素材，失败时整批回滚。重试必须使用相同 ID 和相同内容；成功只返回资产 ID、数量和哈希摘要，不重复返回素材正文。",
   drama_get_project: "默认读取剧目摘要（身份、标签、简介和大纲预览）；需要完整资料时传 view='full'。省略 dramaId 时读取网页当前活动画布所属剧目。分集为空不代表剧目不存在；剧目 ID 不能传给 production_get 的 episode/canvas。",
   drama_list_episodes:
-    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集；省略 dramaId 时使用网页当前活动画布所属剧目。",
+    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集。传 keyword 可跨剧目按名称、标签（可登记别名）、分集标题或大纲正文分页查找 ID；未传 keyword 时，省略 dramaId 会跟随活动画布。",
   drama_set_active_project:
     "设置当前活动剧目。传 dramaId 会固定本 MCP 会话的剧目；不传则解除固定并跟随网页当前活动画布所属剧目。",
   drama_get_episode:
@@ -991,13 +982,9 @@ export const toolDescriptions: Record<ToolName, string> = {
     "写剧目级策划：sourceScript（原剧本）、outline（全剧故事线）、topic（选题卡）、outlineDetail（时空背景/角色名单/三幕/结局）、outlineModel。只传要改的键，其余保持原值；网页同页签刷新即可看到。写入前先 drama_get_planning 拿 updatedAt 作 expectedUpdatedAt，冲突会被拒绝而不是覆盖别处的修改。这里只存文本，不生成内容；要生成用剧目页的 outline-proposal / script-proposal。",
   drama_delete_episode:
     "删除分集记录；不会删除其绑定的画布，画布会变成独立资产。",
-  production_get_contract: "查询本机当前激活引擎的制作合同。默认仅返回如何查询、可用 operationType/moduleId 和引擎身份；传 operationType 读取单操作 schema、示例和前置条件，传 moduleId 只返回模块说明及文件摘要。读取模块正文时从 module.nextRead 复制 moduleId/moduleFile，默认按 32 KiB 用 cursor 分块。只有传精确 operationType 时才能追加 includeRequests/includePatchFields/includeSourceContract。runtimeId 已弃用且不选择执行版本。",
+  production_get_contract: "查询制作操作契约。operationType 的参数、示例和前置条件无需安装导演运行包；默认指南列出可用操作和已启用的模块，未配置运行包时 engine 为 null。moduleId 和 includeSourceContract 需要实际运行包；传 moduleId 只返回模块说明及文件摘要。读取模块正文时从 module.nextRead 复制 moduleId/moduleFile，默认按 32 KiB 用 cursor 分块。只有传精确 operationType 时才能追加 includeRequests/includePatchFields/includeSourceContract。runtimeId 已弃用且不选择执行版本。",
   ...productionWorkspaceDescriptions,
   ...productionToolDescriptions,
   director_subagent: directorSubagentDescription,
-  production_compile: "后台编译 Backend 已保存的 Acheng 正式制作稿；不传入或覆盖导演源稿。operationId 必填，可用 scope.targetIds 一次编译多个目标，立即返回持久短回执。传 apply:true 时编译成功由 Backend 作业自动应用，轮询 applyStatus 直到 applied 或 failed，无需再拿 preparedId 调 apply；不传则 succeeded 后自行应用 preparedId。blocked 是终态，先读取首条 blockingDiagnostic 并按 targetId/shotId/path 定位；只有确需完整诊断时再分页读取。来源为 compiler 时修编译器，不改创作稿。相同有效输入换 ID 会复用原回执，不重跑；输入或运行条件改变后再编译。超时沿原 ID 查询。不编辑、发布或生成媒体。",
-  production_get_compilation: "按 owner 和原 operationId 查询后台编译状态及应用回执；也可传 production_edit 的 operationId 一次汇总该编辑登记的多个 Clip 定向返修、引用同步。默认返回短状态、首条 blockingDiagnostic 和 nextAction；诊断/目标列表按 offset 分页，默认每页 20 条、最多 50 条。queued/running 沿原 ID 查询，blocked/failed 不继续轮询同一终态；reusedFromOperationId 保留原阻塞身份。只读，不重跑编译。",
-  production_apply_compilation: "用精确 preparedId 原子接入 Backend 编译产物；沿用冻结的 expectedRevision/operationId，重复调用恢复原回执，源稿或绑定冲突拒绝覆盖。保存草稿，不发布或生成。",
-  production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。默认每页 20 条、最多 50 条，用 cursor 续读。",
-  production_diagnose_clips: "只读逐段对照 H3 Clip 现场正文与当前权威编译产物：已发布且有编译正文时以发布稿为基线（baseline=published），否则以当前制作稿为基线（baseline=draft）；返回状态（一致/不同/无法比较）、两侧归一哈希、导演源哈希、任务状态与只读下一步。一次调用完成排障。nodeId 与 nodeIds 同时出现时以 nodeIds 为准。默认最多返回 200 行，超出时给出 nextOffset。正文「不同」可能来自译文或人工编辑，保持信息级，不单独代表失败；生成是否放行由就绪与执行入口的同一派生新鲜度判定（当前产物有效且现场 Clip 已应用该产物），不以正文相等为前提。",
+  production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）、片段重复参考（DUPLICATE_REFERENCE_MEDIA）、正文主体/图片冲突与错误穿戴指令（prompt_subject_reference_conflict / shot_outfit_directive_conflict，附当前可编辑 subjectMap）。kind=drama 后按剧目 ID 跨集巡检，问题附 episodeId、canvasId。传 segmentId 只核对该 Clip；省略则检查范围内全部活动 Clip。资产和 integrity.issues 同步分页，各自总数不随页变化；默认每类 20 条、最多 50 条，按 nextRead 续读。超长单行按 chunk.offset 拼接 chunk.text 后解析 JSON。",
 };

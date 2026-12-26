@@ -5,16 +5,22 @@ import { currentCompilationArtifact } from "./compilation-scope.js";
 import { normalizeAssetCard } from "./asset-card-contract.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { z } from "zod";
-import { directorPatchFields, productionContractVersion, productionOperationSchema, productionEditSchema, productionPublishSchema, productionCompileSchema, productionCompileSubmissionSchema, directorRunStartSchema, canonicalProduction, isSubjectPromptAssembly, scriptBlockSchema, shotAudioBindingSchema, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { directorPatchFields, productionContractVersion, activeProductionOperationSchema, activeProductionEditSchema, productionPublishSchema, directorRunStartSchema, canonicalProduction, isSubjectPromptAssembly, scriptBlockSchema, shotAudioBindingSchema, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 
 const scene = { id: "scene-1", heading: "Interior", location: "Room", timeOfDay: "Day", blocks: [] };
 const block = { id: "block-1", kind: "action", text: "The door opens." };
 const sceneStoryboard = { sceneId: "SC1", shots: [{ id: "SH1", source_scene_id: "SC1", duration_frames: 120, timeline_id: "main", story_order: 0 }], segments: [{ id: "SEG1", shot_ids: ["SH1"] }], shotInputs: { SH1: { keyframePolicy: "none", assetIds: [] } } };
 // A missing example breaks discovery of *all* operations. Require one per
 // discriminant at build time; parse the actual examples with the public schema below.
-const examples: Record<z.infer<typeof productionOperationSchema>["type"], object> = {
+const sampleSource = { dramaId: "drama1", assetId: "asset1", sourceProjectId: "shared1", sourceNodeId: "node1" };
+const sampleBaseline = { subjectId: "SUBJECT1", assetPlanId: "localPlan1", pictureBindings: [], entityRef: { ownerKind: "episode", ownerId: "episode1", kind: "character", id: "CHAR1" }, source: sampleSource };
+const sampleSelection = { identityRevision: 1, sourceRevision: 1 };
+const examples: Record<z.infer<typeof activeProductionOperationSchema>["type"], object> = {
     initialize_director_from_demand: {},
     repair_director_subject_bindings: {},
+    apply_director_identity_picture_suggestions: { suggestions: [
+        { segmentId: "CLIP1", shotId: "SHOT1", subjectId: "SUBJECT1", pictureBindingId: "IDENTITY", expectedPictureBindingIds: ["COSTUME"] },
+    ] },
     merge_director_scenes: { sceneIds: ["SCENE1", "SCENE2"], targetSceneId: "SCENE1" },
     reorder_director_scenes: { ids: ["SCENE2", "SCENE1"] },
     patch_shot_inputs: { patch: { SHOT1: { keyframePolicy: "none" } } },
@@ -22,8 +28,11 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     set_segment_reference_policy: { segmentId: "CLIP1", mode: "auto" },
     set_segment_subject_look: { segmentId: "CLIP1", subjectId: "SUBJECT1", storageKey: "image-1" },
     set_segment_subject_replacement: { segmentId: "CLIP1", subjectId: "SUBJECT1", replacementSubjectId: "SUBJECT2" },
-    set_director_clip_prompt: { shotId: "SHOT1", prompt: "The traveller opens the door.", confirmed: true },
-    request_director_shot_refresh: { shotIds: ["SHOT1"] },
+    set_director_clip_prompt: { shotId: "SHOT1", confirmed: true, prompt: [
+        "subject_definitions:\nA traveller in a wet coat.", "summary:\n[T2VA] A traveller arrives home.",
+        "retention_analysis:\nN/A", "detailed_description:\n[Shot 1] 0–5s: The traveller turns the handle and opens the door.",
+        "overall_soundscape:\nFootsteps, then a latch clicking.", "non_diegetic_music:\nN/A",
+    ].join("\n\n") },
     set_director_production: { director: { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "example", runtimeId: "a".repeat(40) + "-" + "b".repeat(16), version: "example" }, source: { version: 2, prompt_assembly: { version: 2 }, subject_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], character_registry: [], scene_registry: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "0".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [] } },
     delete_director_subject: { id: "SUBJECT1" },
     create_manual_director_asset: { assetPlan: { id: "PROP1", kind: "prop", asset_name: "Prop", version: "v1", description: "", purpose: "", depends_on: [], status: "planned" }, assetCard: { id: "PROP1", asset_id: "PROP1", asset_kind: "prop", asset_version: "v1", prompt: "", references: [] } },
@@ -33,6 +42,9 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     upsert_director_subject: { subject: { id: "SUBJECT1", kind: "character", entityRef: { ownerKind: "episode", ownerId: "episode1", kind: "character", id: "CHARACTER1" }, pictureBindings: [
         { id: "BINDING1", assetId: "ASSET1", sourceNode: { projectId: "canvas1", nodeId: "image1" }, selection: { mode: "latest_success" }, provides: ["identity"], retain: ["face and hair"], exclude: ["pose and background"], applicableState: {}, defaultFor: ["identity"] },
     ] } },
+    repair_subject_source_alias_v2: { baseline: sampleBaseline, target: { ...sampleSource, assetId: "canonical1" }, sourceSelection: sampleSelection },
+    change_subject_shared_source_v2: { baseline: sampleBaseline, target: { ...sampleSource, assetId: "canonical2", sourceNodeId: "node2" }, sourceSelection: sampleSelection, confirmed: true },
+    swap_subject_entities_v2: { left: sampleBaseline, right: { ...sampleBaseline, subjectId: "SUBJECT2", assetPlanId: "localPlan2", entityRef: { ...sampleBaseline.entityRef, id: "CHAR2" }, source: { ...sampleSource, assetId: "asset2", sourceNodeId: "node2" } }, leftSelection: sampleSelection, rightSelection: sampleSelection, picturePairs: [], confirmed: true },
     rebind_director_subject: { subjectId: "SUBJECT1", sourceProjectId: "shared-canvas1", sourceNodeId: "character-node1" },
     set_director_shot_keyframes: { shotId: "SHOT1", keyframes: [] },
     set_director_shot_utterances: { shotId: "SHOT1", utterances: [] },
@@ -41,8 +53,8 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     reverse_sync_director_prompt: { segmentId: "CLIP1", artifactId: "ARTIFACT1", sourceHash: "0".repeat(64), basePromptHash: "1".repeat(64), prompt: "Edited source-backed Prompt text", canvasRevision: 1 },
     edit_director_continuity: { changes: [{ collection: "facts", action: "upsert", id: "FACT1", value: { id: "FACT1", object_kind: "character", object_id: "CHARACTER1", allowed_values: ["outside"], value_descriptions: { outside: "The character stays outside." } } }] },
     replace_director_clip_storyboard: { segmentId: "CLIP1", segment: { id: "CLIP1", shot_ids: ["SHOT1"] }, shots: [{ id: "SHOT1", start_frame: 0, end_frame: 48 }], shotInputs: { SHOT1: { keyframePolicy: "none", assetIds: [] } } },
-    request_director_clip_refresh: { segmentId: "CLIP1" },
     set_director_brief: { brief: "A traveller returns home." },
+    set_episode_story_beats: { hook: "一封无人投递的信。", cliffhanger: "落款竟是明天。" },
     set_director_story_beats: { hook: "劈头黑斧压来，青锋一横，红莲在笑！", cliffhanger: "刀锋停在咽喉，门却自己开了。" },
     patch_director_source: { entity: "asset", id: "character-1", patch: { description: "Authored character appearance." } },
     replace_director_scene_storyboard: sceneStoryboard,
@@ -53,6 +65,7 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     delete_director_clip: { segmentId: "SEG1", expectedCanvasRevision: 1, confirmed: true },
     adopt_director_fields: { targetId: "SEG001", nodeId: "h3-1", segmentId: "clip-1", canvasRevision: 1, fields: ["prompt"] },
     adopt_director_clip_style: { targetId: "segment-1", nodeId: "h3-node", segmentId: "clip-1", canvasRevision: 1, styleTemplateId: "soft-light" },
+    set_final_cutpoint_review: { left: { targetId: "first", nodeId: "h3", segmentId: "c1", storageKey: "video:a", generationLogId: "log-a" }, right: { targetId: "second", nodeId: "h3", segmentId: "c2", storageKey: "video:b", generationLogId: "log-b" }, decision: "usable" },
     set_director_workflow: { patch: { mediaProductionMode: "per_item" } },
     bind_director_asset: { assetId: "character-1", nodeId: "image-1" },
     bind_director_segment: { targetId: "SEG001", nodeId: "h3-1", segmentId: "clip-1" },
@@ -72,17 +85,19 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
 };
 
 export function productionOperationContract(operationType?: string, includeDetails: { requests?: boolean; patchFields?: boolean } = {}) {
-    const options = productionOperationSchema.options.filter(option => !operationType || option.shape.type.value === operationType);
+    // Keep legacy validation at the write boundary for a useful rejection, but
+    // never advertise unavailable operations to the director.
+    const options = activeProductionOperationSchema.options.filter(option => !operationType || option.shape.type.value === operationType);
     if (!options.length) throw new Error(`Unknown production operation: ${operationType}`);
     const full = !operationType;
     return {
         contractVersion: productionContractVersion,
-        jsonSchema: toJsonSchemaCompat(operationType ? options[0] : productionOperationSchema),
-        ...(full || includeDetails.requests ? { requests: { edit: toJsonSchemaCompat(productionEditSchema), publish: toJsonSchemaCompat(productionPublishSchema), compile: toJsonSchemaCompat(productionCompileSubmissionSchema), generate: toJsonSchemaCompat(directorRunStartSchema) } } : {}),
+        jsonSchema: toJsonSchemaCompat(operationType ? options[0] : activeProductionOperationSchema),
+        ...(full || includeDetails.requests ? { requests: { edit: toJsonSchemaCompat(activeProductionEditSchema), publish: toJsonSchemaCompat(productionPublishSchema), generate: toJsonSchemaCompat(directorRunStartSchema) } } : {}),
         ...(full || includeDetails.patchFields ? { patchFields: directorPatchFields } : {}),
         operations: options.map(option => {
             const type = option.shape.type.value;
-            return { type, example: option.parse({ type, ...examples[type] }), preconditions: type === "patch_director_source"
+            return { type, example: option.parse({ type, ...examples[type as keyof typeof examples] }), preconditions: type === "patch_director_source"
                 ? ["Director exists; scene edits script_scenes, environment edits scene_registry, asset edits asset_plan, and asset_card edits asset_cards. Each object requires an existing stable ID and allowed fields; brief/style accept no ID; brief accepts only string value."]
                 : type === "archive_director_scene" ? ["Requires explicit user confirmation and the current canvas revision. The scene, its Shots/Clips, and bound H3 canvas nodes are archived and restorable for 30 days; ordinary node deletion cannot bypass this operation."]
                 : type === "create_manual_director_asset" ? ["Creates one manually authored character, scene or prop with its matching asset card and optional registry/Subject records in one revision-checked Backend operation. Shared-source records are accepted only for a node on the current drama's shared asset canvas. The Backend stamps created_by=manual; callers cannot confer manual origin through a source patch. IDs must be unique and all linked rows must refer to the same asset/entity."]
@@ -97,6 +112,10 @@ export function productionOperationContract(operationType?: string, includeDetai
                 : type === "select_director_result" ? ["Successful archived output must belong to the original formal task and exact node/Clip; pass generationLogId or its exact taskId; both revisions must match; active generation and shared reference replacement are rejected. Images require review after selection. No media generation or prompt/timeline replacement occurs."]
                 : type === "restore_archived_scene_results" ? ["Episode draft only. Verifies the archive node, exact Clip identity, succeeded task, generation log and media bytes before restoring outputs to matching scene H3 nodes. Preserves the original archive and provenance; creates no task and does not modify the published version."]
                 : type === "edit_director_shot" ? ["Prompt v2 only. For action=insert, set shotId to add the new Shot after an existing Shot inside that Clip. Omit shotId to create a standalone Clip: pass `shot` for one Shot, or `shots` for the whole authored Shot list (the Clip duration is validated on the total). Use anchorShotId to place it after an existing Shot, or omit it to append; segment.id is optional and Backend generates it when absent. `shotInputs` may override the default {assetIds: [], keyframePolicy: 'none'} per new Shot. Execution settings inherit from the anchor Clip (or the last Clip when appending) and can be overridden in segment. Inserting a standalone Clip after a Shot inside a multi-Shot Clip automatically splits that Clip into continuous groups; every resulting Clip must pass the 4–15 second and dialogue/continuity checks atomically. Insert/duplicate/delete/move maintain stable Shot and Clip identities. Split/merge rebase local ledger events, timed performance, keyframes and utterance coverage without changing dialogue text or duration. Crossing dialogue text is allocated from the existing audio window by default; textOffsets is an optional override. Merge automatically combines complementary camera fields and unions/deduplicates attention_subject_ids; when the same camera field conflicts, cameraShotId selects which Shot's value takes precedence. Camera and performance fields in firstShotPatch are nested patches: omitted fields are preserved, while arrays, nulls and scalars replace only their field. Delete removes the Shot and its exclusive dialogue/events, retaining other Shots and remaining cross-Shot dialogue slices; dependent ledger references are cleaned atomically. Shot duration edits synchronize inherited appearances, keyframe anchors, timed actions/sounds and ledger anchors while leaving dialogue speed unchanged. Deleting the last Shot removes its Clip atomically; no separate command is required. Move stays within a Clip; Clip partition changes use repartition_director_clips."]
+                : type === "rebind_director_subject" ? ["Retired. Replaying an existing identical operationId returns its historical receipt; new operations must use an explicit versioned intent."]
+                : type === "repair_subject_source_alias_v2" ? ["Use only when the old and target exact tuples resolve to the same canonical source. Read the current owner, plan, entity, pictureBindings and candidate revisions; archived images and selections are not moved."]
+                : type === "change_subject_shared_source_v2" ? ["Explicitly confirm changing one subject to an unoccupied different canonical source. Use the current baseline and target revisions. Preflight returns subjectSourceImpact, with affected Shot and Clip IDs."]
+                : type === "swap_subject_entities_v2" ? ["Confirm both current subjects, their exact sources (null for independent local entities), pictureBindings and complete one-to-one picturePairs. Check preflight impacts before sending one edit; no model job is launched."]
                 : type === "upsert_director_subject" || type === "set_director_shot_keyframes" ? ["Use selection.mode=node_selection to follow the smart node's independent reference choice. For a required keyframe (requiredForSubmission defaults to true), provide sourceNode with the actual image canvas projectId and nodeId. Other selection modes follow their source binding rules; latest_success and selected_result are explicit binding overrides. Browsing history does not restore generation settings."]
                 : type === "set_director_production" ? ["Example is schema-valid only; replace hashes and engine with actual validated receipts."]
                 : ["Target IDs, ownership, revision and production stage are checked against the current production."] };
@@ -123,7 +142,7 @@ export function ref2vaPromptDiagnostics(director: DirectorProduction, maximum: n
         const diagnostics = artifact.receipt.diagnostics as Record<string, any> | undefined;
         const declaredMinimum = diagnostics?.detailPolicy?.minimum_words;
         const matchedReceipt = artifact.receipt.validator === "compile_h3/validate_package"
-            && artifact.receipt.engineRuntimeId === ((artifact.receipt.engine as DirectorProduction["engine"] | undefined) || director.engine).runtimeId
+            && artifact.receipt.engineRuntimeId === ((artifact.receipt.engine as DirectorProduction["engine"] | undefined) || director.engine)?.runtimeId
             && artifact.receipt.sourceHash === artifact.sourceHash
             && artifact.receipt.promptHash === artifact.sha256
             && diagnostics?.accepted === true && diagnostics?.formatPass === "PASSED";
@@ -147,7 +166,7 @@ const modelTextFields = new Set([
 ]);
 
 const nonPromptTextFields = new Set([
-    "anchor_shot_ids", "asset_id", "asset_ids", "beat_id", "beat_ids", "binding_id", "bindingId", "dominant_track",
+    "anchor_shot_ids", "assetId", "asset_id", "asset_ids", "beat_id", "beat_ids", "binding_id", "bindingId", "dominant_track",
     "entity_id", "entity_ids", "factId", "fact_id", "id", "no_low_frequency_reason", "ownerId", "owner_id", "segment_id",
     "segmentId", "shot_id", "shot_ids", "shotId", "start", "end", "story_order", "subject_id", "subjectId", "timeline_id",
 ]);

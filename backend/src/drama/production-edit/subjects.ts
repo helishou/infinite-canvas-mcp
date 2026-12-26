@@ -1,7 +1,9 @@
 import { initializeDirector } from "./source.js";
 import { createManualDirectorAsset, deleteDirectorAsset } from "../director-asset-delete.js";
 import { entityAliases } from "../entity-nodes.js";
-import { sourceOf } from "../../canvas/drama-asset-library.js";
+import { searchSharedIdentityCandidates, resolveExactSharedIdentity, type SharedKind } from "../shared-identity.js";
+import { checkedSource, SubjectSourceError } from "./subject-source.js";
+import type { SharedSourceRecoveryCandidate } from "@basketikun/canvas-agent/drama/production-contract";
 import { rows as clipRows } from "../clip-storyboard.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -203,36 +205,13 @@ export function upsertSubject(
     const entityKind = ref.kind === "asset" ? "prop" : ref.kind;
     const rebindIdentityChanged = Boolean(previousSubject && canonicalProduction(previousSubject.entityRef) !== canonicalProduction(ref));
     if (previousSubject && rebindIdentityChanged) {
-        if (ref.ownerKind !== ctx.owner.kind || ref.ownerId !== ctx.owner.id
+        if (previousSubject.entityRef.kind !== ref.kind || previousSubject.entityRef.ownerId !== ctx.owner.id || previousSubject.entityRef.ownerKind !== ctx.owner.kind || ref.ownerKind !== ctx.owner.kind || ref.ownerId !== ctx.owner.id
             || !productionEntities(draft.director.source, ctx.owner).some(entity => entity.kind === entityKind && entity.entityId === ref.id)) {
             throw new Error("主体只能切换到当前本集已登记的同类型画布实体");
         }
         const occupiedSubject = rows.find(subject => subject.id !== incoming.id && canonicalProduction(subject.entityRef) === canonicalProduction(ref));
-        if (occupiedSubject) {
-            const previousRef = previousSubject.entityRef;
-            const previousKind = previousRef.kind === "asset" ? "prop" : previousRef.kind;
-            if (previousRef.ownerKind !== ctx.owner.kind || previousRef.ownerId !== ctx.owner.id || previousKind !== entityKind) throw new Error("目标实体已绑定其他类型主体，不能交换绑定");
-            const occupiedBindings = clipRows(occupiedSubject.pictureBindings);
-            const currentIdentityBinding = previousBindings.find(binding => Array.isArray(binding.defaultFor) && binding.defaultFor.includes("identity")) || previousBindings[0];
-            const pictureRemap = new Map<string, string>();
-            for (const oldBinding of occupiedBindings) {
-                const provides = Array.isArray(oldBinding.provides) ? oldBinding.provides : [];
-                const replacement = previousBindings.find(binding => (Array.isArray(binding.provides) ? binding.provides : []).some(value => provides.includes(value))) || currentIdentityBinding;
-                if (replacement) pictureRemap.set(String(oldBinding.id), String(replacement.id));
-            }
-            for (const shot of clipRows(draft.director.source.shots)) {
-                for (const usage of clipRows(shot.subject_usages)) if (usage.subjectId === occupiedSubject.id) {
-                    usage.pictureBindingIds = [...new Set((Array.isArray(usage.pictureBindingIds) ? usage.pictureBindingIds : []).map(id => pictureRemap.get(String(id)) || String(id)))];
-                }
-                for (const frame of clipRows(shot.keyframes)) {
-                    const bySubject = frame.subjectPictureBindingIds && typeof frame.subjectPictureBindingIds === "object" ? frame.subjectPictureBindingIds as Record<string, unknown> : undefined;
-                    if (!bySubject || !Object.hasOwn(bySubject, occupiedSubject.id)) continue;
-                    bySubject[occupiedSubject.id] = [...new Set((Array.isArray(bySubject[occupiedSubject.id]) ? bySubject[occupiedSubject.id] as unknown[] : []).map(id => pictureRemap.get(String(id)) || String(id)))];
-                }
-            }
-            occupiedSubject.entityRef = structuredClone(previousRef);
-            occupiedSubject.pictureBindings = structuredClone(previousBindings);
-        } else {
+        if (occupiedSubject) throw new SubjectSourceError("SHARED_SOURCE_OCCUPIED", "目标已被另一主体占用。仅显式交换操作可改动两个主体。");
+        {
             const previousRef = previousSubject.entityRef;
             remapSubjectEntityReferences(draft.director.source, previousRef.kind === "asset" ? "prop" : previousRef.kind, String(previousRef.id || ""), String(ref.id || ""));
         }
@@ -407,42 +386,39 @@ export function repairSubjectBindings(draft: EpisodeProductionData) {
 // manual registration, never equate distinct entities just because titles match.
 function manualCharacterSource(director: DirectorProduction, op: Op<"create_manual_director_asset">, ctx: Pick<EditContext, "owner" | "db">) {
     if (ctx.owner.kind !== "episode" || op.registryKind !== "character" || op.assetPlan.kind !== "character") return;
+    if (op.sourceDecision === "create_independent") return;
     const name = String(op.registryEntity?.name || op.assetPlan.asset_name || "").trim();
     if (!name) return;
     const matches = (row: Record<string, any>) => String(row.name || "").trim() === name
         || entityAliases({}, row, undefined, undefined).includes(name);
-    if (clipRows(director.source.character_registry).some(matches)) {
-        throw new Error("CHARACTER_ALREADY_IN_EPISODE: 本集角色名称或别名已存在，请核对原角色档案");
-    }
     const dramaId = ctx.db.getDramaEpisode(ctx.owner.id)?.dramaId;
     if (!dramaId) return;
-    const projectId = ctx.db.listCanvasFolders().find(folder => folder.isDrama && folder.id === dramaId)?.sharedAssetCanvasId;
-    if (projectId && !op.subject) {
-        // Only an exact canonical name on a unique node backed by its own library
-        // record can be registered implicitly. Aliases/looks require explicit selection.
-        const nodes = clipRows(ctx.db.getCanvasProject(projectId)?.nodes).filter(node =>
-            node.type === "character" && !node.metadata?.characterLookOf && !node.metadata?.lookOf
-            && String(node.metadata?.characterCanonicalName || node.metadata?.characterName || "").trim() === name);
-        if (nodes.length) {
-            const [node] = nodes;
-            const candidates = ctx.db.listSharedAssetRecordsForProject(projectId).filter(asset =>
-                asset.kind === "character" && asset.dramaId === dramaId && sourceOf(asset)?.sourceNodeId === node.id);
-            const [asset] = candidates, source = asset && sourceOf(asset);
-            if (nodes.length !== 1 || candidates.length !== 1 || !source || source.dramaId !== dramaId
-                || source.sourceProjectId !== projectId || source.assetId !== asset.id || asset.id !== node.metadata.productionAssetId) {
-                throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
-            }
-            return source;
-        }
-    }
+    const candidates = visibleCandidates(director, op, ctx);
+    if (clipRows(director.source.character_registry).some(matches)) throw new SubjectSourceError("CHARACTER_ALREADY_IN_EPISODE", "本集已有同名角色；请核对来源或明确创建另一角色", candidates,
+        { version: 1, action: "retry_create_with_shared_source", allowIndependent: true, committed: false });
+    if (candidates.length) throw new SubjectSourceError("CHARACTER_SHARED_SOURCE_AMBIGUOUS", "请明确选择共享角色节点，或将其作为新的独立角色创建",
+        candidates, { version: 1, action: "retry_create_with_shared_source", allowIndependent: true, committed: false });
     const siblings = ctx.db.db.prepare(`SELECT json_extract(p.draft_json,'$.director.source.character_registry') AS registry
         FROM drama_episodes e JOIN episode_productions p ON p.episode_id=e.id
         WHERE e.drama_id=? AND e.id<>? AND p.archived_at IS NULL`).iterate(dramaId, ctx.owner.id);
     for (const { registry } of siblings) {
         if (typeof registry === "string" && clipRows(JSON.parse(registry)).some(matches)) {
-            throw new Error("CHARACTER_ALREADY_IN_PRODUCTION: 其他分集有同名角色，请核对身份并选择共享节点");
+            throw new SubjectSourceError("CHARACTER_ALREADY_IN_PRODUCTION", "其他分集已有同名角色；如是不同实体，可明确选择独立创建", [], { version: 1, action: "retry_create_with_shared_source", allowIndependent: true, committed: false });
         }
     }
+}
+
+function visibleCandidates(director: DirectorProduction, op: Op<"create_manual_director_asset">, ctx: Pick<EditContext, "owner" | "db">): SharedSourceRecoveryCandidate[] {
+    const kind = op.assetPlan.kind, name = String(op.registryEntity?.name || op.assetPlan.asset_name || "").trim();
+    if (!name || ctx.owner.kind !== "episode") return [];
+    const plans = clipRows(director.source.asset_plan).filter(p => p.sharedSource && p.kind === kind);
+    return searchSharedIdentityCandidates(ctx.db, { consumerOwner: ctx.owner, kind, name }).map(c => ({
+        dramaId: c.dramaId, sourceProjectId: c.sourceProjectId, sourceNodeId: c.sourceNodeId, kind, name: c.name, aliases: c.aliases,
+        assetId: c.sourceRole === "canonical" ? c.assetId : "", selectable: c.sourceRole === "canonical" && !!c.assetId,
+        sourceType: c.sourceRole === "canonical" ? "library" : "unresolved", identityRevision: c.identityRevision, sourceRevision: c.sourceRevision,
+        adopted: plans.some(p => p.sharedSource.sourceProjectId === c.sourceProjectId && p.sharedSource.sourceNodeId === c.sourceNodeId),
+        ...(c.storageKey?.startsWith("image:") && !/[/?#]/.test(c.storageKey) ? { storageKey: c.storageKey } : {}),
+    }));
 }
 
 export function createManualAsset(
@@ -463,65 +439,61 @@ export function createManualAsset(
         projectDirector(draft);
         return;
     }
-    const sharedSource = op.assetPlan.sharedSource || manualCharacterSource(draft.director, op, ctx);
+    if (op.sourceDecision && op.assetPlan.sharedSource || op.sourceSelection && !op.assetPlan.sharedSource)
+        throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "来源选择和独立创建不能同时提交");
+    if (!op.assetPlan.sharedSource && !sharedCanvas) manualCharacterSource(draft.director, op, ctx);
+    let sharedSource = op.assetPlan.sharedSource;
+    if (sharedSource) {
+        try { sharedSource = checkedSource(ctx, op.assetPlan.kind, sharedSource, op.sourceSelection).canonical; }
+        catch (error) {
+            if (error instanceof SubjectSourceError && op.sourceSelection && error.code !== "SHARED_SOURCE_OWNER_MISMATCH") {
+                throw new SubjectSourceError(error.code, "共享来源已变化，请核对当前候选", visibleCandidates(draft.director, op, ctx),
+                    { version: 1, action: "retry_create_with_shared_source", allowIndependent: false, committed: false });
+            }
+            throw error;
+        }
+    }
     let assetOperation = sharedSource ? { ...op, assetPlan: { ...op.assetPlan, sharedSource } } : op;
     if (sharedSource) {
         if (ctx.owner.kind !== "episode") throw new Error("共享节点只能登记到分集制作稿");
-        const existingPlan = clipRows(draft.director.source.asset_plan).find(item => item.sharedSource?.sourceProjectId === sharedSource.sourceProjectId && item.sharedSource?.sourceNodeId === sharedSource.sourceNodeId);
+        const currentSource = sharedSource;
+        const matching = clipRows(draft.director.source.asset_plan).filter(p => {
+            if (p.kind !== op.assetPlan.kind || !p.sharedSource) return false;
+            const existing = resolveExactSharedIdentity(ctx.db, { ...p.sharedSource, consumerOwner: ctx.owner, kind: op.assetPlan.kind });
+            return existing.status === "resolved" && canonicalProduction(existing.canonical) === canonicalProduction(currentSource);
+        });
+        if (matching.length > 1) throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "本集已有多个计划声明该来源，请核对资产计划");
+        const existingPlan = matching[0], episode = ctx.db.getDramaEpisode(ctx.owner.id);
+        if (!episode?.canvasId) throw new SubjectSourceError("SHARED_SOURCE_OWNER_MISMATCH", "当前分集没有登记画布");
+        const sourceNode = clipRows(ctx.db.getCanvasProject(sharedSource.sourceProjectId)?.nodes).find(n => n.id === currentSource.sourceNodeId);
+        if (!sourceNode) throw new SubjectSourceError("SHARED_SOURCE_MISSING", "共享来源节点已删除");
         if (existingPlan) {
-            const existingSource = existingPlan.sharedSource as Record<string, unknown>;
-            if (String(existingPlan.sharedSource?.dramaId || "") !== String(sharedSource.dramaId || "")
-                || String(existingSource?.sourceProjectId || "") !== String(sharedSource.sourceProjectId || "")
-                || String(existingSource?.sourceNodeId || "") !== String(sharedSource.sourceNodeId || "")) throw new Error("共享节点已以其他资产身份纳入本集");
-            const episode = ctx.db.getDramaEpisode(ctx.owner.id);
-            const drama = episode?.dramaId ? ctx.db.listCanvasFolders().find(folder => folder.id === episode.dramaId && folder.isDrama) : undefined;
-            const shared = ctx.db.getCanvasProject(sharedSource.sourceProjectId);
-            const sourceNode = (shared?.nodes as Array<Record<string, any>> || []).find(node => node.id === sharedSource.sourceNodeId);
-            if (!episode?.canvasId || !drama || drama.sharedAssetCanvasId !== sharedSource.sourceProjectId || !sourceNode
-                || sourceNode.type !== existingPlan.kind) throw new Error("共享节点已变化或不属于当前共享资产画布");
-            if (ensureSharedSubjectPictureBinding(draft.director, ctx.owner.id, episode.canvasId, existingPlan, String(op.subject?.id || ""), sourceNode)) projectDirector(draft);
+            const localId = existingPlan.id || existingPlan.asset_id, entityId = existingPlan.entity_id || localId;
+            // An existing adoption may be replayed but a different requested local entity is not a successful creation.
+            if (op.assetPlan.entity_id && op.assetPlan.entity_id !== entityId || op.registryEntity?.id && op.registryEntity.id !== entityId)
+                throw new SubjectSourceError("SHARED_SOURCE_OCCUPIED", "该共享来源已属于另一登记实体，原始创建请求未执行");
+            const subjects = clipRows(draft.director.source.subject_registry);
+            const adopted = subjects.filter(s => s.entityRef?.ownerKind === "episode" && s.entityRef?.ownerId === ctx.owner.id && s.entityRef?.id === entityId
+                && s.entityRef?.kind === (op.assetPlan.kind === "prop" ? "asset" : op.assetPlan.kind));
+            if (op.subject && (!adopted.some(s => s.id === op.subject!.id) || op.subject.entityRef.ownerKind !== "episode"
+                || op.subject.entityRef.ownerId !== ctx.owner.id || op.subject.entityRef.id !== entityId))
+                throw new SubjectSourceError("SHARED_SOURCE_OCCUPIED", "这个共享来源已登记到另一主体，未改动原主体或图片");
+            if (adopted.length > 1) throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "同一实体已有多份主体登记");
+            if (adopted.length && !clipRows(adopted[0].pictureBindings).length && ensureSharedSubjectPictureBinding(draft.director, ctx.owner.id, episode.canvasId, existingPlan, adopted[0].id, sourceNode)) projectDirector(draft);
             return;
         }
-        const episode = ctx.db.getDramaEpisode(ctx.owner.id);
-        const drama = episode?.dramaId ? ctx.db.listCanvasFolders().find(folder => folder.id === episode.dramaId && folder.isDrama) : undefined;
-        if (!episode?.canvasId || !drama || drama.sharedAssetCanvasId !== sharedSource.sourceProjectId) throw new Error("共享节点来源与当前剧目不匹配");
-        const shared = ctx.db.getCanvasProject(sharedSource.sourceProjectId);
-        const sourceNode = (shared?.nodes as Array<Record<string, any>> || []).find(node => node.id === sharedSource.sourceNodeId);
-        if (!sourceNode || sourceNode.type !== op.assetPlan.kind || !["character", "scene", "prop"].includes(String(sourceNode.type || ""))) throw new Error("共享节点已变化或不属于当前共享资产画布");
-        const existingSource = ctx.db.listSharedAssetRecordsForProject(sharedSource.sourceProjectId).find(asset => {
-            const registered = sourceOf(asset);
-            return registered?.dramaId === episode.dramaId && registered.sourceProjectId === sharedSource.sourceProjectId && registered.sourceNodeId === sharedSource.sourceNodeId;
-        });
-        if (existingSource && existingSource.kind !== op.assetPlan.kind) throw new Error("共享节点的既有资产类型与来源节点不一致");
-        const stableAssetId = existingSource?.id || op.assetPlan.id;
-        if (!existingSource && sharedSource.assetId !== op.assetPlan.id) throw new Error("共享节点来源与当前剧目不匹配");
-        const source = { dramaId: episode.dramaId, assetId: stableAssetId, sourceProjectId: sharedSource.sourceProjectId, sourceNodeId: sharedSource.sourceNodeId };
-        if (existingSource && (stableAssetId !== op.assetPlan.id || sharedSource.assetId !== stableAssetId)) {
-            // Shared canvas nodes are registered by the asset library before an episode
-            // adopts them. Reuse that canonical identity instead of treating the UI's
-            // provisional ID as a second asset for the same source node.
-            const subject = op.subject && op.assetPlan.kind === "prop" && op.subject.entityRef.kind === "asset"
-                ? { ...op.subject, entityRef: { ...op.subject.entityRef, id: stableAssetId } }
-                : op.subject;
-            assetOperation = { ...op, assetPlan: { ...op.assetPlan, id: stableAssetId, sharedSource: source },
-                assetCard: { ...op.assetCard, id: stableAssetId, asset_id: stableAssetId }, ...(subject ? { subject } : {}) };
-        }
-        if (ctx.db.getAssetRecord(stableAssetId)) {
-            const current = ctx.db.getAssetRecord(stableAssetId)!;
-            if (canonicalProduction(current.metadata.sharedAssetSource) !== canonicalProduction(source)) throw new Error("共享资产 ID 已被其他来源占用");
-        } else {
-            const now = new Date().toISOString();
-            ctx.db.upsertAssetRecord({ id: source.assetId, kind: op.assetPlan.kind, title: sourceNode.title || op.assetPlan.asset_name, coverUrl: "", tags: [],
-                folderId: null, dramaId: episode.dramaId, data: {}, note: null, source: "production-shared",
-                metadata: { projectId: source.sourceProjectId, nodeId: source.sourceNodeId, sharedAssetSource: source }, createdAt: now, updatedAt: now });
-        }
+        const stableAssetId = currentSource.assetId;
+        const subject = op.subject && op.assetPlan.kind === "prop" && op.subject.entityRef.kind === "asset"
+            ? { ...op.subject, entityRef: { ...op.subject.entityRef, id: stableAssetId } } : op.subject;
+        assetOperation = { ...op, assetPlan: { ...op.assetPlan, id: stableAssetId, sharedSource: currentSource },
+            assetCard: { ...op.assetCard, id: stableAssetId, asset_id: stableAssetId }, ...(subject ? { subject } : {}) };
     }
     createManualDirectorAsset(draft.director, assetOperation, ctx.owner);
     if (sharedCanvas) {
-        const nodeId = `library-${assetOperation.assetPlan.id}`;
-        const node = clipRows(ctx.db.getCanvasProject(ctx.owner.id)?.nodes).find(item => String(item.id) === nodeId);
-        if (!node) throw new Error(`共享画布 canonical 节点不存在：${nodeId}`);
-        if (node.type !== assetOperation.assetPlan.kind) throw new Error("共享画布 canonical 节点类型与登记不一致");
+        const identity = resolveExactSharedIdentity(ctx.db, { consumerOwner: ctx.owner, kind: assetOperation.assetPlan.kind as SharedKind,
+            dramaId: sharedCanvas.id, assetId: assetOperation.assetPlan.id });
+        if (identity.status !== "resolved") throw new SubjectSourceError(identity.code, "无法验证该资产的权威共享源节点");
+        const nodeId = identity.canonical.sourceNodeId;
         draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned", nodeId };
     } else if (sharedSource) {
         draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned" };

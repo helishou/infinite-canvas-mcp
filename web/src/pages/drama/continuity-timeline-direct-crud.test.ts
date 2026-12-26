@@ -98,13 +98,13 @@ test('deleting a switched or repositioned event keeps the resulting state card a
     assert.match(sourceText, /onChange=\{eventId => selectMarker/);
 });
 
-test('growing on-track forms use the overlay alignment API, viewport-bound height and their own body scroll', () => {
-    assert.match(sourceText, /placement="right" align=\{\{ offset: \[0, 0\] \}\} autoAdjustOverflow/);
-    assert.match(sourceText, /requestAnimationFrame\(\(\) => inlinePopover\.current\?\.forceAlign\(\)\)/);
-    assert.match(sourceText, /\[inlineOpen, Boolean\(changeDraft\), event\?\.id\]/);
+test('desktop keeps editing in the inspector and the mobile editor restores focus in a bounded drawer', () => {
+    assert.match(sourceText, /compactEditor && <Drawer/);
+    assert.match(sourceText, /placement="bottom"/);
     assert.match(sourceText, /continuityInlineReturnFocus\(triggerElement\.current, workbenchRoot\.current\)/);
+    assert.match(sourceText, /shotOnly=\{!compactEditor\}/);
+    assert.match(sourceText, /continuity-cell-change/);
     const styles = readFileSync(new URL('./continuity-timeline.css', import.meta.url), 'utf8');
-    assert.match(styles, /max-height:min\(480px,calc\(100dvh - 64px\)\)/);
     assert.match(styles, /continuity-inline-body\{flex:1;min-height:0;overflow:auto/);
     assert.match(styles, /continuity-inline-editor>header\{[^}]*flex-shrink:0/);
     assert.match(styles, /continuity-inline-editor>footer\{flex-shrink:0/);

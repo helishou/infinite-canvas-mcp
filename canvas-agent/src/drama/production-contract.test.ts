@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
+import { applyDirectorSourcePatch, changedModelTextIdDiagnostics, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, productionPreflightSchema,productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -17,6 +17,19 @@ test("all published operation examples use the actual edit contract", () => {
     assert.ok(json.includes("entity"));
     assert.ok(json.includes("restore_archived_scene_results"));
     assert.throws(() => productionOperationContract("invented"), /Unknown/);
+});
+
+test("structured camelCase and snake_case asset IDs are allowed while reference descriptions are checked", () => {
+    const assetId = "SHARED_production-shared-assets-fixture_library-AST-CHAR-MULI";
+    const base = { asset_plan: [{ id: assetId }], asset_cards: [{ id: "CARD-1", references: [] }] };
+    const withReferences = { ...base, asset_cards: [{ id: "CARD-1", references: [
+        { assetId, description: "Use the same wardrobe." },
+        { asset_id: assetId, description: "Keep the original hairstyle." },
+    ] }] };
+    assert.deepEqual(changedModelTextIdDiagnostics(base, withReferences), []);
+    withReferences.asset_cards[0].references[0].description = `Copy ${assetId} into the scene.`;
+    assert.deepEqual(changedModelTextIdDiagnostics(base, withReferences).map(({ code, path, matchedText }) =>
+        [code, path, matchedText]), [["INTERNAL_ID_IN_PROMPT", "director.source.asset_cards.0.references.0.description", assetId]]);
 });
 
 test("asset deletion requires explicit confirmation in the revision-checked operation contract", () => {
@@ -274,44 +287,25 @@ test("a retained Ref2VA receipt uses its original compiler policy after scoped c
     assert.equal(ref2vaPromptDiagnostics(director, null).length, 1);
 });
 
-test("production compilation tools have explicit owner, revision and frozen handle contracts", () => {
-    assert.ok(toolInputSchemas.production_compile.safeParse({ kind: "canvas", id: "canvas", expectedRevision: 1, operationId: "compile-1" }).success);
-    assert.equal(toolInputSchemas.production_compile.safeParse({ kind: "canvas", id: "canvas" }).success, false);
-    assert.equal(productionCompileSubmissionSchema.safeParse({ expectedRevision: 1 }).success, false);
-    assert.equal(productionCompileSchema.safeParse({ expectedRevision: 1 }).success, true, "read-only preflight keeps its operationId-free input");
-    assert.equal(toolInputSchemas.production_apply_compilation.safeParse({ kind: "episode", id: "episode", preparedId: "../../packet" }).success, false);
-    assert.ok(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success);
-    assert.ok((productionOperationContract().requests.compile as any).required.includes("operationId"));
+test("manual compilation is retired from tools and requests", () => {
+    assert.ok(!Object.hasOwn(toolInputSchemas, "production_compile"));
+    assert.ok(!Object.hasOwn(toolInputSchemas, "production_apply_compilation"));
+    assert.equal(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success, false);
+    const contract = productionOperationContract();
+    assert.equal(Object.hasOwn(contract.requests, "compile"), false);
+    assert.doesNotMatch(JSON.stringify(contract), /request_director_(clip|shot)_refresh/);
+    assert.throws(() => productionOperationContract("request_director_clip_refresh"), /Unknown/);
 });
 
 test("diagnostic actions override severity and retain legacy error compatibility", () => {
     const qualityError: ProductionDiagnostic = { code: "QUALITY_ADVICE", path: "segment.prompt", targetId: "SEG1", message: "Improve wording", severity: "error", blockingActions: [] };
-    assert.equal(diagnosticBlocksAction(qualityError, "compile"), false);
     assert.equal(diagnosticBlocksAction(qualityError, "generate"), false);
 
     const missingMedia: ProductionDiagnostic = { code: "REFERENCE_MISSING", path: "segment.references", targetId: "SEG1", message: "Selected image is unavailable", severity: "warning", blockingActions: ["generate"] };
-    assert.equal(diagnosticBlocksAction(missingMedia, "compile"), false);
     assert.equal(diagnosticBlocksAction(missingMedia, "generate"), true);
 
     const legacy: ProductionDiagnostic = { code: "LEGACY_SOURCE_INVALID", path: "director.source", message: "Invalid source", severity: "error" };
-    assert.equal(diagnosticBlocksAction(legacy, "compile"), true);
-});
-
-test("compact compiler diagnostics distinguish action, target and global failures, including older receipts", () => {
-    const advisory = { severity: "error", blocksCompilation: true, blockingActions: [] };
-    const missingMedia = { ...advisory, blockingActions: ["generate"] };
-    const explicit = { severity: "warning", blocksCompilation: false, blockingActions: ["compile"] };
-    assert.equal(blocksCompilationDiagnostic(advisory), false);
-    assert.equal(blocksCompilationDiagnostic(missingMedia), false);
-    assert.equal(diagnosticBlocksAction(missingMedia, "generate"), true);
-    assert.equal(blocksCompilationDiagnostic(explicit), true);
-    assert.equal(blocksCompilationDiagnostic({ severity: "unverified" }), false);
-    assert.equal(blocksCompilationDiagnostic({ severity: "error", blocksCompilation: false }), false);
-    assert.equal(blocksCompilationDiagnostic({ blocksCompilation: true }), true);
-    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE" }), true);
-    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE", ...missingMedia }), false);
-    assert.equal(isGlobalCompilationBlocker({ code: "INVALID_SCHEMA", targetId: "A", ...explicit }), false);
-    assert.equal(isGlobalCompilationBlocker({ code: "UNSCOPED_QUALITY_DIAGNOSTIC", ...explicit }), false);
+    assert.equal(diagnosticBlocksAction(legacy, "generate"), true);
 });
 
 test("production spec fields patch document-level settings with strict shapes", () => {
@@ -399,4 +393,31 @@ test("camera.framing accepts only the seven static framings and steers transitio
         assert.throws(() => applyDirectorSourcePatch(director, "shot", "S1", { camera: { framing } }), /不在有效词表 EWS\/WS\/FS\/MS\/MCU\/CU\/ECU/);
         assert.throws(() => applyDirectorSourcePatch(director, "shot", "S1", { camera: { framing } }), /落点或主导景别[\s\S]*visual[\s\S]*movement/);
     }
+});
+
+test("production preflight only exposes supported online actions", () => {
+    assert.equal(productionPreflightSchema.safeParse({ action: "compile", request: { expectedRevision: 1 } }).success, false);
+    assert.equal(productionPreflightSchema.safeParse({ action: "generate", request: {} }).success, true);
+});
+
+test("角色造型（characterImages 的 selected_result）就是身份图：显式选造型不再被身份校验拦下", () => {
+    const look = { id: "LOOK_MARRIAGE", assetId: "A1", sourceNode: { projectId: "CANVAS", nodeId: "CHAR_NODE" },
+        selection: { mode: "selected_result", resultId: "CHAR_NODE:character-image:image:marriage" }, provides: ["clothing"], applicableState: {}, defaultFor: [] };
+    const identity = { id: "IDENTITY", assetId: "A1", sourceNode: { projectId: "CANVAS", nodeId: "CHAR_NODE" },
+        selection: { mode: "node_selection" }, provides: ["identity"], applicableState: {}, defaultFor: ["identity"] };
+    const subject = { id: "SUB_CHAR", kind: "character", entityRef: { kind: "character", id: "CHAR" }, pictureBindings: [identity, look] };
+    const explicitLook = { subjectId: "SUB_CHAR", presentation: "visible", referencePurpose: ["identity"], pictureBindingMode: "explicit", pictureBindingIds: ["LOOK_MARRIAGE"] };
+    const resolved = resolveSubjectPictureBindingIds(subject, explicitLook);
+    assert.deepEqual(resolved.bindingIds, ["LOOK_MARRIAGE"]);
+    assert.deepEqual(resolved.issues, []);
+    assert.equal(resolved.identityBlocker, undefined);
+    assert.equal(resolved.identitySuggestion, undefined, "造型已是身份图，不需要再补一张身份图");
+    // 默认（未显式选图）仍取声明了 identity 的默认绑定，不会因为造型也算身份图而歧义。
+    assert.deepEqual(resolveSubjectPictureBindingIds(subject, { subjectId: "SUB_CHAR", presentation: "visible", referencePurpose: ["identity"] }).bindingIds, ["IDENTITY"]);
+    // 只是借来的纯服装图（没有造型的 character-image selected_result）仍不算身份图，校验照旧拦下并可建议补身份图。
+    const borrowed = { id: "BORROW_COAT", assetId: "A2", sourceNode: { projectId: "CANVAS", nodeId: "LENDER" }, provides: ["clothing"], applicableState: {}, defaultFor: [] };
+    const blocked = resolveSubjectPictureBindingIds({ ...subject, pictureBindings: [identity, borrowed] },
+        { ...explicitLook, pictureBindingIds: ["BORROW_COAT"] });
+    assert.ok(blocked.identityBlocker?.includes("已选图片绑定"), JSON.stringify(blocked));
+    assert.equal(blocked.identitySuggestion, "IDENTITY");
 });

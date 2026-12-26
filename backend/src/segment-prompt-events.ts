@@ -1,12 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 
-export function uncommittedSegmentPromptError(result: unknown): string {
-    // The provider task owns a candidate only; editable Clip and workflow state
-    // are finalized by a separate canvas commit.
+export function segmentPromptTaskText(result: unknown): string {
     const texts = (result as { texts?: unknown[] } | null)?.texts;
-    const prompt = cleanWrittenPrompt(Array.isArray(texts) ? texts.map(item => typeof item === "string" ? item
+    return cleanWrittenPrompt(Array.isArray(texts) ? texts.map(item => typeof item === "string" ? item
         : (item as { content?: string } | null)?.content || "").join("\n") : "");
+}
+
+export function uncommittedSegmentPromptError(result: unknown): string {
+    const prompt = segmentPromptTaskText(result);
     if (!prompt) return "模型没有返回提示词，未写回画布";
     const check = validateH3SixSectionPrompt(prompt);
     return check.ok ? "提示词已生成但尚未写回画布；请保存正文或重试写回" : check.error;
@@ -50,7 +52,7 @@ export function markSegmentInputChanged(db: DatabaseSync, episodeId: string, seg
     if (!episodeId || !segmentId) return;
     const row = ensureRow(db, episodeId, segmentId, now);
     const next = promptStatusAfterInputChange(row.prompt_status);
-    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, prompt_revision=prompt_revision+1, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
         .run(next, now, episodeId, segmentId);
 }
 
@@ -89,7 +91,9 @@ export function completeSegmentPromptWrite(
 export function completeAuthorizedPromptWrite(db: DatabaseSync, episodeId: string, segmentId: string, now = new Date().toISOString()): boolean {
     if (!episodeId || !segmentId) return false;
     const row = ensureRow(db, episodeId, segmentId, now);
-    const completed = completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: Number(row.prompt_revision || 0), ok: true, taskId: null, now });
+    const revision = Number(row.prompt_revision || 0) + 1;
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_revision=? WHERE episode_id=? AND segment_id=?").run(revision, episodeId, segmentId);
+    const completed = completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: revision, ok: true, taskId: null, now });
     if (completed && row.task_id) {
         // Authoritative manual text satisfies the workflow step, but never
         // changes the previous provider task's terminal status or output.
@@ -98,30 +102,4 @@ export function completeAuthorizedPromptWrite(db: DatabaseSync, episodeId: strin
             AND json_extract(payload_json, '$.directWrite')=1`).run(now, now, episodeId, row.task_id);
     }
     return completed;
-}
-/** 串行级联调用方需在同事务取消后续段 queued segment_prompt 作业行（见 production.ts 级联段）。视频维 ready/running→stale 由既有 clip-inputs inputOutdated 投影负责，状态表无视频列不重复落库。 */
-export function cascadeSerialSegmentInvalidation(
-    db: DatabaseSync, episodeId: string, fromIndex: number, segmentIdsInOrder: string[],
-    videoStatusBySegment: ReadonlyMap<string, string>, now = new Date().toISOString(),
-): string[] {
-    const affected: string[] = [];
-    for (let i = fromIndex + 1; i < segmentIdsInOrder.length; i++) {
-        const segId = segmentIdsInOrder[i];
-        const vs = String(videoStatusBySegment.get(segId) || "").toLowerCase();
-        // 视频维：ready/running → inputOutdated 标记由 clip-inputs 投影负责；此处只落提示词状态维与作业取消（状态表无视频列，视频 stale 不在此重复落库）。
-        const row = db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?")
-            .get(episodeId, segId) as { prompt_status: string } | undefined;
-        if (row?.prompt_status === "running") {
-            db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
-                .run(now, episodeId, segId);
-            affected.push(segId);
-        } else if (row?.prompt_status === "ready" || row?.prompt_status === "stale") {
-            // 级联输入变更同样走 promptStatusAfterInputChange（ready→stale）
-            db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
-                .run(promptStatusAfterInputChange(row.prompt_status), now, episodeId, segId);
-            affected.push(segId);
-        }
-        void vs;
-    }
-    return affected;
 }

@@ -1,3 +1,4 @@
+import type { H3DispatchOutcome } from "../canvas/h3-run-input.js";
 import type { Request, Response, Router } from "express";
 import { z } from "zod";
 import { canvasGenerationCommandSchema, canvasLoopPrepareSchema, type CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
@@ -51,8 +52,8 @@ export function registerCanvasGenerationRoutes(router: Router, service: CanvasGe
             res.status(400).json({ ok: false, error: parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ") });
             return;
         }
-        const tasks: Array<{ nodeId: string; segmentId: string; segmentIds: string[]; nodeIds: string[]; taskId: string; executor?: string; plans?: number }> = [];
-        const failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }> = [];
+        const tasks: Array<{ outcomes?: H3DispatchOutcome[]; nodeId: string; segmentId: string; segmentIds: string[]; nodeIds: string[]; taskId: string; executor?: string; plans?: number }> = [];
+        const failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string; taskId?: string }> = [];
         // 一次请求 → 一个任务：nodeIds + segmentIds 一起交给 runner，计划与画布投影只收口一次。
         const nodeIds: string[] = [];
         const segmentIds: string[] = [];
@@ -67,14 +68,33 @@ export function registerCanvasGenerationRoutes(router: Router, service: CanvasGe
             const executor = (result as { executor?: string }).executor;
             // plans 告诉前端「这次真排队了几段」：全部已完成时是 0，界面要如实说「都已完成、跳过」，
             // 而不是显示成功让用户以为在生成（实测用户点完全选后以为无事发生）。
-            const planned = (result as { task?: { result?: { plans?: unknown[] } } }).task?.result?.plans;
+            const task = (result as { task?: { input?: { runPlan?: { plans?: unknown[]; dispatchOutcomes?: H3DispatchOutcome[] } }; result?: { plans?: unknown[] } } }).task;
+            const receipt = task?.input?.runPlan;
+            const planned = receipt?.plans ?? task?.result?.plans;
+            const byNode = new Map<string, Map<string, H3DispatchOutcome>>();
+            for (const outcome of receipt?.dispatchOutcomes ?? []) {
+                const clips = byNode.get(outcome.nodeId) ?? new Map<string, H3DispatchOutcome>();
+                clips.set(outcome.segmentId, outcome);
+                byNode.set(outcome.nodeId, clips);
+            }
+            const outcomes = Array.isArray(receipt?.dispatchOutcomes)
+                ? parsed.data.targets.map(target => byNode.get(target.nodeId)?.get(target.segmentId) ?? { ...target, status: "unconfirmed" as const })
+                : undefined;
             const plans = Array.isArray(planned) ? planned.length : undefined;
-            tasks.push({ nodeId: nodeIds[0], segmentId: segmentIds[0], segmentIds, nodeIds, taskId, ...(executor ? { executor } : {}), ...(plans !== undefined ? { plans } : {}) });
+            tasks.push({ nodeId: nodeIds[0], segmentId: segmentIds[0], segmentIds, nodeIds, taskId, ...(executor ? { executor } : {}), ...(plans !== undefined ? { plans } : {}), ...(outcomes ? { outcomes } : {}) });
         } catch (error) {
             const details = error && typeof error === "object" ? error as Record<string, unknown> : {};
-            for (const target of parsed.data.targets) failures.push({ nodeId: target.nodeId, segmentId: target.segmentId,
-                error: error instanceof Error ? error.message : String(error),
-                ...(typeof details.code === "string" ? { code: details.code } : {}) });
+            const issues = Array.isArray(details.diagnostics) ? details.diagnostics : [];
+            for (const target of parsed.data.targets) {
+                const issue = issues.find(item => item?.nodeId === target.nodeId && item.segmentId === target.segmentId);
+                // A reused or otherwise unplanned sibling has no receipt to reclaim.
+                // Never copy another Clip's unknown task ID or recovery instruction onto it.
+                const unplanned = !issue && issues.length > 0 && details.code === "ENGINE_VIDEO_STATUS_UNVERIFIED";
+                const code = issue?.code ?? (unplanned ? "H3_BATCH_NOT_DISPATCHED" : details.code);
+                const taskId = issue?.recoveryTaskId ?? issue?.rootCause?.recoveryTaskId;
+                failures.push({ ...target, error: issue?.message ?? (unplanned ? "此次批次没有可执行段，本段没有发起生成。" : error instanceof Error ? error.message : String(error)),
+                    ...(typeof code === "string" ? { code } : {}), ...(typeof taskId === "string" ? { taskId } : {}) });
+            }
         }
         res.status(tasks.length ? 201 : 400).json({ ok: tasks.length > 0, tasks, failures });
     });

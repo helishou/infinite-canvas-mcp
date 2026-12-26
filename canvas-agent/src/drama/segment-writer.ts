@@ -7,6 +7,12 @@
  * 模型回包由调用方写回画布 H3 clip.prompt（视频生成真正读取的字段）。
  */
 
+import { noDialogue } from "../canvas/h3-subject-map.js";
+import { readH3PromptSection } from "../plugins/minimax-h3/prompt-sections.js";
+import { writerDialogueCues, type WriterDialogue } from "./writer-dialogue.js";
+export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
+export { formalClipScheduleIssue, renderWriterClipSchedule, resyncClipPromptSchedule } from "./formal-clip-schedule.js";
+
 export type SegmentWriterShot = {
     /** 镜头内序号对应的起止秒（素材稿时间码以此为准）。 */
     startSec: number;
@@ -28,7 +34,9 @@ export type SegmentWriterShot = {
     /** 说话人。单条兼容字段。 */
     speaker?: string;
     /** 本镜全部台词（逐字保留，按镜内先后顺序）。一个镜头 2–3 句时全部写入，优先于 dialogue/speaker。 */
-    dialogues?: Array<{ text: string; speaker?: string }>;
+    dialogues?: WriterDialogue[];
+    /** A line from an earlier shot is still audible here; do not repeat the words. */
+    continuesDialogue?: boolean;
     /** 本镜头参考图编号（1 起），用于「参考图N」。 */
     references?: number[];
 };
@@ -48,6 +56,15 @@ export type SegmentWriterInput = {
     previousEnding?: string;
     /** 首帧来自上一段尾帧（尾帧接续能力本地已有）。 */
     firstFrame?: boolean;
+    /** Previous take is a soft motion reference, never a forced pixel-identical first frame. */
+    tailFrameReference?: boolean;
+    /**
+     * 显式选择的视觉风格模板英文正文。撰写期写进可见正文，运行时不再注入。
+     * undefined=源稿未声明；空串=显式无风格模板。
+     */
+    styleText?: string;
+    /** 画布场景色卡说明（场景名、色卡提示词与 HEX 色号）。撰写期写进可见正文，运行时不再追加。 */
+    sceneColorNotes?: string[];
     /** 并行独立出片（不依赖上一段画面）。 */
     independent?: boolean;
     skillName?: string;
@@ -82,7 +99,8 @@ export const SEGMENT_CONDENSE_SYSTEM =
     "你是 AI 短剧的视频提示词编辑。你只做精简：在不改变镜头结构、台词与表演的前提下删去重复和冗余描述，" +
     "让提示词符合视频模型的字数上限。只输出精简后的提示词正文，不要任何解释、标题前缀或代码块。";
 
-const secText = (sec: number) => `${Number(sec || 0).toFixed(1)}`;
+// Keep frame-derived boundaries to milliseconds without changing whole-second legacy labels.
+const secText = (sec: number) => Number(sec || 0).toFixed(3).replace(/(\.\d)0{2}$|([0-9])0$/, "$1$2");
 const nonEmpty = (v: string | undefined, fallback: string) => (v && v.trim() ? v.trim() : fallback);
 const MAX_SKILL_RUNES = 16000;
 const truncate = (s: string, n: number) => Array.from(s).length <= n ? s : Array.from(s).slice(0, n).join("");
@@ -164,6 +182,17 @@ export function validateH3SixSectionPrompt(text: string): H3SixSectionValidation
     return { ok: true };
 }
 
+/** The optional H3 shortening pass promises to keep each authored Picture occurrence.
+ * Compare actual direction in each section, never the number of attached images.
+ * Dialogue is literal text; a number spoken by a character cannot replace a visual citation. */
+export function validH3Condensation(original: string, candidate: string): boolean {
+    if (!validateH3SixSectionPrompt(candidate).ok) return false;
+    const before = noDialogue(original), after = noDialogue(candidate);
+    const citations = (body: string) => [...body.matchAll(/<Picture\s+(\d+)>/giu)].map(m => m[1]).sort().join(",");
+    return H3_SIX_SECTION_NAMES.every(section =>
+        citations(readH3PromptSection(before, section)) === citations(readH3PromptSection(after, section)));
+}
+
 /** 去掉模型偶尔包裹的代码块、前后空白与「第一行：」前缀，并归一参考图引用。 */
 export function cleanWrittenPrompt(text: string): string {
     let t = String(text || "").trim();
@@ -232,16 +261,12 @@ export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBinding
             s.sourceQuote && `原文依据：${s.sourceQuote.trim()}`,
         ].filter(Boolean) as string[];
         if (refs.length) parts.push(`参考：${refs.join("、")}`);
-        const many = (Array.isArray(s.dialogues) ? s.dialogues : [])
-            .map(d => ({ text: String(d?.text || "").trim(), speaker: String(d?.speaker || "").trim() }))
-            .filter(d => d.text);
-        // 无台词才写「绝对无台词」；多句时每句独立一行，绝不做长度截断或只取第一句。
-        const lines = many.length
-            ? many.map(d => dialogueLine(d.text, d.speaker))
-            : (() => {
-                const text = String(s.dialogue || "").trim();
-                return [text ? dialogueLine(text, String(s.speaker || "").trim()) : "台词：绝对无台词"];
-            })();
+        const many = (s.dialogues || []).filter(d => typeof d?.text === "string" && d.text.trim());
+        const spoken: WriterDialogue[] = many.length ? many : s.dialogue?.trim() ? [{ text: s.dialogue, speaker: s.speaker }] : [];
+        const cues = writerDialogueCues(spoken, s);
+        const lines = spoken.flatMap((d, i) => [dialogueLine(d.text, (d.speaker || "").trim()), cues[i]]);
+        if (s.continuesDialogue) lines.unshift("Continuation: the previously cued line carries across this cut; do not repeat it.");
+        if (!lines.length) lines.push("台词：绝对无台词");
         return `${head}｜${parts.join("；")}\n${lines.join("\n")}`;
     }).join("\n");
 }
@@ -255,6 +280,7 @@ export function segmentPromptBudget(maxChars: number | undefined, referenceCount
 
 function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
     const look = noRefs ? "以已设定的角色形象为准" : "以参考图为准";
+    if (input.tailFrameReference) return "沿用上一段末尾的人物位置、姿态、道具接触与动作进度；如需改变，先写清转变过程。尾帧是参考图，不是锁定首帧。";
     if (input.firstFrame) {
         return `请求会附带第${input.index}段视频的最后一帧作为本段首帧图（尾帧接续）。先写一句“首帧即第${input.index}段视频最后一帧”，再依据上一段结尾写清这一帧里每个人物的位置、朝向、姿态与道具接触，后续动作从这一帧自然延续；然后写渲染质感与画风、本段前中后段的视觉变化、明确禁止项（无额外滤镜噪点、无游戏 UI、无字幕水印、无全屏闪白等）`;
     }
@@ -269,12 +295,36 @@ function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
  * 与 ep2 已验证格式对齐，保证台词逐字、参考图编号、时间码不丢。
  */
 function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, noRefs: boolean, budget: number): string {
-    const cont = input.index > 0 && !input.independent && !input.firstFrame;
+    const cont = input.index > 0 && !input.independent && !input.firstFrame && !input.tailFrameReference;
     let b = "";
+    if (input.tailFrameReference) {
+        b += "PHYSICAL CONTINUITY (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+        b += "The previous take will be supplied as one extra soft continuity image reference appended to the reference images, but its Picture number is not yet known — never invent a <Picture N> token for it or claim the first frame is pixel-identical.\n";
+        b += "Write the inherited opening physical state into the visible prompt:\n";
+        b += "- subject_definitions: one plain continuity line stating that the opening inherits the previous segment's ending pose, blocking, prop contact and action phase, with NO <Picture N> token.\n";
+        b += "- retention_analysis: one clearly marked partial-preservation entry naming what carries over from that ending state — pose, movement direction, scene layout, lighting, prop ownership and the stage of any ongoing interaction.\n";
+        b += "- detailed_description: state in the opening that this segment starts from that physical state and continues the planned action; if this segment needs a different pose, prop ownership or action phase, write the visible transition after the opening rather than jumping directly to it. A camera cut or reframe is allowed while preserving physical blocking. Never reset or repeat an action already completed in the preceding segment.\n\n";
+    }
+    if (input.styleText !== undefined) {
+        const style = input.styleText.trim();
+        if (style) {
+            b += "VISUAL STYLE (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+            b += `${style}\n`;
+            b += "Write this exact visual style text in summary: immediately after the [Ref2VA] marker, and keep the opening style sentence of detailed_description consistent with it. Do not invent a conflicting style.\n\n";
+        } else {
+            b += "VISUAL STYLE: no style template is selected. Do not inject preset style wording; derive the look from the scene, lighting and reference pictures described below.\n\n";
+        }
+    }
+    if (input.sceneColorNotes?.length) {
+        b += "SCENE COLOR CARDS (author the relevant palette, lighting and material cues into the visible six-section prompt; nothing is appended at generation time):\n";
+        for (const note of input.sceneColorNotes) b += `- ${note}\n`;
+        b += "Write the matching color/lighting description in the opening style sentence of detailed_description and in the affected shot blocks. Do not paste the raw card header verbatim as a detached tail line.\n\n";
+    }
+    b += "OUTPUT CONSTRAINT: author the no-extra-captions / no-on-screen-text / no-watermark / no-logo requirement into the visible six-section prompt (e.g. in detailed_description). Nothing is appended at generation time.\n\n";
     b += `Write the MiniMax H3 r2v prompt for segment ${input.index + 1} of ${input.count} ("${input.title}"), ${secText(input.totalSec)}s, ${input.shots.length} shot(s). Body in English.\n\n`;
     if (budget > 0) b += `LENGTH: keep the whole prompt under ${budget} characters (video model hard limit). Cut decoration first, never cut dialogue, timecodes, shot blocks or picture tokens.\n\n`;
     if (input.skillContent && input.skillContent.trim()) {
-        b += `WRITING SKILL — follow its structure and method strictly (it overrides any other structure notes):\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
+        b += `WRITING SKILL — follow its method within the immutable formal shot schedule:\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
     }
     if (!noRefs && input.referenceLegend?.length) {
         b += `REFERENCE PICTURES (use these exact tokens, define each once in subject_definitions, never skip or renumber):\n${input.referenceLegend.map((line) => `- ${line}`).join("\n")}\n\n`;
@@ -286,18 +336,19 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "subject_definitions:\n";
     b += "  One line per subject in the lock list: `<Subject N> is the character <name> in <Picture N>` (or scene/prop with its asset name). Use <Subject N> as the label; <Picture N> is the identity reference inside. Define every picture, never skip or renumber. The character names come from the source draft's 台词 speaker names — use those exact names so dialogue can be attributed.\n";
     b += "summary:\n";
-    b += "  Start with [Ref2VA], then a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
+    b += "  Start with [Ref2VA], then" + (input.styleText?.trim() ? " the exact VISUAL STYLE text, then" : "") + " a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
     b += "retention_analysis:\n";
-    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action.\n";
+    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action" + (input.tailFrameReference ? ", plus the authored physical-state continuity entry described above" : "") + ".\n";
     b += "detailed_description:\n";
-    b += "  Style sentence first, then one block per shot: `[Shot K] START–ENDs —` framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Keep the shot count, order, timecodes and dialogue from the source draft unchanged.\n";
+    b += "  Style sentence first" + (input.styleText?.trim() ? " (consistent with VISUAL STYLE)" : "") + (input.tailFrameReference ? ", then the authored opening physical-state continuity sentence" : "") + ". Use these exact line-start content slots in order: " + input.shots.map((_, i) => `[Shot ${i + 1}]`).join(", ") + ". After each label supply only in-shot framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. The application inserts shot windows from the formal storyboard. Do not supply a second shot range or cut instruction. Preserve the dialogue from the source draft.\n";
     b += "overall_soundscape:\n";
     b += "  Ambient and action sounds, concrete and audible.\n";
     b += "non_diegetic_music:\n";
     b += "  Music cue or N/A.\n\n";
     b += "HARD RULES:\n";
     b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words.\n";
-    b += "2. Keep each shot's start/end seconds and shot order identical to the source draft; do not add or remove shots.\n";
+    b += "Speech cues use the Clip clock. Carry authored onset/end and full delivery into detailed_description. For unmarked timing, begin early and reserve the indicated release before the next line or cut. Trim lead-in silence, gasps and trailing action first; never shorten words to fit. Put timing and delivery outside <d>. Preserve a cross-cut line once, without restarting at the cut.\n";
+    b += "2. Write within each source window; never add, remove, split, merge or reorder its content slots.\n";
     b += "3. Reference tokens: use only the picture numbers listed above; write <Picture N>, never 参考图N.\n";
     b += noRefs
         ? "4. No reference pictures are bound: do NOT write <Picture N> or any picture token; describe looks from the established character design.\n"
@@ -366,8 +417,9 @@ export function buildH3SixSectionCondensePrompt(text: string, maxChars: number):
     return `This MiniMax H3 six-section prompt has ${Array.from(text).length} characters and exceeds the video model limit of ${maxChars}. Condense to about ${target} characters, never exceed ${maxChars}.\n\n` +
         "KEEP EXACTLY:\n1. The six section names (subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music) each on its own line with colon.\n" +
         "2. Every shot block [Shot K] with its start-end timecodes; do not add/remove/merge shots.\n" +
-        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution.\n" +
-        "4. Every <Picture N> token unchanged.\n\n" +
+        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution; keep its speech onset, end, delivery and release cue.\n" +
+        "4. Every <Picture N> token unchanged.\n" +
+        "5. Authored visual style wording in summary:, authored scene color/lighting wording in detailed_description, authored no-extra-caption/no-watermark/no-logo constraint, and any authored physical-state continuity wording in subject_definitions / retention_analysis / detailed_description; none of them are re-injected at generation time.\n\n" +
         "CUT FIRST: repeated style/lighting phrases, redundant adjectives, description overlapping between sections. Do not change the plot or add content.\n\n<prompt>\n" + text.trim() + "\n</prompt>\n";
 }
 

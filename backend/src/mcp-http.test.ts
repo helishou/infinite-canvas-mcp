@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -11,57 +9,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import type { ResolvedConfig } from "./config.js";
-
-test("HTTP MCP exposes located compilation blockers, replay and complete diagnostic pages", async t => {
-  const { ProductionCompilationService } = await import("./drama/compilation.js");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-compilation-blocker-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const { productionOperationContract } = await import("@basketikun/canvas-agent/drama/production-validation");
-  const director: any = structuredClone(productionOperationContract("set_director_production").operations[0].example.director);
-  director.source.brief = "Authored source ".repeat(10000);
-  const service: any = { get: () => ({ revision: 1, draft: { director } }), compilationReferenceFiles: () => ({}),
-    canvasStyleAnchorInput: () => null, resolveSubjectPictureInputs: (_id: string, input: unknown) => structuredClone(input) };
-  let compilerCalls = 0;
-  const diagnostics = ["SH1", "SH2"].map(shotId => ({ code: "PROMPT_EXTERNAL_CONTEXT", path: `director.source.shots.${shotId}.visual`, targetId: "SEG1", shotId, origin: "source" as const, matchedText: "preceding segment", blocksCompilation: true, severity: "error" as const, message: "Prompt depends on external prose: preceding segment" }));
-  const jobs = new ProductionCompilationService(service, root, (input: any) => { compilerCalls++; return { director: input, exitCode: 2, diagnostics, audit: {}, sourceAdjustments: [], acceptance: {} }; });
-  const app = express(); app.use(express.json());
-  app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
-  app.post("/mcp/observability/events", (_req, res) => res.status(201).json({ ok: true }));
-  app.post("/drama/episodes/:id/production/compile", (req, res) => res.json({ ok: true, compilation: jobs.enqueue(req.params.id, "episode", req.body.operationId, req.body.expectedRevision) }));
-  app.get("/drama/episodes/:id/production/compilations/:op", (req, res) => res.json({ ok: true, compilation: jobs.getCompilation(req.params.id, "episode", req.params.op, req.query.view as any, Number(req.query.offset || 0), req.query.pageSize ? Number(req.query.pageSize) : undefined) }));
-  const server = app.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => server.close());
-  const address = server.address(); assert.ok(address && typeof address !== "string");
-  const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
-  const tools = (await client.listTools()).tools;
-  const compileDescription = tools.find(tool => tool.name === "production_compile")!.description!;
-  assert.match(compileDescription, /blockingDiagnostic/);
-  assert.match(compileDescription, /targetId\/shotId\/path/);
-  let bytes = 0, calls = 0;
-  const started = performance.now();
-  const call = async (name: string, args: object) => { const response = await client.callTool({ name, arguments: args as any }); const size = Buffer.byteLength(JSON.stringify(response)); bytes += size; calls++; assert.notEqual(response.isError, true, JSON.stringify(response)); assert.ok(size < 2000, `${name} must return a compact receipt`); return textPayload(response).compilation; };
-  await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "original" });
-  let status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
-  for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(status.status); attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
-    status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
-  }
-  assert.equal(status.status, "blocked", JSON.stringify(status)); assert.equal(status.blockingDiagnostic.shotId, "SH1"); assert.equal(status.items, undefined);
-  const replay = await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "original" });
-  assert.equal(replay.replayed, true);
-  let alias = await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "alias" });
-  for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(alias.status); attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
-    alias = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "alias" });
-  }
-  assert.equal(alias.reused, true); assert.equal(alias.reusedFromOperationId, "original");
-  const pages = [];
-  for (const offset of [0, 1, 2]) pages.push(await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "alias", view: "diagnostics", offset, pageSize: 1 }));
-  assert.deepEqual(pages.slice(0, 2).flatMap(page => page.items.map((item: any) => item.shotId)), ["SH1", "SH2"]);
-  assert.equal(pages[2].items[0].code, "COMPILER_EXITED_WITHOUT_OUTPUT");
-  assert.equal(pages[0].nextOffset, 1); assert.equal(pages[2].nextOffset, null);
-  assert.equal(compilerCalls, 1);
-  console.log(JSON.stringify({ compilationRegression: { calls, bytes, compilerCalls, durationMs: Math.round(performance.now() - started) } }));
-});
+import { BackendDatabase } from "./db.js";
+import { BackendEventBus } from "./events.js";
+import { createStores } from "./stores/index.js";
+import { registerDramaManagementHttpRoutes } from "./server/drama-management-http-routes.js";
 
 test("production workspace writes return compact receipts and source reads use explicit selectors", async t => {
   const app = express(); app.use(express.json());
@@ -322,6 +273,7 @@ async function mockH3ReadBackend(t: import("node:test").TestContext) {
   app.get("/canvas/projects/:id", (_req, res) => res.json({ ok: true, project }));
   app.get("/canvas/projects/:id/h3-context", (_req, res) => res.json({ ok: true, project }));
   app.get("/canvas/projects/:id/h3-node-summary", (_req, res) => res.json({ ok: true, project }));
+  app.get("/canvas/projects/:id/production-context", (req, res) => res.json({ ok: true, projectId: req.params.id }));
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => { server.close(); await once(server, "close"); });
@@ -568,16 +520,21 @@ test("production_initialize_from_current_demand submits one revisioned initializ
   assert.equal(posts, 1);
 });
 
-test("MCP forwards the authored compilation scope to Backend", async t => {
+test("Retired MCP compile writers cannot call the retained Backend routes", async t => {
   const app = express(); app.use(express.json());
   app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
   let received: unknown;
-  app.post("/drama/episodes/:id/production/compile", (req, res) => { received = req.body; res.json({ ok: true, compilation: { status: "running" } }); });
+  app.post(["/drama/episodes/:id/production/compile", "/drama/episodes/:id/production/apply-compilation"], (req, res) => { received = req.body; res.json({ ok: true, compilation: { status: "running" } }); });
   const server = app.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => server.close());
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
-  await client.callTool({ name: "production_compile", arguments: { kind: "episode", id: "episode", operationId: "compile-scene", expectedRevision: 4, scope: { targetIds: ["SEG_004"] } } });
-  assert.deepEqual(received, { operationId: "compile-scene", expectedRevision: 4, scope: { targetIds: ["SEG_004"] } });
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  for (const name of ["production_compile", "production_apply_compilation", "production_get_compilation", "production_get_clip_refresh", "production_diagnose_clips"]) {
+    assert.ok(!names.includes(name), `${name} must not be advertised by MCP`);
+    const result = await client.callTool({ name, arguments: { kind: "episode", id: "episode", operationId: "compile-scene", expectedRevision: 4, preparedId: "prepared" } });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(received, undefined);
 });
 
 test("MCP HTTP returns 404 for an expired session so clients can reconnect", async (t) => {
@@ -1167,9 +1124,17 @@ test("H3 Clip ID 失效时建议重读当前 Clip 索引", async (t) => {
   assert.equal(missing.isError, true);
   assert.equal(error.error.code, "SEGMENT_NOT_FOUND");
   assert.equal(error.error.recoverable, true);
-  assert.equal(error.suggestedAction.tool, "h3_get_node");
-  const node = textPayload(await client.callTool({ name: "h3_get_node", arguments: { projectId: "h3-project", nodeId: "h3-1" } }));
+  assert.deepEqual(error.suggestedAction, { tool: "h3_get_node", input: { projectId: "h3-project", nodeId: "h3-1" } });
+  const node = textPayload(await client.callTool({ name: error.suggestedAction.tool, arguments: error.suggestedAction.input }));
   assert.deepEqual(node.segments.map((segment: { id: string }) => segment.id), ["clip-1"]);
+
+  const unlocated = await client.callTool({ name: "h3_get_clip", arguments: { projectId: "h3-project", segmentId: "old-clip" } });
+  assert.equal(unlocated.isError, true);
+  const { error: lookupError, suggestedAction } = textPayload(unlocated);
+  assert.equal(lookupError.code, "SEGMENT_NOT_FOUND");
+  assert.deepEqual(suggestedAction, { tool: "production_get_canvas_context", input: { projectId: "h3-project" } });
+  const context = textPayload(await client.callTool({ name: suggestedAction.tool, arguments: suggestedAction.input }));
+  assert.equal(context.projectId, "h3-project");
 });
 
 test("canvas_get_state 指定节点只返回相关连线", async (t) => {
@@ -1235,37 +1200,49 @@ test("drama episode MCP forwards separate synopsis and fullPlot fields", async (
   backend.use(express.json());
   backend.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
   backend.post("/mcp/observability/events", (_req, res) => res.status(201).json({ ok: true }));
-  const received: Array<Record<string, unknown>> = [];
-  backend.post("/drama/projects/drama-1/episodes", (req, res) => {
-    received.push(req.body as Record<string, unknown>);
-    res.status(201).json({ ok: true, episode: { id: "episode-1", ...req.body } });
-  });
-  backend.patch("/drama/episodes/episode-1", (req, res) => {
-    received.push(req.body as Record<string, unknown>);
-    res.json({ ok: true, episode: { id: "episode-1", ...req.body } });
-  });
+  const db = new BackendDatabase(":memory:");
+  t.after(() => db.close());
+  db.upsertCanvasFolder({ id: "drama-1", name: "分集测试", isDrama: true, createdAt: "2026-01-01" });
+  db.createCanvasProject({ id: "canvas-1", title: "分集画布", revision: 0, nodes: [], connections: [] });
+  registerDramaManagementHttpRoutes(backend, { db, stores: createStores(db), events: new BackendEventBus(), renameEpisodeTitle: undefined });
   const server = backend.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => { server.close(); await once(server, "close"); });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
+  const fullPlot = "从开场到结尾的完整剧情。".repeat(100);
   const created = textPayload(await client.callTool({
     name: "drama_create_episode",
-    arguments: { dramaId: "drama-1", episodeNumber: 1, synopsis: "一集梗概", fullPlot: "从开场到结尾的完整剧情", canvasId: "canvas-1" },
+    arguments: { dramaId: "drama-1", episodeNumber: 1, synopsis: "一集梗概", fullPlot, canvasId: "canvas-1" },
   }));
-  assert.equal(created.episode.fullPlot, "从开场到结尾的完整剧情");
+  assert.equal(created.ok, true);
+  const episodeId = created.episode.id;
+  assert.ok(episodeId);
+  const nextRead = { tool: "drama_get_episode", input: { episodeId, view: "summary" } };
+  assert.deepEqual(created.nextRead, nextRead);
+  assert.equal(created.episode.synopsis, "一集梗概");
+  assert.equal(JSON.stringify(created).includes(fullPlot), false);
+  assert.equal(Object.hasOwn(created.episode, "fullPlot"), false);
+
+  async function verifyReads(synopsis: string, plot: string) {
+    const summary = textPayload(await client.callTool({ name: nextRead.tool, arguments: nextRead.input }));
+    assert.equal(summary.episode.synopsis, synopsis);
+    assert.equal(Object.hasOwn(summary.episode, "fullPlot"), false);
+    const full = textPayload(await client.callTool({ name: nextRead.tool, arguments: { episodeId, view: "full" } }));
+    assert.equal(full.fullPlotChunk.text, plot);
+    assert.equal(full.fullPlotChunk.nextCursor, null);
+  }
+  await verifyReads("一集梗概", fullPlot);
+
   const updated = textPayload(await client.callTool({
-    name: "drama_update_episode",
-    arguments: { episodeId: "episode-1", synopsis: "新版梗概", fullPlot: "新版完整剧情" },
+    name: "drama_update_episode", arguments: { episodeId, synopsis: "新版梗概", fullPlot: "新版完整剧情" },
   }));
-  assert.equal(updated.episode.id, "episode-1");
+  assert.equal(updated.episode.id, episodeId);
   assert.deepEqual(updated.updatedFields, ["synopsis", "fullPlot"]);
-  assert.equal(updated.nextRead.tool, "drama_get_episode");
-  assert.deepEqual(received.map(({ synopsis, fullPlot }) => ({ synopsis, fullPlot })), [
-    { synopsis: "一集梗概", fullPlot: "从开场到结尾的完整剧情" },
-    { synopsis: "新版梗概", fullPlot: "新版完整剧情" },
-  ]);
+  assert.deepEqual(updated.nextRead, nextRead);
+  assert.equal(Object.hasOwn(updated.episode, "fullPlot"), false);
+  await verifyReads("新版梗概", "新版完整剧情");
 });
 
 test("unmapped 4xx input failures map to readable codes instead of CANVAS_TOOL_FAILED", async t => {

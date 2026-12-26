@@ -4,7 +4,7 @@ import test from "node:test";
 import { resolve } from "node:path";
 import { getPluginNodeView } from "./plugin-node-view";
 import { persistPromptCandidate, promptJobs, setPromptJob } from "../../../../plugins/canvas/minimax-h3/src/services/h3-prompt-jobs";
-import { H3_LOCAL_VIEW_DEFAULTS, splitH3MetadataPatch } from "../../../../plugins/canvas/minimax-h3/src/hooks/useH3LocalView";
+import { H3_LOCAL_VIEW_DEFAULTS, ordinaryReferenceEditChanged, splitH3MetadataPatch } from "../../../../plugins/canvas/minimax-h3/src/hooks/useH3LocalView";
 import { buildRestoreParamsPatch } from "../../../../plugins/canvas/minimax-h3/src/services/h3-segment-utils";
 import type { H3Segment } from "../../../../plugins/canvas/minimax-h3/src/types";
 import { H3_LOCAL_VIEW_FIELDS } from "../../../../canvas-agent/src/canvas/runtime-fields";
@@ -98,4 +98,15 @@ test("不同 Clip 强化的进行状态与候选独立保存，不进入共享�
     setPromptJob(ctx, "S03", { requestId: "a", documentId: "d3", base: "原文", status: "suggestion", text: "候选" });
     assert.equal(promptJobs(ctx).S04.status, "running");
     assert.equal(promptJobs(ctx).S03.text, "候选");
+});
+
+
+test("a formal H3 reference routes to production when only its submission use changes", () => {
+    const scene = { id: "scene", storageKey: "image:river", mediaType: "image", role: "scene" };
+    const clip = { id: "clip", referenceBindings: [scene], referenceOrder: [scene.id] };
+    const updated = (patch: Record<string, unknown>) => ({ ...clip, referenceBindings: [{ ...scene, ...patch }] });
+    assert.equal(ordinaryReferenceEditChanged(clip, updated({ usage: "last_frame" })), true);
+    assert.equal(ordinaryReferenceEditChanged(clip, updated({ usage: "first_frame" })), true);
+    assert.equal(ordinaryReferenceEditChanged(clip, updated({ usage: "reference" })), false,
+        "an old binding with no usage already means ordinary reference");
 });

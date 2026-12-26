@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { acquireLocalBatchHolds, localBatchHoldTargets } from "./engine-batch-hold.js";
+
+const aiConfig = {
+    channels: [
+        { id: "engine-local", kind: "local", apiFormat: "openai", baseUrl: "http://127.0.0.1:8300", models: [{ name: "全能视频模型V" }] },
+        { id: "remote-openai", kind: "api", apiFormat: "openai", baseUrl: "https://api.example.com/v1", models: [{ name: "cloud-model" }] },
+    ],
+};
+
+test("localBatchHoldTargets resolves only loopback gateway targets and dedupes them", () => {
+    assert.deepEqual(localBatchHoldTargets(aiConfig, ["engine-local::全能视频模型V", "engine-local::全能视频模型V"]), [{ baseUrl: "http://127.0.0.1:8300" }]);
+    assert.deepEqual(localBatchHoldTargets(aiConfig, ["remote-openai::cloud-model", "unknown-model"]), []);
+});
+
+test("acquireLocalBatchHolds registers hold once and releases exactly once", async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown>; auth?: string; localHeader?: string }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        calls.push({ url: String(url), body: JSON.parse(String(init?.body)), auth: headers.authorization, localHeader: headers["x-comfyui2api-local-engine"] });
+        return new Response(JSON.stringify({ ok: true, holds: 1 }), { status: 200 });
+    }) as typeof fetch;
+
+    const release = await acquireLocalBatchHolds(aiConfig, "h3-run-1", ["engine-local::全能视频模型V"], fetchImpl);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:8300/api/local-engines/calls/batch-hold");
+    assert.equal(calls[0].body.id, "h3-run-1");
+    assert.equal(calls[0].localHeader, "1");
+
+    await release();
+    await release();
+    assert.equal(calls.length, 2, "重复释放只发送一次释放请求");
+    assert.equal(calls[1].url, "http://127.0.0.1:8300/api/local-engines/calls/batch-hold/release");
+});
+
+test("acquireLocalBatchHolds degrades gracefully when endpoint rejects or is unreachable", async () => {
+    const notSupported = (async () => new Response("not found", { status: 404 })) as typeof fetch;
+    const release404 = await acquireLocalBatchHolds(aiConfig, "h3-run-2", ["engine-local::全能视频模型V"], notSupported);
+    await release404();
+
+    const failing = (async () => { throw new Error("connection refused"); }) as typeof fetch;
+    const releaseErr = await acquireLocalBatchHolds(aiConfig, "h3-run-3", ["engine-local::全能视频模型V"], failing);
+    await releaseErr();
+});

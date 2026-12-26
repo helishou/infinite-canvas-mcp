@@ -1,0 +1,119 @@
+/* Reserve only the actual centered switch slot. Content groups receive their
+   intrinsic width, not four equal fractional tracks that wrap only the final
+   two buttons. Keep the outer navigation out of this layout entirely. */
+.studio-command-header {
+    display:grid; align-items:center; gap:4px 8px; padding:5px 12px;
+    grid-template-columns:minmax(0,1fr) 10.5rem minmax(0,1fr);
+    grid-template-areas:"title . nav" "progress actions actions";
+}
+.studio-leading-controls,.studio-trailing-controls {display:contents;}
+.studio-title-controls { grid-area:title; }
+.studio-nav-controls { grid-area:nav; justify-self:end; }
+.studio-progress-controls { grid-area:progress; }
+.studio-action-controls { grid-area:actions; justify-self:end; justify-content:flex-end; }
+@media(min-width:768px){
+    .studio-command-header {min-height:48px;}
+    .studio-progress-controls > button {flex-shrink:0;white-space:nowrap;}
+    .studio-action-controls {flex-wrap:nowrap;}
+    .studio-action-controls > button {flex-shrink:0;white-space:nowrap;}
+    .studio-nav-controls > button {flex:none;}
+}
+@media(min-width:1440px){
+    .studio-command-header {grid-template-areas:"leading . trailing";}
+    .studio-leading-controls,.studio-trailing-controls {display:flex;align-items:center;min-width:0;gap:8px;}
+    .studio-leading-controls {grid-area:leading;}
+    .studio-title-controls {flex:0 1 auto;min-width:0;}
+    .studio-title-controls > :is(h1,div:has(> select)) {min-width:3rem;}
+    .studio-progress-controls {max-width:100%;}
+    .studio-progress-controls {flex:0 1 auto;flex-wrap:wrap;white-space:nowrap;}
+    .studio-progress-controls > div {flex-wrap:wrap;}
+    .studio-progress-controls > div > span {white-space:nowrap;}
+    .studio-trailing-controls {grid-area:trailing;justify-content:flex-end;flex-wrap:wrap;}
+    .studio-nav-controls,.studio-action-controls {flex:none;}
+    .studio-nav-controls > button,.studio-action-controls > button:not([data-studio-more-actions]) {padding-inline:6px;}
+}
+/* Keep full button labels on desktop even in the common 125% scaling range.
+   Tighten control chrome first; reduce the title's available width rather
+   than moving the switch, Pause, or More to another location. */
+@media(min-width:1024px){
+    .studio-title-controls > [aria-label="新建短剧"] {width:auto;padding-inline:8px;white-space:nowrap;}
+    .studio-title-controls > [aria-label="新建短剧"] > span {display:inline;}
+}
+@media(min-width:768px) and (max-width:1535px){
+    .studio-nav-controls > button {padding-inline:3px;gap:3px;font-size:11px;}
+    .studio-nav-controls > button > svg {width:14px;height:14px;}
+    .studio-action-controls {gap:3px;}
+    .studio-action-controls > button:not([data-studio-more-actions]) {padding-inline:3px;font-size:11px;gap:3px;}
+    .studio-trailing-controls {gap:3px;}
+    .studio-action-controls > button > svg {width:12px;height:12px;}
+    .studio-nav-controls > button,.studio-action-controls > button:not([data-studio-more-actions]) {padding-inline:2px;}
+}
+@media(min-width:1536px) and (max-width:1699px){
+    .studio-nav-controls > button,.studio-action-controls > button:not([data-studio-more-actions]) {padding-inline:4px;}
+    .studio-trailing-controls {gap:5px;}
+}
+@media(max-width:767px){
+    .studio-command-header {
+        grid-template-columns:minmax(0,1fr) 100px minmax(0,1fr); gap:4px; padding:5px 4px;
+        grid-template-areas:"title . controls" "nav nav nav" "progress progress progress" "actions actions actions";
+        position:relative;
+    }
+    .studio-title-controls { display:contents; }
+    .studio-title-controls > [aria-controls~="studio-controls"] { grid-area:controls; justify-self:end; }
+    .studio-title-controls > :is(button[aria-label="返回"], h1, div:has(> select)) { grid-area:title; align-self:center; }
+    .studio-title-controls > :is(h1,div:has(> select)) { margin-inline-start:38px; }
+    .studio-title-controls > button[aria-label="返回"] { justify-self:start; }
+    .studio-title-controls > [aria-label="新建短剧"] { grid-area:controls; justify-self:start; }
+    .studio-nav-controls { width:100%; }
+    .studio-action-controls { justify-self:start; justify-content:start; }
+    .studio-command-header:has(#studio-controls.hidden) { grid-template-areas:"title . controls" "nav nav nav"; }
+}
+/* Details grow upward in a separate row. The summary and toggle always own
+   exactly the same last row, even with a short keyboard viewport. */
+.studio-queue-bar {
+    display:grid; grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"jobs jobs" "stats toggle";
+    grid-template-rows:minmax(0,1fr) auto;
+}
+.studio-queue-bar #studio-queue-content {grid-area:jobs;min-height:0;min-width:0;overflow-y:auto;overscroll-behavior:contain;}
+.studio-queue-bar #studio-queue-content[data-expanded="false"] {display:none;}
+.studio-queue-anchor { grid-area:toggle; align-self:end; display:flex; align-items:center; justify-self:end; padding-inline-end:max(4px,env(safe-area-inset-right)); }
+.studio-queue-summary {
+    grid-area:stats;display:grid;align-items:center;min-width:0;height:44px;
+    grid-template-columns:minmax(21rem,1fr) 7.25rem 9rem minmax(0,.35fr) 10rem minmax(19rem,24rem);
+    grid-template-areas:"counts failed retry . tick budget";
+    gap:0 8px;padding-inline:8px;overflow-x:auto;overflow-y:hidden;
+    scrollbar-width:none;overscroll-behavior-inline:contain;
+}
+.studio-queue-summary:focus-visible {outline:2px solid var(--color-primary);outline-offset:-2px;}
+.studio-queue-summary > *, .studio-queue-summary [data-studio-last-tick], .studio-queue-summary [data-studio-budget] {min-width:0;}
+.studio-queue-counts {grid-area:counts;display:grid;grid-template-columns:repeat(3,7rem);align-items:center;}
+.studio-queue-summary [data-studio-queue-unavailable]{grid-area:counts;}
+.studio-queue-summary [data-studio-global-failures]{grid-area:failed;height:100%;}
+.studio-queue-summary [data-studio-queue-retry]{grid-area:retry;height:100%;}
+.studio-queue-summary [data-studio-last-tick]{grid-area:tick;}
+.studio-queue-summary [data-studio-budget]{grid-area:budget;}
+@media(min-width:768px){
+    .studio-queue-summary {height:32px;padding-inline-start:16px;}
+}
+@media(max-width:1279px){
+    /* At narrow widths keep the same information and actions in one touch-/
+       keyboard-scrollable strip; do not hide them when details are closed. */
+    .studio-queue-summary {grid-template-columns:21rem 7.25rem 9rem 0 10rem 24rem;}
+}
+@media(max-width:767px){
+    .studio-queue-summary {grid-template-columns:15.75rem 7.25rem 9rem 0 10rem 20rem;}
+    .studio-queue-counts {grid-template-columns:repeat(3,5.25rem);}
+}
+@media(max-width:767px){
+    .studio-queue-bar[data-open="true"]:not([data-short="true"]) {max-height:min(52dvh,420px);}
+}
+.studio-queue-bar[data-short="true"] #studio-queue-content {max-height:min(20dvh,76px);}
+.studio-queue-bar[data-short="true"] [data-studio-queue-list]{max-height:none;}
+body:has([data-drama-studio="shell"]):not(:has([data-workbench-canvas]:not([hidden]))) [data-agent-launcher]:not([style*="left:"]) { bottom:calc(48px + env(safe-area-inset-bottom)); }
+/* A new or unsaved ledger edit takes priority over the utility button, even
+   if the user previously dragged the launcher over an input or Save. Do not
+   move either workspace control or change the saved launcher position.
+   Dialogs/drawers also take priority; the Director chat remains mounted. */
+body:has([data-studio-continuity] [data-continuity-editing="true"], [data-studio-continuity] [data-continuity-save-action]):not(:has([data-workbench-canvas]:not([hidden]))) [data-agent-launcher],
+body:has(.ant-modal-wrap:not(.ant-modal-hidden):not([style*="display: none"]), .ant-drawer-open) [data-agent-launcher] { visibility:hidden; }

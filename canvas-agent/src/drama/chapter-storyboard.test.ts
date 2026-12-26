@@ -23,6 +23,27 @@ const base: ChapterStoryboardInput = {
     ],
 };
 
+test("超长对白保留说话人、参考和原文，沿标点切开并给尾句留时间", () => {
+    const dialogue = "老师提醒大家把这几段连起来读一遍，看看这几个字放在一起是什么意思。".repeat(3);
+    const beat = { title: "讲课", visual: "老师面向学生", speaker: "老师", dialogue, seconds: 3,
+        characterIds: ["teacher"], propIds: ["book"] };
+    const plan = planChapterStoryboard({ ...base, segmentMode: "auto", scenes: [{ ...base.scenes[0], beats: [beat] }] });
+    assert.ok(plan.shots.length > 1);
+    assert.equal(plan.shots.map(shot => shot.dialogue?.text).join(""), dialogue);
+    for (const shot of plan.shots) {
+        assert.match(shot.dialogue!.text, /[，。]$/);
+        assert.equal(shot.dialogue!.speaker, "老师");
+        assert.deepEqual(shot.characters, ["teacher"]);
+        assert.deepEqual(shot.propAssetIds, ["book"]);
+        assert.ok(shot.duration_frames >= 4 * 24 && shot.duration_frames <= 15 * 24);
+    }
+    const locked = planChapterStoryboard({ ...base, scenes: [{ ...base.scenes[0], beats: [
+        { ...beat, timedSource: { seconds: 12, dialogues: [{ speaker: "老师", text: dialogue }] } },
+    ] }] });
+    assert.equal(locked.shots.length, 1);
+    assert.equal(locked.shots[0].duration_frames, 288);
+});
+
 test("秒数按帧率量化；段长必须落在 4–15 秒，不足 4 秒的尾段并入前一段", () => {
     const plan = planChapterStoryboard(base);
     assert.deepEqual(plan.shots.map(shot => shot.duration_frames), [48, 60, 72], "2s/2.5s/3s @24fps");

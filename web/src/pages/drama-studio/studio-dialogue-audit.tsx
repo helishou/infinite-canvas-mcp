@@ -1,0 +1,565 @@
+import { useEffect, useRef, useState } from "react";
+import { Button, Modal } from "antd";
+import { AudioLines } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { backendMediaUrl, request } from "@/services/backend-api";
+import { dialoguePlaybackRange, dialogueLineWindow, type TimeWindow } from "./studio-dialogue-playback";
+
+type PlanLine = {
+    id: string;
+    text: string;
+    expectedStart: number | null;
+    expectedEnd: number | null;
+    shotStart?: number;
+    shotEnd?: number;
+    crossBoundary?: boolean;
+};
+
+type AuditLine = PlanLine & {
+    status: "matched" | "suspected_omission" | "suspected_truncation" | "timing_mismatch" | "inconclusive";
+    heardStart: number | null;
+    heardEnd: number | null;
+    heardText: string;
+    reviewCues?: { kind: "intra_line_gap"; start: number; end: number }[];
+    message: string;
+};
+
+type AuditReport = {
+    status: "matched" | "review" | "inconclusive" | "no_dialogue";
+    lines: AuditLine[];
+    note: string;
+    unmatchedSpeech?: (TimeWindow & { text: string })[];
+};
+
+type AuditResponse = {
+    ok: true;
+    state: "pending" | "ready" | "unavailable";
+    message: string;
+    taskId?: string;
+    storageKey?: string;
+    generationLogId?: string;
+    sourceHash?: string;
+    revision?: number;
+    plan?: PlanLine[];
+    report?: AuditReport;
+};
+
+type Clip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
+
+const lineLabels: Record<AuditLine["status"], string> = {
+    matched: "转录相符", suspected_omission: "疑似漏台词", suspected_truncation: "疑似截断",
+    timing_mismatch: "时窗偏差", inconclusive: "待复听",
+};
+const reportLabels: Record<AuditReport["status"], string> = {
+    matched: "dialogueAudit.matched", review: "dialogueAudit.review", inconclusive: "dialogueAudit.inconclusive", no_dialogue: "dialogueAudit.noDialogue",
+};
+const fmtTime = (time: number | null) => time == null ? "—" : `${time.toFixed(1)} 秒`;
+const keyFor = (ep: string, clip: Clip | undefined, sourceHash?: string, revision?: number) =>
+    clip ? JSON.stringify([ep, clip.targetId, clip.storageKey, clip.generationLogId || "", sourceHash ? ["hash", sourceHash] : ["revision", revision ?? null]]) : "";
+const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(id); reject(signal.reason); };
+    const id = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+});
+
+export type StudioAuditClip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
+
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips }: {
+    episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
+    clips?: StudioAuditClip[];
+}) {
+    if (clips?.length) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips}
+        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} />;
+    const { t } = useTranslation();
+    const activeRun = useRef<AbortController | null>(null);
+    const video = useRef<HTMLVideoElement>(null);
+    const playback = useRef<{ range: TimeWindow; frame?: number } | null>(null);
+    const [opened, setOpened] = useState<Clip>();
+    const [openedKey, setOpenedKey] = useState<string | null>(null);
+    const [status, setStatus] = useState("");
+    const [plan, setPlan] = useState<PlanLine[]>();
+    const [report, setReport] = useState<AuditReport>();
+    const [playbackError, setPlaybackError] = useState("");
+    const [error, setError] = useState("");
+    const clipKey = keyFor(episodeId, clip, sourceHash, revision);
+    const changed = Boolean(opened && clipKey !== openedKey);
+    useEffect(() => () => {
+        activeRun.current?.abort();
+        clearPlayback();
+    }, []);
+    useEffect(() => {
+        if (changed) {
+            activeRun.current?.abort();
+            video.current?.pause();
+            clearPlayback();
+            setOpenedKey(null);
+        }
+    }, [changed]);
+
+    function close() {
+        activeRun.current?.abort();
+        video.current?.pause();
+        setOpened(undefined);
+        setOpenedKey(null);
+        clearPlayback();
+        setPlaybackError("");
+        setPlan(undefined);
+        setReport(undefined);
+        setError("");
+        setStatus("");
+    }
+
+    async function start() {
+        if (!clip || (activeRun.current && !activeRun.current.signal.aborted)) return;
+        pausePreview?.();
+        setOpened(clip);
+        setOpenedKey(clipKey);
+        clearPlayback();
+        setPlaybackError("");
+        setPlan(undefined);
+        setReport(undefined);
+        setError("");
+        setStatus("正在识别这版成片的对白…");
+        const run = new AbortController();
+        activeRun.current = run;
+        const opts = { signal: run.signal };
+        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/clips/${encodeURIComponent(clip.targetId)}/dialogue-audit`;
+        try {
+            const accept = (result: AuditResponse) => {
+                if (run.signal.aborted) return false;
+                if (result.storageKey !== clip.storageKey || (result.generationLogId || "") !== (clip.generationLogId || "")
+                    || (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision)) {
+                    setPlan(undefined);
+                    setReport(undefined);
+                    setStatus("");
+                    setError(t("dialogueAudit.receiptMismatch"));
+                    return false;
+                }
+                if (result.plan !== undefined) setPlan(result.plan);
+                setStatus(result.message || "");
+                return true;
+            };
+            let result = await request<AuditResponse>("POST", path, { storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }, opts);
+            if (!accept(result)) return;
+            const deadline = Date.now() + 5 * 60_000;
+            let interval = 900;
+            while (result.state === "pending" && !run.signal.aborted) {
+                if (!result.taskId) throw new Error("识别任务未返回编号");
+                if (Date.now() > deadline) throw new Error("识别还未结束。关闭后可再次打开核对原任务。");
+                await delay(interval, run.signal);
+                const query = new URLSearchParams({ storageKey: clip.storageKey, generationLogId: clip.generationLogId || "", taskId: result.taskId });
+                result = await request<AuditResponse>("GET", `${path}?${query}`, undefined, opts);
+                if (!accept(result)) return;
+                interval = Math.min(5_000, Math.round(interval * 1.5));
+            }
+            if (!run.signal.aborted) setReport(result.report);
+        } catch (err) {
+            if (!run.signal.aborted) {
+                setStatus("");
+                setError(err instanceof Error ? err.message : "暂时无法核对这版成片");
+            }
+        } finally {
+            if (activeRun.current === run) {
+                activeRun.current = null;
+            }
+        }
+    }
+
+    function clearPlayback() {
+        if (playback.current?.frame !== undefined) cancelAnimationFrame(playback.current.frame);
+        playback.current = null;
+    }
+
+    function enforcePlaybackEnd(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || media.seeking || media.currentTime < current.range.end) return;
+        clearPlayback();
+        media.pause();
+        if (!media.ended && media.currentTime > current.range.end) media.currentTime = current.range.end;
+    }
+
+    function watchPlayback(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || current.frame !== undefined) return;
+        current.frame = requestAnimationFrame(() => {
+            current.frame = undefined;
+            if (playback.current !== current) return;
+            enforcePlaybackEnd(media);
+            if (!media.paused) watchPlayback(media);
+        });
+    }
+
+    function listen(window: TimeWindow) {
+        const media = video.current;
+        const range = media && dialoguePlaybackRange(window, media.duration);
+        clearPlayback();
+        if (!media || !range) {
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+            return;
+        }
+        const current = { range };
+        playback.current = current;
+        setPlaybackError("");
+        try {
+            media.currentTime = range.start;
+            void media.play().then(() => {
+                if (playback.current === current) watchPlayback(media);
+            }, () => {
+                if (playback.current !== current) return;
+                clearPlayback();
+                setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+            });
+        } catch {
+            clearPlayback();
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+        }
+    }
+
+    const displayLines = report?.lines ?? plan?.map(line => ({ ...line, status: undefined, heardStart: null, heardEnd: null,
+        heardText: "", reviewCues: undefined, message: "" }));
+
+    return (
+        <>
+            <button type="button" disabled={!clip} onClick={() => void start()}
+                className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
+                data-studio-dialogue-audit title={t(clip ? "dialogueAudit.description" : "dialogueAudit.selectClip")}>
+                <AudioLines className="size-3.5 shrink-0" aria-hidden /> {t("dialogueAudit.title")}
+            </button>
+            <Modal open={Boolean(opened)} onCancel={close} title={`${t("dialogueAudit.title")} · ${opened?.label || ""}`} footer={null} width={670} destroyOnHidden>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
+                {opened && (changed
+                    ? <div className="space-y-2">
+                        <p role="status" className="text-sm text-muted-foreground">{t("dialogueAudit.staleVersion")}</p>
+                        <Button size="small" disabled={!clip} onClick={() => void start()}>{t("dialogueAudit.recheckCurrent")}</Button>
+                    </div>
+                    : <div className="space-y-3">
+                        <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
+                            className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
+                             onPlay={event => watchPlayback(event.currentTarget)}
+                             onTimeUpdate={event => enforcePlaybackEnd(event.currentTarget)}
+                             onSeeked={event => {
+                                 const range = playback.current?.range;
+                                 const time = event.currentTarget.currentTime;
+                                 if (range && (time + 0.1 < range.start || time > range.end)) clearPlayback();
+                             }}
+                             onEnded={clearPlayback} onError={() => {
+                                 clearPlayback();
+                                 setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+                             }} />
+                        {playbackError ? <p role="alert" className="text-sm text-destructive">{playbackError}</p> : null}
+                        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+                        {status ? <p role="status" className="text-sm text-muted-foreground">{status}</p> : null}
+                        {displayLines && (
+                            <section aria-label="逐句核对" className="space-y-2">
+                                <div className="text-sm font-semibold">{t(report ? reportLabels[report.status] : displayLines.length ? "dialogueAudit.planned" : "dialogueAudit.noDialogue")}</div>
+                                {report?.note ? <p className="text-xs text-muted-foreground">{report.note}</p> : null}
+                                {report?.status === "no_dialogue" ? <p className="text-xs text-muted-foreground">{t("dialogueAudit.noDialogueCaveat")}</p> : null}
+                                {report?.unmatchedSpeech?.map((cue, index) => (
+                                    <div key={index} className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                                        <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}：{cue.text}</p>
+                                        <Button size="small" onClick={() => listen(cue)}>{t("dialogueAudit.listenGap")}</Button>
+                                    </div>
+                                ))}
+                                <ol className="max-h-72 space-y-1.5 overflow-y-auto">
+                                    {displayLines.map((line, index) => {
+                                        const window = dialogueLineWindow(line);
+                                        return (
+                                            <li key={line.id || index} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md border border-border px-2 py-1.5">
+                                                <div className="min-w-0 space-y-0.5">
+                                                    <p className="break-words text-sm">{line.text}</p>
+                                                    <p className="text-xs text-muted-foreground">
+                                                        {line.status ? <>{lineLabels[line.status]} · </> : null}
+                                                        {line.expectedStart != null || line.expectedEnd != null
+                                                            ? [t("dialogueAudit.plannedWindow"), fmtTime(line.expectedStart) + "–" + fmtTime(line.expectedEnd)].join(" ")
+                                                            : line.shotStart != null && line.shotEnd != null
+                                                                ? [t("dialogueAudit.shotWindow"), fmtTime(line.shotStart) + "–" + fmtTime(line.shotEnd)].join(" ") : t("dialogueAudit.noTimeAnchor")}
+                                                        {line.heardStart != null ? <> · {t("dialogueAudit.transcriptWindow")} {fmtTime(line.heardStart)}–{fmtTime(line.heardEnd)}</> : null}
+                                                    </p>
+                                                    {!line.status && line.crossBoundary ? <p className="text-xs text-muted-foreground">{t("dialogueAudit.crossBoundary")}</p> : null}
+                                                    {line.heardText && line.status !== "matched" ? <p className="break-words text-xs text-muted-foreground">识别：{line.heardText}</p> : null}
+                                                    {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
+                                                </div>
+                                                <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
+                                                    disabled={!window} onClick={() => window && listen(window)}>{t("dialogueAudit.listen")}</Button>
+                                                {line.reviewCues?.map(cue => (
+                                                    <div key={`${cue.kind}:${cue.start}:${cue.end}`} className="col-span-2 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                                                        <p className="text-muted-foreground">{t("dialogueAudit.intraLineGap", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}</p>
+                                                        <Button size="small" onClick={() => listen(cue)}>{t("dialogueAudit.listenGap")}</Button>
+                                                    </div>
+                                                ))}
+                                            </li>
+                                        );
+                                    })}
+                                </ol>
+                            </section>
+                        )}
+                    </div>)}
+            </Modal>
+        </>
+    );
+}
+
+type EpisodeSegmentAudit = {
+    targetId: string; storageKey: string; generationLogId?: string;
+    plan: PlanLine[]; report?: AuditReport;
+};
+type EpisodeAuditResponse = {
+    ok: true;
+    state: "pending" | "ready" | "unavailable";
+    message: string;
+    taskId?: string;
+    progress?: number;
+    total?: number;
+    completed?: number;
+    sourceHash?: string;
+    revision?: number;
+    segments: EpisodeSegmentAudit[];
+};
+
+/** One batch transcription for the whole episode; results are grouped by take with jump-to-listen cues. */
+export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision }: {
+    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number;
+}) {
+    const { t } = useTranslation();
+    const runRef = useRef<AbortController | null>(null);
+    const video = useRef<HTMLVideoElement>(null);
+    const playback = useRef<{ range: TimeWindow; frame?: number } | null>(null);
+    const pendingListen = useRef<TimeWindow | null>(null);
+    const [opened, setOpened] = useState(false);
+    const [state, setState] = useState<EpisodeAuditResponse["state"]>();
+    const [message, setMessage] = useState("");
+    const [progress, setProgress] = useState(0);
+    const [completed, setCompleted] = useState(0);
+    const [total, setTotal] = useState(clips.length);
+    const [segments, setSegments] = useState<EpisodeSegmentAudit[]>([]);
+    const [error, setError] = useState("");
+    const [onlyIssues, setOnlyIssues] = useState(false);
+    const [activeKey, setActiveKey] = useState("");
+    const [playbackError, setPlaybackError] = useState("");
+
+    useEffect(() => () => {
+        runRef.current?.abort();
+        clearPlayback();
+    }, []);
+
+    function clearPlayback() {
+        if (playback.current?.frame !== undefined) cancelAnimationFrame(playback.current.frame);
+        playback.current = null;
+    }
+
+    function enforcePlaybackEnd(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || media.seeking || media.currentTime < current.range.end) return;
+        clearPlayback();
+        media.pause();
+        if (!media.ended && media.currentTime > current.range.end) media.currentTime = current.range.end;
+    }
+
+    function watchPlayback(media: HTMLVideoElement) {
+        const current = playback.current;
+        if (!current || current.frame !== undefined) return;
+        current.frame = requestAnimationFrame(() => {
+            current.frame = undefined;
+            if (playback.current !== current) return;
+            enforcePlaybackEnd(media);
+            if (!media.paused) watchPlayback(media);
+        });
+    }
+
+    function seekAndPlay(window: TimeWindow) {
+        const media = video.current;
+        const range = media && dialoguePlaybackRange(window, media.duration);
+        clearPlayback();
+        if (!media || !range) {
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+            return;
+        }
+        playback.current = { range };
+        setPlaybackError("");
+        media.currentTime = range.start;
+        void media.play().then(() => {
+            if (playback.current?.range === range) watchPlayback(media);
+        }, () => {
+            clearPlayback();
+            setPlaybackError(t("dialogueAudit.playbackUnavailable"));
+        });
+    }
+
+    function listen(window: TimeWindow, storageKey: string) {
+        if (activeKey !== storageKey) {
+            pendingListen.current = window;
+            clearPlayback();
+            setActiveKey(storageKey);
+            return;
+        }
+        seekAndPlay(window);
+    }
+
+    function close() {
+        runRef.current?.abort();
+        video.current?.pause();
+        setOpened(false);
+        clearPlayback();
+        pendingListen.current = null;
+        setActiveKey("");
+        setPlaybackError("");
+        setError("");
+        setMessage("");
+        setSegments([]);
+        setState(undefined);
+        setOnlyIssues(false);
+    }
+
+    async function start() {
+        if (!clips.length || (runRef.current && !runRef.current.signal.aborted)) return;
+        pausePreview?.();
+        setOpened(true);
+        setError("");
+        setOnlyIssues(false);
+        setMessage("正在一次核对整集成片的对白…");
+        setState("pending");
+        const run = new AbortController();
+        runRef.current = run;
+        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/dialogue-audit`;
+        try {
+            const accept = (result: EpisodeAuditResponse) => {
+                if (run.signal.aborted) return false;
+                if (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision) {
+                    setSegments([]);
+                    setError(t("dialogueAudit.receiptMismatch"));
+                    setState(undefined);
+                    return false;
+                }
+                setState(result.state);
+                setMessage(result.message || "");
+                setTotal(result.total ?? clips.length);
+                setCompleted(result.completed ?? 0);
+                setProgress(result.progress ?? 0);
+                setSegments(result.segments || []);
+                return true;
+            };
+            const entries = clips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
+            let result = await request<EpisodeAuditResponse>("POST", path, { entries }, { signal: run.signal });
+            if (!accept(result)) return;
+            const deadline = Date.now() + 10 * 60_000;
+            let interval = 1200;
+            while (result.state === "pending" && !run.signal.aborted) {
+                if (Date.now() > deadline) throw new Error("整集识别还未结束。关闭后可再次打开继续读取同一任务。");
+                await delay(interval, run.signal);
+                const query = new URLSearchParams(result.taskId ? { taskId: result.taskId } : {});
+                result = await request<EpisodeAuditResponse>("GET", `${path}?${query}`, undefined, { signal: run.signal });
+                if (!accept(result)) return;
+                interval = Math.min(3000, Math.round(interval * 1.3));
+            }
+        } catch (err) {
+            if (!run.signal.aborted) {
+                setState(undefined);
+                setError(err instanceof Error ? err.message : "暂时无法核对这版整集");
+            }
+        } finally {
+            if (runRef.current === run) runRef.current = null;
+        }
+    }
+
+    const labelOf = (targetId: string) => clips.find(item => item.targetId === targetId)?.label || "剧情段";
+    const ready = segments.filter(item => item.report);
+    const matchedCount = ready.filter(item => item.report?.status === "matched").length;
+    const issueCount = ready.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue").length;
+    const shown = onlyIssues ? segments.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue") : segments;
+
+    return (
+        <>
+            <button type="button" onClick={() => void start()} disabled={!clips.length}
+                className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
+                data-studio-dialogue-audit title={t("dialogueAudit.title") + "：整集一次转录，汇总疑点并复听"}>
+                <AudioLines className="size-3.5 shrink-0" aria-hidden /> {t("dialogueAudit.title")}
+            </button>
+            <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · 整集`} footer={null} width={760} destroyOnHidden>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
+                {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
+                {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}
+                {state === "pending" ? (
+                    <div className="mb-3 space-y-1" data-studio-dialogue-audit-progress>
+                        <div className="text-xs text-muted-foreground">已完成 {completed}/{total} 段 · {Math.round(progress * 100)}%</div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-all" style={{ width: `${Math.max(2, Math.round(progress * 100))}%` }} /></div>
+                    </div>
+                ) : null}
+                {ready.length ? (
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs" data-studio-dialogue-audit-summary>
+                        <span>共 {total} 段 · 相符 {matchedCount} · 疑点 {issueCount}</span>
+                        <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-border px-2 py-0.5">
+                            <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} /> 仅看疑点
+                        </label>
+                    </div>
+                ) : null}
+                {activeKey ? (
+                    <div className="mb-3">
+                        <video key={activeKey} ref={video} src={backendMediaUrl(activeKey)} controls playsInline preload="metadata"
+                            className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
+                            onLoadedMetadata={() => {
+                                const pending = pendingListen.current;
+                                pendingListen.current = null;
+                                if (pending) seekAndPlay(pending);
+                            }}
+                            onPlay={event => watchPlayback(event.currentTarget)}
+                            onTimeUpdate={event => enforcePlaybackEnd(event.currentTarget)}
+                            onSeeked={event => {
+                                const range = playback.current?.range;
+                                const time = event.currentTarget.currentTime;
+                                if (range && (time + 0.1 < range.start || time > range.end)) clearPlayback();
+                            }}
+                            onEnded={clearPlayback} onError={() => { clearPlayback(); setPlaybackError(t("dialogueAudit.playbackUnavailable")); }} />
+                        {playbackError ? <p role="alert" className="mt-1 text-sm text-destructive">{playbackError}</p> : null}
+                    </div>
+                ) : null}
+                {shown.length ? (
+                    <ol className="max-h-[52vh] space-y-2 overflow-y-auto" data-studio-dialogue-audit-list>
+                        {shown.map((segment, index) => {
+                            const report = segment.report;
+                            return (
+                                <li key={segment.targetId + ":" + segment.storageKey} className="rounded-md border border-border px-2.5 py-2">
+                                    <div className="mb-1 flex items-center justify-between gap-2">
+                                        <span className="text-xs font-semibold">{labelOf(segment.targetId)}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
+                                        {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
+                                    </div>
+                                    {report?.unmatchedSpeech?.map((cue, cueIndex) => (
+                                        <div key={cueIndex} className="mb-1 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                                            <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}：{cue.text}</p>
+                                            <Button size="small" onClick={() => listen(cue, segment.storageKey)}>{t("dialogueAudit.listenGap")}</Button>
+                                        </div>
+                                    ))}
+                                    <ul className="space-y-1">
+                                        {(report?.lines ?? segment.plan.map(line => ({ ...line, status: undefined, heardStart: null, heardEnd: null,
+                                            heardText: "", reviewCues: undefined, message: "" }))).map((line, lineIndex) => {
+                                            const window = dialogueLineWindow(line);
+                                            return (
+                                                <li key={line.id || lineIndex} className="flex items-start justify-between gap-2 rounded bg-muted/30 px-2 py-1">
+                                                    <div className="min-w-0 space-y-0.5">
+                                                        <p className="break-words text-xs">{line.text}</p>
+                                                        <p className="text-[11px] text-muted-foreground">
+                                                            {line.status ? <>{lineLabels[line.status]} · </> : null}
+                                                            {line.expectedStart != null || line.expectedEnd != null
+                                                                ? [t("dialogueAudit.plannedWindow"), fmtTime(line.expectedStart) + "–" + fmtTime(line.expectedEnd)].join(" ")
+                                                                : line.shotStart != null && line.shotEnd != null
+                                                                    ? [t("dialogueAudit.shotWindow"), fmtTime(line.shotStart) + "–" + fmtTime(line.shotEnd)].join(" ") : t("dialogueAudit.noTimeAnchor")}
+                                                            {line.heardStart != null ? <> · {t("dialogueAudit.transcriptWindow")} {fmtTime(line.heardStart)}–{fmtTime(line.heardEnd)}</> : null}
+                                                            {line.heardText && line.status !== "matched" ? <> · 识别：{line.heardText}</> : null}
+                                                        </p>
+                                                        {line.status !== "matched" && line.message ? <p className="text-[11px] text-muted-foreground">{line.message}</p> : null}
+                                                    </div>
+                                                    <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
+                                                        disabled={!window} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                </li>
+                            );
+                        })}
+                    </ol>
+                ) : null}
+            </Modal>
+        </>
+    );
+}

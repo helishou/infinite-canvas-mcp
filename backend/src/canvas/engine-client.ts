@@ -1,6 +1,9 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
+import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import type { WorkflowConfig, WorkflowField } from "../db.js";
 import type { MediaStore, SettingStore } from "../stores/types.js";
+import type { TelaPreviewMode } from "./tela-video-input.js";
 
 /** 引擎 error 可能是 {code,message} 对象；直接进 task.error 会变成 [object Object]。
  *  与 h3-runner 的 describeFailure 同一口径：取 message 字段，否则 JSON 序列化。 */
@@ -37,12 +40,20 @@ function engineErrorText(error: unknown): string | undefined {
 export type EngineModelInfo = {
     id: string;
     title?: string;
+    capability?: string;
+    driver?: string;
     fields: WorkflowField[];
+    /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
+    workflowRevision?: string;
     standardParams?: { roles?: Array<{ role: string; field?: string | null; bound?: boolean }> };
+    /** Raw gateway geometry declaration. Validate its exact supported tiers before use. */
+    videoSize?: unknown;
     outputNodes: string[];
     runTarget: WorkflowConfig["runTarget"] | string;
     imageInput: { counts: number[]; fieldIds: string[] };
     mediaInputs: { images: string[]; videos: string[]; audios: string[] };
+    /** Explicit declarations, as opposed to the legacy empty-array execution fallbacks. */
+    reportedMediaSlots?: { images: boolean; videos: boolean; audios: boolean };
 };
 
 export type EngineMedia = {
@@ -62,6 +73,12 @@ export type EngineTaskLivePreview = {
     source?: "step" | "node";
     promptId?: string;
     updatedAt?: number;
+    /** Canvas-side ownership: never confuse an engine task with another Clip. */
+    sourceTaskId?: string;
+    parentTaskId?: string;
+    projectId?: string;
+    canvasNodeId?: string;
+    segmentId?: string;
 };
 
 export type EngineImageRequest = {
@@ -78,11 +95,16 @@ export type EngineImageRequest = {
 
 export type EngineVideoRequest = {
     model: string;
+    expectedWorkflowRevision?: string;
+    requestId?: string;
     prompt?: string;
     fields: Record<string, unknown>;
     images?: string[];
     videos?: string[];
     audios?: string[];
+    firstFrame?: string;
+    lastFrame?: string;
+    nativeVideo?: { frames?: number; fps?: number; seed?: number; steps?: number; audio?: string; negative_prompt?: string; preview?: TelaPreviewMode };
     /** 时长（秒）；由引擎按工作流的 durationTarget 换算注入。 */
     seconds?: string | number;
     size?: string;
@@ -93,12 +115,35 @@ export type EngineVideoRequest = {
 // 超时不取消任务（见 waitVideo），调大后给足出片时间。
 export const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 
+function consistentReceiptField(...values: unknown[]): string | undefined {
+    const present = values.filter(value => value != null);
+    return typeof present[0] === "string" && present.every(value => value === present[0]) ? present[0] : undefined;
+}
+
+function engineJobId(value: unknown): string | undefined {
+    const id = typeof value === "string" ? value.trim() : "";
+    return id && id !== "." && id !== ".." ? id : undefined;
+}
+
+export const TELA_OBSERVATION_ARCHIVED = "tela_observation_archived";
+
 export class EngineRequestError extends Error {
-    constructor(message: string, readonly status: number, readonly taskId?: string) {
+    constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId), readonly code?: string) {
         super(message);
         this.name = "EngineRequestError";
     }
 }
+
+const engineCancelMessages = {
+    awaiting_receipt: "网关已登记取消，等待原 Tela 回执",
+    awaiting_state: "正在核实原 Tela 任务状态",
+    sending: "网关正在取消原排队任务",
+    confirmed: "Tela 已确认取消原任务",
+    running_not_interruptible: "Tela 已开始运行，不支持中断；画布已停止，原任务仍在引擎执行",
+    already_terminal: "原任务已结束；结果仅保留在原任务历史",
+    unconfirmed: "远端取消未得到确认",
+    gateway_cancelled: "网关任务已取消，未提供上游停止回执",
+} as const;
 
 export class CanvasEngineClient {
     constructor(
@@ -112,9 +157,12 @@ export class CanvasEngineClient {
         const timer = setTimeout(() => controller.abort(), this.timeoutMs);
         timer.unref?.();
         try {
-            const response = await fetch(`${this.baseUrl}${path}`, {
+            // The API model channel can be configured with either the gateway root
+            // or its OpenAI /v1 prefix. Gateway-specific /api routes share that root.
+            const root = this.baseUrl.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+            const response = await fetch(`${root}${path}`, {
                 ...init,
-                signal: controller.signal,
+                signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
                 headers: {
                     ...(init.body ? { "content-type": "application/json" } : {}),
                     ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
@@ -124,25 +172,24 @@ export class CanvasEngineClient {
             const text = await response.text();
             if (!response.ok) {
                 let message = text || `HTTP ${response.status}`;
-                let taskId: string | undefined;
+                let taskId: string | undefined, workflowRevision: string | undefined, hasTaskRef = false;
+                let code: string | undefined;
                 try {
-                    const parsed = JSON.parse(text) as { error?: unknown; code?: string; message?: string };
-                    // 引擎 error 可能是对象 {code,message,...}；只取 .message 会在 message 本身是
-                    // 对象/「[object Object]」时丢掉真实原因。优先整体解析，字符串兜底再取 message。
-                    const parsedText = engineErrorText(parsed.error) || engineErrorText(parsed);
-                    if (parsedText && parsedText !== "[object Object]") message = parsedText;
-                    else if (parsed && typeof parsed === "object") {
-                        const p = parsed as { error?: { message?: unknown; task_id?: string }; message?: unknown; task_id?: string };
-                        const inner = p.error?.message ?? p.message;
-                        const innerText = engineErrorText(inner);
-                        if (innerText && innerText !== "[object Object]") message = innerText;
-                        taskId = p.error?.task_id ?? p.task_id;
-                    }
+                    const parsed = JSON.parse(text);
+                    message = engineErrorText(parsed?.error) || engineErrorText(parsed) || message;
+                    const rawCode = parsed?.error?.code ?? parsed?.code;
+                    if (typeof rawCode === "string") code = rawCode;
+                    // Some engines return an original job ID alongside an error message. A prose
+                    // diagnostic is not a receipt, and conflicting identities must never be guessed.
+                    hasTaskRef = parsed?.error?.task_id != null || parsed?.task_id != null;
+                    taskId = engineJobId(consistentReceiptField(parsed?.error?.task_id, parsed?.task_id));
+                    workflowRevision = consistentReceiptField(parsed?.error?.workflow_revision, parsed?.workflow_revision);
                 } catch { /* 非 JSON 错误体 */ }
-                throw new EngineRequestError(message, response.status, taskId);
+                throw new EngineRequestError(message, response.status, taskId, workflowRevision, hasTaskRef, code);
             }
             return (text ? JSON.parse(text) : {}) as T;
         } catch (error) {
+            init.signal?.throwIfAborted();
             if (error instanceof EngineRequestError) throw error;
             const reason = error instanceof Error ? error.message : String(error);
             throw new EngineRequestError(`执行引擎不可用：${reason}`, 0);
@@ -151,20 +198,32 @@ export class CanvasEngineClient {
         }
     }
 
-    async modelInfo(name: string): Promise<EngineModelInfo> {
+    async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
-            run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
+            id: string; title?: string; capability?: string; model_type?: string; driver?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            video_size?: unknown; run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
-        }>(`/v1/models/${encodeURIComponent(name)}`);
+        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
+        if (!body || typeof body.id !== "string" || !body.id.trim()
+            || (body.workflow_revision != null && !(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision)))) {
+            throw new EngineRequestError("执行引擎返回的模型或工作流版本标识无效", 502);
+        }
         return {
             id: body.id,
             title: body.title,
+            ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
+            ...(typeof body.driver === "string" ? { driver: body.driver } : {}),
+            ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
+            videoSize: body.video_size,
             outputNodes: body.output_nodes ?? [],
             runTarget: body.run_target ?? "local",
             imageInput: { counts: body.image_input?.counts ?? [], fieldIds: body.image_input?.field_ids ?? [] },
+            ...(videoPlan ? { reportedMediaSlots: {
+                images: body.media_inputs?.images != null || body.image_input?.field_ids != null,
+                videos: body.media_inputs?.videos != null, audios: body.media_inputs?.audios != null,
+            } } : {}),
             mediaInputs: {
                 images: body.media_inputs?.images ?? body.image_input?.field_ids ?? [],
                 videos: body.media_inputs?.videos ?? [],
@@ -203,22 +262,47 @@ export class CanvasEngineClient {
     }
 
     /** 异步视频：提交即返回任务 id，进度用 `waitVideo` 轮询。 */
-    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string }> {
-        const body = await this.request<{ id?: string }>("/v1/videos", {
-            method: "POST",
+    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string; workflowRevision?: string }> {
+        const expected = request.expectedWorkflowRevision;
+        if (expected !== undefined && !/^v1:[a-f0-9]{64}$/.test(expected)) throw new EngineRequestError("无效的工作流版本", 400);
+        // A separate path fails closed on old engines. Never retry a rejected pin as an ordinary POST.
+        const body = await this.request<{ id?: string; workflow_revision?: string }>(expected ? "/v1/videos/pinned" : "/v1/videos", {
+            method: "POST", redirect: "error",
+            ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId } } : {}),
             body: JSON.stringify({
                 model: request.model,
+                ...(expected ? { expected_workflow_revision: expected } : {}),
                 prompt: request.prompt,
                 fields: request.fields,
                 ...(request.images?.length ? { images: request.images } : {}),
                 ...(request.videos?.length ? { videos: request.videos } : {}),
                 ...(request.audios?.length ? { audios: request.audios } : {}),
+                ...(request.firstFrame ? { first_frame: request.firstFrame } : {}),
+                ...(request.lastFrame ? { last_frame: request.lastFrame } : {}),
+                ...request.nativeVideo,
                 ...(request.seconds ? { seconds: request.seconds } : {}),
                 ...(request.size ? { size: request.size } : {}),
             }),
         });
-        if (!body.id) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
-        return { taskId: body.id };
+        const taskId = engineJobId(body?.id);
+        if (!taskId) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
+        // Keep the real task ID even for an incomplete receipt. A missing or mismatched
+        // revision is unknown, never evidence that the workflow matched or should be rerun.
+        return { taskId, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
+    }
+
+    /** Only the exact, versioned engine receipt is evidence. A missing row/HTTP 404 is not rejection. */
+    async lookupVideoSubmission(requestId: string, model: string, expected?: string): Promise<
+        { outcome: "accepted"; taskId: string; workflowRevision?: string } | { outcome: "not_submitted" } | null> {
+        const body = await this.request<{
+            object?: string; request_id?: string; model?: string; workflow_revision?: string;
+            outcome?: string; task_id?: string;
+        }>(`/v1/video-submissions/${encodeURIComponent(requestId)}`, { cache: "no-store", redirect: "error" });
+        if (body?.object !== "canvas.video_submission.v1" || body.request_id !== requestId || body.model !== model
+            || (body.workflow_revision ?? undefined) !== expected) return null;
+        if (body.outcome === "not_submitted" && body.task_id == null) return { outcome: "not_submitted" };
+        const taskId = engineJobId(body.task_id);
+        return body.outcome === "accepted" && taskId ? { outcome: "accepted", taskId, ...(expected ? { workflowRevision: expected } : {}) } : null;
     }
 
     /** 轮询中可重试的瞬时错误：网络断线(status=0)、请求超时/冲突/过早/限流、5xx、任务暂不可见(404)。 */
@@ -232,16 +316,19 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE | typeof TELA_OBSERVATION_ARCHIVED }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
         const deadline = Date.now() + timeoutMs;
+        const { signal } = options;
         let transientFailures = 0;
         while (Date.now() < deadline) {
-            let body: { status?: string; media?: EngineMedia[]; error?: string | null };
+            let body: { id?: string; status?: string; media?: EngineMedia[]; error?: unknown };
             try {
-                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`);
+                body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`, {
+                    signal, ...(options.requireTaskId ? { cache: "no-store", redirect: "error" } : {}),
+                });
             } catch (error) {
                 // 断线/限流等瞬时错误：重试查询原任务，绝不抛出让上层重新提交（否则同一段重复出片）。
                 if (!CanvasEngineClient.isTransientPollError(error)) throw error;
@@ -249,18 +336,27 @@ export class CanvasEngineClient {
                 if (transientFailures > maxTransient) throw error;
                 // 退避：pollMs → 最多 8×pollMs，和影策指数退避同思路。
                 const backoff = Math.min(pollMs * Math.pow(2, transientFailures - 1), 8 * pollMs);
-                await new Promise((resolve) => setTimeout(resolve, backoff));
+                await delay(backoff, undefined, { signal });
                 continue;
             }
             transientFailures = 0;   // 查询成功即清零，允许后续再次断线重连
+            if (!body || typeof body !== "object" || Array.isArray(body)) throw new EngineRequestError("无效的引擎视频状态回执", 502, taskId);
+            if ((options.requireTaskId || body.id !== undefined) && body.id !== taskId) throw new EngineRequestError("引擎状态回执与所查询的视频任务不符", 502, taskId);
             const status = String(body.status ?? "");
+            if (options.requireTaskId && !["queued", "pending", "running", "in_progress", "succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
+                throw new EngineRequestError("引擎未确认原视频任务的状态", 502, taskId);
+            }
             // 引擎按 OpenAI 词表返回 queued/in_progress/completed/failed；
             // 老代码只认内部词 succeeded，会一直等到超时（节点永远停在 loading）。
             if (["succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
                 const normalized = status === "completed" ? "succeeded" : status === "canceled" ? "cancelled" : status;
-                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error) };
+                const code = status === "failed" && body.error && typeof body.error === "object" && "code" in body.error ? body.error.code : undefined;
+                const errorCode = code === MISSING_RUNNER_NODE || code === TELA_OBSERVATION_ARCHIVED ? code : undefined;
+                if (errorCode && body.id !== taskId) throw new EngineRequestError("引擎错误回执未标明原视频任务", 502, taskId);
+                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error), ...(errorCode ? { errorCode } : {}) };
             }
-            await new Promise((resolve) => setTimeout(resolve, pollMs));
+            if (options.singleObservation) return { status, media: [] };
+            await delay(pollMs, undefined, { signal });
         }
         throw new EngineRequestError("等待视频任务超时；任务仍在运行，可用 task_id 轮询", 504, taskId);
     }
@@ -285,8 +381,39 @@ export class CanvasEngineClient {
         };
     }
 
+    async exactTaskStatus(taskId: string, signal?: AbortSignal): Promise<string> {
+        const body = await this.request<{ id?: string; status?: string }>(`/v1/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error", signal });
+        if (body?.id !== taskId || typeof body.status !== "string") {
+            throw new EngineRequestError("引擎状态回执与原任务不符", 502, taskId);
+        }
+        return body.status;
+    }
+
+    /** Read or send cancellation for exactly one gateway job. A gateway status alone
+     * cannot establish that Tela deleted its upstream job. Never follow redirects. */
+    async cancellationReceipt(taskId: string, send = false) {
+        const body = await this.request<{ id?: string; status?: string; remoteCancellation?: Record<string,unknown> }>(
+            `/v1/tasks/${encodeURIComponent(taskId)}${send ? "/cancel" : ""}`,
+            { method: send ? "POST" : "GET", redirect: "error", cache: "no-store", ...(send ? {headers:{"x-canvas-cancel-once":"1"}} : {}) });
+        if (body?.id !== taskId || !["queued","pending","running","in_progress","succeeded","completed","failed","cancelled","canceled"].includes(body.status ?? "")) {
+            throw new EngineRequestError("取消回执与原引擎任务不符", 502, taskId);
+        }
+        const remote = body.remoteCancellation;
+        const known = remote?.provider === "tela" && typeof remote.state === "string" && remote.state !== "gateway_cancelled"
+            && Object.hasOwn(engineCancelMessages, remote.state);
+        const state = known ? remote!.state as keyof typeof engineCancelMessages
+            : ["cancelled","canceled"].includes(body.status!) ? "gateway_cancelled"
+            : ["succeeded","completed","failed"].includes(body.status!) ? "already_terminal" : "unconfirmed";
+        const mechanism = known && state === "confirmed" && (remote?.mechanism === "native_delete" || remote?.mechanism === "managed_process_exit") ? remote.mechanism : undefined;
+        const message = mechanism === "managed_process_exit" ? "原任务的受管 Tela 进程已退出，端口已释放"
+            : known && typeof remote?.message === "string" && remote.message.length > 0 && remote.message.length <= 240 ? remote.message : engineCancelMessages[state];
+        return { state, message, ...(mechanism ? {mechanism} : {}), gatewayStatus:body.status!, gatewayRecorded:known,
+            ...(known && typeof remote!.taskId === "string" ? {providerTaskId:remote!.taskId} : {}) };
+    }
+
     async cancel(taskId: string): Promise<void> {
-        await this.request(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }).catch(() => undefined);
+        // Legacy best-effort image callers have no durable cancellation outbox.
+        await this.request(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST", redirect: "error" }).catch(() => undefined);
     }
 
     /** 失败/取消后按 clientId 接回引擎里仍在执行的同一次 prompt（不重新提交）。 */
@@ -299,7 +426,53 @@ export class CanvasEngineClient {
      * 仅供画布节点生成态显示，绝不参与产物回写或归档。
      */
     async taskDetail(taskId: string): Promise<{ status?: string; preview?: EngineTaskLivePreview | null }> {
-        return await this.request<{ status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`);
+        return await this.request<{ status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
+    }
+
+    /** Tela has a separate binary preview endpoint. The advertised URL is only
+     * an availability signal; never fetch it (or forward credentials to it). */
+    async telaLivePreview(taskId: string): Promise<EngineTaskLivePreview | null> {
+        if (!engineJobId(taskId)) return null;
+        const path = `/v1/videos/${encodeURIComponent(taskId)}`;
+        const status = await this.request<{ id?: string; status?: string; preview?: { source?: string; mime?: string; url?: string }; preview_url?: string }>(path, { cache: "no-store", redirect: "error" });
+        if (status?.id !== taskId || !["queued", "running", "in_progress"].includes(String(status.status))
+            || status.preview?.source !== "tela" || status.preview?.mime !== "image/png") return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        timer.unref?.();
+        try {
+            const response = await fetch(new URL(`${this.baseUrl}${path}/preview`), {
+                cache: "no-store", redirect: "error", signal: controller.signal,
+                headers: { accept: "image/png", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) },
+            });
+            const limit = 8 * 1024 * 1024;
+            const length = Number(response.headers.get("content-length") || 0);
+            if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim() !== "image/png" || length > limit || !response.body) {
+                await response.body?.cancel();
+                return null;
+            }
+            const reader = response.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let bytes = 0;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                bytes += value.byteLength;
+                if (bytes > limit) { await reader.cancel(); return null; }
+                chunks.push(value);
+            }
+            const png = Buffer.concat(chunks, bytes);
+            if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return null;
+            const readInteger = (name: string) => {
+                const text = response.headers.get(name);
+                return text && /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : undefined;
+            };
+            // Same normalized shape as Comfy/KJ. Preview is transient, not media.
+            return { dataUrl: `data:image/png;base64,${png.toString("base64")}`, mime: "image/png", source: "step",
+                step: readInteger("x-tela-preview-step"), total: readInteger("x-tela-preview-steps"), updatedAt: Date.now() };
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** 服务端到服务端转发（画布 `/api/engine/*` 代理用），令牌只在这条链路里出现。 */

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boundaryCounts, clipBoundaryAutoScrollDelta, clipBoundaryPositions, clipDurationSeconds, clipPartitionProfileMix, createClipBoundaryPointerHandlers, materializeClipPartition, nearestBoundaryCount, outsideClipWindow, partitionAt } from "./clip-boundary";
+import { boundaryCounts, clipBoundaryAutoScrollDelta, clipBoundaryPositions, clipDurationSeconds, clipPartitionProfileMix, createClipBoundaryPointerHandlers, materializeClipPartition, nearestBoundaryCount, outsideClipWindow, partitionAt, studioClipPartitions, studioClipSeconds } from "./clip-boundary";
 
 const clips = [
     { id: "A", shot_ids: ["S1", "S2"], mode: "H3", mode_lock: true, mode_selection_reason: "locked", styleTemplateId: "style-1" },
@@ -174,4 +174,17 @@ test("boundary pointer events capture one primary pointer, prevent selection, an
  assert.equal(cancellations, 1);
  assert.equal(pointer.current, null);
  assert.deepEqual(committed, [3], "cancelling a drag does not save a partial boundary");
+});
+
+test("Studio adds only interior dividers and keeps ordered shots when merging", () => {
+    const clip = { id: "A", shot_ids: ["S1", "S2", "S3"] };
+    assert.equal(studioClipPartitions.split(clip, 0), undefined);
+    assert.equal(studioClipPartitions.split(clip, 3), undefined);
+    assert.deepEqual(studioClipPartitions.split(clip, 1), [{ shot_ids: ["S1"] }, { shot_ids: ["S2", "S3"] }]);
+    assert.deepEqual(studioClipPartitions.split(clip, 2), [{ shot_ids: ["S1", "S2"] }, { shot_ids: ["S3"] }]);
+    assert.deepEqual(studioClipPartitions.merge(clip, { id: "B", shot_ids: ["S4"] }, "B"),
+        [{ shot_ids: ["S1", "S2", "S3", "S4"], executionProfileSourceId: "B" }]);
+    const gapped = new Map([["S1", { ...shots[0] }], ["S2", { ...shots[1], start_frame: 240, end_frame: 336 }]]);
+    assert.equal(studioClipSeconds(["S1", "S2"], gapped, 24), 8);
+    assert.equal(outsideClipWindow(studioClipSeconds(["S1", "missing"], gapped, 24)), true);
 });

@@ -1,0 +1,11 @@
+﻿
+
+ProcessId       : 5740
+ParentProcessId : 30960
+Name            : python.exe
+CommandLine     : "C:\Users\wxy\AppData\Roaming\uv\python\cpython-3.13-windows-
+                  x86_64-none\python.exe"   -m uvicorn main:app --host 127.0.0.
+                  1 --port 8000 
+
+
+

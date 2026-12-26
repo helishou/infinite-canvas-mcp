@@ -186,3 +186,16 @@ test("BackendClient parses replayed Backend SSE events and ignores heartbeats", 
     },
   );
 });
+
+test("episode search uses the shared paginated URL with a literal Chinese keyword", async () => {
+  await withFetch(async input => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/drama/projects/search");
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      keyword: "极乐圣地·四手局 & 别名", page: "2", pageSize: "4", dramaId: "drama",
+    });
+    return Response.json({ ok: true, page: 2, pageSize: 4, hasMore: false, matches: [] });
+  }, async () => {
+    assert.deepEqual((await client.searchDramaEpisodes("极乐圣地·四手局 & 别名", 2, 4, "drama")).matches, []);
+  });
+});

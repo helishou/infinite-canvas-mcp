@@ -1,10 +1,11 @@
 import { z } from "zod";
+import { readEpisodeStoryBeats } from "./episode-story-beats.js";
 import { productionNumbering } from "./production-numbering.js";
 import { productionSourceFieldsSchema, projectProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
 // v2 源稿的 Shot/Segment 只存在于 source.shots / source.segments（见下方运行时守卫），
 // 因此不再把 production_shots / clip_groups 暴露成可读段：声明可选的段必须在 v2 上真能读到。
-export const productionSourceSectionSchema = z.enum(["context", "script", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
+export const productionSourceSectionSchema = z.enum(["context", "script", "story_beats", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
 export const productionReadSchema = z.object({
     view: z.enum(["summary", "numbering", "source", "artifacts", "artifact_index", "full", "subject_workbench", "shot_workbench", "clip_workbench"]).default("summary"),
     snapshot: z.enum(["draft", "published"]).default("draft"),
@@ -61,7 +62,9 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
     if (input.cursor) {
         let cursor: any;
         try { cursor = JSON.parse(decodeURIComponent(input.cursor)); } catch { throw new Error("INVALID_CURSOR"); }
-        if (cursor.selection !== selection) throw new Error("READ_CURSOR_EXPIRED: 读取对象或版本已变化，请从当前版本重新读取");
+        if (cursor.selection !== selection) throw Object.assign(new Error("READ_CURSOR_EXPIRED: 读取范围或版本已变化；丢弃此前该范围的页或分块，从第一页重新读取。"), {
+            code: "READ_CURSOR_EXPIRED", details: { currentRevision: production.revision },
+        });
         offset = z.number().int().nonnegative().parse(cursor.offset);
     }
     // 续页仍须返回未读部分；不能让条件读取把同版本的下一页吞掉。
@@ -116,10 +119,17 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
         if (sections && input.cursor) throw new Error("SOURCE_SECTIONS_CURSOR: 多段读取不支持续页；需要分页请退回单段 sourceSection + pageSize");
         if (input.targetIds && !input.sourceSection && !sections) throw new Error("定向源稿读取必须指定 sourceSection 或 sourceSections");
         const source = d?.source || null;
+        const sourceContext = () => {
+            const context = Object.fromEntries(Object.entries(source || {}).filter(([key]) =>
+                !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key)));
+            if (!selected?.storyBeats) return context;
+            for (const key of ["opening_hook", "lead_hook", "ending_hook", "suspense"]) delete context[key];
+            return { ...context, ...readEpisodeStoryBeats(selected) };
+        };
         // 枚举已不再暴露 production_shots / clip_groups；这里保留对旧调用方（绕过 zod 直传字符串）的守卫。
         const legacyShotSection = String(input.sourceSection ?? "");
         if (subjectPromptV2(source) && (legacyShotSection === "production_shots" || legacyShotSection === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
-        const rootSections: Record<string, unknown> = { script: subjectPromptV2(source) ? source.script_scenes : selected?.scenes,
+        const rootSections: Record<string, unknown> = { story_beats: readEpisodeStoryBeats(selected), script: subjectPromptV2(source) ? source.script_scenes : selected?.scenes,
             production_shots: selected?.shots, clip_groups: selected?.clipGroups, keyframes: selected?.keyframes, keyframe_reviews: selected?.keyframeReviews, settings: selected?.settings };
         // 多段合并读取：同一秒内 15–20 个并发读往往只是同一份源稿的不同 section，
         // 一次返回多段可把 4 次往返压成 1 次。单段路径保持完全兼容。
@@ -127,7 +137,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
             const pick = (name: string) => {
                 if (subjectPromptV2(source) && (name === "production_shots" || name === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
                 return name === "context"
-                    ? Object.fromEntries(Object.entries(source || {}).filter(([key]) => !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key)))
+                    ? sourceContext()
                     : Object.hasOwn(rootSections, name) ? rootSections[name] : name.startsWith("ledger.") ? source?.ledger?.[name.split(".")[1]] : source?.[name];
             };
             const filteredFor = (value: unknown) => Array.isArray(value) && input.targetIds
@@ -145,13 +155,13 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
                     if (projected.missingFields.length) missingFields.push({ section: name, fields: [...new Set(projected.missingFields.flatMap(item => item.fields))] });
                 } else sources[name] = value;
             }
-            return { ...header, ...fieldsReceipt, snapshot: input.snapshot, engine: d?.engine, sourceHash: d?.sourceHash,
+            return { ...header, ...fieldsReceipt, snapshot: input.snapshot, engine: d?.engine, sourceValidator: d?.sourceValidator, sourceHash: d?.sourceHash,
                 sourceSections: sections, sources, counts,
                 ...(missingFields.length ? { missingFields } : {}),
                 bytes: new TextEncoder().encode(JSON.stringify(sources)).length,
                 ...(input.targetIds ? { targetIds: input.targetIds } : {}) };
         }
-        const section = input.sourceSection === "context" ? Object.fromEntries(Object.entries(source || {}).filter(([key]) => !["asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"].includes(key))) : input.sourceSection && Object.hasOwn(rootSections, input.sourceSection) ? rootSections[input.sourceSection] : input.sourceSection?.startsWith("ledger.") ? source?.ledger?.[input.sourceSection.split(".")[1]] : input.sourceSection ? source?.[input.sourceSection] : source;
+        const section = input.sourceSection === "context" ? sourceContext() : input.sourceSection && Object.hasOwn(rootSections, input.sourceSection) ? rootSections[input.sourceSection] : input.sourceSection?.startsWith("ledger.") ? source?.ledger?.[input.sourceSection.split(".")[1]] : input.sourceSection ? source?.[input.sourceSection] : source;
         const filtered = Array.isArray(section) && input.targetIds ? section.filter((item: any) => input.targetIds!.includes(String(item.id || item.asset_id || item.shot_id || item.segment_id || item.fact_id))) : section;
         const page = Array.isArray(filtered) && input.pageSize ? paginate(filtered) : undefined;
         const visibleShots = input.sourceSection === "shots" && subjectPromptV2(source)
@@ -172,7 +182,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
             return { ...header, ...fieldsReceipt, snapshot: input.snapshot, sourceHash: d?.sourceHash, ...mappingReceipt,
                 missingFields: projected.missingFields, source: page ? { ...page, items: projected.value } : projected.value };
         }
-        return { ...header, snapshot: input.snapshot, engine: d?.engine, sourceHash: d?.sourceHash,
+        return { ...header, snapshot: input.snapshot, engine: d?.engine, sourceValidator: d?.sourceValidator, sourceHash: d?.sourceHash,
             ...(input.sourceSection === "context" ? { omittedSourceSections: ["script", "production_shots", "clip_groups", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger"], ledgerSummary: source?.ledger ? { contractVersion: source.ledger.contract_version, counts: Object.fromEntries(["facts", "timelines", "initial", "events", "requirements", "coverage"].map(key => [key, Array.isArray(source.ledger[key]) ? source.ledger[key].length : 0])) } : null } : {}),
             ...mappingReceipt, source: page || filtered };
     }
@@ -194,7 +204,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
         return { ...header, snapshot: input.snapshot, sourceHash: d?.sourceHash, ...(input.pageSize ? { artifacts: paginate(artifacts) } : { artifacts }) };
     }
     const summarize = (data: any) => data ? {
-        director: data.director ? { engine: data.director.engine, sourceHash: data.director.sourceHash,
+        director: data.director ? { engine: data.director.engine, sourceValidator: data.director.sourceValidator, sourceHash: data.director.sourceHash,
             executionAuthorized: data.director.executionAuthorized,
             modules: Object.fromEntries(Object.entries(data.director.modules || {}).map(([key, value]) => [key, pick(value, ["status"])])),
             workflow: { ...pick(data.director.workflow, ["contentDeliveryMode", "mediaProductionMode", "agentThreadId"]), currentWork: pick(data.director.workflow?.currentWork, ["workId", "module", "action", "inputRevision", "runId", "taskId", "status", "targetId", "targetKind"]) },
@@ -306,18 +316,26 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
     const kind = input.kind || (input.sceneId && !input.episodeId && !input.projectId ? "scene" : input.projectId || context.tool?.startsWith("canvas_") ? "canvas" : "episode");
     const tool = kind === "scene" ? "production_get_scene_production" : "production_get";
     const readInput = kind === "scene" ? { sceneId: ownerId, view: "summary" } : { kind, id: ownerId };
+    const identityTargets = input.ops?.length === 1 && input.ops[0]?.type === "apply_director_identity_picture_suggestions"
+        && Array.isArray(input.ops[0].suggestions)
+        ? [...new Set(input.ops[0].suggestions.flatMap((suggestion: { segmentId?: string }) =>
+            typeof suggestion.segmentId === "string" ? [`segment:${suggestion.segmentId}`] : []))] : [];
+
     return { ...pick(result, ["ok", "replayed", "mediaSubmitted", "mediaAuthorized", "operationId", "workId", "runId", "status", "updated", "created", "reused", "skipped"]),
+        // 目标集身份回显：写回执必须能当场看出改的是哪部剧的第几集，避免错集编辑被当成正确目标继续处理。
+        ...(result.targetIdentity ? { targetIdentity: result.targetIdentity } : {}),
         // 写入自带的非阻塞诊断（编号、绑定、时长、对白容量）：改完即可判断是否还需单独检查。
         ...(Array.isArray(result.writeDiagnostics) && result.writeDiagnostics.length ? { writeDiagnostics: result.writeDiagnostics, writeDiagnosticCount: Number(result.writeDiagnosticCount || result.writeDiagnostics.length) } : {}),
         ...(clipRefreshes.length ? { sourceSaved: true, clipRefreshes, ...(clipRefreshes.length === 1 ? { clipRefresh: clipRefreshes[0] } : {}), mediaSubmitted: false } : {}),
-        ...(clipRefreshSummary ? { clipRefreshSummary, ...(input.operationId ? { nextAction: { tool: "production_get_compilation", input: { kind, id: ownerId, operationId: input.operationId } } } : {}) } : {}),
+        ...(clipRefreshSummary ? { clipRefreshSummary } : {}),
         ...pick(input, ["operationId", "sceneId", "projectId", "episodeId"]),
-        production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine },
+        ...(p.targetIdentity ? { targetIdentity: pick(p.targetIdentity, ["kind", "id", "episodeId", "dramaId", "dramaName", "episodeNumber", "episodeTitle", "revision"]) } : {}),
+        production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine, sourceValidator: p.draft?.director?.sourceValidator },
         ...(utteranceWriteChecks.length ? { writeVerification: { status: utteranceWriteChecks.every((item: any) => item.status === "verified") ? "verified" : "mismatch", fields: utteranceWriteChecks } } : {}),
         ...(result.canvas ? { canvas: { ...pick(result.canvas, ["id", "projectId", "revision"]), nodeCount: count(result.canvas.nodes), connectionCount: count(result.canvas.connections) } } : {}),
         ...(result.project ? { project: { ...pick(result.project, ["id", "revision", "title"]), nodeCount: count(result.project.nodes), connectionCount: count(result.project.connections) }, context: pick(result.context, ["role", "canvasId", "episodeId", "dramaId", "sceneId", "sharedAssetCanvasId"]) } : {}),
         ...(result.sharedReview ? { sharedReview: { ...pick(result.sharedReview, ["inputHash"]), mediaCount: count(result.sharedReview.media) } } : {}),
-        ...(result.layoutReceipt || p.layoutReceipt ? { layoutReceipt: { ...pick(layout, ["planHash", "algorithmVersion", "canvasRevision"]), created: count(layout.created), reused: count(layout.reused), diagnostics: count(layout.diagnostics) } } : {}),
+        ...(result.layoutReceipt || p.layoutReceipt ? { layoutReceipt: { ...pick(layout, ["planHash", "algorithmVersion", "canvasRevision"]), created: count(layout.created), reused: count(layout.reused), diagnostics: count(layout.diagnostics), ...(Array.isArray(layout.clips) ? { clipCount: layout.clips.length, clips: layout.clips.slice(0, 20) } : {}) } } : {}),
         counts: { created: count(layout.created), reused: count(layout.reused), ready: sync.filter((item: any) => item.status === "ready").length,
             updated: syncReceipt?.updated ?? (typeof result.updated === "number" ? result.updated : sync.filter((item: any) => item.status === "updated").length),
             skipped: syncReceipt?.skipped ?? (typeof result.skipped === "number" ? result.skipped : sync.filter((item: any) => item.status === "unchanged" || item.status === "skipped").length),
@@ -327,6 +345,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         ...(syncIssues.length ? { syncIssues } : {}),
         warnings: { count: sync.reduce((n: number, item: any) => n + count(item.diagnostics), 0) + count(layout.diagnostics), codes: diagnosticCodes },
         ...(["production_edit", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard"].includes(context.tool || "") ? { readPolicy: { nextReadRequired: false, guidance: "成功回执已给出 revision/sourceHash；复用已知输入。仅缺少任务所需字段或遇到冲突时定向读取，不整稿回读或对已保存源稿重复计算哈希。" } } : {}),
-        ...(result.project ? { nextRead: { tool: "production_get_canvas_context", input: { projectId: result.project.id } } } : ownerId ? { nextRead: { tool: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? "production_get_scene_work" : tool,
+        ...(ownerId && identityTargets.length ? { nextRead: { tool: "production_get_readiness", input: { kind, id: ownerId, view: "targets", targetIds: identityTargets } } }
+            : result.project ? { nextRead: { tool: "production_get_canvas_context", input: { projectId: result.project.id } } } : ownerId ? { nextRead: { tool: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? "production_get_scene_work" : tool,
             input: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? { kind, id: ownerId } : readInput } } : {}) };
 }

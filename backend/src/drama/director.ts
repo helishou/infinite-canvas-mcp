@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import fs from "node:fs";
-import { canonicalProduction, productionSceneEntries, type DirectorProduction, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, productionSceneEntries, type DirectorProduction, type DirectorEngine, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
 import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
@@ -10,9 +10,9 @@ import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-a
 import { ref2vaPromptDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { assertImageReferenceCoverage } from "./image-inputs.js";
 import { productionCanvasContext } from "./production-canvas.js";
-import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
+import { isArchivedStoryboardKeyframeBinding, storyboardImageEnabled } from "./storyboard-media.js";
 
-export function assertDirectorEngine(_engine: DirectorProduction["engine"]) {
+export function assertDirectorEngine(_engine: DirectorEngine) {
     return resolveAchengEngine();
 }
 
@@ -63,7 +63,9 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         const assetIds = subjectAssembly ? usages.flatMap(usage => resolveSubjectPictureBindingIds(subjectsById.get(String(usage.subjectId)), usage).bindingIds.map(bindingId => String(subjectBindings.get(bindingId)?.assetId || "")))
             : [...(input?.assetIds || [])];
         const keyframeAssetIds = subjectAssembly ? list(s.keyframes).filter(frame => frame.anchor !== "composition").map(frame => String(frame.assetId || frame.id)) : input?.keyframeAssetId ? [input.keyframeAssetId] : [];
-        const assetNodeIds = [...new Set([...assetIds, ...keyframeAssetIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
+        const selectedKeyframeIds = keyframeAssetIds.filter(id => storyboardImageEnabled(data.settings, d.assets[id],
+            list(s.keyframes).find(frame => String(frame.assetId || frame.id) === id)));
+        const assetNodeIds = [...new Set([...assetIds, ...selectedKeyframeIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
         const durationFrames = subjectAssembly ? Number(s.duration_frames) : Number(s.end_frame) - Number(s.start_frame);
         const duration = durationFrames / fps;
         const projectedState = stateProjection[String(s.id)];
@@ -81,7 +83,7 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
             sound: prose(subjectAssembly ? { utterance_refs: s.utterance_refs, audio: s.audio } : { dialogues: s.dialogues, audio: s.audio }), assetNodeIds,
             ...(characters ? { characters } : {}),
             ...(subjectAssembly && window ? { startFrame: window.startFrame, endFrame: window.endFrame, stateUnresolved: projectedState?.unresolved || [] } : {}),
-            keyframePolicy: data.settings.storyboardImageMode === "skip" || subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
+            keyframePolicy: data.settings.storyboardImageMode === "skip" ? (selectedKeyframeIds.length ? "reuse" : "none") : subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
     });
     // Stored Subject Prompt v2 drafts keep only the authored source: the legacy
     // `clipGroups`/`shots`/`scenes` projection is derived and never persisted, so a
@@ -130,8 +132,10 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         if (artifact.status === "ready" && (!compilationArtifactFreshness(d, artifact).current || artifact.receipt.promptHash !== artifact.sha256)) throw new Error(`产物 ${artifact.id} 回执版本不一致`);
 
     }
-    const sourceContract = /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
-    const promptIssues = ref2vaPromptDiagnostics(d, sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
+    // V2 geometry/receipt projection must not depend on which external compiler is currently installed.
+    // Its bundled source contract has no maximum; each archived receipt still retains its actual compiler minimum.
+    const sourceContract = !subjectAssembly && d.engine && /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
+    const promptIssues = ref2vaPromptDiagnostics(d, subjectAssembly || !d.engine ? null : sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
     if (promptIssues.length) throw new ProductionValidationError(promptIssues);
 }
 

@@ -7,22 +7,33 @@ export async function checkStudioCovers(page, origin, theme) {
         "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=2",
         "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
     ]);
+    const replacementMedia = execFileSync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=240x320:r=8:d=2",
+        "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
+    ]);
     const image = execFileSync("ffmpeg", [
         "-v", "error", "-f", "lavfi", "-i", "color=c=darkcyan:s=320x180",
         "-threads", "1", "-frames:v", "1", "-c:v", "libwebp", "-f", "image2pipe", "pipe:1",
     ]);
-    const ids = Array.from({ length: 14 }, (_, n) => n + 1);
+    const ids = Array.from({ length: 30 }, (_, n) => n + 1);
+    // A failed new attempt must not hide the previously selected, playable take.
+    const olderTakeKey = "video:clip5";
+    const missingTakeKey = "video:clip6";
     const source = {
         shots: ids.map(n => ({ id: "S" + n, duration_frames: 48, visual: "镜头 " + n })),
         segments: ids.map(n => ({ id: "A" + n, shot_ids: ["S" + n], title: "视频段 " + n })),
     };
     const clips = ids.map(n => ({
         id: "clip" + n, productionClipProjection: { targetId: "A" + n }, duration: 2,
-        resultStorageKey: "video:clip" + n, status: "success", prompt: "已准备好",
+        resultStorageKey: "video:clip" + n, status: n === 5 || n === 6 ? "error" : "success", prompt: "已准备好",
     }));
     const requests = [];
     let modelResponse = "complete", revision = 1, tailEnabled = false;
     const tailWrites = [];
+    let replacementKey = "";
+    const firstPoster = Promise.withResolvers();
+    const firstMetadata = Promise.withResolvers();
+    const replacementMetadata = Promise.withResolvers();
     await page.route("**/*", async route => {
         const url = new URL(route.request().url());
         if (url.pathname === "/drama/episodes/ep0/production/segment-video-models") {
@@ -40,18 +51,26 @@ export async function checkStudioCovers(page, origin, theme) {
         }
         if (url.pathname === "/drama/episodes/ep0") return route.fulfill({ json: {
             ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep0",
-                segments: clips.map((clip, i) => ({ ...clip, tailFrameContinuation: i === 0 && tailEnabled })) } }] },
+                segments: clips.map((clip, i) => ({ ...clip, ...(i === 0 && replacementKey ? { resultStorageKey: replacementKey } : {}), tailFrameContinuation: i === 0 && tailEnabled })) } }] },
         } });
         if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision, draft: { director: { source } },
+            episodeId: "ep0", revision, draft: { director: { source: { ...source, segments: source.segments.map(segment =>
+                ["A4", "A6"].includes(segment.id) ? { ...segment, state: { selectedVideo: { canvasRevision: 0, nodeId: "h3", segmentId: "clip" + segment.id.slice(1),
+                    storageKey: "video:clip" + segment.id.slice(1), state: segment.id === "A4" ? "current" : "archive_missing", dimensions: { width: 1600, height: 896 } } } } : segment) }, boundaries: tailWrites.at(-1)?.map(op => op.boundary) ?? [] } },
         } } });
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.slice(7));
             const poster = url.searchParams.get("poster") === "1";
             requests.push({ key, poster });
-            if (poster) return key === "video:clip2" ? route.fulfill({ status: 404 })
-                : route.fulfill({ contentType: "image/webp", body: image });
-            return route.fulfill({ contentType: "video/webm", body: media });
+            if (poster) {
+                if (key === "video:clip1") await firstPoster.promise;
+                return ["video:clip2", "video:clip3"].includes(key) ? route.fulfill({ status: 404 })
+                    : route.fulfill({ contentType: "image/webp", body: image });
+            }
+            if (key === "video:clip3") return route.fulfill({ status: 404 });
+            if (key === "video:clip1") await firstMetadata.promise;
+            if (key === "video:clip1-new") await replacementMetadata.promise;
+            return route.fulfill({ contentType: "video/webm", body: key === "video:clip1-new" ? replacementMedia : media });
         }
         return route.fallback();
     });
@@ -62,12 +81,60 @@ export async function checkStudioCovers(page, origin, theme) {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const card = n => page.getByRole("button", { name: "打开第 " + n + " 段" });
     await card(1).waitFor();
-    await page.waitForFunction(() => document.querySelector("[data-studio-segment-poster]")?.naturalWidth > 0);
-    await card(2).getByText("暂无封面").waitFor();
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 4 段"] img')?.naturalWidth > 0);
+    assert.equal(await card(4).locator("[data-studio-segment-resolution]").textContent(), "1600 × 896");
+    assert.equal(await card(4).locator("video").count(), 0);
+    assert.ok(!requests.some(x => !x.poster && x.key === "video:clip4"), "known dimensions do not request the video");
+    assert.ok(!requests.some(x => !x.poster && x.key === "video:clip1"), "slow poster gets the connection before the legacy probe");
+    await card(5).scrollIntoViewIfNeeded();
+    assert.equal(await card(5).getAttribute("data-studio-video"), "1", "a failed new generation keeps the currently selected take's cover");
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 5 段"] img')?.naturalWidth > 0);
+    assert.ok(requests.some(x => x.poster && x.key === olderTakeKey));
+    assert.equal(await card(5).locator('xpath=ancestor::*[@data-segment]').locator('[data-studio-segment-state]').getAttribute("data-studio-segment-state"), "failed");
+    assert.equal(await card(6).getAttribute("data-studio-video"), "0", "known missing archives do not get a play cover");
+    assert.ok(!requests.some(x => x.key === missingTakeKey));
+
+    firstPoster.resolve();
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 1 段"] img')?.naturalWidth > 0);
+    const fallback = card(2).locator("video[data-studio-cover-fallback]");
+    await fallback.waitFor({ state: "visible" });
+    assert.equal(await fallback.evaluate(el => el.paused && el.readyState >= 2), true);
+    assert.equal(await card(2).locator("video").count(), 1, "share one video for dimensions and fallback");
+    assert.equal(await card(2).getByText("暂无封面").count(), 0);
+    await card(3).getByText("暂无封面").waitFor();
     assert.equal(await card(1).locator("img").getAttribute("loading"), "eager");
     assert.equal(await card(4).locator("img").getAttribute("loading"), "lazy");
-    assert.equal(await page.locator("[data-studio-segment-cover] video").count(), 0);
-    assert.ok(requests.every(x => x.poster));
+    const badge = card(1).locator("[data-studio-segment-resolution]");
+    const expectTransparent = async () => {
+        assert.equal(await badge.textContent(), "");
+        assert.equal(await badge.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
+    };
+    const waitForSize = size => page.waitForFunction(
+        text => document.querySelector('[aria-label="打开第 1 段"] [data-studio-segment-resolution]')?.textContent === text, size,
+    );
+    assert.equal(await badge.count(), 1);
+    const probe = card(1).locator("[data-studio-segment-resolution-probe]");
+    await probe.waitFor({ state: "attached" });
+    assert.equal(await probe.getAttribute("preload"), "metadata");
+    assert.equal(await card(30).locator("[data-studio-segment-resolution-probe]").count(), 0, "off-screen cards do not probe");
+    assert.ok(!requests.some(x => !x.poster && x.key === "video:clip30"));
+    await expectTransparent();
+    firstMetadata.resolve();
+    await waitForSize("320 × 180");
+    const reviewCard = card(1).locator('xpath=ancestor::*[@data-segment]');
+    const reviewPill = reviewCard.locator('[data-studio-segment-state="review"]');
+    const reviewDetail = /视频仍可预览，暂不计入当前成片/;
+    await reviewPill.waitFor();
+    assert.equal(await reviewCard.getByText(reviewDetail).count(), 0, "status details must not occupy space inside the card");
+    await reviewPill.hover();
+    const reviewTooltip = page.getByRole("tooltip").filter({ hasText: reviewDetail });
+    await reviewTooltip.waitFor({ state: "visible" });
+    await page.mouse.move(0, 0);
+    await reviewTooltip.waitFor({ state: "hidden" });
+    await reviewPill.focus();
+    await reviewTooltip.waitFor({ state: "visible" });
+    await reviewPill.blur();
+    await reviewTooltip.waitFor({ state: "hidden" });
     const beforeClick = requests.length;
     // Even when the optional poster fails, clicking the same card must play its real video.
     await card(2).click();
@@ -90,9 +157,21 @@ export async function checkStudioCovers(page, origin, theme) {
         assert.deepEqual(tailWrites.at(-1).map(({ type, boundary: { from, to, tailFrame } }) => ({ type, from, to, tailFrame })),
             [{ type: "set_director_boundary", from: "A1", to: "A2", tailFrame: enabled }]);
     }
+    // Simulate the backend publishing a replacement while keeping the mounted board/card.
+    replacementKey = "video:clip1-new";
+    await page.locator("[data-studio-segment-reference-policy] summary").click();
+    const refreshedCanvas = page.waitForResponse(res => new URL(res.url()).pathname === "/drama/episodes/ep0");
+    await page.getByRole("button", { name: "刷新参考图与音色真值" }).click();
+    assert.equal((await refreshedCanvas).status(), 200);
     await page.locator("[data-studio-seg-prev]").click();
     assert.equal(await tailToggle.isDisabled(), true, "the first Clip has no predecessor");
-    console.log(theme, { coverRequestsBeforeClick: beforeClick, videoRequestsBeforeClick: 0, posterBytes: image.length, videoBytes: media.length });
+    await page.getByRole("button", { name: "关闭", exact: true }).last().click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 1 段"] [data-studio-segment-resolution-probe]')?.getAttribute("src")?.includes("clip1-new"));
+    await expectTransparent();
+    replacementMetadata.resolve();
+    await waitForSize("240 × 320");
+    console.log(theme, { mediaRequestsBeforeClick: beforeClick, posterBytes: image.length, videoBytes: media.length,
+        decodedSizes: ["320 × 180", "240 × 320"] });
     for (const variant of ["missing", "unsupported"]) {
         modelResponse = variant;
         await page.goto(entry);

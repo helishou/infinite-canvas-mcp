@@ -140,6 +140,9 @@ test("自定义对白四参数改变台词撑长；非法值被影策范围夹�
     const slow = planChapterStoryboard({ ...base, customDialogueRule: { speechRate: 2, linePauseMs: 2000 } });
     const fast = planChapterStoryboard({ ...base, customDialogueRule: { speechRate: 8, linePauseMs: 100 } });
     assert.equal(slow.shots[0].duration_frames, 15 * 24);
+    assert.equal(slow.shots.map(s => s.dialogue?.text).join(""), dialogue);
+    assert.equal(slow.shots.length, 2);
+    assert.equal(slow.shots[1].duration_frames, 9 * 24);
     assert.ok(slow.diagnostics.some(item => item.includes("超过 H3 单段上限 15s")));
     assert.equal(fast.shots[0].duration_frames, Math.round(5.1 * 24));
     assert.ok(slow.shots[0].duration_frames > fast.shots[0].duration_frames);
