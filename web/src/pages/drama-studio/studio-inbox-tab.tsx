@@ -32,6 +32,7 @@ import { groupInboxFailures, inboxBulkRetryableCount, type InboxGroup } from "./
  */
 
 import { studioRetryCandidates } from "./studio-inbox-retry";
+import { TextModelQuickSwap } from "./text-model-quick-swap";
 
 type Group = InboxGroup;
 type GroupKind = Group["kind"];
@@ -325,6 +326,8 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
                                     {g.reason ? <div className="mt-2 rounded-md border border-border/60 bg-background/50 p-2 text-[11px] leading-relaxed text-muted-foreground" title={g.reason}>
                                         <span className="align-middle">{g.reason}</span>
                                     </div> : null}
+                                    {/* 文字模型缺失（渠道弃用等）就地给换模型入口，省一次去设置页的往返 */}
+                                    <TextModelQuickSwap text={g.reason || g.detail} />
                                     {g.items.length > 1 ? (
                                         <div className="mt-2 flex flex-wrap gap-1.5">
                                             {g.items.slice(0, 8).map((it) => (

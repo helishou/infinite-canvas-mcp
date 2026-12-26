@@ -424,23 +424,66 @@ function manualCharacterSource(director: DirectorProduction, op: Op<"create_manu
             node.type === "character" && !node.metadata?.characterLookOf && !node.metadata?.lookOf
             && String(node.metadata?.characterCanonicalName || node.metadata?.characterName || "").trim() === name);
         if (nodes.length) {
-            // 多个同名共享角色节点是不同身份的真歧义，拒绝按名字猜来源；同一节点的多条
-            // asset 记录则是延迟同步留下的 canonical 富记录 + 零引用 shared- 派生别名
-            // （见 canonicalSharedAssetIds 的别名归并、deleteDramaAsset 的别名清理分支），属同一来源。
-            if (nodes.length !== 1) throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
-            const [node] = nodes;
-            const candidates = ctx.db.listSharedAssetRecordsForProject(projectId).filter(asset =>
-                asset.kind === "character" && asset.dramaId === dramaId && sourceOf(asset)?.sourceNodeId === node.id);
-            // 隐式登记只认节点 productionAssetId 显式指向的那条 canonical；别名组里找不到它
-            // （缺显式身份/数据不一致）时仍按歧义处理，不按记录顺序或标题猜测来源。
-            const canonicalId = String(node.metadata?.productionAssetId || "");
-            const asset = canonicalId ? candidates.find(item => item.id === canonicalId) : undefined;
-            const source = asset && sourceOf(asset);
-            if (!asset || !source || source.dramaId !== dramaId || source.sourceProjectId !== projectId
-                || source.sourceNodeId !== node.id || source.assetId !== asset.id) {
-                throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
+            // 节点显式指向的 canonical 资产身份：导演制作投影节点用 productionAssetId，
+            // 资产库源节点用 sharedLibraryAssetId/characterAssetId。
+            const assetRefOf = (node: any) => String(
+                node.metadata?.productionAssetId
+                || node.metadata?.sharedLibraryAssetId
+                || node.metadata?.characterAssetId
+                || "").trim();
+            if (nodes.length > 1) {
+                // 同名多节点先按资产身份归组。库源节点与共享导演制作稿的布局投影是同一资产的
+                // 两个画布视图（MANUAL 手动资产会同时有 library- 与 production-entity 节点），
+                // 同指一个 canonical 资产时不是“不同身份”的真歧义。只有指向不同资产、或有节点
+                // 缺显式身份无法证明同源时才拒绝按名字猜来源；同一节点的多条 asset 记录
+                // （canonical 富记录 + 零引用 shared- 派生别名）本就属同一来源，见
+                // canonicalSharedAssetIds 的别名归并、deleteDramaAsset 的别名清理分支。
+                const refs = nodes.map(assetRefOf);
+                const distinctIds = new Set(refs.filter(Boolean));
+                if (refs.some(ref => !ref) || distinctIds.size !== 1) {
+                    throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
+                }
             }
-            return source;
+            // 同一资产的库源节点与制作投影节点都可能在候选里；canonical 共享来源通常挂在资产库
+            // 节点，制作投影可能只有零引用 shared- 派生别名（其 assetId 是别名 id、对不上 canonical）。
+            // 按“制作/投影实体优先、库源兜底”排序后逐个用 sharedAssetSource 四元组严格校验，
+            // 唯一匹配 canonical 记录的节点即来源；全部解析不出显式来源时仍按歧义处理，不按顺序或标题猜。
+            const rankNode = (node: any) => {
+                const metadata = node.metadata || {};
+                let score = 0;
+                if (metadata.productionAssetId) score += 100;
+                if (metadata.productionEntity) score += 50;
+                if (metadata.productionLayoutUnitId) score += 10;
+                if (metadata.sharedLibraryAssetId || metadata.characterAssetId) score += 5;
+                return score;
+            };
+            const resolveNodeSource = (node: any) => {
+                const expectedAssetId = assetRefOf(node);
+                if (!expectedAssetId) return undefined;
+                const candidates = ctx.db.listSharedAssetRecordsForProject(projectId).filter(asset =>
+                    asset.kind === "character" && asset.dramaId === dramaId && sourceOf(asset)?.sourceNodeId === node.id);
+                // 隐式登记只认节点显式资产 id 指向的那条 canonical；别名组里找不到它
+                // （缺显式身份/数据不一致）时返回 undefined，由上层按歧义处理，不按记录顺序或标题猜测来源。
+                const asset = candidates.find(item => item.id === expectedAssetId)
+                    || candidates.find(item => sourceOf(item)?.assetId === expectedAssetId);
+                const source = asset && sourceOf(asset);
+                if (!asset || !source || source.dramaId !== dramaId || source.sourceProjectId !== projectId
+                    || source.sourceNodeId !== node.id || source.assetId !== asset.id) {
+                    return undefined;
+                }
+                return source;
+            };
+            const orderedNodes = [...nodes].sort((a, b) => rankNode(b) - rankNode(a));
+            let resolvedSource: ReturnType<typeof sourceOf> | undefined;
+            for (const node of orderedNodes) {
+                const source = resolveNodeSource(node);
+                if (source) {
+                    resolvedSource = source;
+                    break;
+                }
+            }
+            if (!resolvedSource) throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
+            return resolvedSource;
         }
     }
     const siblings = ctx.db.db.prepare(`SELECT json_extract(p.draft_json,'$.director.source.character_registry') AS registry

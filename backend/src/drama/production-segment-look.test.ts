@@ -2,6 +2,7 @@ import { lookSubjectIndex, segmentLookBaselines } from "./shot-outfits.js";
 import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { clipInputHash, productionClipProjection } from "./clip-inputs.js";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,13 +11,14 @@ import { directorModules, directorProductionSchema, resolveSubjectPictureBinding
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
+import { ensureProductionCanvas } from "./production-canvas.js";
 import { directorHash } from "./director.js";
 import { createStores } from "../stores/index.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { h3Prompt } from "../../tests/h3-prompt.js";
 
-function fixture(t: test.TestContext, shared = false) {
+function fixture(t: test.TestContext, shared = false, seed?: (db: BackendDatabase, directory: string) => void) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "segment-look-"));
     const db = new BackendDatabase(path.join(directory, "runtime.sqlite")), events = new BackendEventBus();
     db.upsertCanvasFolder({ id: "drama", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
@@ -42,6 +44,7 @@ function fixture(t: test.TestContext, shared = false) {
         ],
     });
     db.updateDramaEpisode("ep", { canvasId: "CANVAS_EP" });
+    seed?.(db, directory);
     const service = new EpisodeProductionService(db, events, directory, false, () => {});
     t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
     return service;
@@ -74,6 +77,59 @@ function directorV2(): DirectorProduction {
     director.sourceHash = directorHash(director.source);
     return director;
 }
+
+test("角色主图可以追溯到同画布流水线结果节点，错误的任务归属仍拒绝", t => {
+    const director = directorV2(), storageKey = "image:look-a", bytes = Buffer.from("portrait");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const selectedResult = { projectId: "CANVAS_EP", nodeId: "IMAGE_P", taskId: "task", storageKey };
+    Object.assign(director.assets.A1, { storageKey, sha256, nodeId: "IMAGE_P", selectedResult });
+    const service = fixture(t, false, (db, dir) => {
+        const filePath = path.join(dir, "portrait.png");
+        fs.writeFileSync(filePath, bytes);
+        db.upsertMediaFile({ storageKey, filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: null, createdAt: new Date().toISOString() });
+        const result = { storageKey, generationTaskId: "task" };
+        db.applyCanvasProjectOperations("CANVAS_EP", undefined, [
+            { type: "add_node", id: "result", nodeType: "image", metadata: result },
+            { type: "update_node", id: "IMAGE_P", metadata: { ...result, productionAssetId: "A1", characterImages: [result] } },
+        ], { runtimeWrite: true });
+        db.createTask("task", "canvas-image", { projectId: "CANVAS_EP", nodeId: "result" }, {});
+        db.updateTask("task", { status: "succeeded", result: { media: [{ storageKey }] } });
+    });
+    service.get("ep");
+    assert.equal(service.resolveSubjectPictureInputs("ep", director).assets.A1.storageKey, storageKey);
+    selectedResult.nodeId = "IMAGE_Q";
+    assert.throws(() => service.resolveSubjectPictureInputs("ep", director), /成功任务和归档结果/);
+});
+
+test("跨集角色图沿共享源反查原始任务，不接受别的角色借用同一图片", t => {
+    const storageKey = "image:look-a", bytes = Buffer.from("shared portrait");
+    const image = { storageKey, generationTaskId: "portrait", sha256: createHash("sha256").update(bytes).digest("hex") };
+    let db!: BackendDatabase;
+    const service = fixture(t, false, (database, dir) => {
+        db = database;
+        const filePath = path.join(dir, "shared.png");
+        fs.writeFileSync(filePath, bytes);
+        db.upsertMediaFile({ storageKey, filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: null, createdAt: new Date().toISOString() });
+        const library = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
+        const ref = { dramaId: "drama", sourceProjectId: library, sourceNodeId: "shared", assetId: "A1" };
+        const meta = { productionAssetId: "A1", storageKey, characterImages: [image], characterPrimaryIndex: 0 };
+        db.applyCanvasProjectOperations(library, undefined, [{ type: "add_node", nodeType: "character", id: "shared",
+            metadata: { ...meta, sharedLibraryAssetId: "A1" } }], { runtimeWrite: true });
+        db.createCanvasProject({ id: "origin", nodes: [], connections: [] });
+        db.upsertDramaEpisode({ id: "ep2", dramaId: "drama", episodeNumber: 2, title: "Origin", canvasId: "origin", synopsis: "" });
+        db.applyCanvasProjectOperations("origin", undefined, [
+            { type: "add_node", id: "result", nodeType: "image", metadata: image },
+            { type: "add_node", id: "actor", nodeType: "character", metadata: { sharedAssetReference: ref } },
+        ], { runtimeWrite: true });
+        db.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "update_node", id: "IMAGE_P", metadata: meta }], { runtimeWrite: true });
+        db.createTask("portrait", "canvas-image", { projectId: "origin", nodeId: "result" }, {});
+        db.updateTask("portrait", { status: "succeeded", result: { media: [{ storageKey }] } });
+    });
+    service.get("ep");
+    assert.equal(service.resolveSubjectPictureInputs("ep", directorV2()).assets.A1.storageKey, storageKey);
+    db.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "update_node", id: "IMAGE_P", metadata: { productionAssetId: "other" } }], { runtimeWrite: true });
+    assert.throws(() => service.resolveSubjectPictureInputs("ep", directorV2()), /成功任务和归档结果/);
+});
 
 test("段级换造型：写 shot.subject_usages 显式选造型绑定，幂等复用同图绑定", t => {
     const service = fixture(t), director = directorV2();

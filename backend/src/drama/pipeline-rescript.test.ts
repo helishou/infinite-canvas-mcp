@@ -136,7 +136,7 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                     return send({ ok: false, error: "BACKEND_RELOADING" }, 503);
                 }
                 if (options?.emptyChapters) return send({ ok: true, chapters: [] });
-                return send({ ok: true, chapters: [{ body: "刀客推门而入。少年抬起头。雨停月出。" }] });
+                return send({ ok: true, chapters: [{ id: "chapter", body: "刀客推门而入。少年抬起头。雨停月出。" }] });
             }
             if (req.method === "GET" && url === `/drama/${DRAMA}/planning`) {
                 // 老剧目整份原文：绝不能成为拆镜输入，否则每集都拿全书、镜头跨集重复。
@@ -227,6 +227,23 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
         },
     };
 }
+
+test("逐字分镜拒绝改词，保留指定时长，不再请求模型重写", async () => {
+    const f = await fixture({ badStoryboard: true });
+    try {
+        const beat = { title: "月出", action: "少年抬头望月", camera: "慢推", shotSize: "MS", seconds: 12,
+            speaker: "先生", dialogue: "月亮出来了。", character_ids: [], prop_ids: [], videoPrompt: "抬头后停住。" };
+        const options = { authoredStoryboard: { chapterId: "chapter", synopsis: "月出", demand: "门前", scenes: [{ sceneName: "门前", beats: [beat] }] } };
+        await assert.rejects(() => (f.p as any).runScript(EP, DRAMA, { options }), /未按原文/);
+        assert.equal(f.state.episodePatches.length, 0);
+        beat.dialogue = "雨停月出。";
+        await (f.p as any).runScript(EP, DRAMA, { options });
+        const shot = f.state.opsBatches[0][1].shots[0];
+        assert.equal(shot.duration_frames, 12 * 24);
+        assert.deepEqual(shot.dialogues, [{ speaker: "先生", text: "雨停月出。" }]);
+        assert.equal(f.state.generationPrompts.length, 0);
+    } finally { await f.close(); }
+});
 
 test("已有镜头时分集仍重拆：清旧镜 + 新 shots/segments 数量与内容都变，并指令透传", async () => {
     const f = await fixture();

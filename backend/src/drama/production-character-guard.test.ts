@@ -147,3 +147,49 @@ test("同名共享节点身份不唯一时，拒绝按名字猜测来源", t => 
     assert.deepEqual(service.get("ep").draft, before.draft);
     assert.equal(service.get("ep").revision, before.revision);
 });
+
+test("同一共享资产的库源节点与导演制作投影节点并存：归并为同一来源，不报歧义", t => {
+    const { service, db, linkShared } = fixture(t, { registry: [] });
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save", expectedRevision: created.revision, ops: [{ type: "set_director_production", director: directorOf([]) }] });
+
+    // 复刻凤凌霄（MANUAL_CHARACTER_mxnh1vmv）在共享资产画布的真实双节点：
+    // 资产库源节点（sharedLibraryAssetId，无 productionAssetId/PE）+ 共享导演制作稿投影节点
+    // （productionAssetId + ownerKind=canvas 的 productionEntity/layoutUnit），同指一个 canonical 资产。
+    const FENG = "MANUAL_CHARACTER_mxnh1vmv";
+    const LIB_NODE = "library-MANUAL_CHARACTER_mxnh1vmv";
+    const PROD_NODE = "production-entity-bc1eaffd8a226f8ab764b425";
+    db.applyCanvasProjectOperations(SHARED, undefined, [
+        { type: "add_node", id: LIB_NODE, nodeType: "character", title: "凤凌霄", position: { x: 0, y: 400 },
+            metadata: { characterName: "凤凌霄", characterAliases: ["凌霄凤君"], sharedLibraryAssetId: FENG, characterAssetId: FENG } },
+        { type: "add_node", id: PROD_NODE, nodeType: "character", title: "凤凌霄", position: { x: 420, y: 400 },
+            metadata: { characterName: "凤凌霄", productionAssetId: FENG,
+                productionEntity: { ownerKind: "canvas", ownerId: SHARED, kind: "character", entityId: "CHAR_MANUAL_CHARACTER_mxnh1vmv" },
+                productionLayoutUnitId: "entity:character:CHAR_MANUAL_CHARACTER_mxnh1vmv" } },
+    ], { runtimeWrite: true });
+
+    const now = new Date().toISOString();
+    // canonical 富记录：共享来源挂在资产库源节点（真实 MANUAL 手动资产结构）。
+    db.upsertAssetRecord({ id: FENG, kind: "character", title: "凤凌霄", coverUrl: "", tags: [], folderId: null, dramaId: "drama",
+        data: {}, note: null, source: "production-shared", createdAt: now, updatedAt: now,
+        metadata: { projectId: SHARED, nodeId: LIB_NODE,
+            sharedAssetSource: { dramaId: "drama", assetId: FENG, sourceProjectId: SHARED, sourceNodeId: LIB_NODE } } });
+    // 制作投影节点上只有零引用 shared- 派生别名：其 assetId 是别名 id、对不上 canonical（真实 shared-bcd3 结构）。
+    db.upsertAssetRecord({ id: "shared-feng-prod-alias", kind: "character", title: "凤凌霄", coverUrl: "", tags: [], folderId: null, dramaId: "drama",
+        data: {}, note: null, source: "production-shared", createdAt: now, updatedAt: now,
+        metadata: { projectId: SHARED, nodeId: PROD_NODE,
+            sharedAssetSource: { dramaId: "drama", assetId: "shared-feng-prod-alias", sourceProjectId: SHARED, sourceNodeId: PROD_NODE } } });
+
+    linkShared();
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "feng-dual-node", expectedRevision: before.revision, ops: [manualCharacter("凤凌霄")] as any });
+
+    const source = saved.draft.director!.source as Record<string, any>;
+    const plan = (source.asset_plan as any[]).find(row => row.sharedSource?.sourceNodeId === LIB_NODE);
+    assert.ok(plan, "同资产的库源+制作投影双节点应归并为同一来源，而不是按节点数量报歧义");
+    assert.equal(plan.id, FENG, "应复用共享画布 canonical 资产 ID，不把 UI 临时 ID 当第二资产");
+    assert.deepEqual(plan.sharedSource, { dramaId: "drama", assetId: FENG, sourceProjectId: SHARED, sourceNodeId: LIB_NODE });
+    assert.ok(!(source.asset_plan as any[]).some(row => row.sharedSource?.sourceNodeId === PROD_NODE),
+        "只有派生别名的制作投影节点不能被当成 canonical 来源");
+    assert.ok(service.get("ep").revision > before.revision, "成功登记共享来源应推进 revision");
+});

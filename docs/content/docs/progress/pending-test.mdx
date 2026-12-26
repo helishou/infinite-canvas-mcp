@@ -4,6 +4,8 @@ description: Implemented changes that still need manual verification
 ---
 
 # Pending Tests
+- Rebuild an episode using a shared portrait generated in another episode. Check the originating task, shared character, archived image and current projection. If a doctor is the only existing character, newly added characters must never use the doctor's portrait.
+- Submit `options.authoredStoryboard` through the episode rewrite endpoint. Check that overlapping episodes use only the selected chapter. Split a long line across shots and compare the storyboard, prompt, and final spoken syllables. Missing quoted speech or changed words should be rejected. Check the task and archived media when a portrait comes from a separate result node on the same canvas.
 - During Studio rewrite, change the episode hook. After refreshing, compare the saved script and candidate; try both keeping the original and applying only the candidate synopsis and script. Verify that manual beats, shots, selected videos and downstream receipts are preserved without regeneration. An independent settings change should still follow normal rewriting.
 - Without the optional historical runtime, edit, validate and publish an existing v2 production and check continuity. Unchanged Clips must keep selected videos and original compiler receipts. Explicit execution of a historical compiled artifact or specialist module still requires its legacy runtime.
 - Create and split a new episode without installing the historical director runtime; verify shot publication and Canvas Clip projection. Video generation still requires its genuine prompt and inputs; previous compilation receipts retain their original identity.

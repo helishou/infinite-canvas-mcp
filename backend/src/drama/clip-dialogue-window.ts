@@ -123,6 +123,18 @@ export function clipDialogueWarnings(source: Row | undefined, targetId: string):
 
 const normalizeLine = (text: string) => String(text || "").trim().replace(/\s+/g, "");
 
+/** 仅用于调度撰写的有逐镜台词的正文。说明里的引语不算 H3 发声，拆成多条仍按顺序核对。 */
+export function verifyWrittenSpeech(prompt: string, orderedShots: Row[]) {
+    const expected = orderedShots.flatMap(shot => rows(shot.dialogues).map(line => text(line.text))).join("");
+    if (!expected) return;
+    const body = prompt.split(/^(?:detailed_description|integrated_multimodal_description):/im)[1]
+        ?.split(/^(?:overall_soundscape|non_diegetic_music):/im)[0] || "";
+    const spoken = Array.from(body.matchAll(/<d>\s*(?:\[[^\]\r\n]+\]\s*)?([\s\S]*?)<\/d>/gi), match => match[1]).join("");
+    if (normalizeLine(expected) !== normalizeLine(spoken)) {
+        throw new Error("CLIP_DIALOGUE_MISMATCH: H3 正文 <d> 台词与分镜逐字对白不一致，请按原顺序保留全部台词");
+    }
+}
+
 /** 提交前零成本静态检查：同一句台词在可见正文中出现的次数不得超过正式剧本预期次数。 */
 export function dialogueRepeatWarnings(prompt: string, source: Row | undefined, targetId: string): WindowWarning[] {
     if (!source) return [];

@@ -80,6 +80,9 @@ import { dramaVideoResolutionToH3, dramaVideoPixels, type DramaVideoAspectRatio,
 import { canonicalH3AspectRatio, h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
+import { readAuthoredStoryboard } from "./authored-storyboard.js";
+import { verifyWrittenSpeech } from "./clip-dialogue-window.js";
+import { sharedAssetNodeMatchesSource } from "./shared-assets.js";
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { manualScriptPending, PipelineStore, PIPELINE_LEASE_TTL_MS as LEASE_TTL_MS, retryVersion, type JobRow, type PipelineRow, type PoolOccupant } from "./pipeline-store.js";
@@ -631,6 +634,8 @@ export type DramaPipelineTextSkill = {
 
 /** 制作设置按剧目下发的运行期选项（与影策制作台设置页一一对应；不落 pipeline SQLite，重启后需重新下发）。 */
 export type DramaPipelineRuntimeOptions = {
+    /** 仅供本集手动重拆，逐字稿按本集绑定章节校验。 */
+    authoredStoryboard?: unknown;
     /** 排空开关（影策 IsDraining）：false=不再派发新作业，在途按终态收敛。默认 true。 */
     acceptingWork?: boolean;
     /** 文字步骤模型（拆镜/提取/提示词），覆盖后端全局文本模型。 */
@@ -2502,6 +2507,8 @@ export class DramaPipeline {
         //    对齐 storyboard/extract/prompt）；hook/cliffhanger→结构化字段 + instruction 创作方向（与手动改编同源）。
         // 五集分批改编时每集可带不同制作设置：本集 payload.options 覆盖剧目级默认，绝不写回全局。
         const scriptOpts = { ...this.optionsOf(dramaId), ...((payload?.options as Record<string, unknown>) || {}) };
+        const supplied = (payload?.options as DramaPipelineRuntimeOptions | undefined)?.authoredStoryboard;
+        const authored = supplied == null ? undefined : await this.readEpisodeStoryboard(episodeId, supplied);
         const planEffort = String(scriptOpts.textThinking?.plan || "").trim();
         const hook = String(scriptOpts.hook || "").trim();
         const cliffhanger = String(scriptOpts.cliffhanger || "").trim();
@@ -2552,7 +2559,7 @@ export class DramaPipeline {
         };
         let proposal: any;
         try {
-            proposal = await postProposal(enrichedBody);
+            proposal = authored ? { text: authored.board.demand, synopsis: authored.board.synopsis } : await postProposal(enrichedBody);
         } catch (error) {
             // 兼容尚未升级的 script-proposal 路由（strict schema 只收 model/instruction）：
             // 400 时回退到纯 instruction（钩子/悬念与思考深度全部并入软指令），不让整条流水线断在这里。
@@ -2570,8 +2577,8 @@ export class DramaPipeline {
         // 影策拆镜输入只来自本集章节（loadChapters(e.ChapterIDsJSON)），所以这里也只读本集覆盖章节的正文：
         // 绝不能回退整份 sourceScript——那会让每一集都拿全书拆镜，产出跨集重复的镜头。
         // 无章映射/正文为空时不注入原文，拆镜仍可用本集分场文本 text 进行，不因缺原文而复制别集内容。
-        let episodeSource = "";
-        try {
+        let episodeSource = authored?.source || "";
+        if (!authored) try {
             // 只读 GET 在 dev 重载窗口可能短暂 503。这里必须重试：一旦静默吞掉失败，
             // 拆镜就只剩几百字的分场梗概，产出镜头骤减且台词全变旁白（实测第 1 集 36→20 镜、0 条角色台词）。
             const chaptersRes = await this.requestReadWithRetry("GET", `/drama/episodes/${encodeURIComponent(episodeId)}/chapters`);
@@ -2630,7 +2637,7 @@ export class DramaPipeline {
         // 本集注册表为空但兄弟集已有真角色卡时，拆镜前先复用真实登记（不是按文本造身份）：
         // 否则 script 先于 assets 跑完，镜头 characters 永远空，后面补卡也进不了段参考图。
         let reusedCharacterSeeds: ReturnType<typeof buildReusedCharacterSeeds> = [];
-        if (!characterRefsOf(source).length) {
+        if (authored || !characterRefsOf(source).length) {
             let siblingSources: Array<Record<string, any> | undefined> = [];
             try {
                 const listing = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`);
@@ -2643,7 +2650,8 @@ export class DramaPipeline {
                 }));
             } catch { /* 兄弟集读不到时退化为仅本集登记，不阻断拆镜 */ }
             const storyText = normalizeName(`${synopsis}\n${text}\n${episodeSource}`);
-            const known = knownCharactersFromSources([source, ...siblingSources]).filter(item =>
+            const existingNames = new Set(characterRefsOf(source).map(item => normalizeName(item.name)));
+            const known = knownCharactersFromSources([source, ...siblingSources]).filter(item => !existingNames.has(normalizeName(item.name)) &&
                 [item.name, ...item.aliases].some(alias => normalizeName(alias) && storyText.includes(normalizeName(alias))));
             // 共享画布是同一人物的权威档案：名字/别名对上时按共享来源建 write-through 引用，
             // 不再在本集新建一份独立角色档案（否则同名角色会按集不断分叉）。
@@ -2749,7 +2757,7 @@ export class DramaPipeline {
         });
         requireManualClaim(true);
         storyboardStarted = true;
-        const storyboardText = await this.generateText([demandPrompt.system, "", demandPrompt.user].join("\n"), {
+        const storyboardText = authored ? JSON.stringify(authored.board) : await this.generateText([demandPrompt.system, "", demandPrompt.user].join("\n"), {
             model: opts.storyboardModel,
             reasoningEffort: opts.textThinking?.storyboard,
         }, dramaId, jobId, () => requireManualClaim());
@@ -2769,7 +2777,13 @@ export class DramaPipeline {
             throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包不符合结构化合同，已拒绝写入（不会用「节拍 N + 分场文本」代替真分镜）：${reason.slice(0, 200)}。请检查拆镜模型回包或换用可输出 JSON 的模型后重试`);
         }
 
-        const aligned = timedRows && alignTimedStoryboard(draft.scenes, timedRows);
+        if (authored) {
+            for (const scene of draft.scenes) for (const beat of scene.beats) {
+                beat.sourceQuote = beat.dialogue;
+                beat.timedSource = { seconds: beat.seconds!, dialogues: [{ speaker: beat.speaker!, text: beat.dialogue! }] };
+            }
+        }
+        const aligned = !authored && timedRows && alignTimedStoryboard(draft.scenes, timedRows);
         if (aligned) draft.scenes = aligned;
 
         // 分场落库：模型按 sceneName 拆出多场时，为没有登记环境的场次补一条场景环境，
@@ -2836,6 +2850,12 @@ export class DramaPipeline {
         // shot.scene_id 归一到剧本场次环境；否则 toSceneStoryboardOps 会把实体 id 当 sceneId，
         // 触发 SCENE_STORYBOARD_SCENE_NOT_FOUND（实测第 1 集重拆镜三次都卡在这里）。
         plan.shots = alignPlannedShotScenes(plan.shots, nextScenes, nextEnvironments);
+        if (authored) {
+            const expected = authored.board.scenes.flatMap(scene => scene.beats);
+            if (plan.shots.length !== expected.length || plan.shots.some((shot, i) =>
+                shot.dialogues?.[0]?.text !== expected[i].dialogue || shot.dialogues[0].speaker !== expected[i].speaker
+                || shot.duration_seconds !== expected[i].seconds)) throw new Error("逐字稿与排镜后的台词或时长不一致，未替换分镜");
+        }
         const ops = toSceneStoryboardOps(plan, nextEnvironmentOfScene) as Array<Record<string, unknown>>;
         {
             // 影策 rescript = 事务内 DELETE 本集 DramaShot+DramaSegment 再按新稿重拆。本地等价：
@@ -2870,7 +2890,8 @@ export class DramaPipeline {
             const chapterText = String(previousScenes[0]?.text || "");
             cleared.source.script_scenes = nextScenes.map((scene, index) => {
                 const same = previousScenes.find(row => String(row.scene_name ?? row.heading ?? "").trim() === scene.title);
-                const text = String(same?.text || (index === 0 ? chapterText : "") || "");
+                const text = authored ? planScenes[index].beats.map(beat => `${beat.speaker}：“${beat.dialogue}”`).join("\n")
+                    : String(same?.text || (index === 0 ? chapterText : "") || "");
                 return { id: scene.id, scene_name: scene.title, ...(text ? { text } : {}) };
             });
             if (addedEnvironments.length) cleared.source.scene_registry = [...(Array.isArray(cleared.source.scene_registry) ? cleared.source.scene_registry : []), ...addedEnvironments];
@@ -2885,6 +2906,13 @@ export class DramaPipeline {
                 const entityNodes = ((await this.getCanvasProject(canvasId))?.nodes as Array<Record<string, any>> | undefined) || [];
                 for (const plan of rowsOf(source.asset_plan)) {
                     const planId = String(plan.id || plan.asset_id || "");
+                    if (plan.sharedSource) {
+                        // 新复用的角色要等 sync 创建本集引用，不能拿本集唯一的其他角色充当投影。
+                        const projection = entityNodes.find(node => sharedAssetNodeMatchesSource(node, plan.sharedSource));
+                        if (projection) lookAssets[planId] = { nodeId: projection.id };
+                        else delete lookAssets[planId];
+                        continue;
+                    }
                     const current = lookAssets[planId] as Record<string, unknown> | undefined;
                     if (!planId || String(current?.nodeId || "").trim()) continue;
                     const node = findPipelineAssetEntityNode(entityNodes, {
@@ -3810,6 +3838,7 @@ export class DramaPipeline {
             if (recovered !== undefined) cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
+            if (!rowsOf(source.utterances).length) verifyWrittenSpeech(cleaned, orderedShots);
 
             // taskMode 固定 ref2va：这是剧目的出片模式，与单段是否恰好派生到参考图无关。
             // 旧逻辑 noRefs 时降级 t2v，会让「场景图还没绑上」的段悄悄走纯文生视频，
@@ -3910,6 +3939,11 @@ export class DramaPipeline {
      * script 作业会走 runScript：script-proposal → 写 synopsis/fullPlot → 清旧镜+整批重拆 → syncCanvasDirect。
      * instruction/model 透传进 script job payload，runScript 真消费，不经前端假修复。
      */
+    private async readEpisodeStoryboard(episodeId: string, value: unknown) {
+        const result = await this.requestReadWithRetry("GET", `/drama/episodes/${encodeURIComponent(episodeId)}/chapters`);
+        return readAuthoredStoryboard(value, result.chapters);
+    }
+
     async rescript(episodeId: string, opts?: { instruction?: string; model?: string; options?: DramaPipelineRuntimeOptions }): Promise<{ dramaId: string; episodeId: string; resetJobs: number; status: string; manualRescriptId: string }> {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const dramaId = String(episodeRes?.episode?.dramaId || "");
@@ -3917,6 +3951,7 @@ export class DramaPipeline {
         // 重新改编携带的是「本集」制作设置：放进 script 作业 payload，绝不覆盖剧目 runOptions（五集会串集）。
         // runScript 用 payload.options 覆盖全局默认，其它集保持自己的拆镜规则。
         const scriptPatch: Record<string, unknown> = {};
+        if (opts?.options?.authoredStoryboard != null) await this.readEpisodeStoryboard(episodeId, opts.options.authoredStoryboard);
         if (opts?.options) scriptPatch.options = opts.options;
         // 与 start/resume 同一道门禁：改编只需要文本模型，缺它在入口拒绝，
         // 不让 script 作业入队后反复 PIPELINE_TEXT_MODEL_MISSING 耗光尝试次数。

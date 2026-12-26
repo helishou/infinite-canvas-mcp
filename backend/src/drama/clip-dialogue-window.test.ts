@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clipDialogueWarnings, dialogueRepeatWarnings } from "./clip-dialogue-window.js";
+import { clipDialogueWarnings, dialogueRepeatWarnings, verifyWrittenSpeech } from "./clip-dialogue-window.js";
+
+test("不能用镜内动作说明替代第二句发声，也不能重复第一句", () => {
+    const shots = [{ dialogues: [{ text: "建大棚？" }] }, { dialogues: [{ text: "好，天亮了。" }] }];
+    const draft = "detailed_description:\n[Shot 1] <d>[Chinese] 建大棚？</d>\n[Shot 2] 好，天亮了。";
+    assert.throws(() => verifyWrittenSpeech(draft + "\noverall_soundscape:\n<d>好，天亮了。</d>", shots), /CLIP_DIALOGUE_MISMATCH/);
+    assert.throws(() => verifyWrittenSpeech(draft + "<d>建大棚？</d>", shots), /CLIP_DIALOGUE_MISMATCH/);
+    verifyWrittenSpeech(draft + "<d>[Chinese] 好，</d><d>[Chinese] 天亮了。</d>", shots);
+});
 
 const shot = (shotId: string, localFrame: number) => ({ shotId, localFrame });
 const line = (id: string, text: string, start: ReturnType<typeof shot>, end: ReturnType<typeof shot>, delivery?: string) =>

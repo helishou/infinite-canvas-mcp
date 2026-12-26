@@ -816,7 +816,41 @@ export class EpisodeProductionService {
             if (generationTaskId) {
                 const task = this.db.getTask(generationTaskId);
                 const outputs = [...(task?.outputs || []), ...(Array.isArray(task?.result?.media) ? task.result.media as Array<Record<string, any>> : [])];
-                if (!task || task.status !== "succeeded" || task.projectId !== projectId || task.nodeId !== nodeId || !outputs.some(output => output.storageKey === storageKey)) throw new ProductionValidationError([{ code: "SUBJECT_IMAGE_PROVENANCE_INVALID", path: `${bindingPath}.selection`, targetId: bindingId, message: "节点图片缺少对应的成功任务和归档结果记录", severity: "error" }]);
+                // 流水线把 image 任务结果选为角色主图时，原任务仍属于同画布的结果节点。
+                // 同时核对正式选择、实体主图、原结果节点和归档字节，不能只凭 storageKey 跨节点认领。
+                const selected = old?.selectedResult as Record<string, unknown> | undefined;
+                const projectedResult = task && task.nodeId !== nodeId && node.type === "character"
+                    && metadata.productionAssetId === assetId && metadata.storageKey === storageKey
+                    && metadata.generationTaskId === generationTaskId && old?.sha256 === digest
+                    && selected?.projectId === projectId && selected.nodeId === nodeId
+                    && selected.taskId === generationTaskId && selected.storageKey === storageKey
+                    && (project.nodes as Array<Record<string, any>>).some(result =>
+                        result.type === "image" && result.id === task.nodeId
+                        && result.metadata?.generationTaskId === generationTaskId && result.metadata.storageKey === storageKey);
+                // 共享定妆图的原始任务在首个出图分集。沿来源画布、角色 ID、原始任务和图片字节核对，
+                // 不把消费分集当成出图分集，也不接受仅凭同名角色或同一 storageKey 的跨集引用。
+                const sharedResult = (() => {
+                    if (!task?.projectId || task.projectId === projectId || node.type !== "character"
+                        || metadata.productionAssetId !== assetId || metadata.storageKey !== storageKey
+                        || slot.sha256 !== digest || binding.selection?.mode !== "node_selection") return false;
+                    const context = productionCanvasContext(this.db, productionCanvasId);
+                    if (!context.sharedAssetCanvasId || !context.dramaId
+                        || this.db.getDramaEpisodeByCanvasId(task.projectId)?.dramaId !== context.dramaId) return false;
+                    const library = this.db.getCanvasProject(context.sharedAssetCanvasId);
+                    const canonical = (library?.nodes as Record<string, any>[] | undefined)?.find(item =>
+                        item.type === "character" && item.metadata?.sharedLibraryAssetId === assetId
+                        && (!sharedSource || item.id === sharedSource.sourceNodeId));
+                    if (!canonical || !clipRows(canonical.metadata.characterImages).some(image =>
+                        image.storageKey === storageKey && image.generationTaskId === generationTaskId && image.sha256 === digest)) return false;
+                    const identity = { dramaId: context.dramaId, sourceProjectId: context.sharedAssetCanvasId,
+                        sourceNodeId: String(canonical.id), assetId };
+                    const origin = this.db.getCanvasProject(task.projectId);
+                    const nodes = (origin?.nodes || []) as Record<string, any>[];
+                    return nodes.some(item => item.type === "character" && sharedAssetNodeMatchesSource(item, identity))
+                        && nodes.some(item => item.type === "image" && item.id === task.nodeId
+                            && item.metadata?.generationTaskId === generationTaskId && item.metadata.storageKey === storageKey);
+                })();
+                if (!task || task.status !== "succeeded" || (!sharedResult && (task.projectId !== projectId || (task.nodeId !== nodeId && !projectedResult))) || !outputs.some(output => output.storageKey === storageKey)) throw new ProductionValidationError([{ code: "SUBJECT_IMAGE_PROVENANCE_INVALID", path: `${bindingPath}.selection`, targetId: bindingId, message: "节点图片缺少对应的成功任务和归档结果记录", severity: "error" }]);
             }
             // Keep the compiler manifest node on the production canvas; the picture binding remains
             // the source of truth for the shared node and the exact image selected in the UI.
