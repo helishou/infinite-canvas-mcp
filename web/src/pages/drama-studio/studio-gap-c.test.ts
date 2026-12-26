@@ -13,6 +13,7 @@ import {
     segmentCardState,
     videoWaitLabel,
 } from "./studio-detail-panel.js";
+import { isPausedVideoQueueJob } from "./studio-clip-task-state.js";
 
 test("段状态只由本地真值派生，失败/排队/生成中/过期按 H3 段 status 细分", () => {
     assert.deepEqual(segmentCardState({ prompt: "" }), { tone: "idle", label: "待撰写提示词" });
@@ -532,4 +533,8 @@ test("暂停中的排队作业仍保留等待原因，但标记 paused 供封面
     assert.equal(card.state.tone, "blocked");
     assert.equal(card.state.label, "制作已暂停");
     assert.equal(card.state.detail, "制作已暂停，继续制作后恢复调度");
+    assert.equal(videoWaitLabel(card.state.detail), "制作已暂停");
+    assert.equal(isPausedVideoQueueJob({ waitKind: "paused" }), true);
+    assert.equal(isPausedVideoQueueJob({ waitKind: "channel" }), false);
+    assert.equal(isPausedVideoQueueJob(undefined), false);
 });

@@ -159,6 +159,9 @@ export function resolveCurrentClipTask(index: ClipTaskIndex | null, current: {
 
 export type StudioVideoQueueJob = { jobId: string; stopVersion?: string; status: string; waitReason?: string; waitKind?: string; runtimeTaskId?: string };
 
+/** 已暂停排队的段不属于执行中：封面与状态徽标不得再转圈，只保留静态暂停提示。 */
+export const isPausedVideoQueueJob = (job: { waitKind?: string } | undefined): boolean => job?.waitKind === "paused";
+
 /** Match the formal scheduler row to the exact current binding, never by ordinal. */
 export function currentStudioVideoJob(rows: readonly Record<string, unknown>[], current: {
     episodeId?: string; projectId?: string; targetId?: string; nodeId?: string; id: string;

@@ -14,12 +14,12 @@ import {
     AlertCircle, LoaderCircle, Loader2, Check, Eye, Info, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
     ArrowUpToLine, ArrowDownToLine, ArrowUp, ArrowDown, RotateCcw, Wrench,
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
-    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown,
+    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown, Pause,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
-import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
+import { isPausedVideoQueueJob, resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { clipReferencePolicyBaseline, observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
@@ -522,7 +522,7 @@ function resolveAssetName(id: string, names: Readonly<Record<string, string>> | 
 
 /** 等待原因的短标签：取冒号或括号前的部分，完整原因放 detail（对齐影策 videoWaitLabel，segment-parts.tsx:17-20）。 */
 export function videoWaitLabel(wait: string) {
-    return wait.split(/[:：（(]/)[0] || wait;
+    return wait.split(/[:：，,（(]/)[0] || wait;
 }
 
 /** 参考图标号真值：兼容 Picture N / 参考图N / 图N；取不到返回 0，不猜。 */
@@ -4304,6 +4304,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
                     const videoStatusNorm = String(c.videoStatus || "").toLowerCase();
                     const videoBusy = isVideoBusyCard(c);
+                    // 暂停排队不是执行中：封面与状态徽标显示静态暂停，绝不冒充运行中转圈。
+                    const videoBusyPaused = videoBusy && isPausedVideoQueueJob({ waitKind: c.videoWaitKind });
                     // 提交在途（还没入队）：按钮「提交中…」disabled，与已入队 videoBusy 的停止生成分开，避免止不住的假忙碌。
                     const submittingSegment = Boolean(generatingSegmentIds?.has(c.id)) && !videoBusy;
                     // The latest attempt status and the selected playable archive are independent.
@@ -4384,7 +4386,11 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             aria-label={`打开第 ${c.index + 1} 段`}>
                             {/* 出片 loading：影策生成中的封面只留深色占位 + 转圈，不压文字（文字在状态位「生成中」）。
                                 绝对定位遮罩不改变封面/卡片尺寸，避免轮询时重排。 */}
-                            {videoBusy ? (
+                            {videoBusyPaused ? (
+                                <span className={cn("absolute inset-0 z-10 grid place-items-center", hasCover ? "bg-black/20" : "bg-muted/70")} data-studio-segment-video-paused role="status" aria-label="制作已暂停">
+                                    <Pause className="size-4 text-muted-foreground" aria-hidden />
+                                </span>
+                            ) : videoBusy ? (
                                 <span className={cn("absolute inset-0 z-10 grid place-items-center", hasCover ? "bg-black/20" : "bg-muted/70")} data-studio-segment-video-busy aria-busy="true" role="status" aria-label={videoBusyLabel}>
                                     <LoaderCircle className="size-4 animate-spin text-muted-foreground" />
                                 </span>
@@ -4417,7 +4423,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     {c.state.tone === "ready" ? <Check className="size-3" />
                                         : c.state.tone === "failed" ? <AlertCircle className="size-3" />
                                         : c.state.tone === "review" ? <Info className="size-3 shrink-0" aria-hidden />
-                                        : c.state.tone === "busy" ? <Loader2 className="size-3 animate-spin" />
+                                        : c.state.tone === "busy" ? (videoBusyPaused ? <Pause className="size-3" aria-hidden /> : <Loader2 className="size-3 animate-spin" />)
                                         : <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden />}
                                     <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : compactStateLabel(c.state.label)}</span>
                                 </span>
