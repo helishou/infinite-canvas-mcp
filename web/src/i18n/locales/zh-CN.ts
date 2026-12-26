@@ -2,6 +2,33 @@ import { generationGroupsZhCN } from "../generation-groups";
 import { workspaceNavigationZhCN } from "../workspace-navigation";
 
 export default {
+    studioSource: {
+        "adoptedChanged": "原采用请求已提交；当前参考图已另行变更",
+        "adoptedRead": "已核实，共享画布正在使用这张图",
+        "adoptionUnknown": "暂未核实是否采用。请查看共享画布的当前图片。",
+        "adoptedPending": "已采用，共享引用正在同步",
+        "resume": "继续处理「{{name}}」的来源",
+        "library": "资产库来源",
+        "projection": "派生或未核实来源",
+        "view": "查看原节点",
+        "title": "选择「{{name}}」的共享来源",
+        "help": "选中本集要使用的角色。跳过这一项，其余设定仍会继续登记。",
+        "choices": "候选共享角色",
+        "independent": "选择另建独立角色（不使用共享来源）",
+        "skip": "跳过这一项",
+        "refresh": "刷新候选",
+        "apply": "使用所选身份",
+        "verify": "核对原操作",
+        "none": "暂无可用的共享来源",
+        "unavailable": "身份未核实，不能选择",
+        "adopted": "已被本集采用",
+        "unknown": "未命名",
+        "partial": "已登记 {{created}} 项，跳过 {{skipped}} 项；跳过的设定未计入成功。",
+        "uncertain": "原操作的结果尚未核实。请核对原操作，不要重新提取或改选身份。",
+        "mismatch": "回执未确认所选身份，请核对原操作。",
+        "refreshFailed": "未能刷新来源。保留了原本要登记的设定。",
+        "openAssets": "打开该集项目资产"
+} ,
     studioVoice: {
         sample: "声音样本",
         unbound: "不绑定样本",

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { decodeStoredJson } from "../json-storage.js";
 import { clipInputHash } from "./clip-inputs.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionEntities, type EpisodeProductionData, type ProductionEntityBinding, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { applyDirectorSourcePatch, changedModelTextIdDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
@@ -59,8 +60,8 @@ export const entityNodeId = (owner: Owner, kind: string, id: string) => producti
  * 主体的图片绑定只指向自己的制作实体节点。
  *
  * 场景/道具/角色在画布上只有一个权威节点（`production-entity-*`），制作台的主体图片必须跟着它走；
- * 已有绑定指向别的来源（例如智能图片节点）时就地改指向实体节点，保留绑定 ID 与用途，
- * 避免同一主体出现第二个图片来源。
+ * 仅在同资产、同画布的唯一主用途实时绑定可安全归并时就地改指向，保留绑定 ID 与用途。
+ * 用户固定的产物、混合用途及外借来源不由布局准备覆盖。
  */
 export function entitySubjectPictureBinding(source: Record<string, any>, owner: Owner, kind: "character" | "scene" | "prop",
     entityId: string, canvasId: string, nodeId: string, assetId?: string) {
@@ -70,30 +71,34 @@ export function entitySubjectPictureBinding(source: Record<string, any>, owner: 
         && item.entityRef?.kind === entityRefKind && String(item.entityRef?.id || "") === entityId);
     if (!subject) return undefined;
     const pictureBindings = (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []) as Array<Record<string, any>>;
-    if (pictureBindings.some(binding => binding?.sourceNode?.projectId === canvasId && String(binding.sourceNode?.nodeId || "") === nodeId)) return undefined;
     const purpose = kind === "scene" ? "environment" : kind === "prop" ? "prop" : "identity";
-    // 旧剧目/新登记主体可能一条图片绑定都没有（实测 ep3/ep5 多个角色如此），此前只能改指向、不能新建，
-    // 于是这些角色永远拿不到参考图。这里按实体节点补一条身份绑定，让段参考与造型入口都有来源。
-    if (!pictureBindings.length) {
-        if (!assetId) return undefined;
-        return { type: "upsert_director_subject" as const, subject: { ...subject, pictureBindings: [{
-            id: `picture:${String(subject.id)}:${encodeURIComponent(canvasId)}:${encodeURIComponent(nodeId)}`,
-            assetId,
-            sourceNode: { projectId: canvasId, nodeId },
-            selection: { mode: "node_selection" },
-            provides: [purpose],
-            retain: [kind === "scene" ? "场景环境与布局" : kind === "prop" ? "道具身份、形状与材质" : "主体身份与已登记外观"],
-            exclude: ["姿势、机位与背景"],
-            applicableState: {}, defaultFor: [purpose],
-        }] } };
+    // A drawing with an explicit selection, a costume slot or a borrowed reference is authored
+    // content. Layout refresh may supply a missing primary slot; it must never rewrite these.
+    if (!assetId) return undefined;
+    let primary = pictureBindings.filter(b => Array.isArray(b?.provides) && b.provides.includes(purpose));
+    // Match the subject-reference compiler's historical purpose compatibility:
+    // scene -> environment, prop identity -> prop, only when no modern binding exists.
+    // In particular, do not append a modern slot that would shadow a pinned legacy slot.
+    const legacyPurpose = kind === "scene" ? "scene" : kind === "prop" ? "identity" : undefined;
+    if (!primary.length && legacyPurpose) {
+        primary = pictureBindings.filter(b => Array.isArray(b?.provides) && b.provides.includes(legacyPurpose));
     }
-    const purposeIndex = pictureBindings.findIndex(binding => Array.isArray(binding?.provides) && binding.provides.map(String).includes(purpose));
-    const index = purposeIndex >= 0 ? purposeIndex : pictureBindings.length === 1 ? 0 : -1;
-    if (index < 0) return undefined;
-    const next = pictureBindings.map((binding, position) => position === index
-        ? { ...binding, sourceNode: { projectId: canvasId, nodeId }, selection: { mode: "node_selection" } }
-        : binding);
-    return { type: "upsert_director_subject" as const, subject: { ...subject, pictureBindings: next } };
+    if (primary.some(b => b.assetId === assetId && b.sourceNode?.projectId === canvasId && b.sourceNode?.nodeId === nodeId)) return undefined;
+    if (primary.length) {
+        const [b] = primary;
+        if (primary.length !== 1 || b.assetId !== assetId || b.selection?.mode !== "node_selection" ||
+            b.sourceNode?.projectId !== canvasId || b.provides.length !== 1) return undefined;
+        return { type: "upsert_director_subject" as const, subject: { ...subject, pictureBindings: pictureBindings.map(old =>
+            old === b ? { ...b, sourceNode: { projectId: canvasId, nodeId } } : old) } };
+    }
+    const bindingId = 'picture:' + String(subject.id) + ':' + encodeURIComponent(canvasId) + ':' + encodeURIComponent(nodeId);
+    if (pictureBindings.some(b => b.id === bindingId)) return undefined;
+    return { type: "upsert_director_subject" as const, subject: { ...subject, pictureBindings: [...pictureBindings, {
+        id: bindingId, assetId, sourceNode: { projectId: canvasId, nodeId },
+        selection: { mode: "node_selection" }, provides: [purpose],
+        retain: [kind === "scene" ? "场景环境与布局" : kind === "prop" ? "道具身份、形状与材质" : "主体身份与已登记外观"],
+        exclude: ["姿势、机位与背景"], applicableState: {}, defaultFor: [purpose],
+    }] } };
 }
 type SharedIdentityResolution = { productionAssetId: string; canonicalName: string; aliases: string[] };
 type SharedIdentitySource = { dramaId?: string; assetId?: string; sourceProjectId?: string; sourceNodeId?: string };
@@ -153,21 +158,29 @@ export function entityNodeOperations(project: Record<string, any>, data: Episode
             characterVoiceAssetId: String(voice.assetId || ""),
         } : {};
         const imageProjection = subjectImageForEntity(project, data.director!.source as Record<string, any>, owner, entity);
-        const linkedPlan = planRows.find(plan => String(plan.entity_id || plan.id || plan.asset_id || "") === entity.entityId && plan.sharedSource);
+        const linkedPlan = planRows.find(plan => plan.kind === entity.kind && String(plan.entity_id || plan.id || plan.asset_id || "") === entity.entityId && plan.sharedSource);
         const sharedSource = linkedPlan?.sharedSource as { dramaId?: string; assetId?: string; sourceProjectId?: string; sourceNodeId?: string } | undefined;
-        const sharedAssetReference = sharedSource?.dramaId && sharedSource.assetId && sharedSource.sourceProjectId && sharedSource.sourceNodeId
+        const sharedAssetReference = !(sharedSource?.sourceProjectId === project.id && sharedSource?.sourceNodeId === member.nodeId) && sharedSource?.dramaId && sharedSource.assetId && sharedSource.sourceProjectId && sharedSource.sourceNodeId
             ? { dramaId: sharedSource.dramaId, assetId: sharedSource.assetId, sourceProjectId: sharedSource.sourceProjectId, sourceNodeId: sharedSource.sourceNodeId, writeThrough: true }
             : undefined;
+        // Only the formal shared owner may nominate an asset ID for an original card.
+        // A layout-only projection has no write authority and can never mint a hashed asset.
+        const plans=planRows.filter(p=>p.kind===entity.kind && String(p.entity_id||p.id||p.asset_id||"")===entity.entityId);
+        const primary=plans.filter(p=>!p.sharedSource && p.canvas_scope==="shared");
+        const role=owner.kind==="canvas" && owner.id===project.id && !node?.metadata?.sharedLibraryAssetId ? {
+            directorNodeRole: primary.length===1 && plans.length===1 ? "formal-source" : "projection",
+            ...(primary.length===1 && plans.length===1 ? {directorSourceAssetId:String(primary[0].asset_id||primary[0].id||"")} : {}),
+        } : {};
         const aliases = entityAliases(data.director!.source as Record<string, any>, characterRow, linkedPlan, node);
         const aliasProjection = entity.kind === "character" && aliases.length ? { characterAliases: aliases } : {};
         const resolvedIdentity = resolver?.(entity.kind, entity.name, aliases, sharedSource);
         const backfill = resolvedIdentity ? identityBackfill(entity.kind, resolvedIdentity, node) : undefined;
         if (!node) return [{ type: "add_node", id: member.nodeId, nodeType: entity.kind, title: entity.name, position: member.position, width: member.size.width, height: member.size.height,
-            metadata: { productionEntity: binding, [nameKey]: entity.name, [descriptionKey]: entity.description, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size,
+            metadata: { ...role, productionEntity: binding, [nameKey]: entity.name, [descriptionKey]: entity.description, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size,
                 ...aliasProjection, ...(sharedAssetReference ? { sharedAssetReference } : {}), ...voiceProjection, ...(imageProjection || {}), ...(backfill || {}) } }];
         if (node.type !== entity.kind) throw new Error("制作实体节点类型冲突，未覆盖原节点");
         if (node.metadata?.productionEntity && JSON.stringify(node.metadata.productionEntity) !== JSON.stringify(binding)) throw new Error("制作实体节点来源冲突");
-        const metadata: Record<string, any> = { productionEntity: binding, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size, ...aliasProjection };
+        const metadata: Record<string, any> = { ...role, productionEntity: binding, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size, ...aliasProjection };
         Object.assign(metadata, voiceProjection);
         if (backfill) Object.assign(metadata, backfill);
         if (sharedAssetReference) metadata.sharedAssetReference = sharedAssetReference;
@@ -223,8 +236,9 @@ export function removedSharedEntityNodeOperations(project: Record<string, any>, 
 }
 
 /** Delete the episode-owned entity node when its Subject registration is removed. */
-export function removedSubjectEntityNodeOperations(project: Record<string, any>, before: EpisodeProductionData | undefined, after: EpisodeProductionData, owner: Owner): CanvasOperation[] {
-    if (!before?.director || !after.director) return [];
+export function removedSubjectEntityNodeOperations(project: Record<string, any>, before: EpisodeProductionData | undefined, after: EpisodeProductionData, owner: Owner, preserveSharedSources = false): CanvasOperation[] {
+    // Removing a subject registration may delete its episode projection, never the library source itself.
+    if (preserveSharedSources || !before?.director || !after.director) return [];
     const nextSubjects = new Set((Array.isArray(after.director.source.subject_registry) ? after.director.source.subject_registry : []).map((subject: Record<string, any>) => String(subject.id || "")));
     return (Array.isArray(before.director.source.subject_registry) ? before.director.source.subject_registry : []).flatMap((subject: Record<string, any>): CanvasOperation[] => {
         if (nextSubjects.has(String(subject.id || ""))) return [];
@@ -250,7 +264,7 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
     const table = episode ? "episode_productions" : "canvas_productions", column = episode ? "episode_id" : "project_id";
     const row = db.db.prepare(`SELECT revision,draft_json FROM ${table} WHERE ${column}=?`).get(owner.id) as { revision: number; draft_json: string } | undefined;
     if (!row) return empty;
-    const draft = JSON.parse(row.draft_json) as EpisodeProductionData;
+    const draft = decodeStoredJson<EpisodeProductionData>(row.draft_json);
     if (!draft.director) return empty;
     const previousSource = structuredClone(draft.director.source);
     let changed = false;
@@ -374,7 +388,7 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
 }
 
 /** Keep explicit H3 references to scene nodes current in the same canvas transaction. */
-export function syncH3SceneImageReferences(before: Record<string, any>, after: Record<string, any>): CanvasOperation[] {
+export function syncH3SceneImageReferences(before: Record<string, any>, after: Record<string, any>, protectedBindings: ReadonlySet<string> = new Set()): CanvasOperation[] {
     const scenes = new Map<string, Record<string, any>>();
     for (const oldNode of nodes(before)) {
         if (oldNode.type !== "scene") continue;
@@ -392,7 +406,8 @@ export function syncH3SceneImageReferences(before: Record<string, any>, after: R
             let referencesChanged = false;
             const nextReferences = references.map((reference: Record<string, any>) => {
                 const image = scenes.get(String(reference.sourceNodeId || ""));
-                if (!image || reference.role !== "scene" || reference.mediaType !== "image") return reference;
+                if (!image || reference.role !== "scene" || reference.mediaType !== "image"
+                    || reference.resultSelectionPolicy?.mode === "selected_result" || protectedBindings.has(String(reference.pictureBindingId || ""))) return reference;
                 const next: Record<string, any> = { ...reference, url: String(image.url || ""), storageKey: String(image.storageKey || ""), mimeType: String(image.mimeType || "image/png") };
                 if (["url", "storageKey", "mimeType"].every(key => String(reference[key] || "") === String(next[key] || ""))) return reference;
                 referencesChanged = true;

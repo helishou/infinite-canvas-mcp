@@ -9,7 +9,7 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
     fetchBackendDramaEpisodes,
     fetchDramaStage,
-    fetchEpisodeProduction,
+    fetchEpisodeProduction, fetchProductionOperationReceipt, preflightStudioAssetCreate,
     commitStudioFinal, type StudioFinalCompose,
     fetchStudioClipVideoModels,
     saveStudioClipVideoModels,
@@ -74,6 +74,8 @@ import { createManualDirectorAsset } from "@/pages/drama/manual-director-assets"
 import { fetchSettings } from "@/services/settings-api";
 import { resolveModelForCapability, resolvePreferredTextModel, useConfigStore } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
+import { getI18n } from "react-i18next";
+import { sourceOptions, selectedSourceCommand, receiptContainsSource, type SourceCommand, type HandleSourceRecovery, type SourceChoice } from "./studio-shared-source-recovery";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/adapt";
@@ -1439,7 +1441,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 再映射为 create_manual_director_asset op 写入制作稿；已有同名设定跳过（只填空不覆盖）。
      * 返回新建档数量和可能的降级原因；仅建档，不提交参考图。
      */
-    const extractEpisodeAssets = async (targetId: string, instruction?: string, opts?: { model?: string; reasoningEffort?: string }) => {
+    const extractEpisodeAssets = async (targetId: string, instruction?: string, opts?: { model?: string; reasoningEffort?: string; sharedCanvasId?: string; onSourceRecovery?: HandleSourceRecovery }) => {
         const ep = rawEpisodes.find((item) => item.id === targetId);
         const prod = (prodByEpisodeId.get(targetId) || (await fetchEpisodeProduction(targetId)).production);
         if (!ep || !prod) throw new Error("制作稿尚未就绪");
@@ -1499,7 +1501,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         }, { chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
 
         // 映射为 create_manual_director_asset op：逐条建，每条重取 revision（乐观锁）。
-        let created = 0;
+        let created = 0, skipped = 0;
         const nameSet = new Set(existingNames.map((n) => n.trim()));
         for (const item of extracted) {
             if (nameSet.has(item.name.trim())) continue;
@@ -1523,12 +1525,64 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 { type: "set_director_brief", brief: `《${ep.title || `第 ${ep.episodeNumber} 集`}》；本集设定从已保存剧本中提取。` },
                 operation,
             ];
-            await editEpisodeProduction(targetId, fresh.revision, operations);
+            const original: SourceCommand = { episodeId: targetId, expectedRevision: fresh.revision, ops: operations, operationId: nanoid() };
+            const submit = (cmd: SourceCommand) => editEpisodeProduction(targetId, cmd.expectedRevision, cmd.ops, cmd.operationId);
+            try { await submit(original); } catch (error) {
+                const scope = { dramaId: dramaId || "", projectId: opts?.sharedCanvasId || "" };
+                const options = error instanceof BackendApiError && [400, 409].includes(error.status) && !error.details.committed
+                    ? sourceOptions(error.details, original.ops, scope) : undefined;
+                if (!options || !opts?.onSourceRecovery) throw error;
+                const t = (key: string) => getI18n().t(key);
+                let refreshedByWrite: typeof options | undefined;
+                let current = options;
+                let uncertain: SourceCommand | undefined;
+                const unverified = (key: string) => Object.assign(new Error(t(key)), { unverified: true });
+                const resolveReceipt = async (command: SourceCommand) => {
+                    const found = await fetchProductionOperationReceipt(targetId, command.operationId);
+                    if (found.ok !== true) throw unverified("studioSource.uncertain");
+                    if (!found.found) return false;
+                    if (!receiptContainsSource(command, found.production)) throw unverified("studioSource.mismatch");
+                    return true;
+                };
+                const apply = async (choice: SourceChoice) => {
+                    const checking = Boolean(uncertain);
+                    const cmd = uncertain || selectedSourceCommand(original, current, choice, nanoid());
+                    if (checking) {
+                        try { if (await resolveReceipt(cmd)) { uncertain = undefined; return; } }
+                        catch (e) { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { unverified: true }); }
+                        // After a negative read the only permitted retry is the identical command and original ID.
+                    }
+                    let response: Awaited<ReturnType<typeof submit>>;
+                    try { response = await submit(cmd); }
+                    catch (e) {
+                        if (e instanceof BackendApiError && e.status >= 400 && e.status < 500 && !e.details.committed) {
+                            uncertain = undefined;
+                            refreshedByWrite = sourceOptions(e.details, original.ops, scope);
+                            throw new Error(String(e.details.error || e.message));
+                        }
+                        uncertain = cmd;
+                        try { if (await resolveReceipt(cmd)) { uncertain = undefined; return; } } catch { /* keep the exact command */ }
+                        throw unverified("studioSource.uncertain");
+                    }
+                    if (response.ok !== true || !receiptContainsSource(cmd, response.production)) { uncertain = cmd; throw unverified("studioSource.mismatch"); }
+                    uncertain = undefined;
+                };
+                const decision = await opts.onSourceRecovery({ episodeId: targetId, name: item.name, options, apply,
+                    refresh: async () => {
+                        if (uncertain) throw unverified("studioSource.uncertain");
+                        if (refreshedByWrite) { current = refreshedByWrite; refreshedByWrite = undefined; return current; }
+                        const check = await preflightStudioAssetCreate(targetId, original);
+                        const next = sourceOptions(check.preflight, original.ops, scope);
+                        if (!next) throw Error(t("studioSource.refreshFailed"));
+                        current = next; return next;
+                    } });
+                if (decision === "skip") { skipped++; continue; }
+            }
             nameSet.add(item.name.trim());
             created += 1;
         }
         await refreshEpisode(targetId);
-        return { created, warning };
+        return { created, warning, skipped };
     };
 
     /**

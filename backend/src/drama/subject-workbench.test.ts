@@ -783,11 +783,18 @@ test("switching to an entity used by another Subject swaps bindings and preserve
     const current = service.get("ep"), subject = (current.draft.director!.source.subject_registry as any[]).find(item => item.id === "P")!;
     const selectedNode = productionLayoutStableId("production-entity", "episode", "ep", "character", "P2");
     const nextBinding = { id: "P_SELECTED_P2", assetId: "A2", sourceNode: { projectId: "CANVAS_EP", nodeId: selectedNode }, selection: { mode: "node_selection" }, provides: ["identity"], retain: ["selected identity"], exclude: [], applicableState: {}, defaultFor: ["identity"] };
-    const saved = service.edit("ep", { operationId: "swap-subject-bindings", expectedRevision: current.revision, ops: [{ type: "upsert_director_subject", subject: { ...subject, entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "P2" }, pictureBindings: [nextBinding] } }] });
+    const invalid = {operationId:"implicit-swap",expectedRevision:current.revision,ops:[{type:"upsert_director_subject",subject:{...subject,entityRef:{ownerKind:"episode",ownerId:"ep",kind:"character",id:"P2"},pictureBindings:[nextBinding]}}]};
+    assert.throws(()=>service.edit("ep",invalid), /SHARED_SOURCE_OCCUPIED/);
+    assert.deepEqual(service.get("ep").draft,current.draft);
+    const oldSecond = (current.draft.director!.source.subject_registry as any[]).find(s=>s.id === "OTHER");
+    const saved = service.edit("ep", {operationId:"swap-subject-bindings",expectedRevision:current.revision,ops:[{type:"swap_subject_entities_v2",
+        left:{subjectId:"P",assetPlanId:"A1",entityRef:subject.entityRef,source:null,pictureBindings:subject.pictureBindings},
+        right:{subjectId:"OTHER",assetPlanId:"A2",entityRef:oldSecond.entityRef,source:null,pictureBindings:oldSecond.pictureBindings},leftSelection:null,rightSelection:null,
+        picturePairs:[{leftId:"P_ID",rightId:"P2_ID"}],confirmed:true}] });
     const subjects = saved.draft.director!.source.subject_registry as any[];
     assert.equal(subjects.find(item => item.id === "P")!.entityRef.id, "P2");
     assert.equal(subjects.find(item => item.id === "OTHER")!.entityRef.id, "P");
-    assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["P_SELECTED_P2"]);
+    assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[0].pictureBindingIds, ["P2_ID"]);
     assert.deepEqual((saved.draft.director!.source.shots as any[])[0].subject_usages[1].pictureBindingIds, ["P_ID"]);
 });
 

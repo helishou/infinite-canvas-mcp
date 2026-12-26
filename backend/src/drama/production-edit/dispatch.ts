@@ -2,6 +2,7 @@ import { type EpisodeProductionData, type ProductionOperation } from "@basketiku
 import { type EditContext, type Op } from "./contract.js";
 import * as source from "./source.js";
 import * as subjects from "./subjects.js";
+import { applySubjectSourceCommand, rejectUnsafeRebind } from "./subject-source.js";
 import * as shots from "./shots.js";
 import * as scenes from "./scenes.js";
 import * as storyboard from "./storyboard.js";
@@ -33,6 +34,9 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_director_workflow": return source.setWorkflow(draft, op);
 
         case "upsert_director_subject": return subjects.upsertSubject(draft, op, ctx);
+        case "repair_subject_source_alias_v2":
+        case "change_subject_shared_source_v2":
+        case "swap_subject_entities_v2": return applySubjectSourceCommand(draft, op, ctx);
         case "repair_director_subject_bindings": return subjects.repairSubjectBindings(draft);
         case "apply_director_identity_picture_suggestions": return applyIdentityPictureSuggestions(draft, op, ctx);
         case "create_manual_director_asset": return subjects.createManualAsset(draft, op, ctx);
@@ -90,9 +94,8 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
 
         // Archive is committed on the record; it does not mutate the candidate during preview.
         case "set_archived":
-        // Legacy wire shape: no implicit rebinding. Actual changes use upsert_director_subject.
-        case "rebind_director_subject":
             return;
+        case "rebind_director_subject": return rejectUnsafeRebind();
         default:
             return assertNever(op);
     }

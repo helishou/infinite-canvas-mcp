@@ -9,15 +9,17 @@ import {
     fetchEpisodeProductionVersions,
     restoreEpisodeProduction,
     fetchProductionSharedAssets,
-    request,
     backendMediaUrl,
     type EpisodeProduction,
     type ApprovedSharedAsset,
 } from "@/services/backend-api";
 import { cn } from "@/lib/utils";
+import { adoptSharedImage, AdoptionOutcomeUnknown, currentSharedImage } from "./studio-shared-image-adoption";
+import { StudioSharedSourcePicker } from "./studio-shared-source-picker";
+import type { HandleSourceRecovery, StudioSourceRecovery } from "./studio-shared-source-recovery";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
-import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, type StudioScope } from "./studio-queries";
+import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSharedCanvasQuery, type StudioScope } from "./studio-queries";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { selectAssetExtractionEpisode, type StudioAssetExtractionResult } from "./studio-asset-extraction";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
@@ -424,42 +426,48 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
 /** 单资产版本记录：assetVersions 是 ApprovedSharedAsset[]，storageKey 是真实图片。
  *  用真实存在的版本行做并排对比 + 点击放大；只有一个版本时显示单张，不编造 before/after。
  *  采纳走与 studio-cast-panel adoptImage 相同的真链 POST /drama/pipeline/assets/adopt-shared-image。 */
-function AssetVersionCompare({ versions, loading = false, onAdopted }: { versions: ApprovedSharedAsset[]; loading?: boolean; onAdopted?: () => void }) {
+function AssetVersionCompare({ versions, canvas, loading = false, onAdopted }: { versions: ApprovedSharedAsset[]; canvas?: Record<string, unknown>; loading?: boolean; onAdopted?: () => void }) {
     const { message } = App.useApp();
+    const { t } = useTranslation();
     const [leftId, setLeftId] = useState("");
     const [rightId, setRightId] = useState("");
     const [preview, setPreview] = useState<ApprovedSharedAsset | null>(null);
     const [adoptingId, setAdoptingId] = useState("");
-    const [adoptedId, setAdoptedId] = useState("");
+    const [adopted, setAdopted] = useState<{ row: ApprovedSharedAsset; revision: number }>();
 
     const ordered = useMemo(
         () => [...versions].sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))),
         [versions],
     );
-    // 「当前采用」以真实 reviewStatus=approved 为准；本地刚采纳的版本次之；都没有时退回最新一条。
-    const current = ordered.find((v) => v.reviewStatus === "approved") || ordered.find((v) => v.id === adoptedId) || ordered[0];
-
-    // adopt-shared-image 的 strict schema 要 projectId/nodeId/storageKey（assetId 可选）：
-    // 版本行的 sourceProjectId/sourceNodeId 正是共享画布 canonical 定位，assetId/storageKey 也在行内。
-    // 缺任一项就不显示按钮，不伪造请求。sourceVersion 只是本行真值标签，schema 不接收，不硬塞。
-    const canAdopt = (v: ApprovedSharedAsset) => Boolean(v.storageKey && v.sourceProjectId && v.sourceNodeId && v.assetId);
-
+    // Approval belongs to the version review, not to current canvas selection.
+    const sourceNodes = useMemo(() => new Map((Array.isArray(canvas?.nodes) ? canvas.nodes : [])
+        .filter(n => n && ["character","scene","prop"].includes(n.type)).map(n => [String(n.id), n] as const)), [canvas]);
+    const canAdopt = (v: ApprovedSharedAsset) => Boolean(v.storageKey && v.sourceProjectId === canvas?.id && v.assetId && sourceNodes.has(v.sourceNodeId));
+    const isCurrent = (v: ApprovedSharedAsset) => {
+        if (!canAdopt(v)) return false;
+        if (adopted && adopted.revision > Number(canvas?.revision ?? -1)
+                && adopted.row.sourceProjectId === v.sourceProjectId && adopted.row.sourceNodeId === v.sourceNodeId)
+            return adopted.row.storageKey === v.storageKey;
+        return currentSharedImage(sourceNodes.get(v.sourceNodeId)) === v.storageKey;
+    };
+    const current = ordered.find(isCurrent);
     const handleAdopt = async (v: ApprovedSharedAsset) => {
-        if (!canAdopt(v) || v.reviewStatus === "approved" || v.id === adoptedId) return;
+        if (!canAdopt(v) || isCurrent(v)) return;
         setAdoptingId(v.id);
         try {
-            await request("POST", "/drama/pipeline/assets/adopt-shared-image", {
+            const adoption = await adoptSharedImage({
                 projectId: v.sourceProjectId,
                 nodeId: v.sourceNodeId,
                 storageKey: v.storageKey,
                 assetId: v.assetId,
                 imageId: `adopted:version:${v.id}`,
             });
-            setAdoptedId(v.id);
-            message.success(`已采纳 v${v.sourceVersion} 的参考图并锁定，消费分集按此图生成`);
+            if (!adoption.currentSelectionChanged) setAdopted({ row: v, revision: adoption.canvasRevision });
+            message.success(adoption.currentSelectionChanged ? t("studioSource.adoptedChanged") : adoption.recoveredByRead ? t("studioSource.adoptedRead") : adoption.projectionPending ? t("studioSource.adoptedPending") : `已采纳 v${v.sourceVersion} 的参考图并锁定，消费分集按此图生成`);
             onAdopted?.();
         } catch (error) {
-            message.error(`采纳失败：${(error as Error).message}`);
+            if (error instanceof AdoptionOutcomeUnknown) message.warning(t("studioSource.adoptionUnknown"));
+            else message.error(`采纳失败：${(error as Error).message}`);
         } finally {
             setAdoptingId("");
         }
@@ -516,7 +524,7 @@ function AssetVersionCompare({ versions, loading = false, onAdopted }: { version
                                     <ZoomIn className="absolute bottom-2 right-2 size-3.5 rounded bg-background/80 text-foreground" aria-hidden />
                                 </>
                             ) : <ImageIcon className="size-6 opacity-40" aria-hidden />}
-                            {v.id === current?.id ? (
+                            {isCurrent(v) ? (
                                 <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-background/85 px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                                     <Check className="size-3" /> 当前采用
                                 </span>
@@ -528,12 +536,12 @@ function AssetVersionCompare({ versions, loading = false, onAdopted }: { version
                             <span className="text-[10px] text-muted-foreground">{v.createdAt ? new Date(v.createdAt).toLocaleString() : "—"}</span>
                             {canAdopt(v) ? (
                                 <button type="button"
-                                    disabled={v.reviewStatus === "approved" || v.id === adoptedId || Boolean(adoptingId)}
-                                    title={v.reviewStatus === "approved" || v.id === adoptedId ? "该版本已是当前采用，不重复采纳" : `采纳 v${v.sourceVersion} 的参考图并锁定到共享资产`}
+                                    disabled={isCurrent(v) || Boolean(adoptingId)}
+                                    title={isCurrent(v) ? "该版本已是当前采用，不重复采纳" : `采纳 v${v.sourceVersion} 的参考图并锁定到共享资产`}
                                     onClick={() => void handleAdopt(v)}
                                     className="mt-1 flex h-6 w-fit cursor-pointer items-center gap-1 rounded border border-primary/40 bg-primary/5 px-2 text-[10px] text-primary transition hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50">
                                     <CheckCircle2 className="size-3" />
-                                    {adoptingId === v.id ? "采纳中…" : v.reviewStatus === "approved" || v.id === adoptedId ? "当前采用" : "采纳此版本"}
+                                    {adoptingId === v.id ? "采纳中…" : isCurrent(v) ? "当前采用" : "采纳此版本"}
                                 </button>
                             ) : null}
                         </div>
@@ -650,7 +658,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     voiceProfiles?: StudioVoiceProfile[];
     onVoiceProfilesChange?: (update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[]) => void;
     /** 影策资产段：从本集剧本提取设定并建档，返回新建数量。 */
-    onExtractAssets?: (episodeId: string) => Promise<StudioAssetExtractionResult>;
+    onExtractAssets?: (episodeId: string, recover: HandleSourceRecovery) => Promise<StudioAssetExtractionResult>;
     /** 外部指定初始子视图（段编辑弹窗「按集核查」直达 audit）。 */
     initialSub?: SubView;
     /** 设置页「重做参考图」跳转时预选的资产分类。 */
@@ -670,6 +678,21 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const directorAssetKey = focusAsset && "episodeId" in focusAsset ? JSON.stringify(focusAsset) : undefined;
     useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub, directorAssetKey]);
     const [extractEp, setExtractEp] = useState("");
+    const [sourceIssue, setSourceIssue] = useState<StudioSourceRecovery>();
+    const pendingChoice = useRef<{ resolve: (result: "skip" | "applied") => void; reject: (error: Error) => void } | null>(null);
+    const alive = useRef(false);
+    useEffect(() => {
+        alive.current = true;
+        return () => { alive.current = false; pendingChoice.current?.reject(new Error("Asset editor closed")); pendingChoice.current = null; };
+    }, []);
+    const recover: HandleSourceRecovery = issue => new Promise((resolve, reject) => {
+        if (!alive.current || pendingChoice.current) return reject(new Error("Asset editor unavailable"));
+        pendingChoice.current = { resolve, reject }; setSourceIssue(issue);
+    });
+    const finishSourceChoice = (applied: boolean) => {
+        pendingChoice.current?.resolve(applied ? "applied" : "skip");
+        pendingChoice.current = null; setSourceIssue(undefined);
+    };
     const [extracting, setExtracting] = useState(false);
     const [extractFeedback, setExtractFeedback] = useState<{ kind: "warning" | "success" | "error"; text: string }>();
     const [auditEp, setAuditEp] = useState("");
@@ -707,6 +730,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const auditError = auditQuery.isError ? "请重试，当前无法判断本集使用了哪些资产。" : null;
 
     const versionId = sub === "versions" && episodes.some(ep => ep.id === verEp) ? verEp : "";
+    const versionCanvas = useQuery({ ...studioSharedCanvasQuery(scope, sharedAssetCanvasId), enabled: connected && !!versionId && !!sharedAssetCanvasId });
     const versionQuery = useQuery({
         queryKey: studioEpisodeKey(scope, versionId, "versions"),
         enabled: connected && !!versionId,
@@ -725,6 +749,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const verRight = right ?? versions[0]?.version ?? null;
     const verLeft = left ?? versions[1]?.version ?? versions[0]?.version ?? null;
     const handleAssetAdopted = () => {
+        void versionCanvas.refetch();
         onChanged();
     };
 
@@ -760,8 +785,10 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
         setExtracting(true);
         setExtractFeedback(undefined);
         try {
-            const { created, warning } = await onExtractAssets(extractionEpisodeId);
-            if (warning) {
+            const { created, skipped, warning } = await onExtractAssets(extractionEpisodeId, recover);
+            if (skipped) {
+                setExtractFeedback({ kind: "warning", text: t("studioSource.partial", { created, skipped }) + (warning ? " · " + warning : "") });
+            } else if (warning) {
                 setExtractFeedback({ kind: "warning", text: created > 0
                     ? `模型提取未完成，仅从分镜线索新增 ${created} 项待补设定。原因：${warning}`
                     : `模型提取未完成，分镜线索也没有可新增的设定。原因：${warning}` });
@@ -834,6 +861,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                 </p>
             ) : null}
 
+            {sourceIssue && <StudioSharedSourcePicker key={sourceIssue.episodeId + ":" + sourceIssue.name} issue={sourceIssue} finish={finishSourceChoice} />}
             {sub === "library" ? (
                 <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} onVoiceProfilesChange={onVoiceProfilesChange} initialKind={initialKind} focusAsset={focusAsset} />
             ) : sub === "audit" ? (
@@ -859,7 +887,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                         </select>
                         <span className="ml-auto text-[11px] text-muted-foreground max-md:w-full">发布/回滚会写制作稿 revision</span>
                     </div>
-                    {versionQuery.isFetching ? (
+                    {versionQuery.isFetching && !versionQuery.data ? (
                         <AuditStateView icon={LoaderCircle} title="读取版本记录…" description="正在读取本集制作稿版本与单资产版本。" loading />
                     ) : versions.length || assetVersions.length || assetVersionQuery.isFetching ? (
                         <>
@@ -901,7 +929,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                                     </div>
                                 </>
                             ) : null}
-                            {assetVersions.length || assetVersionQuery.isFetching ? <AssetVersionCompare versions={assetVersions} loading={assetVersionQuery.isFetching} onAdopted={handleAssetAdopted} /> : null}
+                            {assetVersions.length || assetVersionQuery.isFetching ? <AssetVersionCompare key={versionId} canvas={versionCanvas.data} versions={assetVersions} loading={assetVersionQuery.isFetching && !assetVersions.length} onAdopted={handleAssetAdopted} /> : null}
                         </>
                     ) : (
                         <AuditStateView icon={History} title="本集还没有发布版本" description="在分镜改编里点「写稿」发布后会出现版本记录。" />

@@ -1,0 +1,134 @@
+import {encodeStoredJson} from "../json-storage.js";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {DatabaseSync} from "node:sqlite";
+import {BackendDatabase, type Asset} from "../db.js";
+import {ensureProductionCanvas} from "./production-canvas.js";
+import {sourceOf} from "../canvas/drama-asset-library.js";
+import {registerPrimaryEntity,resolveExactSharedIdentity,searchSharedIdentityCandidates} from "./shared-identity.js";
+import {requireNewSharedAssetSource,sharedAssetVersionsForAsset,resolveSharedIdentity} from "./shared-assets.js";
+const folder = (db:BackendDatabase,id="drama")=>db.upsertCanvasFolder({id,name:id,isDrama:true,createdAt:"now"});
+const asset=(id:string,kind="character"):Asset=>({id,kind,title:"凤凌霄",dramaId:"drama",coverUrl:"",tags:[],folderId:null,note:null,source:"studio",metadata:{},data:{description:"景",images:[{storageKey:"image:same"}]},createdAt:"now",updatedAt:"now"});
+const count=(db:BackendDatabase,table:string)=>db.db.prepare("SELECT count(*) AS n FROM "+table).get()!.n;
+
+test("exact address, different namespaces, ambiguity, flat aliases and duplicate proof; source revisions survive unrelated changes and restart",t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"id-proof-"));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const filename=path.join(dir,"runtime.sqlite");let db=new BackendDatabase(filename);
+ try {
+  folder(db);folder(db,"other");const other=ensureProductionCanvas(db,"shared-assets","other");
+  const a=sourceOf(db.upsertAsset(asset("MANUAL_A")))!,b=sourceOf(db.upsertAsset(asset("MANUAL_B")))!;
+  db.upsertAsset(asset("SCENE","scene"));const owner={kind:"canvas" as const,id:a.sourceProjectId};
+  const exact=(input:Partial<Parameters<typeof resolveExactSharedIdentity>[1]>)=>resolveExactSharedIdentity(db,{consumerOwner:owner,kind:"character",...input});
+  assert.equal(searchSharedIdentityCandidates(db,{consumerOwner:owner,kind:"character",name:"凤凌霄"}).length,2);
+  assert.equal(exact({}).status,"missing");assert.equal(resolveSharedIdentity(db,"drama","character","凤凌霄"),undefined);
+  assert.equal(exact({...a,assetId:b.assetId}).status,"conflict");assert.equal(exact({...a,assetId:"not-a-real-id"}).status,"conflict");
+  assert.equal(exact({...a,consumerOwner:{kind:"canvas",id:other.project.id}}).status,"forbidden");
+  assert.notEqual(exact({...a,kind:"scene"}).status,"resolved");
+  db.db.exec("BEGIN");registerPrimaryEntity(db,"character",a,"ACTOR_ID");
+  db.db.prepare("INSERT INTO shared_asset_aliases VALUES(?,?,?,?,?,?,?)").run("drama","character","asset","","legacy-A","MANUAL_A","proven legacy row");
+  db.db.prepare("INSERT INTO shared_asset_aliases VALUES(?,?,?,?,?,?,?)").run("drama","character","node",a.sourceProjectId,"old-node","MANUAL_A","verified address");
+  db.db.exec("COMMIT");
+  const ev=exact({entityRef:{kind:"character",id:"ACTOR_ID"},assetId:"legacy-A",sourceProjectId:a.sourceProjectId,sourceNodeId:"old-node"});
+  assert.equal(ev.status,"resolved");if(ev.status!=="resolved")return;
+  assert.deepEqual(ev.canonical,a);assert.equal(ev.matchedBy,"verified-alias");
+  for(const [id,target] of [["MANUAL_A","MANUAL_A"],["MANUAL_B","MANUAL_A"],["chain","legacy-A"]])assert.throws(()=>db.db.prepare("INSERT INTO shared_asset_aliases VALUES(?,?,?,?,?,?,?)").run("drama","character","asset","",id,target,"bad"));
+  db.applyCanvasProjectOperations(b.sourceProjectId,undefined,[{type:"update_node",id:b.sourceNodeId,metadata:{characterDescription:"别处改动"}}]);
+  assert.deepEqual(exact({assetId:a.assetId}),{...ev,matchedBy:"canonical"});
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterDescription:"新的"}}]);
+  const changed=exact({...a});assert.equal(changed.status,"resolved");if(changed.status==="resolved")assert.ok(changed.sourceRevision>ev.sourceRevision);
+  db.close();db=new BackendDatabase(filename);
+  assert.deepEqual(exact(a),changed);assert.equal(count(db,"shared_asset_identities"),3);
+  assert.throws(()=>db.deleteAsset(a.assetId));
+ }finally{db.close();}
+});
+
+test("existing ordinary shared card saved into library keeps original physical node, canonical, geometry and history",()=>{
+ const db=new BackendDatabase(":memory:");try{
+  folder(db);const {project}=ensureProductionCanvas(db,"shared-assets","drama");
+  const node={type:"add_node" as const,id:"local-card",nodeType:"character",position:{x:345,y:321},metadata:{characterName:"凤凌霄",generatedImageHistory:[{storageKey:"image:keep",taskId:"past"}]}};
+  db.applyCanvasProjectOperations(project.id,undefined,[node]);
+  const first=db.listSharedAssetRecordsForProject(project.id)[0];
+  const command={operationId:"save-explicit",canvasSource:{projectId:project.id,nodeId:node.id}};
+  const a=db.upsertAsset(asset("new-directory-id"),command);const replay=db.upsertAsset(asset("new-directory-id"),command);
+  assert.equal(a.id,first.id);assert.equal(replay.id,first.id);
+  assert.equal(db.listSharedAssetRecordsForProject(project.id).length,1);
+  const list=db.getCanvasProject(project.id)!.nodes as any[];assert.equal(list.length,1);assert.deepEqual(list[0].position,node.position);
+  assert.deepEqual(list[0].metadata.generatedImageHistory,node.metadata.generatedImageHistory);
+  const r=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:project.id},kind:"character",assetId:"new-directory-id"});
+  assert.equal(r.status,"resolved");if(r.status==="resolved")assert.equal(r.canonical.assetId,first.id);
+ }finally{db.close();}
+});
+
+test("insert failure after materialisation rolls back canonical, directory, canvas, outbox and receipt together",()=>{
+ const db=new BackendDatabase(":memory:");try{
+  folder(db);const p=ensureProductionCanvas(db,"shared-assets","drama").project;
+  const before=["shared_asset_identities","assets","shared_library_receipts","canvas_operation_batches","shared_asset_projection_outbox"].map(t=>count(db,t));
+  db.db.exec("CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON shared_library_receipts BEGIN SELECT RAISE(ABORT,'fixture only'); END");
+  assert.throws(()=>db.upsertAsset(asset("A"),{operationId:"fault"}),/fixture only/);
+  assert.deepEqual(["shared_asset_identities","assets","shared_library_receipts","canvas_operation_batches","shared_asset_projection_outbox"].map(t=>count(db,t)),before);
+  assert.deepEqual(db.getCanvasProject(p.id)!.nodes,[]);
+  db.db.exec("DROP TRIGGER fail_receipt");
+  db.upsertAsset(asset("A"),{operationId:"fault"});assert.equal(count(db,"shared_asset_identities"),1);
+ }finally{db.close();}
+});
+
+test("v54 additive upgrade does not classify old records; no writing or guessing on read",t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"legacy-id-"));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const filename=path.join(dir,"runtime.sqlite");let db=new BackendDatabase(filename);
+ folder(db);const a=sourceOf(db.upsertAsset(asset("old")))!;
+ db.close();
+ const old=new DatabaseSync(filename);
+ old.exec("DROP TABLE shared_asset_entity_links;DROP TABLE shared_asset_aliases;DROP TABLE shared_asset_identities;UPDATE schema_migrations SET version=54 WHERE version=55");
+ const before=old.prepare("SELECT * FROM assets").all(),nodes=old.prepare("SELECT * FROM canvas_nodes").all();old.close();
+ db=new BackendDatabase(filename);
+ try{
+  assert.equal(count(db,"shared_asset_identities"),0);
+  assert.equal(resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:a.sourceProjectId},kind:"character",...a}).status,"resolved");
+  assert.equal(count(db,"shared_asset_identities"),0);
+  assert.deepEqual(db.db.prepare("SELECT * FROM assets").all(),before);assert.deepEqual(db.db.prepare("SELECT * FROM canvas_nodes").all(),nodes);
+ }finally{db.close();}
+});
+
+test("old versions are read by verified address, with original id; contradictory new bindings are rejected",()=>{
+ const db=new BackendDatabase(":memory:");try {
+  folder(db);const a=sourceOf(db.upsertAsset(asset("C")))!,b=sourceOf(db.upsertAsset(asset("OTHER")))!;
+  db.db.prepare("INSERT INTO drama_asset_versions(id,drama_id,asset_id,source_project_id,source_node_id,source_version,storage_key,sha256,snapshot_json,evidence,created_at) VALUES('prev','drama','FORMAL',?,?,3,'image:prev','sample','{}','','old')").run(a.sourceProjectId,a.sourceNodeId);
+  assert.equal(sharedAssetVersionsForAsset(db,"drama","C")[0].assetId,"FORMAL");
+  assert.deepEqual(sharedAssetVersionsForAsset(db,"drama","OTHER"),[]);
+  assert.deepEqual(requireNewSharedAssetSource(db,a.sourceProjectId,a,"character"),a);
+  assert.throws(()=>requireNewSharedAssetSource(db,a.sourceProjectId,{...a,assetId:b.assetId},"character"),/无法验证/);
+  assert.throws(()=>db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','node','foreign','old','C','bad')").run());
+  db.db.prepare("INSERT INTO production_clip_source_dependencies VALUES('episode','fake-archived','clip',?,?,'bind','FORMAL','S','identity')").run(b.sourceProjectId,b.sourceNodeId);
+  assert.throws(()=>db.deleteAsset("OTHER"),/共享素材/);
+ }finally {db.close();}
+});
+
+test("an unowned director layout projection never mints its own directory ID; the formal plan source uses its declared asset ID",()=>{
+ const db=new BackendDatabase(":memory:");try {
+  folder(db);const p=ensureProductionCanvas(db,"shared-assets","drama").project;
+  const formal={ownerKind:"canvas",ownerId:p.id,kind:"character",entityId:"FENG"};
+  db.applyCanvasProjectOperations(p.id,undefined,[{type:"add_node",id:"render-only",nodeType:"character",metadata:{
+   productionEntity:formal,productionLayoutUnitId:"entity:character:FENG",directorNodeRole:"projection"}}],{runtimeWrite:true});
+  db.applyCanvasProjectOperations(p.id,undefined,[{type:"add_node",id:"production-entity-legacy-format",nodeType:"character",metadata:{productionEntity:formal}}],{runtimeWrite:true});
+  assert.equal(db.listSharedAssetRecordsForProject(p.id).length,0); assert.equal(count(db,"shared_asset_identities"),0);
+  db.applyCanvasProjectOperations(p.id,undefined,[{type:"add_node",id:"authored-card",nodeType:"character",metadata:{
+   productionEntity:formal,productionLayoutUnitId:"entity:character:FENG",directorNodeRole:"formal-source",directorSourceAssetId:"MANUAL_FENG"}}],{runtimeWrite:true});
+  assert.deepEqual(db.listSharedAssetRecordsForProject(p.id).map(a=>a.id),["MANUAL_FENG"]);
+  db.applyCanvasProjectOperations(p.id,undefined,[{type:"update_node",id:"render-only",metadata:{characterDescription:"re-render"}}]);
+  assert.equal(count(db,"shared_asset_identities"),1);
+  assert.throws(()=>db.applyCanvasProjectOperations(p.id,undefined,[{type:"update_node",id:"render-only",metadata:{directorNodeRole:"formal-source",directorSourceAssetId:"FAKE"}}]));
+ }finally {db.close();}
+});
+
+test("canvas editor reads active draft defaults from packed SQLite storage",()=>{
+ const db=new BackendDatabase(":memory:");try {
+  folder(db);const p=ensureProductionCanvas(db,"shared-assets","drama").project;
+  const doc={settings:{},director:{assets:{hero:{nodeId:"node-hero"}},source:{},extra:"A".repeat(300_000)}};
+  const stored=encodeStoredJson(doc); assert.ok(stored instanceof Uint8Array);
+  db.db.prepare("INSERT INTO canvas_productions(project_id,draft_json,revision,published_version,updated_at) VALUES(?,?,1,0,'now')").run(p.id,stored);
+  assert.ok(Object.hasOwn(db.canvasEditorDefaults(p.id).canvasImageModels as Record<string,unknown>,"node-hero"));
+ }finally{db.close();}
+});

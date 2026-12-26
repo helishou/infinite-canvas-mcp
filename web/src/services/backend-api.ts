@@ -339,9 +339,21 @@ export type WorkAssetImport = {
     description?: string;
     aliases?: string[];
     storageKeys: string[];
+    independent?: boolean;
+    replacement?: WorkAssetReplacement;
 };
-export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[]; matchByName?: boolean; replaceExisting?: boolean }) {
-    return request<{ ok: boolean; imported: number; replaced?: number; skipped: number | Array<{ item: string; reason: string }>; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
+export type WorkAssetReplacement = {
+    targetNodeId: string; sourceAssetId: string; targetAssetId: string;
+    sourceIdentityRevision: number; sourceRevision: number;
+    targetIdentityRevision: number; targetSourceRevision: number; confirmed:true;
+};
+export type WorkAssetCandidate = {
+    sourceNodeId:string; kind:"character"|"scene"|"prop"; name:string;
+    sourceAssetId:string; sourceIdentityRevision:number; sourceRevision:number;
+    targets:Array<{targetNodeId:string;name:string;assetId:string;targetIdentityRevision:number;targetSourceRevision:number;storageKey?:string;selectable:boolean;reason?:string}>;
+};
+export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[]; matchByName?: boolean; replaceExisting?: boolean; previewOnly?: boolean }) {
+    return request<{ ok: boolean; imported: number; replaced?: number; candidates?: WorkAssetCandidate[]; skipped: number | Array<{ item: string; reason: string }>; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
         "POST",
         `/drama/projects/${encodeURIComponent(dramaId)}/import-work-assets`,
         payload,
@@ -902,6 +914,10 @@ export type StudioFinalCompose = {
 };
 export function commitStudioFinal(episodeId: string, input: StudioFinalCompose) {
     return request<{ ok: boolean; storageKey: string }>("POST", `${productionPath(episodeId)}/final-compose`, { ...input, operationId: nanoid() });
+}
+export function preflightStudioAssetCreate(episodeId: string, command: { expectedRevision: number; operationId: string; ops: ProductionOperation[] }) {
+    const { expectedRevision, operationId, ops } = command;
+    return request<{ ok: boolean; preflight: { diagnostics?: unknown[] } }>("POST", `${productionPath(episodeId)}/preflight`, { action: "edit", request: { expectedRevision, operationId, ops } });
 }
 export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/ops`, { operationId, expectedRevision, ops }); }
 // ── 段视频后处理重跑（对齐影策 ReprocessDramaSegmentVideo，本地不调模型不扣费）──────────

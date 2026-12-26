@@ -1,3 +1,4 @@
+import { adoptSharedImage, AdoptionOutcomeUnknown } from "./studio-shared-image-adoption";
 import { useQuery } from "@tanstack/react-query";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { exactDirectorEntry, type DirectorAssetFocus } from "./studio-director-asset";
@@ -22,6 +23,7 @@ import {
     fetchBackendCanvasFolders,
     importWorkAssets,
     type WorkAssetImport,
+    type WorkAssetCandidate,
     fetchDramaCastImpact,
     fetchDramaAssetVersions,
     restyleDramaCast,
@@ -482,7 +484,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [importChecked, setImportChecked] = useState<string[]>([]);
     // 影策 cast-project-import：按名匹配 / 替换同名参考图（严格保护：同名不唯一或已关联另一来源会拒绝）。
     const [importMatchByName, setImportMatchByName] = useState(true);
-    const [importReplaceExisting, setImportReplaceExisting] = useState(false);
+    const [importPreview, setImportPreview] = useState<WorkAssetCandidate[] | null>(null);
+    const [importChoices, setImportChoices] = useState<Record<string,string>>({});
+    const resetImportPreview = () => {setImportPreview(null);setImportChoices({});};
     const [importWorksLoading, setImportWorksLoading] = useState(false);
     const [importAssetsLoading, setImportAssetsLoading] = useState(false);
     const [importSubmitting, setImportSubmitting] = useState(false);
@@ -494,6 +498,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         setImportWorkId("");
         setImportAssets([]);
         setImportChecked([]);
+        resetImportPreview();
         setImportError("");
         setImportWorksLoading(true);
         void Promise.all([fetchBackendCanvasFolders(), fetchBackendProjects(true)])
@@ -551,11 +556,14 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 });
                 setImportAssets(assets);
                 setImportChecked([]);
+                resetImportPreview();
             })
             .catch(() => { if (alive) { setImportAssets([]); setImportError("读取该作品共享资产失败，请稍后重试"); } })
             .finally(() => { if (alive) setImportAssetsLoading(false); });
         return () => { alive = false; };
     }, [workImportOpen, importWorkId, importWorks]);
+
+    useEffect(() => { setImportPreview(null); setImportChoices({}); }, [importChecked, importWorkId, importMatchByName]);
 
     const handleImportWork = async () => {
         const work = importWorks.find(w => w.dramaId === importWorkId);
@@ -565,23 +573,49 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         setImportSubmitting(true);
         setImportError("");
         try {
-            const result = await importWorkAssets(dramaId, {
-                sourceDramaId: work.dramaId,
-                assets: chosen.map(({ sourceNodeId, kind, name, description, aliases, storageKeys }) => ({
-                    sourceNodeId, kind, name,
-                    ...(description ? { description } : {}),
-                    ...(aliases?.length ? { aliases } : {}),
-                    storageKeys,
-                })),
-                matchByName: importMatchByName,
-                replaceExisting: importReplaceExisting,
+            const assets: WorkAssetImport[] = chosen.map(({ sourceNodeId, kind, name, description, aliases, storageKeys }) => ({
+                sourceNodeId,kind,name,description,aliases,storageKeys,
+            }));
+            const payload={sourceDramaId:work.dramaId,assets,matchByName:importMatchByName};
+            let preview=importPreview;
+            if(importMatchByName&&!preview){
+                const check=await importWorkAssets(dramaId,{...payload,previewOnly:true});
+                if(!check.ok||!Array.isArray(check.candidates)) {setImportError("无法核实同名设定；没有改动任何素材");return;}
+                preview=check.candidates;
+                if(Array.isArray(check.skipped)&&check.skipped.length){
+                    setImportError(check.skipped.map(item=>item.item+"："+item.reason).join("\n"));
+                    return;
+                }
+                const matched=preview.filter(item=>item.targets.length>0);
+                if(matched.length){
+                    setImportPreview(preview);
+                    return; // User must choose each exact destination before any write.
+                }
+            }
+            const selected:WorkAssetImport[]=assets.flatMap(asset=>{
+                const match=preview?.find(candidate=>candidate.sourceNodeId===asset.sourceNodeId);
+                if(!match?.targets.length)return [asset];
+                const choice=importChoices[asset.sourceNodeId];
+                if(choice==="skip")return [];
+                if(choice==="independent")return [{...asset,independent:true}];
+                const target=match.targets.find(row=>row.selectable&&row.targetNodeId===choice);
+                if(!target)throw new Error("请选择每项同名设定的处理方式");
+                return [{...asset,replacement:{targetNodeId:target.targetNodeId,sourceAssetId:match.sourceAssetId,targetAssetId:target.assetId,
+                    sourceIdentityRevision:match.sourceIdentityRevision,sourceRevision:match.sourceRevision,targetIdentityRevision:target.targetIdentityRevision,
+                    targetSourceRevision:target.targetSourceRevision,confirmed:true as const}}];
             });
-            if (!result.ok) { setImportError("导入失败，请稍后重试"); return; }
-            const skippedCount = Array.isArray(result.skipped) ? result.skipped.length : Number(result.skipped || 0);
-            message.success(`已导入 ${result.imported} 个素材${skippedCount ? `，跳过 ${skippedCount} 个` : ""}`);
-            setWorkImportOpen(false);
-            setImportChecked([]);
-            onChanged();
+            if(!selected.length){setWorkImportOpen(false);resetImportPreview();return;}
+            const result=await importWorkAssets(dramaId,{...payload,assets:selected});
+            if(!result.ok){setImportError("导入失败，请稍后重试");return;}
+            const skippedCount=Array.isArray(result.skipped)?result.skipped.length:Number(result.skipped||0);
+            if(skippedCount && Array.isArray(result.skipped)){
+                resetImportPreview();
+                if(result.imported)onChanged();
+                setImportError(`已导入 ${result.imported} 个素材。以下项目未改动：\n`+result.skipped.map(item=>item.item+"："+item.reason).join("\n"));
+                return;
+            }
+            message.success(`已导入 ${result.imported} 个素材${result.replaced?`，替换 ${result.replaced} 个当前参考图`:""}`);
+            setWorkImportOpen(false);setImportChecked([]);resetImportPreview();onChanged();
         } catch (error) {
             setImportError(error instanceof Error ? error.message : "导入失败，请稍后重试");
         } finally {
@@ -1484,15 +1518,20 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const adoptImage = async (current: Entry, nodeId: string, storageKey: string, label: string) => {
         try {
             if (current.scope === "shared") {
+                if (current.referenceStorageKey === storageKey) {
+                    message.info("已在使用这张图");
+                    setAdoptOpen(false);
+                    return;
+                }
                 // 共享条目：写共享画布 canonical 节点 → writeThrough 同步到消费分集与段视频参考图。
-                await request("POST", "/drama/pipeline/assets/adopt-shared-image", {
-                    projectId: current.canvasId,
+                const adoption = await adoptSharedImage({
+                    projectId: current.canvasId!,
                     nodeId,
                     assetId: current.libraryAssetId,
                     storageKey,
                     imageId: `adopted:${nanoid()}`,
                 });
-                message.success(`已采用「${label}」为共享资产「${current.name}」的参考图并锁定：引用它的活动分集剧情段视频按此图生成（已归档分集保持冻结）`);
+                message.success(adoption.currentSelectionChanged ? t("studioSource.adoptedChanged") : adoption.recoveredByRead ? t("studioSource.adoptedRead") : adoption.projectionPending ? t("studioSource.adoptedPending") : `已采用「${label}」为共享资产「${current.name}」的参考图并锁定：引用它的活动分集剧情段视频按此图生成（已归档分集保持冻结）`);
             } else {
                 await request("POST", "/drama/pipeline/assets/bind-image", {
                     episodeId: current.episodeId,
@@ -1508,7 +1547,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             setDraft(null);
             onChanged();
         } catch (error) {
-            message.error(`采用失败：${(error as Error).message}`);
+            if (error instanceof AdoptionOutcomeUnknown) message.warning(t("studioSource.adoptionUnknown"));
+            else message.error(`采用失败：${(error as Error).message}`);
         } finally {
             setImageAdopting(false);
         }
@@ -1548,7 +1588,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             if (!storageKey) throw new Error("所选素材没有可归档的图片");
             await adoptImage(current, nodeId, storageKey, payload.title);
         } catch (error) {
-            message.error(`采用失败：${(error as Error).message}`);
+            if (error instanceof AdoptionOutcomeUnknown) message.warning(t("studioSource.adoptionUnknown"));
+            else message.error(`采用失败：${(error as Error).message}`);
             setImageAdopting(false);
         }
     };
@@ -2478,9 +2519,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             {/* 关联已有作品素材：作品来自真实剧目目录，资产来自该作品共享画布真值节点 */}
             <Modal open={workImportOpen} title="关联已有作品素材"
                 onCancel={() => { if (!importSubmitting) setWorkImportOpen(false); }}
-                onOk={() => void handleImportWork()} okText="导入到本项目" cancelText="取消"
+                onOk={() => void handleImportWork()} okText={importPreview?"确认所选操作":"导入到本项目"} cancelText="取消"
                 confirmLoading={importSubmitting} maskClosable={!importSubmitting} closable={!importSubmitting} keyboard={!importSubmitting}
-                okButtonProps={{ disabled: !importWorkId || importChecked.length === 0 || importSubmitting }}
+                okButtonProps={{ disabled: !importWorkId || importChecked.length === 0 || importSubmitting || Boolean(importPreview?.some(c=>c.targets.length&&!importChoices[c.sourceNodeId])) }}
                 cancelButtonProps={{ disabled: importSubmitting }} destroyOnClose width={720} data-studio-cast-work-import>
                 <div className="space-y-3 py-2" data-studio-cast-work-import-body>
                     {/* 影策 cast-project-import.tsx:74 的说明句：讲清导入范围与「原作品不变」。 */}
@@ -2502,7 +2543,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                     optionFilterProp="label"
                                     value={importWorkId || undefined}
                                     disabled={importSubmitting || importAssetsLoading}
-                                    onChange={(value: string) => { setImportAssetsLoading(true); setImportWorkId(value); }}
+                                    onChange={(value: string) => { setImportAssetsLoading(true); setImportWorkId(value); resetImportPreview(); }}
                                     options={importWorks.map(w => ({ value: w.dramaId, label: w.name || w.dramaId }))}
                                     data-studio-cast-work-select
                                 />
@@ -2533,19 +2574,31 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             </div>
                         )}
                     </div>
-                    {/* 影策 cast-project-import.tsx:141-153：同名合并两个选项（严格保护见后端）。 */}
-                    <div className="space-y-1.5 border-t border-border pt-2">
+                    <div className="space-y-2 border-t border-border pt-2">
                         <Checkbox checked={importMatchByName} disabled={importSubmitting}
-                            onChange={(e) => { setImportMatchByName(e.target.checked); if (!e.target.checked) setImportReplaceExisting(false); }}>
-                            匹配本作品中同类型、同名称的设定，缺少的设定新增
+                            onChange={(e) => { setImportMatchByName(e.target.checked); resetImportPreview(); }}>
+                            检查同名设定，导入前核对目标
                         </Checkbox>
-                        <Checkbox checked={importReplaceExisting} disabled={!importMatchByName || importSubmitting}
-                            onChange={(e) => setImportReplaceExisting(e.target.checked)}>
-                            替换同名设定已有的参考图，旧图保留在版本记录中
-                        </Checkbox>
+                        {importPreview?.filter(c=>c.targets.length).map(candidate=>(
+                            <div key={candidate.sourceNodeId} className="rounded-lg border border-border p-2 space-y-2" data-import-candidate={candidate.sourceNodeId}>
+                                <p className="text-sm font-medium">{candidate.name} · 选择处理方式</p>
+                                <div className="flex flex-wrap gap-1.5">
+                                    {candidate.targets.map(target=>(
+                                        <button type="button" key={target.targetNodeId} disabled={!target.selectable||importSubmitting} aria-pressed={importChoices[candidate.sourceNodeId]===target.targetNodeId}
+                                            className={`flex items-center gap-2 rounded-md border p-2 text-xs text-left disabled:opacity-50 ${importChoices[candidate.sourceNodeId]===target.targetNodeId?"border-primary bg-primary/10":"border-border"}`}
+                                            onClick={()=>setImportChoices(previous=>({...previous,[candidate.sourceNodeId]:target.targetNodeId}))}>
+                                            {target.storageKey?<img className="h-10 w-10 rounded object-cover" src={backendMediaUrl(target.storageKey)} alt="" />:null}
+                                            <span>{target.name}<br/>{target.selectable?"替换当前参考图":target.reason}<br/><small>{target.targetNodeId}</small></span>
+                                        </button>
+                                    ))}
+                                    <button type="button" aria-pressed={importChoices[candidate.sourceNodeId]==="independent"} className={`rounded-md border px-3 text-xs ${importChoices[candidate.sourceNodeId]==="independent"?"border-primary bg-primary/10":"border-border"}`} disabled={importSubmitting} onClick={()=>setImportChoices(p=>({...p,[candidate.sourceNodeId]:"independent"}))}>独立导入</button>
+                                    <button type="button" aria-pressed={importChoices[candidate.sourceNodeId]==="skip"} className={`rounded-md border px-3 text-xs ${importChoices[candidate.sourceNodeId]==="skip"?"border-primary bg-primary/10":"border-border"}`} disabled={importSubmitting} onClick={()=>setImportChoices(p=>({...p,[candidate.sourceNodeId]:"skip"}))}>保留本季设定</button>
+                                </div>
+                            </div>
+                        ))}
                     </div>
-                    {importError ? <p className="text-[11px] text-destructive" role="alert">{importError}</p> : null}
-                    <p className="text-[10px] leading-relaxed text-muted-foreground">同名目标不唯一或已关联其他来源时会拒绝合并；未启用替换时保留本季已有参考图。</p>
+                    {importError?<p className="text-[11px] whitespace-pre-wrap text-destructive" role="alert">{importError}</p>:null}
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">同名只是建议。仅明确选择且来源版本有效时替换；旧图、造型及身份保留。关闭同名检查时直接作为独立素材导入。</p>
                 </div>
             </Modal>
             {/* 新增设定弹窗：提交中(addPending)锁住 Esc/遮罩/X/取消，confirmLoading 用真 pending 而非 open 状态 */}

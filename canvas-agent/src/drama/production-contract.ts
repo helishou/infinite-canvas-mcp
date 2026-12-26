@@ -371,6 +371,11 @@ const subjectEntrySchema = z.object({
     entityRef: z.object({ ownerKind: z.enum(["episode", "drama", "canvas"]), ownerId: id, kind: z.enum(["character", "scene", "asset"]), id }).strict(),
     pictureBindings: z.array(subjectPictureBindingSchema).default([]),
 }).strict();
+const sharedSelectionRevisionSchema = z.object({ identityRevision: z.number().int().nonnegative(), sourceRevision: z.number().int().nonnegative() }).strict();
+const subjectSourceBaselineSchema = z.object({
+    subjectId: id, assetPlanId: id, entityRef: subjectEntrySchema.shape.entityRef, source: sharedAssetSourceSchema,
+    pictureBindings: z.array(subjectPictureBindingSchema).describe("读取当前主体的完整图片绑定；避免覆盖选择窗口期间的改图或用途调整"),
+}).strict();
 const shotSubjectUsageSchema = z.object({
     subjectId: id, presentation: z.enum(["visible", "offscreen_voice", "state_context"]),
     localStartFrame: z.number().int().nonnegative().optional(), localEndFrame: z.number().int().positive().optional(),
@@ -949,13 +954,16 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("restore_director_scene"), archiveId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("delete_director_clip"), segmentId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("upsert_director_subject"), subject: subjectEntrySchema }).strict(),
-    z.object({ type: z.literal("rebind_director_subject"), subjectId: id, sourceProjectId: id, sourceNodeId: id }).strict(),
+    z.object({ type: z.literal("rebind_director_subject"), subjectId: id, sourceProjectId: id, sourceNodeId: id }).strict().describe("已废弃：仅供读取同一旧 operationId 的原回执。新请求使用明确的同源修复、换源或双主体交换操作。"),
+    z.object({ type: z.literal("repair_subject_source_alias_v2"), baseline: subjectSourceBaselineSchema, target: sharedAssetSourceSchema, sourceSelection: sharedSelectionRevisionSchema }).strict(),
+    z.object({ type: z.literal("change_subject_shared_source_v2"), baseline: subjectSourceBaselineSchema, target: sharedAssetSourceSchema, sourceSelection: sharedSelectionRevisionSchema, confirmed: z.literal(true) }).strict(),
+    z.object({ type: z.literal("swap_subject_entities_v2"), left: subjectSourceBaselineSchema.extend({ source: sharedAssetSourceSchema.nullable() }), right: subjectSourceBaselineSchema.extend({ source: sharedAssetSourceSchema.nullable() }), leftSelection: sharedSelectionRevisionSchema.nullable(), rightSelection: sharedSelectionRevisionSchema.nullable(), picturePairs: z.array(z.object({ leftId: id, rightId: id }).strict()), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("repair_director_subject_bindings") }).strict(),
     z.object({ type: z.literal("apply_director_identity_picture_suggestions"),
         suggestions: z.array(identityPictureSuggestionSchema).min(1),
     }).strict().describe("仅应用 draft readiness 返回且当前仍唯一适用的同主体身份图片建议；保留已选图及其顺序，任一项失效或未归档整批拒写"),
     z.object({ type: z.literal("delete_director_subject"), id, referenceAction: z.enum(["clear", "replace"]).optional(), replacementSubjectId: id.optional() }).strict(),
-    z.object({ type: z.literal("create_manual_director_asset"), assetPlan: z.object({ id, kind: z.enum(["character", "scene", "prop"]), asset_name: z.string().min(1), entity_id: id.optional(), version: id, description: z.string(), purpose: z.string(), depends_on: z.array(id), status: z.literal("planned"), canvas_scope: z.enum(["episode", "shared"]).optional(), sharedSource: sharedAssetSourceSchema.optional() }).strict(), assetCard: z.object({ id, asset_id: id, asset_kind: z.enum(["character", "scene", "prop"]), asset_version: id, prompt: z.string(), references: z.array(z.unknown()) }).passthrough(), registryKind: z.enum(["character", "scene"]).optional(), registryEntity: z.record(z.unknown()).optional(), subject: subjectEntrySchema.optional() }).strict(),
+    z.object({ type: z.literal("create_manual_director_asset"), sourceSelection: sharedSelectionRevisionSchema.optional(), sourceDecision: z.literal("create_independent").optional(), assetPlan: z.object({ id, kind: z.enum(["character", "scene", "prop"]), asset_name: z.string().min(1), entity_id: id.optional(), version: id, description: z.string(), purpose: z.string(), depends_on: z.array(id), status: z.literal("planned"), canvas_scope: z.enum(["episode", "shared"]).optional(), sharedSource: sharedAssetSourceSchema.optional() }).strict(), assetCard: z.object({ id, asset_id: id, asset_kind: z.enum(["character", "scene", "prop"]), asset_version: id, prompt: z.string(), references: z.array(z.unknown()) }).passthrough(), registryKind: z.enum(["character", "scene"]).optional(), registryEntity: z.record(z.unknown()).optional(), subject: subjectEntrySchema.optional() }).strict(),
     z.object({ type: z.literal("delete_director_asset"), id, confirmed: z.literal(true), removeEntity: z.boolean().optional().describe("删除素材的同时清掉它登记的角色/场景实体与主体；仅当实体无人引用时允许，默认 false 保留实体") }).strict(),
     z.object({ type: z.literal("remove_shared_director_asset"), id }).strict(),
     z.object({ type: z.literal("set_director_shot_keyframes"), shotId: id, keyframes: z.array(shotKeyframeWriteSchema) }).strict(),
@@ -1127,6 +1135,12 @@ export const productionPreflightRequestSchema: z.ZodType<ProductionPreflightRequ
 ]);
 export type ProductionNextAction = { action: "correct_source" | "refresh" | "configure" | "read_run" | "review" | "wait"; message: string; tool?: string; input?: Record<string, unknown> };
 export type ProductionBlockingAction = "edit" | "compile" | "apply" | "publish" | "generate";
+export type SharedSourceRecoveryCandidate = {
+    dramaId: string; sourceProjectId: string; sourceNodeId: string; assetId: string; kind: "character" | "scene" | "prop";
+    name: string; aliases: string[]; sourceType: "library" | "unresolved"; selectable: boolean;
+    identityRevision: number; sourceRevision: number; adopted: boolean; storageKey?: string; reason?: string;
+};
+export type SharedSourceRecovery = { version: 1; action: "retry_create_with_shared_source"; allowIndependent: boolean; committed: false };
 export type ProductionDiagnosticDetails = {
     stage?: "source_resolution" | "adoption_validation" | "projection_validation" | "media_validation";
     reason?: string;
@@ -1139,6 +1153,7 @@ export type ProductionDiagnosticDetails = {
 };
 export type ProductionDiagnostic = { code: string; path: string; targetId?: string; shotId?: string; origin?: "source" | "compiler"; matchedText?: string; blockingActions?: ProductionBlockingAction[]; blocksCompilation?: boolean; message: string; severity: "error" | "warning" | "unverified"; example?: unknown; details?: ProductionDiagnosticDetails; blockingRun?: { runId: string; status: string; taskIds: string[] }; nextAction?: ProductionNextAction;
     /** 写操作校验失败时定位到具体操作与字段，供调用方一次改对后重提。 */
+    candidates?: SharedSourceRecoveryCandidate[]; resolution?: SharedSourceRecovery;
     opIndex?: number; opType?: string; fieldPath?: string; unexpectedKeys?: string[]; allowedFields?: string[] };
 // Worker messages, stored receipts and compact Web diagnostics do not all carry
 // the complete diagnostic. Policy only depends on these fields, not the text.
@@ -1151,7 +1166,9 @@ export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | Diagno
 
 export type IdentityPicturePreview = { suggestionCount: number; shotCount: number; targetCount: number;
     updatedCanvasTargetCount: number; alreadyBoundCanvasTargetCount: number; sourceOnlyTargetCount: number };
-export type ProductionPreflight = { identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string } & DialogueAwareWarning>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorEngine | null; sourceValidator?: SourceValidator; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
+export type ProductionPreflight = { subjectSourceImpact?: { subjectIds: string[]; shotIds: string[]; clipIds: string[]; operations: Array<{
+    type:string; subjectIds:string[]; from?:z.infer<typeof sharedAssetSourceSchema>; to?:z.infer<typeof sharedAssetSourceSchema>; picturePairs?:Array<{leftId:string;rightId:string}>
+}> }; identityPicturePreview?: IdentityPicturePreview; batch?: BatchPreflightSummary; readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string } & DialogueAwareWarning>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorEngine | null; sourceValidator?: SourceValidator; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 
 export type ProductionScene = z.infer<typeof productionSceneSchema>;

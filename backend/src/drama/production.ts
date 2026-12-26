@@ -1,3 +1,4 @@
+import { SubjectSourceError, subjectSourceImpact } from "./production-edit/subject-source.js";
 import { summarizeBatchPreflight } from "@basketikun/canvas-agent/generation-contract";
 import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { singleSourceStorageBlockers } from "./director-storage-inspection.js";
@@ -86,7 +87,7 @@ import type { BackendDatabase } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasCommit } from "../canvas/collaboration.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
-import { listApprovedSharedAssets, registerSharedAssetVersion, resolveSharedIdentity, sharedAssetHistory, sharedAssetNodeMatchesSource, validateSharedAssetSourceIdentity, type ApprovedSharedAsset, type SharedAssetIdentity, type SharedIdentityResolution, type SharedIdentitySource } from "./shared-assets.js";
+import { requireNewSharedAssetSource, listApprovedSharedAssets, registerSharedAssetVersion, resolveSharedIdentity, sharedAssetHistory, sharedAssetNodeMatchesSource, validateSharedAssetSourceIdentity, type ApprovedSharedAsset, type SharedAssetIdentity, type SharedIdentityResolution, type SharedIdentitySource } from "./shared-assets.js";
 import { ensureProductionCanvas, productionCanvasContext } from "./production-canvas.js";
 import { explicitShotCueCount } from "./script-demand-import.js";
 import { scriptNodeOperations } from "./script-nodes.js";
@@ -206,11 +207,15 @@ function assertSingleSourceStorage(record: ProductionRecord) {
         code: "DIRECTOR_STORAGE_MIGRATION_REQUIRED", path: "draft", message: "当前 v2 草稿仍保存旧工作台镜像。请先通过生产源稿维护命令检查并显式迁移；原稿未修改。", severity: "error",
     }]);
 }
-function validateSharedAssetPlanSources(db: BackendDatabase, canvasId: string, director: DirectorProduction, allowLocalPromotionCandidates = false) {
+function validateSharedAssetPlanSources(db: BackendDatabase, canvasId: string, director: DirectorProduction, allowLocalPromotionCandidates = false, previous?: DirectorProduction) {
     for (const plan of clipRows(director.source.asset_plan)) {
         const source = plan.sharedSource;
         if (source && typeof source === "object") {
-            validateSharedAssetSourceIdentity(db, canvasId, source as SharedAssetIdentity);
+            const unchanged=allowLocalPromotionCandidates && clipRows(previous?.source.asset_plan).some(p =>
+                String(p.asset_id||p.id)===String(plan.asset_id||plan.id) && p.kind===plan.kind &&
+                p.sharedSource && ["dramaId","assetId","sourceProjectId","sourceNodeId"].every(k=>p.sharedSource[k]===source[k]));
+            if (allowLocalPromotionCandidates && !unchanged) requireNewSharedAssetSource(db,canvasId,source as SharedAssetIdentity,String(plan.kind||""));
+            else validateSharedAssetSourceIdentity(db, canvasId, source as SharedAssetIdentity);
         } else if (String(plan.canvas_scope || "episode") === "shared") {
             const assetId = String(plan.asset_id || plan.id || "");
             const asset = director.assets[assetId];
@@ -2228,6 +2233,8 @@ export class EpisodeProductionService {
         try {
             if (input.action === "edit") {
                 const edited = this.simulateEditedCandidate(episodeId, input.request);
+                const sourceImpact = subjectSourceImpact(current.draft, input.request.ops);
+                if (sourceImpact) result.subjectSourceImpact = sourceImpact;
                 candidate = edited.draft;
                 metadataOnly = edited.metadataOnly;
                 diagnostics.push(...edited.pictureDiagnostics);
@@ -3866,7 +3873,11 @@ export class EpisodeProductionService {
         const suggestedAction = (error as { suggestedAction?: unknown } | undefined)?.suggestedAction;
         const referenceRecovery = (sourceCode === "prompt_subject_reference_conflict" || sourceCode === "shot_outfit_directive_conflict")
             && suggestedAction && typeof suggestedAction === "object" ? record(suggestedAction) : null;
-        return { ...(referenceRecovery ? { nextAction: { action: "correct_source" as const, tool: String(referenceRecovery.tool), input: record(referenceRecovery.input), message: String(referenceRecovery.message) } } : {}),
+        const sourceRecovery = error instanceof SubjectSourceError ? {
+            ...(error.candidates ? { candidates: error.candidates } : {}), ...(error.resolution ? { resolution: error.resolution } : {}),
+            nextAction: { action: "correct_source" as const, message: error.resolution ? "本次未提交：选择明确的共享来源或明确创建新的独立身份；修改输入须使用新的 operationId。" : error.message },
+        } : {};
+        return { ...sourceRecovery, ...(referenceRecovery ? { nextAction: { action: "correct_source" as const, tool: String(referenceRecovery.tool), input: record(referenceRecovery.input), message: String(referenceRecovery.message) } } : {}),
             message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
     }
 
@@ -4317,7 +4328,7 @@ export class EpisodeProductionService {
             }
             measure("subject_entity_ownership", () => this.validateSubjectEntityOwnership(episodeId, draft.director!));
             const projectId = this.episodeInfo(episodeId).canvasId;
-            if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true));
+            if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true, previousDirector));
         }
         return { draft, published, directPromptWrites, identityPicturePreview, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
     }
@@ -5078,7 +5089,7 @@ export class EpisodeProductionService {
                     });
                     const identityDramaId = this.db.getDramaEpisode(episodeId)?.dramaId || productionCanvasContext(this.db, canvasId || episodeId).dramaId || "";
                     const identityResolver = sharedIdentityResolverFor(this.db, identityDramaId);
-                    const operations = measure("canvas_operation_plan", () => scopedShotProjection ? clipOperations : [...entityNodeOperations(canvas, next.draft, owner, current.draft, layout, identityResolver), ...removedSharedEntityNodeOperations(canvas, current.draft, next.draft, owner), ...sceneOperations, ...scriptNodeOperations(canvas, next.draft, owner, current.draft), ...imageInputOperations(canvas, next.draft, episodeId, current.draft, layout), ...clipOperations, ...removedSubjectEntityNodeOperations(canvas, current.draft, next.draft, owner)]);
+                    const operations = measure("canvas_operation_plan", () => scopedShotProjection ? clipOperations : [...entityNodeOperations(canvas, next.draft, owner, current.draft, layout, identityResolver), ...removedSharedEntityNodeOperations(canvas, current.draft, next.draft, owner), ...sceneOperations, ...scriptNodeOperations(canvas, next.draft, owner, current.draft), ...imageInputOperations(canvas, next.draft, episodeId, current.draft, layout), ...clipOperations, ...removedSubjectEntityNodeOperations(canvas, current.draft, next.draft, owner, owner.kind === "canvas" && productionCanvasContext(this.db,canvas.id,canvas).role === "shared-assets")]);
                     const projected = operations.length ? measure("canvas_operation_apply", () => this.db.applyCanvasProjectOperations(canvasId!, Number(canvas.revision || 0), operations, { operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits, source: { kind: "system", clientId: "production:scripts", label: "同步正式制作节点输入" } })).project : canvas;
                     if (hasRepartition) {
                         const targets = segmentExecutionTargets(projected.nodes, owner);

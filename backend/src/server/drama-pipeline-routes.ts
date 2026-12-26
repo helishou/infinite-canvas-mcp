@@ -114,6 +114,7 @@ const adoptSharedAssetImageSchema = z.object({
     assetId: z.string().optional(),
     taskId: z.string().optional(),
     imageId: z.string().optional(),
+    operationId: z.string().trim().min(1).max(200).optional(),
 }).strict();
 
 const takeInputSchema = z.object({

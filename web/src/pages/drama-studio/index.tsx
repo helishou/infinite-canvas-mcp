@@ -3717,7 +3717,7 @@ function DramaStudioInner() {
                             onChanged={() => void refreshAll()}
                             voiceProfiles={studioSettings.voiceProfiles}
                             onVoiceProfilesChange={updateVoiceProfiles}
-                            onExtractAssets={(episodeId) => (async () => {
+                            onExtractAssets={(episodeId, onSourceRecovery) => (async () => {
                                 // 与后端规划门槛一致：补完选题前不先消耗文本模型。
                                 const topic = currentFolder?.productionPlan?.topic;
                                 if (topic) {
@@ -3740,6 +3740,7 @@ function DramaStudioInner() {
                                 // 设置页「提取设定」模型 + 思考等级真实透传。
                                 try {
                                     return await extractEpisodeAssets(episodeId, instruction, {
+                                        onSourceRecovery, sharedCanvasId: sharedAssetCanvasId || "",
                                         model: studioSettings.assetExtractModel,
                                         reasoningEffort: studioSettings.textThinking.extract,
                                     });
