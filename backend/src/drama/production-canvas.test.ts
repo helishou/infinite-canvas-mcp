@@ -138,7 +138,7 @@ test("shared character changes immediately refresh linked H3 references without 
         metadata: { productionEntity: { ownerKind: "canvas", ownerId: shared.project.id, kind: "character", entityId: "CANON_CHARACTER" }, characterName: "共享人物", characterImages: [{ id: "old-image", storageKey: "image:old", url: "/media/old.png", name: "身份图", role: "character_identity" }], characterPrimaryIndex: 0 } }], { runtimeWrite: true });
     save(f.episode, "ep", director());
     const current = f.episode.get("ep");
-    const sharedSource = { dramaId: "drama", assetId: "SHARED_CHARACTER", sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
+    const sharedSource = { dramaId: "drama", assetId: f.db.listSharedAssetRecordsForProject(shared.project.id).find(a => sourceOf(a)?.sourceNodeId === "shared-character")!.id, sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
     const createAsset: any = { type: "create_manual_director_asset", assetPlan: { id: "SHARED_CHARACTER", kind: "character", asset_name: "共享人物", entity_id: "CHAR_SHARED", version: "v1", description: "角色身份", purpose: "共享角色", depends_on: [], status: "planned", canvas_scope: "episode", sharedSource },
         assetCard: { id: "SHARED_CHARACTER", asset_id: "SHARED_CHARACTER", asset_kind: "character", asset_version: "v1", prompt: "", references: [] }, registryKind: "character",
         registryEntity: { id: "CHAR_SHARED", name: "共享人物", description: "角色身份", appearance: "角色身份" },
@@ -148,7 +148,7 @@ test("shared character changes immediately refresh linked H3 references without 
     const pictureBinding = added.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUB_SHARED")!.pictureBindings[0];
     const clip = { id: "shared-clip", prompt: "Keep <Picture 1> as the identity reference.", duration: 5, taskMode: "ref2va", status: "success", resultStorageKey: "video:old",
         referenceBindings: [{ id: "shared-ref", assetId: "shared-ref", label: "<Picture 1>", role: "character_identity", tags: [], enabled: false, usage: "reference", mediaType: "image", sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old" }],
-        h3CharacterGroups: { character: { id: "character", characterNodeId: entityNode.id, subjectId: "SUB_SHARED", characterName: "共享人物", characterAssetId: "SHARED_CHARACTER", outfits: [{ id: "outfit", name: "身份图", role: "character_identity", enabled: true, sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old", url: "/media/old.png" }] } },
+        h3CharacterGroups: { character: { id: "character", characterNodeId: entityNode.id, subjectId: "SUB_SHARED", characterName: "共享人物", characterAssetId: sharedSource.assetId, outfits: [{ id: "outfit", name: "身份图", role: "character_identity", enabled: true, sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old", url: "/media/old.png" }] } },
         productionClipProjection: { fieldHashes: {} } };
     f.db.applyCanvasProjectOperations(episodeCanvas, undefined, [{ type: "add_node", id: "h3-shared", nodeType: "minimax-h3:video", title: "H3", position: { x: 600, y: 0 }, width: 620, height: 500,
         metadata: { ...createH3NodeMetadata({}, { segments: [clip] }), productionOwnerKind: "episode", productionOwnerId: "ep" } }]);
@@ -301,7 +301,7 @@ test("episode asset registration creates an identity-bound shared reference and 
     save(f.episode, "ep", director());
     const current = f.episode.get("ep");
     const operation: any = { type: "create_manual_director_asset", assetPlan: { id: "AST_SHARED_PERSON", kind: "character", asset_name: "共享人物", entity_id: "CHAR_SHARED_PERSON", version: "v1", description: "蓝色长发", purpose: "剧目共享资产", depends_on: [], status: "planned", canvas_scope: "episode",
-        sharedSource: { dramaId: "drama", assetId: "AST_SHARED_PERSON", sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
+        sharedSource: { dramaId: "drama", assetId: f.db.listSharedAssetRecordsForProject(shared.project.id).find(a => sourceOf(a)?.sourceNodeId === "shared-person")!.id, sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
         assetCard: { id: "AST_SHARED_PERSON", asset_id: "AST_SHARED_PERSON", asset_kind: "character", asset_version: "v1", prompt: "", references: [] }, registryKind: "character",
         registryEntity: { id: "CHAR_SHARED_PERSON", name: "共享人物", description: "蓝色长发", appearance: "蓝色长发" },
         subject: { id: "SUBJECT_SHARED_PERSON", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "CHAR_SHARED_PERSON" }, pictureBindings: [] } };
@@ -381,7 +381,7 @@ test("saving a Subject with a shared binding supersedes a local copy and keeps i
         metadata: { characterImages: [{ storageKey: "image:shared-person" }], characterPrimaryIndex: 0 } }], { runtimeWrite: true });
     save(f.episode, "ep", director());
     const operation: any = { type: "create_manual_director_asset", assetPlan: { id: "AST_SHARED_PERSON", kind: "character", asset_name: "共享人物", entity_id: "CHAR_SHARED_PERSON", version: "v1", description: "蓝色长发", purpose: "剧目共享资产", depends_on: [], status: "planned", canvas_scope: "episode",
-        sharedSource: { dramaId: "drama", assetId: "AST_SHARED_PERSON", sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
+        sharedSource: { dramaId: "drama", assetId: f.db.listSharedAssetRecordsForProject(shared.project.id).find(a => sourceOf(a)?.sourceNodeId === "shared-person")!.id, sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
         assetCard: { id: "AST_SHARED_PERSON", asset_id: "AST_SHARED_PERSON", asset_kind: "character", asset_version: "v1", prompt: "", references: [] }, registryKind: "character",
         registryEntity: { id: "CHAR_SHARED_PERSON", name: "共享人物", description: "蓝色长发", appearance: "蓝色长发" },
         subject: { id: "SUBJECT_SHARED_PERSON", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "CHAR_SHARED_PERSON" }, pictureBindings: [] } };
@@ -449,7 +449,7 @@ test("switching a Subject directly to an unregistered shared node includes it an
     save(f.episode, "ep", initial);
     const current = f.episode.get("ep"), canvasId = f.db.getDramaEpisode("ep")!.canvasId!;
     const include: any = { type: "create_manual_director_asset", assetPlan: { id: "SHARED_CANON_PERSON", kind: "character", asset_name: "共享人物", entity_id: "CHAR_CANON_PERSON", version: "v1", description: "", purpose: "剧目共享资产", depends_on: [], status: "planned", canvas_scope: "episode",
-        sharedSource: { dramaId: "drama", assetId: "SHARED_CANON_PERSON", sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
+        sharedSource: { dramaId: "drama", assetId: f.db.listSharedAssetRecordsForProject(shared.project.id).find(a => sourceOf(a)?.sourceNodeId === "shared-person")!.id, sourceProjectId: shared.project.id, sourceNodeId: "shared-person" } },
         assetCard: { id: "SHARED_CANON_PERSON", asset_id: "SHARED_CANON_PERSON", asset_kind: "character", asset_version: "v1", prompt: "", references: [] }, registryKind: "character",
         registryEntity: { id: "CHAR_CANON_PERSON", name: "共享人物", description: "", appearance: "" } };
     const subject = structuredClone(current.draft.director!.source.subject_registry[0]) as any;
@@ -3063,7 +3063,7 @@ test("shared-canvas updates stop syncing into an archived episode and resume aft
         metadata: { productionEntity: { ownerKind: "canvas", ownerId: shared.project.id, kind: "character", entityId: "CANON_CHARACTER" }, characterName: "共享人物", characterImages: [{ id: "old-image", storageKey: "image:old", url: "/media/old.png", name: "身份图" }], characterPrimaryIndex: 0 } }], { runtimeWrite: true });
     save(f.episode, "ep", director());
     const current = f.episode.get("ep");
-    const sharedSource = { dramaId: "drama", assetId: "SHARED_CHARACTER", sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
+    const sharedSource = { dramaId: "drama", assetId: f.db.listSharedAssetRecordsForProject(shared.project.id).find(a => sourceOf(a)?.sourceNodeId === "shared-character")!.id, sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
     const createAsset: any = { type: "create_manual_director_asset", assetPlan: { id: "SHARED_CHARACTER", kind: "character", asset_name: "共享人物", entity_id: "CHAR_SHARED", version: "v1", description: "角色身份", purpose: "共享角色", depends_on: [], status: "planned", canvas_scope: "episode", sharedSource },
         assetCard: { id: "SHARED_CHARACTER", asset_id: "SHARED_CHARACTER", asset_kind: "character", asset_version: "v1", prompt: "", references: [] }, registryKind: "character",
         registryEntity: { id: "CHAR_SHARED", name: "共享人物", description: "角色身份", appearance: "角色身份" },
@@ -3073,7 +3073,7 @@ test("shared-canvas updates stop syncing into an archived episode and resume aft
     const pictureBinding = added.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUB_SHARED")!.pictureBindings[0];
     const clip = { id: "shared-clip", prompt: "Keep <Picture 1> as the identity reference.", duration: 5, taskMode: "ref2va", status: "success", resultStorageKey: "video:old",
         referenceBindings: [{ id: "shared-ref", assetId: "shared-ref", label: "<Picture 1>", role: "character_identity", tags: [], enabled: false, usage: "reference", mediaType: "image", sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old" }],
-        h3CharacterGroups: { character: { id: "character", characterNodeId: entityNode.id, subjectId: "SUB_SHARED", characterName: "共享人物", characterAssetId: "SHARED_CHARACTER", outfits: [{ id: "outfit", name: "身份图", role: "character_identity", enabled: true, sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old", url: "/media/old.png" }] } },
+        h3CharacterGroups: { character: { id: "character", characterNodeId: entityNode.id, subjectId: "SUB_SHARED", characterName: "共享人物", characterAssetId: sharedSource.assetId, outfits: [{ id: "outfit", name: "身份图", role: "character_identity", enabled: true, sourceNodeId: entityNode.id, subjectId: "SUB_SHARED", pictureBindingId: pictureBinding.id, storageKey: "image:old", url: "/media/old.png" }] } },
         productionClipProjection: { fieldHashes: {} } };
     f.db.applyCanvasProjectOperations(episodeCanvas, undefined, [{ type: "add_node", id: "h3-shared", nodeType: "minimax-h3:video", title: "H3", position: { x: 600, y: 0 }, width: 620, height: 500,
         metadata: { ...createH3NodeMetadata({}, { segments: [clip] }), productionOwnerKind: "episode", productionOwnerId: "ep" } }]);

@@ -91,6 +91,9 @@ test("严格对齐补充：四态投影、reopenDrama、参考图重生的后端
 
     // 重做参考图的后端路由也注入 requestWork，MCP/直调不受前端是否调用影响。
     assert.match(regen, /requestWork\?\.\(input\.dramaId\)/);
-    assert.match(regen, /if \(work\.length\) deps\.requestWork\?\.\(dramaId\)/);
+    // 每个合法目标在精确来源核验之后、提交生成之前恢复；批量外层不得
+    // 仅因为列表非空就恢复无效来源请求（例如已删除/错误剧目节点）。
+    assert.match(regen, /const proof = verifiedSharedSource\([\s\S]*?deps\.requestWork\?\.\(dramaId\);\s*verifySource\(\);\s*const taskId = await startImage/);
+    assert.doesNotMatch(regen, /if \(work\.length\) deps\.requestWork\?\.\(dramaId\)/);
     assert.match(entry, /canvasGeneration, undefined,\s*\(dramaId: string\) => dramaPipeline\.requestDramaWork\(dramaId\)/);
 });

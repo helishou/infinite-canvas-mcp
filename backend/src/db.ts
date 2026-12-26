@@ -1,6 +1,9 @@
 import { cleanWrittenPrompt, formalClipScheduleIssue, renderWriterClipSchedule, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
+import { SHARED_PROJECTION_OUTBOX_DDL } from "./canvas/shared-projection-outbox-schema.js";
+import { isSharedKind, resolveExactSharedIdentity } from "./drama/shared-identity.js";
+import { SHARED_IDENTITY_DDL } from "./drama/shared-identity-schema.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
@@ -43,7 +46,8 @@ import { H3_RUNTIME_SEGMENT_FIELDS, selectedH3Take } from "@basketikun/canvas-ag
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
 import { reconstructCanvasHistory } from "./canvas/history-maintenance.js";
-import { canonicalSharedAssetIds, captureAssetEdits, deleteDramaAsset, normalizeAssetInsertion, projectAsset, propagateAssetChanges, purgeOrphanedSharedAssets, resolveProjectAssets, stripProjectAssets, syncSharedCanvasAssetRecords, validateAssetOperation, writeDramaAsset, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
+import { drainSharedProjections, enqueueSharedProjections } from "./canvas/shared-projection-outbox.js";
+import { canonicalSharedAssetIds, captureAssetEdits, deleteDramaAsset, normalizeAssetInsertion, projectAsset, propagateAssetChanges, resolveProjectAssets, stripProjectAssets, syncSharedCanvasAssetRecords, validateAssetOperation, writeDramaAsset, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
 import type { RuntimeTask, RuntimeTaskStatus, RuntimeTaskEvent, GenerationLog, GenerationLogStatus, MediaFile, WorkflowFieldType, WorkflowField, WorkflowConfig, WorkflowRunTarget, WorkflowConfigRow } from "./engine-contract/contracts.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -383,7 +387,7 @@ export class BackendDatabase {
         // schema 54（阶段1）：加 episode_segment_prompt_states 并回填。53 库直接走本步；52 库先跑存储格式收敛再走本步。
         // 旧库重开若只差本表（53→54），不重放 52 存储格式（该格式已在 53 收敛，重复执行会误判旧 gzip）。
         const PREVIOUS_SCHEMA_VERSION = 53;
-        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
+        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION && version !== 54) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
         if (!versions && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()) throw new Error("Unversioned existing database; refusing to initialize over user data.");
         if (versions && version === 0) throw new Error("Empty schema version history; refusing to modify existing data.");
         this.db.exec("BEGIN IMMEDIATE");
@@ -404,7 +408,7 @@ export class BackendDatabase {
                     )`);
                 this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
                 backfillSegmentPromptStates(this.db, new Date().toISOString());
-            } else {
+            } else if (version === 53) {
                 // 53 → 54：仅建表 + 回填，不动 52 存储格式列。
                 this.db.exec(`CREATE TABLE IF NOT EXISTS episode_segment_prompt_states (
                         episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
@@ -420,6 +424,7 @@ export class BackendDatabase {
                 this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
                 backfillSegmentPromptStates(this.db, new Date().toISOString());
             }
+            this.db.exec(SHARED_IDENTITY_DDL + SHARED_PROJECTION_OUTBOX_DDL); // 54 → 55: additive only, no historical backfill.
             this.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, new Date().toISOString());
             this.db.exec("COMMIT");
         } catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); throw error; }
@@ -926,7 +931,6 @@ export class BackendDatabase {
     }
 
     listAssetsPage(options: { kind?: string; keyword?: string; page?: number; pageSize?: number } = {}) {
-        purgeOrphanedSharedAssets(this);
         const clauses: string[] = [];
         const values: Array<string | number> = [];
         if (options.kind && options.kind !== "all") { clauses.push("kind = ?"); values.push(options.kind); }
@@ -1068,7 +1072,15 @@ export class BackendDatabase {
             if (!current) throw new Error(`画布不存在: ${id}`);
             if (context?.referenceSourceBefore) {
                 const before = context.referenceSourceBefore;
-                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => node.metadata?.sharedAssetReference?.sourceProjectId === before.sourceProjectId && node.metadata.sharedAssetReference.sourceNodeId === before.sourceNodeId ? resolveSharedAssetNode(node, before.node) : node) };
+                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => {
+                    const ref=node.metadata?.sharedAssetReference;
+                    if(!ref || ref.sourceProjectId!==before.sourceProjectId) return node;
+                    if(!isSharedKind(node.type))return ref.sourceNodeId===before.sourceNodeId?resolveSharedAssetNode(node,before.node):node;
+                    const proof=resolveExactSharedIdentity(this,{consumerOwner:{kind:"canvas",id:ref.sourceProjectId},kind:node.type,
+                        dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
+                    return proof.status==="resolved" && proof.canonical.sourceNodeId===before.sourceNodeId
+                        ? resolveSharedAssetNode(node,before.node) : node;
+                }) };
             }
             const currentRevision = Number(current.revision || 0);
             // Check only explicitly frozen plans, and only after a matching receipt
@@ -1257,7 +1269,7 @@ export class BackendDatabase {
                 else if (isText) operations[index] = this.applyCanvasTextOperation(id, project, operation);
                 if (!context?.runtimeWrite && operation.type !== "restore_h3_output") prepareClientCanvasOperation(project, operations[index]);
                 const derivedOperations: CanvasOperation[] = [];
-                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, trackDraftReferenceEdits: !context?.runtimeWrite && operation.type !== "restore_h3_output" });
+                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, protectedPictureBindingIds: context?.protectedPictureBindingIds, trackDraftReferenceEdits: !context?.runtimeWrite && operation.type !== "restore_h3_output" });
                 committedOperations.push(operations[index], ...derivedOperations);
                 committedOperations.push(...captureAssetEdits(this, project, operations[index], { ...context, operationId, deferredCommits: dependentCommits }, previousNodeSnapshot));
                 if (!isText) {
@@ -1332,7 +1344,7 @@ export class BackendDatabase {
                     committedOperations.push(operation); operationResults.push(...result);
                 }
             }
-            for (const operation of syncH3SceneImageReferences(assetBefore, project)) {
+            for (const operation of syncH3SceneImageReferences(assetBefore, project, new Set(context?.protectedPictureBindingIds || []))) {
                 const result = applyCanvasProjectOperations(project, [operation]);
                 committedOperations.push(operation);
                 operationResults.push(...result);
@@ -1344,10 +1356,12 @@ export class BackendDatabase {
             if (!previousRows) throw new Error(`画布不存在: ${id}`);
             writeStoredProjectDelta(this.db, previousRows, stripProjectAssets(project));
             this.invalidateProjectReadCache(id);
-            // 嵌套调用（已有外层活动事务）时，派生同步需随外层一起提交，保留原路径；
-            // 非嵌套（普通提交）时改在 COMMIT 后的独立短事务执行，见下方派生同步块。
+            syncSharedCanvasAssetRecords(this, id, project as CanvasProject, assetBefore);
+            context?.persistSharedMediaVersion?.(revision);
+            // Nested explicit writes retain all-or-nothing propagation. For ordinary edits only the
+            // directory identity and recoverable work item share the authoritative transaction.
+            const projectionEvents = context?.withinTransaction ? [] : enqueueSharedProjections(this, assetBefore, project as CanvasProject, context?.originatingProjectId);
             if (context?.withinTransaction) {
-                syncSharedCanvasAssetRecords(this, id, project as CanvasProject);
                 productionUpdates.push(...propagateAssetChanges(this, id, assetBefore, project, dependentCommits, context?.originatingProjectId));
             }
             const source = context?.source || { clientId: "system:backend", kind: "system", label: "后台" };
@@ -1375,22 +1389,21 @@ export class BackendDatabase {
                 this.completeMcpCommand(operationId, revision, committedOperations);
             }
             this.db.exec(commitSql);
-            // 主画布写已提交。资产目录登记与共享资产消费者投影是最终一致的派生索引，
-            // 放到 COMMIT 后的独立短事务里执行，不再占用主画布的写锁（SQLite 单写者串行），
-            // 从而缩短同一项目内不同节点并发提交的相互等待。失败仅影响派生索引，下次改动会重触发。
-            // JSON 压缩也在写锁外完成（decodeStoredJson 兼容明文、gzip 与 Brotli）。
+            // Bounded fast path keeps ordinary small edits visible immediately. The serving worker
+            // independently recovers an interrupted claim or larger fan-out, without another edit.
             if (!context?.withinTransaction) {
                 try {
+                    if (projectionEvents.length) {
+                        const projected = drainSharedProjections(this, projectionEvents);
+                        productionUpdates.push(...projected.updates);
+                        dependentCommits.push(...projected.commits);
+                        derivedSyncError = projected.error;
+                    }
                     const encodedOperations = encodeStoredJsonText(operationsJson);
                     const encodedResults = encodeStoredJsonText(resultsJson);
-                    this.db.exec("BEGIN IMMEDIATE");
-                    syncSharedCanvasAssetRecords(this, id, project as CanvasProject);
-                    productionUpdates.push(...propagateAssetChanges(this, id, assetBefore, project, dependentCommits, context?.originatingProjectId));
                     this.db.prepare("UPDATE canvas_operation_batches SET operations_json = ?, results_json = ? WHERE operation_id = ?")
                         .run(encodedOperations, encodedResults, operationId);
-                    this.db.exec("COMMIT");
                 } catch (error) {
-                    if (this.db.isTransaction) this.db.exec("ROLLBACK");
                     derivedSyncError = error instanceof Error ? error.message : String(error);
                     console.error("画布主写已提交，但派生同步/历史压缩失败", error);
                 }
@@ -1427,7 +1440,7 @@ export class BackendDatabase {
             ? this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episode.id)
             : this.db.prepare("SELECT draft_json FROM canvas_productions WHERE project_id=?").get(projectId);
         if (!row?.draft_json) return defaults;
-        const data = JSON.parse(String(row.draft_json));
+        const data = decodeStoredJson<Record<string,any>>(row.draft_json);
         const settings = data.settings || {};
         return { ...defaults, canvasImageModels: Object.fromEntries(Object.entries(data.director?.assets || {}).flatMap(([id, value]) => {
             const asset = value as any;
@@ -2885,7 +2898,6 @@ export class BackendDatabase {
     }
 
     listAssets(options: { kind?: string; folderId?: string; dramaId?: string } = {}): Asset[] {
-        purgeOrphanedSharedAssets(this);
         const clauses: string[] = [];
         const values: Array<string | null> = [];
         if (options.kind) { clauses.push("kind = ?"); values.push(options.kind); }

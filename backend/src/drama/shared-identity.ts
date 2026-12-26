@@ -1,0 +1,153 @@
+import {decodeStoredJson} from "../json-storage.js";
+import { createHash } from "node:crypto";
+import type { Asset, BackendDatabase } from "../db.js";
+import { readOrderedNodes, readProjectHeader, withProjectRead } from "../stores/canvas-project-storage.js";
+
+export type SharedKind = "character" | "scene" | "prop";
+export type IdentityOwner = {kind: "canvas" | "episode"; id: string};
+export type ExactSource = {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string};
+type IdentityInput = Partial<ExactSource> & {consumerOwner: IdentityOwner; kind: SharedKind; entityRef?: {kind: string; id: string; ownerKind?:string;ownerId?:string}};
+type Candidate = ExactSource & {kind: SharedKind; name:string; aliases:string[]; identityRevision:number; sourceRevision:number; sourceRole:"canonical"|"unresolved"; storageKey?:string};
+type Res = {status:"resolved";canonical:ExactSource;identityRevision:number;sourceRevision:number;matchedBy:"canonical"|"explicit-source"|"verified-alias"}
+ | {status:"missing"|"conflict"|"ambiguous";code:"SHARED_SOURCE_MISSING"|"SHARED_SOURCE_CONFLICT"|"SHARED_SOURCE_AMBIGUOUS";reason:string;candidates:Candidate[]}
+ | {status:"forbidden";code:"SHARED_SOURCE_OWNER_MISMATCH"};
+type Row = {canonical_asset_id:string;source_project_id:string;source_node_id:string;identity_revision:number;source_revision:number;state:string};
+type Scope = {dramaId:string;projectId:string};
+const obj=(v:unknown):Record<string,any> => v && typeof v==="object" && !Array.isArray(v)?v as Record<string,any>:{};
+const str=(v:unknown) => typeof v==="string"?v:"";
+export const isSharedKind=(v:string):v is SharedKind=>["character","scene","prop"].includes(v);
+function scope(db:BackendDatabase,owner:IdentityOwner):Scope|undefined {
+ const row=(owner.kind==="episode" ? db.db.prepare("SELECT p.folder_id AS dramaId,p.shared_asset_canvas_id AS projectId FROM drama_episodes e JOIN drama_projects p ON p.folder_id=e.drama_id WHERE e.id=?")
+ :db.db.prepare("SELECT p.folder_id AS dramaId,p.shared_asset_canvas_id AS projectId FROM drama_projects p WHERE p.shared_asset_canvas_id=? OR EXISTS(SELECT 1 FROM drama_episodes e WHERE e.drama_id=p.folder_id AND e.canvas_id=?)"))
+ .get(...(owner.kind==="episode"?[owner.id]:[owner.id,owner.id])) as Scope|undefined;
+ return row?.projectId ? row : undefined;
+}
+export function identityAt(db:BackendDatabase, project:string,node:string){
+ return db.db.prepare("SELECT * FROM shared_asset_identities WHERE source_project_id=? AND source_node_id=?").get(project,node) as (Row & {kind:string;source_drama_id:string})|undefined;
+}
+function conflict(message:string):never {throw Object.assign(new Error(message),{code:"SHARED_SOURCE_CONFLICT",status:409});}
+/** Writer only. No existing mapping can be claimed by a different asset or revived after retirement. */
+export function registerSharedIdentity(db:BackendDatabase,kind:SharedKind,source:ExactSource,evidence:string){
+ if(!db.db.isTransaction)throw new Error("共享来源登记必须随所属写事务提交");
+ const s=scope(db,{kind:"canvas",id:source.sourceProjectId});
+ if(!s || s.dramaId!==source.dramaId || s.projectId!==source.sourceProjectId)conflict("共享来源不属于该剧目");
+ const existing=identityAt(db,source.sourceProjectId,source.sourceNodeId);
+ if(existing){if(existing.state!=="active"||existing.kind!==kind||existing.source_drama_id!==s.dramaId||existing.canonical_asset_id!==source.assetId)conflict("共享来源节点已有不同归属");return;}
+ const held=db.db.prepare("SELECT 1 FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND canonical_asset_id=?").get(s.dramaId,kind,source.assetId);
+ if(held)conflict("共享资产已有另一来源或已退役");
+ db.db.prepare("INSERT INTO shared_asset_identities(source_drama_id,kind,canonical_asset_id,source_project_id,source_node_id,evidence) VALUES(?,?,?,?,?,?)").run(s.dramaId,kind,source.assetId,s.projectId,source.sourceNodeId,evidence);
+}
+export function registerPrimaryEntity(db:BackendDatabase, kind:SharedKind,src:ExactSource,entityId:string) {
+ const args=[src.dramaId,kind,"canvas",src.sourceProjectId,entityId,"primary",""];
+ const existing=db.db.prepare("SELECT canonical_asset_id FROM shared_asset_entity_links WHERE source_drama_id=? AND kind=? AND owner_kind=? AND owner_id=? AND entity_id=? AND role=? AND slot=?").get(...args);
+ if(existing){if(existing.canonical_asset_id!==src.assetId)conflict("该制作实体已有其他共享主源");return;}
+ db.db.prepare("INSERT INTO shared_asset_entity_links(source_drama_id,kind,owner_kind,owner_id,entity_id,role,slot,canonical_asset_id,evidence) VALUES(?,?,?,?,?,?,?,?,?)").run(...args,src.assetId,"formal-entity");
+}
+/** Compare semantic source content only; workspace geometry and execution indicators are not candidate identity. */
+export function sourceContentRevision(node:Record<string,any>) {
+ const m=obj(node.metadata), prefix=str(node.type), keys=["sharedLibraryAssetId","productionEntity","productionAssetId","storageKey","characterLookOf","lookOf",prefix+"Name",prefix+"Description",prefix+"Aliases",prefix+"Images",prefix+"Image",prefix+"PrimaryIndex"];
+ const bytes=createHash("sha256").update(JSON.stringify([node.type,node.title,...keys.map(k=>m[k])])).digest();
+ return bytes.readUIntBE(0,6);
+}
+function sourceDirector(db:BackendDatabase,id:string) {
+ const row=db.db.prepare("SELECT draft_json FROM canvas_productions WHERE project_id=?").get(id);
+ return row ? obj(decodeStoredJson<Record<string,any>>(row.draft_json).director) : {};
+}
+function directorySource(a:Asset){return obj(a.metadata?.sharedAssetSource);}
+function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
+ const project=readProjectHeader(db.db,s.projectId);
+ if(!project)return [];
+ const byNode=new Map<string,Asset[]>();
+ for(const a of db.listSharedAssetRecordsForProject(s.projectId)){
+  const p=directorySource(a); if(a.dramaId!==s.dramaId||p.dramaId!==s.dramaId||p.sourceProjectId!==s.projectId||!p.sourceNodeId)continue;
+  byNode.set(p.sourceNodeId,[...(byNode.get(p.sourceNodeId)||[]),a]);
+ }
+ const registry=new Map((db.db.prepare("SELECT * FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND source_project_id=?").all(s.dramaId,kind,s.projectId) as Row[]).map(r=>[r.source_node_id,r]));
+ const out:Candidate[]=[];
+ const canvasNodes=readOrderedNodes(db.db,s.projectId);
+ let configPlan: Record<string,any>|undefined;
+ for(const n of canvasNodes as Record<string,any>[]){
+  const m=obj(n.metadata),row=registry.get(n.id),all=byNode.get(n.id)||[];
+  if(m.sharedAssetReference||m.sharedAssetOrigin||row?.state==="retired")continue;
+  const config=n.type==="config"&&str(m.productionAssetId)&&str(m.storageKey).startsWith("image:");
+  if(config && !configPlan) {
+   configPlan=sourceDirector(db,s.projectId);
+  }
+  const authoredConfig=config && configPlan?.assets?.[m.productionAssetId]?.nodeId===n.id &&
+      Array.isArray(configPlan?.source?.asset_plan) && configPlan!.source.asset_plan.some((p:any)=>
+        String(p.asset_id||p.id)===m.productionAssetId && p.kind===kind);
+  const proof=all.filter(a=>a.kind===kind||(config&&a.kind==="image"&&a.metadata?.assetId===m.productionAssetId && (authoredConfig || str(m.productionAssetKind)===kind)));
+  if(n.type!==kind && !(config && (row||proof.length||authoredConfig)))continue;
+  const verifiedVersion=m.productionAssetId && all.some(a=>a.metadata?.versionId && a.metadata?.assetId===m.productionAssetId);
+  const preferred=proof.find(a=>a.id===m.sharedLibraryAssetId);
+  const chosen=row?.canonical_asset_id||preferred?.id||(proof.length===1?proof[0].id:authoredConfig?str(m.productionAssetId):"");
+  const ambiguous=!chosen||(!row && m.directorNodeRole==="projection")||(!row && m.productionEntity && !preferred && !verifiedVersion && !proof.some(a=>a.id===m.productionAssetId || a.metadata?.assetId===m.productionAssetId));
+  for(const assetId of (chosen?[chosen]:proof.length?proof.map(a=>a.id):[""])){
+   out.push({dramaId:s.dramaId,assetId,sourceProjectId:s.projectId,sourceNodeId:n.id,kind,name:str(m[kind+"Name"])||str(n.title),aliases:Array.isArray(m[kind+"Aliases"])?m[kind+"Aliases"].filter((x:any)=>typeof x==="string"):[],identityRevision:row?.identity_revision||0,sourceRevision:row?.source_revision||sourceContentRevision(n),sourceRole:ambiguous?"unresolved":"canonical",
+    ...(str(m.storageKey)?{storageKey:str(m.storageKey)}:{})});
+  }
+ }
+ return out;
+}
+export function searchSharedIdentityCandidates(db:BackendDatabase,input:{consumerOwner:IdentityOwner;kind:SharedKind;name?:string;aliases?:string[]}):Candidate[] {
+ return withProjectRead(db.db,()=>{
+ const s=scope(db,input.consumerOwner);if(!s)return [];
+ const norm=(v:string)=>v.normalize("NFKC").trim().toLocaleLowerCase();
+ const names=[input.name||"",...(input.aliases||[])].map(norm).filter(Boolean);
+ return actualCandidates(db,s,input.kind).filter(c=>!names.length || [c.name,...c.aliases].some(n=>names.includes(norm(n))));
+ });
+}
+/** Read-only: all supplied identifiers must be verifiable and agree. A name is never an identity. */
+export function resolveExactSharedIdentity(db:BackendDatabase,input:IdentityInput):Res{
+ return withProjectRead(db.db,()=>resolveWithinRead(db,input));
+}
+function resolveWithinRead(db:BackendDatabase,input:IdentityInput):Res {
+ const s=scope(db,input.consumerOwner),fail=(status:"missing"|"conflict"|"ambiguous",reason:string,candidates:Candidate[]=[]):Res=>({status,reason,candidates,code:status==="missing"?"SHARED_SOURCE_MISSING":status==="conflict"?"SHARED_SOURCE_CONFLICT":"SHARED_SOURCE_AMBIGUOUS"});
+ const forbidden:Res={status:"forbidden",code:"SHARED_SOURCE_OWNER_MISMATCH"};
+ if(!s || input.dramaId && input.dramaId!==s.dramaId || input.sourceProjectId && input.sourceProjectId!==s.projectId) return forbidden;
+ const cs=actualCandidates(db,s,input.kind), groups:Candidate[][]=[];
+ let alias=false;
+ function viaAlias(t:"asset"|"node",id:string) {
+  const a=db.db.prepare("SELECT canonical_asset_id FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type=? AND alias_project_id=? AND alias_id=?").get(s!.dramaId,input.kind,t,t==="node"?s!.projectId:"",id);
+  if(a)alias=true;
+  return a ? cs.filter(c=>c.assetId===a.canonical_asset_id && c.identityRevision>0):undefined;
+ }
+ if(input.assetId){
+  let found=viaAlias("asset",input.assetId)||cs.filter(c=>c.assetId===input.assetId);
+  if(!found.length){
+   // Compatibility proof: an existing directory ID on the same physical, authoritative node.
+   // Never compare ID suffixes, picture names or bytes, and never insert an alias during reads.
+   const record=db.getAssetRecord(input.assetId),p=record && directorySource(record);
+   if(record?.dramaId===s.dramaId && p?.dramaId===s.dramaId && p.sourceProjectId===s.projectId &&
+      (record.kind===input.kind || record.kind==="image") && !db.db.prepare("SELECT 1 FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND canonical_asset_id=?").get(s.dramaId,input.kind,input.assetId)){
+    found=cs.filter(c=>c.sourceRole==="canonical" && c.sourceNodeId===p.sourceNodeId);
+    alias=found.length>0;
+   }
+  }
+  if(!found.length) {
+   const formal=sourceDirector(db,s.projectId), entry=obj(formal.assets)[input.assetId], plans=formal.source?.asset_plan;
+   if(entry?.nodeId && Array.isArray(plans) && plans.filter(p=>p.kind===input.kind && String(p.asset_id||p.id)===input.assetId).length===1) {
+    found=cs.filter(c=>c.sourceRole==="canonical" && c.sourceNodeId===entry.nodeId);
+    alias=found.length>0;
+   }
+  }
+  groups.push(found);
+ }
+ if(input.sourceNodeId||input.sourceProjectId){
+  if(!input.sourceProjectId||!input.sourceNodeId)return fail("conflict","来源画布与节点必须同时提供");
+  groups.push(viaAlias("node",input.sourceNodeId)||cs.filter(c=>c.sourceNodeId===input.sourceNodeId));
+ }
+ if(input.entityRef){
+  const ref=input.entityRef;
+  if((ref.kind==="asset"?"prop":ref.kind)!==input.kind || ref.ownerKind && ref.ownerKind!=="canvas" || ref.ownerId&&ref.ownerId!==s.projectId) return fail("conflict","实体引用的类型或所有者不一致");
+  const link=db.db.prepare("SELECT canonical_asset_id FROM shared_asset_entity_links WHERE source_drama_id=? AND kind=? AND owner_kind='canvas' AND owner_id=? AND entity_id=? AND role='primary' AND slot=''").get(s.dramaId,input.kind,s.projectId,ref.id);
+  groups.push(cs.filter(c=>c.assetId===link?.canonical_asset_id));
+ }
+ if(!groups.length||groups.every(g=>!g.length))return fail("missing","没有已登记的共享来源");
+ if(groups.some(g=>!g.length))return fail("conflict","提供的来源标识不能全部验证");
+ const intersection=groups[0].filter(c=>groups.every(g=>g.includes(c)));
+ if(!intersection.length)return fail("conflict","提供的来源标识指向不同资产");
+ if(intersection.length!==1||intersection[0].sourceRole!=="canonical")return fail("ambiguous","缺少唯一权威来源",intersection);
+ const {dramaId,assetId,sourceProjectId,sourceNodeId,identityRevision,sourceRevision}=intersection[0];
+ return {status:"resolved",canonical:{dramaId,assetId,sourceProjectId,sourceNodeId},identityRevision,sourceRevision,matchedBy:alias?"verified-alias":input.sourceNodeId?"explicit-source":"canonical"};
+}

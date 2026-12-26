@@ -120,6 +120,7 @@ function sharedReviewFixture(t: test.TestContext, partial = false, verdict: "app
         const ready = assetId === "K1" ? readyK1 : !partial;
         db.applyCanvasProjectOperations(id, undefined, [{ type: "add_node", id: assetId, nodeType: "prop", position: { x: 0, y: 0 }, metadata: ready ? { propName: assetId,
             propImage: { storageKey, url: `/media/${assetId}.png`, name: assetId, width: 8, height: 8, bytes: 2, mimeType: "image/png", sha256: promptHash(assetId) } } : {} }]);
+        (director.source.asset_plan as any[]).find(p=>p.id===assetId)!.sharedSource.assetId=db.listSharedAssetRecordsForProject(id).find(a=>(a.metadata.sharedAssetSource as any).sourceNodeId===assetId)!.id;
         director.assets[assetId] = { nodeId: assetId, version: "v1", status: ready ? "generated" : "planned", ...(ready ? { storageKey, sha256: promptHash(assetId) } : {}) };
         const prompt = `image ${assetId}`;
         director.artifacts.push({ id: assetId, targetId: assetId, kind: "image", status: "ready", prompt, sha256: promptHash(prompt), sourceHash: director.sourceHash, references: [], receipt: { sourceHash: director.sourceHash, promptHash: promptHash(prompt), engineRuntimeId: director.engine.runtimeId, validator: "mock" } });
@@ -288,7 +289,7 @@ test("none review policy starts scene work without shared media or a review-agen
     const shared = ensureProductionCanvas(db, "shared-assets", "drama");
     db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "add_node", id: "COMMON", nodeType: "prop", metadata: { propName: "COMMON" } }], { runtimeWrite: true });
     director.source.asset_plan = [{ id: "COMMON", asset_id: "COMMON", kind: "prop", canvas_scope: "shared", version: "v1",
-        sharedSource: { dramaId: "drama", assetId: "COMMON", sourceProjectId: shared.project.id, sourceNodeId: "COMMON" } }];
+        sharedSource: { dramaId: "drama", assetId: db.listSharedAssetRecordsForProject(shared.project.id)[0].id, sourceProjectId: shared.project.id, sourceNodeId: "COMMON" } }];
     director.sourceHash = compilationHash(director.source);
     service.edit("ep", { operationId: "seed-no-review", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { reviewPolicy: { mode: "none", shared: "none", scene: "none" } } }] });

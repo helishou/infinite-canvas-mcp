@@ -2,6 +2,33 @@ import { generationGroupsEnUS } from "../generation-groups";
 import { workspaceNavigationEnUS } from "../workspace-navigation";
 
 export default {
+    studioSource: {
+        "adoptedChanged": "The adoption was committed. A different reference has since been selected.",
+        "adoptedRead": "Confirmed: this image is selected on the shared canvas.",
+        "adoptionUnknown": "The adoption result could not be verified. Check the current image on the shared canvas.",
+        "adoptedPending": "Image adopted. Shared references are syncing.",
+        "resume": "Resume source selection for {{name}}",
+        "library": "Library source",
+        "projection": "Derived or unverified source",
+        "view": "View source node",
+        "title": "Select a source for {{name}}",
+        "help": "Choose the character this episode should use. Skip this item to continue registering the other assets.",
+        "choices": "Shared character candidates",
+        "independent": "Create a separate character without a shared source",
+        "skip": "Skip this item",
+        "refresh": "Refresh choices",
+        "apply": "Use selected identity",
+        "verify": "Check original operation",
+        "none": "No eligible shared source",
+        "unavailable": "Unverified identity; unavailable",
+        "adopted": "Already used here",
+        "unknown": "Unnamed",
+        "partial": "Registered {{created}}; skipped {{skipped}}. Skipped assets were not counted as successful.",
+        "uncertain": "The outcome is unconfirmed. Check the original operation before extracting again or choosing a different identity.",
+        "mismatch": "The receipt did not confirm the selected identity. Check the original operation.",
+        "refreshFailed": "Could not refresh choices. The original asset has been kept.",
+        "openAssets": "Open episode assets"
+} ,
     studioVoice: {
         sample: "Voice sample",
         unbound: "No sample",

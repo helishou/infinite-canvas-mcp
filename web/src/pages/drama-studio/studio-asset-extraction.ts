@@ -4,7 +4,7 @@ import {
     type AssetExtractPromptInput,
 } from "@basketikun/canvas-agent/drama/asset-extract";
 
-export type StudioAssetExtractionResult = { created: number; warning?: string };
+export type StudioAssetExtractionResult = { created: number; skipped?: number; warning?: string };
 
 export function selectAssetExtractionText(episode: {
     synopsis?: string;

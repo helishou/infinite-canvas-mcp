@@ -516,7 +516,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionValidationError) {
             const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
             const nextActions = error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []);
-            return res.status(unsupported ? 422 : error.diagnostics.some(item => item.code === "SEGMENT_LOOK_CONFLICT") ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
+            return res.status(unsupported ? 422 : error.diagnostics.some(item => ["SEGMENT_LOOK_CONFLICT","CHARACTER_SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_CONFLICT","SHARED_SOURCE_BASELINE_CHANGED","SHARED_SOURCE_OCCUPIED","SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_SELECTION_STALE","SHARED_SOURCE_SELECTED_MEDIA_CONFLICT"].includes(item.code)) ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
         }
         if (error instanceof ZodError) {
             const diagnostics = error.issues.map(issue => ({ code: issue.message.startsWith("UNSUPPORTED_PRODUCTION_FORMAT:") ? "UNSUPPORTED_PRODUCTION_FORMAT" : "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" }));
@@ -731,10 +731,15 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     description: z.string().optional(),
                     aliases: z.array(z.string()).optional(),
                     storageKeys: z.array(z.string()),
+                    independent: z.boolean().optional(),
+                    replacement: z.object({ targetNodeId:z.string().min(1),sourceAssetId:z.string().min(1),targetAssetId:z.string().min(1),
+                        sourceIdentityRevision:z.number().int().nonnegative(),sourceRevision:z.number().int().nonnegative(),
+                        targetIdentityRevision:z.number().int().nonnegative(),targetSourceRevision:z.number().int().nonnegative(),confirmed:z.literal(true) }).strict().optional(),
                 })).min(1),
                 // 影策 matchByName / replaceExisting：严格保护的同名合并（同名不唯一/已关联来源拒绝）。
                 matchByName: z.boolean().optional(),
                 replaceExisting: z.boolean().optional(),
+                previewOnly: z.boolean().optional(),
             }).parse(req.body);
             res.json(importWorkAssets(service.storageDatabase(), req.params.dramaId, input));
         } catch (error) { handle(res, error); }
