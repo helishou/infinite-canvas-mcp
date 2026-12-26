@@ -1,3 +1,4 @@
+import {resolveExactSharedIdentity} from "../drama/shared-identity.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
@@ -174,14 +175,14 @@ test("episode canvas can reference a canonical shared asset from another drama",
         assert.deepEqual(referenced.metadata.sharedAssetReference, source);
     } finally { db.close(); }
 });
-test("orphaned shared-asset records auto-purge when unreferenced, stay while referenced, and surface as placeholders until swept", () => {
+test("listing never deletes orphaned shared records, including after the last consumer is unbound", () => {
     const { db, asset } = fixture();
     try {
         db.upsertAssetRecord(asset);
         const orphan = (id: string, sourceProjectId: string, sourceNodeId: string): Asset => ({
             ...asset, id, data: {}, metadata: { sharedAssetSource: { dramaId: "drama", assetId: id, sourceProjectId, sourceNodeId } },
         });
-        // missing-project: source canvas hard-deleted, nobody references it -> auto-purged on read.
+        // Missing source canvas; even an apparently unused pointer can have archived consumers.
         db.upsertAssetRecord(orphan("missing-project", "deleted-project", "deleted-node"));
         // missing-node: built the real way — valid source first, live reference added, then the
         // whole source canvas disappears (the path that leaves dangling consumers behind).
@@ -195,8 +196,8 @@ test("orphaned shared-asset records auto-purge when unreferenced, stay while ref
         try { db.db.prepare("DELETE FROM canvas_projects WHERE id = ?").run(shared.project.id); } finally { db.db.exec("PRAGMA foreign_keys=ON"); }
 
         const listed = db.listAssets();
-        assert.equal(listed.some(item => item.id === "missing-project"), false, "unreferenced orphan is purged automatically");
-        assert.equal(db.getAssetRecord("missing-project"), null);
+        assert.equal(listed.some(item => item.id === "missing-project"), true, "unreferenced orphan remains available for explicit reconciliation");
+        assert.ok(db.getAssetRecord("missing-project"));
         const kept = listed.find(item => item.id === "missing-node")!;
         assert.ok(kept, "referenced orphan survives the sweep");
         assert.equal(kept.metadata.sharedAssetMissing, true);
@@ -205,7 +206,7 @@ test("orphaned shared-asset records auto-purge when unreferenced, stay while ref
         assert.equal(db.getAssetRecord("missing-node")!.metadata.sharedAssetMissing, undefined, "projection does not rewrite the stored record");
 
         db.applyCanvasProjectOperations("b", undefined, [{ type: "delete_node", id: "live-ref" }]);
-        assert.equal(db.listAssets().some(item => item.id === "missing-node"), false, "next read purges once the last reference is gone");
+        assert.equal(db.listAssets().some(item => item.id === "missing-node"), true, "removing the last current consumer does not erase historical records");
         assert.ok(db.getAssetRecord("asset"), "surviving records are untouched");
     } finally { db.close(); }
 });
@@ -505,6 +506,12 @@ test("共享画布 production 为空时登记正式实体自动初始化且重�
         const repeated = await canvasService.edit(sharedId, { operationId: "register-fenglingxiao-shared-2", expectedRevision: current.revision, ops: [operation] });
         assert.equal((repeated.draft.director!.source.asset_plan as any[]).filter((p: any) => p.id === newAsset.id).length, 1, "重复登记不建第二份 asset_plan");
         assert.equal((db.getCanvasProject(sharedId)!.nodes as any[]).filter((n: any) => n.id === source.sourceNodeId).length, 1, "canonical 仍只有一份");
+        const physical=(db.getCanvasProject(sharedId)!.nodes as any[]).filter(n=>n.type==="character");
+        assert.deepEqual(physical.map(n=>n.id),[source.sourceNodeId],"formal layout keeps original card as the only physical source");
+        assert.deepEqual(db.listSharedAssetRecordsForProject(sharedId).map(a=>a.id),[newAsset.id],"no hash shadow directory");
+        assert.equal(physical[0].metadata.productionEntity.entityId,"CHAR_MANUAL_FENG2");
+        const byEntity=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:sharedId},kind:"character",entityRef:{kind:"character",id:"CHAR_MANUAL_FENG2"},assetId:newAsset.id});
+        assert.equal(byEntity.status,"resolved"); if(byEntity.status==="resolved")assert.deepEqual(byEntity.canonical,source);
         assert.equal(episodeService.get("episode-a").archivedAt, archived.archivedAt, "第1集归档不变");
     } finally { db.close(); }
 });

@@ -437,11 +437,13 @@ export function clipInputHash(segment: Record<string, any>) {
 
 /** Rebase only H3 media fields that point at the changed shared entity source. */
 export function sharedAssetClipInputOperations(project: Record<string, any>, source: { sourceProjectId: string; sourceNodeId: string },
-    media: SharedSubjectPictureMedia[]): CanvasOperation[] {
+    media: SharedSubjectPictureMedia[], protectedBindings: ReadonlySet<string> = new Set()): CanvasOperation[] {
     if (!media.length) return [];
     const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
     const nodeById = new Map(nodes.map(node => [String(node.id || ""), node]));
     const mediaByBindingId = new Map(media.map(item => [item.bindingId, item]));
+    const isProtected = (item: Record<string,any>) => protectedBindings.has(String(item.pictureBindingId || ""))
+        || item.resultSelectionPolicy?.mode === "selected_result";
     const linkedNode = (nodeId: string) => {
         const node = nodeById.get(nodeId), metadata = object(node?.metadata);
         const ref = object(metadata.sharedAssetReference || metadata.sharedAssetOrigin);
@@ -476,7 +478,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
         for (const segment of clipSegments) {
             for (const reference of Array.isArray(segment.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : []) {
                 const groupId = String(reference.groupId || ""), outfitId = String(reference.outfitId || ""), sourceNodeId = String(reference.sourceNodeId || "");
-                if (!groupId || !outfitId || !linkedNode(sourceNodeId)) continue;
+                if (!groupId || !outfitId || isProtected(reference) || !linkedNode(sourceNodeId)) continue;
                 const image = characterImageFor(reference, linkedNode(sourceNodeId));
                 if (!image?.storageKey) continue;
                 const slot = `${sourceNodeId}\0${groupId}\0${outfitId}`;
@@ -488,7 +490,10 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
     }
     const mediaFor = (reference: Record<string, any>, nodeId: string): SharedClipImage | undefined => {
         const direct = String(reference.pictureBindingId || "");
-        if (direct && mediaByBindingId.has(direct)) return mediaByBindingId.get(direct);
+        if (direct && mediaByBindingId.has(direct)) {
+            const matched = mediaByBindingId.get(direct);
+            return matched?.nodeId === nodeId ? matched : undefined;
+        }
         const nodeCandidates = media.filter(item => item.nodeId === nodeId);
         const subjectCandidates = reference.subjectId ? nodeCandidates.filter(item => item.subjectId === String(reference.subjectId)) : [];
         // Older Clip snapshots sometimes store the stable production entity ID in
@@ -512,7 +517,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
             const referenceBindings: Array<Record<string, any>> = refs.map(reference => {
                 const sourceNodeId = String(reference.sourceNodeId || "");
                 const sourceNode = linkedNode(sourceNodeId);
-                if (!sourceNode) return reference;
+                if (!sourceNode || isProtected(reference)) return reference;
                 const selected = characterImageFor(reference, sourceNode) || mediaFor(reference, sourceNodeId);
                 const next = selected
                     ? { ...reference, storageKey: selected.storageKey, url: selected.url || "", mimeType: selected.mimeType,
@@ -529,8 +534,10 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 // The group's Clip-local selection is authoritative; snapshots follow media only.
                 const outfits = (Array.isArray(group.outfits) ? group.outfits : []).map((rawOutfit: unknown) => {
                     const outfit = object(rawOutfit);
+                    if (isProtected(outfit)) return rawOutfit;
                     const linkedReference = referenceBindings.find(reference => String(reference.groupId || "") === groupId
                         && String(reference.outfitId || "") === String(outfit.id || ""));
+                    if (linkedReference && isProtected(linkedReference)) return rawOutfit;
                     const siblingImages = outfitImageBySlot.get(`${sourceNodeId}\0${groupId}\0${String(outfit.id || "")}`);
                     const siblingImage = siblingImages?.size === 1 ? [...siblingImages.values()][0] : undefined;
                     const selected = (linkedReference ? characterImageFor(linkedReference, characterNode) : undefined)

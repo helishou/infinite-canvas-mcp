@@ -120,7 +120,7 @@ function assertFullSegmentsReplacement(node: Record<string, unknown>, incomingSe
     }
 }
 
-export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean } = {}) {
+export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean; protectedPictureBindingIds?: readonly string[] } = {}) {
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
@@ -129,6 +129,9 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
     // for indexing a large canvas. Never retain indexes between snapshots.
     const lookup = new BatchLookup(nodes, connections);
     const trackReferenceEdits = options.trackDraftReferenceEdits && !options.committedReplay;
+    const protectedPictures = new Set(options.protectedPictureBindingIds || []);
+    const isPinned = (item: Record<string,unknown>) => protectedPictures.has(String(item.pictureBindingId || ""))
+        || recordOf(item.resultSelectionPolicy).mode === "selected_result";
     const previousH3Segments = new Map<string, Map<string, Record<string, unknown>>>();
     for (const operation of operations) {
         const touchesReferences = operation.type === "update_h3_segment" && Object.hasOwn(recordOf(operation.patch), "referenceBindings")
@@ -297,7 +300,25 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                             for (const [groupId, rawGroup] of Object.entries(groups)) {
                                 const group = recordOf(rawGroup);
                                 if (group.characterNodeId !== source.characterNodeId) continue;
-                                const nextGroup = syncH3CharacterGroupSource(group as Parameters<typeof syncH3CharacterGroupSource>[0], source);
+                                let nextGroup = syncH3CharacterGroupSource(group as Parameters<typeof syncH3CharacterGroupSource>[0], source);
+                                // A formal pinned outfit is not a catalog-following slot. Generic
+                                // gallery updates run before the production-specific Clip ops.
+                                const priorOutfits = Array.isArray(group.outfits) ? group.outfits.map(recordOf) : [];
+                                const refs = Array.isArray(segment.referenceBindings) ? segment.referenceBindings.map(recordOf) : [];
+                                const pinned = priorOutfits.filter(outfit => isPinned(outfit) || refs.some(ref => String(ref.groupId || "") === groupId
+                                    && String(ref.outfitId || "") === String(outfit.id || "") && isPinned(ref)));
+                                if (pinned.length) {
+                                    const merged = recordOf(nextGroup || group);
+                                    const nextOutfits = Array.isArray(merged.outfits) ? merged.outfits.map(recordOf) : [];
+                                    // Restore exact pinned slots and retain the original relative order
+                                    // of enabled outfits without dropping newly added disabled catalog rows.
+                                    for (const pin of pinned) {
+                                        const idx = nextOutfits.findIndex(outfit => outfit.id === pin.id);
+                                        if (idx >= 0) nextOutfits[idx] = pin;
+                                        else nextOutfits.splice(Math.max(0,priorOutfits.indexOf(pin)),0,pin);
+                                    }
+                                    nextGroup = { ...merged, outfits: nextOutfits } as unknown as typeof nextGroup;
+                                }
                                 if (nextGroup === group) continue;
                                 nextGroups ||= { ...groups };
                                 if (nextGroup) nextGroups[groupId] = nextGroup;

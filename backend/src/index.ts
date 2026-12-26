@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { startSharedProjectionWorker } from "./canvas/shared-projection-outbox.js";
 import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 import { DirectorSubagents, registerDirectorSubagentRoutes } from "./drama/director-subagents.js";
 import fs from "node:fs";
@@ -43,7 +44,6 @@ import { DirectVideoBackend } from "./engine-contract/direct-video.js";
 import { DirectAudioBackend } from "./engine-contract/direct-audio.js";
 import { CanvasAudioDispatcher } from "./canvas/audio-dispatcher.js";
 import { CanvasH3Runner, boundH3ParentTaskIds } from "./canvas/h3-runner.js";
-import { backfillCanonicalSharedLibraryAssetIds } from "./canvas/drama-asset-library.js";
 import { TailFrameWorker } from "./drama/tail-frame-worker.js";
 import { CANVAS_BROWSER_TASK_KIND, CanvasBrowserScriptDispatcher } from "./canvas/browser-script-dispatcher.js";
 import { registerCanvasBrowserScriptRoutes } from "./server/browser-script-routes.js";
@@ -968,6 +968,8 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
+  const stopSharedProjections = startSharedProjectionWorker(db, update =>
+    events.publish({ type: "drama-production.updated", entityId: update.entityId, payload: { revision: update.revision, reason: update.reason } }));
   void nonvideoBacklog.run(resumeNonvideo, (taskId,error) =>
     logger.warn("nonvideo-startup-recovery-failed", {taskId, ...describeError(error)}));
   const stopRuntimeMonitor = startRuntimeMonitor(withSlowDiagnostics(logger));
@@ -978,17 +980,6 @@ async function startBackendHttpServer() {
   // 不阻塞生成热路径；现场抽取保留作兜底。启动时 reconcile 过期租约。
   const tailFrameWorker = new TailFrameWorker(db, runtime.stores.media);
   tailFrameWorker.start();
-  // 一次性回填（幂等）：为缺规范 ID 的共享生产节点补 sharedLibraryAssetId，
-  // 使资产库不再因“裸节点回退节点 ID”把同一道具裂成两张卡。启动后异步跑，不阻塞 listen。
-  setTimeout(() => {
-    try {
-      const backfilled = backfillCanonicalSharedLibraryAssetIds(db);
-      if (backfilled) logger.info("shared-library-asset-id-backfill", { written: backfilled });
-    } catch (error) {
-      logger.warn("shared-library-asset-id-backfill-failed", { error: error instanceof Error ? error.message : String(error) });
-    }
-  }, 0).unref();
-
   // ── 连接泄漏/僵尸连接防护 ────────────────────────────────────────────
   // 浏览器（Edge 等）频繁开关连接时，若 server 不主动释放半关闭 socket，
   // 会堆积 CLOSE_WAIT 直至 fd 耗尽拖垮进程（“老是挂掉”的根因之一）。
@@ -1011,6 +1002,7 @@ async function startBackendHttpServer() {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
+    stopSharedProjections();
     nonvideoBacklog.stop();
     stopH3OrphanSweep();
     tailFrameWorker.stop();

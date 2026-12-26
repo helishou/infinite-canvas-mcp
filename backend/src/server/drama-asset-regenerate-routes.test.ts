@@ -3,6 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
+import { BackendDatabase } from "../db.js";
+import { ensureProductionCanvas } from "../drama/production-canvas.js";
+import { sourceOf, rawProject } from "../canvas/drama-asset-library.js";
+import { adoptSharedAssetImage } from "../drama/pipeline-asset-image.js";
 
 import {
   DEFAULT_REFERENCE_IMAGE_MODEL,
@@ -142,6 +146,41 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
   return fixture;
 }
 
+/** Real scoped source records, archived media catalog and production rows. Only model calls are simulated. */
+function sharedFixture(t: test.TestContext, sameNodeId = false) {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    db.upsertCanvasFolder({ id: DRAMA, name: "剧目", isDrama: true, createdAt: "now" });
+    const shared = ensureProductionCanvas(db, "shared-assets", DRAMA).project;
+    const sharedNodeId = sameNodeId ? NODE : "shared-character-node";
+    db.applyCanvasProjectOperations(shared.id, undefined, [{ type: "add_node", id: sharedNodeId, nodeType: "character",
+        title: "柳文卿", position: { x: 0, y: 0 }, metadata: { characterDescription: "旧资产设定" } }], { runtimeWrite: true });
+    const source = sourceOf(db.listSharedAssetRecordsForProject(shared.id).find(row => sourceOf(row)?.sourceNodeId === sharedNodeId)!)!;
+    assert.ok(source?.assetId);
+    assert.notEqual(source.assetId, ASSET);
+    db.createCanvasProject({ id: CANVAS, nodes: [], connections: [] });
+    db.upsertDramaEpisode({ id: EPISODE, dramaId: DRAMA, episodeNumber: 1, title: "第一集", synopsis: "", canvasId: CANVAS });
+    db.applyCanvasProjectOperations(CANVAS, undefined, [{ type: "add_node", id: NODE, nodeType: "character", title: "柳文卿",
+        position: { x: 1, y: 1 }, metadata: { productionEntity: { ownerKind: "episode", ownerId: EPISODE, kind: "character", entityId: "entity-character-a1b2c3" },
+            sharedAssetReference: { ...source, writeThrough: true } } }], { runtimeWrite: true });
+    const card = { id: ASSET, asset_id: ASSET, kind: "character", asset_name: "柳文卿", entity_id: "entity-character-a1b2c3",
+        prompt: "二十出头的绝美女子，古装，正面半身", canvas_scope: "shared", sharedSource: source };
+    const director = { schemaVersion: 1, engine: "h3", sourceHash: "seed", artifacts: [], modules: {}, boundaries: [], unresolved: [],
+        executionAuthorized: false, shotInputs: {}, workflow: {}, source: { version: 1, asset_plan: [card],
+            asset_cards: [{ id: ASSET }], character_registry: [{ id: card.entity_id, name: "柳文卿" }],
+            subject_registry: [], shots: [], segments: [], utterances: [] }, assets: { [ASSET]: { nodeId: NODE, version: "v1", status: "planned" } } };
+    const draft = { director, keyframes: [], keyframeReviews: [], settings: {} };
+    db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES(?,?,?,NULL,0,?)")
+        .run(EPISODE, 1, JSON.stringify(draft), "now");
+    db.upsertMediaFile({ storageKey: STORAGE_KEY, filePath: mediaPath, mimeType: "image/png", width: 1, height: 1,
+        bytes: PNG.length, durationMs: null, createdAt: "now" });
+    const f = fixture();
+    f.db = db;
+    const apply = db.applyCanvasProjectOperations.bind(db);
+    db.applyCanvasProjectOperations = (...args) => { f.operations.push(...args[2].map(op => ({ ...op, canvasId: args[0] }))); return apply(...args); };
+    return { f, db, source, sharedNodeId, draft };
+}
+
 function register(f: Fixture, options: any = {}) {
   const routes: Array<{ path: string; handler: (req: any, res: ResponseStub) => unknown }> = [];
   registerDramaAssetRegenerateRoutes(
@@ -168,41 +207,26 @@ test("批量真出图：复用同一链路、逐项返回真实 storageKey/taskI
     assert.equal(f.commands.length, 1, "真的提交了一次图片生成命令");
 });
 
-test("批量真出图：共享资产在共享画布源节点生成并 adopt 回源，不写分集引用节点", async () => {
-    const f = fixture();
-    const SHARED_CANVAS = "canvas-shared";
-    const origPrepare = f.db.db.prepare;
-    f.db.db.prepare = (sql: string) => ({
-        get: () => sql.includes("SELECT folder_id, shared_asset_canvas_id")
-            ? { folder_id: DRAMA, shared_asset_canvas_id: SHARED_CANVAS }
-            : origPrepare(sql).get(),
-        run: (...args: any[]) => origPrepare(sql).run(...args),
-        all: () => origPrepare(sql).all(),
-    });
-    f.db.getDramaIdByCanvasId = (id: string) => id === SHARED_CANVAS ? DRAMA : "";
-    const origProject = f.db.getCanvasProject;
-    f.db.getCanvasProject = (id: string) => id === SHARED_CANVAS
-        ? { id, revision: 2, nodes: [{ id: NODE, type: "character", title: "柳文卿", metadata: { characterDescription: "二十出头的绝美女子" } }] }
-        : origProject(id);
-
-    const routes = register(f);
-    const batch = routes.find(route => route.path === "/drama/:dramaId/assets/regenerate-reference-all");
+test("批量真出图：共享资产在共享画布源节点生成并 adopt 回源，不写分集引用节点", async t => {
+    const { f, db, source } = sharedFixture(t, true);
+    const batch = register(f).find(route => route.path === "/drama/:dramaId/assets/regenerate-reference-all")!;
     const res = responseStub();
-    await batch!.handler({ params: { dramaId: DRAMA }, body: {
+    await batch.handler({ params: { dramaId: DRAMA }, body: {
         assetIds: ["nonexistent"], maxConcurrency: 1,
-        sharedTargets: [{ assetId: ASSET, canvasId: SHARED_CANVAS, nodeId: NODE, prompt: "古装女子正面半身" }],
+        sharedTargets: [{ assetId: source.assetId, canvasId: source.sourceProjectId, nodeId: NODE, prompt: "古装女子正面半身" }],
     } }, res);
-
     assert.equal(res.statusCode, 200, JSON.stringify(res.body));
     assert.equal(res.body.succeeded, 1, JSON.stringify(res.body.results));
     assert.equal(res.body.results[0].scope, "shared");
     assert.equal(res.body.results[0].storageKey, STORAGE_KEY);
     assert.equal(f.commands.length, 1);
     assert.equal(f.commands[0].prompt, "古装女子正面半身");
-    assert.equal(f.commands[0].projectId, SHARED_CANVAS, "提交目标是共享资产画布，不是分集画布");
+    assert.equal(f.commands[0].projectId, source.sourceProjectId, "提交目标是共享资产画布，不是分集画布");
     const imageWrites = f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY);
-    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[SHARED_CANVAS, NODE]],
+    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[source.sourceProjectId, NODE]],
         "引用节点与源节点同 ID 时，图片也只写回共享源画布");
+    assert.equal((rawProject(db, CANVAS)!.nodes as any[])[0].metadata.storageKey, undefined);
+    assert.equal(db.db.prepare("SELECT asset_id FROM drama_asset_versions WHERE storage_key=?").get(STORAGE_KEY)?.asset_id, source.assetId);
 });
 
 test("按当前方案一键重做：默认 2.1/16:9、真实写回并标脏引用段", async () => {
@@ -380,45 +404,77 @@ test("定位结果带上共享来源：已接共享的资产能识别 canonical 
             metadata: { productionEntity: { entityId: "entity-character-a1b2c3" } } }] }),
     };
     const located = locateDramaAssetForRegeneration(db as any, DRAMA, ASSET, EPISODE);
-    assert.deepEqual(located.sharedSource, { sourceProjectId: "shared-canvas", sourceNodeId: "shared-node" });
+    assert.deepEqual(located.sharedSource, { dramaId: DRAMA, assetId: ASSET, sourceProjectId: "shared-canvas", sourceNodeId: "shared-node" });
 });
 
-test("已接共享来源的资产，重做落到共享画布 canonical 节点而不是分集节点", async () => {
-    const SHARED_CANVAS = "canvas-shared";
-    const SHARED_NODE = "shared-character-node";
-    const f = fixture({ withSharedSource: { sourceProjectId: SHARED_CANVAS, sourceNodeId: SHARED_NODE } });
-    const origPrepare = f.db.db.prepare;
-    f.db.db.prepare = (sql: string) => ({
-        get: () => sql.includes("SELECT folder_id, shared_asset_canvas_id")
-            ? { folder_id: DRAMA, shared_asset_canvas_id: SHARED_CANVAS }
-            : origPrepare(sql).get(),
-        run: (...args: any[]) => origPrepare(sql).run(...args),
-        all: () => origPrepare(sql).all(),
-    });
-    f.db.getDramaIdByCanvasId = (id: string) => id === SHARED_CANVAS ? DRAMA : "";
-    const origProject = f.db.getCanvasProject;
-    f.db.getCanvasProject = (id: string) => id === SHARED_CANVAS
-        ? { id, revision: 5, nodes: [{ id: SHARED_NODE, type: "character", title: "柳文卿",
-            metadata: { characterDescription: "二十出头的绝美女子", productionAssetId: ASSET } }] }
-        : origProject(id);
-
-    const routes = register(f);
+test("已接共享来源的资产，重做落到共享画布 canonical 节点而不是分集节点", async t => {
+    const { f, db, source, sharedNodeId } = sharedFixture(t);
     const res = responseStub();
-    await routes[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: { restyleSegments: false } }, res);
-
+    await register(f)[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: { restyleSegments: false } }, res);
     assert.equal(res.statusCode, 200, JSON.stringify(res.body));
     assert.equal(f.commands.length, 1);
-    assert.equal(f.commands[0].projectId, SHARED_CANVAS, "生成目标必须是共享资产画布");
-    assert.equal(f.commands[0].nodeId, SHARED_NODE, "生成目标必须是 canonical 共享节点");
-    assert.equal(res.body.nodeId, SHARED_NODE);
+    assert.equal(f.commands[0].projectId, source.sourceProjectId, "生成目标必须是共享资产画布");
+    assert.equal(f.commands[0].nodeId, sharedNodeId, "生成目标必须是 canonical 共享节点");
+    assert.equal(res.body.nodeId, sharedNodeId);
+    assert.equal(res.body.assetId, ASSET, "本集计划 ID 与权威库 ID 独立");
     assert.equal(res.body.storageKey, STORAGE_KEY);
-
-    // 提示词回写 canonical 节点：写的是资产卡设定本体，不把画风后缀叠进设定文本。
     const imageWrites = f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY);
-    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[SHARED_CANVAS, SHARED_NODE]]);
-    const descOp = f.operations.find(op => op.type === "update_node" && op.canvasId === SHARED_CANVAS
-        && op.id === SHARED_NODE && op.metadata?.characterDescription);
-    assert.ok(descOp, "应把设定文本回写共享节点");
-    assert.ok(String(descOp.metadata.characterDescription).includes("二十出头的绝美女子"));
-    assert.doesNotMatch(String(descOp.metadata.characterDescription), /全片统一画风|Art style \(whole series/);
+    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[source.sourceProjectId, sharedNodeId]]);
+    assert.equal(db.db.prepare("SELECT asset_id FROM drama_asset_versions WHERE storage_key=?").get(STORAGE_KEY)?.asset_id, source.assetId);
+    const desc = (rawProject(db, source.sourceProjectId)!.nodes as any[]).find(node => node.id === sharedNodeId).metadata.characterDescription;
+    assert.match(desc, /二十出头的绝美女子/);
+    assert.doesNotMatch(desc, /全片统一画风|Art style \(whole series/);
+});
+
+test("shared regeneration refuses forged source and conflicting episode tuples before model submission", async t => {
+    const { f, db, source, draft } = sharedFixture(t);
+    const routes = register(f);
+    const res = responseStub();
+    await routes[1].handler({ params: { dramaId: DRAMA }, body: { assetIds: ["nonexistent"],
+        sharedTargets: [{ assetId: "not-the-canonical-id", canvasId: source.sourceProjectId, nodeId: source.sourceNodeId, kind: "character" }] } }, res);
+    assert.equal(res.body.failed, 1, JSON.stringify(res.body));
+    assert.equal(f.commands.length, 0);
+    assert.match(res.body.results[0].error, /SHARED_SOURCE_CONFLICT/);
+    (draft.director.source.asset_cards[0] as any).sharedSource = { ...source, assetId: "contradiction" };
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(draft), EPISODE);
+    const episodeRes = responseStub();
+    await routes[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: {} }, episodeRes);
+    assert.equal(episodeRes.statusCode, 409, JSON.stringify(episodeRes.body));
+    assert.equal(f.commands.length, 0);
+    assert.equal(db.db.prepare("SELECT count(*) AS n FROM drama_asset_versions").get()?.n, 0);
+});
+
+test("shared regeneration preserves a newer source edit made during simulated generation, keeping archived output", async t => {
+    const { f, db, source } = sharedFixture(t);
+    const start = f.generation.start;
+    f.generation.start = async (command: any) => {
+        const started = await start(command);
+        db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "update_node", id: source.sourceNodeId,
+            metadata: { characterDescription: "用户刚改的设定" } }], { runtimeWrite: true });
+        return started;
+    };
+    const res = responseStub();
+    await register(f)[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: {} }, res);
+    assert.equal(f.commands.length, 1);
+    assert.equal(res.statusCode, 409, JSON.stringify(res.body));
+    assert.equal(res.body.taskId, "task-smoke");
+    assert.equal(res.body.storageKey, STORAGE_KEY);
+    assert.equal(db.db.prepare("SELECT count(*) AS n FROM drama_asset_versions").get()?.n, 0);
+    assert.equal((rawProject(db, source.sourceProjectId)!.nodes as any[])[0].metadata.characterDescription, "用户刚改的设定");
+});
+
+test("shared regeneration recovers an already committed dispatcher adoption instead of a duplicate intent", async t => {
+    const { f, db, source } = sharedFixture(t);
+    const start = f.generation.start;
+    f.generation.start = async (command: any) => {
+        const started = await start(command);
+        adoptSharedAssetImage(db, { projectId: source.sourceProjectId, nodeId: source.sourceNodeId, storageKey: STORAGE_KEY, taskId: started.taskId });
+        return started;
+    };
+    const res = responseStub();
+    await register(f)[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: { restyleSegments: false } }, res);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    assert.equal(f.commands.length, 1);
+    assert.equal(db.db.prepare("SELECT count(*) AS n FROM drama_asset_versions WHERE storage_key=?").get(STORAGE_KEY)?.n, 1);
+    assert.equal(f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY).length, 1);
 });

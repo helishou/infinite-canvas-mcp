@@ -1,3 +1,4 @@
+import { resolveExactSharedIdentity, isSharedKind } from "./shared-identity.js";
 /**
  * 全自动流水线「资产参考图」真实写回。
  *
@@ -13,7 +14,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
-import type { CanvasCommit } from "../canvas/collaboration.js";
+import { commandFingerprint, collaborationError, type CanvasCommit } from "../canvas/collaboration.js";
 import type { BackendDatabase } from "../db.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { withoutDirectorProjection } from "./director.js";
@@ -43,6 +44,7 @@ export type PipelineAssetImageResult = {
     sha256: string;
     revision: number;
     canvasRevision: number;
+    projectionPending?: true;
 };
 
 const text = (value: unknown) => String(value || "").trim();
@@ -64,12 +66,13 @@ export function sharedSourceOfAsset(db: BackendDatabase, episodeId: string, asse
     const source = draft?.director?.source as Row | undefined;
     const rows = [...(Array.isArray(source?.asset_plan) ? source!.asset_plan as Row[] : []),
         ...(Array.isArray(source?.asset_cards) ? source!.asset_cards as Row[] : [])];
-    const shared = rows
-        .filter(item => String(item.id || item.asset_id || "") === assetId)
-        .map(item => item.sharedSource)
-        .find(value => value && typeof value === "object") as Row | undefined;
-    const sourceProjectId = text(shared?.sourceProjectId), sourceNodeId = text(shared?.sourceNodeId);
-    return sourceProjectId && sourceNodeId ? { sourceProjectId, sourceNodeId } : null;
+    const plans=rows.filter(item=>String(item.id||item.asset_id||"")===assetId && item.sharedSource);
+    if(!plans.length)return null;
+    const kind=String(plans[0].kind||plans[0].asset_kind||"");if(!isSharedKind(kind))throw new Error("共享来源缺少已验证的资产类型");
+    const sources=plans.map(item=>resolveExactSharedIdentity(db,{...item.sharedSource,consumerOwner:{kind:"episode",id:episodeId},kind}));
+    const first=sources[0];
+    if(first.status!=="resolved" || sources.some(r=>r.status!=="resolved" || r.canonical.sourceNodeId!==first.canonical.sourceNodeId || r.canonical.assetId!==first.canonical.assetId))throw new Error("共享资产绑定冲突，未写入图片");
+    return {sourceProjectId:first.canonical.sourceProjectId,sourceNodeId:first.canonical.sourceNodeId};
 }
 
 function readArchivedImage(db: BackendDatabase, storageKey: string, prefix: "PIPELINE_ASSET_IMAGE" | "SHARED_ASSET_ADOPT") {
@@ -97,11 +100,11 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     if (sharedSource) {
         const adopted = adoptSharedAssetImage(db, {
             projectId: sharedSource.sourceProjectId, nodeId: sharedSource.sourceNodeId,
-            storageKey, assetId, taskId: input.taskId, imageId: input.imageId,
+            storageKey, taskId: input.taskId, imageId: input.imageId,
         });
         const row = db.db.prepare("SELECT revision FROM episode_productions WHERE episode_id=?").get(episodeId) as { revision?: number } | undefined;
         return { ok: true, episodeId, assetId, nodeId: sharedSource.sourceNodeId, storageKey, sha256: adopted.sha256,
-            revision: Number(row?.revision || 0), canvasRevision: adopted.canvasRevision };
+            revision: Number(row?.revision || 0), canvasRevision: adopted.canvasRevision, ...(adopted.projectionPending ? { projectionPending: true } : {}) };
     }
 
     const { media, sha256 } = readArchivedImage(db, storageKey, "PIPELINE_ASSET_IMAGE");
@@ -256,6 +259,8 @@ export type SharedAssetImageInput = {
     assetId?: string;
     taskId?: string;
     imageId?: string;
+    /** One new ID for each intentional selection; network retransmissions reuse it. */
+    operationId?: string;
 };
 
 export type SharedAssetImageResult = {
@@ -266,7 +271,10 @@ export type SharedAssetImageResult = {
     sha256: string;
     kind: string;
     canvasRevision: number;
-    /** 真正被同步到的消费分集制作稿（可为空：没有消费者或同步失败已抛错）。 */
+    /** Only the consumers committed during the fast path. Pending work survives restart. */
+    projectionPending?: true;
+    /** An exact previous receipt was recovered, but a later selection is now current. */
+    currentSelectionChanged?: true;
     productionUpdates?: Array<{ entityId: string; revision: number; reason?: "shared_asset_sync" }>;
 };
 
@@ -283,7 +291,7 @@ export type SharedAssetImageResult = {
  *
  * 消费分集的实体节点是 writeThrough 的 sharedAssetReference 引用：canonical 变化经
  * getCanvasProject 的 live projection 即时可见，不在本集复制一份图片（避免双真值）。
- * operationId 固定（canonical 节点 + storageKey），重复采用由 receipt 去重 = 幂等；
+ * operationId 绑定具体采用意图；重放原回执不再修改当前主体，A→B→A 属于三次独立意图；
  * 回滚只需重新采用原图，不做删除类破坏操作。
  */
 export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetImageInput): SharedAssetImageResult {
@@ -295,13 +303,67 @@ export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetIma
     const context = productionCanvasContext(db, projectId);
     if (context.role !== "shared-assets") throw new Error("SHARED_ASSET_ADOPT_NOT_SHARED_CANVAS: 目标画布不是共享资产画布");
 
-    const { media, sha256 } = readArchivedImage(db, storageKey, "SHARED_ASSET_ADOPT");
-
-    const node = ((db.getCanvasProject(projectId)?.nodes as Row[] | undefined) || []).find(item => String(item.id) === nodeId);
+    const project = db.getCanvasProject(projectId);
+    const node = ((project?.nodes as Row[] | undefined) || []).find(item => String(item.id) === nodeId);
     if (!node) throw new Error(`SHARED_ASSET_ADOPT_NODE_MISSING: 共享资产节点不存在 ${nodeId}`);
     const kind = String(node.type || "");
-    if (!["character", "scene", "prop"].includes(kind)) throw new Error(`SHARED_ASSET_ADOPT_NODE_TYPE: 不支持的共享资产节点类型 ${kind}`);
+    if (!isSharedKind(kind)) throw new Error(`SHARED_ASSET_ADOPT_NODE_TYPE: 不支持的共享资产节点类型 ${kind}`);
 
+    const exact=()=>resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:projectId},kind,sourceProjectId:projectId,sourceNodeId:nodeId,...(input.assetId?{assetId:input.assetId}:{})});
+    const source=exact();
+    if(source.status!=="resolved" || source.canonical.sourceNodeId!==nodeId) throw new Error("SHARED_SOURCE_CONFLICT: 目标不是已验证的共享源节点");
+    const sql = db.db;
+    const revision = Number(project?.revision || 0);
+    const currentImage = kind === "character" ? node.metadata?.characterImages?.[Number(node.metadata?.characterPrimaryIndex || 0)]
+        : node.metadata?.[kind === "scene" ? "sceneImage" : "propImage"];
+    // The caller's optional assetId is proof, not a separate adoption intent. An exact
+    // alias, canonical ID and omitted ID resolve to the same authoritative tuple.
+    const requestFor=(assetId?:string)=>commandFingerprint({projectId,nodeId,storageKey,assetId,taskId:input.taskId,imageId:input.imageId});
+    const requestHash = requestFor(source.canonical.assetId);
+    const explicit = text(input.operationId);
+    // One generation completion is one intent; interactive clients must supply their own
+    // ID to intentionally re-adopt the same archived result after another selection.
+    const intent = explicit ? ["client",explicit] : input.taskId ? ["task",input.taskId,projectId,nodeId,storageKey]
+        : ["legacy",projectId,nodeId,revision,storageKey];
+    const operationId = "pipeline-shared-adopt-v2:" + commandFingerprint(intent);
+    const priorRow = sql.prepare("SELECT request_hash,receipt_json FROM shared_library_receipts WHERE operation_id=?").get(operationId);
+    // Old clients without intent IDs may replay while their selected media is current.
+    // A new choice after A→B uses the new head revision and cannot recover an obsolete A.
+    const legacyRow = !explicit && !input.taskId && currentImage?.storageKey === storageKey ? sql.prepare(`SELECT request_hash,receipt_json FROM shared_library_receipts
+        WHERE operation_id LIKE 'pipeline-shared-adopt-v2:%' AND json_extract(receipt_json,'$.adoption.projectId')=?
+        AND json_extract(receipt_json,'$.adoption.nodeId')=? AND json_extract(receipt_json,'$.adoption.storageKey')=?
+        ORDER BY json_extract(receipt_json,'$.adoption.canvasRevision') DESC LIMIT 1`).get(projectId,nodeId,storageKey) : undefined;
+    const found = priorRow || legacyRow;
+    const decorate = (result:SharedAssetImageResult,current:string|undefined):SharedAssetImageResult => ({
+        ...result,
+        ...(!!sql.prepare(`SELECT 1 FROM shared_asset_projection_outbox WHERE project_id=? AND node_id=? AND source_revision=? LIMIT 1`)
+            .get(result.projectId,result.nodeId,result.canvasRevision) ? {projectionPending:true} : {}),
+        ...(current !== result.storageKey ? {currentSelectionChanged:true} : {}),
+    });
+    if (found) {
+        const receipt = JSON.parse(String(found.receipt_json)) as {source?:typeof source.canonical;adoption:SharedAssetImageResult};
+        // A previous v2 receipt used the supplied ID rather than its proven canonical
+        // form. Replay only when its stored source is still the same identity and the
+        // original command fields (including media/task/image) match exactly.
+        const sameSource=receipt.source && Object.keys(source.canonical).every(key=>
+            receipt.source![key as keyof typeof source.canonical]===source.canonical[key as keyof typeof source.canonical]);
+        if (!sameSource || priorRow && priorRow.request_hash!==requestHash) {
+            const oldHashes=new Set([requestFor(undefined),requestFor(input.assetId)]);
+            if (sameSource && priorRow) {
+                const registeredAliases=sql.prepare("SELECT alias_id FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type='asset' AND canonical_asset_id=?")
+                    .all(source.canonical.dramaId,kind,source.canonical.assetId);
+                for(const a of registeredAliases) oldHashes.add(requestFor(String(a.alias_id)));
+                for(const a of db.listSharedAssetRecordsForProject(projectId)) {
+                    const proof=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:projectId},kind,sourceProjectId:projectId,sourceNodeId:nodeId,assetId:a.id});
+                    if(proof.status==="resolved"&&proof.canonical.assetId===source.canonical.assetId) oldHashes.add(requestFor(a.id));
+                }
+            }
+            if (!sameSource || priorRow && !oldHashes.has(String(priorRow.request_hash)))
+                throw collaborationError("OPERATION_ID_REUSED","operationId 已用于另一项图片采用请求");
+        }
+        return decorate(receipt.adoption,currentImage?.storageKey);
+    }
+    const { media, sha256 } = readArchivedImage(db, storageKey, "SHARED_ASSET_ADOPT");
     const imageId = text(input.imageId) || `shared-adopt:${text(input.taskId) || "library"}:${storageKey}`;
     const url = `/media/${encodeURIComponent(storageKey)}`;
     const width = Number(media.width || 0), height = Number(media.height || 0);
@@ -318,43 +380,40 @@ export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetIma
         ...(text(input.taskId) ? { generationTaskId: text(input.taskId) } : {}),
     };
     if (kind === "character") {
-        // 采用即锁定：共享 canonical 节点只保留一张正脸（替换，不追加），
-        // 消费分集经 writeThrough 看到的永远是这一张，避免各集各滚一张脸。
-        metadata.characterImages = [image];
-        metadata.characterPrimaryIndex = 0;
+        const history=Array.isArray(node.metadata?.characterImages)?node.metadata.characterImages as Row[]:[];
+        const index=history.findIndex(x=>x.storageKey===storageKey);
+        // Keep the original gallery result identity when reselecting existing media.
+        metadata.characterImages=index<0?[...history,image]:history.map((old,i)=>i===index?{...old,...image,id:old.id || image.id}:old);
+        metadata.characterPrimaryIndex=index<0?history.length:index;
     } else if (kind === "scene") {
         metadata.sceneImage = { ...image };
     } else {
         metadata.propImage = { ...image };
     }
-    const applied = db.applyCanvasProjectOperations(projectId, undefined, [{ type: "update_node", id: nodeId, metadata }], {
-        operationId: `pipeline-shared-asset-adopt:${nodeId}:${storageKey}`,
+    const applied = db.applyCanvasProjectOperations(projectId, revision, [{ type: "update_node", id: nodeId, metadata }], {
+        operationId, strictRevision: true,
         runtimeWrite: true,
+        persistSharedMediaVersion:(revision)=>{
+            const current=exact();
+            if(current.status!=="resolved" || current.canonical.assetId!==source.canonical.assetId) throw new Error("SHARED_SOURCE_CONFLICT: 共享源在采用时已变化");
+            const {dramaId,assetId}=current.canonical;
+            const versionId=`version-${crypto.createHash("sha256").update([projectId,nodeId,storageKey,sha256].join("\0")).digest("hex").slice(0,24)}`;
+            const snapshot={title:String(node.title||nodeId),type:kind,width,height,bytes,mimeType,metadata:{...image}};
+            db.db.prepare("INSERT OR IGNORE INTO drama_asset_versions(id,drama_id,asset_id,source_project_id,source_node_id,source_version,storage_key,sha256,snapshot_json,evidence,created_at) VALUES(?,?,?,?,?,?,?,?,?,'',?)")
+                .run(versionId,dramaId,assetId,projectId,nodeId,revision,storageKey,sha256,JSON.stringify(snapshot),new Date().toISOString());
+            // The request receipt is independent from the deduplicated historical media version.
+            // It commits with authoritative source and outbox, before any derived delivery.
+            const adoption:SharedAssetImageResult = {ok:true,projectId,nodeId,storageKey,sha256,kind,canvasRevision:revision};
+            sql.prepare("INSERT INTO shared_library_receipts(operation_id,request_hash,receipt_json) VALUES(?,?,?)")
+                .run(operationId,requestHash,JSON.stringify({assetId,source:current.canonical,adoption}));
+        },
         source: { kind: "system", clientId: "pipeline:shared-asset-adopt", label: "采用共享资产参考图并锁定" },
     });
-    // 主画布写成功不代表消费分集已同步：COMMIT 后派生失败必须显性化，
-    // 让调用方重试同一 operationId（幂等）而不是误报"已传播到所有分集"。
-    if (applied.derivedSyncError) throw new Error(`SHARED_ASSET_PROPAGATION_FAILED: 共享源图已写入，但传播到消费分集失败（${applied.derivedSyncError}）；请重试采用`);
-    // 影策版本记录：采用/生成一张共享源图就留痕。asset_id 必须是资产库真身份（metadata.sharedAssetSource），
-    // 不是制作稿里的 productionAssetId，否则版本面板永远查不到。
-    try {
-        const dramaId = db.getDramaIdByCanvasId(projectId);
-        if (dramaId) {
-            const library = db.listSharedAssetRecordsForProject(projectId).find(item =>
-                String(((item.metadata as Record<string, any> | undefined)?.sharedAssetSource as Record<string, any> | undefined)?.sourceNodeId || "") === nodeId);
-            const libraryAssetId = library?.id || `shared-${crypto.createHash("sha256").update(`${dramaId}\0${nodeId}`).digest("hex").slice(0, 24)}`;
-            const versionId = `version-${crypto.createHash("sha256").update(`${projectId}\0${nodeId}\0${storageKey}\0${sha256}`).digest("hex").slice(0, 24)}`;
-            const snapshot = { title: String(node.title || input.assetId || nodeId), type: kind, width, height, bytes, mimeType,
-                metadata: { ...image, ...(kind === "character" ? { characterName: String(node.title || "") } : {}) } };
-            db.db.prepare(`INSERT OR IGNORE INTO drama_asset_versions
-                (id, drama_id, asset_id, source_project_id, source_node_id, source_version, storage_key, sha256, snapshot_json, evidence, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-                .run(versionId, dramaId, libraryAssetId, projectId, nodeId, 1, storageKey, sha256, JSON.stringify(snapshot), "", new Date().toISOString());
-        }
-    } catch {
-        // 版本记录是追溯信息，写失败不改变采用结果。
-    }
-    return { ok: true, projectId, nodeId, storageKey, sha256, kind, canvasRevision: Number(applied.revision || 0), productionUpdates: applied.productionUpdates || [] };
+    // The source and its outbox are already committed. A deferred consumer failure must not
+    // report a failed adoption, skip the version receipt or encourage another generation.
+    // Replayed operation receipts can have no fast-path updates: consult the actual pending event.
+    return decorate({ ok: true, projectId, nodeId, storageKey, sha256, kind,
+        canvasRevision: Number(applied.revision || 0), productionUpdates: applied.productionUpdates || [] },storageKey);
 }
 
 /** 从画布节点列表里为资产定位生产实体节点（production-entity-*）。 */
@@ -362,24 +421,11 @@ export function findPipelineAssetEntityNode(nodes: unknown, asset: { kind: strin
     const list = Array.isArray(nodes) ? nodes.filter(Boolean) as Row[] : [];
     if (!list.length) return null;
     const kind = String(asset.kind || "");
-    const name = String(asset.name || "").trim();
     const entityId = String(asset.entityId || "").trim();
-    const candidates = list.filter(node => String(node.type || "") === kind && String(node.id || "").startsWith("production-entity-"));
-    const pool = candidates.length ? candidates : list.filter(node => String(node.type || "") === kind);
-    const match = (() => {
-        if (entityId) {
-            const byBinding = pool.find(node => String(node.metadata?.productionEntity?.entityId || "") === entityId);
-            if (byBinding) return byBinding;
-            const byId = pool.find(node => String(node.id || "") === entityId || String(node.id || "").endsWith(`:${entityId}`));
-            if (byId) return byId;
-        }
-        if (name) {
-            const byName = pool.find(node => String(node.metadata?.[`${kind}Name`] || "") === name || String(node.title || "") === name);
-            if (byName) return byName;
-        }
-        // 同名/绑定都缺失时不猜：只在唯一候选时选用，避免把图写到别的实体上。
-        return pool.length === 1 ? pool[0] : undefined;
-    })();
+    if(!entityId)return null;
+    const matches=list.filter(node=>node.type===kind && node.metadata?.productionEntity?.entityId===entityId &&
+         (!node.metadata.productionEntity.kind||node.metadata.productionEntity.kind===kind));
+    const match=matches.length===1?matches[0]:undefined;
     return match ? { id: String(match.id), type: String(match.type) } : null;
 }
 

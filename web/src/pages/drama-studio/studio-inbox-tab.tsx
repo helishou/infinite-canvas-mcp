@@ -188,6 +188,9 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
     };
     const actionFor = (g: Group) => {
         if (g.key.startsWith("script-review:")) return { label: t("studioScriptReview.inspect"), fn: () => g.episodeId && onScriptReview?.(g.episodeId) };
+        if (g.episodeId && onOpenAssets && g.items.some(item => /\bCHARACTER_SHARED_SOURCE_AMBIGUOUS\b/.test(item.detail))) {
+            return { label: t("studioSource.openAssets"), fn: () => onOpenAssets(g.episodeId) };
+        }
         if (g.kind === "episode_error") {
             // 已删除分集的作业没有可跳转的存活集：展示本组全部受影响 ID，而不是跳到空白页。
             if (g.reason?.includes("分集不存在")) return {
