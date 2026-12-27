@@ -304,7 +304,7 @@ const draftOf = (e: Entry): CastDraft => ({
 /** 换音色录音上限（秒）：与影策一致，到点由真实计时器自动停止并走完成上传绑定。 */
 const VOICE_RECORD_LIMIT_SEC = 30;
 
-export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onAutoResume, onChanged, voiceProfiles = [], onVoiceProfilesChange, initialKind, focusAsset }: {
+export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onChanged, voiceProfiles = [], onVoiceProfilesChange, initialKind, focusAsset }: {
     /** 当前剧目 ID：saveLibraryAsset 写共享画布必须的 dramaId。 */
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
@@ -315,8 +315,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     onOpenCanvas: (target?: StudioCanvasTarget) => void;
     /** 共享条目换参考图：打开共享资产画布（owner=canvas），不是当前集画布。 */
     onOpenSharedCanvas?: () => void;
-    /** 影策 requestDramaWork：重做参考图是产出类动作，暂停时先恢复流水线。 */
-    onAutoResume?: () => Promise<void>;
     onChanged: () => void;
     voiceProfiles?: StudioVoiceProfile[];
     onVoiceProfilesChange?: (update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[]) => void;
@@ -1392,8 +1390,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         if (!basePrompt) return void message.warning("该设定还没有可用的提示词，请先保存外观描述");
         setGenerating(current.key);
         try {
-            // 影策 RegenerateDramaCast → requestDramaWork：重做参考图是产出类动作，暂停时先恢复。
-            if (onAutoResume) await onAutoResume();
+
             // 单独风格优先于全剧画风；都是本地纯字符串拼接（withArtStyle，不调模型）。
             const style = shownDraft?.hasOwnStyle && shownDraft.imageStylePrompt ? shownDraft.imageStylePrompt : artStyle;
             const finalPrompt = withArtStyle(basePrompt, style);
@@ -1455,8 +1452,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         if (!pending.length) return void message.info(retry ? "没有失败的设定需要重试" : "所有设定都已有参考图");
         setBatchGenerating(true);
         try {
-            // 影策 requestDramaWork：批量重做参考图同为产出类动作，暂停时先恢复。
-            if (onAutoResume) await onAutoResume();
+
             // 共享资产在剧目共享资产画布的 canonical 节点生成（后端 adopt 回源并传播到分集），
             // 分集专属资产仍走分集画布的 bind-image 链；两条真值不能混为一谈。
             const sharedTargets = pending.filter(e => e.scope === "shared" && e.canvasId && e.nodeId).map(e => {

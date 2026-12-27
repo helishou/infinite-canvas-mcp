@@ -100,10 +100,10 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     if (isWorkflowVerificationFailure(job)) return wait("verification", "旧成片工作流待核验；保留原片并自动对账，不重复生成");
     if (job.status !== "queued") return null;
     if (!pipeline) return wait("paused", "制作尚未启动；请按当前制作段重新发起任务");
-    if (pipeline.status === "paused") return wait("paused", pipeline.pause_reason === "manual" || !pipeline.pause_reason ? "制作已暂停，继续制作后恢复调度" : pipeline.pause_reason);
+    if (pipeline.status === "paused" && payload.manualPauseRevision !== pipeline.revision) return wait("paused", pipeline.pause_reason === "manual" || !pipeline.pause_reason ? "制作已暂停，继续制作后恢复调度" : pipeline.pause_reason);
     const admission = input.dispatchBlock?.(job);
     if (admission) return admission;
-    if (pipeline.status !== "running") return wait("paused", "流水线未运行；重新发起本段生成或继续制作");
+    if (pipeline.status !== "running" && !(pipeline.status === "paused" && payload.manualPauseRevision === pipeline.revision)) return wait("paused", "流水线未运行；重新发起本段生成或继续制作");
     if (job.kind === "segment_prompt" && payload.directWrite) return wait("verification", "等待核对当前 Clip 的提示词写入结果，不会重复提交");
     const episodeId = episodeOf(job, payload);
     // 空位恢复也不能解除缺稿或前段失败。优先显示真实上游原因，避免整集误报同一种排队状态。

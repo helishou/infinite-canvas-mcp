@@ -1308,8 +1308,7 @@ function DramaStudioInner() {
                 if (!dramaId) return;
                 void (async () => {
                     try {
-                        // 影策 ReleaseDramaMedia → requestDramaWork：暂停时显式产出先恢复。
-                        await resumeIfPaused();
+
                         // 「全部开始」是用户亲手点名：把等待中的集（有分镜、未成片、未归档）显式传给后端，
                         // plan 才会对这批老集放宽「已有分镜不再自动编排」的闸门，否则点了也推不动。
                         const startTargets = episodes
@@ -1524,10 +1523,9 @@ function DramaStudioInner() {
         if (!dramaId) return void message.warning("请先选择剧目");
         setBannerBusy("release");
         try {
-            await resumeIfPaused();
             await releaseDramaPipelineMedia(dramaId, "all");
             setPipeline(await fetchDramaPipelineStatus(dramaId));
-            message.success("媒体闸门已放行，流水线继续推进");
+            message.success("媒体闸门已放行");
         } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
         finally { setBannerBusy(null); }
     };
@@ -1630,12 +1628,6 @@ function DramaStudioInner() {
         generatingSegmentRef.current.add(segmentId);
         setGeneratingSegmentIds((prev) => new Set(prev).add(segmentId));
         try {
-            if (paused && resumeIfPaused) {
-                // 恢复失败也要继续提交本段生成：暂停不是硬闸门，画布生成入口独立于流水线闸门。
-                // 之前这里失败就 return，用户必须点第二下（paused 已被清掉）才真正生成。
-                try { await resumeIfPaused(); }
-                catch (error) { message.warning(`自动继续制作未完成，仍尝试生成本段：${(error as Error).message}`); }
-            }
             // 走服务端逐段生成入口：与自动链路共用审阅/模型/预算闸门，不再直连画布绕过。
             const episodeId = current.id;
             if (!episodeId || !dramaId) throw new Error("当前剧目或分集尚未就绪");
@@ -2209,11 +2201,10 @@ function DramaStudioInner() {
             centered: true,
             onOk: () => void (async () => {
                 try {
-                    // 影策 ReleaseDramaMedia → requestDramaWork：放行也是产出类动作，暂停时先恢复。
-                    await resumeIfPaused();
+
                     await releaseDramaPipelineMedia(dramaId, "all");
                     await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s));
-                    message.success("媒体已放行，流水线继续推进");
+                    message.success("媒体已放行");
                 } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
             })(),
         });
@@ -2230,7 +2221,7 @@ function DramaStudioInner() {
                 {unlistedRetryJobs > 0 ? <p>后端另统计 {unlistedRetryJobs} 项未列出身份，本次不会提交。</p> : null}
                 <ul className="list-disc pl-4">{jobs.slice(0, 8).map(item => <li key={item.id}>{item.title}</li>)}</ul>
                 {jobs.length > 8 ? <p>另有 {jobs.length - 8} 项已确认身份的折叠作业。</p> : null}
-                {paused ? <p>将先恢复本剧制作，再按作业重新排队。</p> : null}
+                {paused ? <p>整剧保持暂停，只重新排队已选作业。</p> : null}
             </div>,
             okText: "确认重新排队", cancelText: "取消",
             afterClose: () => { retryConfirmOpen.current = false; },
@@ -2276,18 +2267,6 @@ function DramaStudioInner() {
     };
     const handleTogglePause = () => changePipeline(runLabel, true);
 
-    /** 影策语义：暂停不是硬闸门。点生成/重试时先把全局暂停转回运行（对应暂停横幅里那句
-     *  「重新改编、生成视频或重试会自动继续制作」），失败则抛出由调用方就地提示。 */
-    const resumeIfPaused = async () => {
-        if (!paused) return;
-        if (!dramaId) throw new Error("请先选择剧目");
-        // 影策 resumeDrama：预算/模型门禁在这里抛错，由调用方就地提示并保持暂停，不假装已恢复。
-        await resumeDramaPipeline(dramaId);
-        // 状态回读用于刷新界面，不是恢复成功的判据：后台短暂不可达时不能抛错打断
-        // 调用方（生成/重试）的后续提交，否则用户要再点一次才真正触发。
-        await readPipeline();
-        message.success("已自动继续制作");
-    };
 
     /** Revalidate the captured job list before writing, and acknowledge only matching Backend receipts. */
     const handleRetryJobs = async (items: StudioInboxItem[], includeExhausted: boolean) => {
@@ -2305,7 +2284,6 @@ function DramaStudioInner() {
                 failures.push({ id: item.id, title: item.title, reason: "当前状态或归属已变化，未重新排队" });
                 return false;
             });
-            if (ready.length) await resumeIfPaused();
             let requeued = 0;
             const uncertain: StudioInboxItem[] = [];
             for (const item of ready) {
@@ -2350,7 +2328,7 @@ function DramaStudioInner() {
         retryConfirmOpen.current = true;
         modal.confirm({
             title: `重试：${item.title}？`,
-            content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "会先恢复本剧制作。" : ""}`,
+            content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "整剧保持暂停。" : ""}`,
             okText: item.retryExhausted ? "手动重试" : "确认重试", cancelText: "取消",
             afterClose: () => { retryConfirmOpen.current = false; },
             onOk: () => handleRetryJobs([item], true),
@@ -3148,7 +3126,7 @@ function DramaStudioInner() {
                                     type="button"
                                     data-studio-release-all
                                     aria-label={`全部生成视频 · ${awaitingCount} 集`}
-                                    title={paused ? "会先自动继续制作，再开始生成" : `全部生成视频 · ${awaitingCount} 集`}
+                                    title={paused ? "明确启动整剧视频生成" : `全部生成视频 · ${awaitingCount} 集`}
                                     onClick={confirmReleaseAll}
                                     className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                                 >
@@ -3521,7 +3499,7 @@ function DramaStudioInner() {
                                     <button
                                         type="button"
                                         disabled={bannerBusy !== null}
-                                        title={paused ? "会先自动继续制作，再放行并生成" : undefined}
+                                        title={paused ? "放行媒体；整剧继续保持暂停" : undefined}
                                         onClick={() => void handleBannerReleaseMedia()}
                                         className="ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11px] text-primary-foreground hover:opacity-90 disabled:opacity-50"
                                     >
@@ -3551,7 +3529,7 @@ function DramaStudioInner() {
                                     <button
                                         type="button"
                                         disabled={bannerBusy !== null}
-                                        title={paused ? "会先自动继续制作，再确认放行" : undefined}
+                                        title={paused ? "确认放行；整剧继续保持暂停" : undefined}
                                         onClick={() => void handleBannerApprove()}
                                         className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11px] text-primary-foreground hover:opacity-90 disabled:opacity-50"
                                     >
@@ -3630,7 +3608,7 @@ function DramaStudioInner() {
                                     shotToolbarHost={shotToolbarHost}
                                     composing={composingIds.has(current.id)}
                                     paused={paused}
-                                    onAutoResume={resumeIfPaused}
+
                                     scriptReview={currentScriptReview}
                                     onScriptReviewChanged={() => Promise.allSettled([readPipeline(), refreshAll()]).then(() => undefined)}
                                     scriptProcessJob={scriptProcessJob}
@@ -3715,9 +3693,8 @@ function DramaStudioInner() {
                                         if (!videos.length) { message.warning("本集还没有可用的段视频，无法合成"); return; }
                                         markComposing(composeId, true);
                                         try {
-                                            // 影策 render 是产出阶段：暂停中合成也先恢复，成片写回才不会被闸门挡住。
+                                            // Manual composition does not start the whole drama.
                                             if (!canvasId) throw new Error("本集画布尚未就绪");
-                                            await resumeIfPaused();
                                             const { endpoint, token } = resolveBackendAgentEndpoint();
                                             // 合成只落库、不自动下载：下载是下面「下载成片」按钮的事。
                                             const result = videos.length === 1
@@ -3795,7 +3772,7 @@ function DramaStudioInner() {
                             loading={loading}
                             onOpenCanvas={openInCanvas}
                             onOpenSharedCanvas={openSharedCanvas}
-                            onAutoResume={resumeIfPaused}
+
                             onChanged={() => void refreshAll()}
                             voiceProfiles={studioSettings.voiceProfiles}
                             onVoiceProfilesChange={updateVoiceProfiles}

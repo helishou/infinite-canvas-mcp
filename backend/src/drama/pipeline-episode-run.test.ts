@@ -133,6 +133,19 @@ test("暂停中的剧目只跑这次登记的整集，结束后恢复原暂停�
     } finally { f.close(); }
 });
 
+test("budget pause during an isolated run retains original manual pause", async()=>{
+    const f=fixture({status:"paused"}); stubProduction(f.pipeline);
+    try {
+        f.store.setStatus(DRAMA,"paused","manual");
+        await f.pipeline.generateSegments(DRAMA,EPISODE,[],delivery());
+        assert.equal(f.store.get(DRAMA)?.status,"running");
+        await f.pipeline.pause(DRAMA,"budget_exceeded:reconciled");
+        await f.pipeline.updateOptions(DRAMA,{budgetMicrocredits:100000});
+        assert.equal(f.store.get(DRAMA)?.status,"paused");
+        assert.equal(f.store.get(DRAMA)?.pause_reason,"manual");
+    } finally {f.close();}
+});
+
 test("从未起过流水线的剧目：整集跑完后回到未开始，不冒充整部已完成", async () => {
     const f = fixture({ status: "draft" });
     stubProduction(f.pipeline);

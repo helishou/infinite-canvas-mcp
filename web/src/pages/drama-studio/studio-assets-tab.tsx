@@ -642,7 +642,7 @@ function useCastSources(scope: StudioScope, episodes: StudioEpisode[], connected
     return { sources, pending: connected && (productions.some(q => q.isPending) || images.some((q, i) => Boolean(episodes[i].canvasId) && q.isPending)) };
 }
 
-export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, onExtractAssets, initialSub, initialKind, voiceProfiles, onVoiceProfilesChange, onOpenSegment, onOpenCast, focusAsset, onAutoResume }: {
+export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, onExtractAssets, initialSub, initialKind, voiceProfiles, onVoiceProfilesChange, onOpenSegment, onOpenCast, focusAsset }: {
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
     artStyle: string;
@@ -651,8 +651,6 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     onOpenCanvas: (target?: StudioCanvasTarget) => void;
     /** 共享条目换参考图：打开共享资产画布（canvasHost.openCanvas({projectId: sharedAssetCanvasId})）。 */
     onOpenSharedCanvas?: () => void;
-    /** 影策 requestDramaWork：重做参考图是产出类动作，暂停时先恢复流水线。 */
-    onAutoResume?: () => Promise<void>;
     onChanged: () => void;
     /** 制作设置音色库，透传给角色声音选择（真实绑定 character.voice）。 */
     voiceProfiles?: StudioVoiceProfile[];
@@ -863,7 +861,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
 
             {sourceIssue && <StudioSharedSourcePicker key={sourceIssue.episodeId + ":" + sourceIssue.name} issue={sourceIssue} finish={finishSourceChoice} />}
             {sub === "library" ? (
-                <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} onVoiceProfilesChange={onVoiceProfilesChange} initialKind={initialKind} focusAsset={focusAsset} />
+                <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onChanged={onChanged} voiceProfiles={voiceProfiles} onVoiceProfilesChange={onVoiceProfilesChange} initialKind={initialKind} focusAsset={focusAsset} />
             ) : sub === "audit" ? (
                 <EpisodeAuditView
                     episodes={episodes}

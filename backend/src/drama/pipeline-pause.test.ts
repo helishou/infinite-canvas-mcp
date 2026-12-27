@@ -196,3 +196,30 @@ test("HTTP：POST /pipeline/pause 与 GET /pipeline/status 同源，不再带取
         }
     } finally { await f.close(); }
 });
+
+
+test("manual pause survives automatic budget pause, budget update, and a stale claim", async () => {
+    const f = await fixture([]);
+    try {
+        f.store.enqueue({id:"old",dramaId:DRAMA,episodeId:"ep-pause",kind:"script",stage:"script",dedupeKey:"old"});
+        const before=f.store.get(DRAMA)!;
+        const claim=f.store.job("old")!;
+        await f.pipeline.pause(DRAMA,"manual");
+        await f.pipeline.pause(DRAMA,"budget_exceeded:reconciled");
+        await f.pipeline.updateOptions(DRAMA,{budgetMicrocredits:100000});
+        f.pipeline.requestDramaWork(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status,"paused");
+        assert.equal(f.store.get(DRAMA)?.pause_reason,"manual");
+        assert.equal(f.store.claimById("old",claim,undefined,before.revision),undefined);
+        assert.equal(f.store.job("old")?.status,"queued");
+        const paused=f.store.get(DRAMA)!;
+        f.store.setJobRecovery("old",{manualPauseRevision:paused.revision});
+        const admitted=f.store.job("old")!;
+        assert.equal(f.store.running().some(row=>row.drama_id===DRAMA),true);
+        await f.pipeline.pause(DRAMA,"manual");
+        assert.equal(f.store.claimById("old",admitted,undefined,paused.revision),undefined);
+        assert.equal(f.store.running().some(row=>row.drama_id===DRAMA),false);
+        f.pipeline.resume(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status,"running");
+    } finally { await f.close(); }
+});
