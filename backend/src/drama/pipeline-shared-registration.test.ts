@@ -108,6 +108,12 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     assert.equal(lookup.get("canonical-scene"),"");
 
     const before=db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all();
+    const auditResponse=await fetch(base+"/drama/projects/drama/production/asset-migration-audit");
+    assert.equal(auditResponse.status,200);
+    const audit=await auditResponse.json() as any;
+    assert.equal(audit.audit.readOnly,true);
+    assert.equal(audit.audit.episodes.length,3);
+
     const response=await fetch(base+"/drama/projects/drama/production/asset-coverage");
     assert.equal(response.status,200); const value=await response.json() as any;
     assert.equal(value.coverage.catalog.length,4);

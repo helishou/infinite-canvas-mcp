@@ -1,5 +1,6 @@
 import { resolveExactSharedIdentity, searchSharedIdentityCandidates } from "./shared-identity.js";
 import { assetCoverage } from "./asset-coverage.js";
+import { auditEpisodeAssetMigration } from "./episode-asset-migration-audit.js";
 import { imageStorageKey } from "./reference-storage.js";
 import { SubjectSourceError, subjectSourceImpact } from "./production-edit/subject-source.js";
 import { summarizeBatchPreflight } from "@basketikun/canvas-agent/generation-contract";
@@ -1733,6 +1734,8 @@ export class EpisodeProductionService {
             return {assetId, storageKey:node ? imageStorageKey(node.metadata || {}) : "", status:node?"resolved":"missing"};
         });
     }
+
+    auditEpisodeAssetMigration(dramaId:string) { return auditEpisodeAssetMigration(this.db,dramaId); }
 
     diagnoseDramaAssetCoverage(dramaId: string, catalogOnly = false) {
         if (!this.db.isDramaProject(dramaId)) throw Object.assign(new Error("剧目不存在"), { code: "DRAMA_NOT_FOUND" });

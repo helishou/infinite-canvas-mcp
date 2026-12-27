@@ -863,6 +863,16 @@ CREATE TABLE IF NOT EXISTS shared_asset_image_intents (
     PRIMARY KEY(drama_id,asset_id,project_id,node_id)
 );
 
+CREATE TABLE IF NOT EXISTS local_asset_image_intents (
+    drama_id TEXT NOT NULL, episode_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('submitting','committed')),
+    storage_key TEXT, created_at TEXT NOT NULL,
+    PRIMARY KEY(drama_id,episode_id,asset_id,project_id,node_id)
+);
+
+
 
 `;
 

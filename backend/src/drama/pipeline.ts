@@ -3866,7 +3866,7 @@ export class DramaPipeline {
             const sharedRef = existingRow?.sharedSource;
             const skipEntityNode = !sharedRef && skipEntity ? skipNodes.find(node => String(node.id || "") === skipEntity.id) : null;
             if (sharedRef && sharedRef.dramaId !== dramaId) throw new Error(`SHARED_SOURCE_MISSING: ${id} 共享来源不属于本剧`);
-            if (!sharedRef && assetHasReference({ draftStorageKey: sharedRef ? "" : String((director.assets as Record<string, any> | undefined)?.[id]?.storageKey || ""), node: skipEntityNode })) {
+            if (!this.versionedReview() && !sharedRef && assetHasReference({ draftStorageKey: sharedRef ? "" : String((director.assets as Record<string, any> | undefined)?.[id]?.storageKey || ""), node: skipEntityNode })) {
                 if (existingRow?.sharedSource) reused += 1; else skipped += 1;
                 const castJobId = castJobIds.get(assetIndex);
                 if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
@@ -3903,7 +3903,7 @@ export class DramaPipeline {
                 ...(existingRow?.sharedSource ? { shared: true, sharedSource: existingRow.sharedSource } : {}) });
         }
 
-        if (jobId) this.store.setJobRecovery(jobId,{sharedImageRecovery:pending.length > 0 && pending.every(item=>item.shared)});
+        if (jobId) this.store.setJobRecovery(jobId,{sharedImageRecovery:pending.length > 0 && (this.versionedReview() || pending.every(item=>item.shared))});
         const assetOpts = this.optionsOf(dramaId);
         let generated = 0;
         let imageFailed = 0;
@@ -3935,7 +3935,7 @@ export class DramaPipeline {
                             const key = await this.generateAssetReference(episodeId, canvasId, canvasNodes, item,
                                 String(kindModel[item.kind as "character" | "scene" | "prop"] || "").trim() || defaultModel,
                                 assetOpts.imageResolution, dramaId, jobId, wasReused => { if(wasReused)reused++;else generated++; });
-                            if (!item.shared) generated += 1;
+                            if (!item.shared && !this.versionedReview()) generated += 1;
                             this.store.log(dramaId, `资产 ${item.assetId} 参考图已写回：${key}`);
                             if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
                         } finally {
@@ -3943,12 +3943,12 @@ export class DramaPipeline {
                         }
                     } catch (error) {
                         if (errText(error) === PAUSED_BY_USER) { pausedMidBatch = true; return; }
-                        const awaiting = item.shared && /SHARED_IMAGE_RECEIPT_PENDING|REGEN_IMAGE_TIMEOUT/.test(errText(error));
+                        const awaiting = (item.shared || this.versionedReview()) && /(?:SHARED|LOCAL)_IMAGE_RECEIPT_PENDING|REGEN_IMAGE_TIMEOUT/.test(errText(error));
                         if (awaiting) {
                             receiptPending = true;
                             if(castJobId)waitingCastJobs.add(castJobId);
                         }
-                        if (/SHARED_IMAGE_(?:MEDIA_UNVERIFIED|RECEIPT_UNVERIFIED|TERMINAL_FAILURE|INTENT_CONFLICT)/.test(errText(error))) explicitReview ||= errText(error);
+                        if (/(?:SHARED|LOCAL)_IMAGE_(?:MEDIA_UNVERIFIED|RECEIPT_UNVERIFIED|TERMINAL_FAILURE|INTENT_CONFLICT|TARGET_CONFLICT)/.test(errText(error))) explicitReview ||= errText(error);
                         imageFailed += 1;
                         failedImageNames.push(`${item.kind}:${item.name}`);
                         this.store.log(dramaId, `资产 ${item.assetId} 参考图生成失败：${errText(error)}`, "warn");
@@ -4009,7 +4009,7 @@ export class DramaPipeline {
     private async generateAssetReference(episodeId: string, canvasId: string, canvasNodes: Array<Record<string, any>>,
         item: { assetId: string; kind: string; name: string; entityId: string; prompt: string; shared?: boolean; sharedSource?: {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string} }, model: string,
         imageResolution?: "1k" | "2k" | "4k", dramaId?: string, jobId?: string, onSharedResult?: (reused:boolean)=>void): Promise<string> {
-        if (!model && !item.shared) throw new Error("ASSET_IMAGE_MODEL_MISSING: 请在设置里选择图片模型（ai.config.imageModel）");
+        if (!model && !item.shared && !this.versionedReview()) throw new Error("ASSET_IMAGE_MODEL_MISSING: 请在设置里选择图片模型（ai.config.imageModel）");
         // 已接共享来源：走剧目资产重做接口（后端会落在共享画布 canonical 节点并 adopt 回源），
         // 不在分集引用节点上出图——那样会造出与共享源冲突的第二份真值。
         if (item.shared && dramaId) {
@@ -4037,6 +4037,16 @@ export class DramaPipeline {
         // 显式传 size 覆盖实体节点上残留的 9:16 默认，避免场景/道具出成竖版。
         const ASSET_SIZE_PX: Record<"1k" | "2k" | "4k", string> = { "1k": "1536x864", "2k": "2048x1152", "4k": "3840x2160" };
         const size = ASSET_SIZE_PX[imageResolution || "1k"];
+        if(this.versionedReview() && dramaId){
+            const result=await this.request("POST",`/drama/${encodeURIComponent(dramaId)}/assets/${encodeURIComponent(item.assetId)}/regenerate-reference`,{
+                episodeId,ensureLocalOnly:true,restyleSegments:false,prompt:item.prompt,...(model?{model}:{}),size,
+            });
+            if(!result?.storageKey)throw new Error("LOCAL_IMAGE_MEDIA_UNVERIFIED: 本地图无归档回执");
+            if(jobId&&result.taskId&&!result.reused)this.store.markRunning(jobId,result.taskId);
+            if(result.taskId)await this.recordTakeVersion(episodeId,item.assetId,"cast",result.storageKey,result.taskId);
+            onSharedResult?.(Boolean(result.reused));
+            return result.storageKey;
+        }
         const started = await this.request("POST", "/canvas/generation", {
             mode: "image",
             projectId: canvasId,
@@ -7092,7 +7102,7 @@ export class DramaPipeline {
     private async request(method: string, path: string, body?: unknown, timeoutMs = HTTP_TIMEOUT_MS): Promise<any> {
         const idempotent = method === "GET" || Boolean(body && typeof body === "object"
             && ((body as Record<string, unknown>).operationId || (body as Record<string, unknown>).preparedId
-                || (/^\/drama\/[^/]+\/assets\/[^/]+\/regenerate-reference$/.test(path) && (body as Record<string,unknown>).ensureOnly === true)
+                || (/^\/drama\/[^/]+\/assets\/[^/]+\/regenerate-reference$/.test(path) && ((body as Record<string,unknown>).ensureOnly === true || (body as Record<string,unknown>).ensureLocalOnly === true))
                 || (path === "/canvas/generation" && (body as Record<string, unknown>).operation === "h3-run"
                     && (body as Record<string, unknown>).idempotencyKey)));
         const attempts = idempotent ? 3 : 1;

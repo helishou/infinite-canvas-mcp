@@ -13,6 +13,7 @@ import {
   DEFAULT_REFERENCE_IMAGE_SIZE,
   locateDramaAssetForRegeneration,
   registerDramaAssetRegenerateRoutes,
+  matchesAssetImageTask,
 } from "./drama-asset-regenerate-routes.js";
 
 type ResponseStub = {
@@ -147,7 +148,7 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
 }
 
 /** Real scoped source records, archived media catalog and production rows. Only model calls are simulated. */
-function sharedFixture(t: test.TestContext, sameNodeId = false, file = ":memory:") {
+function sharedFixture(t: test.TestContext, sameNodeId = false, file = ":memory:", local=false) {
     const db = new BackendDatabase(file);
     t.after(() => db.close());
     db.upsertCanvasFolder({ id: DRAMA, name: "剧目", isDrama: true, createdAt: "now" });
@@ -162,9 +163,9 @@ function sharedFixture(t: test.TestContext, sameNodeId = false, file = ":memory:
     db.upsertDramaEpisode({ id: EPISODE, dramaId: DRAMA, episodeNumber: 1, title: "第一集", synopsis: "", canvasId: CANVAS });
     db.applyCanvasProjectOperations(CANVAS, undefined, [{ type: "add_node", id: NODE, nodeType: "character", title: "柳文卿",
         position: { x: 1, y: 1 }, metadata: { productionEntity: { ownerKind: "episode", ownerId: EPISODE, kind: "character", entityId: "entity-character-a1b2c3" },
-            sharedAssetReference: { ...source, writeThrough: true } } }], { runtimeWrite: true });
+            ...(local?{}:{sharedAssetReference: { ...source, writeThrough: true }}) } }], { runtimeWrite: true });
     const card = { id: ASSET, asset_id: ASSET, kind: "character", asset_name: "柳文卿", entity_id: "entity-character-a1b2c3",
-        prompt: "二十出头的绝美女子，古装，正面半身", canvas_scope: "shared", sharedSource: source };
+        prompt: "二十出头的绝美女子，古装，正面半身", canvas_scope: local?"episode":"shared", ...(local?{}:{sharedSource: source}) };
     const director = { schemaVersion: 1, engine: "h3", sourceHash: "seed", artifacts: [], modules: {}, boundaries: [], unresolved: [],
         executionAuthorized: false, shotInputs: {}, workflow: {}, source: { version: 1, asset_plan: [card],
             asset_cards: [{ id: ASSET }], character_registry: [{ id: card.entity_id, name: "柳文卿" }],
@@ -538,4 +539,71 @@ test("automatic request will not overwrite a user-selected image or silently run
     const reuse=responseStub();
     await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true}},reuse);
     assert.equal(reuse.statusCode,200,JSON.stringify(reuse.body)); assert.equal(reuse.body.storageKey,STORAGE_KEY); assert.equal(f.commands.length,0);
+});
+
+test("local automatic image survives lost response and DB reopen without a second submission",async t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"local-first-image-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite");
+    const {f,db}=sharedFixture(t,false,file,true);
+    f.stores.tasks.get=(id:string)=>db.getTask(id);
+    let id="";
+    f.generation.start=async(command:any)=>{
+        f.commands.push(command);id=command.idempotencyKey;
+        assert.equal(db.db.prepare("SELECT task_id FROM local_asset_image_intents").get()?.task_id,id);
+        assert.equal(command.projectId,CANVAS);assert.equal(command.nodeId,NODE);
+        db.createTask(id,"canvas-image",{projectId:CANVAS,nodeId:"image-"+id,sourceNodeId:NODE,mode:"image"},{projectId:CANVAS,nodeId:"image-"+id});
+        db.updateTask(id,{status:"running"});throw Error("lost response");
+    };
+    const body={episodeId:EPISODE,ensureLocalOnly:true,model:"test-model",prompt:"参考图"};
+    const first=responseStub();await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body},first);
+    assert.equal(first.statusCode,409,JSON.stringify(first.body));assert.equal(first.body.taskId,id);
+    const reopened=new BackendDatabase(file);t.after(()=>reopened.close());
+    const next={...f,db:reopened,stores:{tasks:{get:(id:string)=>reopened.getTask(id),getTombstone:(id:string)=>reopened.getTaskTombstone(id)}}};
+    reopened.updateTask(id,{status:"succeeded",result:{media:[{storageKey:STORAGE_KEY}]}});
+    const second=responseStub();await register(next)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body},second);
+    assert.equal(second.statusCode,200,JSON.stringify(second.body));assert.equal(second.body.storageKey,STORAGE_KEY);
+    assert.equal(f.commands.length,1);assert.equal(reopened.db.prepare("SELECT state FROM local_asset_image_intents").get()?.state,"committed");
+    const third=responseStub();await register(next)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body},third);
+    assert.equal(third.statusCode,200,JSON.stringify(third.body));assert.equal(third.body.reused,true);assert.equal(f.commands.length,1);
+});
+test("local original output does not replace changed authoring, invalid or shared targets",async t=>{
+    const {f,db,draft}=sharedFixture(t,false,":memory:",true);
+    let taskId="";
+    f.generation.start=async(command:any)=>{
+        f.commands.push(command);taskId=command.idempotencyKey;
+        db.createTask(taskId,"canvas-image",{projectId:CANVAS,nodeId:NODE,mode:"image"},{projectId:CANVAS,nodeId:NODE});
+        db.updateTask(taskId,{status:"succeeded",result:{media:[{storageKey:STORAGE_KEY}]}});
+        draft.director.source.asset_plan[0].prompt="用户已修改";
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(draft),EPISODE);
+        return {taskId};
+    };
+    f.stores.tasks.get=(id:string)=>db.getTask(id);
+    const body={episodeId:EPISODE,ensureLocalOnly:true,model:"test-model",prompt:"参考图"};
+    const first=responseStub();await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body},first);
+    assert.equal(first.statusCode,409,JSON.stringify(first.body));assert.match(first.body.error,/LOCAL_IMAGE_TARGET_CONFLICT/);
+    assert.equal((rawProject(db,CANVAS)!.nodes as any[])[0].metadata.storageKey,undefined);
+    const repeat=responseStub();await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body},repeat);
+    assert.equal(repeat.statusCode,409);assert.equal(f.commands.length,1);
+});
+
+test("generated result node is accepted only with exact original task/project/source identity",()=>{
+    const id="local-first-image:abc",task={id,kind:"canvas-image",projectId:CANVAS,nodeId:"image-"+id,input:{sourceNodeId:NODE}};
+    assert.equal(matchesAssetImageTask(task,id,CANVAS,NODE),true);
+    assert.equal(matchesAssetImageTask({...task,input:{sourceNodeId:"wrong"}},id,CANVAS,NODE),false);
+    assert.equal(matchesAssetImageTask({...task,nodeId:"other-output"},id,CANVAS,NODE),false);
+    assert.equal(matchesAssetImageTask({...task,projectId:"other"},id,CANVAS,NODE),false);
+});
+
+test("legacy active local task blocks new durable submission before it is reserved",async t=>{
+    const {f,db}=sharedFixture(t,false,":memory:",true);
+    db.createTask("old-image","canvas-image",{projectId:CANVAS,nodeId:"image-old-image",sourceNodeId:NODE,mode:"image"},{projectId:CANVAS,nodeId:"image-old-image"});
+    db.updateTask("old-image",{status:"running"});
+    const res=responseStub();await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{episodeId:EPISODE,ensureLocalOnly:true,model:"test",prompt:"补图"}},res);
+    assert.equal(res.statusCode,409,JSON.stringify(res.body));assert.equal(res.body.taskId,"old-image");
+    assert.equal(f.commands.length,0);assert.equal(db.db.prepare("SELECT count(*) AS n FROM local_asset_image_intents").get()?.n,0);
+    db.updateTask("old-image",{status:"succeeded",result:{media:[{storageKey:STORAGE_KEY}]}});
+    const terminal=responseStub();await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{episodeId:EPISODE,ensureLocalOnly:true,model:"test",prompt:"补图"}},terminal);
+    assert.equal(terminal.statusCode,409);assert.match(terminal.body.error,/LOCAL_IMAGE_RECEIPT_UNVERIFIED/);assert.equal(f.commands.length,0);
+
 });

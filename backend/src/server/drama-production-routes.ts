@@ -709,6 +709,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try { res.json({ ok: true, media: service.sharedReferenceMedia(req.params.episodeId) }); }
         catch (error) { handle(res, error); }
     });
+    if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/asset-migration-audit", (req,res)=>{
+        try{res.json({ok:true,audit:service.auditEpisodeAssetMigration(req.params.dramaId)});}
+        catch(error){handle(res,error);}
+    });
     if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/asset-coverage", (req, res) => {
         try { res.json({ ok: true, coverage: service.diagnoseDramaAssetCoverage(req.params.dramaId, req.query.catalogOnly === "true") }); }
         catch (error) { handle(res, error); }

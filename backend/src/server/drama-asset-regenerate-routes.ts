@@ -32,6 +32,7 @@ import type { BackendDatabase } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { reserveSharedImageIntent, commitSharedImageIntent, readSharedImageIntent } from "../drama/shared-image-intent.js";
+import { readLocalImageTarget, reserveLocalImageIntent, getLocalImageIntent, commitLocalImageIntent, priorLocalImageTask, type LocalImageTarget } from "../drama/local-image-intent.js";
 import { imageStorageKey } from "../drama/reference-storage.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { resolveDramaArtStyleByDb } from "../drama/art-style.js";
@@ -73,6 +74,7 @@ export const DEFAULT_REFERENCE_IMAGE_SIZE = "1536x864";
 export const regenerateReferenceSchema = z.object({
     /** Automatic first-image intent; manual regenerate remains a new action. */
     ensureOnly: z.literal(true).optional(),
+    ensureLocalOnly: z.literal(true).optional(),
     /** 显式提示词：整体覆盖资产卡提示词（不自动套用剧目画风）。 */
     prompt: z.string().max(8000).optional(),
     /** 画风：缺省取剧目 topic.artStyle，仅供模板撰写使用；显式提示词仅应用同一请求显式指定的样式。 */
@@ -326,6 +328,78 @@ function characterFaceReference(metadata: Row, nodeId: string): Row | undefined 
     return { storageKey, sourceNodeId: nodeId, ...(id ? { id } : {}) };
 }
 
+/** The normal image dispatcher may create a separate result node. Its exact
+ * deterministic ID plus the frozen sourceNodeId proves the original entity. */
+export function matchesAssetImageTask(task:Row,id:string,projectId:string,sourceNodeId:string){
+    return task.id===id&&task.kind==="canvas-image"&&task.projectId===projectId&&(
+        task.nodeId===sourceNodeId||
+        task.nodeId==="image-"+id&&task.input?.sourceNodeId===sourceNodeId
+    );
+}
+
+/** Automatic local first image. Persist before POST, then only observe the exact
+ * task after a lost process/HTTP reply. Never adopt against a different entity. */
+async function ensureLocalAssetImage(deps:RegenerateReferenceDeps,input:RegenerateReferenceInput,located:LocatedAsset,options:RegenerateReferenceOptions):Promise<RegenerateReferenceResult>{
+    const {db,stores,generation}=deps;
+    const target:LocalImageTarget={dramaId:input.dramaId,episodeId:located.episodeId,assetId:input.assetId,
+        projectId:located.canvasId,nodeId:located.nodeId,kind:located.kind};
+    const before=readLocalImageTarget(db,target);
+    const existing=getLocalImageIntent(db,target);
+    const result=(key:string,taskId:string,reused:boolean):RegenerateReferenceResult=>({ok:true,storageKey:key,taskId,episodeId:target.episodeId,
+        nodeId:target.nodeId,assetId:target.assetId,affectedSegments:0,...(reused?{reused:true}:{})});
+    if(before.storageKey){
+        try{readArchivedImage(db,before.storageKey,"PIPELINE_ASSET_IMAGE");}
+        catch{throw new RegenerateReferenceError("LOCAL_IMAGE_MEDIA_UNVERIFIED: 当前图片归档不可用，请核对或明确重做",409);}
+        // If the dispatcher has already finalized the selected image, recover
+        // that exact evidence. Existing user selections are never replaced.
+        if(!existing||existing.state==="committed"||before.selectedTaskId!==existing.task_id)
+            return result(before.storageKey,before.selectedTaskId,true);
+    }
+    if(!existing){
+        const oldTask=priorLocalImageTask(db,target);
+        if(oldTask)throw new RegenerateReferenceError(oldTask.active
+            ?"LOCAL_IMAGE_RECEIPT_PENDING: 已有旧版生图任务，等待其原结果"
+            :"LOCAL_IMAGE_RECEIPT_UNVERIFIED: 存在旧版任务但未核实当前选图，请核对原结果或明确重做",409,{taskId:oldTask.id});
+    }
+    if(!existing && (!str(input.model)||!str(input.prompt)))
+        throw new RegenerateReferenceError("ASSET_IMAGE_MODEL_MISSING: 补图需要图片模型和已撰写提示词",400);
+    const claim=reserveLocalImageIntent(db,target,before.fingerprint);
+    const id=claim.intent.task_id;
+    if(claim.intent.fingerprint!==before.fingerprint)
+        throw new RegenerateReferenceError("LOCAL_IMAGE_TARGET_CONFLICT: 原任务资产输入已变化，保留原凭证",409,{taskId:id});
+    if(claim.intent.state==="committed")
+        throw new RegenerateReferenceError("LOCAL_IMAGE_MEDIA_UNVERIFIED: 已完成首图但当前选图不可用，请核对",409,{taskId:id});
+    if(claim.maySubmit){
+        if(readLocalImageTarget(db,target).fingerprint!==before.fingerprint)
+            throw new RegenerateReferenceError("LOCAL_IMAGE_TARGET_CONFLICT: 资产输入已变化",409,{taskId:id});
+        let started:string;
+        try{started=await startImage(generation,{mode:"image",projectId:target.projectId,nodeId:target.nodeId,
+            model:input.model!,prompt:input.prompt!,count:1,size:input.size||DEFAULT_REFERENCE_IMAGE_SIZE,idempotencyKey:id},0);}
+        catch{throw new RegenerateReferenceError("LOCAL_IMAGE_RECEIPT_PENDING: 原提交未核实，不重复提交",409,{taskId:id});}
+        if(started!==id)throw new RegenerateReferenceError("LOCAL_IMAGE_RECEIPT_PENDING: 返回了不同任务号，不重复提交",409,{taskId:id});
+    }else if(!stores.tasks.get(id)){
+        const expired=stores.tasks.getTombstone?.(id)||Date.now()-Date.parse(claim.intent.created_at)>5*60_000;
+        throw new RegenerateReferenceError(expired?"LOCAL_IMAGE_RECEIPT_UNVERIFIED: 原任务无法核实，请明确重做":"LOCAL_IMAGE_RECEIPT_PENDING: 等待原任务回执",409,{taskId:id});
+    }
+    let task:Row;
+    try{task=await waitImage(stores,id,options.timeoutMs??10*60_000,options.pollIntervalMs??2000);}
+    catch(error){if(error instanceof RegenerateReferenceError&&error.message.startsWith("REGEN_IMAGE_FAILED:"))
+        throw new RegenerateReferenceError("LOCAL_IMAGE_TERMINAL_FAILURE: 原任务未成功，请明确重做",409,{taskId:id});throw error;}
+    if(!matchesAssetImageTask(task,id,target.projectId,target.nodeId))
+        throw new RegenerateReferenceError("LOCAL_IMAGE_TARGET_CONFLICT: 原任务归属无法核验",409,{taskId:id});
+    const key=generatedMediaStorageKey(task);
+    if(!key)throw new RegenerateReferenceError("LOCAL_IMAGE_MEDIA_UNVERIFIED: 原任务无归档媒体",409,{taskId:id});
+    const after=readLocalImageTarget(db,target);
+    if(after.fingerprint!==claim.intent.fingerprint || after.storageKey && after.storageKey!==key)
+        throw new RegenerateReferenceError("LOCAL_IMAGE_TARGET_CONFLICT: 原任务已归档但当前选图或输入变化",409,{taskId:id,storageKey:key});
+    // Guard again inside the existing bind transaction (including across-process
+    // edits). The archived output remains available if selection changed.
+    bindPipelineAssetImage(db,{episodeId:target.episodeId,assetId:target.assetId,nodeId:target.nodeId,storageKey:key,taskId:id,source:"canvas",
+        expectedLocalImage:{target,fingerprint:claim.intent.fingerprint}});
+    commitLocalImageIntent(db,target,id,key);
+    return result(key,id,!claim.maySubmit);
+}
+
 /** 单资产「按当前方案一键重做参考图」完整链路。失败不写回、不标脏。 */
 export async function regenerateDramaAssetReference(deps: RegenerateReferenceDeps, input: RegenerateReferenceInput,
     options: RegenerateReferenceOptions = {}): Promise<RegenerateReferenceResult> {
@@ -338,6 +412,11 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
         if (!deps.prepareAssetNode || !input.episodeId || !String(error).includes("REGEN_NODE_NOT_FOUND")) throw error;
         await deps.prepareAssetNode(input.episodeId, input.assetId);
         located = locateDramaAssetForRegeneration(db, input.dramaId, input.assetId, input.episodeId);
+    }
+    if(input.ensureLocalOnly){
+        if(input.ensureOnly || located.sharedSource || !input.episodeId)
+            throw new RegenerateReferenceError("LOCAL_IMAGE_TARGET_CONFLICT: 仅能补齐已明确登记的本地资产",409);
+        return ensureLocalAssetImage(deps,input,located,options);
     }
     if (input.ensureOnly && !located.sharedSource) throw new RegenerateReferenceError("SHARED_IMAGE_INTENT_CONFLICT: 自动共享补图必须有已登记的共享来源",409);
     const profile = resolveDramaArtStyleByDb(db, input.dramaId);
@@ -630,7 +709,7 @@ async function regenerateSharedCanvasAsset(deps: RegenerateReferenceDeps, dramaI
             throw new RegenerateReferenceError("SHARED_IMAGE_TERMINAL_FAILURE: "+error.message+"；请核对或明确重做",409,{taskId});
         throw error;
     }
-    if (claim && (task.id !== taskId || task.kind !== "canvas-image" || task.projectId !== canvasId || task.nodeId !== nodeId))
+    if (claim && !matchesAssetImageTask(task,taskId,canvasId,nodeId))
         throw new RegenerateReferenceError("SHARED_IMAGE_INTENT_CONFLICT: 原任务归属无法核对",409,{taskId});
     const storageKey = generatedMediaStorageKey(task);
     if (!storageKey) throw new Error("SHARED_REGEN_NO_MEDIA: 任务没有产出 storageKey");

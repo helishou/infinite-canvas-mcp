@@ -1,3 +1,4 @@
+import { readLocalImageTarget, type LocalImageTarget } from "./local-image-intent.js";
 import { resolveExactSharedIdentity, isSharedKind } from "./shared-identity.js";
 /**
  * 全自动流水线「资产参考图」真实写回。
@@ -33,6 +34,7 @@ export type PipelineAssetImageInput = {
     imageId?: string;
     /** 来源真值：前端「上传形象图」走此路由默认 upload；画布收尾对账恢复显式传 canvas。 */
     source?: "upload" | "canvas";
+    expectedLocalImage?: {target:LocalImageTarget;fingerprint:string};
 };
 
 export type PipelineAssetImageResult = {
@@ -98,6 +100,7 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     // 由派生同步回写各集 director.assets 与 H3 段；直接写分集引用节点会造出第二份真值。
     const sharedSource = sharedSourceOfAsset(db, episodeId, assetId);
     if (sharedSource) {
+        if(input.expectedLocalImage)throw new Error("LOCAL_IMAGE_TARGET_CONFLICT: 本地资产已接入共享来源");
         const adopted = adoptSharedAssetImage(db, {
             projectId: sharedSource.sourceProjectId, nodeId: sharedSource.sourceNodeId,
             storageKey, taskId: input.taskId, imageId: input.imageId,
@@ -113,6 +116,13 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     db.db.exec("BEGIN IMMEDIATE");
     let result: PipelineAssetImageResult;
     try {
+        if(input.expectedLocalImage){
+            const {target,fingerprint}=input.expectedLocalImage;
+            const current=readLocalImageTarget(db,target);
+            if(target.episodeId!==episodeId||target.assetId!==assetId||target.nodeId!==nodeId
+                ||current.fingerprint!==fingerprint||current.storageKey&&current.storageKey!==storageKey)
+                throw new Error("LOCAL_IMAGE_TARGET_CONFLICT: 本地资产或选图已变化，保留原归档");
+        }
         result = writeEpisodeAssetImage(db, { ...input, episodeId, assetId, nodeId, storageKey }, media, sha256, commits);
         db.db.exec("COMMIT");
     } catch (error) {
@@ -204,8 +214,20 @@ function writeEpisodeAssetImage(db: BackendDatabase, input: PipelineAssetImageIn
         // 流水线写回独占 canonical 脸：同一角色的定妆/cast 重 roll 是替换主图，
         // 不是往 characterImages 追加第二张——追加会让旧脸留在卡面、新脸顶主图，脸漂直接可见。
         // 多造型策展走造型表/资产 UI，不走这条写回路径。
-        metadata.characterImages = [image];
-        metadata.characterPrimaryIndex = 0;
+        if(input.expectedLocalImage){
+            const images=rows(node.metadata?.characterImages);
+            const index=Number(node.metadata?.characterPrimaryIndex||0);
+            const selected=images[index];
+            // First-image repair fills only the selected slot; retain all
+            // previously authored outfit IDs, metadata and other image slots.
+            const filled={...(selected||{}),...image,id:selected?.id||image.id};
+            metadata.characterImages=selected?images.map((row,i)=>i===index?filled:row):[...images,filled];
+            metadata.characterPrimaryIndex=selected?index:images.length;
+            image.id=filled.id;
+        }else{
+            metadata.characterImages = [image];
+            metadata.characterPrimaryIndex = 0;
+        }
     } else if (kind === "scene") {
         metadata.sceneImage = { ...image };
     } else {
@@ -221,7 +243,7 @@ function writeEpisodeAssetImage(db: BackendDatabase, input: PipelineAssetImageIn
     }, "delta");
 
     const selectedResult = {
-        imageId, ...(text(input.taskId) ? { taskId: text(input.taskId) } : {}),
+        imageId: image.id, ...(text(input.taskId) ? { taskId: text(input.taskId) } : {}),
         storageKey, sha256, projectId: canvasId, nodeId, source,
     };
     const writeAsset = (director: Row) => {
@@ -236,7 +258,7 @@ function writeEpisodeAssetImage(db: BackendDatabase, input: PipelineAssetImageIn
         };
     };
     writeAsset(draft.director);
-    if (!sourceEdit && published?.director && String(published.director.sourceHash || "") === String(draft.director.sourceHash || "")) writeAsset(published.director);
+    if (!input.expectedLocalImage && !sourceEdit && published?.director && String(published.director.sourceHash || "") === String(draft.director.sourceHash || "")) writeAsset(published.director);
 
     const revision = Number(row.revision || 0) + 1;
     db.db.prepare("UPDATE episode_productions SET revision=?, draft_json=?, published_json=?, updated_at=? WHERE episode_id=?")
