@@ -312,13 +312,16 @@ export class VideoConcatBackend {
                 }
             }
             this.assertActive(task.id);
+            let expectedSha256: string | undefined;
             if (proof) {
                 const digest = crypto.createHash("sha256");
                 for await (const chunk of createReadStream(output)) digest.update(chunk);
                 this.assertActive(task.id);
-                this.update(task.id,{params:{verifiedArchive:{sha256:digest.digest("hex"),proof}}});
+                expectedSha256 = digest.digest("hex");
+                this.update(task.id,{params:{verifiedArchive:{sha256:expectedSha256,proof}}});
             }
             const stored = this.media ? await this.media.storeStream(createReadStream(output), { name: key ? "episode.mp4" : path.basename(output), mimeType: "video/mp4", category: "output",
+                localAssembledVideo: true, ...(expectedSha256 ? {expectedSha256} : {}),
                 ...(proof ? {width:proof.width,height:proof.height,durationMs:proof.durationMs} : {}), ...(key ? {storageKey:key} : {}) }) : null;
             this.assertActive(task.id);
             const result = { ...(stored && proof ? {technicalVerification:{...proof,sha256:stored.sha256}} : {}), ...(requestedOutput ? { path: output } : {}), longEdge: task.params.longEdge, layout, ...(stored ? { media: { url: this.media!.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, filename: path.basename(output) } } : {}) };

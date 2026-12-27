@@ -10,6 +10,8 @@ import { needsProbe, probeMedia } from "../engine-contract/media-tools.js";
 import { extensionForMime, mediaKindForMime, type MediaCategory, type MediaStore, type MediaStats, type NamedMedia } from "./types.js";
 
 const MAX_MEDIA_BYTES = 200 * 1024 * 1024;
+// Only server-owned, locally assembled videos may use the larger disk-stream limit.
+const MAX_ASSEMBLED_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
  * 生成端（引擎/画布执行器）常常不带 mime 或只给 application/octet-stream，
@@ -51,12 +53,42 @@ function archiveMediaFormat(name: string, prefix: Buffer, mime?: string | null, 
  * 画布/回执/编译产物引用的是 key，不是路径；同一份内容被多个 key 引用是正常的。
  * 因此删除（`delete()`）必须先确认没有其它 key 还指向该文件。
  */
-function reusablePath(db: BackendDatabase, sha256: string, bytes: number, extension: string): string | null {
+function reusableCandidate(db: BackendDatabase, sha256: string, bytes: number, extension: string): string | null {
     const existing = db.getMediaFileByDigest(sha256, extension);
     if (!existing || existing.bytes !== bytes || path.extname(existing.filePath).toLowerCase() !== extension.toLowerCase()) return null;
-    try { return fs.statSync(existing.filePath).size === bytes ? existing.filePath : null; }
-    catch { return null; // 老文件已丢失，按新内容重新落盘
-    }
+    return existing.filePath;
+}
+
+function reusablePath(db: BackendDatabase, sha256: string, bytes: number, extension: string): string | null {
+    const file = reusableCandidate(db, sha256, bytes, extension);
+    if (!file) return null;
+    let fd: number | undefined;
+    try {
+        fd = fs.openSync(file, "r");
+        const before = fs.fstatSync(fd);
+        if (!before.isFile() || before.size !== bytes) return null;
+        const digest = createHash("sha256"), buffer = Buffer.allocUnsafe(Math.min(bytes, 1024 * 1024));
+        let read = 0;
+        while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, read));
+        const after = fs.statSync(file);
+        return digest.digest("hex") === sha256 && before.ino === after.ino && before.dev === after.dev
+            && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs ? file : null;
+    } catch { return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+async function reusableStreamPath(db: BackendDatabase, sha256: string, bytes: number, extension: string): Promise<string | null> {
+    const file = reusableCandidate(db, sha256, bytes, extension);
+    if (!file) return null;
+    try {
+        const before = await fs.promises.stat(file);
+        if (!before.isFile() || before.size !== bytes) return null;
+        const digest = createHash("sha256");
+        for await (const chunk of fs.createReadStream(file)) digest.update(chunk);
+        const after = await fs.promises.stat(file);
+        return digest.digest("hex") === sha256 && before.ino === after.ino && before.dev === after.dev
+            && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs ? file : null;
+    } catch { return null; }
 }
 
 function immutableArchiveMedia(db: BackendDatabase, key: string, data: Buffer): MediaFile | null {
@@ -121,6 +153,9 @@ export function createMediaStore(db: BackendDatabase, mediaDir = MEDIA_DIR): Med
         },
 
         async storeStream(source, options) {
+            const assembled = options.localAssembledVideo === true;
+            if (assembled && (options.category !== "output" || options.mimeType !== "video/mp4")) throw new Error("仅本地合成 MP4 成片支持大文件归档");
+            const maxBytes = assembled ? MAX_ASSEMBLED_VIDEO_BYTES : MAX_MEDIA_BYTES;
             const name = path.basename(options.name || "media.bin");
             const categoryDir = path.join(mediaDir, safeCategory(options.category));
             const tempPath = path.join(categoryDir, `.incoming-${randomUUID()}.tmp`);
@@ -132,7 +167,7 @@ export function createMediaStore(db: BackendDatabase, mediaDir = MEDIA_DIR): Med
                 transform(chunk, _encoding, callback) {
                     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                     bytes += data.length;
-                    if (bytes > MAX_MEDIA_BYTES) callback(new Error("媒体超过 200 MB 限制"));
+                    if (bytes > maxBytes) callback(new Error(assembled ? "合成成片超过 2 GiB 限制" : "媒体超过 200 MB 限制"));
                     else {
                         digest.update(data);
                         if (prefix.length < 64) prefix = Buffer.concat([prefix, data.subarray(0, 64 - prefix.length)]);
@@ -148,7 +183,8 @@ export function createMediaStore(db: BackendDatabase, mediaDir = MEDIA_DIR): Med
                 const { mimeType, extension } = archiveMediaFormat(name, prefix, options.mimeType, options.resolveMimeType?.(prefix, bytes));
                 const storageKey = options.storageKey || `${kindFor(mimeType, name)}:${randomUUID()}`;
                 const sha256 = digest.digest("hex");
-                const reuse = reusablePath(db, sha256, bytes, extension);
+                if (options.expectedSha256 && options.expectedSha256 !== sha256) throw new Error("合成文件在归档前发生变化");
+                const reuse = await reusableStreamPath(db, sha256, bytes, extension);
                 if (reuse) {
                     // 已有同内容文件：丢弃刚落盘的临时文件，登记同一份物理文件。
                     filePath = reuse;
