@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clipAuditScript, compareClipDialogue } from "./clip-dialogue-audit.js";
+import { clipAuditScript, compareClipDialogue, finalDialoguePlan } from "./clip-dialogue-audit.js";
 import type { ClipTranscript } from "../runtime/subtitle-transcribe.js";
 
 const at = (shotId: string, localFrame: number) => ({ shotId, localFrame });
@@ -115,4 +115,14 @@ test("reliable unaligned text prompts review without turning a matched line into
     assert.deepEqual(compareClipDialogue(cross, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1))).unmatchedSpeech, [],
         "the extra-looking text may be continuation from another Clip");
     assert.equal(compareClipDialogue([], tr(w("去哪里", 2.5, 3.1))).status, "no_dialogue");
+});
+
+ test("final dialogue offsets follow assembled Clip lengths, without stretching the authored dialogue", () => {
+    const source = src(u("a1", "前句", at("a", 0), at("a", 25)), u("cross", "跨段说完", at("b", 25), at("c", 25)), u("c1", "后句", at("c", 25), at("c", 50)));
+    const plan = finalDialoguePlan(source, [{targetId:"ab",duration:5},{targetId:"c",duration:3.5}])!;
+    assert.deepEqual(plan.discrepancies, [{targetId:"ab",planned:4,assembled:5},{targetId:"c",planned:4,assembled:3.5}]);
+    assert.equal(plan.duration,8.5);
+    assert.deepEqual(plan.plan.map(l=>[l.id,l.expectedStart,l.expectedEnd]), [["a1",0,1],["cross",3,6],["c1",6,7]]);
+    assert.equal(finalDialoguePlan(source,[{targetId:"c",duration:5},{targetId:"ab",duration:4}]),undefined);
+    assert.equal(finalDialoguePlan(source,[{targetId:"ab",duration:0},{targetId:"c",duration:4}]),undefined);
 });

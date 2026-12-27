@@ -8,7 +8,7 @@ import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
 import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
-import { finalClipManifest, sequenceConcatMatches } from "../final-compose-guards.js";
+import { finalClipManifest, finalTechnicalProof, sequenceConcatMatches } from "../final-compose-guards.js";
 import { resolveCurrentFinalSelection, resolveSelectedFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
@@ -225,8 +225,8 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
         const selected = input.clips as SelectedRenderClip[];
         const manifest = finalClipManifest(selected);
-        const proof = task.result?.technicalVerification as {durationMs?: number; sha256?: string; hasAudio?: boolean} | undefined;
-        if (payload.episodeRun && (!proof?.durationMs || !proof.hasAudio || !proof.sha256 || proof.sha256 !== db.getMediaFile(storageKey)?.sha256
+        const proof = finalTechnicalProof(task,db.getMediaFile(storageKey));
+        if (payload.episodeRun && (!proof
             || !isDeepStrictEqual(input.verification, task.params.verification))) throw new Error("合成文件与交付校验记录不符");
         const finalResource = { taskId, storageKey, at: task.updatedAt, stale: false, subtitleSrt, clipManifest: manifest,
             ...(proof?.durationMs ? {durationSec: proof.durationMs / 1000, technicalVerification: proof} : {}) };
@@ -239,6 +239,7 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
                 throw new Error("合成期间制作稿已变化，停止写回");
             }
             verify(next);
+            if (!isDeepStrictEqual(finalTechnicalProof(db.getTask(taskId),db.getMediaFile(storageKey)),proof)) throw new Error("成片核验记录已变化");
             db.setEpisodeFinalResource(episodeId, { storageKey, stale: false, subtitleSrt });
             recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey, taskId });
         });

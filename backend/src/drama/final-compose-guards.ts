@@ -20,6 +20,17 @@ export function currentFinalClipAddresses(states: ReturnType<H3RunPlanner["selec
     return new Set(states.filter(row => row.state === "current").map(row => clipAddress(row.nodeId, row.segmentId)));
 }
 
+/** New sequence receipts contain measured output metadata. Old receipts remain legacy.
+ * A present but inconsistent proof must never be silently accepted as unverified. */
+export function finalTechnicalProof(task: RuntimeTask | null | undefined, archive: ReturnType<BackendDatabase["getMediaFile"]>) {
+    const proof = task?.result?.technicalVerification as Record<string,unknown> | undefined;
+    if (!proof) return;
+    if (!archive || proof.hasAudio !== true || typeof proof.durationMs !== "number" || !Number.isFinite(proof.durationMs) || proof.durationMs<=0
+        || proof.durationMs !== archive.durationMs || !proof.sha256 || proof.sha256 !== archive.sha256
+        || proof.width !== archive.width || proof.height !== archive.height) throw new Error("成片实测音画记录与归档不一致，已保留当前版本");
+    return {...proof,durationMs:proof.durationMs};
+}
+
 export function sequenceConcatMatches(task: RuntimeTask | null | undefined, storageKey: string, clips: readonly RenderClipInput[]) {
     if (!task || task.kind !== "video-concat" || task.status !== "succeeded" || task.params.layout !== "sequence"
         || (task.result?.media as { storageKey?: string } | undefined)?.storageKey !== storageKey) return false;

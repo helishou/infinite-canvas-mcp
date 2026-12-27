@@ -6,9 +6,10 @@ import { readOrderedNodes } from "../stores/canvas-project-storage.js";
 import type { Request, Response, Router } from "express";
 import type { EpisodeProductionService } from "../drama/production.js";
 import { segmentExecutionTargets } from "../drama/segment-execution.js";
-import { clipAuditScript, compareClipDialogue } from "../drama/clip-dialogue-audit.js";
-import { sequenceConcatMatches } from "../drama/final-compose-guards.js";
+import { clipAuditScript, compareClipDialogue, finalDialoguePlan } from "../drama/clip-dialogue-audit.js";
+import { archivedDurationSeconds, clipDurationMatches, sequenceConcatMatches } from "../drama/final-compose-guards.js";
 import { sourceClipTiming } from "../drama/clip-timing.js";
+import { decodeStoredJson } from "../json-storage.js";
 import { audioTranscribeCapability } from "../runtime/audio-transcribe.js";
 import { resolveWhisperRuntime, type ClipTranscript, type SubtitleTranscribeBackend } from "../runtime/subtitle-transcribe.js";
 
@@ -35,11 +36,10 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const generationLogId = String(selectedH3Take(target.clip)?.generationLogId || target.clip.generationLogId || "");
             if (input.generationLogId !== undefined && input.generationLogId !== generationLogId) return stale();
             // Stored source only, without building a production projection or materialising a draft on a poll.
-            const row = db.db.prepare(`SELECT revision, json_extract(draft_json,'$.director.source') AS source,
-                json_extract(draft_json,'$.director.sourceHash') AS sourceHash FROM episode_productions WHERE episode_id=?`)
-                .get(episodeId) as { revision: number; source?: string; sourceHash?: string | null } | undefined;
-            const script = row?.source ? clipAuditScript(JSON.parse(row.source), targetId) : undefined;
-            const context = { sourceHash: row?.sourceHash, revision: row?.revision, storageKey: key, generationLogId, plan: script };
+            const row = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+            const director = row ? decodeStoredJson<Record<string,any>>(row.draft_json).director : undefined;
+            const script = director?.source ? clipAuditScript(director.source, targetId) : undefined;
+            const context = { sourceHash: director?.sourceHash, revision: row?.revision, storageKey: key, generationLogId, plan: script };
             const unavailable = (message: string) => res.json({ ok: true, state: "unavailable", message, ...context });
             if (!script) return unavailable("无可核对的正式镜头分组或时长");
             const media = db.getMediaFile(key);
@@ -98,12 +98,9 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             if (!episode) return res.status(404).json({ ok: false, error: "未找到分集" });
             const nodes = episode.canvasId ? readOrderedNodes(db.db, episode.canvasId) : undefined;
             const allTargets = segmentExecutionTargets(nodes, { kind: "episode", id: episodeId });
-            const row = db.db.prepare(`SELECT revision, json_extract(draft_json,'$.director.source') AS source,
-                json_extract(draft_json,'$.director.sourceHash') AS sourceHash,
-                json_extract(draft_json,'$.director.workflow.finalResource') AS finalResource
-                FROM episode_productions WHERE episode_id=?`)
-                .get(episodeId) as { revision: number; source?: string; sourceHash?: string | null; finalResource?: string } | undefined;
-            const source = row?.source ? JSON.parse(row.source) : undefined;
+            const row = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+            const director = row ? decodeStoredJson<Record<string,any>>(row.draft_json).director : undefined;
+            const source = director?.source;
             const formal: Array<{ id: string; shot_ids: string[] }> = Array.isArray(source?.segments) ? source.segments : [];
             const finalMode = req.path.endsWith("/final-dialogue-audit");
             const stale = () => res.status(409).json({ ok: false, error: "核对任务与当前范围或成片版本不一致，请重新核对" });
@@ -145,8 +142,9 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 return { ...live, segmentNumber: i + 1, plan: plan ?? [], reason, sha256: media?.sha256 || undefined,
                     outdated: allTargets.get(g.id)?.clip.inputOutdated === true };
             });
-            const final = row?.finalResource ? JSON.parse(row.finalResource) : undefined;
-            const context = { sourceHash: row?.sourceHash, revision: row?.revision, mode: finalMode ? "final" : "segments" };
+            const final = director?.workflow?.finalResource;
+            let finalTiming: ReturnType<typeof finalDialoguePlan>;
+            const context = { sourceHash: director?.sourceHash, revision: row?.revision, mode: finalMode ? "final" : "segments" };
             const invalidFinal = (message: string) => res.json({ ok: true, state: "unavailable", message, ...context,
                 total: 0, completed: 0, eligible: 0, progress: 0, segments: [] });
             if (finalMode) {
@@ -157,21 +155,19 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 if (manifest.some((clip: { targetId: string; nodeId: string; segmentId: string; storageKey: string; generationLogId: string; duration: number }, i: number) => {
                     const live = allTargets.get(formal[i].id);
                     const timing = sourceClipTiming(source, { id: formal[i].id, shotIds: formal[i].shot_ids });
-                    return !live || !timing || clip.targetId !== formal[i].id || clip.nodeId !== live.nodeId || clip.segmentId !== live.segmentId
+                    return !live || !timing || !archive(clip.storageKey) || clip.targetId !== formal[i].id || clip.nodeId !== live.nodeId || clip.segmentId !== live.segmentId
                         || clip.storageKey !== take(formal[i].id).storageKey || clip.generationLogId !== take(formal[i].id).generationLogId
-                        || clip.duration !== (Number(live.clip.duration) || 0)
-                        || Math.abs(clip.duration - timing.shots.reduce((sum, shot) => sum + shot.duration, 0)) > 0.05;
+                        || !clipDurationMatches(clip.duration, Number(live.clip.duration) || 0, archivedDurationSeconds(archive(clip.storageKey)?.durationMs))
+                        || Math.abs((Number(live.clip.duration) || 0) - timing.duration) > 0.05;
                 })) return invalidFinal("整集成片清单与当前正式镜头或采用版本不一致，请重新合成");
                 if (final.taskId ? !sequenceConcatMatches(db.getTask(final.taskId), final.storageKey, manifest)
                     : manifest.length !== 1 || final.storageKey !== manifest[0].storageKey) return invalidFinal("无法验证整集成片合成回执");
                 const media = archive(final.storageKey);
                 if (!media) return invalidFinal("整集成片文件无法核验");
-                const shotIds = formal.flatMap(g => g.shot_ids);
-                if (new Set(shotIds).size !== shotIds.length) return invalidFinal("整集镜头清单重复");
-                const plan = clipAuditScript({ ...source, segments: [{ id: "__final__", shot_ids: shotIds }] }, "__final__");
-                if (!plan) return invalidFinal("无法建立整集正式对白时间窗");
+                finalTiming = finalDialoguePlan(source, manifest);
+                if (!finalTiming) return invalidFinal("无法建立整集正式对白时间窗");
                 entries = [{ targetId: "__final__", storageKey: final.storageKey, generationLogId: final.taskId || "",
-                    segmentNumber: 1, plan, reason: plan.length ? "" : "no_dialogue", sha256: media.sha256 || undefined }];
+                    segmentNumber: 1, plan:finalTiming.plan, reason: finalTiming.plan.length ? "" : "no_dialogue", sha256: media.sha256 || undefined }];
             }
             const eligible = entries.filter(entry => !entry.reason);
             const plannedSegments = entries.map(({ sha256, outdated, ...entry }) => entry);
@@ -195,13 +191,16 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                     completed++;
                     const report = compareClipDialogue(entry.plan, transcript);
                     if (finalMode) {
-                        const plannedDuration = final.clipManifest.clips.reduce((sum: number, clip: { duration: number }) => sum + clip.duration, 0);
+                        const plannedDuration = finalTiming!.duration;
                         const mediaDuration = archive(entry.storageKey)?.durationMs;
                         const durationWarning = !mediaDuration || Math.abs(transcript.durationSeconds * 1000 - mediaDuration) > 250
                             || Math.abs(transcript.durationSeconds - plannedDuration) > 0.25;
-                        report.note = `整集实际归档 MP4 原声；转录时长 ${transcript.durationSeconds.toFixed(3)} 秒，归档记录 ${mediaDuration == null ? "未知" : (mediaDuration / 1000).toFixed(3) + " 秒"}，计划 ${plannedDuration.toFixed(3)} 秒。听到时间为成片秒数，正式时间窗按合成清单计划时长计算，不能证明实际剪接点。`;
-                        if (durationWarning) {
-                            report.note += " 实际时长与记录或计划不符，时间窗比对仅供复听，不能证明成片时序正确。";
+                        report.note = `整集实际归档 MP4 原声；转录时长 ${transcript.durationSeconds.toFixed(3)} 秒，归档记录 ${mediaDuration == null ? "未知" : (mediaDuration / 1000).toFixed(3) + " 秒"}，计划 ${plannedDuration.toFixed(3)} 秒。听到时间为成片秒数，正式时间窗以各段合成清单时长为偏移，保留段内原镜头时间，不证明实际剪接点。`;
+                        if (finalTiming!.discrepancies.length) {
+                            report.note += ` ${finalTiming!.discrepancies.length} 段合成时长与分镜计划不一致，后续段时间窗已按合成清单偏移，段内时序需复核。`;
+                        }
+                        if (durationWarning || finalTiming!.discrepancies.length) {
+                            if (durationWarning) report.note += " 实际时长与记录或计划不符，时间窗比对仅供复听，不能证明成片时序正确。";
                             // Preserve actual ASR cues but avoid reporting a timing pass when the clocks cannot be reconciled.
                             if (report.status === "matched") report.status = "review";
                         }

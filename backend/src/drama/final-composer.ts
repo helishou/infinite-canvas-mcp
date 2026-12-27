@@ -14,7 +14,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase, CanvasProject } from "../db.js";
-import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
+import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
 import type { RuntimeTask, TaskStore } from "../engine-contract/contracts.js";
 
 export type FinalResource = { storageKey?: string; key?: string; at?: string; stale?: boolean; durationSec?: number; clipManifest?: ReturnType<typeof finalClipManifest> };
@@ -382,12 +382,15 @@ export class FinalComposer {
             const storageKey = (task.result?.media as { storageKey?: string } | undefined)?.storageKey;
             if (!storageKey) throw new Error("RECOMPOSE_NO_RESULT: 合成任务没有产出 storageKey");
 
+            // Ordinary sequence tasks now return an actual audio/video proof too.
+            // Existing receipts without proof remain usable as legacy, not verified.
+            const proof = finalTechnicalProof(task, db.getMediaFile(storageKey));
             const at = this.now();
             const operationId = `final-recompose-${episodeId}-${commandFingerprint([task.id, production.revision, final?.at, final?.storageKey, at]).slice(0, 24)}`;
             const liveRevision = service.get(episodeId).revision;
             await service.edit(episodeId, {
                 operationId, expectedRevision: liveRevision,
-                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, clipManifest: finalClipManifest(clips) } } }],
+                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, clipManifest: finalClipManifest(clips), ...(proof ? {durationSec:proof.durationMs/1000,technicalVerification:proof} : {}) } } }],
             }, undefined, false, (_next, previous) => {
                 const liveFinal = productionFinal(previous.draft);
                 const current = resolveSelectedFinalSelection(episodeId, previous, db.getCanvasProject(canvasId), db);
@@ -398,6 +401,8 @@ export class FinalComposer {
                 if (!sequenceConcatMatches(this.deps.tasks.get(task.id), storageKey, clips)) {
                     throw new Error("合成任务回执与本次视频顺序或时长不一致，已保留当前版本");
                 }
+                if (commandFingerprint(finalTechnicalProof(this.deps.tasks.get(task.id), db.getMediaFile(storageKey)) ?? null) !== commandFingerprint(proof ?? null))
+                    throw new FinalInputsChanged();
                 writeArchivedFinal(db, episodeId, storageKey, task.id);
             });
             this.deps.events?.publish({

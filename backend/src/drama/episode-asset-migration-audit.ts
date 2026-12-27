@@ -11,7 +11,7 @@ const norm=(v:unknown)=>text(v).normalize("NFKC").trim().toLocaleLowerCase();
 
 /** Read-only candidate plan. Even identical media/name is not identity proof.
  * Completed/frozen and active consumer records are declared, never rewritten. */
-export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string){
+export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string,options?:{verifyImage:(key:string)=>boolean}){
     if(!db.isDramaProject(dramaId))throw new Error("DRAMA_NOT_FOUND");
     const active=db.listActiveTaskBindings();
     const episodes=db.listDramaEpisodes(dramaId);
@@ -47,7 +47,7 @@ export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string){
             const storageKey=node?imageStorageKey(node.metadata||{}):"";
             if(kind==="character"&&rows(node?.metadata?.characterImages).filter(img=>img.storageKey).length>1)blockers.push("MULTIPLE_LOOKS");
             let mediaVerified=false;
-            if(storageKey)try{readArchivedImage(db,storageKey,"PIPELINE_ASSET_IMAGE");mediaVerified=true;}catch{blockers.push("MEDIA_UNVERIFIED");}
+            if(storageKey)try{if(options){if(!options.verifyImage(storageKey))throw Error("MEDIA_UNVERIFIED");}else readArchivedImage(db,storageKey,"PIPELINE_ASSET_IMAGE");mediaVerified=true;}catch{blockers.push("MEDIA_UNVERIFIED");}
             const proofInputs=[plan.sharedSource,node?.metadata?.sharedAssetReference,node?.metadata?.sharedAssetOrigin].filter(Boolean);
             let proved:any=null;
             if(isSharedKind(kind)&&proofInputs.length){

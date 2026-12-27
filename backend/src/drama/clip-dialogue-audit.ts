@@ -46,6 +46,45 @@ export function clipAuditScript(source: Row, targetId: string): ClipDialoguePlan
     return result;
 }
 
+/** Map authored local Shot windows onto the selected final's assembly clock.
+ * Each Clip keeps its authored timing; only the offset changes. Never stretch dialogue
+ * to pretend the actual video followed the plan. A shorter/longer Clip is review evidence. */
+export function finalDialoguePlan(source: Row, manifest: readonly { targetId: string; duration: number }[]) {
+    const groups = rows(source.segments);
+    if (!groups.length || groups.length !== manifest.length) return;
+    let planned = 0, actual = 0;
+    const offsets = new Map<string, number>();
+    const discrepancies: {targetId:string; planned:number; assembled:number}[] = [];
+    const shotIds: string[] = [];
+    for (const [i, clip] of manifest.entries()) {
+        const group = groups[i];
+        if (group.id !== clip.targetId || !Array.isArray(group.shot_ids) || !Number.isFinite(clip.duration) || clip.duration <= 0) return;
+        const timing = sourceClipTiming(source, {id:group.id, shotIds:group.shot_ids});
+        if (!timing) return;
+        for (const shot of timing.shots) {
+            if (offsets.has(shot.id)) return;
+            offsets.set(shot.id, actual - planned);
+            shotIds.push(shot.id);
+        }
+        if (Math.abs(timing.duration - clip.duration) > 0.05)
+            discrepancies.push({targetId:clip.targetId, planned:timing.duration, assembled:clip.duration});
+        planned += timing.duration;
+        actual += clip.duration;
+    }
+    const lines = clipAuditScript({...source, segments:[{id:"__final__",shot_ids:shotIds}]}, "__final__");
+    if (!lines) return;
+    const utterances = new Map(rows(source.utterances).map(u=>[String(u.id),u]));
+    const shift = (time:number|null, offset:number) => time === null ? null : Math.round((time + offset)*1e6)/1e6;
+    const plan = lines.map(line=>{
+        const startOffset = offsets.get(line.shotId) ?? 0;
+        const endShot = utterances.get(line.id)?.end?.shotId;
+        const endOffset = offsets.get(endShot) ?? startOffset;
+        return {...line, expectedStart:shift(line.expectedStart,startOffset), expectedEnd:shift(line.expectedEnd,endOffset),
+            shotStart:shift(line.shotStart,startOffset)!, shotEnd:shift(line.shotEnd,startOffset)!};
+    });
+    return {plan, discrepancies, duration:actual};
+}
+
 const tokens = (text: string) => text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{M}\p{N}])+/gu) ?? [];
 type Atom = { token: string; word: string; ordinal: number; start: number; end: number; observedEnd: number; confidence: number };
 type DialogueReviewCue = { kind: "intra_line_gap"; start: number; end: number };

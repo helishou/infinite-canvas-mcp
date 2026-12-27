@@ -38,7 +38,7 @@ function verifySequenceOutput(output: ConcatProbe, inputs: ConcatProbe[], durati
     const ms = (s: number) => Math.round(s*1000);
     return {version: 1, width: output.width,height: output.height,durationMs: ms(output.duration),hasAudio:true,
         plannedDurationMs: ms(total),videoDurationMs: ms(output.videoDuration!),audioDurationMs: ms(output.audioDuration!),
-        sourceMedia: inputs.map((p,i) => ({width:p.width,height:p.height,durationMs:ms(p.duration),videoDurationMs:ms(p.videoDuration!),
+        sourceMedia: inputs.map((p,i) => ({width:p.width,height:p.height,durationMs:ms(p.duration),videoDurationMs:p.videoDuration ? ms(p.videoDuration) : null,
             audioDurationMs:p.audioDuration?ms(p.audioDuration):null,hasAudio:p.hasAudio,plannedDurationMs:ms(durations[i])}))};
 }
 
@@ -56,6 +56,7 @@ export function buildTrimmedConcatArgs(input: {
     longEdge: number;
     output: string;
     verification?: VerifiedSequence;
+    cropNativePadding?: boolean;
 }): string[] {
     const { inputs, durations, probes } = input;
     const first = probes[0] || { width: 0, height: 0, duration: 0, hasAudio: false };
@@ -90,7 +91,7 @@ export function buildTrimmedConcatArgs(input: {
     inputs.forEach((_, index) => {
         const target = Math.max(0, Number(durations[index]) || 0);
         const probe = probes[index] || { width: 0, height: 0, duration: 0, hasAudio: false };
-        const crop = input.verification && (probe.width === width || probe.height === height) && probe.width >= width && probe.height >= height
+        const crop = input.verification && input.cropNativePadding !== false && (probe.width === width || probe.height === height) && probe.width >= width && probe.height >= height
             && probe.width - width < 32 && probe.height - height < 32;
         const chain = [
             ...(crop ? [`crop=${width}:${height}`] : []),
@@ -145,7 +146,7 @@ export class VideoConcatBackend {
         if (verification && (!this.media || !clientTaskId || !!output || mode !== "sequence" || verification.nativeFrames.length !== videos.length
             || !verification.nativeFrames.every(validFrame) || clipDurations.length !== videos.length || !clipDurations.every(n => n > 0 && Number.isFinite(n))
             || (verification.frame && (!validFrame(verification.frame) || verification.frame.width % 2 || verification.frame.height % 2)))) throw new Error("整集交付规格或冻结时长无效");
-        if (existing && (verification || existing.params.verification) && (existing.kind !== "video-concat" || !isDeepStrictEqual(existing.input,input)
+        if (existing && (existing.kind !== "video-concat" || !isDeepStrictEqual(existing.input,input)
             || existing.params.output !== output || existing.params.longEdge !== longEdge || existing.params.layout !== mode || existing.params.parentTaskId !== parentTaskId
             || !isDeepStrictEqual(existing.params.verification,verification))) throw new Error("合成任务 ID 已绑定不同输入或交付规格");
         if (existing && (!["queued", "running"].includes(existing.status) || this.executing.has(existing.id))) return existing;
@@ -257,6 +258,9 @@ export class VideoConcatBackend {
                 const checkpoint = task.params.verifiedArchive as {sha256?: string; proof?: ReturnType<typeof verifySequenceOutput>} | undefined;
                 if (!checkpoint?.proof || !prior.sha256 || checkpoint.sha256 !== prior.sha256 || prior.mimeType !== "video/mp4"
                     || !(prior.bytes > 0) || (await stat(prior.filePath)).size !== prior.bytes) throw new Error("成片归档与原任务核验记录不一致");
+                const digest = crypto.createHash("sha256");
+                for await (const chunk of createReadStream(prior.filePath)) digest.update(chunk);
+                if (digest.digest("hex") !== checkpoint.sha256) throw new Error("成片归档文件校验和已变化");
                 const result = {longEdge: task.params.longEdge, layout:"sequence", technicalVerification:{...checkpoint.proof,sha256:prior.sha256},
                     media:{url:this.media!.url(prior),storageKey:prior.storageKey,mimeType:prior.mimeType,filename:"episode.mp4"}};
                 this.assertActive(task.id);
@@ -283,7 +287,7 @@ export class VideoConcatBackend {
                 const durations = Array.isArray(task.input.durations) ? task.input.durations.map((value) => Number(value) || 0) : [];
                 if (durations.length === inputs.length && durations.some((value) => value > 0)) {
                     const sources = await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations, verification);
-                    if (verification) proof = verifySequenceOutput(await this.probe(output),sources,durations,verification);
+                    if (sources.spec) proof = verifySequenceOutput(await this.probe(output),sources.probes,durations,sources.spec);
                 } else {
                     const concatList = path.join(os.tmpdir(), `video-concat-${crypto.randomUUID()}.txt`);
                     await writeFile(concatList, inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n"), "utf8");
@@ -299,7 +303,7 @@ export class VideoConcatBackend {
                 this.update(task.id,{params:{verifiedArchive:{sha256:digest.digest("hex"),proof}}});
             }
             const stored = this.media ? await this.media.storeStream(createReadStream(output), { name: key ? "episode.mp4" : path.basename(output), mimeType: "video/mp4", category: "output",
-                ...(key && proof ? {storageKey:key,width:proof.width,height:proof.height,durationMs:proof.durationMs} : {}) }) : null;
+                ...(proof ? {width:proof.width,height:proof.height,durationMs:proof.durationMs} : {}), ...(key ? {storageKey:key} : {}) }) : null;
             this.assertActive(task.id);
             const result = { ...(stored && proof ? {technicalVerification:{...proof,sha256:stored.sha256}} : {}), ...(requestedOutput ? { path: output } : {}), longEdge: task.params.longEdge, layout, ...(stored ? { media: { url: this.media!.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, filename: path.basename(output) } } : {}) };
             this.update(task.id, { status: "succeeded", progress: 1, result });
@@ -339,8 +343,18 @@ export class VideoConcatBackend {
             if (!p.videoDuration || !p.frameDuration || Math.abs(p.videoDuration - durations[i]) > p.frameDuration + 0.001)
                 throw new Error(`分段 ${i+1} 视频流实测 ${p.videoDuration || 0}s，计划 ${durations[i]}s`);
         }
-        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output, verification }));
-        return probes;
+        // A fully specified timeline can be verified even for ordinary assembly.
+        // Explicit trim lengths remain legal; only hosted delivery checks that source lengths equal the frozen requests.
+        const even = (value:number) => Math.max(2,Math.round(value/2)*2);
+        const first = probes[0];
+        const usable = durations.every(d=>Number.isFinite(d)&&d>0) && probes.every(p=>p.width>0&&p.height>0&&p.duration>0&&p.videoDuration);
+        const spec = verification ?? (usable ? {
+            nativeFrames:probes.map(p=>({width:p.width,height:p.height})),
+            frame:{width:even(longEdge>0 ? (first.width>=first.height ? longEdge : longEdge*first.width/first.height) : first.width),
+                height:even(longEdge>0 ? (first.width>=first.height ? longEdge*first.height/first.width : longEdge) : first.height)},
+        } : undefined);
+        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output, verification:spec, cropNativePadding:Boolean(verification) }));
+        return {probes,spec};
     }
     /**
      * 横向并排（hstack）多路视频：所有格子等高、保持各自宽高比，短片用末帧补齐到最长时长，
@@ -389,9 +403,11 @@ export class VideoConcatBackend {
         return new Promise((resolve) => {
             const child = spawn(binary, args, { stdio: ["ignore", "pipe", "ignore"] });
             let stdout = "";
+            const timer = setTimeout(() => { child.kill(); resolve({width:0,height:0,duration:0,hasAudio:false}); }, 15000);
             child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
-            child.once("error", () => resolve({ width: 0, height: 0, duration: 0, hasAudio: false }));
+            child.once("error", () => {clearTimeout(timer); resolve({ width: 0, height: 0, duration: 0, hasAudio: false });});
             child.once("close", (code) => {
+                clearTimeout(timer);
                 try {
                     if (code !== 0) throw new Error("ffprobe");
                     type Stream = {codec_type?:string;width?:number;height?:number;duration?:string;duration_ts?:number;time_base?:string;tags?:{DURATION?:string};avg_frame_rate?:string;r_frame_rate?:string};

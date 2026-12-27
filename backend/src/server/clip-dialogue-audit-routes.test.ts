@@ -10,6 +10,7 @@ import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
 import { createStores } from "../stores/index.js";
 import { resolveWhisperRuntime } from "../runtime/subtitle-transcribe.js";
+import { compressStoredJsonText } from "../json-storage.js";
 import { registerClipDialogueAuditRoutes } from "./clip-dialogue-audit-routes.js";
 
 test("explicit Clip audit scopes canonical source, archived take and transcript; polling never starts any job", async t => {
@@ -210,6 +211,29 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.equal(finalReport.segments[0].report.lines[1].heardStart, 2.1);
     assert.equal(finalReport.segments[0].report.lines[1].expectedStart, 2);
     assert.equal((await get(finalPending.taskId)).status, 409, "final receipt cannot masquerade as batch coverage");
+    // The real selected first clip is three seconds, although its authored window is two.
+    // Do not reject its final receipt or reuse the wrong plan clock for the second line.
+    db.upsertMediaFile({...db.getMediaFile(keys[0])!, durationMs:3000});
+    db.upsertMediaFile({...db.getMediaFile(finalKey)!, durationMs:5000});
+    const actualFinal = structuredClone(finalResource);
+    actualFinal.taskId = "concat-actual";
+    actualFinal.clipManifest.clips[0].duration = 3;
+    stores.tasks.create("concat-actual", "video-concat", {videos:keys,durations:[3,2]}, {layout:"sequence"});
+    stores.tasks.update("concat-actual", {status:"succeeded",result:{media:{storageKey:finalKey}}});
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'")
+        .run(compressStoredJsonText(JSON.stringify({director:{sourceHash:"draft-actual",source,workflow:{finalResource:actualFinal}}})));
+    const actualPending = await (await fetch(finalBase, { method:"POST", headers:{"content-type":"application/json"},body:JSON.stringify({storageKey:finalKey})})).json();
+    assert.equal(actualPending.state,"pending",JSON.stringify(actualPending));
+    stores.tasks.update(actualPending.taskId,{status:"succeeded", result:{transcripts:[{storageKey:finalKey,durationSeconds:5,
+        words:[{word:"出发",start:0.1,end:1,probability:0.99},{word:"等等",start:3.1,end:4,probability:0.99}],noSpeechProbability:0.02}]}});
+    const actualReport = await (await fetch(finalBase+"?taskId="+actualPending.taskId)).json();
+    assert.equal(actualReport.segments[0].report.lines[1].expectedStart,3);
+    assert.equal(actualReport.segments[0].report.lines[1].status,"matched");
+    assert.equal(actualReport.segments[0].report.status,"review");
+    assert.match(actualReport.segments[0].report.note,/1 段合成时长与分镜计划不一致/);
+    assert.equal((await (await fetch(base+"?taskId="+pending.taskId)).json()).state,"ready", "compressed draft works for per-clip audit too");
+    db.upsertMediaFile({...db.getMediaFile(keys[0])!, durationMs:2000});
+    db.upsertMediaFile({...db.getMediaFile(finalKey)!, durationMs:4000});
     // The automated composer may produce a sequence concat receipt even for one segment.
     const singleSource = { ...source, shots: [source.shots[0]], segments: [source.segments[0]], utterances: [source.utterances[0]] };
     stores.tasks.create("concat-single", "video-concat", { videos: [keys[0]], durations: [2] }, { layout: "sequence" });

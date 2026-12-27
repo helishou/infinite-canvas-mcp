@@ -688,6 +688,11 @@ test("committed last Clip wakes first automatic final, uses real FFmpeg, retains
     const probe = spawnSync(mediaToolPath("ffprobe"), ["-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",archived.filePath]);
     assert.equal(probe.status,0);
     assert.ok(Math.abs(Number(String(probe.stdout).trim())-5)<0.15);
+    const technical = production.get("e").draft.director?.workflow.finalResource as Row;
+    assert.equal(technical.technicalVerification.hasAudio,true);
+    assert.equal(technical.technicalVerification.sha256,archived.sha256);
+    assert.equal(technical.technicalVerification.durationMs,archived.durationMs);
+    assert.equal(technical.technicalVerification.sourceMedia.length,2);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(f.takes().length,1);
     assert.equal(db.listTasks({kind:"video-concat"}).length,1);

@@ -516,7 +516,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
                 data-studio-final-dialogue-audit>核对整集 MP4 原声</button>
             <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · ${mode === "final" ? "整集 MP4" : "分段"}`} footer={null} width={760} destroyOnHidden>
-                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{mode === "final" ? "独立核对实际合成 MP4 原声；正式时窗来自合成清单，不代表剪接点已核验。" : "仅核对采用的分段视频，不代表整集合成 MP4 已核对。"} {t("dialogueAudit.scope")}</p>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{mode === "final" ? "独立核对实际合成 MP4 原声；正式时窗按合成清单偏移，段内镜头时长仍来自分镜计划，不代表剪接点已核验。" : "仅核对采用的分段视频，不代表整集合成 MP4 已核对。"} {t("dialogueAudit.scope")}</p>
                 {changed ? <Button size="small" disabled={mode === "final" ? !finalKey : !clips.length} onClick={() => void start(mode)}>{t("dialogueAudit.recheckCurrent")}</Button> : null}
                 {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
                 {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}

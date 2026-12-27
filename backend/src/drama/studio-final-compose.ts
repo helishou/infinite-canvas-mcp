@@ -7,7 +7,7 @@ import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-
 import { commandFingerprint } from "../canvas/collaboration.js";
 import { probeMedia } from "../engine-contract/media-tools.js";
 import type { BackendDatabase } from "../db.js";
-import { archivedDurationSeconds, clipDurationMatches, finalClipManifest, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
+import { archivedDurationSeconds, clipDurationMatches, finalClipManifest, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
 import type { ProductionRecord, EpisodeProductionService } from "./production.js";
 
 const id = z.string().min(1);
@@ -111,13 +111,15 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
     if (service.operationReceipt(episodeId, operationId, intent)) return { storageKey: input.storageKey };
     const current = service.get(episodeId);
     validateManualSelection(db, episodeId, current, input);
-    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(input.clips), ...(input.taskId ? { taskId: input.taskId } : {}) };
+    const proof = input.taskId ? finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)) : undefined;
+    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(input.clips), ...(input.taskId ? { taskId: input.taskId } : {}), ...(proof ? {technicalVerification:proof,durationSec:proof.durationMs/1000} : {}) };
     await service.edit(episodeId, {
         operationId, orchestrationIntentHash: intent, expectedRevision: current.revision,
         ops: [{ type: "set_director_workflow", patch: { finalResource } }],
     }, undefined, false, (_next, previous) => {
         validateManualSelection(db, episodeId, previous, input);
         for (const [key, receipt] of archives) if (!isDeepStrictEqual(archiveIdentity(db, key), receipt)) changed();
+        if (input.taskId && !isDeepStrictEqual(finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)),proof)) changed();
         writeArchivedFinal(db, episodeId, input.storageKey, input.taskId);
     });
     return { storageKey: input.storageKey };
