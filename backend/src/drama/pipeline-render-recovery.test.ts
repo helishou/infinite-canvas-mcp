@@ -31,7 +31,13 @@ async function fixture(t: TestContext) {
     const file = join(dir, "runtime.sqlite");
     const db = new BackendDatabase(file);
     const store = new PipelineStore(file);
-    t.after(() => { store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const connections: PipelineStore[] = [];
+    t.after(() => {
+        for (const connection of connections) connection.close();
+        store.close();
+        db.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
     db.upsertCanvasFolder({ id: "d", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
     db.upsertDramaEpisode({ id: "e", dramaId: "d", episodeNumber: 1, title: "Episode", synopsis: "" });
     const canvasId = ensureProductionCanvas(db, "episode", "e").project.id;
@@ -88,7 +94,7 @@ async function fixture(t: TestContext) {
         const pipeline = new DramaPipeline({ store: connection, token: "test", baseUrl: "http://127.0.0.1:9",
             commitRender: renderCommit(db, production, connection) });
         pipeline.stop();
-        t.after(() => connection.close());
+        connections.push(connection);
         const p = pipeline as unknown as {
             request(method: string, url: string, body?: Row): Promise<Row>;
             execute(job: JobRow): Promise<Row>;
@@ -435,7 +441,7 @@ test("Studio deferred concat: switching B preserves the historical final, select
     patchClip(1, { cacheFingerprint: "" });
     const states = () => planner.selectedOutputStates(db.getCanvasProject(canvasId)!).map(row => row.state);
     assert.deepEqual(states(), ["outdated", "unverified"]);
-    assert.ok(resolveCurrentFinalSelection("e", production.get("e"), db.getCanvasProject(canvasId), planner).reason, "automatic compositing still requires current verified inputs");
+    assert.ok(resolveCurrentFinalSelection("e", production.get("e"), db.getCanvasProject(canvasId), planner, db).reason, "automatic compositing still requires current verified inputs");
     const selected = prepare("manual-stale");
     const oldPointer = db.getDramaEpisode("e")!.finalResource;
     const versionCount = f.takes().length;
@@ -595,7 +601,7 @@ test("ordinary pending render reuses an already adopted exact final, with zero n
     const canvasId = db.getDramaEpisode("e")!.canvasId!;
     const groups = production.get("e").draft.clipGroups;
     const planner = new H3RunPlanner(createStores(db));
-    const selection = resolveCurrentFinalSelection("e", production.get("e"), db.getCanvasProject(canvasId), planner);
+    const selection = resolveCurrentFinalSelection("e", production.get("e"), db.getCanvasProject(canvasId), planner, db);
     assert.equal(selection.reason, undefined);
     const clips = selection.clips;
     // Valid adopted media and original concat receipt; reuse has to probe it.

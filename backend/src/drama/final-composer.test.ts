@@ -170,7 +170,7 @@ test("段视频在成片后重新生成 → 自动重合成并写真实 finalRes
     assert.match(String(f.state.runCalls[0].clientTaskId), /^final-recompose-ep-/);
     assert.equal(f.state.edits.length, 1);
     assert.deepEqual(f.state.edits[0].ops[0].patch.finalResource, { storageKey: "video:new-final", taskId: "concat-1", at: NOW, stale: false, clipManifest: { version: 1, clips: [
-        { targetId: "", nodeId: "h3", segmentId: "seg1", storageKey: "video:seg-new", duration: 0, generationLogId: "log1" },
+        { targetId: "", nodeId: "h3", segmentId: "seg1", storageKey: "video:seg-new", duration: 3, generationLogId: "log1" },
     ] } });
     assert.equal(f.state.final?.storageKey, "video:new-final");
     assert.equal(f.state.events[0]?.type, "final-recomposed");
@@ -270,7 +270,7 @@ test("automatic composition follows the current ordered Clip bindings instead of
     });
     assert.equal((await new FinalComposer(f.deps).recomposeIfStale("ep")).status, "composed");
     assert.deepEqual(f.state.runCalls[0].videos, ["video:b", "video:a", "video:b", "video:locked"]);
-    assert.deepEqual(f.state.runCalls[0].durations, [6, 3, 2, 4]);
+    assert.deepEqual(f.state.runCalls[0].durations, [3, 3, 3, 3], "即便不同分镜复用同一条视频，也按选中媒体的真实时长拼接");
 });
 
 test("automatic composition follows draft source order, not the older published order or group array", async t => {

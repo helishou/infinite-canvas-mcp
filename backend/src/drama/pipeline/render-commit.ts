@@ -42,7 +42,7 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         if (current.archivedAt || (!payload.episodeRun && activeVideos(episode.canvas_id)))
             throw new Error("RENDER_SEGMENTS_NOT_READY: 等待正式分段已选归档全部就绪");
         const project = db.getCanvasProject(episode.canvas_id);
-        const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, current, project, planner)
+        const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, current, project, planner, db)
             : resolveSelectedFinalSelection(episodeId, current, project, db);
         if (selection.reason || !selection.clips.length) {
             throw new Error(`RENDER_SEGMENTS_NOT_READY: 正式分段缺少可核验的当前视频（${selection.reason || "no-videos"}），暂不合成`);
@@ -203,7 +203,7 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         const verify = (snapshot: ReturnType<EpisodeProductionService["get"]>) => {
             const canvasId = verifyOwner(input.previousFinal);
             const project = db.getCanvasProject(canvasId);
-            const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, snapshot, project, planner)
+            const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, snapshot, project, planner, db)
                 : resolveSelectedFinalSelection(episodeId, snapshot, project, db);
             const liveTask = db.getTask(taskId);
             if (liveTask?.kind !== "video-concat" || liveTask.status !== "succeeded" || liveTask.params.layout !== "sequence"

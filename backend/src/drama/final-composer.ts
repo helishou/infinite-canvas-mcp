@@ -14,7 +14,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase, CanvasProject } from "../db.js";
-import { clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
+import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
 import type { RuntimeTask, TaskStore } from "../engine-contract/contracts.js";
 
 export type FinalResource = { storageKey?: string; key?: string; at?: string; stale?: boolean; durationSec?: number; clipManifest?: ReturnType<typeof finalClipManifest> };
@@ -109,7 +109,16 @@ function currentVideo(segment: RenderRecord | undefined): string {
     return String(history.findLast((result) => Boolean(result?.storageKey))?.storageKey ?? "");
 }
 
-export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean };
+export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean; plannedDuration?: number };
+
+/** duration 只用于成片时间轴。保留计划值供写回时检测并发改镜，不改动分镜或视频生成参数。 */
+function useSelectedMediaDuration(clip: SelectedRenderClip, durationMs: number | null | undefined) {
+    const actual = archivedDurationSeconds(durationMs);
+    if (actual !== undefined && actual !== clip.duration) {
+        clip.plannedDuration = clip.duration;
+        clip.duration = actual;
+    }
+}
 
 function selectedRenderClips(canvas: RenderRecord | null | undefined, manifest?: RenderManifest): SelectedRenderClip[] {
     const seen = new Set<string>();
@@ -156,7 +165,7 @@ export function renderReadiness(
 /** Resolve the exact draft-order inputs eligible for actual final output. Old
  * historical media remains playable in legacy views, never input to a new final. */
 export function resolveCurrentFinalSelection(episodeId: string, production: Pick<RenderProduction, "draft" | "published">,
-    project: CanvasProject | null, planner: Pick<H3RunPlanner, "selectedOutputStates">):
+    project: CanvasProject | null, planner: Pick<H3RunPlanner, "selectedOutputStates">, db: Pick<BackendDatabase, "getMediaFile">):
     { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified" } {
     const manifest = automaticRenderManifest(production);
     if (manifest && renderReadiness(project, manifest.groups, manifest.sources).missing) return { clips: [], reason: "missing-clips" };
@@ -177,6 +186,7 @@ export function resolveCurrentFinalSelection(episodeId: string, production: Pick
         || clips.some((clip, i) => !clip.selected || ownedAddresses.get(addresses[i]) !== 1 || !states.has(addresses[i]))) {
         return { clips: [], reason: "clips-unverified" };
     }
+    for (const clip of clips) useSelectedMediaDuration(clip, db.getMediaFile(clip.storageKey)?.durationMs);
     return { clips };
 }
 
@@ -223,6 +233,7 @@ export function resolveSelectedFinalSelection(episodeId: string, production: Pic
                 || (log.segmentId && log.segmentId !== clip.segmentId) || (log.status && log.status !== "success")
                 || (log.outputs?.length && !log.outputs.some(row => row.storageKey === clip.storageKey)))) return true;
             const media = db.getMediaFile(clip.storageKey);
+            useSelectedMediaDuration(clip, media?.durationMs);
             try {
                 const file = media && statSync(media.filePath, { throwIfNoEntry: false });
                 return !media?.mimeType.startsWith("video/") || !file?.isFile() || file.size <= 0 || file.size !== media.bytes;

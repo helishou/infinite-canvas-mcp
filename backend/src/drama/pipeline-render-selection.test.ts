@@ -25,7 +25,13 @@ async function fixture(t: TestContext) {
     const file = join(dir, "runtime.sqlite");
     const db = new BackendDatabase(file);
     const store = new PipelineStore(file);
-    t.after(() => { store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const connections: PipelineStore[] = [];
+    t.after(() => {
+        for (const connection of connections) connection.close();
+        store.close();
+        db.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
     db.upsertCanvasFolder({ id: "d", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
     db.upsertDramaEpisode({ id: "e", dramaId: "d", episodeNumber: 1, title: "Episode", synopsis: "" });
     const canvasId = ensureProductionCanvas(db, "episode", "e").project.id;
@@ -86,7 +92,7 @@ async function fixture(t: TestContext) {
     const commit = renderCommit(db, production, store);
     function runtime() {
         const connection = new PipelineStore(file);
-        t.after(() => connection.close());
+        connections.push(connection);
         const pipeline = new DramaPipeline({ store: connection, token: "test", baseUrl: "http://127.0.0.1:9",
             commitRender: renderCommit(db, production, connection) });
         pipeline.stop();
@@ -155,6 +161,21 @@ test("ordinary scheduled render refuses history-only and missing archives", asyn
     await f.runtime().execute();
     assert.deepEqual(f.submitted, []);
     assert.equal(f.store.job("render")!.status, "queued");
+});
+
+test("ordinary and frozen assembly use the selected archives' fractional durations even when shots are shorter or longer", async t => {
+    const f = await fixture(t);
+    for (const [key, durationMs] of [["A", 6583], ["B", 2458]] as const) {
+        f.db.upsertMediaFile({ ...f.db.getMediaFile(key)!, durationMs });
+    }
+    const job = f.store.job("render")!;
+    const ordinary = f.commit.readInputs(job);
+    assert.deepEqual(ordinary.clips.map(c => c.duration), [6.583, 2.458]);
+    f.store.setJobRecovery(job.id, { episodeRun: { operationId: "freeze", canvasId: f.canvasId },
+        renderTargets: f.groups.map(group => group.id) });
+    const frozen = f.commit.readInputs(f.store.job(job.id)!);
+    assert.deepEqual(frozen.clips.map(c => c.duration), [6.583, 2.458]);
+    assert.deepEqual(frozen.clips.map(c => c.plannedDuration), [2, 3]);
 });
 
 test("scheduled render submits in formal order, and freezes exact take identities even for shared bytes", async t => {

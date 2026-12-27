@@ -43,11 +43,8 @@ function verifySequenceOutput(output: ConcatProbe, inputs: ConcatProbe[], durati
 }
 
 /**
- * 顺序拼接 ffmpeg 参数：每一路按「段声明时长」裁齐。
- *
- * 为什么要裁：H3/模型按帧数出片，实际时长普遍比声明长 0.2–0.7s（实测 13s 出 13.667s、
- * 15s 出 15.083s）。整集 11 段直接拼会多出约 5.2s，且偏移逐段累加，分镜时间码从 1:27 起
- * 就和画面对不上。这里用 `-t` 逐路裁剪，再用 filter concat 合成，输出时长等于声明总时长。
+ * 顺序拼接按调用方给出的剪辑时间轴对齐。整集合成以选中原片的归档实测秒数为准；
+ * 显式裁剪工具可以传入更短的目标。不要在这里把实测时长换回生成请求的计划秒数。
  *
  * 各路的尺寸/帧率/SAR 统一到首路（或 longEdge），缺少音轨的段补静音，
  * 实际比声明短的段用末帧补足——保证 concat 的输入规格一致。
@@ -138,8 +135,7 @@ export class VideoConcatBackend {
         if (!videos.length) throw new Error("视频拼接至少需要一个视频"); if (videos.some((file) => !file.trim())) throw new Error("视频输入无效");
         const mode = VideoConcatBackend.layout(layout);
         if (["hstack", "vstack", "adaptive"].includes(mode) && videos.length < 2) throw new Error("并排拼接至少需要两个视频");
-        // 按段声明时长裁齐：模型产出的实际时长通常比声明长 0.2~0.7s，直接拼会让成片长度
-        // 逐段累加偏移，分镜时间码最后对不上画面（实测 11 段多出 5.2s）。
+        // 任务回执和实际合成必须使用相同时间轴，包含归档中的小数秒。
         const clipDurations = Array.isArray(durations) && durations.length === videos.length
             ? durations.map((value) => Math.max(0, Number(value) || 0))
             : [];
