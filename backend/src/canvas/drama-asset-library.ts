@@ -355,7 +355,7 @@ export function assetConsumers(db: BackendDatabase, source: SharedAssetSource, v
         .map(row => ({projectId:String(row.projectId),title:String(row.title),nodeId:String(row.nodeId)}));
 }
 /** A current node disappearing does not erase a draft, published snapshot or frozen engine input. */
-function productionReferencesSource(db:BackendDatabase, source:SharedAssetSource):boolean {
+function productionReferencesSource(db:BackendDatabase, source:SharedAssetSource, excludeOwnDraft = false):boolean {
     const found=(value:unknown):boolean=>{
         if (!value || typeof value!=="object") return false;
         if (Array.isArray(value)) return value.some(found);
@@ -378,7 +378,8 @@ function productionReferencesSource(db:BackendDatabase, source:SharedAssetSource
     ];
     for(const {prefix,column,sql} of owners) {
         for(const [suffix,fields] of [["productions","draft_json,published_json"],["production_versions","snapshot_json"],["production_batches","execution_snapshot_json,plan_json,submitted_json"]] as const) {
-            const q=db.db.prepare(`SELECT ${fields} FROM ${prefix}_${suffix} WHERE ${column} IN (${sql})`);
+            const selected = excludeOwnDraft && prefix === "canvas" && suffix === "productions" ? "published_json" : fields;
+            const q=db.db.prepare(`SELECT ${selected} FROM ${prefix}_${suffix} WHERE ${column} IN (${sql})`);
             for(const row of q.iterate(source.dramaId))for(const value of Object.values(row)){
                 if(value!=null && found(decodeStoredJson(value)))return true;
             }
@@ -386,7 +387,7 @@ function productionReferencesSource(db:BackendDatabase, source:SharedAssetSource
     }
     return false;
 }
-function assertUnused(db: BackendDatabase, source: SharedAssetSource) {
+function assertUnused(db: BackendDatabase, source: SharedAssetSource, excludeOwnDraft = false) {
     const consumers = assetConsumers(db, source);
     if (consumers.length) throw Object.assign(collaborationError("ASSET_IN_USE", `资产仍被画布引用：${[...new Set(consumers.map(c => c.title))].join("、")}`), { consumers });
     // Deletion is conservative even when a malformed reference is not safe to project.
@@ -397,7 +398,7 @@ function assertUnused(db: BackendDatabase, source: SharedAssetSource) {
     if (rawReference) throw collaborationError("ASSET_IN_USE","共享素材仍有未核实的画布引用");
     const durable = db.db.prepare("SELECT 1 FROM drama_asset_versions WHERE drama_id=? AND source_project_id=? AND source_node_id=? LIMIT 1").get(source.dramaId,source.sourceProjectId,source.sourceNodeId);
     const aliases = db.db.prepare("SELECT alias_id FROM shared_asset_aliases WHERE source_drama_id=? AND canonical_asset_id=?").all(source.dramaId,source.assetId);
-    if (durable || aliases.length || productionReferencesSource(db,source)) throw collaborationError("ASSET_IN_USE","共享素材保留有历史版本或旧来源映射，不能删除");
+    if (durable || aliases.length || productionReferencesSource(db,source,excludeOwnDraft)) throw collaborationError("ASSET_IN_USE","共享素材保留有历史版本或旧来源映射，不能删除");
 
 }
 function containsExactValue(value: unknown, expected: string): boolean {
@@ -422,9 +423,18 @@ export function validateAssetOperation(db: BackendDatabase, projectId: string, p
     const node = nodes(project).find(n => n.id === operation.id);
     if (operation.type === "delete_node") {
         const targets = new Set(Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")]);
+        for (const target of nodes(project).filter(item => targets.has(item.id) && sharedProductionNodeKinds.has(item.type))) {
+            if (db.db.prepare("SELECT id FROM tasks WHERE project_id=? AND node_id=? AND status IN ('queued','running','awaiting_confirmation') LIMIT 1").get(projectId, target.id))
+                throw collaborationError("ASSET_RUN_ACTIVE", `「${target.title || target.id}」仍有生成任务，请先停止任务`);
+        }
         for (const asset of db.listSharedAssetRecordsForProject(projectId)) {
             const source = sourceOf(asset);
-            if (source?.sourceProjectId === projectId && targets.has(source.sourceNodeId)) assertUnused(db, source);
+            if (source?.sourceProjectId !== projectId || !targets.has(source.sourceNodeId)) continue;
+            const binding = nodes(project).find(n => n.id === source.sourceNodeId)?.metadata?.productionEntity as Record<string, unknown> | undefined;
+            // The source's own current registration is removed by syncEntityNodeEdits
+            // in this same transaction. Every other reference and all frozen history
+            // are still checked, and retirement rechecks the updated draft before commit.
+            assertUnused(db, source, binding?.ownerKind === "canvas" && binding.ownerId === projectId);
         }
     }
     const metadata = operation.metadata as Record<string, any> | undefined;
@@ -892,11 +902,12 @@ export function deleteDramaAsset(db: BackendDatabase, id: string): number {
         if (canonical && alias?.canonical_asset_id===canonical.canonical_asset_id && !hasCurrentAssetIdReference(db,id)) return db.deleteAssetRecord(id);
         throw collaborationError("ASSET_IN_USE","同一来源仍有其他目录记录；明确核对归属前保留原节点");
     }
-    assertUnused(db, source);
+    const binding = nodes(rawProject(db, source.sourceProjectId)).find(n => n.id === source.sourceNodeId)?.metadata?.productionEntity as Record<string, unknown> | undefined;
+    assertUnused(db, source, binding?.ownerKind === "canvas" && binding.ownerId === source.sourceProjectId);
     const commits: CanvasCommit[] = [];
     db.db.exec("BEGIN IMMEDIATE");
     try {
-        db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "delete_node", id: source.sourceNodeId }], { runtimeWrite: true, withinTransaction: true, deferredCommits: commits });
+        db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "delete_node", id: source.sourceNodeId }], { withinTransaction: true, deferredCommits: commits });
         db.deleteAssetRecord(id);
         db.db.exec("COMMIT");
     } catch (error) { db.db.exec("ROLLBACK"); throw error; }

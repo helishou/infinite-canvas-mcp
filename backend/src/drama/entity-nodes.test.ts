@@ -243,3 +243,80 @@ test("HTTP MCP prepares entity nodes, reads exact identity, edits and promotes t
     assert.equal((f.db.getCanvasProject(source.sourceProjectId)!.nodes as any[]).some(n => n.id === source.sourceNodeId), false);
     console.log(JSON.stringify({ scenario: "entity MCP round trip", calls, responseBytes: bytes, elapsedMs: Math.round(performance.now() - started), mediaSubmitted: false }));
 });
+
+test("Studio canvas deletion removes unused scene and prop from the source and directory atomically", async t => {
+    const f = fixture(t);
+    const prop = entity(f.db, "P1"), scene = entity(f.db, "S1");
+    const before = f.db.db.prepare("SELECT * FROM media_files").all();
+    f.db.applyCanvasProjectOperations("canvas", Number(f.db.getCanvasProject("canvas")!.revision), [
+        { type: "delete_node", ids: [prop.id, scene.id] },
+    ], { operationId: "studio-delete-episode-assets", strictRevision: true });
+    const source = f.service.get("ep").draft.director!.source as any;
+    assert.equal(source.scene_registry.length, 0);
+    assert.ok(!source.asset_plan.some((plan: any) => plan.id === "P1"));
+    assert.equal(entity(f.db, "P1"), undefined);
+    assert.equal(entity(f.db, "S1"), undefined);
+    assert.ok(entity(f.db, "C1"));
+    assert.deepEqual(f.db.db.prepare("SELECT * FROM media_files").all(), before);
+});
+
+test("registered shared scene and prop can be deleted without their own current definition blocking them", async t => {
+    const f = fixture(t);
+    const { ensureProductionCanvas } = await import("./production-canvas.js");
+    const shared = ensureProductionCanvas(f.db, "shared-assets", "drama").project.id;
+    const service = new EpisodeProductionService(f.db, new BackendEventBus(), os.tmpdir(), true, () => {});
+    for (const kind of ["scene", "prop"] as const) {
+        const id = "SHARED_" + kind, entityId = kind === "scene" ? "SCENE_SHARED" : id;
+        f.db.upsertAsset({ id, kind, dramaId: "drama", title: "同名", coverUrl: "", tags: [], folderId: null, note: null, source: "studio", metadata: {}, data: { name: "同名", description: "测试" }, createdAt: "now", updatedAt: "now" });
+        const op = { type: "create_manual_director_asset" as const, assetPlan: { id, kind, asset_name: "同名", version: "v1", description: "测试", purpose: "测试", depends_on: [], status: "planned" as const, canvas_scope: "shared" as const, ...(kind === "scene" ? { entity_id: entityId } : {}) },
+            assetCard: { id, asset_id: id, asset_kind: kind, asset_version: "v1", prompt: "测试", references: [] },
+            ...(kind === "scene" ? { registryKind: "scene" as const, registryEntity: { id: entityId, name: "同名", description: "测试" } } : {}) };
+        await service.edit(shared, { operationId: "studio-seed-" + kind, expectedRevision: service.get(shared).revision, ops: [op] });
+        const node = (f.db.getCanvasProject(shared)!.nodes as any[]).find(n => n.metadata.productionEntity?.entityId === entityId);
+        assert.ok(node);
+        // A real consumer blocks deletion; removing only the consumer allows a retry.
+        const asset = f.db.getAssetRecord(id)!;
+        f.db.applyCanvasProjectOperations("canvas", undefined, [{ type: "add_node", id: "consumer-" + kind, nodeType: kind, metadata: { sharedAssetReference: asset.metadata.sharedAssetSource } }]);
+        const before = service.get(shared).revision;
+        assert.throws(() => f.db.applyCanvasProjectOperations(shared, Number(f.db.getCanvasProject(shared)!.revision), [{ type: "delete_node", id: node.id }]), /仍被画布引用/);
+        assert.equal(service.get(shared).revision, before);
+        assert.ok(f.db.getAssetRecord(id));
+        f.db.applyCanvasProjectOperations("canvas", undefined, [{ type: "delete_node", id: "consumer-" + kind }]);
+        // No other consumer; a formal entry's own current draft contains its binding.
+        f.db.applyCanvasProjectOperations(shared, Number(f.db.getCanvasProject(shared)!.revision), [{ type: "delete_node", id: node.id }], { operationId: "studio-delete-" + kind, strictRevision: true });
+        assert.equal(f.db.getAssetRecord(id), null);
+        assert.ok(!(f.db.getCanvasProject(shared)!.nodes as any[]).some(n => n.id === node.id));
+        assert.ok(!(service.get(shared).draft.director!.source.asset_plan as any[]).some(p => p.id === id));
+        assert.ok(!(service.get(shared).draft.director!.source.scene_registry as any[]).some(p => p.id === entityId));
+    }
+});
+
+test("deleting an entity with a running image task is atomic and retryable", async t => {
+    const f = fixture(t), prop = entity(f.db, "P1"), scene = entity(f.db, "S1");
+    const current = f.service.get("ep");
+    const task = f.db.createTask("busy-prop", "canvas-image", { projectId: "canvas", nodeId: prop.id }, {});
+    assert.throws(() => f.db.applyCanvasProjectOperations("canvas", Number(f.db.getCanvasProject("canvas")!.revision), [{ type: "delete_node", id: prop.id }]), /仍有生成任务/);
+    assert.equal(f.service.get("ep").revision, current.revision);
+    assert.ok(entity(f.db, "P1"));
+    f.db.updateTask(task.id, { status: "cancelled" });
+    f.db.applyCanvasProjectOperations("canvas", Number(f.db.getCanvasProject("canvas")!.revision), [{ type: "delete_node", id: prop.id }]);
+    assert.equal(entity(f.db, "P1"), undefined);
+    assert.equal(entity(f.db, "S1").id, scene.id);
+    assert.equal(f.db.getTask(task.id)?.status, "cancelled");
+});
+
+test("referenced prop deletion reports the specific dependency and leaves the source untouched", async t => {
+    const f = fixture(t), prop = entity(f.db, "P1");
+    const current = f.service.get("ep");
+    await f.service.edit("ep", { operationId: "dependent-asset", expectedRevision: current.revision, ops: [{
+        type: "create_manual_director_asset",
+        assetPlan: { id: "P2", kind: "prop", asset_name: "另一个道具", version: "v1", description: "", purpose: "测试", depends_on: [], status: "planned" },
+        assetCard: { id: "P2", asset_id: "P2", asset_kind: "prop", asset_version: "v1", prompt: "", references: [] },
+    }] });
+    const added = f.service.get("ep");
+    await f.service.edit("ep", { operationId: "dependent-link", expectedRevision: added.revision, ops: [{ type: "patch_director_source", entity: "asset", id: "P2", patch: { depends_on: ["P1"] } }] });
+    const before = f.service.get("ep");
+    assert.throws(() => f.db.applyCanvasProjectOperations("canvas", Number(f.db.getCanvasProject("canvas")!.revision), [{ type: "delete_node", id: prop.id }]), /仍被分镜、剧本或资产引用/);
+    assert.equal(f.service.get("ep").revision, before.revision);
+    assert.ok(entity(f.db, "P1"));
+});

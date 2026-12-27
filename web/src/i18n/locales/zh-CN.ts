@@ -1421,6 +1421,15 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         ended: "原改编已结束，请查看当前剧本。",
     },
     studioLayout: {
+        deleteCastAction: "删除设定",
+        deleteCastTitle: "删除「{{name}}」？",
+        deleteCastShared: "全剧共享资产",
+        deleteCastEpisode: "第 {{episode}} 集",
+        deleteCastConfirm: "将从{{scope}}移除该设定及对应画布节点。其他分集的共享源不会随本集引用删除，已归档媒体和历史保留；仍在使用的资产会提示原因。",
+        deleteCastTargetChanged: "设定对应的画布节点或版本已变化，请刷新后重试。",
+        deleteCastSuccess: "已删除「{{name}}」",
+        deleteCastFailed: "删除失败：{{reason}}",
+
         boardCounts: "{{segments}} 段 · {{shots}} 镜",
         showEpisodeProgress: "查看本集进度",
         promptReady: "提示词就绪",

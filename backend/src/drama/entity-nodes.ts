@@ -274,19 +274,40 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
         const node = nodes(after).find(node => node.id === old.id);
         if (!node) {
             const entityReferenceKind = entity.kind === "prop" ? "asset" : entity.kind;
-            const subjects = (draft.director.source.subject_registry as Array<Record<string, any>> || []).filter(subject => subject.entityRef?.ownerKind === owner.kind && subject.entityRef?.ownerId === owner.id
-                && subject.entityRef?.kind === entityReferenceKind && String(subject.entityRef?.id || "") === (entity.kind === "prop" ? entity.entityId : entity.entityId));
-            const subjectIds = new Set(subjects.map(subject => String(subject.id || "")));
             const source = draft.director.source as Record<string, any>;
-            if ((Array.isArray(source.shots) ? source.shots : []).some((shot: Record<string, any>) => (Array.isArray(shot.subject_usages) ? shot.subject_usages : []).some((usage: Record<string, any>) => subjectIds.has(String(usage.subjectId || "")))
-                || (Array.isArray(shot.camera?.attention_subject_ids) ? shot.camera.attention_subject_ids : []).some((id: unknown) => subjectIds.has(String(id)))
-                || (Array.isArray(shot.keyframes) ? shot.keyframes : []).some((frame: Record<string, any>) => (frame.subjectIds || []).some((id: unknown) => subjectIds.has(String(id))))
-                || (Array.isArray(shot.reference_requirements) ? shot.reference_requirements : []).some((reference: Record<string, any>) => (reference.subjectIds || []).some((id: unknown) => subjectIds.has(String(id)))))
-                || (Array.isArray(source.utterances) ? source.utterances : []).some((line: Record<string, any>) => subjectIds.has(String(line.speakerSubjectId || "")))
-                || entity.kind === "character" && (Array.isArray(source.shots) ? source.shots : []).some((shot: Record<string, any>) => (Array.isArray(shot.characters) ? shot.characters : []).some((character: any) => String(character.id || character.character_id || character) === entity.entityId))
-                || entity.kind === "scene" && ((Array.isArray(source.shots) ? source.shots : []).some((shot: Record<string, any>) => String(shot.scene_id || "") === entity.entityId)
-                    || (Array.isArray(source.script_scenes) ? source.script_scenes : []).some((scene: Record<string, any>) => String(scene.scene_id || scene.id || "") === entity.entityId))) throw new Error("SUBJECT_STILL_REFERENCED: 该节点对应主体仍被分镜、剧本场景或对白使用");
-            if (entity.assetIds[0]) deleteDirectorAsset(draft.director, entity.assetIds[0]);
+            const assetIds = new Set(entity.assetIds);
+            const subjects = (Array.isArray(source.subject_registry) ? source.subject_registry : []).filter((subject: Record<string, any>) =>
+                subject.entityRef?.kind === entityReferenceKind && String(subject.entityRef?.id || "") === entity.entityId);
+            const subjectIds = new Set(subjects.map((subject: Record<string, any>) => String(subject.id || "")));
+            const references = (value: unknown): boolean => {
+                if (typeof value === "string") return subjectIds.has(value) || assetIds.has(value);
+                if (Array.isArray(value)) return value.some(references);
+                if (!value || typeof value !== "object") return false;
+                const row = value as Record<string, any>;
+                if ((row.projectId === projectId && row.nodeId === old.id) ||
+                    (row.sourceProjectId === projectId && row.sourceNodeId === old.id) ||
+                    (row.sourceNodeId === old.id && !row.sourceProjectId)) return true;
+                // Only structured reference fields, never a matching word in user prose.
+                return Object.entries(row).some(([key, child]) =>
+                    /^(?:asset_?ids?|subject_?ids?|speakerSubjectId|attention_subject_ids|required_assets|depends_on|keyframeAssetId|keyframe_asset_id|anchor_asset_id|sourceAssetId|source_asset_id)$/i.test(key)
+                        ? references(child) : typeof child === "object" && references(child));
+            };
+            const shots = Array.isArray(source.shots) ? source.shots : [];
+            const used = shots.filter((shot: Record<string, any>) => references(shot)
+                || (entity.kind === "character" && (shot.characters || []).some((character: any) => String(character.id || character.character_id || character) === entity.entityId))
+                || (entity.kind === "scene" && String(shot.scene_id || "") === entity.entityId));
+            if (used.length || (Array.isArray(source.utterances) ? source.utterances : []).some(references)
+                || (entity.kind === "scene" && (Array.isArray(source.script_scenes) ? source.script_scenes : []).some((scene: Record<string, any>) => String(scene.scene_id || scene.id || "") === entity.entityId))
+                || (Array.isArray(source.ledger?.facts) ? source.ledger.facts : []).some((fact: Record<string, any>) => String(fact.object_id || "") === entity.entityId || assetIds.has(String(fact.object_id || "")))
+                || (Array.isArray(source.subject_registry) ? source.subject_registry : []).some((subject: Record<string, any>) => !subjectIds.has(String(subject.id || "")) && references(subject.pictureBindings))
+                || (Array.isArray(source.asset_plan) ? source.asset_plan : []).some((plan: Record<string, any>) => !assetIds.has(String(plan.id || plan.asset_id || "")) && references(plan.depends_on))
+                || (Array.isArray(source.asset_cards) ? source.asset_cards : []).some((card: Record<string, any>) => !assetIds.has(String(card.id || card.asset_id || "")) && references(card.references)))
+                throw new Error(`SUBJECT_STILL_REFERENCED: 「${entity.name}」仍被分镜、剧本或资产引用${used.length ? "（镜头：" + used.map((shot: Record<string, any>) => shot.id).join("、") + "）" : ""}；请先解除对应引用`);
+            const batchTable = episode ? "episode_production_batches" : "canvas_production_batches";
+            const active = db.db.prepare(`SELECT run_id FROM ${batchTable} WHERE ${column}=? AND status IN ('pending','running','paused','awaiting_review') AND EXISTS (SELECT 1 FROM json_each(stored_json_text(targets_json)) WHERE value IN (SELECT value FROM json_each(?))) LIMIT 1`)
+                .get(owner.id, JSON.stringify([`entity:${entity.kind}:${entity.entityId}`, ...entity.assetIds.map(id => `asset:${id}`)]));
+            if (active) throw new Error(`ASSET_RUN_ACTIVE: 资产正被制作批次 ${active.run_id} 使用`);
+            for (const assetId of entity.assetIds) deleteDirectorAsset(draft.director, assetId);
             const next = draft.director.source as Record<string, any>;
             if (entity.kind === "character") next.character_registry = (Array.isArray(next.character_registry) ? next.character_registry : []).filter((item: Record<string, any>) => String(item.id || "") !== entity.entityId);
             if (entity.kind === "scene") next.scene_registry = (Array.isArray(next.scene_registry) ? next.scene_registry : []).filter((item: Record<string, any>) => String(item.id || "") !== entity.entityId);

@@ -10,7 +10,7 @@ import { App, Modal, Input, Checkbox, Switch, Select } from "antd";
 import {
     ArrowLeft, Users, Shirt, Package, MapPin, Sparkles, Plus, Lock, LockOpen, Image as ImageIcon,
     Save, Wand2, RefreshCw, Upload, Mic, Maximize2, Play, Volume2, History,
-    MicOff, AlertCircle, Pause, Link2, RotateCcw, AlertTriangle,
+    MicOff, AlertCircle, Pause, Link2, RotateCcw, AlertTriangle, Trash2,
 } from "lucide-react";
 
 import {
@@ -19,6 +19,8 @@ import {
     backendMediaUrl,
     fetchEpisodeProduction,
     fetchBackendProject,
+    fetchBackendDramaEpisode,
+    fetchBackendCanvasOperationReceipt,
     fetchBackendProjects,
     fetchBackendCanvasFolders,
     importWorkAssets,
@@ -299,7 +301,7 @@ const draftOf = (e: Entry): CastDraft => ({
 /**
  * 影策「项目资产 / 资产库」——各集制作稿真值汇总 + 真实写回。
  * 保存/新增/锁定走 backend 的 editEpisodeProduction（patch_director_source /
- * create_manual_director_asset），带 revision 乐观锁；设定本体不删（与影策一致）。
+ * create_manual_director_asset），带 revision 乐观锁；删除沿权威画布实体事务。
  */
 /** 换音色录音上限（秒）：与影策一致，到点由真实计时器自动停止并走完成上传绑定。 */
 const VOICE_RECORD_LIMIT_SEC = 30;
@@ -355,6 +357,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [previewOpen, setPreviewOpen] = useState(false);
     const [draft, setDraft] = useState<CastDraft | null>(null);
     const [saving, setSaving] = useState(false);
+    const [deleting, setDeleting] = useState(false);
     const [generating, setGenerating] = useState<string | null>(null);
     /** 批量真出图进行中，防止与单卡出图同时争用同一资产。 */
     const [batchGenerating, setBatchGenerating] = useState(false);
@@ -638,7 +641,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         return { target: `entity:${kind}:${entityId}`, assetCardId: String(plan?.id || plan?.asset_id || "") };
     };
 
-    const { entries, directed } = useMemo(() => {
+    const { entries, directed, rawEntries } = useMemo(() => {
         const out: Entry[] = [];
         // 统一数据源：共享资产画布节点是参考图真值。分集草稿的 assets 状态可能整集缺失，
         // 这里按资产 ID 与名称建索引，让下方 gen() 优先读共享节点，避免误报"还没有生成"。
@@ -914,9 +917,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             const { status, thumb } = deriveGenStatus(directed.assetId, source.assets, source.assetCards,
                 undefined, source.entityImages?.[directed.assetId]?.[0]);
             const images = thumb === directed.thumb ? directed.images : directed.images.filter(image => image !== directed.thumb);
-            return { entries, directed: { ...directed, genStatus: status, thumb, images } };
+            return { entries, rawEntries: out, directed: { ...directed, genStatus: status, thumb, images } };
         }
-        return { entries, directed };
+        return { entries, directed, rawEntries: out };
     }, [sources, sharedNodes, sharedCanvasRev, sharedAssetCanvasId, sharedLockedState, directorAsset, sharedCanvas.data?.id]);
 
     // 按集核查「打开资产设定」：从该资产行的真值 ID/名称/分类定位资产库条目并选中。
@@ -1752,9 +1755,74 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         message.success("提示词已按外貌与画风重新编排，保存后用于生成参考图");
     };
 
-    // 对齐影策：本体设定不可删除（影策无 DELETE /dramas/:id/cast/:castId，也没有 deleteDramaCast API）。
-    // 可删的只有造型子行（造型页）和声音绑定（上方声音选择）；这里不再提供「删除设定」按钮，
-    // 避免把 registry 实体 ID / 资产定义 ID 混进删除 op，也不制造本地独有的破坏性入口。
+    // A grouped display card may contain name-based matches. Never use its rewritten
+    // assetId/entityId as a destructive target; recover the exact original row by key.
+    const handleDelete = () => {
+        const target = current && rawEntries.find(entry => entry.key === current.key);
+        if (!target || deleting || target.kind === "造型") return;
+        const targetSource = sources.find(source => source.episodeId === target.episodeId);
+        const label = target.scope === "shared" ? t("studioLayout.deleteCastShared")
+            : t("studioLayout.deleteCastEpisode", { episode: targetSource?.episodeNo ?? target.episodeId });
+        modal.confirm({
+            title: t("studioLayout.deleteCastTitle", { name: target.name }),
+            content: t("studioLayout.deleteCastConfirm", { scope: label }),
+            okText: t("common.delete"), cancelText: t("common.cancel"),
+            okButtonProps: { danger: true }, focusable: { autoFocusButton: "cancel" },
+            onOk: async () => {
+                setDeleting(true);
+                try {
+                    // Use the current owner canvas, not a guessed name, alias, or an unrelated
+                    // identical asset in another episode. A strict CAS protects delete/recreate.
+                    const context = target.scope === "shared"
+                        ? await fetchBackendProject(target.canvasId || "").then(response => ({ canvas: response.project, episode: undefined }))
+                        : await fetchBackendDramaEpisode(target.episodeId);
+                    const canvas = context.canvas;
+                    const projectId = target.scope === "shared" ? target.canvasId : targetSource?.canvasId;
+                    if (target.scope === "episode" && (!context.episode || context.episode.dramaId !== dramaId))
+                        throw new Error(t("studioLayout.deleteCastTargetChanged"));
+                    if (!canvas || !projectId || String(canvas.id || "") !== projectId)
+                        throw new Error(t("studioLayout.deleteCastTargetChanged"));
+                    const kind = target.kind === "角色" ? "character" : target.kind === "场景" ? "scene" : "prop";
+                    const canvasNodes = rows(canvas.nodes);
+                    const matches = target.scope === "shared"
+                        ? canvasNodes.filter(node => node.id === target.nodeId && (node.type === kind || node.type === "image"))
+                        : canvasNodes.filter(node => node.type === kind && node.metadata?.productionEntity?.ownerKind === "episode"
+                            && node.metadata.productionEntity.ownerId === target.episodeId && node.metadata.productionEntity.kind === kind
+                            && node.metadata.productionEntity.entityId === target.entityId);
+                    if (matches.length !== 1 || (target.nodeId && matches[0].id !== target.nodeId))
+                        throw new Error(t("studioLayout.deleteCastTargetChanged"));
+                    // Ignore unrelated canvas updates. Compare the actual shared node identity
+                    // against the selected source, then fence the fresh read and write.
+                    if (target.scope === "shared") {
+                        const original = sharedNodes.find(node => node.id === target.nodeId);
+                        const live = matches[0];
+                        const identity = (node: Row) => JSON.stringify([node.type,
+                            node.metadata?.productionEntity, node.metadata?.sharedLibraryAssetId,
+                            node.metadata?.productionAssetId, node.metadata?.sharedAssetReference,
+                            node.metadata?.sharedAssetOrigin]);
+                        if (!original || identity(original) !== identity(live))
+                            throw new Error(t("studioLayout.deleteCastTargetChanged"));
+                    }
+                    const operationId = nanoid();
+                    try {
+                        await applyBackendCanvasOperations(projectId, [{ type: "delete_node", id: matches[0].id }], Number(canvas.revision), operationId, undefined, { strictRevision: true });
+                    } catch (error) {
+                        // A lost response is not permission to delete a newly recreated node.
+                        if (!(error instanceof BackendApiError) || error.status !== 0) throw error;
+                        const receipt = await fetchBackendCanvasOperationReceipt(projectId, operationId).catch(() => null);
+                        if (!receipt?.committed) throw error;
+                    }
+                    setSelectedKey(null); setDraft(null);
+                    message.success(t("studioLayout.deleteCastSuccess", { name: target.name }));
+                    onChanged();
+                } catch (error) {
+                    message.error(t("studioLayout.deleteCastFailed", { reason: libraryErrorText(error) }));
+                    onChanged();
+                    return Promise.reject(error);
+                } finally { setDeleting(false); }
+            },
+        });
+    };
 
     // 新增设定：全剧共享资产语义——走共享资产权威入口，不按任一分集 production ops 写入。
     // 旧链：createManualDirectorAsset(targetEpisode.source) → POST /drama/episodes/{episodeId}/production/ops
@@ -2427,7 +2495,11 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             onOpenCanvas(projectId ? { projectId, ...(current.nodeId ? { nodeId: current.nodeId } : {}) } : undefined);
                                         }} className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
                                     </div>
-                                    <p className="text-[11px] leading-[1.6] text-muted-foreground">设定本体不可删除（与影策一致）；造型可在「造型」页删除，声音可在上方清除。共享资产请在共享画布中处理。</p>
+                                    {current.kind !== "造型" && <button type="button" onClick={handleDelete}
+                                        disabled={deleting || formBusy || imageAdopting || current.genStatus === "busy" || batchGenerating || (current.scope === "episode" && sources.some(source => source.episodeId === current.episodeId && source.archived))}
+                                        data-studio-cast-delete className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[8px] border border-border text-xs font-medium text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50">
+                                        <Trash2 className="size-3.5" /> {t("studioLayout.deleteCastAction")}
+                                    </button>}
                                     <p className="text-[11px] leading-[1.6] text-muted-foreground">上传或从素材库采用的形象图会自动锁定，之后的剧情段视频按这张图生成，并要求外貌、发型与服装以它为准；流水线不会自动重生成覆盖。</p>
                                 </div>
                                 {/* 版本记录：影策右栏不显示该卡片；本地保留只读真值视图，收进右栏最底部折叠区（默认收起），不再挤占名称/外貌描述。

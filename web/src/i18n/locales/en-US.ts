@@ -1418,6 +1418,15 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         ended: "The original adaptation has ended. Check the current script.",
     },
     studioLayout: {
+        deleteCastAction: "Delete asset",
+        deleteCastTitle: "Delete “{{name}}”?",
+        deleteCastShared: "the drama’s shared assets",
+        deleteCastEpisode: "episode {{episode}}",
+        deleteCastConfirm: "Remove this definition and its canvas node from {{scope}}. An episode reference does not delete the shared original; archived media and history are retained. Assets still in use report the reason.",
+        deleteCastTargetChanged: "The asset's canvas node or revision changed. Refresh and try again.",
+        deleteCastSuccess: "Deleted “{{name}}”",
+        deleteCastFailed: "Delete failed: {{reason}}",
+
         boardCounts: "{{segments}} clips · {{shots}} shots",
         showEpisodeProgress: "View episode progress",
         promptReady: "Prompts ready",
