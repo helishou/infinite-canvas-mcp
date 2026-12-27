@@ -3020,6 +3020,26 @@ export class BackendDatabase {
         ).run(folder.id, folder.name, folder.parentId, folder.createdAt);
     }
 
+    /** Folder removal is a scoped directory edit, never a full asset rewrite. */
+    deleteAssetFolderWithContents(id: string) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const folders = this.listAssetFolders();
+            const removed = new Set(folders.filter(folder => folder.id === id || folder.parentId === id).map(folder => folder.id));
+            const movedAssetIds: string[] = [];
+            let deleted = 0;
+            for (const folder of removed) this.db.prepare("UPDATE asset_folders SET parent_id = NULL WHERE parent_id = ?").run(folder);
+            for (const folder of removed) {
+                const rows = this.db.prepare("SELECT id FROM assets WHERE folder_id = ?").all(folder) as {id:string}[];
+                movedAssetIds.push(...rows.map(row=>row.id));
+                this.db.prepare("UPDATE assets SET folder_id = NULL, updated_at = ? WHERE folder_id = ?").run(new Date().toISOString(),folder);
+                deleted += this.deleteAssetFolder(folder);
+            }
+            this.db.exec("COMMIT");
+            return {deleted, movedAssetIds, folders:this.listAssetFolders()};
+        } catch (error) {this.db.exec("ROLLBACK");throw error;}
+    }
+
     deleteAssetFolder(id: string): number {
         return Number(this.db.prepare("DELETE FROM asset_folders WHERE id = ?").run(id).changes);
     }

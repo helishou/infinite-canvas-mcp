@@ -152,3 +152,22 @@ DTOs, and run real deployments after the user installs the updates.
 - Actual named media counts drive video model discovery/preflight. Dynamic engine model catalog is not a concrete workflow descriptor: submit real media once, let engine select eligible workflow using LLM; no keyword/default-driven reroute. Actual execution receipts remain authoritative.
 - H3 video/latent continuation uses a dedicated Media2API protocol; previous selected archive bytes + exact original gateway task (never canvas task ID), with version and content verification. Older gateways reject the dedicated endpoint rather than silently executing a normal generation.
 - Existing asset bulk-sync cleanup, full live capability catalogue, local GPU verification remain separate work; no production migration.
+
+### M6 — scoped global asset commands
+
+- The browser no longer continuously uploads its complete asset library or
+  deletes entries inferred from a stale list. Create, patch, delete and folder
+  changes wait for the canonical Backend command response. Legacy composite
+  display compatibility is read-only; WebDAV imports compare against the
+  captured import baseline and do not delete omitted entries.
+- Partial asset edits carry field-level baselines (including shared content
+  bases). A concurrent change to the same field returns a structured conflict;
+  unrelated changes survive. Stable operation receipts precede create-only
+  collision checks. Browser write lanes and snapshot fences avoid stale
+  receipt or event updates. Folder removal and asset relocation are atomic.
+- The legacy explicit bulk API remains compatible for older external clients;
+  this slice removes implicit Web bulk writes, not the legacy contract.
+- Verified with temporary SQLite, HTTP/MCP regression coverage and a Chromium
+  store harness that edits one item after an independent backend edit, checks
+  the actual network write scope, removes a folder, deletes and reloads.
+  No production data or model execution was used.
