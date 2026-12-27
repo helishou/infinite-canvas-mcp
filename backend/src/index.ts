@@ -892,9 +892,16 @@ async function startBackendHttpServer() {
   // 有处理器但从未提交的 comfyui 任务、无恢复处理器的画布任务）是僵尸任务，
   // 会在列表里无限堆积。此处仅检查本次入选任务（尚未监听端口、不会有新任务），
   // 确认无法恢复时置为 failed；未入选的旧任务保持原状。
+  // Capture only checkpointed concat IDs before accepting new requests. Avoid
+  // hashing potentially large archived finals on the startup critical path.
+  const concatRecoveryIds = new Set(db.db.prepare(`SELECT id FROM tasks WHERE kind='video-concat'
+    AND status IN ('queued','running') AND json_type(stored_json_text(params_json),'$.verifiedArchive')='object'
+    AND COALESCE(json_extract(stored_json_text(params_json),'$.output'),'')=''
+    ORDER BY created_at,id`).all().map(row => String(row.id)));
   for (const selected of recoveryTasks) {
     const task = stores.tasks.get(selected.id);
     if (!task) continue;
+    if (concatRecoveryIds.has(task.id)) continue;
     if (task.status !== "queued" && task.status !== "running") continue;
     const hasHandler =
       task.kind === "canvas-image" ||
@@ -974,7 +981,21 @@ async function startBackendHttpServer() {
       AND EXISTS (SELECT 1 FROM tasks t WHERE t.project_id=e.canvas_id
         AND t.kind IN ('canvas-h3-run','canvas-video') AND t.status='succeeded')
   `).all();
-  for (const row of firstFinalBacklog) automaticFinal.request(String(row.id));
+  // Checkpoint recovery precedes the first-final wake; otherwise a lost terminal
+  // receipt could trigger an unnecessary second encode before verification.
+  let stopConcatRecovery = false;
+  const concatRecoveryDrain = (async () => {
+    for (const taskId of concatRecoveryIds) {
+      if (stopConcatRecovery) return;
+      if (await videoConcat.recoverArchived(taskId)) continue;
+      const task = stores.tasks.get(taskId);
+      if (task?.kind === "video-concat" && ["queued", "running"].includes(task.status)) {
+        stores.tasks.update(taskId, {status:"failed",error:"原合成归档未完成，保留原任务回执"});
+      }
+    }
+  })().catch(error => logger.warn("concat-startup-recovery-failed", describeError(error))).finally(() => {
+    if (!stopConcatRecovery) for (const row of firstFinalBacklog) automaticFinal.request(String(row.id));
+  });
 
   const stopSharedProjections = startSharedProjectionWorker(db, update =>
     events.publish({ type: "drama-production.updated", entityId: update.entityId, payload: { revision: update.revision, reason: update.reason } }));
@@ -1010,6 +1031,7 @@ async function startBackendHttpServer() {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     automaticFinal.stop();
+    stopConcatRecovery = true;
     stopRuntimeMonitor();
     stopSharedProjections();
     nonvideoBacklog.stop();
@@ -1021,7 +1043,7 @@ async function startBackendHttpServer() {
     // Keep the stores and loopback HTTP available until the scheduler and
     // receipt observers have released their leases. The existing 10s process
     // deadline still bounds shutdown if an external request cannot return.
-    void Promise.all([mcpHttp.closeAll(), pipelineDrain]).then(() => {
+    void Promise.all([mcpHttp.closeAll(), pipelineDrain, concatRecoveryDrain]).then(() => {
       logger.info("backend-shutdown-stage", { stage: "mcp", elapsedMs: Math.round(performance.now() - shutdownStartedAt) });
       drainHttpConnections();
       server.close(() => {

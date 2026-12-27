@@ -121,3 +121,48 @@ test("assembly refuses same-size changed archives before ffmpeg, for ordinary an
     while(["queued","running"].includes(stores.tasks.get("digest-restored")!.status)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
     assert.equal(stores.tasks.get("digest-restored")!.status,"succeeded",stores.tasks.get("digest-restored")!.error||"");
 });
+
+test("ordinary measured concat recovers the exact archived output after process loss, without re-encoding", {timeout:30000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"ordinary-concat-restart-"));
+    const dbPath=join(dir,"runtime.sqlite");
+    let db=new BackendDatabase(dbPath);
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    let stores=createStores(db);
+    const source=join(dir,"clip.mp4");
+    const generated=spawnSync(mediaToolPath("ffmpeg"),["-v","error","-y","-f","lavfi","-i","color=c=blue:s=64x48:r=30:d=1","-c:v","libx264","-threads","1",source]);
+    assert.equal(generated.status,0,String(generated.stderr));
+    const media=stores.media.store(readFileSync(source),{name:"clip.mp4",mimeType:"video/mp4",width:64,height:48,durationMs:1000});
+    const taskId="ordinary-crash-window";
+    let engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    await engine.run([media.storageKey],"","auto",taskId,undefined,"sequence",[1]);
+    const awaitTerminal=async()=>{const deadline=Date.now()+12000;while(["queued","running"].includes(stores.tasks.get(taskId)!.status)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));return stores.tasks.get(taskId)!;};
+    const finished=await awaitTerminal();assert.equal(finished.status,"succeeded",finished.error||"");
+    const key=(finished.result!.media as {storageKey:string}).storageKey;
+    assert.match(key,/^video:verified-final-/);
+    const prior=db.getMediaFile(key)!;
+    // Recreate the persisted crash window: media and proof committed, no terminal task receipt.
+    db.updateTask(taskId,{status:"running",result:null});
+    db.close(); db=new BackendDatabase(dbPath);stores=createStores(db);
+    // Source is no longer accessible, and FFmpeg executable is intentionally absent.
+    // A new encoding would fail; only the exact durable archive can finish the job.
+    rmSync(media.filePath);
+    engine=new VideoConcatBackend(stores.tasks,join(dir,"missing-ffmpeg"),undefined,stores.media);
+    assert.equal(await engine.recoverArchived(taskId),true);
+    const recovered=await awaitTerminal();assert.equal(recovered.status,"succeeded",recovered.error||"");
+    assert.equal((recovered.result!.media as {storageKey:string}).storageKey,key);
+    assert.deepEqual(db.getMediaFile(key),prior);
+    assert.deepEqual(finalTechnicalProof(recovered,prior),finalTechnicalProof(finished,prior));
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+});
+
+
+test("archive-only startup recovery does not rerun unarchived or cancelled concat", async t => {
+    const db=new BackendDatabase(":memory:");t.after(()=>db.close());
+    const stores=createStores(db), engine=new VideoConcatBackend(stores.tasks,"missing-ffmpeg",undefined,stores.media);
+    db.createTask("incomplete-concat","video-concat",{videos:["video:x"],durations:[1]},{layout:"sequence",verifiedArchive:{sha256:"a".repeat(64)}});
+    assert.equal(await engine.recoverArchived("incomplete-concat"),false);
+    assert.equal(db.getTask("incomplete-concat")?.status,"queued");
+    db.updateTask("incomplete-concat",{status:"cancelled"});
+    assert.equal(await engine.recoverArchived("incomplete-concat"),false);
+    assert.equal(db.getTask("incomplete-concat")?.status,"cancelled");
+});
