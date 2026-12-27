@@ -8,7 +8,7 @@ import { createLogger } from "../logger.js";
 import type { Stores } from "../stores/types.js";
 import { h3ConfirmationKind, h3ConfirmationPhaseParams, stableH3Fingerprint } from "./h3-cache.js";
 import { H3ChildMedia } from "./h3-child-media.js";
-import { assertPromptBodyInvariant, compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
+import { assertPromptBodyInvariant, compileH3Submission, h3ScenePrompt, withTailFramePrompt } from "./h3-clip-compilation.js";
 import { storyboardCompositeDirective } from "./storyboard-composite.js";
 import type { H3ClipInputs } from "./h3-clip-inputs.js";
 import {
@@ -80,9 +80,12 @@ export function projectH3Submission(
     // 运行时只做引用编号映射与显式合图槽位说明，其余文字改写一律拒绝。
     assertPromptBodyInvariant(String(segment.prompt || ""), pictures.prompt,
         composite ? storyboardCompositeDirective(composite) : undefined);
-    // Tail frames are media only. Any continuity prose belongs to the visible,
-    // saved author's text, never to a generation-time helper.
-    const prompt = pictures.prompt;
+    // 尾帧参考在运行时才追成最后一个图片槽位；保存正文里没有写它的承接文字时，按实际槽位补尾帧三件套。
+    // 撰写期已经写好（无 <Picture N> 的承接段，或已补过的三件套）则原样保留，不重复。
+    const promptFor = (segmentIndex?: number, tailImageOrdinal?: number) => {
+        if (tailImageOrdinal === undefined || previous?.tailFrameContinuation !== true) return pictures.prompt;
+        return withTailFramePrompt(pictures.prompt, `Clip ${segmentIndex ?? ""}`, tailImageOrdinal);
+    };
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.
     const audioSelectionHash = stableH3Fingerprint({
@@ -90,7 +93,7 @@ export function projectH3Submission(
         references: selected.audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
         driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
     });
-    return { taskMode, compilation, composite, editableReferences, selected, subjectMap, prompt, useTailFrame, audioSelectionHash };
+    return { taskMode, compilation, composite, editableReferences, selected, subjectMap, promptFor, useTailFrame, audioSelectionHash };
 }
 
 function h3SeamNeedsPrevious(params: Record<string, unknown>) {
@@ -123,7 +126,7 @@ export class H3ChildSubmission {
             }
             params = h3ConfirmationPhaseParams(segment, params, confirmingSecondPass);
             const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId, clip.segments[plan.segmentIndex - 1]);
-            const { taskMode, compilation, composite, editableReferences, selected, subjectMap, prompt, audioSelectionHash } =
+            const { taskMode, compilation, composite, editableReferences, selected, subjectMap, promptFor, audioSelectionHash } =
                 projectH3Submission(clip, params, this.stores.settings.get("ai.config"), dependency.previous);
             if (plan.audioSelectionHash !== undefined && plan.audioSelectionHash !== audioSelectionHash) {
                 throw new Error("参考音频验证失败：所选模型实际可提交的音频或驱动与排队时不一致，请重新预检后生成此 Clip");
@@ -155,6 +158,7 @@ export class H3ChildSubmission {
             if (useTailFrame && !routed) throw new Error("已开启尾帧接续，但未取得有效的尾帧参考");
             const runtimeTaskMode = routed?.taskMode ?? taskMode;
             const actualReferences = routed?.actualReferences ?? references;
+            const prompt = promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, routed?.tailImageOrdinal);
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");

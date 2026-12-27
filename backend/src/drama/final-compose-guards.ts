@@ -5,6 +5,15 @@ import type { RuntimeTask } from "../engine-contract/contracts.js";
 import { recordTake } from "./clip-video-versions.js";
 
 export type RenderClipInput = { storageKey: string; duration: number };
+/** 媒体归档的实测时长（秒，毫秒取整）——合成按「实际生成」时长切，不再拿分镜计划时长裁切。 */
+export function archivedDurationSeconds(durationMs: number | null | undefined): number | undefined {
+    const n = Number(durationMs);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) / 1000 : undefined;
+}
+/** 清单/请求里的时长是否匹配当前片段：分镜计划秒数与实际生成秒数两种口径都认（旧成片清单记的是计划时长）。 */
+export function clipDurationMatches(expected: number, planned: number, actual?: number): boolean {
+    return expected === planned || (actual !== undefined && expected === actual);
+}
 export const clipAddress = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
 
 export function currentFinalClipAddresses(states: ReturnType<H3RunPlanner["selectedOutputStates"]>) {

@@ -111,6 +111,40 @@ export function assertPromptBodyInvariant(saved: string, submitted: string, allo
         { code: "PROMPT_BODY_MUTATED", position: at });
 }
 
+/** 尾帧接续说明三件套（subject_definitions 定义、retention 首状态约束、detailed_description 开场承接）。
+ *  撰写期未写时由提交链按运行时尾帧图片槽位补回：尾帧在撰写期还不知道编号，写作模型只写不带 `<Picture N>`
+ *  的承接文字；老的自定义/影策稿则连承接文字也没有，只靠这里补。 */
+export function tailFramePromptLines(fromClip: string, tailImageOrdinal: number): string[] {
+    if (!Number.isInteger(tailImageOrdinal) || tailImageOrdinal < 1 || tailImageOrdinal > 9) throw new Error("无效的尾帧参考图片编号");
+    const picture = `<Picture ${tailImageOrdinal}>`;
+    return [
+        `${picture} is the ending frame from ${fromClip} and is a soft continuity reference, not a pixel-locked opening frame.`,
+        `${picture}: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of any ongoing interaction. The next shot may change camera position or framing while preserving this physical state.`,
+        `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard calls for a different pose, prop ownership, or action phase, show the transition after the opening rather than jumping directly to that state. Match physical blocking even if the camera cuts or reframes. Do not reset or repeat an action already completed in the preceding segment.`,
+    ];
+}
+
+/** 已有尾帧承接文字（撰写期写的无编号承接段，或已补过的尾帧三件套）时不再重复拼。 */
+export function hasTailFramePrompt(prompt: string, tailImageOrdinal?: number) {
+    const text = String(prompt || "");
+    if (TAIL_FRAME_PROMPT_TEXT.test(text)) return true;
+    return tailImageOrdinal !== undefined && new RegExp(`<Picture\\s+${tailImageOrdinal}>`, "i").test(text);
+}
+const TAIL_FRAME_PROMPT_TEXT = /soft continuity reference|is the ending frame from|inherits? (?:the )?previous|inherited physical state|previous[\s-]segment[\s-]?continuity|physical[\s-]state continuity|previous ending (?:physical )?state/i;
+
+export function appendTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
+    const [definition, retention, cue] = tailFramePromptLines(fromClip, tailImageOrdinal);
+    const withDefinition = appendToSection(prompt, "subject_definitions", definition);
+    const withRetention = appendToSection(withDefinition, "retention_analysis", retention);
+    return appendToSection(withRetention, "detailed_description", cue);
+}
+
+/** 只在保存正文还没写尾帧承接时补上三件套；撰写期已写的段落原样保留。 */
+export function withTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
+    if (hasTailFramePrompt(prompt, tailImageOrdinal)) return prompt;
+    return appendTailFramePrompt(prompt, fromClip, tailImageOrdinal);
+}
+
 function appendToSection(prompt: string, section: string, line: string) {
     const sections = ["subject_definitions", "summary", "retention_analysis", "detailed_description", "overall_soundscape", "non_diegetic_music"];
     const match = prompt.match(new RegExp(`^${section}\\s*[:：]`, "m"));

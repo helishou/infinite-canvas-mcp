@@ -16,7 +16,10 @@ export type PreviewClip = {
     nodeId?: string;
     targetId?: string;
     storageKey?: string;
+    /** 分镜计划秒数（无实测时回退）。 */
     duration?: number;
+    /** 实际生成时长（媒体归档实测，秒）：段边界按它算，成片切点也按它。 */
+    videoDurationSec?: number;
     /** 产生当前视频的 generation_log id；比 storageKey 更能区分「同段重生成」。 */
     generationLogId?: string;
 };
@@ -55,6 +58,13 @@ const num = (value: unknown): number => {
     const n = Number(value);
     return Number.isFinite(n) ? n : 0;
 };
+
+/** 成片合成切点用的秒数：优先实际生成时长（媒体归档实测），缺失才回退分镜计划秒数。
+ *  模型出片普遍比计划长 0.3~0.7s，按计划秒数裁切会把尾句/收尾动作切掉。 */
+export function composeClipSeconds(clip: { duration?: number; videoDurationSec?: number } | undefined): number {
+    const actual = num(clip?.videoDurationSec);
+    return actual > 0 ? actual : num(clip?.duration);
+}
 
 function fpsOf(source: StudioSource): number {
     const fps = num(source.fps_num || 24) / (num(source.fps_den) || 1);
@@ -190,7 +200,8 @@ export function finalPreviewTimeline(
     const timed: TimedGroup[] = groups.map((g) => {
         const localSecs = g.shots.map((sh) => shotSec(sh, source));
         const planned = localSecs.reduce((s, v) => s + v, 0);
-        const measured = num(g.clip?.duration);
+        // 优先实际生成时长（媒体实测），没有才用分镜计划秒数；成片按实际时长拼接。
+        const measured = composeClipSeconds(g.clip);
         const dur = measured > 0 ? measured : (planned > 0 ? planned : g.fallbackSec);
         const group = { ...g, start: cursor, dur, localSecs, scale: planned > 0 ? dur / planned : 1 };
         cursor += dur;

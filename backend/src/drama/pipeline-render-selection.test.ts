@@ -170,7 +170,8 @@ test("scheduled render submits in formal order, and freezes exact take identitie
     await f.runtime().execute();
     const row = f.store.job("render")!;
     assert.equal(row.status, "succeeded", row.error || "");
-    assert.deepEqual(f.submitted.map(({ videos, durations }) => ({ videos, durations })), [{ videos: ["A", "A"], durations: [2, 3] }]);
+    // 合成切点按媒体实测时长（两个归档视频都是 5s），不按分镜计划 2s/3s。
+    assert.deepEqual(f.submitted.map(({ videos, durations }) => ({ videos, durations })), [{ videos: ["A", "A"], durations: [5, 5] }]);
     const frozen = (f.store.jobPayload(row).renderInput as Row).clips;
     assert.deepEqual(frozen.map(({ targetId, sourceTaskId }: Row) => [targetId, sourceTaskId]), [["seg-a", "log-task-A"], ["seg-b", "B-with-same-media"]]);
     assert.notEqual(frozen[0].generationLogId, frozen[1].generationLogId);

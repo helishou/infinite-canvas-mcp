@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow } from "./studio-final-preview";
+import { activePreviewShotIndex, composeClipSeconds, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow } from "./studio-final-preview";
 
 const source = {
     fps_num: 24,
@@ -149,4 +149,17 @@ test("剧内最小 story_order 为 6 仍按 1–4 编号，分段/成片共用�
     assert.deepEqual(shots.map(identity), [["s1:0", "s1", 1], ["s2:1", "s2", 2], ["s3:2", "s3", 3], ["s4:3", "s4", 4]]);
     assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(identity), shots.slice(2).map(identity));
     assert.deepEqual(draft.shots.map(shot => shot.story_order), [11, 15, 6, 7]);
+});
+
+test("合成切点按实际生成时长（videoDurationSec），缺失才回退分镜计划秒数", () => {
+    assert.equal(composeClipSeconds({ duration: 13, videoDurationSec: 13.7 }), 13.7);
+    assert.equal(composeClipSeconds({ duration: 13 }), 13);
+    assert.equal(composeClipSeconds({ duration: 0, videoDurationSec: 0 }), 0);
+    assert.equal(composeClipSeconds(undefined), 0);
+    // 预览段边界同样按实际生成时长排布，不再按计划 13s 缩放。
+    const { totalSec } = finalPreviewTimeline(source, [
+        { id: "c1", targetId: "seg1", storageKey: "video:a", duration: 6, videoDurationSec: 6.7 },
+        { id: "c2", targetId: "seg2", storageKey: "video:b", duration: 4, videoDurationSec: 4.5 },
+    ]);
+    assert.equal(Math.round(totalSec * 10) / 10, 11.2);
 });

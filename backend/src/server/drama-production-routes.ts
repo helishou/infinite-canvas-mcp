@@ -210,6 +210,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             const evidence = [...targets.values()].some(({ clip }) => clip.resultStorageKey || (Array.isArray(clip.results) && clip.results.length))
                 ? new Map(new H3RunPlanner(createStores(backend)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r])) : undefined;
             const videoDimensions = new Map<string, { width: number; height: number } | undefined>();
+            const videoDurationMs = new Map<string, number | undefined>();
             for (const [targetId, { clip: segment, nodeId, segmentId }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
@@ -221,11 +222,15 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                     videoDimensions.set(storageKey, media?.mimeType.startsWith("video/") && width && height
                         && width > 0 && height > 0 && Number.isInteger(width) && Number.isInteger(height)
                         ? { width, height } : undefined);
+                    // 实际生成时长（媒体归档实测）：合成切点按它切，不按分镜计划秒数。
+                    videoDurationMs.set(storageKey, media?.mimeType.startsWith("video/") && Number(media.durationMs) > 0 ? Number(media.durationMs) : undefined);
                 }
                 const dimensions = videoDimensions.get(storageKey);
+                const durationMs = videoDurationMs.get(storageKey);
                 const output = evidence?.get(JSON.stringify([nodeId, segmentId]));
                 state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey,
-                    state: output?.state ?? "none", ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}), ...(dimensions ? { dimensions } : {}) };
+                    state: output?.state ?? "none", ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}),
+                    ...(dimensions ? { dimensions } : {}), ...(durationMs ? { durationMs } : {}) };
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true

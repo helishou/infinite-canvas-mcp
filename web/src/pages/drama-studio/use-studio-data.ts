@@ -190,7 +190,10 @@ export type StudioClipMedia = {
     targetId?: string;
     title: string;
     storageKey: string;
+    /** 分镜计划秒数（分镜/镜头时长之和），合成切点不用它。 */
     duration: number;
+    /** 实际生成时长（媒体归档实测，秒）：成片合成按它切，避免末尾被计划时长切掉。 */
+    videoDurationSec?: number;
     status: string;
     inputOutdated: boolean;
     /** 产生当前视频的 generation_log id（画布段 results[].generationLogId），用于回查产物时间。 */
@@ -260,7 +263,7 @@ export type StudioSegmentState = {
     videoStatus?: string;
     videoTaskId?: string;
     videoParentTaskId?: string;
-    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions };
+    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions; durationMs?: number };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -280,7 +283,7 @@ export type StudioSegmentState = {
  * 影策 final_stale 是显式落库字段：重新改编/回退阶段时写 true，只有成片重新合成才写回 false。
  * 本地现在也由 runScript 写 finalResource.stale=true；旧稿没有该字段时仍走 inputOutdated/时间兜底。
  */
-export function deriveFinalStale(production: EpisodeProduction | undefined, clipMedia: ReadonlyArray<{ inputOutdated?: boolean; generatedAt?: string; targetId?: string; nodeId?: string; id?: string; storageKey?: string; duration?: number; generationLogId?: string; selectedStorageKey?: string }>, exactSelection = true): boolean {
+export function deriveFinalStale(production: EpisodeProduction | undefined, clipMedia: ReadonlyArray<{ inputOutdated?: boolean; generatedAt?: string; targetId?: string; nodeId?: string; id?: string; storageKey?: string; duration?: number; videoDurationSec?: number; generationLogId?: string; selectedStorageKey?: string }>, exactSelection = true): boolean {
     const final = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.finalResource as { storageKey?: string; at?: string; stale?: boolean; clipManifest?: { version?: number; clips?: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }> } } | undefined;
     if (!final?.storageKey) return false;
     if (final.stale === true) return true;
@@ -295,8 +298,12 @@ export function deriveFinalStale(production: EpisodeProduction | undefined, clip
         return ordered.length !== archived.length || ordered.some((row, index) => {
             const targetId = String(row?.id || "");
             const live = byTarget.get(targetId), old = archived[index];
+            // 旧成片清单的 duration 记分镜计划秒数；新清单记实际生成秒数（媒体实测）。同一输入两种口径都算匹配。
+            const planned = Number(live?.duration) || 0;
+            const actual = Number(live?.videoDurationSec) > 0 ? Number(live?.videoDurationSec) : undefined;
+            const durationMatches = old && (Number(old.duration) === planned || (actual !== undefined && Number(old.duration) === actual));
             return !live || !old || targetId !== old.targetId || live.nodeId !== old.nodeId || live.id !== old.segmentId
-                || live.storageKey !== old.storageKey || (Number(live.duration) || 0) !== old.duration
+                || live.storageKey !== old.storageKey || !durationMatches
                 || (live.generationLogId || "") !== old.generationLogId;
         });
     }
@@ -755,6 +762,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             outputReviewReason: outputState === "unverified" ? (matchingEvidence?.reviewReason ?? (evidence && !matchingEvidence ? "evidence_out_of_sync" : undefined)) : undefined,
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
             duration: Number(s.duration || 0),
+            ...(key && matchingEvidence?.durationMs && matchingEvidence.durationMs > 0 ? { videoDurationSec: matchingEvidence.durationMs / 1000 } : {}),
             status: String(s.status || ""),
             projectId: String(canvas?.id || ""), episodeId,
             attachedTaskId: String(s.runtimeTaskId || s.runtimeRunId || "") || undefined,

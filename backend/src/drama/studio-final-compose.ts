@@ -7,7 +7,7 @@ import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-
 import { commandFingerprint } from "../canvas/collaboration.js";
 import { probeMedia } from "../engine-contract/media-tools.js";
 import type { BackendDatabase } from "../db.js";
-import { finalClipManifest, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
+import { archivedDurationSeconds, clipDurationMatches, finalClipManifest, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
 import type { ProductionRecord, EpisodeProductionService } from "./production.js";
 
 const id = z.string().min(1);
@@ -38,9 +38,13 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
     const seen = new Set<string>();
     for (const [i, expected] of input.clips.entries()) {
         const live = targets.get(expected.targetId), group = groups.get(expected.targetId);
-        if (seen.has(expected.targetId) || segments[i]?.id !== expected.targetId || !live || live.nodeId !== expected.nodeId || live.segmentId !== expected.segmentId
+        if (seen.has(expected.targetId) || segments[i]?.id !== expected.targetId || !live) changed();
+        // 合成切点现按实际生成时长（媒体实测）；旧客户端/旧任务可能仍传分镜计划秒数，两种口径都接受。
+        const plannedDuration = Number(live.clip.duration) || 0;
+        const actualDuration = archivedDurationSeconds(db.getMediaFile(String(live.clip.resultStorageKey || ""))?.durationMs);
+        if (live.nodeId !== expected.nodeId || live.segmentId !== expected.segmentId
             || (group?.nodeId && group.segmentId && (group.nodeId !== live.nodeId || group.segmentId !== live.segmentId))
-            || live.clip.resultStorageKey !== expected.storageKey || (Number(live.clip.duration) || 0) !== expected.duration
+            || live.clip.resultStorageKey !== expected.storageKey || !clipDurationMatches(expected.duration, plannedDuration, actualDuration)
             || (selectedH3Take(live.clip)?.generationLogId || live.clip.generationLogId || "") !== expected.generationLogId) changed();
         seen.add(expected.targetId);
         // An old take without a retained log is valid if selected by this Clip.

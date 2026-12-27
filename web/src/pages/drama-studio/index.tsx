@@ -54,6 +54,7 @@ import { StudioEpisodeIssues } from "./studio-episode-issues";
 import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { currentStudioBlocker, episodeSchedulerLabel } from "./studio-episode-scheduler";
+import { composeClipSeconds } from "./studio-final-preview";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQueryClient } from "@tanstack/react-query";
@@ -3703,8 +3704,10 @@ function DramaStudioInner() {
                                     rescripting={rescriptingIds.has(current.id) || (pipeline?.jobs || []).some(job => job.episodeId === current.id && job.stage === "script" && Boolean(job.manualRescriptId) && ["queued", "running"].includes(String(job.status)))}
                                     onCompose={(clips) => void (async () => {
                                         const composeId = current.id;
+                                        // 合成切点按实际生成时长（媒体归档实测）；拿不到实测才回退分镜计划秒数。
+                                        // 模型出片普遍比计划长 0.3~0.7s，按计划秒数裁切会把尾句/收尾动作切掉。
                                         const manifest = clips.map(c => ({ targetId: c.targetId || "", nodeId: c.nodeId || "", segmentId: c.id,
-                                            storageKey: c.storageKey, duration: Number(c.duration) || 0, generationLogId: c.generationLogId || "" }));
+                                            storageKey: c.storageKey, duration: composeClipSeconds(c), generationLogId: c.generationLogId || "" }));
                                         const canvasId = current.canvasId;
                                         const prior = production?.draft.director?.workflow.finalResource as { storageKey?: string; at?: string } | undefined;
                                         const previousFinal = { storageKey: prior?.storageKey || "", at: prior?.at || "", episodeStorageKey: current.episodeFinalStorageKey ?? prior?.storageKey ?? "" };
@@ -3721,7 +3724,7 @@ function DramaStudioInner() {
                                                 ? { storageKey: videos[0].storageKey, taskId: undefined }
                                                 : await runVideoConcatTask(endpoint, token, videos, undefined, {
                                                     layout: "sequence", longEdge: "auto",
-                                                    // 按段声明时长裁齐：模型实际出片比声明长 0.2~0.7s，不裁成片会越拼越长、分镜时间码错位。
+                                                    // 逐段按实际生成时长归一尺寸/帧率后相接：不裁掉实际多出来的尾巴。
                                                     durations: manifest.map(c => c.duration),
                                                 });
                                             // 影策 render：成片 storageKey 落库，供「下载成片」与真实状态文案使用。

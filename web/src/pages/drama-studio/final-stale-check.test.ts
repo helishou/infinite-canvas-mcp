@@ -47,3 +47,16 @@ test("有序成片回执识别更早的换片、同素材换日志、移段与�
     assert.equal(deriveFinalStale(p(["a", "b"]), [live(a)]), true);
     assert.equal(deriveFinalStale(p(["a", "b"]), [], false), false);
 });
+
+test("成片清单时长按实际生成秒数记录；旧清单记分镜计划秒数也算同一输入", () => {
+    const old = { targetId: "a", nodeId: "node", segmentId: "a1", storageKey: "video:a", duration: 13, generationLogId: "a" };
+    const manifest = (duration: number) => ({ draft: { director: {
+        source: { segments: [{ id: "a" }] },
+        workflow: { finalResource: { storageKey: "video:final", clipManifest: { version: 1, clips: [{ ...old, duration }] } } },
+    } } }) as never;
+    const live = (duration: number, videoDurationSec?: number) => ({ id: "a1", nodeId: "node", targetId: "a", storageKey: "video:a",
+        duration, ...(videoDurationSec ? { videoDurationSec } : {}), generationLogId: "a", selectedStorageKey: "video:a" });
+    assert.equal(deriveFinalStale(manifest(13), [live(13, 13.7)]), false, "旧清单 13s（分镜计划）对实际生成 13.7s：同一输入不算过期");
+    assert.equal(deriveFinalStale(manifest(13.7), [live(13, 13.7)]), false, "新清单 13.7s（实际生成）对实际 13.7s：匹配");
+    assert.equal(deriveFinalStale(manifest(13.7), [live(13, 14.5)]), true, "实际生成时长变了才算过期");
+});
