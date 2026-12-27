@@ -1,3 +1,4 @@
+import { ASSET_LIBRARY_PATH, assetLibraryItemPath, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import localforage from "localforage";
 import i18n from "@/i18n";
 import { writeAssetIntent } from "@/services/asset-write-intent";
@@ -378,7 +379,7 @@ export const useAssetStore = create<AssetStore>()((set, get) => ({
             updateAsset: async (id, patch, base, resolveConflicts) => {
                 const current = get().assets.find(asset => asset.id === id);
                 if (current && (current.dramaId || patch.dramaId || current.metadata?.sharedAssetSource)) {
-                    const response = await commitLibraryWrite("PATCH", `/canvas/assets/${encodeURIComponent(id)}`, { ...patch, ...(base ? { assetBase: { title: base.title, data: base.data } } : {}), ...(resolveConflicts ? { resolveConflicts } : {}), operationId: nanoid() }, `asset:${id}`);
+                    const response = await commitLibraryWrite("PATCH", assetLibraryItemPath(id), { ...patch, ...(base ? { assetBase: { title: base.title, data: base.data } } : {}), ...(resolveConflicts ? { resolveConflicts } : {}), operationId: nanoid() }, `asset:${id}`);
                     acceptLibraryAsset(response.asset as unknown as Asset);
                     return;
                 }
@@ -475,13 +476,13 @@ export function libraryErrorText(error: unknown) {
 const assetIntents = localforage.createInstance({ name: "infinite-canvas-asset-write-intents" });
 async function commitLibraryWrite(method: "POST" | "PATCH", path: string, body: Record<string, unknown>, key: string) {
     const scope = `${getBackendUrl()}\0${getCanvasDraftSessionId()}\0${key}`;
-    return writeAssetIntent<{ ok: boolean; asset: Record<string, unknown> }>(assetIntents, scope, { method, path, body },
+    return writeAssetIntent<AssetWriteReceipt>(assetIntents, scope, { method, path, body },
         intent => request(intent.method, intent.path, intent.body), i18n.t("canvas.sharedLibrary.restoredRequest"));
 }
 export async function saveLibraryAsset(asset: Asset, command?: SharedAssetWrite) {
     const source = command?.canvasSource;
     const key = source ? `${source.projectId}:${source.nodeId}:${asset.kind}` : `asset:${asset.id}`;
-    const response = await commitLibraryWrite("POST", "/canvas/assets", { ...asset, operationId: command?.operationId || nanoid(), ...command }, key);
+    const response = await commitLibraryWrite("POST", ASSET_LIBRARY_PATH, { ...asset, operationId: command?.operationId || nanoid(), ...command }, key);
     if (!response.asset) throw new Error("Backend 未返回资产保存结果");
     const saved = response.asset as unknown as Asset;
     acceptLibraryAsset(saved);

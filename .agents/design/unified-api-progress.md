@@ -118,3 +118,30 @@ workflow. Reference-image requests use its documented JSON generations
 endpoint in original order, with exact channel affinity and no speculative
 fallback POST. Same-origin authenticated result imports do not leak the
 channel token to other origins.
+
+## M4 — asset write receipts and model option identity
+
+M3 published as 18c1a42. Ordinary and shared library single-item writes
+now record the same stable operation ID atomically with the actual write.
+An exact replay is checked before deciding the current source/owner; older
+operation replay does not undo a later relocation, revive a deleted asset,
+or publish a second write event. The receipt endpoint is read-only,
+distinguishes historical commitment from current existence/ownership, and
+does not expose unrelated image-adoption receipts. Existing shared receipt
+hashes and frozen batch receipt namespaces remain compatible.
+MCP assets_patch uses the Web PATCH handler with the shared context and
+partial-field schema, and assets_get_write_receipt reads the same receipt.
+The returned asset view reflects the current state, not a historical
+snapshot. Legacy full-library synchronisation without operationId remains
+compatible; it is not a versioned external write.
+
+Configured model discovery now shares stable channel IDs, duplicate
+deduplication, and hidden-model visibility with Web selectors. Bare
+ambiguous model names return explicit channel candidates instead of
+arbitrarily describing the first provider. Exact historical IDs may still
+be inspected. This is configuration discovery, not a live provider health
+check or a complete workflow-capability migration.
+
+Still open: migrate the legacy optimistic global asset sync to per-item
+versioned diffs, complete plugin/skill inventory and workflow capability
+DTOs, and run real deployments after the user installs the updates.

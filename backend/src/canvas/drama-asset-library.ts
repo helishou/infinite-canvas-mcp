@@ -760,8 +760,37 @@ export function reconcileSharedAssetConsumers(db: BackendDatabase, projectId: st
         throw error;
     }
 }
+type AssetReceiptRow = { request_hash: string; receipt_json: string };
+export function libraryWriteReceipt(db: BackendDatabase, operationId: string) {
+    const row = db.db.prepare("SELECT request_hash, receipt_json FROM shared_library_receipts WHERE operation_id=?").get(operationId) as AssetReceiptRow | undefined;
+    if (!row) return undefined;
+    const receipt = JSON.parse(row.receipt_json) as { assetId?: string; source?: SharedAssetSource; adoption?: unknown };
+    // This table also contains the independent historical image-adoption receipts.
+    if (!receipt.assetId || receipt.adoption) return { requestHash: row.request_hash, otherCommand: true as const };
+    return { requestHash: row.request_hash, assetId: receipt.assetId, source: receipt.source };
+}
+
+/** Return current projection only after proving the exact original write.
+ * A deleted historical result remains a committed receipt and must not be recreated. */
+export function replayLibraryWrite(db: BackendDatabase, operationId: string, fingerprint: string): Asset | undefined {
+    const receipt = libraryWriteReceipt(db, operationId);
+    if (!receipt) return undefined;
+    if (receipt.requestHash !== fingerprint || receipt.otherCommand) throw collaborationError("OPERATION_ID_REUSED", "operationId 已用于不同资产请求");
+    const asset = db.getAsset(receipt.assetId!);
+    if (!asset) throw Object.assign(collaborationError("ASSET_RECEIPT_TARGET_MISSING", "原素材写入已提交，但当前素材已删除；不会复建"), { operationId, committed: true, assetId: receipt.assetId });
+    return asset;
+}
+
 export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: AssetWriteCommand = {}): Asset {
     const requestedAsset = asset;
+    const operationId = command.operationId || crypto.randomUUID();
+    const fingerprint = commandFingerprint(command.request || { asset: requestedAsset, canvasSource: command.canvasSource, discardLocal: command.discardLocal, resolveConflicts: command.resolveConflicts, assetBase: command.assetBase });
+    // Before inspecting the current owner or source, resolve the immutable
+    // command receipt. In particular a replay must never relocate a source.
+    if (command.operationId) {
+        const replay = replayLibraryWrite(db, operationId, fingerprint);
+        if (replay) return replay;
+    }
     const existing = rawAsset(db, asset.id);
     let source = sourceOf(existing);
     // A canvas publishes content only; concurrent directory edits belong to the library UI.
@@ -769,7 +798,18 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
         metadata: { ...asset.metadata, ...existing.metadata, lastUpdatedFrom: command.canvasSource } };
     if (source && asset.dramaId === undefined) asset = { ...asset, dramaId: existing!.dramaId };
     if (!source && asset.metadata?.sharedAssetSource) throw new Error("共享资产来源由 Backend 维护，不能伪造");
-    if (!source && (!asset.dramaId || !db.isDramaProject(asset.dramaId) || !kinds.has(asset.kind))) return db.upsertAssetRecord(asset);
+    if (!source && (!asset.dramaId || !db.isDramaProject(asset.dramaId) || !kinds.has(asset.kind))) {
+        // Legacy bulk synchronization has no explicit operation identity.
+        if (!command.operationId) return db.upsertAssetRecord(asset);
+        db.db.exec(command.withinTransaction ? "SAVEPOINT library_record_write" : "BEGIN IMMEDIATE");
+        try {
+            const saved = db.upsertAssetRecord(asset);
+            db.db.prepare("INSERT INTO shared_library_receipts(operation_id, request_hash, receipt_json) VALUES(?,?,?)")
+                .run(operationId, fingerprint, JSON.stringify({ assetId: saved.id }));
+            db.db.exec(command.withinTransaction ? "RELEASE library_record_write" : "COMMIT");
+            return saved;
+        } catch (error) { db.db.exec(command.withinTransaction ? "ROLLBACK TO library_record_write; RELEASE library_record_write" : "ROLLBACK"); throw error; }
+    }
     if (source && asset.dramaId !== source.dramaId) {
         assertUnused(db, source);
         const commits: CanvasCommit[] = [];
@@ -777,7 +817,7 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
         try {
             db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "delete_node", id: source.sourceNodeId }], { runtimeWrite: true, withinTransaction: true, deferredCommits: commits });
             const metadata = { ...asset.metadata }; delete metadata.sharedAssetSource;
-            const saved = writeDramaAsset(db, { ...asset, metadata }, { ...command, withinTransaction: true, deferredCommits: commits });
+            const saved = writeDramaAsset(db, { ...asset, metadata }, { ...command, operationId, request: command.request || { asset: requestedAsset, canvasSource: command.canvasSource, discardLocal: command.discardLocal, resolveConflicts: command.resolveConflicts, assetBase: command.assetBase }, withinTransaction: true, deferredCommits: commits });
             db.db.exec(command.withinTransaction ? "RELEASE relocate_library_asset" : "COMMIT");
             if (command.withinTransaction) command.deferredCommits?.push(...commits); else for (const commit of commits) db.notifyCanvasCommit(commit);
             return saved;
@@ -785,16 +825,8 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
     }
     if (source && existing?.kind !== asset.kind) throw new Error("共享资产类型不能改变");
     const commits: CanvasCommit[] = [];
-    const operationId = command.operationId || crypto.randomUUID();
-    const fingerprint = commandFingerprint(command.request || { asset: requestedAsset, canvasSource: command.canvasSource, discardLocal: command.discardLocal, resolveConflicts: command.resolveConflicts, assetBase: command.assetBase });
     db.db.exec(command.withinTransaction ? "SAVEPOINT shared_library_write" : "BEGIN IMMEDIATE");
     try {
-        const receipt = db.db.prepare("SELECT request_hash, receipt_json FROM shared_library_receipts WHERE operation_id=?").get(operationId) as { request_hash: string; receipt_json: string } | undefined;
-        if (receipt) {
-            if (receipt.request_hash !== fingerprint) throw collaborationError("OPERATION_ID_REUSED", "operationId 已用于不同资产请求");
-            db.db.exec(command.withinTransaction ? "RELEASE shared_library_write" : "COMMIT");
-            return db.getAsset(JSON.parse(receipt.receipt_json).assetId)!;
-        }
         if (!source) {
             const shared = ensureProductionCanvas(db, "shared-assets", asset.dramaId!, undefined, true);
             source = { dramaId: asset.dramaId!, assetId: asset.id, sourceProjectId: shared.project.id, sourceNodeId: `library-${asset.id}` };

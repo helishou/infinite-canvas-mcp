@@ -1,6 +1,6 @@
 import { canvasGenerationBatchSchema } from "@basketikun/canvas-agent/generation-contract";
 import { GENERATION_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/generation-api";
-import { assetLibraryPath, assetLibraryItemPath } from "@basketikun/canvas-agent/asset-library-api";
+import { assetLibraryPath, assetLibraryItemPath, assetWriteReceiptPath } from "@basketikun/canvas-agent/asset-library-api";
 import { CANVAS_COLLABORATION_API_VERSION, canvasOpsPath, canvasCommandBody } from "@basketikun/canvas-agent/collaboration-api";
 import { PIPELINE_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { MAX_TOOL_OUTPUT_BYTES } from "./mcp-payload-limit.js";
@@ -57,7 +57,7 @@ import {
 } from "@basketikun/canvas-agent/operations";
 import { createH3NodeMetadata, isH3NodeType, readH3Layout } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
-import { resolveWorkflowForModel } from "@basketikun/canvas-agent/model-workflow";
+import { configuredModelCatalog, resolveWorkflowForModel } from "@basketikun/canvas-agent/model-workflow";
 import type { CanvasImageGenerationInput } from "./canvas/image-dispatcher.js";
 import type { CanvasTextGenerationInput } from "./canvas/text-dispatcher.js";
 import { splitImageBuffer } from "./canvas/image-split.js";
@@ -543,6 +543,8 @@ const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   ...studioToolNames,
   "assets_list",
   "assets_get",
+  "assets_patch",
+  "assets_get_write_receipt",
   "assets_add",
   "assets_upsert_batch",
   "canvas_create_project",
@@ -785,38 +787,16 @@ async function executeDirectCanvasTool(
   }
   if (name === "models_list") {
     const config = await backendApi.getAiConfig();
-    const channels = Array.isArray(config.channels)
-      ? config.channels.filter(
-          (item): item is Record<string, unknown> =>
-            Boolean(item) && typeof item === "object" && !Array.isArray(item),
-        )
-      : [];
     const capability = String(input.capability || "");
-    const models = channels.flatMap((channel) => {
-      const channelId = String(channel.id || "");
-      const entries = Array.isArray(channel.models)
-        ? channel.models.filter(
-            (item): item is Record<string, unknown> =>
-              Boolean(item) && typeof item === "object" && !Array.isArray(item),
-          )
-        : [];
-      return entries
-          .filter(
-            (model) =>
-              !capability || String(model.capability || "") === capability,
-          )
-        .map((model) => ({
-          id: `${channelId}::${String(model.name || "")}`,
-          name: String(model.name || ""),
-          capability: String(model.capability || "text"),
-        }));
-    });
     const wanted = String(input.model || "").trim();
-    if (wanted && !models.some((model) => model.id === wanted || model.name === wanted))
+    // Explicit historical IDs may inspect hidden models; discovery follows the
+    // same visibility policy as the Studio selector.
+    const models = configuredModelCatalog(config, { capability, includeHidden: Boolean(wanted.includes("::")) });
+    const matched = wanted ? models.filter(model => model.id === wanted || model.name === wanted) : models;
+    if (wanted && matched.length === 0)
       throw Object.assign(new Error(`找不到模型：${wanted}`), { code: "MODEL_NOT_FOUND", nextAction: { action: "list_models" } });
-    const matched = wanted
-      ? models.filter((model) => model.id === wanted || model.name === wanted)
-      : models;
+    if (wanted && matched.length > 1)
+      return { total: matched.length, ambiguous: true, models: matched, message: "同名模型属于多个渠道，请使用完整 channelId::name 查询或提交" };
     const page = Math.max(1, Math.floor(Number(input.page || 1)));
     const pageSize = Math.max(1, Math.min(100, Math.floor(Number(input.pageSize || 20))));
     const pageModels = wanted
@@ -1686,6 +1666,15 @@ function registerBackendCanvasTools(
     const response = await backendApi.get<{ asset?: Record<string, unknown> }>(assetLibraryItemPath(String(input.id)));
     if (!response.asset) throw Object.assign(new Error("素材不存在"), { code: "ASSET_NOT_FOUND" });
     return textResult(response.asset);
+  });
+  server.registerTool("assets_patch", { description: toolDescriptions.assets_patch, inputSchema: toolInputSchemas.assets_patch }, async rawInput => {
+    const { id, patch, ...context } = toolInputSchemas.assets_patch.parse(rawInput);
+    const result = await backendApi.patchAsset(id, patch, context);
+    return textResult({ ok: result.ok, assetId: result.asset.id, operationId: result.operationId, replayed: result.replayed, source: result.source, sourceRevision: result.sourceRevision });
+  });
+  server.registerTool("assets_get_write_receipt", { description: toolDescriptions.assets_get_write_receipt, inputSchema: toolInputSchemas.assets_get_write_receipt }, async rawInput => {
+    const { operationId } = toolInputSchemas.assets_get_write_receipt.parse(rawInput);
+    return textResult(await backendApi.get(assetWriteReceiptPath(operationId)));
   });
   for (const name of ["assets_list", "assets_add", "assets_upsert_batch"] as ToolName[]) {
     const schema = toolInputSchemas[name];

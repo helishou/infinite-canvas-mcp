@@ -1,5 +1,5 @@
 import { workAssetImportPath, type ImportWorkAsset, type ImportWorkAssetsInput, type ImportWorkReplacement, type ImportWorkCandidate, type ImportWorkAssetsResult } from "@basketikun/canvas-agent/drama/work-asset-import-api";
-import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext } from "@basketikun/canvas-agent/asset-library-api";
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
 /** 总后台 API client（Web 端）。 */
 
@@ -1155,7 +1155,7 @@ export function upsertBackendAsset(asset: Record<string, unknown>) {
 
 export type SharedAssetWrite = AssetWriteContext;
 export function updateBackendAsset(id: string, patch: Record<string, unknown>, command?: SharedAssetWrite) {
-    return request<{ ok: boolean; asset: Record<string, unknown>; replayed?: boolean }>("PATCH", assetLibraryItemPath(id), { ...patch, ...command });
+    return request<AssetWriteReceipt>("PATCH", assetLibraryItemPath(id), { ...patch, ...command });
 }
 
 export function deleteBackendAsset(id: string, source?: { sourceProjectId: string; sourceNodeId: string }) {

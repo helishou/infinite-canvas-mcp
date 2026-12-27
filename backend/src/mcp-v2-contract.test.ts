@@ -21,8 +21,8 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   const largeProduction = { episodeId: "large", revision: 1, publishedVersion: 1, draft: { director: { engine: { runtimeId: "pinned" }, sourceHash: "full-source-hash", modules: {}, workflow: {}, assets: {}, source: { brief: "sample", script: largePrompt }, artifacts: [{ id: "h3-segment", targetId: "segment", prompt: largePrompt, sha256: "prompt-hash" }] }, scenes: [], shots: [], clipGroups: [] } };
   let requestedEpisodePage = "", requestedComfyView = "", requestedMaterialsLimit = "", requestedCompilationId = "";
   backend.get("/settings/ai-config", (_req, res) => res.json({ ok: true, config: { channels: [
-    { id: "alpha", models: [{ name: "text-1", capability: "text" }, { name: "image-1", capability: "image" }] },
-    { id: "beta", models: [{ name: "text-2", capability: "text" }, { name: "text-3", capability: "text" }] },
+    { id: "alpha", models: [{ name: "text-1", capability: "text" }, { name: "image-1", capability: "image" }, {name:"former-image", capability:"image",hidden:true}] },
+    { id: "beta", models: [{ name: "text-2", capability: "text" }, { name: "text-3", capability: "text" }, {name:"image-1",capability:"image"}] },
   ] } }));
   backend.get("/canvas/projects/large/production", (req, res) => res.json({ ok: true, production: projectProductionRead(largeProduction, req.query) }));
   backend.get("/drama/projects/drama-large", (req, res) => res.json({ ok: true, drama: req.query.view === "summary"
@@ -100,6 +100,13 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(modelPage.total, 3);
   assert.equal(modelPage.page, 2);
   assert.deepEqual(modelPage.models.map((model: any) => model.id), ["beta::text-2"]);
+  const imagePage=JSON.parse(textOf(await client.callTool({name:"models_list",arguments:{capability:"image"}})));
+  assert.deepEqual(imagePage.models.map((m:any)=>m.id),["alpha::image-1","beta::image-1"]);
+  const ambiguous=JSON.parse(textOf(await client.callTool({name:"models_list",arguments:{model:"image-1"}})));
+  assert.equal(ambiguous.ambiguous,true);
+  assert.equal(ambiguous.models.length,2);
+  const hidden=JSON.parse(textOf(await client.callTool({name:"models_list",arguments:{model:"alpha::former-image"}})));
+  assert.equal(hidden.models[0].hidden,true);
   const dramaSummaryResult = await client.callTool({ name: "drama_get_project", arguments: { dramaId: "drama-large" } });
   const dramaSummaryValue = JSON.parse(textOf(dramaSummaryResult));
   assert.equal(dramaSummaryValue.drama.outlinePreview.length, 360);

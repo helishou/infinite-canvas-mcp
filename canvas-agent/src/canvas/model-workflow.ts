@@ -51,6 +51,10 @@ export function scenarioFromReferenceCount(count: number): ModelInputScenario {
   return count <= 0 ? "text" : count === 1 ? "single" : "multi";
 }
 
+export function encodeChannelModel(channelId: string, model: string) {
+  return `${channelId}${CHANNEL_MODEL_SEPARATOR}${model.trim()}`;
+}
+
 export function decodeChannelModel(
   value: string,
 ): { channelId: string; model: string } | null {
@@ -64,6 +68,27 @@ export function decodeChannelModel(
 
 export function modelOptionName(value: string): string {
   return decodeChannelModel(String(value || ""))?.model || String(value || "");
+}
+
+/** Browser and MCP share the same stable option identity and hidden policy.
+ * This is a projection of configured entries, not a health/engine probe. */
+export function configuredModelCatalog(aiConfig: unknown, options: { capability?: string; includeHidden?: boolean } = {}) {
+  const channels = asRecord(aiConfig).channels;
+  if (!Array.isArray(channels)) return [];
+  const seen = new Set<string>();
+  return channels.filter(isRecord).flatMap(channel => {
+    const channelId = String(channel.id || "");
+    if (!channelId) return [];
+    return modelsOf(channel).flatMap(model => {
+      const name = typeof model.name === "string" ? model.name.trim() : "";
+      const capability = String(model.capability || "text");
+      const hidden = (model as Record<string, unknown>).hidden === true;
+      const id = encodeChannelModel(channelId, name);
+      if (!name || seen.has(id) || (hidden && !options.includeHidden) || (options.capability && capability !== options.capability)) return [];
+      seen.add(id);
+      return [{ id, name, capability, ...(hidden ? { hidden: true as const } : {}) }];
+    });
+  });
 }
 
 export function findChannelModel(

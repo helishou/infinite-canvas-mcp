@@ -1,14 +1,14 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { nanoid } from "nanoid";
-import { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, resolveWorkflowForModel, scenarioFromReferenceCount, type ModelInputScenario } from "@basketikun/canvas-agent/model-workflow";
+import { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, resolveWorkflowForModel, scenarioFromReferenceCount, configuredModelCatalog, encodeChannelModel, decodeChannelModel, modelOptionName, type ModelInputScenario } from "@basketikun/canvas-agent/model-workflow";
 
 import i18n from "@/i18n";
 import { fetchStructuredSetting, saveStructuredSetting } from "@/services/settings-api";
 
 import { resolveWorkflowBindingForModel } from "@basketikun/canvas-agent/model-workflow";
 
-export { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, scenarioFromReferenceCount } from "@basketikun/canvas-agent/model-workflow";
+export { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, scenarioFromReferenceCount, encodeChannelModel, decodeChannelModel, modelOptionName } from "@basketikun/canvas-agent/model-workflow";
 export type { ModelInputScenario } from "@basketikun/canvas-agent/model-workflow";
 
 export type ApiCallFormat = "openai" | "openai-chat" | "gemini";
@@ -441,11 +441,7 @@ export function selectableModelsByCapability(config: AiConfig, capability?: Mode
     if (!capability) return config.models;
     return [
         ...(capability === "video" ? [VIDEO_CONCAT_MODEL] : []),
-        ...config.channels.flatMap((channel) =>
-            channel.models
-                .filter((model) => model.capability === capability && !model.hidden)
-                .map((model) => encodeChannelModel(channel.id, model.name)),
-        ),
+        ...configuredModelCatalog(config, { capability }).map(model => model.id),
     ];
 }
 
@@ -918,22 +914,8 @@ export function upsertChannelCredentials(config: AiConfig, input: { baseUrl?: st
     return { status: "created", channelName: channel.name, config: { ...config, channels: [...config.channels, channel] } };
 }
 
-export function encodeChannelModel(channelId: string, model: string) {
-    return `${channelId}${CHANNEL_MODEL_SEPARATOR}${model.trim()}`;
-}
-
 export function isChannelModelValue(value: string) {
     return value.includes(CHANNEL_MODEL_SEPARATOR);
-}
-
-export function decodeChannelModel(value: string) {
-    const index = value.indexOf(CHANNEL_MODEL_SEPARATOR);
-    if (index < 0) return null;
-    return { channelId: value.slice(0, index), model: value.slice(index + CHANNEL_MODEL_SEPARATOR.length) };
-}
-
-export function modelOptionName(value: string) {
-    return decodeChannelModel(value)?.model || value;
 }
 
 /**

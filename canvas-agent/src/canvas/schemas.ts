@@ -1,5 +1,5 @@
 import { mcpGenerationBatchSchema, h3ConfirmationSchema, h3StopBindingSchema } from "./generation-contract.js";
-import { assetPageSchema } from "./asset-library-api.js";
+import { assetPageSchema, assetPatchCommandSchema } from "./asset-library-api.js";
 import { directorSubagentSchema, directorSubagentDescription } from "../agent/delegation.js";
 import { productionToolNames, productionToolSchemas, productionToolDescriptions } from "../drama/production-tools.js";
 import { nodePatchSchema } from "./edit-validation.js";
@@ -102,6 +102,8 @@ export const toolNames = [
   "prompts_search",
   "assets_list",
   "assets_get",
+  "assets_patch",
+  "assets_get_write_receipt",
   "assets_add",
   "assets_upsert_batch",
   "drama_get_project",
@@ -677,7 +679,7 @@ export const toolInputSchemas = {
     model: z
       .string()
       .optional()
-      .describe("按模型 id（channelId::name）或名称精确查询；传了只返回这一个模型"),
+      .describe("按模型 id（channelId::name）或名称精确查询；同名跨渠道返回候选，不猜选"),
     detail: z
       .enum(["compact", "params"])
       .default("compact")
@@ -750,6 +752,8 @@ export const toolInputSchemas = {
   }),
   assets_list: assetPageSchema,
   assets_get: z.object({ id: z.string().min(1).describe("assets_list 返回的精确素材 ID") }),
+  assets_patch: assetPatchCommandSchema,
+  assets_get_write_receipt: z.object({ operationId: z.string().min(1) }),
   assets_add: z.object({
     dramaId: z.string().optional().describe("目标剧目；存在时保存到该剧目的唯一共享资产画布"),
     canvasSource: z.object({ projectId: z.string().min(1), nodeId: z.string().min(1) }).optional(),
@@ -954,6 +958,8 @@ export const toolDescriptions: Record<ToolName, string> = {
   assets_list:
     "分页列出「我的素材」摘要，默认第 1 页、每页 20 条。支持 kind、folderId、dramaId、keyword、page、pageSize；筛选与分页在 Backend 存储层完成，不返回内联媒体和完整文本。用 assets_get({id}) 精确读取单项详情。",
   assets_get: "按 assets_list 返回的精确 ID 读取一项素材完整详情。",
+  assets_patch: "精确修改已有素材的指定字段；与网页单项编辑共用写入和 operationId 回执，原请求重放不重复修改。data 为完整业务数据，assetBase 可保护共享内容冲突。",
+  assets_get_write_receipt: "按 operationId 读取单项素材写入的提交凭证（不含素材正文）；素材后来删除也能核验。",
   assets_add:
     "向「我的素材」新增素材。必填 operationId；响应未知时用原 ID 和相同内容恢复回执。kind=text 用 content，kind=image 用 imageUrl。成功只返回 assetId 和哈希摘要；详情用 assets_get 按 ID 读取。",
   assets_upsert_batch:

@@ -1,6 +1,7 @@
-import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_ITEM_ROUTE, ASSET_LIBRARY_BATCH_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetBatchEnvelopeSchema } from "@basketikun/canvas-agent/asset-library-api";
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_ITEM_ROUTE, ASSET_LIBRARY_BATCH_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetBatchEnvelopeSchema, assetWriteContextSchema, ASSET_WRITE_RECEIPT_ROUTE } from "@basketikun/canvas-agent/asset-library-api";
+import { commandFingerprint } from "../canvas/collaboration.js";
 import type { Response, Express } from "express";
-import { assetConsumers, sourceOf, type AssetWriteCommand } from "../canvas/drama-asset-library.js";
+import { assetConsumers, sourceOf, libraryWriteReceipt, replayLibraryWrite, type AssetWriteCommand } from "../canvas/drama-asset-library.js";
 import type { Asset, AssetFolder } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
@@ -72,36 +73,56 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     res.json({ ok: true, ...result });
   });
   const assetError = (res: Response, error: unknown) => {
-    const value = error as Error & { code?: string; consumers?: unknown; conflictTargets?: unknown };
-    res.status(value.code === "FIELD_CONFLICT" || value.code === "ASSET_IN_USE" || value.code === "OPERATION_ID_REUSED" ? 409 : 400)
-      .json({ ok: false, code: value.code || "INVALID_ASSET", error: value.message, consumers: value.consumers, conflictTargets: value.conflictTargets });
+    const value = error as Error & { code?: string; consumers?: unknown; conflictTargets?: unknown; committed?: boolean; assetId?: string; operationId?: string };
+    res.status(value.code === "ASSET_RECEIPT_TARGET_MISSING" ? 410 : ["FIELD_CONFLICT", "ASSET_IN_USE", "OPERATION_ID_REUSED", "ASSET_SOURCE_CHANGED"].includes(value.code || "") ? 409 : 400)
+      .json({ ok: false, code: value.code || "INVALID_ASSET", error: value.message, consumers: value.consumers, conflictTargets: value.conflictTargets, committed: value.committed, assetId: value.assetId, operationId: value.operationId });
+  };
+  // Read-only recovery never copies a stale asset snapshot back into the library.
+  app.get(ASSET_WRITE_RECEIPT_ROUTE, (req, res) => {
+    const operationId = String(req.params.operationId);
+    const receipt = libraryWriteReceipt(db, operationId);
+    if (!receipt || receipt.otherCommand) return void res.status(404).json({ ok: false, code: "ASSET_RECEIPT_NOT_FOUND", error: "未找到此素材写入回执" });
+    const asset = db.getAsset(receipt.assetId!);
+    res.json({ ok: true, operationId, committed: true, assetId: receipt.assetId, source: receipt.source,
+      currentTargetExists: Boolean(asset), currentSource: sourceOf(asset) });
+  });
+  const sendWrite = (res: Response, result: Asset, operationId: string | undefined, replayed: boolean, status: number) => {
+    if (!replayed) events.publish({ type: "asset.updated", entityId: result.id, payload: result });
+    const source = sourceOf(result);
+    res.status(status).json({ ok: true, asset: result, operationId, replayed,
+      ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
+  };
+  const verifyContext = (body: Record<string, unknown>) => {
+    if (body.operationId === undefined) return;
+    assetWriteContextSchema.parse(body);
   };
   app.post(ASSET_LIBRARY_PATH, (req, res) => {
     const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...asset } = req.body;
     if (!asset?.id) return void res.status(400).json({ ok: false, error: "asset.id 必填" });
     try {
+      verifyContext(req.body);
+      const replay = operationId && replayLibraryWrite(db, operationId, commandFingerprint(req.body));
+      if (replay) return void sendWrite(res, replay, operationId, true, 201);
       const current = db.getAssetRecord(asset.id);
       if (sourceOf(current) && asset.dramaId !== undefined && asset.dramaId !== current?.dramaId)
         throw new Error("共享资产剧目归属请使用单项编辑入口；拒绝旧资产列表覆盖共享来源");
-      const replayed = Boolean(operationId && db.db.prepare("SELECT 1 FROM shared_library_receipts WHERE operation_id=?").get(operationId));
       const result = db.upsertAsset(asset as Asset, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: req.body } as AssetWriteCommand);
-      events.publish({ type: "asset.updated", entityId: result.id, payload: result });
-      const source = sourceOf(result);
-      res.status(201).json({ ok: true, asset: result, operationId, replayed,
-        ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
+      sendWrite(res, result, operationId, false, 201);
     } catch (error) { assetError(res, error); }
   });
   app.patch(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
-    const current = stores.assets.get(req.params.id);
-    if (!current) return void res.status(404).json({ ok: false, error: "asset not found" });
     const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...patch } = req.body;
     try {
-      const replayed = Boolean(operationId && db.db.prepare("SELECT 1 FROM shared_library_receipts WHERE operation_id=?").get(operationId));
-      const result = db.upsertAsset({ ...current, ...patch, id: current.id }, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: { id: current.id, ...req.body } });
-      events.publish({ type: "asset.updated", entityId: result.id, payload: result });
-      const source = sourceOf(result);
-      res.json({ ok: true, asset: result, operationId, replayed,
-        ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
+      verifyContext(req.body);
+      const id = String(req.params.id);
+      if (patch.id !== undefined && patch.id !== id) throw new Error("请求中的素材 ID 与路径不一致");
+      const request = { ...req.body, id };
+      const replay = operationId && replayLibraryWrite(db, operationId, commandFingerprint(request));
+      if (replay) return void sendWrite(res, replay, operationId, true, 200);
+      const current = stores.assets.get(id);
+      if (!current) return void res.status(404).json({ ok: false, code: "ASSET_NOT_FOUND", error: "素材不存在" });
+      const result = db.upsertAsset({ ...current, ...patch, id: current.id }, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request });
+      sendWrite(res, result, operationId, false, 200);
     } catch (error) { assetError(res, error); }
   });
   app.delete(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {

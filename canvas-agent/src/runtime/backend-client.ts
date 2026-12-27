@@ -1,4 +1,4 @@
-import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_BATCH_PATH, assetLibraryPath, type AssetScope } from "../canvas/asset-library-api.js";
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_BATCH_PATH, assetLibraryPath, assetLibraryItemPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "../canvas/asset-library-api.js";
 import { canvasOpsPath, canvasCommandBody } from "../canvas/collaboration-api.js";
 import os from "node:os";
 import path from "node:path";
@@ -511,6 +511,10 @@ export class BackendClient {
       folders?: unknown[];
     }>(assetLibraryPath(options));
     return { assets: data.assets || [], folders: data.folders || [] };
+  }
+
+  patchAsset(id: string, patch: Record<string, unknown>, context: AssetWriteContext) {
+    return this.patch<AssetWriteReceipt>(assetLibraryItemPath(id), { ...patch, ...context });
   }
 
   async upsertAsset(asset: Record<string, unknown>) {

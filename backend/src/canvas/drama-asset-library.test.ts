@@ -407,11 +407,35 @@ test("HTTP and MCP share identity, compact replay receipts, reference reads and 
     const patch = { operationId: "http-update", data: { ...promoted.asset.data, description: "接口更新" }, assetBase: { title: promoted.asset.title, data: promoted.asset.data } };
     assert.equal((await http("PATCH", `/canvas/assets/${asset.id}`, patch)).status, 200);
     assert.equal((await (await http("PATCH", `/canvas/assets/${asset.id}`, patch)).json() as any).replayed, true);
+    const writeEvents = events.since().filter(e=>e.type==="asset.updated").length;
+    const later = { operationId: "http-update-later", tags: ["new-tag"] };
+    assert.equal((await http("PATCH", `/canvas/assets/${asset.id}`, later)).status, 200);
+    const originalReplay = await (await http("PATCH", `/canvas/assets/${asset.id}`, patch)).json() as any;
+    assert.equal(originalReplay.replayed, true);
+    assert.deepEqual(originalReplay.asset.tags,["new-tag"]);
+    assert.equal(events.since().filter(e=>e.type==="asset.updated").length,writeEvents+1,"replay must not publish a second write");
     const snapshot = await (await http("GET", "/canvas/projects/a?view=nodes&nodeIds=%5B%22character%22%5D")).json() as any;
     assert.equal(snapshot.project.nodes[0].metadata.characterDescription, "接口更新");
     assert.ok(events.since().some(e => e.type === "canvas.updated" && e.entityId === "a"));
     await client.connect(new StreamableHTTPClientTransport(new URL(config.url + "/mcp"), { requestInit: { headers: { Authorization: "Bearer shared-library-test" } } }));
     const tools = await client.listTools();
+    const plain = {...asset,id:"plain",dramaId:null,kind:"text",data:{content:"original"},operationId:"plain-create"};
+    const created=await http("POST","/canvas/assets",plain); assert.equal(created.status,201);
+    const mcpPatch={id:"plain",operationId:"plain-patch",patch:{title:"MCP title"}};
+    const patched:any=await client.callTool({name:"assets_patch",arguments:mcpPatch});
+    assert.equal(patched.isError,undefined,JSON.stringify(patched));
+    assert.equal(db.getAsset("plain")!.title,"MCP title");
+    const replayedPatch=await (await http("PATCH","/canvas/assets/plain",{operationId:mcpPatch.operationId,...mcpPatch.patch})).json() as any;
+    assert.equal(replayedPatch.replayed,true);
+    assert.equal((await http("PATCH","/canvas/assets/plain",{operationId:mcpPatch.operationId,title:"other"})).status,409);
+    assert.equal((await http("POST","/canvas/assets",plain)).status,201);
+    assert.equal(db.getAsset("plain")!.title,"MCP title","original replay does not overwrite a newer edit");
+    assert.equal((await http("DELETE","/canvas/assets/plain")).status,200);
+    const deletedReplay=await http("POST","/canvas/assets",plain);assert.equal(deletedReplay.status,410);
+    assert.equal(db.getAsset("plain"),null);
+    const receiptResult:any=await client.callTool({name:"assets_get_write_receipt",arguments:{operationId:"plain-create"}});
+    const writeReceipt=JSON.parse(receiptResult.content[0].text);assert.equal(writeReceipt.committed,true);assert.equal(writeReceipt.currentTargetExists,false);
+    assert.equal(writeReceipt.assetId,"plain");
     const schema: any = tools.tools.find(tool => tool.name === "assets_upsert_batch")!.inputSchema;
     assert.ok(schema.properties.items.items.properties.canvasSource);
     const args = { operationId: "mcp-library", items: [{ id: "mcp-text", kind: "text", dramaId: "drama", title: "MCP共享文本", data: { content: "大正文".repeat(5000) } }] };
@@ -646,4 +670,29 @@ test("adding an empty gallery ignores stale previews; legacy and promoted image-
         assert.equal(cleared.storageKey, undefined);
         assert.equal(promoted.characterImages[0].storageKey, preview.storageKey);
     } finally { db.close(); }
+});
+
+test("ordinary writes are atomic and replay never moves an asset back into its former shared owner", () => {
+    const {db,asset}=fixture();
+    try {
+        const ordinary={...asset,id:"ordinary",dramaId:null,kind:"text",data:{content:"A"}};
+        db.db.exec("CREATE TEMP TRIGGER refuse_library_receipt BEFORE INSERT ON shared_library_receipts BEGIN SELECT RAISE(ABORT,'receipt fail'); END");
+        assert.throws(()=>db.upsertAsset(ordinary,{operationId:"original"}),/receipt fail/);
+        assert.equal(db.getAsset(ordinary.id),null);
+        db.db.exec("DROP TRIGGER refuse_library_receipt");
+        db.upsertAsset(ordinary,{operationId:"original"});
+        const shared={...ordinary,dramaId:"drama",data:{content:"B"}};
+        const promoted=db.upsertAsset(shared,{operationId:"promote"});
+        assert.ok(sourceOf(promoted));
+        assert.equal(db.upsertAsset(ordinary,{operationId:"original"}).dramaId,"drama");
+        const move={...promoted,dramaId:null};
+        const relocated=db.upsertAsset(move,{operationId:"relocate"});
+        assert.equal(relocated.dramaId,null);
+        assert.equal(db.upsertAsset(shared,{operationId:"promote"}).dramaId,null);
+        assert.equal(db.upsertAsset(move,{operationId:"relocate"}).dramaId,null);
+        assert.equal(db.db.prepare("SELECT count(*) n FROM shared_library_receipts WHERE operation_id IN ('original','promote','relocate')").get()!.n,3);
+        db.deleteAsset(ordinary.id);
+        assert.throws(()=>db.upsertAsset(ordinary,{operationId:"original"}),/原素材写入已提交/);
+        assert.equal(db.getAsset(ordinary.id),null);
+    }finally{db.close();}
 });

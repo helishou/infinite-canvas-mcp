@@ -70,6 +70,8 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   SCENE_NOT_FOUND: "input",
   ARTIFACT_NOT_FOUND: "input",
   ASSET_NOT_FOUND: "input",
+  ASSET_RECEIPT_NOT_FOUND: "input",
+  ASSET_RECEIPT_TARGET_MISSING: "input",
   MODEL_REQUIRED: "input",
   OUTPUT_TOO_LARGE: "input",
   OPERATION_ID_REUSED: "input",

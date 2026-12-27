@@ -28,12 +28,34 @@ export const assetLibraryPath = (options: AssetPage = {}, view: "full" | "summar
 export const assetLibraryItemPath = (id: string, source?: { sourceProjectId: string; sourceNodeId: string }) =>
     ASSET_LIBRARY_PATH + "/" + encodeURIComponent(id) + (source ? "?" + new URLSearchParams(source) : "");
 export const assetLibraryFolderPath = (id: string) => ASSET_LIBRARY_FOLDERS_PATH + "/" + encodeURIComponent(id);
-export type AssetWriteContext = {
-    operationId: string;
-    canvasSource?: { projectId: string; nodeId: string };
-    discardLocal?: boolean;
-    resolveConflicts?: "local";
-    assetBase?: { title: string; data: Record<string, unknown> };
+export const assetWriteContextSchema = z.object({
+    operationId: z.string().min(1),
+    canvasSource: z.object({ projectId: z.string().min(1), nodeId: z.string().min(1) }).optional(),
+    discardLocal: z.boolean().optional(),
+    resolveConflicts: z.literal("local").optional(),
+    assetBase: z.object({ title: z.string(), data: z.record(z.unknown()) }).optional(),
+});
+export type AssetWriteContext = z.infer<typeof assetWriteContextSchema>;
+export const assetPatchSchema = z.object({
+    title: z.string().optional(),
+    data: z.record(z.unknown()).optional(),
+    coverUrl: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    folderId: z.string().nullable().optional(),
+    dramaId: z.string().nullable().optional(),
+    note: z.string().nullable().optional(),
+    source: z.string().nullable().optional(),
+    metadata: z.record(z.unknown()).optional(),
+}).strict();
+export const assetPatchCommandSchema = assetWriteContextSchema.extend({
+    id: z.string().min(1), patch: assetPatchSchema,
+}).strict();
+export const assetWriteReceiptPath = (operationId: string) => ASSET_LIBRARY_PATH + "/write-receipts/" + encodeURIComponent(operationId);
+export const ASSET_WRITE_RECEIPT_ROUTE = `${ASSET_LIBRARY_PATH}/write-receipts/:operationId` as const;
+export type AssetWriteReceipt = {
+    ok: true; asset: Record<string, unknown>; operationId?: string; replayed: boolean;
+    source?: { dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string };
+    sourceRevision?: number;
 };
 export const assetBatchEnvelopeSchema = z.object({
     operationId: z.string().min(1),
