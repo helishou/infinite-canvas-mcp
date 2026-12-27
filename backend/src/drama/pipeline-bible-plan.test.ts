@@ -57,6 +57,7 @@ test("cast_extract：只补后出现且无外貌的设定，已有角色不覆�
             }
             return { ok: true };
         };
+        (f.pipeline as any).registerNewSharedAsset = async (_drama: string, _episode: string, op: unknown) => op;
         (f.pipeline as any).generateText = async () => JSON.stringify({
             characters: [{ name: "旧客", appearance: "不该覆盖的假外貌" }, { name: "新客", appearance: "青年侠客，青衣佩剑" }],
             props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明" }],

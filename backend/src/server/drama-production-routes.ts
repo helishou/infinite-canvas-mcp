@@ -698,6 +698,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             res.json({ ok: true, refresh });
         } catch (error) { handle(res, error); }
     });
+    if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/asset-coverage", (req, res) => {
+        try { res.json({ ok: true, coverage: service.diagnoseDramaAssetCoverage(req.params.dramaId, req.query.catalogOnly === "true") }); }
+        catch (error) { handle(res, error); }
+    });
     if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/bindings", (req, res) => {
         try {
             const segmentId = z.string().min(1).optional().parse(req.query.segmentId);

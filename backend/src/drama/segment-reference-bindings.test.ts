@@ -340,3 +340,10 @@ test("mixed legacy shotInputs cannot re-add a character's cover or attribute a b
     const legacy = deriveSegmentReferenceBindings(formal, mixed, "clip", ["s"], [{ id: "s", scene_id: "ENV_A" }]);
     assert.deepEqual(legacy.bindings.map(row => row.assetId), [SCENE_A, CHAR_1, CHAR_2, PROP]);
 });
+
+test("voice-only character explicitly marked on a shot never receives a visual reference", () => {
+    const {source,director}=fixture();
+    const shots=[{id:"voice-shot",scene_id:"ENV_A",offscreen_character_ids:["CHAR_1"],dialogues:[{speaker:"崇良",text:"听见了吗？"}]}];
+    const result=deriveSegmentReferenceBindings(source,director,"voice",["voice-shot"],shots);
+    assert.ok(!result.bindings.some(b=>b.assetId===CHAR_1));
+});

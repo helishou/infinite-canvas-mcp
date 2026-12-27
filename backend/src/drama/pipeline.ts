@@ -80,6 +80,7 @@ import { deriveSegmentReferenceBindings, alignPromptPictures } from "./segment-r
 import { applySegmentReferenceOverrides, reconcileFormalCharacterGroupSelections } from "./clip-inputs.js";
 import { entityStorageMap } from "./reference-storage.js";
 import { characterRefsOf, propRefsOf } from "./shot-refs.js";
+import { assetCoverage } from "./asset-coverage.js";
 import { checkPromptLength, type PromptLengthCheck } from "../canvas/model-video-capability.js";
 import { productionSceneEntries, readEpisodeStoryBeats } from "@basketikun/canvas-agent/drama/production-contract";
 import { dramaVideoResolutionToH3, dramaVideoPixels, type DramaVideoAspectRatio, type DramaVideoResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -237,6 +238,14 @@ function skillInstructionFromMarkdown(content: string, title: string): string {
 }
 
 /** 环境性失败：恢复环境后应自动重排，不该把整条段级链永久卡死。 */
+const sharedImageClaims = new Map<string, Promise<string>>();
+export async function shareAssetImageInFlight(key: string, operation: () => Promise<string>): Promise<string> {
+    const pending = sharedImageClaims.get(key);
+    if (pending) return pending;
+    const task = Promise.resolve().then(operation);
+    sharedImageClaims.set(key, task);
+    try { return await task; } finally { if (sharedImageClaims.get(key) === task) sharedImageClaims.delete(key); }
+}
 const RECOVERABLE_FAILURE_PATTERN = /RESOURCE_BUSY_CIRCUIT|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|提交 ComfyUI 工作流失败|HTTP 5\d\d|engine offline/i;
 /** 同一作业每进程最多自愈次数：引擎长期离线时不无限重排。 */
 const MAX_BLOCKER_RECOVERIES = 5;
@@ -353,7 +362,7 @@ export function buildReusedCharacterSeeds(known: KnownCharacter[], hash: (value:
         const assetId = item.id || `asset-character-${hash(`character:${item.name}`)}`;
         const appearance = `「${item.name}」的参考图，复用本剧已建档设定。`;
         const shared = sharedSources
-            ? [item.name, ...item.aliases].map(alias => sharedSources.get(normalizeName(alias))).find(Boolean)
+            ? [item.name, ...item.aliases].map(alias => sharedSources.get(normalizeName(alias))).find(candidate => candidate?.assetId === item.id)
             : undefined;
         return {
             registry: { id: entityId, name: item.name, aliases: item.aliases },
@@ -893,6 +902,9 @@ export function registerStoryboardSubjects(
             const usages: Array<Record<string, unknown>> = [];
             for (const raw of Array.isArray(shot.characters) ? shot.characters.map(String) : []) {
                 if (subjects.has(raw)) usages.push(usageOf(raw, "visible", "identity"));
+            }
+            for (const raw of Array.isArray(shot.offscreen_character_ids) ? shot.offscreen_character_ids.map(String) : []) {
+                if (subjects.get(raw)?.kind === "character" && !usages.some(u => u.subjectId === raw)) usages.push({ subjectId: raw, presentation: "offscreen_voice" });
             }
             const sceneId = String(shot.scene_id || "");
             if (subjects.has(sceneId)) usages.push(usageOf(sceneId, "state_context", "environment"));
@@ -2720,53 +2732,65 @@ export class DramaPipeline {
     private async extractLateAssets(episodeId: string, dramaId: string, jobId?: string): Promise<number> {
         const production = (await this.getProduction(episodeId)).production as any;
         const source = (production?.draft?.director?.source || {}) as Record<string, any>;
-        const planRows = [
-            ...(Array.isArray(source.asset_plan) ? source.asset_plan : []),
-            ...(Array.isArray(source.asset_cards) ? source.asset_cards : []),
-        ] as Array<Record<string, any>>;
-        const known = new Set(planRows.flatMap(row => [row.asset_name, row.name, row.appearance ? row.asset_name : ""]
-            .map(name => textOf(name).toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "")).filter(Boolean)));
-        const speakers = [...new Set((Array.isArray(source.shots) ? source.shots : [])
-            .map((shot: any) => textOf(shot?.speaker)).filter(Boolean))];
-        const scenes = [...new Set((Array.isArray(source.shots) ? source.shots : [])
-            .map((shot: any) => textOf(shot?.scene)).filter(Boolean))];
-        const missing = [...speakers, ...scenes].filter(name => !known.has(name.toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "")));
+        const planRows = rowsOf(source.asset_plan);
+        const coverage = assetCoverage(source, production?.draft?.director?.shotInputs || {});
+        const repairs = coverage.filter(d => d.status === "missing" && d.assetId && planRows.some(p => String(p.id || p.asset_id) === d.assetId && ["character","scene","prop"].includes(String(p.kind || p.asset_kind))) && !rowsOf(source.asset_cards).some(c => String(c.id || c.asset_id) === d.assetId))
+            .map(d => {
+                const plan = planRows.find(p => String(p.id || p.asset_id) === d.assetId)!;
+                return { type: "patch_director_source", entity: "asset_card", id: d.assetId,
+                    patch: { prompt: String(plan.description || plan.purpose || d.name), target_skill: "im2-clean-image", source_repository: "im2-image-skills" } };
+            });
+        if (repairs.length) {
+            await this.productionOps(episodeId, Number(production?.revision || 0), repairs);
+            return repairs.length + await this.extractLateAssets(episodeId, dramaId, jobId);
+        }
+        const missing = coverage.filter(d => d.status === "missing" && !d.assetId);
+        if (!missing.length) return 0;
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const synopsis = String(episodeRes?.episode?.synopsis || "");
-        if (!missing.length || !synopsis) return 0;
-        // 等待原因真值：补全期间给本集资产作业打标记，video/segment_video 的队列行据此显示
-        // 「等待补全后出现角色、道具或场景的外貌」（影策 dramaVideoWaitReason 同源语义）。
-        if (jobId) this.store.setJobRecovery(jobId, { lateAssetsPending: missing });
+        if (!synopsis) throw new Error("ASSET_COVERAGE_NO_SYNOPSIS: 缺少分集剧本，无法补齐资产");
+        if (jobId) this.store.setJobRecovery(jobId, { lateAssetsPending: missing.map(d => `${d.kind}:${d.name}`) });
         const prompt = buildAssetExtractPrompt({
-            chapterTitle: String(episodeRes?.episode?.title || ""),
-            synopsis, speakers, scenes,
+            chapterTitle: String(episodeRes?.episode?.title || ""), synopsis,
+            speakers: missing.filter(d => d.kind === "character").map(d => d.name),
+            scenes: missing.filter(d => d.kind === "scene").map(d => d.name),
+            props: missing.filter(d => d.kind === "prop").map(d => d.name),
             existingNames: planRows.map(row => textOf(row.asset_name || row.name)).filter(Boolean),
         });
-        const raw = await this.generateText([prompt.system, "", prompt.user].join("\n"), {
-            model: this.optionsOf(dramaId).assetExtractModel,
-            reasoningEffort: this.optionsOf(dramaId).textThinking?.extract,
-        }, dramaId, jobId);
-        const extracted = parseAssetExtract(raw).filter(asset => {
-            const key = asset.name.toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "");
-            // 只补新名字：已建档的（含别名归一）一律跳过，绝不覆盖用户已有外貌。
-            return !known.has(key) && missing.some(name => name.toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "") === key);
-        });
-        if (!extracted.length) return 0;
-        const ops = extracted.map((asset) => {
-            const id = `asset-${asset.kind}-${this.shortHash(`${asset.kind}:${asset.name}`)}`;
-            const entityId = asset.kind === "prop" ? "" : `entity-${asset.kind}-${this.shortHash(asset.name)}`;
-            return {
-                type: "create_manual_director_asset",
-                assetPlan: { id, kind: asset.kind, asset_name: asset.name, ...(entityId ? { entity_id: entityId } : {}),
-                    version: "v1", description: asset.appearance, purpose: asset.appearance, depends_on: [], status: "planned" },
-                assetCard: { id, asset_id: id, asset_kind: asset.kind, target_skill: "im2-clean-image",
-                    source_repository: "im2-image-skills", asset_version: "v1", prompt: asset.appearance, references: [] },
-            };
-        });
-        await this.productionOps(episodeId, Number(production?.revision || 0), ops);
-        if (jobId) this.store.setJobRecovery(jobId, { lateAssetsPending: [] }); // 补完即清，不让后续阶段一直显示等待
-        this.store.log(dramaId, `cast_extract 补齐 ${ops.length} 项后出现设定（只填空，不覆盖已有）`, "info", episodeId, jobId || null);
-        return ops.length;
+        try {
+            const raw = await this.generateText([prompt.system, "", prompt.user].join("\n"), {
+                model: this.optionsOf(dramaId).assetExtractModel,
+                reasoningEffort: this.optionsOf(dramaId).textThinking?.extract,
+            }, dramaId, jobId);
+            const results = parseAssetExtract(raw);
+            const extracted = missing.map(d => {
+                const found = results.filter(asset => asset.kind === d.kind && asset.name.normalize("NFKC").trim() === d.name.normalize("NFKC").trim());
+                if (found.length !== 1) throw new Error(`ASSET_COVERAGE_INCOMPLETE: ${d.kind}:${d.name} 未获得唯一有效设定`);
+                return found[0];
+            });
+            const ops = extracted.map((asset, index) => {
+                const existingEntityId = missing[index].entityId;
+                const id = `asset-${asset.kind}-${createHash("sha256").update(JSON.stringify([dramaId, episodeId, asset.kind, asset.name])).digest("hex").slice(0, 24)}`;
+                const entityId = asset.kind === "prop" ? "" : existingEntityId || `entity-${asset.kind}-${this.shortHash(asset.name)}`;
+                return {
+                    type: "create_manual_director_asset",
+                    ...(existingEntityId ? { attachExistingEntity: true } : {}),
+                    assetPlan: { id, kind: asset.kind, asset_name: asset.name, ...(asset.kind !== "prop" ? { entity_id: entityId } : {}),
+                        version: "v1", description: asset.appearance, purpose: asset.appearance, depends_on: [], status: "planned" },
+                    assetCard: { id, asset_id: id, asset_kind: asset.kind, target_skill: "im2-clean-image",
+                        source_repository: "im2-image-skills", asset_version: "v1", prompt: asset.appearance, references: [] },
+                    ...(entityId ? { registryKind: asset.kind, registryEntity: { id: entityId, name: asset.name, description: asset.appearance,
+                        ...(asset.voice ? { voice_description: asset.voice } : {}) } } : {}),
+                };
+            });
+            const sharedOps = [];
+            for (const op of ops) sharedOps.push(await this.registerNewSharedAsset(dramaId, episodeId, op));
+            await this.productionOps(episodeId, Number(production?.revision || 0), sharedOps);
+            this.store.log(dramaId, `cast_extract 补齐 ${ops.length} 项后出现设定（只填空，不覆盖已有）`, "info", episodeId, jobId || null);
+            return ops.length;
+        } finally {
+            if (jobId) this.store.setJobRecovery(jobId, { lateAssetsPending: [] });
+        }
     }
 
     /** 剧目级 plan 作业（影策 DramaJobPlan）：按章节分批建集，复用服务端 episode-grouping-auto。 */
@@ -2980,13 +3004,15 @@ export class DramaPipeline {
                         const name = textOf(meta.characterName || node.title);
                         if (!name) continue;
                         const aliases = Array.isArray(meta.characterAliases) ? meta.characterAliases.map(textOf).filter(Boolean) : [];
-                        const assetId = textOf(meta.productionAssetId || meta.sharedLibraryAssetId || meta.characterAssetId || node.id);
+                        const assetId = textOf(meta.sharedLibraryAssetId || meta.productionAssetId || meta.characterAssetId);
+                        if (!assetId || !known.some(item => item.id === assetId)) continue;
                         const source = { dramaId, assetId, sourceProjectId: sharedId, sourceNodeId: String(node.id) };
                         for (const alias of [name, ...aliases]) {
                             const key = normalizeName(alias);
                             if (!key || !storyText.includes(key)) continue;
                             sharedSources = sharedSources || new Map();
                             if (!sharedSources.has(key)) sharedSources.set(key, source);
+                            else if (sharedSources.get(key)?.sourceNodeId !== source.sourceNodeId) sharedSources.delete(key);
                         }
                     }
                 }
@@ -3326,7 +3352,7 @@ export class DramaPipeline {
                     if (node) lookAssets[planId] = { ...(current || {}), nodeId: node.id };
                 }
             }
-            cleared.source.subject_registry = registerStoryboardSubjects(source, ops, episodeId, canvasId, lookAssets);
+            cleared.source.subject_registry = registerStoryboardSubjects(cleared.source, ops, episodeId, canvasId, lookAssets);
             // The old graph still exists here; preserve reference intent only
             // where the candidate graph proves a matching Shot/source event.
             const candidateDirector = { ...cleared, source: { ...cleared.source,
@@ -3387,46 +3413,6 @@ export class DramaPipeline {
     }
 
     /**
-     * 共享资产画布里已归档的真实参考图索引：kind + 规范化名称/别名 → storageKey。
-     * 剧目共享资产（角色定妆图、场景空镜、道具设定图）本来就是给全剧各集复用的；
-     * 旧实现只看分集画布实体节点 + draft.assets，导致共享画布已有图时每集仍重复出图、重复计费。
-     * 这里只读画布已公开的 metadata 与真实 storageKey，不生成也不猜；读不到时退回原逻辑。
-     */
-    private async sharedAssetImageIndex(dramaId: string): Promise<Map<string, { storageKey: string; name: string }>> {
-        const index = new Map<string, { storageKey: string; name: string }>();
-        try {
-            const dramaRes = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}`);
-            const sharedId = String(dramaRes?.drama?.sharedAssetCanvasId || "").trim();
-            if (!sharedId) return index;
-            const shared = await this.getCanvasProject(sharedId);
-            const nodes = Array.isArray(shared?.nodes) ? shared.nodes as Array<Record<string, any>> : [];
-            for (const node of nodes) {
-                const kind = String(node?.type || "").trim();
-                if (!["character", "scene", "prop"].includes(kind)) continue;
-                const meta = (node?.metadata || {}) as Record<string, any>;
-                const rawImages = kind === "character"
-                    ? (Array.isArray(meta.characterImages) ? meta.characterImages : [])
-                    : [kind === "scene" ? meta.sceneImage : meta.propImage].filter(Boolean);
-                const image = rawImages[Number(meta.characterPrimaryIndex || 0)] || rawImages[0];
-                // 共享资产节点的真图在 metadata.storageKey（见 sharedAssetStorageMap）；
-                // 只读 characterImages/sceneImage 会漏掉全部 canonical 共享卡 → 复用恒为 0。
-                const storageKey = String(meta.storageKey || image?.storageKey || image?.content || "").trim();
-                if (!/^image:/.test(storageKey)) continue; // 只要真实归档媒体，不认裸 URL/占位串
-                const names = [node.title, meta.characterName, meta.sceneName, meta.propName,
-                    ...(Array.isArray(meta.aliases) ? meta.aliases : []), ...(Array.isArray(meta.aliasNames) ? meta.aliasNames : [])]
-                    .map((value: unknown) => cleanName(value)).filter(Boolean) as string[];
-                for (const name of names) {
-                    const key = `${kind}:${name}`;
-                    if (!index.has(key)) index.set(key, { storageKey, name });
-                }
-            }
-        } catch (error) {
-            this.store.log(dramaId, `共享资产参考图索引读取失败（不阻断，本集按原逻辑出图）：${errText(error)}`, "warn");
-        }
-        return index;
-    }
-
-    /**
      * 幂等确保剧目级共享资产画布存在并回填 drama_projects.shared_asset_canvas_id（方案A 共享层初始化）。
      * 全自动 runAssets 是资产阶段统一入口；老剧目 shared_asset_canvas_id 为空时 manualCharacterSource
      * 的共享 canonical 隐式解析会被整段跳过、跨集同名角色落到 CHARACTER_ALREADY_IN_PRODUCTION。
@@ -3447,6 +3433,58 @@ export class DramaPipeline {
             this.store.log(dramaId, `共享资产画布初始化失败（不阻断本集出图，共享复用退回原逻辑）：${errText(error)}`, "warn");
             return "";
         }
+    }
+
+    private async registerNewSharedAsset(dramaId: string, episodeId: string, op: Record<string, any>): Promise<Record<string, any>> {
+        const sharedId = await this.ensureSharedAssetCanvas(dramaId);
+        if (!sharedId) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法初始化共享资产画布");
+        const plan = op.assetPlan, kind = plan.kind, id = plan.id;
+        const coveragePath = `/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage?catalogOnly=true`;
+        const coverage = await this.request("GET", coveragePath);
+        if (!Array.isArray(coverage?.coverage?.catalog)) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法读取权威共享目录");
+        const catalog = rowsOf(coverage.coverage.catalog).filter(c => c.kind === kind);
+        const exact = catalog.filter(c => c.assetId === id);
+        if (exact.length > 1 || exact.length === 1 && exact[0].sourceRole !== "canonical")
+            throw new Error(`SHARED_SOURCE_AMBIGUOUS: ${kind}:${plan.asset_name}`);
+        let canonical = exact[0];
+        if (!canonical) {
+            const wanted = String(plan.asset_name).normalize("NFKC").trim().toLocaleLowerCase();
+            if (catalog.some(c => [c.name, ...listOf(c.aliases)].some(n => String(n).normalize("NFKC").trim().toLocaleLowerCase() === wanted)))
+                throw new Error(`SHARED_SOURCE_AMBIGUOUS: ${kind}:${plan.asset_name} 已有同名来源，请明确选择`);
+            const now = new Date().toISOString();
+            // createOnly prevents a concurrent user edit from being overwritten.
+            const asset = { id, kind, dramaId, title: plan.asset_name, coverUrl: "", tags: [], folderId: null, note: null,
+                source: "pipeline", metadata: {}, data: { name: plan.asset_name, description: plan.description,
+                    ...(kind === "character" ? { aliases: op.registryEntity?.identity?.aliasNames || [], voiceDescription: op.registryEntity?.voice_description || "", images: [], primaryIndex: 0 } : {}) },
+                createdAt: now, updatedAt: now, createOnly: true, operationId: randomUUID() };
+            try { await this.request("POST", "/canvas/assets", asset); }
+            catch (error) {
+                // A lost write or concurrent creation is recoverable by rereading the exact ID,
+                // never by repeating an overwrite or guessing a same-named card.
+                const again = await this.request("GET", coveragePath);
+                const matches = rowsOf(again?.coverage?.catalog).filter(c => c.kind === kind && c.assetId === id && c.sourceRole === "canonical");
+                if (matches.length !== 1) throw error;
+            }
+            const refreshed = await this.request("GET", coveragePath);
+            const matches = rowsOf(refreshed?.coverage?.catalog).filter(c => c.kind === kind && c.assetId === id && c.sourceRole === "canonical");
+            if (matches.length !== 1) throw new Error(`SHARED_SOURCE_UNVERIFIED: ${id}`);
+            canonical = matches[0];
+        }
+        // Same ID is the precondition, but check every tuple component and kind before authoring.
+        if (canonical.dramaId !== dramaId || canonical.sourceProjectId !== sharedId || !canonical.sourceNodeId || canonical.assetId !== id)
+            throw new Error(`SHARED_SOURCE_CONFLICT: ${id}`);
+        const sharedBase = `/canvas/projects/${encodeURIComponent(sharedId)}/production`;
+        const current = await this.request("GET", sharedBase);
+        const source = current?.production?.draft?.director?.source;
+        if (!rowsOf(source?.asset_plan).some(p => String(p.id || p.asset_id) === id)) {
+            await this.request("POST", sharedBase + "/ops", {
+                operationId: randomUUID(), expectedRevision: Number(current?.production?.revision || 0),
+                ops: [{ ...Object.fromEntries(Object.entries(op).filter(([key]) => key !== "attachExistingEntity")), assetPlan: { ...plan, canvas_scope: "shared" } }],
+            });
+        }
+        return { ...op, assetPlan: { ...plan, canvas_scope: "episode", sharedSource: {
+            dramaId, assetId: id, sourceProjectId: sharedId, sourceNodeId: canonical.sourceNodeId,
+        } } };
     }
 
     /**
@@ -3475,7 +3513,11 @@ export class DramaPipeline {
         // 已建好资产计划的分集（script 阶段建档 / 老剧目），直接以 asset_plan 为准生成参考图，
         // 保证「所有已规划资产都出图」且 id 稳定；只有完全没有资产计划时才走 LLM 提取兜底。
         // 老问题：每次重跑都重新 LLM 提取，列表不稳定 → 部分角色永远漏图、且算出的 id 与老卡漂移。
-        const initialProduction = (await this.getProduction(episodeId)).production as any;
+        let initialProduction = (await this.getProduction(episodeId)).production as any;
+        if (rowsOf(initialProduction?.draft?.director?.source?.asset_plan).length) {
+            const late = await this.extractLateAssets(episodeId, dramaId, jobId);
+            if (late) initialProduction = (await this.getProduction(episodeId)).production as any;
+        }
         const initialSource = initialProduction?.draft?.director?.source || {};
         const initialPlan = [
             ...(Array.isArray(initialSource.asset_plan) ? initialSource.asset_plan : []),
@@ -3492,8 +3534,9 @@ export class DramaPipeline {
             for (const row of initialPlan) {
                 const kind = String(row?.kind || row?.asset_kind || "").trim();
                 const name = String(row?.asset_name || row?.name || "").trim();
-                if (!kind || !name || seen.has(`${kind}:${name}`)) continue;
-                seen.add(`${kind}:${name}`);
+                const stableId = String(row.id || row.asset_id || "");
+                if (!kind || !name || !stableId || seen.has(stableId)) continue;
+                seen.add(stableId);
                 const cardPrompt = String(row?.prompt || "").trim();
                 const desc = String(row?.description || row?.purpose || "").trim();
                 const reg = registry.find((r) => String(r?.id || "") === String(row?.entity_id || "") || String(r?.name || "") === name);
@@ -3514,7 +3557,7 @@ export class DramaPipeline {
                     ...(reg?.voice_description ? { voice: String(reg.voice_description) } : {}),
                     ...(kind === "character" && aliases.length ? { aliases } : {}),
                     forcedId: String(row?.id || row?.asset_id || ""),
-                    ...(kind === "character" && String(row?.entity_id || "") ? { entityId: String(row.entity_id) } : {}),
+                    ...(kind !== "prop" && String(row?.entity_id || "") ? { entityId: String(row.entity_id) } : {}),
                 });
             }
             // 本集计划只有场景/道具时，过去会跳过整段跨集复用，导致角色 registry 空、
@@ -3556,8 +3599,7 @@ export class DramaPipeline {
                 const entityId = textOf(scene?.id);
                 const name = textOf(scene?.name || scene?.location || scene?.scene_name);
                 if (!entityId || !name || plannedSceneEntities.has(entityId)) continue;
-                if (assets.some(item => item.kind === "scene"
-                    && (textOf(item.entityId) === entityId || normalizeName(item.name) === normalizeName(name)))) continue;
+                if (assets.some(item => item.kind === "scene" && textOf(item.entityId) === entityId)) continue;
                 const appearance = textOf(scene?.description || scene?.prompt_description);
                 assets.push({ kind: "scene", name, appearance: appearance || `「${name}」的场景参考图。`,
                     forcedId: `asset-scene-${this.shortHash(`scene:${name}`)}`, entityId });
@@ -3618,7 +3660,12 @@ export class DramaPipeline {
         const episodeNo = Number((episode as Record<string, any> | undefined)?.episodeNumber || 0);
         const castJobIds = new Map<number, string>();
         assets.forEach((asset, index) => {
-            const key = `${dramaId}:${episodeId}:cast_image:${index}`;
+            const stableKey = asset.forcedId || `${asset.kind}:${asset.name}`;
+            const legacyKey = `${dramaId}:${episodeId}:cast_image:${index}`;
+            const legacy = this.store.job(legacyKey);
+            const legacyPayload = legacy && this.store.jobPayload(legacy);
+            const key = legacyPayload?.assetKind === asset.kind && legacyPayload.assetName === asset.name
+                ? legacyKey : `${dramaId}:${episodeId}:cast_image:${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`;
             castJobIds.set(index, key);
             if (!this.store.job(key)) {
                 this.store.enqueue({ id: key, dramaId, episodeId, kind: "cast_image", stage: "cast_image", priority: 0, dedupeKey: key,
@@ -3632,7 +3679,7 @@ export class DramaPipeline {
         const assetImageRules = await learnedRulesCompact(["asset"], 1000);
         type PendingImage = { assetId: string; kind: string; name: string; entityId: string; prompt: string; assetIndex?: number;
             /** 已接共享来源：必须在共享画布 canonical 节点生成，不能写分集引用节点。 */
-            shared?: boolean };
+            shared?: boolean; sharedSource?: {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string} };
         const pending: PendingImage[] = [];
         // 幂等判据的第二真值源：画布实体节点上的参考图（characterImages / sceneImage / propImage）。
         // 只认制作稿 director.assets[id].storageKey 会在 compile/apply 重建 assets 清空后把 8 张现成图当成「没生成」，
@@ -3644,11 +3691,8 @@ export class DramaPipeline {
         let reused = 0;
         let created = 0;
         // 共享画布已有定妆/场景/道具图时直接复用，不给全集重复下单生图。
-        const sharedImages = await this.sharedAssetImageIndex(dramaId);
 
-        const voiceByName = new Map<string, string>();
         for (const [assetIndex, asset] of assets.entries()) {
-            if (asset.kind === "character" && asset.voice) voiceByName.set(asset.name, asset.voice);
             // 每条重取 revision（乐观锁）；同名同类型跳过（只填空不覆盖）。
             const production = (await this.getProduction(episodeId)).production as any;
             const source = production?.draft?.director?.source || {};
@@ -3656,22 +3700,20 @@ export class DramaPipeline {
             const planRows = [...(Array.isArray(source.asset_plan) ? source.asset_plan : []), ...(Array.isArray(source.asset_cards) ? source.asset_cards : [])];
             // 老剧目的 asset_plan.id 早期是随机 hash，不是 asset-{kind}-{hash(name)} 规则；
             // 若只按新规则算 id，会给同一设定建新卡、图写到新 id，前端按老 asset_plan.id 查不到 → 显示「未生成」。
-            // 修复：按「同名同类型」复用已有条目 id（精确同名优先，其次互相包含兼容「会试墨卷」vs「柳文卿会试墨卷」）。
+            // 已知资产优先精确 ID；不得按子串猜测身份。
             const kindOfRow = (row: any) => String(row?.kind || row?.asset_kind || "").trim();
             const nameOfRow = (row: any) => String(row?.asset_name || row?.name || "").trim();
             const exactRow = planRows.find((row: any) => kindOfRow(row) === asset.kind && nameOfRow(row) === asset.name) as Record<string, any> | undefined;
-            const partialRow = exactRow ? undefined : planRows.find((row: any) => {
-                const rn = nameOfRow(row);
-                return kindOfRow(row) === asset.kind && rn && (rn.includes(asset.name) || asset.name.includes(rn));
-            }) as Record<string, any> | undefined;
-            const reuseRow = exactRow || partialRow;
+            const matchingPlans = rowsOf(source.asset_plan).filter(row => kindOfRow(row) === asset.kind && nameOfRow(row) === asset.name);
+            if (!asset.forcedId && matchingPlans.length > 1) throw new Error(`ASSET_COVERAGE_AMBIGUOUS: ${asset.kind}:${asset.name}`);
+            const reuseRow = asset.forcedId ? planRows.find(row => String(row.id || row.asset_id || "") === asset.forcedId) : exactRow;
             // forcedId：资产来自现有 asset_plan 时直接用它的 id（最稳，零漂移）；LLM 兜底提取时按名字复用/新算。
             const id = String(asset.forcedId || "")
                 || (reuseRow
                     ? String(reuseRow.id || reuseRow.asset_id || `asset-${asset.kind}-${this.shortHash(`${asset.kind}:${asset.name}`)}`)
-                    : `asset-${asset.kind}-${this.shortHash(`${asset.kind}:${asset.name}`)}`);
-            const existingRow = (planRows.find((row: any) => String(row?.id || row?.asset_id || "") === id) || reuseRow) as Record<string, any> | undefined;
-            const entityId = asset.kind === "prop" ? "" : textOf(asset.entityId) || `entity-${asset.kind}-${this.shortHash(asset.name)}`;
+                    : `asset-${asset.kind}-${createHash("sha256").update(JSON.stringify([dramaId, episodeId, asset.kind, asset.name])).digest("hex").slice(0, 24)}`);
+            let existingRow = (planRows.find((row: any) => String(row?.id || row?.asset_id || "") === id) || reuseRow) as Record<string, any> | undefined;
+            const entityId = asset.kind === "prop" ? id : textOf(asset.entityId) || `entity-${asset.kind}-${this.shortHash(asset.name)}`;
 
             if (!existingRow) {
                 const op: Record<string, unknown> = {
@@ -3680,7 +3722,7 @@ export class DramaPipeline {
                         id,
                         kind: asset.kind,
                         asset_name: asset.name,
-                        ...(entityId ? { entity_id: entityId } : {}),
+                        ...(asset.kind !== "prop" ? { entity_id: entityId } : {}),
                         version: "v1",
                         description: asset.appearance,
                         purpose: asset.appearance,
@@ -3707,7 +3749,11 @@ export class DramaPipeline {
                         ...(asset.voice ? { voice_description: asset.voice } : {}),
                         ...(asset.aliases?.length ? { identity: { aliasNames: asset.aliases, aliases: asset.aliases } } : {}) };
                 }
-                await this.productionOps(episodeId, production.revision, [op]);
+                if (asset.kind !== "prop" && rowsOf(source[asset.kind === "scene" ? "scene_registry" : "character_registry"]).some(row => String(row.id) === entityId))
+                    op.attachExistingEntity = true;
+                const sharedOp = await this.registerNewSharedAsset(dramaId, episodeId, op);
+                await this.productionOps(episodeId, production.revision, [sharedOp]);
+                existingRow = sharedOp.assetPlan;
                 created += 1;
             }
 
@@ -3717,31 +3763,19 @@ export class DramaPipeline {
             // 幂等：制作稿已写回 storageKey，或画布实体节点上已有参考图（compile/apply 会把 draft.assets 清空，
             // 只看 draft 会把现成图当成没生成）。两种真值任一存在就跳过重出，计入 skipped 而不是失败。
             const skipEntity = findPipelineAssetEntityNode(skipNodes, { kind: asset.kind, name: asset.name, entityId });
-            const skipEntityNode = skipEntity ? skipNodes.find(node => String(node.id || "") === skipEntity.id) : null;
-            if (assetHasReference({ draftStorageKey: String((director.assets as Record<string, any> | undefined)?.[id]?.storageKey || ""), node: skipEntityNode })) {
-                skipped += 1;
+            const sharedRef = existingRow?.sharedSource;
+            const currentNodes = sharedRef ? ((await this.getCanvasProject(String(sharedRef.sourceProjectId)))?.nodes || []) as Array<Record<string, any>> : skipNodes;
+            const skipEntityNode = sharedRef ? currentNodes.find(node => node.id === sharedRef.sourceNodeId && node.type === asset.kind)
+                : skipEntity ? skipNodes.find(node => String(node.id || "") === skipEntity.id) : null;
+            if (sharedRef && (!skipEntityNode || sharedRef.dramaId !== dramaId)) throw new Error(`SHARED_SOURCE_MISSING: ${id} 共享来源不存在或类型不一致`);
+            if (assetHasReference({ draftStorageKey: sharedRef ? "" : String((director.assets as Record<string, any> | undefined)?.[id]?.storageKey || ""), node: skipEntityNode })) {
+                if (existingRow?.sharedSource) reused += 1; else skipped += 1;
                 const castJobId = castJobIds.get(assetIndex);
                 if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
                 continue;
             }
-            // 共享资产画布已归档的同类参考图直接采用：bind-image 会核验媒体真实存在并算 sha256，
-            // 同时写回制作稿与实体节点，下游 H3 段拿到的是同一张图，不再重复下单生成。
-            const sharedHit = sharedImages.get(`${asset.kind}:${cleanName(asset.name)}`)
-                || (asset.aliases || []).map((alias) => sharedImages.get(`${asset.kind}:${cleanName(alias)}`)).find(Boolean);
-            if (sharedHit && skipEntityNode) {
-                try {
-                    await this.request("POST", "/drama/pipeline/assets/bind-image", {
-                        episodeId, assetId: id, nodeId: skipEntityNode.id, storageKey: sharedHit.storageKey,
-                    });
-                    this.store.log(dramaId, `资产 ${id} 复用共享画布参考图（${sharedHit.name}）：${sharedHit.storageKey}`);
-                    reused += 1;
-                    const castJobId = castJobIds.get(assetIndex);
-                    if (castJobId) this.store.setSegmentJobState(castJobId, "succeeded", null, null, new Date().toISOString());
-                    continue;
-                } catch (error) {
-                    this.store.log(dramaId, `资产 ${id} 复用共享参考图失败，改走生成：${errText(error)}`, "warn");
-                }
-            }
+            // Shared references are write-through only after the exact identity has been adopted.
+            // A display-name match alone must never copy another character/scene/prop image.
             const rawPrompt = String(existingRow?.prompt || "").trim();
             // view_layout 写回在 asset_cards，asset_plan 里可能残留旧值；优先从 asset_cards 读，避免读到旧快照。
             const cardRow = (Array.isArray(source.asset_cards) ? source.asset_cards : []).find((r: any) => String(r?.id || r?.asset_id || "") === id) as Record<string, any> | undefined;
@@ -3768,38 +3802,7 @@ export class DramaPipeline {
             if (!prompt) { this.store.log(dramaId, `资产 ${id} 没有可用提示词，跳过参考图生成`, "warn"); continue; }
             this.store.log(dramaId, `资产 ${id} 参考图方案=${scheme}（横版16:9）· 提示词来源=${rendered.usedTemplate ? "剧目模板" : "内置方案模板"}`);
             pending.push({ assetId: id, kind: kindStr, name: String(asset.name || ""), entityId, prompt, assetIndex,
-                ...(existingRow?.sharedSource ? { shared: true } : {}) });
-        }
-
-        // 声线描述是共享资产字段：资产库卡片和视频提示词都读共享节点的 characterVoiceDescription。
-        // 提取阶段只把它写进分集 character_registry，这里补写到共享画布，避免"生成了却看不到、也进不了提示词"。
-        if (voiceByName.size) {
-            try {
-                const dramaRes = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}`);
-                const sharedId = String(dramaRes?.drama?.sharedAssetCanvasId || "");
-                if (sharedId) {
-                    const sharedProject = await this.getCanvasProject(sharedId);
-                    const nodes = (Array.isArray(sharedProject?.nodes) ? sharedProject.nodes : []) as Array<Record<string, any>>;
-                    const operations: Array<Record<string, unknown>> = [];
-                    for (const node of nodes) {
-                        if (String(node?.type || "") !== "character") continue;
-                        const name = String(node?.metadata?.characterName || node?.title || "");
-                        const voice = voiceByName.get(name);
-                        if (!voice || String(node?.metadata?.characterVoiceDescription || "") === voice) continue;
-                        operations.push({ type: "update_node", id: String(node.id), metadata: { characterVoiceDescription: voice } });
-                    }
-                    if (operations.length) {
-                        await this.request("POST", `/canvas/projects/${encodeURIComponent(sharedId)}/ops`, {
-                            operationId: randomUUID(),
-                            expectedRevision: Number(sharedProject?.revision || 0),
-                            operations,
-                        });
-                        this.store.log(dramaId, `角色声线描述已同步到共享画布 ${operations.length} 项`);
-                    }
-                }
-            } catch (error) {
-                this.store.log(dramaId, `角色声线同步共享画布失败（不阻断）：${errText(error)}`, "warn");
-            }
+                ...(existingRow?.sharedSource ? { shared: true, sharedSource: existingRow.sharedSource } : {}) });
         }
 
         const assetOpts = this.optionsOf(dramaId);
@@ -3871,14 +3874,11 @@ export class DramaPipeline {
         this.store.log(dramaId, `assets 段完成：建档 ${created} 项，跳过 ${skipped} 项（已有参考图），复用共享资产 ${reused} 项，参考图 ${generated} 张成功 / ${imageFailed} 张失败`);
         // assets 真图已写回 draft/assets 与实体节点；新版制作台不走编译门禁，只需再投影一次
         // 让画布 Clip 拿到最新参考图，旧 compile/apply 会在这里把缺图资产变成整集硬失败。
-        // cast_extract：后出现且无外貌的说话人/场景只补空格，不覆盖已有设定（影策 late assets）。
-        try {
-            const late = await this.extractLateAssets(episodeId, dramaId, jobId);
-            if (late) this.store.log(dramaId, `本集补提 ${late} 项后出现设定，等待其参考图生成`, "info", episodeId, jobId || null);
-        } catch (error) {
-            if (jobId) this.store.setJobRecovery(jobId, { lateAssetsPending: [] }); // 失败也清标记，避免永久等待
-            this.store.log(dramaId, `cast_extract 失败（不阻断已建档资产）：${errText(error)}`, "warn", episodeId, jobId || null);
-        }
+        const finalProduction = (await this.getProduction(episodeId)).production as any;
+        const finalDirector = finalProduction?.draft?.director;
+        const missingCoverage = assetCoverage(finalDirector?.source || {}, finalDirector?.shotInputs || {})
+            .filter(d => d.shotIds.length > 0 && d.status !== "registered");
+        if (missingCoverage.length) throw new Error(`ASSET_COVERAGE_UNRESOLVED: ${missingCoverage.map(d => `${d.kind}:${d.name} (${d.status})`).join("、")}`);
         if (episode.canvasId) await this.promoteAssetsStage(episodeId, jobId);
         // 部分参考图失败时父作业不得假成功：抛错走通用失败臂自动退避重试，
         // 下游 prompts 继续被 assets 未 succeeded 挡住，不再带着缺图静默往下跑。
@@ -3894,19 +3894,29 @@ export class DramaPipeline {
     /** 单资产真实出图 + 写回：定位实体节点 → 生图 → 轮询 → bind-image（真实 storageKey）。
      *  jobId：拿到 taskId 后写回该作业的 task_id（最新一张覆盖前一张，见 runAssets 注释）。 */
     private async generateAssetReference(episodeId: string, canvasId: string, canvasNodes: Array<Record<string, any>>,
-        item: { assetId: string; kind: string; name: string; entityId: string; prompt: string; shared?: boolean }, model: string,
+        item: { assetId: string; kind: string; name: string; entityId: string; prompt: string; shared?: boolean; sharedSource?: {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string} }, model: string,
         imageResolution?: "1k" | "2k" | "4k", dramaId?: string, jobId?: string): Promise<string> {
         if (!model) throw new Error("ASSET_IMAGE_MODEL_MISSING: 请在设置里选择图片模型（ai.config.imageModel）");
         // 已接共享来源：走剧目资产重做接口（后端会落在共享画布 canonical 节点并 adopt 回源），
         // 不在分集引用节点上出图——那样会造出与共享源冲突的第二份真值。
         if (item.shared && dramaId) {
-            const regenerated = await this.request("POST",
-                `/drama/${encodeURIComponent(dramaId)}/assets/${encodeURIComponent(item.assetId)}/regenerate-reference`,
-                { episodeId }) as Record<string, any> | undefined;
-            const sharedKey = String(regenerated?.storageKey || "");
-            if (!sharedKey) throw new Error("ASSET_IMAGE_NO_MEDIA: 共享资产生成没有返回 storageKey");
-            if (jobId && regenerated?.taskId) this.store.markRunning(jobId, String(regenerated.taskId));
-            return sharedKey;
+            const source = item.sharedSource;
+            if (!source || source.dramaId !== dramaId) throw new Error("SHARED_SOURCE_UNVERIFIED: 共享生成缺少完整来源");
+            const key = JSON.stringify([source.dramaId, source.assetId, source.sourceProjectId, source.sourceNodeId]);
+            return shareAssetImageInFlight(key, async () => {
+                const project = await this.getCanvasProject(source.sourceProjectId);
+                const node = rowsOf(project?.nodes).find(n => n.id === source.sourceNodeId && n.type === item.kind);
+                if (!node) throw new Error("SHARED_SOURCE_MISSING: 共享参考节点已不存在");
+                const currentKey = assetEntityReferenceKey(node);
+                if (currentKey.startsWith("image:")) return currentKey;
+                const regenerated = await this.request("POST",
+                    `/drama/${encodeURIComponent(dramaId)}/assets/${encodeURIComponent(item.assetId)}/regenerate-reference`,
+                    { episodeId, model }) as Record<string, any> | undefined;
+                const sharedKey = String(regenerated?.storageKey || "");
+                if (!sharedKey) throw new Error("ASSET_IMAGE_NO_MEDIA: 共享资产生成没有返回 storageKey");
+                if (jobId && regenerated?.taskId) this.store.markRunning(jobId, String(regenerated.taskId));
+                return sharedKey;
+            });
         }
         const entity = findPipelineAssetEntityNode(canvasNodes, { kind: item.kind, name: item.name, entityId: item.entityId });
         if (!entity) throw new Error(`ASSET_IMAGE_ENTITY_MISSING: 找不到 ${item.kind}「${item.name}」的 production-entity 节点`);

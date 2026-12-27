@@ -40,3 +40,13 @@ test("assetHasReference：两处都空 → 需要生成；节点缺 metadata 不
     assert.equal(assetHasReference({ draftStorageKey: "", node: null }), false);
     assert.equal(assetHasReference({}), false);
 });
+
+test("concurrent consumers of the same exact source share one image submission and rejection releases the claim", async () => {
+    const { shareAssetImageInFlight } = await import("./pipeline.js");
+    let submitted = 0;
+    const task = async () => { submitted++; await new Promise(r => setTimeout(r, 15)); return "image:shared"; };
+    assert.deepEqual(await Promise.all([shareAssetImageInFlight("source A",task),shareAssetImageInFlight("source A",task)]),["image:shared","image:shared"]);
+    assert.equal(submitted,1);
+    await assert.rejects(()=>shareAssetImageInFlight("source A",async()=>{throw new Error("offline");}),/offline/);
+    assert.equal(await shareAssetImageInFlight("source A",task),"image:shared"); assert.equal(submitted,2);
+});

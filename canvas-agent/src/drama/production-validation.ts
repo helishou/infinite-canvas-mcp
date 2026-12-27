@@ -373,6 +373,14 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
                 if (options.allowCreate === false) throw Object.assign(new Error(`${entity} ${id} 在旧基线中已存在但当前已删除；历史快照不可用，保留草稿并回读目标`), { code: "BASE_HISTORY_UNAVAILABLE", conflictTargets: [`${entity}:${id}`] });
                 // 允许外部 Agent（如 MCP 调用方）直接创建稳定对象，不再强制要求先由 Acheng 创建。
                 const newItem: Record<string, unknown> = { id };
+                if (entity === "asset_card") {
+                    const matches = (Array.isArray(director.source.asset_plan) ? director.source.asset_plan.map(record) : [])
+                        .filter(plan => String(plan.id || plan.asset_id || "") === id);
+                    if (matches.length === 1 && ["character", "scene", "prop"].includes(String(matches[0].kind || matches[0].asset_kind))) {
+                        const plan = matches[0];
+                        Object.assign(newItem, { asset_id: id, asset_kind: plan.kind || plan.asset_kind, asset_version: plan.version || "v1", references: [], reference_policy: "none" });
+                    }
+                }
                 items.push(newItem);
                 director.source[collection] = items;
             }

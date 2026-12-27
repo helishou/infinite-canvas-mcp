@@ -33,6 +33,8 @@ export type AssetExtractPromptInput = {
     speakers?: string[];
     /** 拆镜草案里出现的场景名（兜底线索）。 */
     scenes?: string[];
+    /** 已有分镜明示的待补道具。 */
+    props?: string[];
     /** 已建档的设定名，要求模型不要重复产出。 */
     existingNames?: string[];
 };
@@ -41,6 +43,7 @@ export function buildAssetExtractPrompt(input: AssetExtractPromptInput) {
     const existing = (input.existingNames || []).filter(Boolean);
     const speakerHint = (input.speakers || []).filter(Boolean);
     const sceneHint = (input.scenes || []).filter(Boolean);
+    const propHint = (input.props || []).filter(Boolean);
     const system = [
         "你是短剧美术设定提取师。从给定分场剧本里提取需要制作参考图的角色、道具、场景。",
         "只输出一个 JSON 对象，不要解释、不要 Markdown 围栏。",
@@ -54,6 +57,7 @@ export function buildAssetExtractPrompt(input: AssetExtractPromptInput) {
         ...(existing.length ? [`5. 以下设定已建档，不要重复产出：${existing.join("、")}。`] : []),
         ...(speakerHint.length ? [`本集说话人线索：${speakerHint.join("、")}。`] : []),
         ...(sceneHint.length ? [`本集场景线索：${sceneHint.join("、")}。`] : []),
+        ...(propHint.length ? [`本集道具线索：${propHint.join("、")}。`] : []),
     ].join("\n");
     const user = [
         `分集标题：${input.chapterTitle}`,

@@ -140,9 +140,9 @@ export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: LayeredI
     return scenes.map(scene => ({
         ...scene,
         beats: scene.beats.map(beat => {
-            const text = [beat.title, beat.action || beat.visual, beat.dialogue, beat.speaker].join(" ");
+            const text = [beat.action || beat.visual, beat.imagePrompt].join(" ");
             const charIds = new Set(beat.characterIds || []);
-            for (const [name, id] of charByName) if (text.includes(name)) charIds.add(id);
+            for (const [name, id] of charByName) if (text.includes(name) && !beat.offscreenCharacterIds?.includes(id)) charIds.add(id);
             const propIds = new Set(beat.propIds || []);
             for (const [name, id] of propByName) if (text.includes(name)) propIds.add(id);
             const sceneId = beat.sceneId || (scene.sceneName ? sceneByName.get(scene.sceneName) || "" : "");
@@ -279,7 +279,7 @@ function sharedTicket(input: LayeredInput): string[] {
 export function buildDecisionPrompt(input: LayeredInput, batch: StoryboardBatch, anchor?: ShotAnchor): { system: string; user: string } {
     const pacingBand = input.pacing || "舒缓";
     const maxSec = Math.max(1, Math.floor(input.maxShotSeconds ?? 5));
-    const schema = `{"scenes":[{"sceneName":"2-10字地名","beats":[{"title":"镜头小标题","action":"本镜一句话可见动作","shotSize":"特写/近景/中景/全景/远景","seconds":数字,"dialogue":"逐字台词或空","speaker":"说话人或空"}]}]}`;
+    const schema = `{"scenes":[{"sceneName":"2-10字地名","beats":[{"title":"镜头小标题","action":"本镜一句话可见动作","shotSize":"特写/近景/中景/全景/远景","seconds":数字,"dialogue":"逐字台词或空","speaker":"说话人或空","offscreen_character_ids":["仅画外发声时按清单填写"]}]}]}`;
     const system = [
         "你是短剧分镜编剧。只拆本批正文，按地点切换拆场，只输出一个合法 JSON 对象，不要解释或围栏。",
         `JSON 结构（严禁输出 demand、imagePrompt、videoPrompt、character_ids、prop_ids、scene_id、sourceQuote 等其它字段）：${schema}`,
@@ -287,7 +287,7 @@ export function buildDecisionPrompt(input: LayeredInput, batch: StoryboardBatch,
         "1. 只写本批正文对应镜头，不补造后文；同地点连续镜头放同一 scenes 条目，地点切换才另起一条。",
         `2. 每镜 seconds 取 2-${maxSec} 秒且不要全给同一个数，节奏「${pacingBand}」；长句沿句号拆连续 beat。`,
         "3. 下方原文台词清单必须逐字填进对应镜的 dialogue；说话人填真实姓名，无对白留空字符串。",
-        "4. action 只写人物可见动作因果链，不写环境、光线、心理判断；shotSize 按叙事需要变化。",
+        "4. action 只写人物可见动作因果链，不写环境、光线、心理判断；shotSize 按叙事需要变化。发声但不出镜的角色填 offscreen_character_ids；没有画外角色给空数组。",
         ...sharedTicket(input),
     ].filter(Boolean).join("\n");
     const user = [

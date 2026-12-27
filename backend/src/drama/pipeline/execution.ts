@@ -144,6 +144,7 @@ export function classifyFailure(message: string, attempt: number): Outcome {
     if (message.startsWith("SEGMENT_REVIEW_CHANGED:")) return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
     if (message.startsWith("PROMPT_SUBMISSION_UNVERIFIED:")) return { action: "failed", message };
     if (message.startsWith("STORYBOARD_DEMAND_INVALID:")) return { action: "failed", message };
+    if (/^(?:ASSET_COVERAGE_(?:AMBIGUOUS|UNRESOLVED|INCOMPLETE)|SHARED_SOURCE_(?:AMBIGUOUS|CONFLICT|UNVERIFIED)):/u.test(message)) return { action: "failed", message };
     if (message.startsWith("RESCRIPT_DOWNSTREAM_CHANGED:")) return { action: "failed", message };
     if (message === PAUSED_BY_USER) return { action: "reset", message };
     if ((DEPENDENCY_NOT_READY_CODES as readonly string[]).includes(message.split(":")[0].trim())) {

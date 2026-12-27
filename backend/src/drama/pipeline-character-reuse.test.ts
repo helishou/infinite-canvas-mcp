@@ -50,7 +50,7 @@ test("拆镜前种子沿用兄弟集 asset/entity 身份，未登记时才按名
 test("计划里已有角色时不再追加兄弟集角色；缺角色计划分支确实调用跨集复用", () => {
     const source = readFileSync(new URL("./pipeline.ts", import.meta.url), "utf8");
     assert.match(source, /if \(!assets\.some\(item => item\.kind === "character"\)\) \{[\s\S]{0,1600}knownCharactersFromSources\(\[initialSource, \.\.\.siblingSources\]\)/);
-    assert.match(source, /const entityId = asset\.kind === "prop" \? "" : textOf\(asset\.entityId\) \|\|/);
+    assert.match(source, /const entityId = asset\.kind === "prop" \? id : textOf\(asset\.entityId\) \|\|/);
     // 跨集身份只复用真实登记，不能按分场文本凭空造角色。
     assert.match(source, /synopsisKey\.includes\(normalizeName\(alias\)\)/);
     // script 阶段必须在算 characterRefs 之前把跨集角色种子登记进 source，并随镜头同批次落库。

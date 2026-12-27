@@ -269,7 +269,8 @@ export function deriveSegmentReferenceBindings(
             : [];
         // The Shot usage owns the selection; the old characters/name lists can
         // still fill unrelated legacy actors, but must not resurrect this subject's main image.
-        const coveredCharacters = new Set<string>();
+        const coveredCharacters = new Set<string>(Array.isArray(shot.offscreen_character_ids)
+            ? shot.offscreen_character_ids.flatMap((id: unknown) => [textOf(id), resolve(textOf(id))?.assetId || ""]).filter(Boolean) : []);
         // Shot input assetIds historically mixed actors with props. The actor's
         // formal usage already owns these assets, including when it chooses no
         // image. The raw asset alone cannot independently select the lender.

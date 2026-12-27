@@ -49,6 +49,8 @@ export type ChapterBeat = {
     speaker?: string;
     /** 本镜出场角色（character_registry.id，已在 parse 阶段白名单过滤）；进 Shot.characters。 */
     characterIds?: string[];
+    /** Voice-only characters explicitly not visible in this shot. */
+    offscreenCharacterIds?: string[];
     /** 本镜道具（asset_cards.id, kind=prop，已在 parse 阶段白名单过滤）；进 shotInputs.assetIds。 */
     propIds?: string[];
     /** 本镜场景引用（environmentId）；只作结构化记录，Shot.scene_id 仍用场次 environmentId。 */
@@ -160,6 +162,7 @@ export type PlannedShot = {
     dialogues?: Array<{ speaker: string; text: string }>;
     /** 本镜出场角色 ID（白名单过滤后），写进 op.shots[].characters。 */
     characters?: string[];
+    offscreenCharacterIds?: string[];
     /** 本镜道具资产 ID（asset_cards.id, kind=prop，白名单过滤后），写进 shotInputs.assetIds。 */
     propAssetIds?: string[];
     /** 本镜动作（影策 action），与静态构图分开；提示词按「动作 + 构图 + 运动」组织。 */
@@ -512,6 +515,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 duration_seconds: Number((durationFrames / fps).toFixed(3)),
                 // 结构化引用透传：ID 已在 parseChapterDemand 按注册表/资产卡白名单过滤并保序去重。
                 characters: [...new Set(beat.characterIds ?? [])],
+                ...(beat.offscreenCharacterIds ? { offscreenCharacterIds: [...new Set(beat.offscreenCharacterIds)].filter(id => !beat.characterIds?.includes(id)) } : {}),
                 propAssetIds: [...new Set(beat.propIds ?? [])],
                 ...(String(beat.action || "").trim() ? { action: String(beat.action).trim() } : {}),
                 ...(String(beat.imagePrompt || "").trim() ? { imagePrompt: String(beat.imagePrompt).trim() } : {}),
@@ -779,6 +783,7 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                     : shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
                 // shot.characters 是 shot 级白名单字段（production-contract.ts）；非空才写。
                 ...(shot.characters?.length ? { characters: shot.characters } : {}),
+                ...(shot.offscreenCharacterIds ? { offscreen_character_ids: shot.offscreenCharacterIds } : {}),
                 // 分镜可拍性字段（影策 shot 级标注）：只在模型真的给了内容时才写，
                 // 不塞空串占位——空字段会让面板显示「有值」却读不出东西。
                 ...(shot.action ? { action: shot.action } : {}),
