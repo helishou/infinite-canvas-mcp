@@ -171,3 +171,20 @@ DTOs, and run real deployments after the user installs the updates.
   store harness that edits one item after an independent backend edit, checks
   the actual network write scope, removes a folder, deletes and reloads.
   No production data or model execution was used.
+
+### M7 — declared model capabilities
+
+- M6 published as 627568f. Browser model configuration, Backend validators,
+  local model-list/detail proxy and MCP now consume the same pure capability
+  normalization contract for ratio, resolution, duration, prompt limits,
+  audio and image reference declarations. Explicit false/zero/empty and
+  unknown remain distinguishable; camelCase and engine snake_case agree.
+- MCP model discovery reports configured capabilities with an explicit source
+  label. This is not a live engine probe; missing capability keys stay absent.
+  The existing H3 default audio slot count and historical UI-only capability
+  display fallback are preserved as consumer policies, not provider evidence.
+- Updating model limits uses exact configured model identity, rather than
+  writing a same-name model in another channel through a historical fallback.
+  Missing identity is explained in Studio. Existing data and model selections
+  are not modified. This is a shared configured capability slice, not a
+  complete live engine catalog or a production GPU acceptance run.

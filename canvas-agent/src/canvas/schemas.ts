@@ -939,7 +939,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "读取脱敏 MCP 诊断。默认返回聚合摘要，可用 from/to/tool 筛选，view=full 查看逐日和工具转换明细。传 traceId 只读取单次事件链，不能同时传聚合筛选。",
   mcp_get_command_receipt: "按原 operationId 查询简短状态（found/status）；后台翻译会返回 queued、translating、applying、committed 或 retry_required。拒绝时附 errorCode。",
   models_list:
-    "分页列出可用于生成的模型及其能力；默认每页 20 项，支持按能力筛选，也可用 model 精确取一个模型。detail='params' 会同时返回该模型可调的自定义参数定义（参数 id、标签、类型、默认值、取值范围、下拉选项），把这些 id 作为 canvas_generate_image / canvas_generate_video 的 params 键名传回即可覆盖默认值；批量查看时建议先用 compact 拿到 paramCount，再用 model + detail='params' 逐个取详细定义，避免输出过长。",
+    "分页列出已配置的生成模型及显式登记能力（capabilitySource=configured，不代表实时引擎核验）；默认每页 20 项，支持按能力筛选，也可用 model 精确取一个模型。detail='params' 会同时返回该模型可调的自定义参数定义（参数 id、标签、类型、默认值、取值范围、下拉选项），把这些 id 作为 canvas_generate_image / canvas_generate_video 的 params 键名传回即可覆盖默认值；批量查看时建议先用 compact 拿到 paramCount，再用 model + detail='params' 逐个取详细定义，避免输出过长。",
   h3_get_node_materials:
     "读取 H3 视频节点的历史运行产物（视频 url/storageKey/segmentId/createdAt），按时间倒序去重。可选 segmentId 仅返回该片段的历史。替代老的 metadata.materials 与 segments[i].results[].params 字段——这两类从画布 schema 迁出（v4/v5）后不再随 canvas_get_state 返回，模型要看历史需要主动调用本工具。需要 prompt / refs / comfy params 等输入快照用 generation_get_status({scope: 'video', nodeIds, segmentIds})。",
   comfyui_status: "检查本地 ComfyUI 连接和系统状态。",

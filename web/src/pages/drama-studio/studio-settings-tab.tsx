@@ -9,6 +9,7 @@ import {
     encodeChannelModel,
     setModelMaxVideoSeconds,
     setModelPromptMaxChars,
+    isConfiguredModelExact,
     useConfigStore,
     type ReasoningEffort,
 } from "@/stores/use-config-store";
@@ -660,6 +661,10 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
     }, [settings.videoModel, registeredPromptMaxChars]);
 
     const commitPromptMaxChars = (raw: string) => {
+        if (!isConfiguredModelExact(useConfigStore.getState().config, settings.videoModel)) {
+            setPromptMaxCharsError("原模型或渠道已不存在，或名称有歧义，请重新选择模型");
+            return;
+        }
         const text = raw.trim();
         if (!text) {
             setPromptMaxCharsDraft("");
@@ -700,6 +705,10 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
     const commitMaxVideoSeconds = async (raw: string) => {
         const model = maxVideoSecondsModel;
         if (!model || maxVideoSecondsSaving) return;
+        if (!isConfiguredModelExact(useConfigStore.getState().config, model)) {
+            setMaxVideoSecondsError("原模型或渠道已不存在，或名称有歧义，请重新选择模型");
+            return;
+        }
         const text = raw.trim();
         let seconds: number | undefined;
         if (text) {

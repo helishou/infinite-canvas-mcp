@@ -35,3 +35,21 @@ test("video display and execution honor per-input routes, unsupported and ambigu
     const ambiguous={channels:[{id:"x",models:[{name:"v",capability:"video",workflowRouting:{text:"one.json",single:"two.json"}}]}]};
     assert.equal(resolveWorkflowBindingForModel(ambiguous,"x::v",4).ok,false);
 });
+
+import { configuredModelCapabilities, normalizeVideoCapabilities, normalizeMaxAudios, isAudioReferenceMode } from "./model-workflow.js";
+test("configured capabilities preserve exact identity and unknown fields; do not fabricate engine support", () => {
+    const config = { channels: [
+        { id: "first", apiKey: "private", models: [{ name: "same", capability: "video", generateAudio: false, maxAudios: 0, videoRatios: ["32:18", "16:9 (wide)"], videoResolutions: [], promptMaxChars: 10000 }] },
+        { id: "second", models: [{ name: "same", capability: "video", maxAudios: "2", supportsImages: false, video_ratios: ["9:16"], max_video_seconds: 7.5 }] },
+        { id: "third", models: [{ name: "same", capability: "video" }] },
+    ] };
+    assert.deepEqual(configuredModelCapabilities(config, "first::same"), { generateAudio: false, maxAudios: 0, videoRatios: ["16:9"], videoResolutions: [], promptMaxChars: 10000 });
+    assert.deepEqual(configuredModelCapabilities(config, "second::same"), { maxAudios: 2, supportsImages: false, videoRatios: ["9:16"], maxVideoSeconds: 7.5 });
+    assert.deepEqual(configuredModelCapabilities(config, "third::same"), {});
+    assert.deepEqual(configuredModelCapabilities(config, "missing::same"), {});
+    assert.deepEqual(normalizeVideoCapabilities({ videoRatios: ["9".repeat(400) + ":1", "16:9"], videoResolutions: [""] }), { videoRatios: ["16:9"] });
+    for (const value of [undefined, null, "", " ", -1, 1.5, false, Infinity]) assert.equal(normalizeMaxAudios(value), undefined);
+    assert.equal(normalizeMaxAudios("0"), 0);
+    assert.equal(isAudioReferenceMode("REF2VA"), true);
+    assert.equal(isAudioReferenceMode("i2v"), false);
+});

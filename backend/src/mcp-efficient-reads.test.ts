@@ -202,7 +202,7 @@ test("HTTP MCP models_list reads the workflow catalog only for a page with local
     app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
     app.get("/settings/ai-config", (_req, res) => res.json({ config: { channels: [{ id: "demo", models: [
         { name: "remote", capability: "text" },
-        { name: "local", capability: "image", workflows: ["shared.json"] },
+        { name: "local", capability: "image", supportsImages: true, workflows: ["shared.json"] },
         { name: "routed", capability: "image", workflowRouting: { single: "shared.json" } },
     ] }] } }));
     const reads: string[] = [];
@@ -238,6 +238,9 @@ test("HTTP MCP models_list reads the workflow catalog only for a page with local
     const mixed = await list({});
     assert.deepEqual(mixed.models.map((model: any) => model.paramCount), [0, 2, 2]);
     assert.equal(mixed.models[2].inputScenario, "single image");
+    assert.deepEqual(mixed.models[1].capabilities, { supportsImages: true });
+    assert.equal(mixed.models[1].capabilitySource, "configured");
+    assert.equal(mixed.models[0].capabilities, undefined);
     assert.deepEqual(reads.splice(0), ["catalog"]);
 
     for (const available of [true, false]) {

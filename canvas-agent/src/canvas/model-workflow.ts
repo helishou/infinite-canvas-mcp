@@ -317,3 +317,101 @@ function asRecord(value: unknown): Record<string, unknown> {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
+
+/** Shared model capability contract. Missing fields remain unknown; consumer defaults are separate. */
+export type ModelVideoCapabilities = {
+  videoRatios?: string[];
+  videoResolutions?: string[];
+  generateAudio?: boolean;
+  tailFrameChain?: boolean;
+  maxVideoSeconds?: number;
+  /** 模型级提示词字数硬上限（影策 VideoReferenceConfig.PromptMaxChars，按码点/RuneCount 计）。 */
+  promptMaxChars?: number;
+};
+
+export function capabilityStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  return items.length === value.length ? items.slice() : undefined;
+}
+
+function booleanOf(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * 画幅选项归一到影策/DramaModelOption 契约的裸 "16:9" 形式。
+ * H3 下拉选项是 "16:9 (Widescreen)" 这类带后缀写法，直接登记会让设置页按
+ * "16:9" 比对时永远不匹配、误报「不支持画幅」。只保留能解析出比例的项，
+ * "原图比例" 这种非比例选项不属于 videoRatios 的可枚举取值，不登记。
+ */
+export function canonicalVideoRatios(value: unknown): string[] | undefined {
+  const options = capabilityStringArray(value);
+  if (!options) return undefined;
+  const out: string[] = [];
+  for (const option of options) {
+    const match = /^(\d+)\s*:\s*(\d+)/.exec(option.trim());
+    if (!match) continue;
+    const a = Number(match[1]);
+    const b = Number(match[2]);
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a <= 0 || b <= 0) continue;
+    const gcd = (x: number, y: number): number => (y ? gcd(y, x % y) : x);
+    const divisor = gcd(a, b);
+    const canonical = `${a / divisor}:${b / divisor}`;
+    if (!out.includes(canonical)) out.push(canonical);
+  }
+  return out;
+}
+
+/** 从一个记录里原样读取全部能力字段（兼容引擎 snake_case 与影策 camelCase）。
+ * 只做类型校验与画幅归一，不做任何猜测/补默认；非法或缺失的键一律不返回。
+ */
+export function normalizeVideoCapabilities(record: unknown): ModelVideoCapabilities {
+  if (!isRecord(record)) return {};
+  const out: ModelVideoCapabilities = {};
+  const ratios = canonicalVideoRatios(record.videoRatios ?? record.video_ratios);
+  if (ratios?.length) out.videoRatios = ratios;
+  const resolutions = capabilityStringArray(record.videoResolutions ?? record.video_resolutions);
+  if (resolutions) out.videoResolutions = resolutions;
+  const generateAudio = booleanOf(record.generateAudio ?? record.generate_audio);
+  if (generateAudio !== undefined) out.generateAudio = generateAudio;
+  const tailFrameChain = booleanOf(record.tailFrameChain ?? record.tail_frame_chain);
+  if (tailFrameChain !== undefined) out.tailFrameChain = tailFrameChain;
+  const maxVideoSeconds = positiveNumber(record.maxVideoSeconds ?? record.max_video_seconds);
+  if (maxVideoSeconds !== undefined) out.maxVideoSeconds = maxVideoSeconds;
+  const promptMaxChars = positiveInt(record.promptMaxChars ?? record.prompt_max_chars);
+  if (promptMaxChars !== undefined) out.promptMaxChars = promptMaxChars;
+  return out;
+}
+
+/** Compatibility default for native H3 reference audio slots; not a declared provider capability. */
+export const DEFAULT_VIDEO_MAX_AUDIOS = 3;
+export function normalizeMaxAudios(value: unknown): number | undefined {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  if (String(value).trim() === "") return undefined;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+export function isAudioReferenceMode(taskMode: unknown): boolean {
+  return String(taskMode || "").toLowerCase() === "ref2va";
+}
+/** Configured capabilities only, no engine probe, no implicit audio/default claims. */
+export function configuredModelCapabilities(config: unknown, modelId: string) {
+  const found = findChannelModel(config, modelId);
+  if (!found) return {};
+  const record = asRecord(found.model);
+  const maxAudios = normalizeMaxAudios(record.maxAudios);
+  return {
+    ...normalizeVideoCapabilities(record),
+    ...(maxAudios !== undefined ? { maxAudios } : {}),
+    ...(typeof record.supportsImages === "boolean" ? { supportsImages: record.supportsImages } : {}),
+  };
+}

@@ -57,7 +57,7 @@ import {
 } from "@basketikun/canvas-agent/operations";
 import { createH3NodeMetadata, isH3NodeType, readH3Layout } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
-import { configuredModelCatalog, resolveWorkflowForModel, resolveWorkflowBindingForModel } from "@basketikun/canvas-agent/model-workflow";
+import { configuredModelCatalog, configuredModelCapabilities, resolveWorkflowForModel, resolveWorkflowBindingForModel } from "@basketikun/canvas-agent/model-workflow";
 import type { CanvasImageGenerationInput } from "./canvas/image-dispatcher.js";
 import type { CanvasTextGenerationInput } from "./canvas/text-dispatcher.js";
 import { splitImageBuffer } from "./canvas/image-split.js";
@@ -857,8 +857,10 @@ async function executeDirectCanvasTool(
           ? await loadParams(primary.workflow)
           : null
         : undefined;
+      const capabilities = configuredModelCapabilities(config, model.id);
       described.push({
         ...model,
+        ...(Object.keys(capabilities).length ? { capabilities, capabilitySource: "configured" } : {}),
         inputScenarios,
         ...(primary?.workflow ? { workflow: primary.workflow, inputScenario: primary.scenario } : {}),
         paramCount,
