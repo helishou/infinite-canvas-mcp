@@ -64,6 +64,10 @@ function fixture(t: TestContext, options: { noFinal?: boolean; generatedAt?: str
     const filePath = fileURLToPath(import.meta.url);
     persisted.upsertMediaFile({ storageKey: "video:new-final", filePath, bytes: statSync(filePath).size, mimeType: "video/mp4",
         width: 0, height: 0, durationMs: 0, createdAt: NOW });
+    for (const node of graph.nodes as any[]) for (const clip of node.metadata.segments) {
+        if (clip.resultStorageKey) persisted.upsertMediaFile({ storageKey: clip.resultStorageKey, filePath, bytes: statSync(filePath).size,
+            mimeType: "video/mp4", width: 16, height: 9, durationMs: 3000, createdAt: NOW });
+    }
     const productionSnapshot = () => ({ revision: state.revision, draft: { clipGroups: options.draftGroups, director: { source: { segments: options.draftSources }, workflow: { finalResource: state.final } } },
         ...(options.groups ? { published: { clipGroups: options.groups, director: { source: { segments: options.sources } } } } : {}) });
     const deps: RecomposeDeps = {
@@ -143,7 +147,7 @@ test("collectFinalVideos：每段只取当前有效产物，results[] 历史不�
     assert.deepEqual(collectFinalVideos(null), []);
 });
 
-test("无成片时不自动合成（from-scratch 不擅自合成）", async t => {
+test("没有正式分组的旧画布首次不自动合成", async t => {
     const f = fixture(t, { noFinal: true });
     const result = await new FinalComposer(f.deps).recomposeIfStale("ep");
     assert.deepEqual(result, { status: "skipped", episodeId: "ep", reason: "no-final" });
@@ -175,13 +179,22 @@ test("段视频在成片后重新生成 → 自动重合成并写真实 finalRes
     assert.equal(f.state.runCalls.length, 1);
 });
 
-test("晚于成片但已过期的所选视频也不进入拼接", async t => {
+test("首轮正式分段全部出片，输入未核实也自动合成一次", async t => {
+    const group = { id: "clip-a", nodeId: "h3", segmentId: "seg1" };
+    const f = fixture(t, { noFinal: true, draftGroups: [group], draftSources: [group], inputOutdated: true });
+    const composer = new FinalComposer(f.deps);
+    assert.equal((await composer.recomposeIfStale("ep")).status, "composed");
+    assert.deepEqual(await composer.recomposeIfStale("ep"), { status: "skipped", episodeId: "ep", reason: "not-stale" });
+    assert.equal(f.state.runCalls.length, 1);
+});
+
+test("输入失效不等于已选视频变化；新选视频则正常重合成", async t => {
     const onlyFlag = fixture(t, { generatedAt: "2025-12-31T00:00:00Z", inputOutdated: true });
     assert.deepEqual(await new FinalComposer(onlyFlag.deps).recomposeIfStale("ep"), { status: "skipped", episodeId: "ep", reason: "not-stale" });
     assert.equal(onlyFlag.state.runCalls.length, 0);
     const lateVideo = fixture(t, { generatedAt: "2026-01-01T00:10:00Z", inputOutdated: true });
-    assert.deepEqual(await new FinalComposer(lateVideo.deps).recomposeIfStale("ep"), { status: "skipped", episodeId: "ep", reason: "clips-unverified" });
-    assert.equal(lateVideo.state.runCalls.length, 0);
+    assert.equal((await new FinalComposer(lateVideo.deps).recomposeIfStale("ep")).status, "composed");
+    assert.equal(lateVideo.state.runCalls.length, 1);
 });
 
 test("合成中重复触发返回 busy，不重复发起拼接；结束后解锁", async t => {

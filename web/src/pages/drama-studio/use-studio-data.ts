@@ -877,6 +877,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         let comparedCanvas: CanvasDeltaProject | undefined;
         const onCanvasEvent = (event: Event) => {
             const detail = (event as CustomEvent<{ type?: string; entityId?: string }>).detail;
+            if (detail?.type === "final-recomposed" && detail.entityId === currentEpisodeId) {
+                void refreshStudioQueries(queryClient, [backendUrl, dramaId], { episodeId: currentEpisodeId });
+                return;
+            }
             if (detail?.type !== "canvas.updated" || detail.entityId !== currentCanvasId) return;
             const key = studioEpisodeCanvasQuery([backendUrl, dramaId], currentEpisodeId, currentCanvasId).queryKey;
             const cached = queryClient.getQueryData<CanvasDeltaProject>(key);

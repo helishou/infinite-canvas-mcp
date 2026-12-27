@@ -1,4 +1,5 @@
-import { isOwnedH3ExecutionNode } from "@basketikun/canvas-agent/drama/segment-execution-targets";
+import { isOwnedH3ExecutionNode, segmentExecutionIndex } from "@basketikun/canvas-agent/drama/segment-execution-targets";
+import { statSync } from "node:fs";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 成片自动重合成（影策 finalStale 真链路）。
@@ -8,7 +9,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
  * POST /agent/video-concat/tasks 同一个 ffmpeg 拼接引擎），不另造合成逻辑。
  *
  * 触发：canvas-h3-run 父任务 task.completed（段视频已全部回写）→ index.ts 订阅 →
- * recomposeIfStale(episodeId)。只有「成片已存在且确实过期」才动手。
+ * recomposeIfStale(episodeId)。首次出齐及已选视频变化时合成；生成参数的新鲜度不决定拼接资格。
  */
 import { commandFingerprint } from "../canvas/collaboration.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
@@ -179,13 +180,64 @@ export function resolveCurrentFinalSelection(episodeId: string, production: Pick
     return { clips };
 }
 
+/** Ordinary composition uses the explicitly selected archive, not the generation
+ * fingerprint. All formal Clips must be present in order; never use results[]
+ * history as a substitute for a missing selection. */
+export function resolveSelectedFinalSelection(episodeId: string, production: Pick<RenderProduction, "draft" | "published">,
+    project: CanvasProject | null, db: Pick<DbLike, "getGenerationLog"> & Pick<BackendDatabase, "getMediaFile">):
+    { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified" } {
+    const manifest = automaticRenderManifest(production);
+    if (!project) return { clips: [], reason: "no-videos" };
+    const positions = canvasRenderPositions(project, manifest).filter((row): row is RenderPosition => !!row);
+    if (manifest && positions.length !== manifest.groups.length) return { clips: [], reason: "missing-clips" };
+    if (!positions.length) return { clips: [], reason: "no-videos" };
+    if (positions.some(({segment}) => !segment.resultStorageKey)) return { clips: [], reason: "missing-clips" };
+    const clips = selectedRenderClips(project, manifest);
+    const owner = { kind: "episode" as const, id: episodeId };
+    const owned = new Map<string, number>();
+    for (const node of (project.nodes ?? []) as RenderRecord[]) {
+        if (!isOwnedH3ExecutionNode(node, owner)) continue;
+        for (const segment of Array.isArray(node.metadata?.segments) ? node.metadata.segments : []) {
+            const address = clipAddress(String(node.id ?? ""), String(segment.id ?? ""));
+            owned.set(address, (owned.get(address) || 0) + 1);
+        }
+    }
+    const targets = manifest?.groups.map(group => String(group.id || ""));
+    const targetIndex = segmentExecutionIndex(project.nodes, owner);
+    const addresses = clips.map(clip => clipAddress(clip.nodeId, clip.segmentId));
+    if (clips.length !== positions.length || (targets && new Set(targets).size !== targets.length)
+        || new Set(addresses).size !== addresses.length || clips.some((clip, i) => {
+            const {segment} = positions[i];
+            // A legacy selected archive without a retained log is allowed; an
+            // ambiguous selection or explicitly foreign receipt is not.
+            const matches = (Array.isArray(segment.results) ? segment.results : []).filter((row: RenderRecord) =>
+                row.storageKey === clip.storageKey && (!segment.generationLogId || row.generationLogId === segment.generationLogId));
+            const projected = segment.productionClipProjection?.targetId;
+            const indexed = projected && targetIndex.byTarget.get(clip.targetId);
+            if ((projected && (!indexed || indexed.nodeId !== clip.nodeId || indexed.segmentId !== clip.segmentId))
+                || owned.get(addresses[i]) !== 1 || (!selectedH3Take(segment) && matches.length > 1)
+                || (segment.generationLogId && !selectedH3Take(segment) && matches.length === 0 && Array.isArray(segment.results) && segment.results.length)
+                || segment.firstPassReady === true || ["loading", "queued", "running", "awaiting_confirmation"].includes(String(segment.status))) return true;
+            const log = clip.generationLogId ? db.getGenerationLog(clip.generationLogId) : null;
+            if (log && ((log.projectId && log.projectId !== project.id) || (log.nodeId && log.nodeId !== clip.nodeId)
+                || (log.segmentId && log.segmentId !== clip.segmentId) || (log.status && log.status !== "success")
+                || (log.outputs?.length && !log.outputs.some(row => row.storageKey === clip.storageKey)))) return true;
+            const media = db.getMediaFile(clip.storageKey);
+            try {
+                const file = media && statSync(media.filePath, { throwIfNoEntry: false });
+                return !media?.mimeType.startsWith("video/") || !file?.isFile() || file.size <= 0 || file.size !== media.bytes;
+            } catch { return true; }
+        })) return { clips: [], reason: "clips-unverified" };
+    return { clips };
+}
+
 export type DbLike = {
     getDramaEpisode(id: string): { id: string; canvasId?: string | null; finalResource: string } | null;
     getCanvasProject(id: string): CanvasProject | null;
-    getGenerationLog(id: string): { finishedAt?: string; startedAt?: string } | null;
+    getGenerationLog(id: string): { finishedAt?: string; startedAt?: string; projectId?: string; nodeId?: string; segmentId?: string; status?: string; outputs?: Array<Record<string, unknown>> } | null;
 };
 
-type RenderProduction = { revision: number; draft?: unknown; published?: unknown };
+type RenderProduction = { revision: number; draft?: unknown; published?: unknown; archivedAt?: string | null };
 export type ProductionLike = {
     get(id: string): RenderProduction;
     edit(id: string, raw: unknown, canvasPreparation?: undefined, sceneRuntime?: false,
@@ -222,7 +274,7 @@ export type RecomposeDeps = {
 
 export type RecomposeResult =
     | { status: "composed"; episodeId: string; storageKey: string; at: string; videos: number }
-    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "no-videos" | "not-stale" | "missing-clips" | "clips-unverified" | "inputs-changed" }
+    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "archived" | "no-videos" | "not-stale" | "missing-clips" | "clips-unverified" | "inputs-changed" }
     | { status: "busy"; episodeId: string }
     | { status: "failed"; episodeId: string; error: string };
 
@@ -280,26 +332,32 @@ export class FinalComposer {
         }
     }
 
-    /** Recomposition never promotes stale selections or supersedes an intervening final. */
+    /** Assemble the current selected takes without superseding an intervening selection or final. */
     async recomposeIfStale(episodeId: string, opts?: { force?: boolean }): Promise<RecomposeResult> {
         if (this.composing.has(episodeId)) return { status: "busy", episodeId };
-        const { db, production: service, planner } = this.deps;
+        const { db, production: service } = this.deps;
         const episode = db.getDramaEpisode(episodeId);
         const canvasId = episode?.canvasId;
         if (!episode || !canvasId) return { status: "skipped", episodeId, reason: "no-episode" };
 
         const production = service.get(episodeId);
+        if (production.archivedAt) return { status: "skipped", episodeId, reason: "archived" };
         const final = productionFinal(production.draft);
-        if (!final?.storageKey && !final?.key && !episode.finalResource) return { status: "skipped", episodeId, reason: "no-final" };
+        const hasFinal = Boolean(final?.storageKey || final?.key || episode.finalResource);
         const canvas = db.getCanvasProject(canvasId);
         const manifest = automaticRenderManifest(production);
+        // A first final requires a formal sequence, not an arbitrary free canvas.
+        if (!hasFinal && !manifest) return { status: "skipped", episodeId, reason: "no-final" };
+        const { clips, reason } = resolveSelectedFinalSelection(episodeId, production, canvas, db);
+        if (reason) return { status: "skipped", episodeId, reason };
         const manifestChanged = final?.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips)
-            && commandFingerprint(finalClipManifest(final.clipManifest.clips)) !== commandFingerprint(finalClipManifest(selectedRenderClips(canvas, manifest)));
-        if (!opts?.force && !manifestChanged && !isFinalStale({ ...final, storageKey: final?.storageKey || final?.key || episode.finalResource }, segmentArtifacts(canvas, db, manifest))) {
+            && commandFingerprint(finalClipManifest(final.clipManifest.clips)) !== commandFingerprint(finalClipManifest(clips));
+        const hasManifest = final?.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips);
+        const needsCompose = !hasFinal || (hasManifest ? manifestChanged : final?.stale === true
+            || isFinalStale({ ...final, storageKey: final?.storageKey || final?.key || episode.finalResource }, segmentArtifacts(canvas, db, manifest)));
+        if (!opts?.force && !needsCompose) {
             return { status: "skipped", episodeId, reason: "not-stale" };
         }
-        const { clips, reason } = resolveCurrentFinalSelection(episodeId, production, canvas, planner);
-        if (reason) return { status: "skipped", episodeId, reason };
 
         const assembly = commandFingerprint(assemblyIdentity(production));
         const intent = commandFingerprint(clips);
@@ -315,13 +373,14 @@ export class FinalComposer {
 
             const at = this.now();
             const operationId = `final-recompose-${episodeId}-${commandFingerprint([task.id, production.revision, final?.at, final?.storageKey, at]).slice(0, 24)}`;
+            const liveRevision = service.get(episodeId).revision;
             await service.edit(episodeId, {
-                operationId, expectedRevision: production.revision,
+                operationId, expectedRevision: liveRevision,
                 ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, clipManifest: finalClipManifest(clips) } } }],
             }, undefined, false, (_next, previous) => {
                 const liveFinal = productionFinal(previous.draft);
-                const current = resolveCurrentFinalSelection(episodeId, previous, db.getCanvasProject(canvasId), planner);
-                if (liveFinal?.storageKey !== final?.storageKey || liveFinal?.key !== final?.key || liveFinal?.at !== final?.at || liveFinal?.stale !== final?.stale
+                const current = resolveSelectedFinalSelection(episodeId, previous, db.getCanvasProject(canvasId), db);
+                if (previous.archivedAt || liveFinal?.storageKey !== final?.storageKey || liveFinal?.key !== final?.key || liveFinal?.at !== final?.at || liveFinal?.stale !== final?.stale
                     || !episodeFinalMatches(db, episodeId, canvasId, episode.finalResource, liveFinal?.storageKey || liveFinal?.key || "")
                     || commandFingerprint(assemblyIdentity(previous)) !== assembly || current.reason
                     || commandFingerprint(current.clips) !== intent) throw new FinalInputsChanged();

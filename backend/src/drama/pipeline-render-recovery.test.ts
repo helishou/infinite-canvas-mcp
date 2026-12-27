@@ -588,3 +588,65 @@ test("Automatic deferred concat rechecks takes, durations, and final pointers in
     assert.deepEqual(production.get("e").draft.director?.workflow.finalReviewNotes, [{ shotId: "b", note: "kept" }]);
 });
 
+
+test("committed last Clip wakes first automatic final, uses real FFmpeg, retains unverified flags and writes one final", async t => {
+    const f = await fixture(t);
+    const {db, production, store} = f;
+    const {BackendEventBus} = await import("../events.js");
+    const {startFinalComposition} = await import("./final-compose-trigger.js");
+    const {VideoConcatBackend} = await import("../engine-contract/video-concat.js");
+    const canvasId = db.getDramaEpisode("e")!.canvasId!;
+    const groups = production.get("e").draft.clipGroups;
+    const events = new BackendEventBus();
+    const errors: unknown[] = [];
+    const stores = createStores(db);
+    // The fixture's scheduled render must relinquish ownership for individual generation.
+    store.cancelById("render");
+    for (const [index, key] of ["A", "B"].entries()) {
+        const file = db.getMediaFile(key)!;
+        const duration = index + 2;
+        const generated = spawnSync(mediaToolPath("ffmpeg"), ["-y", "-v", "error", "-f", "lavfi", "-i", `color=c=${index ? "blue" : "red"}:s=64x64:r=30`,
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", String(duration), "-c:v", "libx264", "-threads", "1",
+            "-c:a", "aac", "-f", "mp4", file.filePath]);
+        assert.equal(generated.status, 0, String(generated.stderr));
+        db.upsertMediaFile({...file, bytes: readFileSync(file.filePath).length, width:64, height:64, durationMs: duration * 1000});
+    }
+    const patch = (index: number, data: Row) => {
+        const group = groups[index];
+        db.applyCanvasProjectOperations(canvasId, undefined, [{type:"update_h3_segment", nodeId:group.nodeId!, segmentId:group.segmentId!, patch:data}], {runtimeWrite:true});
+    };
+    db.onCanvasCommit(commit => events.publishCanvasDelta({entityId:commit.projectId, revision:commit.revision, operations:commit.operations}));
+    const composer = new FinalComposer({db, production, planner: new H3RunPlanner(stores), tasks:stores.tasks,
+        videoConcat: new VideoConcatBackend(stores.tasks, mediaToolPath("ffmpeg"), events, stores.media), events, pollMs:10});
+    const automatic = startFinalComposition({db, pipeline:store, composer, events, onError:(_episode,error) => errors.push(error)});
+    t.after(() => automatic.stop());
+    const parent = db.createTask("last-parent", "canvas-h3-run", {projectId:canvasId}, {});
+    db.updateTask(parent.id, {status:"running"});
+    patch(0,{inputOutdated:true});
+    patch(1,{resultStorageKey:"",generationLogId:"", status:"loading"});
+    automatic.request("e");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(db.getDramaEpisode("e")!.finalResource, "");
+    const completion = new Promise<void>(resolve => {
+        const off = events.subscribe(event => { if (event.type === "final-recomposed") {off();resolve();} });
+    });
+    // Terminal notification before the original task's canvas result write.
+    db.updateTask(parent.id,{status:"succeeded"});
+    events.publish({type:"task.completed",entityId:parent.id,payload:db.getTask(parent.id)});
+    patch(1,{resultStorageKey:"B",generationLogId:"fixture-log:B",status:"success",inputOutdated:true});
+    events.publish({type:"task.completed",entityId:parent.id,payload:db.getTask(parent.id)});
+    await Promise.race([completion,new Promise<never>((_,reject) => {const timer = setTimeout(() => reject(new Error("auto concat did not complete: "+JSON.stringify(errors))),10000);timer.unref();})]);
+    assert.deepEqual(errors,[]);
+    const final = db.getDramaEpisode("e")!.finalResource;
+    assert.ok(final);
+    const archived = db.getMediaFile(final)!;
+    assert.ok(archived.bytes>0);
+    const probe = spawnSync(mediaToolPath("ffprobe"), ["-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",archived.filePath]);
+    assert.equal(probe.status,0);
+    assert.ok(Math.abs(Number(String(probe.stdout).trim())-5)<0.15);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.takes().length,1);
+    assert.equal(db.listTasks({kind:"video-concat"}).length,1);
+    const project = db.getCanvasProject(canvasId)!;
+    assert.deepEqual(new H3RunPlanner(stores).selectedOutputStates(project).map(row=>row.state),["outdated","outdated"]);
+});

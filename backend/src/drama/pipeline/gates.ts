@@ -92,10 +92,12 @@ export class QueueIndex {
 
     private readonly promptInputs = new Map<string, PromptInputs | undefined>();
     private readonly readiness = new Map<string, EpisodeReadiness>();
+    private readonly selectedRenders = new Map<string, boolean>();
 
     constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData,
         private readonly readVideoDependencies?: (episodeId: string) => SegmentVideoDependencies,
-        private readonly readPromptInputs?: (episodeId: string) => PromptInputs) {
+        private readonly readPromptInputs?: (episodeId: string) => PromptInputs,
+        private readonly readSelectedRenderReady?: (episodeId: string) => boolean) {
         for (const job of jobs) {
             const payload = readPayload(job);
             this.payloads.set(job.id, payload);
@@ -155,11 +157,21 @@ export class QueueIndex {
         return { approvals, released, sampleMode, sampleApproved };
     }
 
+    private selectedRenderReady(job: JobRow): boolean {
+        if (job.stage !== "render" || this.payload(job).episodeRun || !this.readSelectedRenderReady) return false;
+        const episodeId = episodeOf(job, this.payload(job));
+        if (!this.selectedRenders.has(episodeId)) {
+            try { this.selectedRenders.set(episodeId, this.readSelectedRenderReady(episodeId)); }
+            catch { this.selectedRenders.set(episodeId, false); }
+        }
+        return this.selectedRenders.get(episodeId) === true;
+    }
+
     missingStage(job: JobRow) {
         const state = this.progress(episodeOf(job, this.payload(job)));
         // An episode-level fanout receipt says nothing about this Clip. Its
         // current formal inputs below are the prerequisite for an identified run.
-        if (job.stage === "segment_video" || (job.stage === "render" && this.payload(job).episodeRun)) return;
+        if (job.stage === "segment_video" || (job.stage === "render" && (this.payload(job).episodeRun || this.selectedRenderReady(job)))) return;
         return (STAGE_REQUIRES[job.stage] || []).find(name => !state?.stages.has(name));
     }
 
@@ -195,6 +207,7 @@ export class QueueIndex {
                 });
                 return pending.length ? block("upstream", `等待本轮 ${pending.length} 段视频完成`) : undefined;
             }
+            if (this.selectedRenderReady(job) && ![...state?.videoJobsById.values() || []].some(row => ["queued","running"].includes(row.status))) return;
             if (state?.pendingVideos) return block("upstream", `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`);
         }
     }
@@ -204,6 +217,7 @@ export class QueueIndex {
         if (waiting.drama_id !== failed.drama_id || waiting.episode_id !== failed.episode_id
             || this.frozenVideoReplay(waiting)) return false;
         if (waiting.stage === "render" && failed.stage === "segment_video") {
+            if (this.selectedRenderReady(waiting)) return false;
             // Composition really does need all scheduled Clip outputs.
             const id = String(this.payload(failed).segmentId || "");
             return !id || this.progress(episodeOf(waiting, this.payload(waiting)))?.videoJobsById.get(id)?.id === failed.id;

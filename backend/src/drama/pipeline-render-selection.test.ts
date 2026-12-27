@@ -120,8 +120,10 @@ for (const [name, patch] of [
     ["history-only", { result: "", resultStorageKey: "", generationLogId: "" }],
     ["unverified", { cacheFingerprint: "historic-fingerprint" }],
 ] as const) {
-    test(`scheduled render does not submit a concat with Clip state ${name}`, async t => {
+    test(`frozen episode render does not submit a concat with Clip state ${name}`, async t => {
         const f = await fixture(t);
+        f.store.setJobRecovery("render", { episodeRun: { operationId: "freeze", canvasId: f.canvasId, forceRegenerate: true },
+            renderTargets: f.groups.map(group => group.id) });
         f.clipPatch(1, patch);
         await f.runtime().execute();
         const job = f.store.job("render")!;
@@ -132,6 +134,26 @@ for (const [name, patch] of [
         assert.deepEqual(f.takes(), []);
     });
 }
+
+test("ordinary scheduled render accepts selected archives with outdated/unverified generation inputs", async t => {
+    const f = await fixture(t);
+    f.clipPatch(0, {inputOutdated: true});
+    f.clipPatch(1, {cacheFingerprint: "historic-fingerprint"});
+    assert.equal(f.commit.selectedRenderReady("e"), true);
+    await f.runtime().execute();
+    assert.equal(f.store.job("render")!.status, "succeeded", f.store.job("render")!.error || "");
+    assert.deepEqual(f.submitted.map(({videos}) => videos), [["A", "B"]]);
+    assert.equal(f.final(), "final.mp4");
+});
+
+test("ordinary scheduled render refuses history-only and missing archives", async t => {
+    const f = await fixture(t);
+    f.clipPatch(1, {result: "", resultStorageKey: ""});
+    assert.equal(f.commit.selectedRenderReady("e"), false);
+    await f.runtime().execute();
+    assert.deepEqual(f.submitted, []);
+    assert.equal(f.store.job("render")!.status, "queued");
+});
 
 test("scheduled render submits in formal order, and freezes exact take identities even for shared bytes", async t => {
     const f = await fixture(t);

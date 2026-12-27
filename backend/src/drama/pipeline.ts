@@ -2128,7 +2128,8 @@ export class DramaPipeline {
         const reader = this.segmentQueueReader;
         return new QueueIndex(jobs, job => this.store.jobPayload(job),
             reader?.readVideoDependencies ? episodeId => reader.readVideoDependencies!(episodeId) : undefined,
-            reader?.readPromptInputs ? episodeId => reader.readPromptInputs!(episodeId) : undefined);
+            reader?.readPromptInputs ? episodeId => reader.readPromptInputs!(episodeId) : undefined,
+            this.commitRender?.selectedRenderReady);
     }
 
     /** A changed target can never satisfy the frozen render gate. Retire only
@@ -2241,9 +2242,15 @@ export class DramaPipeline {
     private notifyEpisodeJob(job: JobRow) {
         if (!this.events || !job.episode_id) return;
         const payload = this.store.jobPayload(job);
+        const row = this.store.job(job.id);
+        if (row?.kind === "segment_video" && ["succeeded", "failed", "canceled"].includes(row.status)) {
+            this.events.publish({ type: "production.segment-video.settled", entityId: job.episode_id, payload: { jobId: row.id } });
+        }
+        if (row?.kind === "render" && row.status === "succeeded") {
+            this.events.publish({ type: "final-recomposed", entityId: job.episode_id, payload: { episodeId: job.episode_id, taskId: row.task_id } });
+        }
         const plan = payload.episodeRun as EpisodeVideoRequest | undefined;
         if (!plan) return;
-        const row = this.store.job(job.id);
         if (!row || (row.status !== "failed" && !(row.kind === "render" && row.status === "succeeded"))) return;
         this.events.publish({ type: row.status === "failed" ? "production.run.blocked" : "production.run.completed",
             entityId: job.episode_id, operationId: plan.operationId,
@@ -5947,6 +5954,7 @@ export class DramaPipeline {
         this.runTokens.delete(jobId);
         this.retryAt.delete(jobId);
         this.store.log(dramaId, "已停止本段作业", "info", job.episode_id, jobId);
+        this.notifyEpisodeJob(job);
         this.wake(dramaId);
         if (taskId) this.backgroundWork("segment stop receipt", this.deliverSegmentStop(job, data, taskId, video, directProject));
         return { ok: true, jobId, canceled: true, message: taskId ? "已停止本段调度，后台按原任务核对停止" : "已停止本段作业" };

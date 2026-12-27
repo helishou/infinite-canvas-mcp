@@ -24,6 +24,7 @@ import { registerAudioTranscribeRoutes } from "./server/audio-transcribe-routes.
 import { registerAgentRuntimeRoutes } from "./server/agent-runtime-routes.js";
 import { H3RunPlanner } from "./canvas/h3-run-planner.js";
 import { FinalComposer } from "./drama/final-composer.js";
+import { startFinalComposition } from "./drama/final-compose-trigger.js";
 import { createAgentRuntime } from "@basketikun/canvas-agent/runtime/agent-runtime";
 import { HermesAgent, isHermesThread } from "@basketikun/canvas-agent/agent/hermes-agent";
 import { ProductionAgentPool } from "@basketikun/canvas-agent/agent/production";
@@ -313,9 +314,7 @@ async function startBackendHttpServer() {
   // 路由在全自动编排器创建之后注册，才能把 requestDramaWork 注入：产出类动作（含 MCP 直调）自动恢复暂停。
   episodeProduction = new EpisodeProductionService(runtime.db, runtime.events);
 
-  // 成片自动重合成（影策 finalStale 真链路）：复用 VideoConcatBackend 这个后端合成引擎。
-  // 触发点选 canvas-h3-run 父任务 task.completed —— 段视频已全部回写、父任务刚转 succeeded，
-  // 比「按段写回」更可靠（不会在批量生成的中间态反复合成），且一次批量只触发一次。
+  // 首次合成及重新合成共同消费已选段视频，并在任务和制作绑定收口后检查。
   const pipelineStore = new PipelineStore();
   const finalComposer = new FinalComposer({
     db: runtime.db,
@@ -325,21 +324,11 @@ async function startBackendHttpServer() {
     tasks: runtime.tasks,
     events: runtime.events,
   });
-  runtime.events.subscribe((event) => {
-    if (event.type !== "task.completed") return;
-    const task = event.payload as { id?: string; kind?: string; projectId?: string; input?: Record<string, unknown>; params?: Record<string, unknown> } | undefined;
-    if (!task) return;
-    const kind = String(task.kind || "");
-    if (kind !== "canvas-h3-run" && kind !== "canvas-video") return;
-    const binding = task.params?.canvasBinding as Record<string, unknown> | undefined;
-    const projectId = String(task.projectId || task.input?.projectId || binding?.projectId || "");
-    if (!projectId) return;
-    const episode = runtime.db.getDramaEpisodeByCanvasId(projectId);
-    if (!episode) return;
-    if (pipelineStore.episodeRenderPending(episode.id)) return;
-    void finalComposer.recomposeIfStale(episode.id).catch((error) =>
-      logger.warn("成片自动重合成失败（不阻断生成）", { episodeId: episode.id, error: error instanceof Error ? error.message : String(error) }),
-    );
+  const automaticFinal = startFinalComposition({
+    db: runtime.db, pipeline: pipelineStore, composer: finalComposer, events: runtime.events,
+    onError: (episodeId, error) => logger.warn("成片自动合成失败（不阻断生成）", {
+      episodeId, error: error instanceof Error ? error.message : String(error),
+    }),
   });
   // 手动兜底入口：前端「合成成品」或诊断可显式触发（默认只在确实过期时动手，force=true 强制）。
   app.post("/drama/episodes/:episodeId/final/recompose", async (req, res) => {
@@ -976,6 +965,17 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
+  // A restart may have lost the last completion notification. Pick up only
+  // unarchived episodes with actual successful video work and no final.
+  const firstFinalBacklog = db.db.prepare(`
+    SELECT e.id FROM drama_episodes e JOIN episode_productions p ON p.episode_id=e.id
+    LEFT JOIN drama_pipelines d ON d.drama_id=e.drama_id
+    WHERE e.final_resource='' AND p.archived_at IS NULL AND COALESCE(d.status,'running')<>'paused'
+      AND EXISTS (SELECT 1 FROM tasks t WHERE t.project_id=e.canvas_id
+        AND t.kind IN ('canvas-h3-run','canvas-video') AND t.status='succeeded')
+  `).all();
+  for (const row of firstFinalBacklog) automaticFinal.request(String(row.id));
+
   const stopSharedProjections = startSharedProjectionWorker(db, update =>
     events.publish({ type: "drama-production.updated", entityId: update.entityId, payload: { revision: update.revision, reason: update.reason } }));
   void nonvideoBacklog.run(resumeNonvideo, (taskId,error) =>
@@ -1009,6 +1009,7 @@ async function startBackendHttpServer() {
     shuttingDown = true;
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
+    automaticFinal.stop();
     stopRuntimeMonitor();
     stopSharedProjections();
     nonvideoBacklog.stop();

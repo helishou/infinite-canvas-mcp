@@ -7,7 +7,7 @@ import type { BackendDatabase } from "../../db.js";
 import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
 import { finalClipManifest } from "../final-compose-guards.js";
-import { resolveCurrentFinalSelection, type SelectedRenderClip } from "../final-composer.js";
+import { resolveCurrentFinalSelection, resolveSelectedFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import type { EpisodeProductionService } from "../production.js";
@@ -21,6 +21,14 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
     const planner = new H3RunPlanner(createStores(db));
     const readEpisode = (episodeId: string) => db.db.prepare("SELECT drama_id, canvas_id, final_resource FROM drama_episodes WHERE id=?")
         .get(episodeId) as { drama_id: string; canvas_id: string | null; final_resource: string | null } | undefined;
+    const activeVideos = (canvasId: string) => !!db.db.prepare("SELECT 1 FROM tasks WHERE project_id=? AND kind IN ('canvas-h3-run','canvas-video') AND status IN ('queued','running','awaiting_confirmation') LIMIT 1").get(canvasId);
+    function selectedRenderReady(episodeId: string) {
+        const episode = readEpisode(episodeId);
+        if (!episode?.canvas_id || activeVideos(episode.canvas_id)) return false;
+        const current = production.get(episodeId);
+        if (current.archivedAt) return false;
+        return !resolveSelectedFinalSelection(episodeId, current, db.getCanvasProject(episode.canvas_id), db).reason;
+    }
     function readInputs(job: JobRow) {
         const episodeId = job.episode_id;
         const episode = episodeId && readEpisode(episodeId);
@@ -28,11 +36,15 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             throw new Error("RENDER_OWNER_MISMATCH: 分集或画布归属不一致");
         }
         const current = production.get(episodeId);
-        const selection = resolveCurrentFinalSelection(episodeId, current, db.getCanvasProject(episode.canvas_id), planner);
+        const payload = store.jobPayload(job);
+        if (current.archivedAt || (!payload.episodeRun && activeVideos(episode.canvas_id)))
+            throw new Error("RENDER_SEGMENTS_NOT_READY: 等待正式分段已选归档全部就绪");
+        const project = db.getCanvasProject(episode.canvas_id);
+        const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, current, project, planner)
+            : resolveSelectedFinalSelection(episodeId, current, project, db);
         if (selection.reason || !selection.clips.length) {
             throw new Error(`RENDER_SEGMENTS_NOT_READY: 正式分段缺少可核验的当前视频（${selection.reason || "no-videos"}），暂不合成`);
         }
-        const payload = store.jobPayload(job);
         const plan = payload.episodeRun as EpisodeVideoRequest & { canvasId: string; sourceHash?: string } | undefined;
         let verification;
         if (plan) {
@@ -109,7 +121,9 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         // switching between takes that share the same archived bytes.
         const verify = (snapshot: ReturnType<EpisodeProductionService["get"]>) => {
             const canvasId = verifyOwner(input.previousFinal);
-            const selection = resolveCurrentFinalSelection(episodeId, snapshot, db.getCanvasProject(canvasId), planner);
+            const project = db.getCanvasProject(canvasId);
+            const selection = payload.episodeRun ? resolveCurrentFinalSelection(episodeId, snapshot, project, planner)
+                : resolveSelectedFinalSelection(episodeId, snapshot, project, db);
             const liveTask = db.getTask(taskId);
             if (liveTask?.kind !== "video-concat" || liveTask.status !== "succeeded" || liveTask.params.layout !== "sequence"
                 || (liveTask.result?.media as Record<string, unknown> | undefined)?.storageKey !== storageKey) {
@@ -154,5 +168,5 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         return task?.kind === "video-concat" && (task.status === "failed" || task.status === "cancelled")
             && !isLegacyTaskObservationError(task.error);
     }
-    return Object.assign(commit, { readInputs, taskDefinitelyFailed });
+    return Object.assign(commit, { readInputs, taskDefinitelyFailed, selectedRenderReady });
 }

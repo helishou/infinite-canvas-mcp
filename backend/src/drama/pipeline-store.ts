@@ -372,7 +372,7 @@ export class PipelineStore {
     }
 
     episodeRenderPending(episodeId: string) {
-        return !!this.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND stage='render' AND status IN ('queued','running') AND json_type(payload_json,'$.episodeRun')='object'").get(episodeId);
+        return !!this.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND stage='render' AND status IN ('queued','running')").get(episodeId);
     }
 
     scopedRenders(dramaId: string) {

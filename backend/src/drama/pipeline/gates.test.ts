@@ -61,3 +61,15 @@ test("saved old text cannot approve or auto-submit while a newer rewrite is queu
     assert.match(index([], {...base,promptStatus:"stale"}).dependency(video) || "", /内容已变化/);
     assert.equal(index([oldTerminal]).dependency(video),undefined);
 });
+
+test("ordinary render uses selected archives even if old video jobs failed, but waits for live jobs and preserves frozen batch gates", () => {
+    const failed = job("failed", "segment_video", "failed", "2026-01-01", "clip");
+    const render = job("render", "render", "queued", "2026-01-02");
+    const index = (rows: JobRow[], ready = true) => new QueueIndex(rows, row => JSON.parse(row.payload_json), undefined, undefined, () => ready);
+    assert.equal(index([failed, render]).dependency(render), undefined);
+    assert.equal(index([failed, render]).waitsForFailedJob(render, failed), false);
+    assert.ok(index([{...failed, status: "running"}, render]).dependency(render));
+    assert.ok(index([failed, render], false).dependency(render));
+    const hosted = {...render, payload_json: JSON.stringify({episodeRun: {operationId:"one"}, renderTargets:["clip"]})};
+    assert.match(index([failed, hosted]).dependency(hosted) || "", /等待本轮/);
+});
