@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test, { after } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -154,4 +155,19 @@ test("one Whisper process receives every WAV in the batch instead of reloading t
     assert.equal(args[0], "scripts/whisper_batch.py");
     assert.deepEqual(args.slice(-3), ["a.wav", "b.wav", "c.wav"]);
     assert.equal(args.filter(item => item === "--model").length, 1, "model is loaded once for all clips");
+});
+
+test("dialogue audits verify the exact bytes before any FFmpeg or Whisper work", async () => {
+    const { db, stores, backend } = fixture();
+    try {
+        const media = stores.media.store(Buffer.from("fixture"), {name:"proof.mp4", mimeType:"video/mp4", category:"output"});
+        const sha = createHash("sha256").update("fixture").digest("hex");
+        await writeFile(media.filePath, "replace");
+        const task = backend.start({storageKeys:[media.storageKey], expectedMediaSha256:{[media.storageKey]:sha}}, "tampered");
+        const result = await settle(stores, task.id);
+        assert.equal(result.status,"failed");
+        assert.match(String(result.error),/对白核对归档内容已变化/);
+        assert.equal(result.result, null);
+        assert.throws(()=>backend.start({storageKeys:[media.storageKey],expectedMediaSha256:{}}, "malformed"), /缺少有效归档摘要/);
+    } finally { db.close(); }
 });

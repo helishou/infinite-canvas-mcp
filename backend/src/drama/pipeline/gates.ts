@@ -1,5 +1,5 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
-import { readVideoSubmission } from "./video-submission.js";
+import { compareSegmentJobs, readVideoSubmission } from "./video-submission.js";
 import { isWorkflowVerificationFailure } from "./execution.js";
 import { STAGE_REQUIRES } from "./stages.js";
 import { projectEpisodeReadiness, matchesReviewSegment, type EpisodeReadiness, type ReviewReceipt } from "./episode-readiness.js";
@@ -115,13 +115,12 @@ export class QueueIndex {
             const segmentId = String(payload.segmentId || "");
             if (job.stage === "segment_prompt" && segmentId && !payload.directWrite) {
                 const previous = state.writers.get(segmentId);
-                const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : 0;
-                if (!previous || (rank(job) - rank(previous) || job.updated_at.localeCompare(previous.updated_at) || job.id.localeCompare(previous.id)) > 0)
+                if (!previous || compareSegmentJobs(job, previous) > 0)
                     state.writers.set(segmentId, job);
             }
             if (job.stage === "segment_video" && segmentId) {
                 const prior = state.videoJobsById.get(segmentId);
-                if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
+                if (!prior || compareSegmentJobs(job, prior) > 0) state.videoJobsById.set(segmentId, job);
             }
             if (job.status === "succeeded" && !(job.stage === "segment_video" && segmentId)) {
                 state.stages.add(job.stage);

@@ -108,7 +108,7 @@ import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/reco
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
 import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
 import { StaleSegmentStop, activeSegmentTextReceipt, matchesStopReceipt, segmentStopVersion, stopVideoReceipt } from "./pipeline/segment-stop.js";
-import { archivedParentFailure, archivedVideoFailure, runnerCorrection, matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import { archivedParentFailure, archivedVideoFailure, compareSegmentJobs, runnerCorrection, matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
 import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type WorkflowRevisionPins } from "../canvas/workflow-revision-pin.js";
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
 import type { ScheduledVideoDecisions } from "./pipeline/workflow-reuse.js";
@@ -6182,6 +6182,7 @@ export class DramaPipeline {
         let recovered = 0;
         for (const job of this.failedJobsSnapshot()) {
             if (archivedVideoFailure(job.error) || jobRetryBlockReason(job) || this.store.jobPayload(job).runnerCorrection === MISSING_RUNNER_NODE) continue;
+            if (this.store.segmentRetryBlockReason(job)) continue;
             if (this.segmentQueueReader?.readPromptInputs && this.store.reconcileSavedPrompt(job, (episodeId, targetId) => {
                 const input = queueFor(job.drama_id).currentPromptInput(episodeId, targetId);
                 return Boolean(input?.clipId && !input.issue && !input.activeWriter);
@@ -6321,6 +6322,7 @@ export class DramaPipeline {
             // 已作废孤儿（ORPHAN_SEGMENT_CANCELED 留痕）永不重排：段已重拆消失，重试必然在错段烧生成；
             // 与孤儿 queued 对账同口径，此处以失败态同样拦截并单独计数，不静默吞。
             if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) { skippedOrphan += 1; continue; }
+            if (this.store.segmentRetryBlockReason(job)) { skippedUnverified += 1; continue; }
             if (archivedVideoFailure(job.error) || jobRetryBlockReason(job) || job.error?.startsWith("EPISODE_RUN_INVALIDATED:")) { skippedUnverified += 1; continue; }
             const target = retryTarget(job, id => this.store.job(id));
             if (!target) { skippedByLimit += 1; continue; }
@@ -6365,7 +6367,7 @@ export class DramaPipeline {
         if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) throw new Error("该段已不在当前制作稿（作业已作废），不可重试；如需生成请在新段上重新发起");
         // 归档集整体冻结：单作业重试也不放行，先取消归档再重试。
         if (job.episode_id && this.archivedIdsOf(dramaId).has(String(job.episode_id))) throw new Error("该集已归档，按已完成对待；如需重试请先取消归档");
-        const retryBlockReason = jobRetryBlockReason(job);
+        const retryBlockReason = this.store.segmentRetryBlockReason(job) || jobRetryBlockReason(job);
         if (retryBlockReason) throw new Error(retryBlockReason);
         const cast = target === job ? undefined : job;
         const receipt = { ok: true, jobId: target.id, stage: target.stage, kind: target.kind,
@@ -6638,13 +6640,12 @@ export class DramaPipeline {
     /** Reuse exact legacy rows so a reorder doesn't spawn duplicate prompt work. */
     private segmentPromptJobs(dramaId: string, episodeId: string): Map<string, JobRow> {
         const result = new Map<string, JobRow>();
-        const rank = (job: JobRow) => job.status === "running" ? 2 : job.status === "queued" ? 1 : 0;
         for (const job of this.store.listEpisodeSegmentJobs(dramaId, episodeId)) {
             if (job.kind !== "segment_prompt") continue;
             const id = this.store.jobPayload(job).segmentId;
             if (typeof id !== "string" || !id) continue;
             const prior = result.get(id);
-            if (!prior || (rank(job) - rank(prior) || job.updated_at.localeCompare(prior.updated_at) || job.id.localeCompare(prior.id)) > 0) {
+            if (!prior || compareSegmentJobs(job, prior) > 0) {
                 result.set(id, job);
             }
         }
@@ -6815,7 +6816,7 @@ export class DramaPipeline {
                     const key = segmentKey(job.kind, String(payload.segmentId || ""));
                     const updatedAt = String(job.updated_at || "");
                     const prior = jobsBySegment.get(key);
-                    if (!prior || updatedAt.localeCompare(prior.updatedAt) > 0) jobsBySegment.set(key, { job, updatedAt });
+                    if (!prior || compareSegmentJobs(job, prior.job) > 0) jobsBySegment.set(key, { job, updatedAt });
                 }
                 const queue = new QueueIndex(jobs, job => jobPayloads.get(job.id) ?? {}, readVideoDependencies, readPromptInputs);
                 const liveSegIds = new Set(segments.map(seg => String(seg?.id || "")));
@@ -6837,8 +6838,8 @@ export class DramaPipeline {
                         // 「进行中」列表却看不到（计数与列表同源于 jobs 表，唯独这里猜键会落空）。
                         const jobKind = kind === "video" ? "segment_video" : "segment_prompt";
                         const segIdForJob = String(segment.id || "");
-                        let real = jobKind === "segment_video" ? jobsBySegment.get(segmentKey(jobKind, segIdForJob))?.job
-                            : jobsById.get(this.segmentJobKey(dramaId, episodeId, jobKind, index));
+                        let real = jobsBySegment.get(segmentKey(jobKind, segIdForJob))?.job
+                            ?? jobsById.get(this.segmentJobKey(dramaId, episodeId, jobKind, index));
                         const keySegId = real ? String(jobPayloads.get(real.id)?.segmentId || "") : "";
                         if (!real || keySegId !== segIdForJob) {
                             const bySegment = jobsBySegment.get(segmentKey(jobKind, segIdForJob))?.job;

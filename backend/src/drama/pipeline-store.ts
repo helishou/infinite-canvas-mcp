@@ -15,6 +15,7 @@ import { dispatchScope } from "./pipeline/dispatch-scope.js";
 import { readVideoSubmission } from "./pipeline/video-submission.js";
 import type { ReviewReceipt } from "./pipeline/episode-readiness.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
+import { segmentRetryConflict } from "./pipeline/segment-job-identity.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
 function parseStoredJson(value: unknown, fallback: unknown): unknown {
@@ -652,6 +653,13 @@ export class PipelineStore {
 
     /** 手动/分级重试：退回 queued 且重置 attempt，让重跑从干净计数开始（避免历史 attempt 累加触发硬上限死循环）。 */
     requeueForRetry(target: string | JobRow, cast?: JobRow): boolean {
+        // The peer can be replaced by another Backend connection after any
+        // status read. Evaluate the same stable identity on the write-lock
+        // snapshot, not just the failed row's own version.
+        if (typeof target !== "string" && !this.db.isTransaction) {
+            return this.transactionally(() => this.requeueForRetry(target, cast));
+        }
+        if (typeof target !== "string" && this.segmentRetryBlockReason(target)) return false;
         const now = new Date().toISOString();
         // Explicit generation/reset commands still use IDs. Failed retries must compare both
         // the executor and (for a reference image) its display row in the same UPDATE.
@@ -661,6 +669,12 @@ export class PipelineStore {
         return this.db.prepare(`UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0,
             task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE ${where}${display}`)
             .run(now, now, ...args, ...(cast ? retryValues(cast) : [])).changes === 1;
+    }
+
+    segmentRetryBlockReason(job: JobRow): string | null {
+        if (!["segment_prompt", "segment_video"].includes(job.kind) || !job.episode_id) return null;
+        const peers = this.listEpisodeSegmentJobs(job.drama_id, job.episode_id);
+        return segmentRetryConflict(job, peers, row => this.jobPayload(row));
     }
 
     /**

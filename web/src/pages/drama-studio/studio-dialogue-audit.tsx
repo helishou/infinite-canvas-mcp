@@ -42,6 +42,7 @@ type AuditResponse = {
     revision?: number;
     plan?: PlanLine[];
     report?: AuditReport;
+    reason?: string;
 };
 
 type Clip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
@@ -65,12 +66,12 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 
 export type StudioAuditClip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
 
-export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips, finalKey }: {
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips, finalKey, onLocateSegment, formalTargetIds }: {
     episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
-    clips?: StudioAuditClip[]; finalKey?: string;
+    clips?: StudioAuditClip[]; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[];
 }) {
     if (clips !== undefined) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips} finalKey={finalKey}
-        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} />;
+        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} onLocateSegment={onLocateSegment} formalTargetIds={formalTargetIds} />;
     return <StudioSingleDialogueAudit {...{ episodeId, clip, pausePreview, sourceHash, revision }} />;
 }
 
@@ -87,6 +88,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
     const [plan, setPlan] = useState<PlanLine[]>();
     const [report, setReport] = useState<AuditReport>();
     const [playbackError, setPlaybackError] = useState("");
+    const [archiveBlocked, setArchiveBlocked] = useState(false);
     const [error, setError] = useState("");
     const clipKey = keyFor(episodeId, clip, sourceHash, revision);
     const changed = Boolean(opened && clipKey !== openedKey);
@@ -108,6 +110,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
         video.current?.pause();
         setOpened(undefined);
         setOpenedKey(null);
+        setArchiveBlocked(false);
         clearPlayback();
         setPlaybackError("");
         setPlan(undefined);
@@ -121,6 +124,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
         pausePreview?.();
         setOpened(clip);
         setOpenedKey(clipKey);
+        setArchiveBlocked(false);
         clearPlayback();
         setPlaybackError("");
         setPlan(undefined);
@@ -142,6 +146,13 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                     setError(t("dialogueAudit.receiptMismatch"));
                     return false;
                 }
+                const blocked = ["archive_missing", "archive_changed"].includes(result.reason || "");
+                setArchiveBlocked(blocked);
+                if (blocked) {
+                    video.current?.pause();
+                    clearPlayback();
+                    setReport(undefined);
+                }
                 if (result.plan !== undefined) setPlan(result.plan);
                 setStatus(result.message || "");
                 return true;
@@ -159,7 +170,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                 if (!accept(result)) return;
                 interval = Math.min(5_000, Math.round(interval * 1.5));
             }
-            if (!run.signal.aborted) setReport(result.report);
+            if (!run.signal.aborted) setReport(["archive_missing", "archive_changed"].includes(result.reason || "") ? undefined : result.report);
         } catch (err) {
             if (!run.signal.aborted) {
                 setStatus("");
@@ -197,6 +208,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
     }
 
     function listen(window: TimeWindow) {
+        if (archiveBlocked) return;
         const media = video.current;
         const range = media && dialoguePlaybackRange(window, media.duration);
         clearPlayback();
@@ -240,7 +252,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                         <Button size="small" disabled={!clip} onClick={() => void start()}>{t("dialogueAudit.recheckCurrent")}</Button>
                     </div>
                     : <div className="space-y-3">
-                        <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
+                        {!archiveBlocked && <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
                             className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
                              onPlay={event => watchPlayback(event.currentTarget)}
                              onTimeUpdate={event => enforcePlaybackEnd(event.currentTarget)}
@@ -252,7 +264,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                              onEnded={clearPlayback} onError={() => {
                                  clearPlayback();
                                  setPlaybackError(t("dialogueAudit.playbackUnavailable"));
-                             }} />
+                             }} />}
                         {playbackError ? <p role="alert" className="text-sm text-destructive">{playbackError}</p> : null}
                         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
                         {status ? <p role="status" className="text-sm text-muted-foreground">{status}</p> : null}
@@ -287,7 +299,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                                                     {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
                                                 </div>
                                                 <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
-                                                    disabled={!window} onClick={() => window && listen(window)}>{t("dialogueAudit.listen")}</Button>
+                                                    disabled={!window || archiveBlocked} onClick={() => window && listen(window)}>{t("dialogueAudit.listen")}</Button>
                                                 {line.reviewCues?.map(cue => (
                                                     <div key={`${cue.kind}:${cue.start}:${cue.end}`} className="col-span-2 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
                                                         <p className="text-muted-foreground">{t("dialogueAudit.intraLineGap", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}</p>
@@ -306,7 +318,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
     );
 }
 
-type EpisodeSegmentAudit = {
+export type EpisodeSegmentAudit = {
     targetId: string; storageKey: string; generationLogId?: string;
     plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string;
 };
@@ -323,9 +335,23 @@ type EpisodeAuditResponse = {
     segments: EpisodeSegmentAudit[];
 };
 
+/** Distinguish actual dialogue issues from unverified or intentionally silent rows. */
+export function dialogueAuditRowState(segment: EpisodeSegmentAudit) {
+    if (segment.reason === "no_dialogue" || segment.report?.status === "no_dialogue") return "no_dialogue";
+    if (segment.reason || !segment.report) return "unverified";
+    return segment.report.status === "matched" ? "matched" : "review";
+}
+
+export function dialogueAuditRepairTarget(segment: EpisodeSegmentAudit, formalTargetIds: readonly string[], mode: "segments" | "final"): string | undefined {
+    const state = dialogueAuditRowState(segment);
+    return mode === "segments" && (state === "review" || state === "unverified")
+        && segment.targetId && formalTargetIds.filter(id => id === segment.targetId).length === 1
+        ? segment.targetId : undefined;
+}
+
 /** One batch transcription for the whole episode; results are grouped by take with jump-to-listen cues. */
-export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision, finalKey }: {
-    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number; finalKey?: string;
+export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision, finalKey, onLocateSegment, formalTargetIds }: {
+    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[];
 }) {
     const { t } = useTranslation();
     const runRef = useRef<AbortController | null>(null);
@@ -410,7 +436,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     }
 
     function listen(window: TimeWindow, storageKey: string) {
-        if (changed || !storageKey) return;
+        if (changed || !storageKey || segments.some(seg => seg.storageKey === storageKey && ["archive_missing", "archive_changed"].includes(seg.reason || ""))) return;
         if (activeKey !== storageKey || !video.current?.readyState) {
             pendingListen.current = window;
             clearPlayback();
@@ -436,8 +462,8 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         setOnlyIssues(false);
     }
 
-    async function start(nextMode: "segments" | "final" = "segments") {
-        if ((nextMode === "segments" ? !clips.length : !finalKey) || (runRef.current && !runRef.current.signal.aborted)) return;
+    async function start(nextMode: "segments" | "final" = "segments", selectedClips: StudioAuditClip[] = clips) {
+        if ((nextMode === "segments" ? !selectedClips.length : !finalKey) || (runRef.current && !runRef.current.signal.aborted)) return;
         pausePreview?.();
         setOpened(true);
         setMode(nextMode);
@@ -446,7 +472,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         video.current?.pause();
         clearPlayback();
         pendingListen.current = null;
-        setActiveKey(nextMode === "final" ? finalKey || "" : clips[0]?.storageKey || "");
+        setActiveKey("");
         setError("");
         setOnlyIssues(false);
         setMessage(nextMode === "final" ? "正在核对整集 MP4 原声…" : "正在核对采用的分段成片…");
@@ -459,7 +485,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 if (run.signal.aborted) return false;
                 if ((sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision)
                     || (nextMode === "final" ? result.segments.some(seg => seg.storageKey !== finalKey)
-                        : result.segments.some(seg => seg.report && !clips.some(clip => clip.targetId === seg.targetId && clip.storageKey === seg.storageKey && (clip.generationLogId || "") === (seg.generationLogId || ""))))) {
+                        : result.segments.some(seg => seg.report && !selectedClips.some(clip => clip.targetId === seg.targetId && clip.storageKey === seg.storageKey && (clip.generationLogId || "") === (seg.generationLogId || ""))))) {
                     setSegments([]);
                     setOpenedKey(null);
                     setActiveKey("");
@@ -473,9 +499,19 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 setCompleted(result.completed ?? 0);
                 setProgress(result.progress ?? 0);
                 setSegments(result.segments || []);
+                const invalidKeys = new Set(result.segments.filter(seg => ["archive_missing", "archive_changed"].includes(seg.reason || "")).map(seg => seg.storageKey));
+                if (activeKey && invalidKeys.has(activeKey)) {
+                    video.current?.pause();
+                    clearPlayback();
+                    pendingListen.current = null;
+                }
+                setActiveKey(current => {
+                    if (current && !invalidKeys.has(current)) return current;
+                    return result.segments.find(seg => seg.storageKey && !invalidKeys.has(seg.storageKey) && seg.reason !== "not_requested")?.storageKey || "";
+                });
                 return true;
             };
-            const entries = clips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
+            const entries = selectedClips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
             let result = await request<EpisodeAuditResponse>("POST", path, nextMode === "final" ? { storageKey: finalKey } : { entries }, { signal: run.signal });
             if (!accept(result)) return;
             const deadline = Date.now() + 10 * 60_000;
@@ -499,11 +535,15 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     }
 
     const labelOf = (targetId: string) => clips.find(item => item.targetId === targetId)?.label || "剧情段";
-    const ready = segments.filter(item => item.report);
-    const matchedCount = ready.filter(item => item.report?.status === "matched").length;
-    const issueCount = ready.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue").length;
-    const shown = changed ? [] : onlyIssues ? segments.filter(item => item.reason || (item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue")) : segments;
-    const reasons: Record<string, string> = { not_requested: "未选入本次核对", missing_selection: "无采用成片", archive_missing: "归档不可读取", no_plan: "缺少正式镜头", no_dialogue: "无正式对白，未转录", cross_boundary: "对白跨段，单段无法核实", missing_transcript: "缺少词级转录证据" };
+    const matchedCount = segments.filter(item => dialogueAuditRowState(item) === "matched").length;
+    const issueCount = segments.filter(item => dialogueAuditRowState(item) === "review").length;
+    const noDialogueCount = segments.filter(item => dialogueAuditRowState(item) === "no_dialogue").length;
+    const unverifiedCount = Math.max(0, total - matchedCount - issueCount - noDialogueCount);
+    const shown = changed ? [] : onlyIssues ? segments.filter(item => ["review", "unverified"].includes(dialogueAuditRowState(item))) : segments;
+    const blockedKeys = new Set(segments.filter(seg => ["archive_changed", "archive_missing"].includes(seg.reason || "")).map(seg=>seg.storageKey));
+    const healthyClips = clips.filter(clip => !blockedKeys.has(clip.storageKey));
+    const canCheckHealthy = !changed && mode === "segments" && state === "unavailable" && healthyClips.length > 0 && healthyClips.length < clips.length;
+    const reasons: Record<string, string> = { not_requested: "未选入本次核对", missing_selection: "无采用成片", archive_missing: "归档不可读取", archive_changed: "归档字节已变化，旧核对失效", no_plan: "缺少正式镜头", no_dialogue: "无正式对白，未转录", cross_boundary: "对白跨段，单段无法核实", missing_transcript: "缺少词级转录证据" };
 
     return (
         <>
@@ -520,6 +560,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 {changed ? <Button size="small" disabled={mode === "final" ? !finalKey : !clips.length} onClick={() => void start(mode)}>{t("dialogueAudit.recheckCurrent")}</Button> : null}
                 {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
                 {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}
+                {canCheckHealthy ? <Button size="small" className="mb-2" onClick={() => void start("segments", healthyClips)}>仅核对其余 {healthyClips.length} 段</Button> : null}
                 {state === "pending" ? (
                     <div className="mb-3 space-y-1" data-studio-dialogue-audit-progress>
                         <div className="text-xs text-muted-foreground">已比对 {completed}/{total} {mode === "final" ? "成片" : "段"} · 转录执行进度 {Math.round(progress * 100)}%</div>
@@ -528,9 +569,9 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 ) : null}
                 {!changed && state !== "pending" && segments.length ? (
                     <div className="mb-3 flex flex-wrap items-center gap-2 text-xs" data-studio-dialogue-audit-summary>
-                        <span>共 {total} {mode === "final" ? "成片" : "段"} · 已比对 {completed} · 未核实 {total - completed} · 相符 {matchedCount} · 疑点 {issueCount}</span>
+                        <span>共 {total} {mode === "final" ? "成片" : "段"} · 已比对 {completed} · 未核实 {unverifiedCount} · 相符 {matchedCount} · 疑点 {issueCount} · 无对白 {noDialogueCount}</span>
                         <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-border px-2 py-0.5">
-                            <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} /> 仅看疑点
+                            <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} /> 仅看疑点和未核实
                         </label>
                     </div>
                 ) : null}
@@ -558,11 +599,15 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                     <ol className="max-h-[52vh] space-y-2 overflow-y-auto" data-studio-dialogue-audit-list>
                         {shown.map((segment, index) => {
                             const report = segment.report;
+                            const repairTarget = dialogueAuditRepairTarget(segment, formalTargetIds ?? clips.map(clip => clip.targetId), mode);
                             return (
                                 <li key={segment.targetId + ":" + segment.storageKey} className="rounded-md border border-border px-2.5 py-2">
                                     <div className="mb-1 flex items-center justify-between gap-2">
                                         <span className="text-xs font-semibold">{mode === "final" ? "整集成片" : segment.segmentNumber ? `第 ${segment.segmentNumber} 段` : labelOf(segment.targetId)}{segment.reason ? ` · ${reasons[segment.reason] || segment.reason}` : ""}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
-                                        {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
+                                        <div className="flex min-w-0 items-center gap-2">
+                                            {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
+                                            {!changed && state !== "pending" && repairTarget && onLocateSegment ? <Button size="small" className="shrink-0" onClick={() => { close(); onLocateSegment(repairTarget); }}>定位本段</Button> : null}
+                                        </div>
                                     </div>
                                     {report?.unmatchedSpeech?.map((cue, cueIndex) => (
                                         <div key={cueIndex} className="mb-1 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
@@ -594,7 +639,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                                                         </div>)}
                                                     </div>
                                                     <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
-                                                        disabled={!window || !segment.storageKey || ["archive_missing", "not_requested"].includes(segment.reason || "")} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
+                                                        disabled={!window || !segment.storageKey || ["archive_missing", "archive_changed", "not_requested"].includes(segment.reason || "")} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
                                                 </li>
                                             );
                                         })}

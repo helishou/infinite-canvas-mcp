@@ -29,7 +29,26 @@ test("episode dialogue audit is offered for adopted clips without running on ren
     );
     assert.match(render([]), /disabled=""/);
     const selected = render([{ targetId: "clip-1", storageKey: "video:one", label: "第 1 段" }]);
-    assert.doesNotMatch(selected, /disabled=""/);
+    assert.doesNotMatch(selected.split("</button>")[0], /disabled=""/);
+    assert.match(selected.split("</button>")[1], /disabled=""/, "no final MP4 is intentionally disabled");
     assert.match(selected, /自动对白核对/);
     assert.doesNotMatch(selected, /video:one/, "render must never start transcription");
+});
+
+test("local repair locates only the exact current formal segment, never a final MP4 or already matched row", async () => {
+    const { dialogueAuditRowState, dialogueAuditRepairTarget } = await import("./studio-dialogue-audit");
+    const row = {targetId:"s2",storageKey:"video:take",plan:[]};
+    const report=(status:"matched"|"review"|"inconclusive"|"no_dialogue")=>({status,lines:[],note:""});
+    const targets=["s1","s2","s3"];
+    assert.equal(dialogueAuditRowState({...row,reason:"no_dialogue"}),"no_dialogue");
+    assert.equal(dialogueAuditRowState({...row,reason:"archive_missing"}),"unverified");
+    assert.equal(dialogueAuditRowState({...row,report:report("matched")}),"matched");
+    assert.equal(dialogueAuditRowState({...row,report:report("inconclusive")}),"review");
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},targets,"segments"),"s2");
+    assert.equal(dialogueAuditRepairTarget({...row,reason:"missing_selection",storageKey:""},targets,"segments"),"s2");
+    assert.equal(dialogueAuditRepairTarget({...row,reason:"no_dialogue"},targets,"segments"),undefined);
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("matched")},targets,"segments"),undefined);
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},["s1"],"segments"),undefined);
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},["s2","s2"],"segments"),undefined);
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},targets,"final"),undefined);
 });

@@ -101,3 +101,11 @@ test("无集时作品圣经与分集规划失败属于剧目，不虚构集号�
     }, []);
     assert.deepEqual(items.map(item => item.title), ["剧目 · 作品圣经失败", "剧目 · 分集规划失败"]);
 });
+
+test("superseded segment history remains in the queue but is not actionable inbox work", () => {
+    const items = pipelineRecoveryItems({ ok: true, segmentJobs: [
+        { status:"failed", jobId:"old", episodeId:"E", stage:"video", segmentId:"s", historicalSegmentJob:true },
+        { status:"failed", jobId:"current", episodeId:"E", stage:"video", segmentId:"s" },
+    ], inbox: [{ severity:"error", kind:"segment_failed", jobId:"old", episodeId:"E", stage:"segment_video" }] }, episodes);
+    assert.deepEqual(items.map(item=>item.jobId),["current"]);
+});

@@ -27,16 +27,26 @@ export type VideoSubmission = {
 };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
 
+/** An active owner cannot be displaced by a later terminal event. Tie-break
+ * deterministically like the scheduler's existing per-target lookup. */
+export function compareSegmentJobs(a: JobRow, b: JobRow) {
+    const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : 0;
+    // created_at is reset on every legitimate retry. A terminal callback
+    // can update an older row after its successor was admitted; its later
+    // updated_at must not make that old attempt a fresh retry target.
+    return rank(a) - rank(b) || a.created_at.localeCompare(b.created_at)
+        || a.updated_at.localeCompare(b.updated_at) || a.id.localeCompare(b.id);
+}
+
+
 export function videoJobsByTarget(jobs: JobRow[], payload: (job: JobRow) => Record<string, unknown>) {
-    const rank = (job: JobRow) => job.status === "running" ? 2 : job.status === "queued" ? 1 : 0;
     const byTarget = new Map<string, JobRow>();
     for (const job of jobs) {
         if (job.kind !== "segment_video") continue;
         const targetId = payload(job).segmentId;
         if (typeof targetId !== "string" || !targetId) continue;
         const prior = byTarget.get(targetId);
-        if (!prior || (rank(job) - rank(prior) || job.updated_at.localeCompare(prior.updated_at)
-            || job.id.localeCompare(prior.id)) > 0) byTarget.set(targetId, job);
+        if (!prior || compareSegmentJobs(job, prior) > 0) byTarget.set(targetId, job);
     }
     return byTarget;
 }

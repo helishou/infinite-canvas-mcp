@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,8 @@ export type TranscriptWord = {
 
 export type ClipTranscript = {
     storageKey: string;
+    /** SHA of the exact video bytes consumed by FFmpeg, when requested by dialogue audit. */
+    mediaSha256?: string;
     /** Real media duration, independent of the authored Shot window. */
     durationSeconds: number;
     text: string;
@@ -38,6 +41,7 @@ export type SubtitleTranscribeResult = {
 
 export type SubtitleTranscribeInput = {
     storageKeys: string[];
+    expectedMediaSha256?: Record<string, string>;
     model?: string;
     language?: string;
     pythonPath?: string;
@@ -239,7 +243,12 @@ export class SubtitleTranscribeBackend {
         if (!storageKeys.length) throw new Error("字幕校准需要至少一个已生成的视频");
         if (storageKeys.length > MAX_CLIPS) throw new Error(`一次最多校准 ${MAX_CLIPS} 段视频，当前 ${storageKeys.length} 段`);
         const runtime = resolveWhisperRuntime(input);
-        const normalized = { storageKeys, model: runtime.model, language: runtime.language, ...(runtime.modelDir ? { modelDir: runtime.modelDir } : {}), pythonPath: runtime.pythonPath, fp16: runtime.fp16 };
+        const expectedMediaSha256 = input.expectedMediaSha256 === undefined ? undefined : Object.fromEntries(storageKeys.map(key => {
+            const sha = input.expectedMediaSha256?.[key];
+            if (typeof sha !== "string" || !/^[a-f0-9]{64}$/.test(sha)) throw new Error("字幕核对缺少有效归档摘要");
+            return [key, sha];
+        }));
+        const normalized = { storageKeys, ...(expectedMediaSha256 ? { expectedMediaSha256 } : {}), model: runtime.model, language: runtime.language, ...(runtime.modelDir ? { modelDir: runtime.modelDir } : {}), pythonPath: runtime.pythonPath, fp16: runtime.fp16 };
         const existing = this.tasks.get(clientTaskId);
         if (existing) {
             if (existing.kind !== "subtitle-transcribe" || JSON.stringify(existing.input) !== JSON.stringify(normalized)) throw new Error("字幕校准任务 ID 已用于不同输入");
@@ -283,7 +292,7 @@ export class SubtitleTranscribeBackend {
         this.update(task.id, { status: "running", progress: 0.02 });
         try {
             const total = input.storageKeys.length;
-            const prepared: Array<{ storageKey: string; wavPath: string; durationSeconds: number; warnings: string[] }> = [];
+            const prepared: Array<{ storageKey: string; wavPath: string; durationSeconds: number; warnings: string[]; mediaSha256?: string }> = [];
             for (const [index, storageKey] of input.storageKeys.entries()) {
                 this.assertActive(task.id);
                 const meta = this.media?.meta(storageKey);
@@ -291,7 +300,11 @@ export class SubtitleTranscribeBackend {
                 if (!String(meta.mimeType || "").startsWith("video/")) throw new Error(`字幕校准输入不是视频：${storageKey}`);
                 const videoPath = path.join(directory, `clip-${index}.video`);
                 const wavPath = path.join(directory, `clip-${index}.wav`);
-                await writeFile(videoPath, await this.media!.read(storageKey));
+                const videoBytes = await this.media!.read(storageKey);
+                const expected = input.expectedMediaSha256?.[storageKey];
+                const mediaSha256 = expected ? createHash("sha256").update(videoBytes).digest("hex") : undefined;
+                if (expected && mediaSha256 !== expected) throw new Error(`对白核对归档内容已变化：${storageKey}`);
+                await writeFile(videoPath, videoBytes);
                 this.assertActive(task.id);
                 const warnings: string[] = [];
                 let durationSeconds = 0;
@@ -308,7 +321,7 @@ export class SubtitleTranscribeBackend {
                     const wavStat = await stat(wavPath);
                     durationSeconds = Math.max(0, (wavStat.size - 44) / WAV_BYTES_PER_SECOND);
                 }
-                prepared.push({ storageKey, wavPath, durationSeconds, warnings });
+                prepared.push({ storageKey, wavPath, durationSeconds, warnings, mediaSha256 });
                 this.update(task.id, { progress: 0.02 + 0.30 * ((index + 1) / total) });
             }
             if (prepared.length) {
@@ -347,7 +360,7 @@ export class SubtitleTranscribeBackend {
                 if (parsed.noSpeechProbability > 0.5) item.warnings.push(`音频很可能不含清晰语音（no_speech_prob=${parsed.noSpeechProbability.toFixed(2)}），识别结果不可信`);
                 const lowProbability = parsed.words.filter(word => word.probability < 0.2).length;
                 if (parsed.words.length && lowProbability / parsed.words.length > 0.5) item.warnings.push(`${lowProbability}/${parsed.words.length} 个词置信度低于 0.2，建议换用更大的 Whisper 模型`);
-                transcripts.push({ storageKey: item.storageKey, durationSeconds: item.durationSeconds, ...parsed, warnings: item.warnings });
+                transcripts.push({ storageKey: item.storageKey, ...(item.mediaSha256 ? { mediaSha256: item.mediaSha256 } : {}), durationSeconds: item.durationSeconds, ...parsed, warnings: item.warnings });
             }
             const result: SubtitleTranscribeResult = {
                 transcripts,

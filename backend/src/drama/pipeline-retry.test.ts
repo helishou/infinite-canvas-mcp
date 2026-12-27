@@ -403,3 +403,110 @@ test("automatic recovery cannot displace a task that was retried after its scan"
         assert.equal(store.job("job")?.task_id, "new-task");
     } finally { p.stop(); peer.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("retry and status use the current exact segment owner and retain historical failures", async () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    const app = express();
+    app.use(express.json());
+    registerDramaPipelineRoutes(app, p);
+    const server = app.listen(0, "127.0.0.1");
+    const raw = new DatabaseSync(file);
+    try {
+        await once(server, "listening");
+        p.segmentQueue = async () => [];
+        store.upsert({ dramaId: "d1", status: "paused", pauseReason: "manual" });
+        const base = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/drama/d1/pipeline";
+        function row(id: string, kind: string, episodeId: string, segmentId: string, status: "failed" | "succeeded" | "queued", at: string) {
+            store.enqueue({ id, dramaId: "d1", episodeId, kind, stage: kind, dedupeKey: id, payload: { episodeId, segmentId } });
+            if (status === "failed") { store.markRunning(id, `task-${id}`); store.fail(id, "confirmed failure"); }
+            if (status === "succeeded") { store.markRunning(id, `task-${id}`); store.succeed(id, { result: id }); }
+            raw.prepare("UPDATE drama_pipeline_jobs SET created_at=?, updated_at=? WHERE id=?").run(at, at, id);
+        }
+        const older = "2026-12-01T00:00:00.000Z", recent = "2026-12-02T00:00:00.000Z";
+        row("old-video", "segment_video", "ep1", "same", "failed", older);
+        row("ok-video", "segment_video", "ep1", "same", "succeeded", recent);
+        row("old-writer", "segment_prompt", "ep1", "same", "failed", older);
+        row("current-writer", "segment_prompt", "ep1", "same", "failed", recent);
+        row("other-episode", "segment_video", "ep2", "same", "failed", recent);
+        row("active-owner", "segment_video", "ep1", "busy", "queued", older);
+        row("late-old-failure", "segment_video", "ep1", "busy", "failed", recent);
+        // A late callback on old work cannot turn it back into the active retry owner.
+        raw.prepare("UPDATE drama_pipeline_jobs SET updated_at=? WHERE id=?").run("2026-12-03T00:00:00.000Z", "old-video");
+        const preserved = ["old-video", "ok-video", "old-writer", "active-owner", "late-old-failure"].map(id => store.job(id));
+        const status = await (await fetch(base + "/status")).json() as any;
+        assert.equal(status.jobCounts.retryableFailed, 2);
+        assert.equal(new Set(status.segmentJobs.map((j: any) => j.id)).size, 7);
+        assert.equal(status.segmentJobs.find((j: any) => j.id === "seg:ep1:same:video").jobId, "ok-video");
+        assert.equal(status.segmentJobs.find((j: any) => j.jobId === "old-writer").historicalSegmentJob, true);
+        assert.match(status.segmentJobs.find((j: any) => j.jobId === "old-video").retryBlockReason, /接管/);
+        assert.ok(status.inbox.some((j: any) => j.jobId === "current-writer"));
+        assert.ok(!status.inbox.some((j: any) => ["old-video", "old-writer", "late-old-failure"].includes(j.jobId)));
+        const stale = status.segmentJobs.find((j: any) => j.jobId === "old-video");
+        const failedRetry = await fetch(base + "/retry-job", { method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({ jobId: stale.jobId, retryVersion: stale.retryVersion }) });
+        assert.equal(failedRetry.status, 400);
+        assert.match(await failedRetry.text(), /接管/);
+        assert.equal(p.retryFailed("d1").requeued, 2);
+        assert.equal(store.job("current-writer")!.status, "queued");
+        assert.equal(store.job("other-episode")!.status, "queued");
+        assert.equal(store.get("d1")!.status, "paused");
+        assert.equal(store.jobPayload(store.job("current-writer")!).manualPauseRevision, store.get("d1")!.revision);
+        assert.deepEqual(preserved.map(row => store.job(row!.id)), preserved);
+    } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        p.stop(); raw.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("retry CAS rejects a replacement owner inserted by a second SQLite connection after the scan", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const peer = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        const payload = { episodeId: "ep1", segmentId: "clip" };
+        store.enqueue({ id: "failed", dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: "failed", payload });
+        store.fail("failed", "ECONNREFUSED");
+        const observed = store.job("failed")!;
+        const original = store.segmentRetryBlockReason.bind(store);
+        let once = false;
+        store.segmentRetryBlockReason = job => {
+            const value = original(job);
+            if (!once) {
+                once = true;
+                peer.enqueue({ id: "replacement", dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: "replacement", payload });
+            }
+            return value;
+        };
+        assert.throws(() => p.retryJobManually("d1", "failed"), /已变化/);
+        assert.deepEqual(store.job("failed"), observed);
+        assert.equal(store.job("replacement")?.status, "queued");
+    } finally { p.stop(); peer.close(); store.close(); fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test("one unverified active multi-Clip receipt blocks only its own failed member", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1" });
+        const command = { operation:"h3-run",mode:"video",idempotencyKey:"parent-task",projectId:"canvas",nodeId:"node",segmentId:"h",segmentIds:["h","m"] };
+        store.enqueue({ id:"head",dramaId:"d1",episodeId:"ep1",kind:"segment_video",stage:"segment_video",dedupeKey:"head",
+            payload:{ episodeId:"ep1",segmentId:"head",canvasSegmentId:"h",videoSubmission:{ targetId:"head",command,
+                groupMembers:[{targetId:"head",canvasSegmentId:"h"},{targetId:"member",canvasSegmentId:"m"}],requestedMs:1000,storageKey:"" } } });
+        for (const id of ["member","unrelated"]) {
+            store.enqueue({ id,dramaId:"d1",episodeId:"ep1",kind:"segment_video",stage:"segment_video",dedupeKey:id,payload:{episodeId:"ep1",segmentId:id} });
+            store.fail(id,"confirmed failure");
+        }
+        const before = store.job("head");
+        const status = p.status("d1") as any;
+        assert.match(status.segmentJobs.find((j:any)=>j.jobId==="member").retryBlockReason,/多 Clip/);
+        assert.equal(status.jobCounts.retryableFailed,1);
+        assert.throws(()=>p.retryJobManually("d1","member"),/多 Clip/);
+        assert.equal(p.retryFailed("d1").requeued,1);
+        assert.equal(store.job("member")!.status,"failed");
+        assert.equal(store.job("unrelated")!.status,"queued");
+        assert.deepEqual(store.job("head"),before);
+    } finally {p.stop();store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});

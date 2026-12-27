@@ -15,17 +15,17 @@ export function pipelineRecoveryItems(pipeline: DramaPipelineStatus | null | und
     const knownStatus = new Map<string, string>();
     for (const row of pipeline?.jobs || []) {
         const id = text(row.id);
-        if (id && text(row.status)) knownStatus.set(id, row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
-        if (id && row.status === "failed" && row.waitKind !== "verification") byJob.set(id, { ...row, jobId: id });
+        if (id && text(row.status)) knownStatus.set(id, row.historicalSegmentJob ? "historical" : row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
+        if (id && row.status === "failed" && row.waitKind !== "verification" && !row.historicalSegmentJob) byJob.set(id, { ...row, jobId: id });
     }
     for (const row of pipeline?.segmentJobs || []) {
         const id = text(row.jobId);
-        if (id && text(row.status)) knownStatus.set(id, row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
-        if (id && row.status === "failed" && row.waitKind !== "verification") byJob.set(id, { ...row, jobId: id });
+        if (id && text(row.status)) knownStatus.set(id, row.historicalSegmentJob ? "historical" : row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
+        if (id && row.status === "failed" && row.waitKind !== "verification" && !row.historicalSegmentJob) byJob.set(id, { ...row, jobId: id });
     }
     for (const row of pipeline?.inbox || []) {
         const id = text(row.jobId);
-        if (!id || (knownStatus.has(id) && knownStatus.get(id) !== "failed") || row.severity !== "error" || !["cast_failed", "segment_failed", "episode_error"].includes(text(row.kind))) continue;
+        if (!id || row.historicalSegmentJob || (knownStatus.has(id) && knownStatus.get(id) !== "failed") || row.severity !== "error" || !["cast_failed", "segment_failed", "episode_error"].includes(text(row.kind))) continue;
         // Keep formal stage/title and merge the concrete segment/task information supplied by the detail row.
         byJob.set(id, { ...byJob.get(id), ...row, jobId: id });
     }
