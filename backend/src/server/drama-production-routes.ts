@@ -84,7 +84,7 @@ function collectBindings(segment: any, sharedKeys: Map<string, string>, override
             || binding?.resultSelectionPolicy?.mode === "selected_result"
             || (Array.isArray(overrides?.additions) && overrides.additions.some((row: any) => row?.id === binding?.id))
             || (Array.isArray(overrides?.lookOverrides) && overrides.lookOverrides.some((row: any) => row?.toStorageKey === binding?.storageKey));
-        const storageKey = (!manual && sharedKeys.get(binding?.assetId)) || binding?.storageKey;
+        const storageKey = !manual && sharedKeys.has(binding?.assetId) ? sharedKeys.get(binding?.assetId) : binding?.storageKey;
         if (typeof storageKey === "string" && storageKey) item.storageKey = storageKey;
         if (typeof binding?.label === "string" && binding.label) item.label = binding.label;
         const ordinal = binding?.ordinal ?? binding?.order;
@@ -196,6 +196,10 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                     }
                 }
                 for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
+                if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) {
+                    storageOverride.set(row.assetId, row.storageKey);
+                    sharedKeys.set(row.assetId, row.storageKey);
+                }
             } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
             const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
             const targets = queue?.targets ?? segmentExecutionTargets(project.nodes, owner, {
@@ -434,6 +438,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 if (key) storage.set(assetId, key);
             }
         }
+        if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) storage.set(row.assetId, row.storageKey);
         const videoEdges = dependencies(episodeId, project);
         for (let index = 0; index < rows.length; index++) {
             const row = rows[index];
@@ -456,10 +461,12 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     ? null : storage.get(String(ref.assetId || "")) ?? null]);
             const promptStatus = !state && clip?.prompt && sourceHash && clip.promptSourceHash && clip.promptSourceHash !== sourceHash
                 ? "stale" : state?.prompt_status;
+            const overflow = compiled?.issues.find(issue => issue.severity === "error" && issue.code === "image_limit");
+            const inputIssue = target ? segmentVideoPreflight(clip) || (overflow ? { code: "REFERENCE_BINDINGS_OVER_LIMIT", message: overflow.message } : null) : null;
             const key = inputs.has(id) ? `duplicate-target:${index}:${id}` : id;
             if (key !== id) inputs.set(id, { projectId, issue: null, activeWriter: false });
             inputs.set(key, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,
-                issue: target ? segmentVideoPreflight(clip) : null, activeWriter: activeWriters.has(id)
+                issue: inputIssue, activeWriter: activeWriters.has(id)
                     && (!state || ["queued", "running"].includes(state.prompt_status)),
                 promptStatus,
                 hasSavedPrompt: typeof clip?.prompt === "string" && !!clip.prompt.trim(),
@@ -697,6 +704,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             if (!refresh) return void res.status(404).json({ ok: false, code: "CLIP_REFRESH_NOT_FOUND", error: "未找到指定的 Clip 刷新回执" });
             res.json({ ok: true, refresh });
         } catch (error) { handle(res, error); }
+    });
+    if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>(`${base}/shared-reference-media`, (req, res) => {
+        try { res.json({ ok: true, media: service.sharedReferenceMedia(req.params.episodeId) }); }
+        catch (error) { handle(res, error); }
     });
     if (base === "/drama/episodes/:episodeId/production") router.get<Record<string, string>>("/drama/projects/:dramaId/production/asset-coverage", (req, res) => {
         try { res.json({ ok: true, coverage: service.diagnoseDramaAssetCoverage(req.params.dramaId, req.query.catalogOnly === "true") }); }

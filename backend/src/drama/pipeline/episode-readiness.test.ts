@@ -49,3 +49,13 @@ test("sample needs selected rendered version, never fanout success", () => {
     assert.equal(reviewProjection(readiness,options).review.action,"none");
     assert.equal(reviewProjection(readiness,{...options,sampleFingerprint:"render"}).review.action,"approve_sample");
 });
+
+test("saved prompt with over-limit formal pictures cannot be approved or dispatch as ready", () => {
+    const blocked = {...input(0), issue:{code:"REFERENCE_BINDINGS_OVER_LIMIT",message:"11 张参考图超过 9 张上限"}};
+    const readiness=projectEpisodeReadiness("ep", new Map([["s",blocked]]));
+    assert.equal(readiness.ready,false);
+    assert.equal(readiness.segments[0].issues[0].severity,"blocking");
+    const projected=reviewProjection(readiness,{mode:"every",sampleMode:false,episodeNumber:2,sampleApproved:false,hasQueuedVideo:true});
+    assert.equal(projected.review.action,"none");
+    assert.deepEqual(projected.review.blockingSegmentIds,["s"]);
+});

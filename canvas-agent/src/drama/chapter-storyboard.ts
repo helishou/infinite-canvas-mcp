@@ -128,6 +128,8 @@ export type ChapterStoryboardInput = {
      * 目标单集秒数；仅用于 ShotTarget/LineTarget 轻量估算诊断，不改写 LLM 产出的镜头/台词。
      */
     episodeSeconds?: number;
+    /** Explicit reference budget for newly planned clips. Reserve any runtime-added frame outside this value. */
+    maxReferenceImages?: number;
 };
 
 /** 编译器（canvas_source_contract.py）只认这七个景别，写别的值直接判非法。 */
@@ -554,6 +556,13 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         segments.push(...planYingceSegments(input, shots, shotScenes, mode, fps, diagnostics));
     }
 
+    if (mode === "Ref2VA" && input.maxReferenceImages !== undefined) {
+        const budgeted = splitStoryboardReferenceBudget(shots, segments, input.maxReferenceImages, fps, input.chapterId);
+        if (budgeted.length !== segments.length)
+            diagnostics.push(`参考图预算 ${input.maxReferenceImages} 张：${segments.length} 段调整为 ${budgeted.length} 段，镜头顺序、帧数及对白保持不变`);
+        segments.splice(0, segments.length, ...budgeted);
+    }
+
     const totalFrames = shots.reduce((sum, shot) => sum + shot.duration_frames, 0);
     const totalSeconds = Number((totalFrames / fps).toFixed(3));
 
@@ -590,6 +599,52 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         diagnostics,
         ...(episodeTargets ? { episodeTargets } : {}),
     };
+}
+
+/**
+ * Reference-budget partition of each newly authored Clip. Dynamic programming
+ * avoids a greedy split stranding a <4s tail. No Shot, frame or dialogue is
+ * altered; an unsplittable dense shot/short group is explicitly rejected.
+ */
+export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: PlannedSegment[], budget: number, fps: number, chapterId: string): PlannedSegment[] {
+    if (!Number.isInteger(budget) || budget < 1 || budget > 9) throw new Error("STORYBOARD_REFERENCE_LIMIT: 无效的图片槽位预算");
+    const byId = new Map(shots.map(shot => [shot.id, shot]));
+    const refsOf = (shot: PlannedShot) => [
+        `scene:${shot.sceneEnvironmentId || shot.scene_id}`,
+        ...(shot.characters || []).filter(id => !shot.offscreenCharacterIds?.includes(id)).map(id => `character:${id}`),
+        ...(shot.propAssetIds || []).map(id => `prop:${id}`),
+    ];
+    const out: PlannedSegment[] = [];
+    for (const segment of segments) {
+        if (segment.mode !== "Ref2VA") { out.push(segment); continue; }
+        const group = segment.shot_ids.map(id => byId.get(id));
+        if (group.some(shot => !shot)) throw new Error(`STORYBOARD_REFERENCE_LIMIT: ${segment.id} 镜头不存在`);
+        const rows = group as PlannedShot[];
+        if (new Set(rows.flatMap(refsOf)).size <= budget) { out.push(segment); continue; }
+        const n = rows.length;
+        const best: Array<number[] | undefined> = Array(n + 1);
+        best[n] = [];
+        for (let i = n - 1; i >= 0; i--) {
+            const refs = new Set<string>();
+            let frames = 0;
+            for (let end = i + 1; end <= n; end++) {
+                refsOf(rows[end - 1]).forEach(ref => refs.add(ref));
+                frames += rows[end - 1].duration_frames;
+                if (refs.size > budget || frames > Math.round(15 * fps)) break;
+                if (frames < Math.round(4 * fps) || !best[end]) continue;
+                const candidate = [end, ...best[end]!];
+                if (!best[i] || candidate.length < best[i]!.length || candidate.length === best[i]!.length && end > best[i]![0]) best[i] = candidate;
+            }
+        }
+        if (!best[0]) throw new Error(`STORYBOARD_REFERENCE_LIMIT: ${segment.id} 有镜头参考过多或无法在 4–15 秒内安全分段（${budget} 张槽位）；未删参考、未改台词`);
+        let begin = 0;
+        for (const end of best[0]!) {
+            const ids = rows.slice(begin, end).map(shot => shot.id);
+            out.push({ ...segment, id: stableId("clip", chapterId, segment.id, ids.join(",")), shot_ids: ids });
+            begin = end;
+        }
+    }
+    return out;
 }
 
 /**

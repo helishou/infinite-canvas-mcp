@@ -12,14 +12,14 @@ const kindOf = (row: Row): Kind | undefined => {
 const idOf = (row: Row) => str(row.id || row.asset_id);
 const nameOf = (row: Row) => str(row.asset_name || row.name || row.scene_name || row.characterName || row.location);
 const refs = (value: unknown): string[] => Array.isArray(value) ? value.map(v => str(typeof v === "object" && v ? v.id || v.character_id || v.name : v)).filter(Boolean) : [];
-export type AssetDemand = { kind: Kind; name: string; entityId?: string; assetId?: string; shotIds: string[]; status: "registered" | "missing" | "ambiguous" | "unresolved"; shared: boolean };
+export type AssetDemand = { kind: Kind; name: string; entityId?: string; assetId?: string; shotIds: string[]; visualShotIds: string[]; voiceShotIds: string[]; requiresImage: boolean; status: "registered" | "missing" | "ambiguous" | "unresolved"; shared: boolean };
 export function assetCoverage(source: Row = {}, shotInputs: Row = {}): AssetDemand[] {
     const plans = rows(source.asset_plan);
     const cards = rows(source.asset_cards);
     const registries: Record<Kind, Row[]> = { character: rows(source.character_registry), scene: rows(source.scene_registry), prop: [] };
     const subjects = new Map(rows(source.subject_registry).map(s => [str(s.id), s]));
     const out = new Map<string, AssetDemand>();
-    const add = (kind: Kind, key: string, shotId: string, explicitId = false) => {
+    const add = (kind: Kind, key: string, shotId: string, explicitId = false, voiceOnly = false) => {
         if (!key || (kind === "character" && ["旁白", "画外音", "narrator"].includes(normalize(key)))) return;
         const registry = registries[kind];
         const names = (r: Row) => [nameOf(r), ...refs(r.aliases), ...refs(r.alias), ...refs(r.identity?.aliasNames)].map(normalize);
@@ -34,31 +34,50 @@ export function assetCoverage(source: Row = {}, shotInputs: Row = {}): AssetDema
         const name = (reg.length === 1 ? nameOf(reg[0]) : "") || (plan ? nameOf(plan) : "") || key;
         const status = reg.length > 1 || matches.length > 1 ? "ambiguous" : plan && cards.some(c => idOf(c) === assetId && kindOf(c) === kind) ? "registered" : plan || reg.length || !explicitId ? "missing" : "unresolved";
         const identity = JSON.stringify([kind, entityId || assetId || (explicitId ? key : normalize(key)), status]);
-        const demand = out.get(identity) || { kind, name, ...(entityId ? { entityId } : {}), ...(assetId ? { assetId } : {}), shotIds: [], status, shared: !!plan?.sharedSource };
+        const demand = out.get(identity) || { kind, name, ...(entityId ? { entityId } : {}), ...(assetId ? { assetId } : {}), shotIds: [], visualShotIds: [], voiceShotIds: [], requiresImage: !voiceOnly, status, shared: !!plan?.sharedSource };
         if (shotId && !demand.shotIds.includes(shotId)) demand.shotIds.push(shotId);
+        const channel = voiceOnly ? demand.voiceShotIds : demand.visualShotIds;
+        if (shotId && !channel.includes(shotId)) channel.push(shotId);
+        if (!voiceOnly) demand.requiresImage = true;
         out.set(identity, demand);
     };
     for (const shot of rows(source.shots)) {
         const id = str(shot.id), inputs = shotInputs[id] || {};
-        for (const character of refs(shot.characters)) add("character", character, id, true);
-        for (const character of refs(shot.offscreen_character_ids)) add("character", character, id, true);
-        for (const character of refs(shot.hermesCharacterNames)) add("character", character, id);
+        const explicitVisible = new Set(refs(shot.characters));
+        const offscreen = new Set(refs(shot.offscreen_character_ids));
         for (const usage of rows(shot.subject_usages)) {
             const subject = subjects.get(str(usage.subjectId));
             const kind = subject && kindOf(subject);
-            if (kind) add(kind, str(subject.entityRef?.id), id, true);
+            const entity = str(subject?.entityRef?.id);
+            if (kind === "character" && entity) {
+                if (usage.presentation === "offscreen_voice") offscreen.add(entity);
+                else if (!usage.presentation || usage.presentation === "visible") explicitVisible.add(entity);
+            }
+            if (kind && usage.presentation !== "state_context") add(kind, entity, id, true, kind === "character" && usage.presentation === "offscreen_voice");
         }
-        // Prefer a concrete per-shot scene; a script occurrence is not a location.
-        const scene = str(inputs.sceneAssetId || shot.scene_id);
-        if (scene && (registryHasScene(scene) || !str(shot.hermesSceneName) && !str(shot.scene))) add("scene", scene, id, true);
-        if (str(shot.hermesSceneName || shot.scene)) add("scene", str(shot.hermesSceneName || shot.scene), id);
+        const knownOffscreenNames = new Set(registries.character.filter(r => offscreen.has(idOf(r)))
+            .flatMap(r=>[nameOf(r),...refs(r.aliases),...refs(r.alias),...refs(r.identity?.aliasNames)]).map(normalize));
+        for (const character of explicitVisible) if (!offscreen.has(character)) add("character", character, id, true);
+        for (const character of offscreen) add("character", character, id, true, true);
+        if (!explicitVisible.size) for (const character of refs(shot.hermesCharacterNames)) {
+            if (!knownOffscreenNames.has(normalize(character))) add("character", character, id);
+        }
+        // Exact scene ownership wins over an ambiguous or stale display label.
+        // A bad explicit override remains unresolved instead of being overwritten by a name.
+        const override = str(inputs.sceneAssetId);
+        const scene = override || str(shot.scene_id);
+        const label = str(shot.hermesSceneName || shot.scene);
+        if (override || scene && (registryHasScene(scene) || !label)) add("scene", scene, id, true);
+        else if (label) add("scene", label, id);
         for (const asset of refs(inputs.assetIds)) {
             const plan = plans.find(p => idOf(p) === asset);
+            if (plan && kindOf(plan) === "character" && offscreen.has(str(plan.entity_id))) continue;
             add(plan && kindOf(plan) || "prop", asset, id, true);
         }
         for (const prop of refs(shot.hermesPropNames)) add("prop", prop, id);
         for (const dialogue of [...rows(shot.dialogues), ...(str(shot.speaker) ? [{ speaker: shot.speaker }] : [])]) {
-            add("character", str(dialogue.speaker), id);
+            const speaker = str(dialogue.speaker);
+            add("character", speaker, id, false, knownOffscreenNames.has(normalize(speaker)));
         }
     }
     function registryHasScene(id: string) { return registries.scene.some(r => idOf(r) === id) || plans.some(p => kindOf(p) === "scene" && (idOf(p) === id || str(p.entity_id) === id)); }

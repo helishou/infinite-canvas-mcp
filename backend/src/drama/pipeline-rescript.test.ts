@@ -158,6 +158,13 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                 state.opsBatches.push(ops);
                 if (state.failOps) return send({ ok: false, error: "INVALID_OPERATION: 模拟写稿失败" }, 400);
                 for (const op of ops) {
+                    if (op.type === "create_manual_director_asset") {
+                        const source=state.production.draft.director.source;
+                        (source.asset_plan ||= []).push(op.assetPlan);
+                        (source.asset_cards ||= []).push(op.assetCard);
+                        if (op.registryEntity && !op.attachExistingEntity)
+                            (source[op.registryKind === "scene" ? "scene_registry" : "character_registry"] ||= []).push(op.registryEntity);
+                    }
                     if (op.type === "set_director_production") state.production.draft.director = structuredClone(op.director);
                     if (op.type === "replace_director_scene_storyboard") {
                         const source = state.production.draft.director.source;
@@ -785,4 +792,35 @@ test("本集角色 registry 为空时，runScript 先从兄弟集真实登记补
     } finally {
         await f.close();
     }
+});
+
+test("fresh modern automatic script registers model-identified shared assets before storyboard prompt", async () => {
+    const f = await fixture();
+    try {
+        const source=f.state.production.draft.director.source;
+        source.shots=[]; source.segments=[]; source.asset_plan=[]; source.asset_cards=[]; source.character_registry=[];
+        source.scene_registry=[{id:ENV,name:"山神庙"}];
+        (f.p as any).versionedReview=()=>true;
+        let extracted=0;
+        (f.p as any).sharedExtraction=async (_drama:string,input:any)=>{
+            extracted++; assert.match(input.synopsis,/刀客推门而入/);
+            return {catalog:[],assets:[
+                {kind:"character",name:"刀客",appearance:"黑衣",sharedAssetId:null,identityEvidence:"原文"},
+                {kind:"character",name:"少年",appearance:"蓝衣",sharedAssetId:null,identityEvidence:"原文"},
+                {kind:"scene",name:"山神庙",appearance:"木门石阶",sharedAssetId:null,identityEvidence:"原文"},
+                {kind:"prop",name:"长刀",appearance:"刀身",sharedAssetId:null,identityEvidence:"原文"},
+            ]};
+        };
+        (f.p as any).registerNewSharedAsset=async (_drama:string,_episode:string,op:any)=>({...op,assetPlan:{...op.assetPlan,sharedSource:{dramaId:DRAMA,assetId:op.assetPlan.id,sourceProjectId:"shared",sourceNodeId:"node-"+op.assetPlan.id}}});
+        await (f.p as any).runScript(EP, DRAMA,{});
+        assert.equal(extracted,1);
+        const first=f.state.opsBatches.find(batch=>batch.some(op=>op.type==="create_manual_director_asset"))!;
+        assert.equal(first.length,4);
+        assert.ok(first.some(op=>op.attachExistingEntity && op.assetPlan.entity_id===ENV));
+        assert.ok(first.every(op=>op.assetPlan.sharedSource.assetId===op.assetPlan.id));
+        const modelPrompt=f.state.generationPrompts.join("\n");
+        assert.match(modelPrompt,/刀客/); assert.match(modelPrompt,/长刀/);
+        assert.ok(first.filter(op=>op.registryKind==="character").every(op=>modelPrompt.includes(op.registryEntity.id)));
+        assert.ok(first.filter(op=>op.assetPlan.kind==="prop").every(op=>modelPrompt.includes(op.assetPlan.id)));
+    } finally { await f.close(); }
 });

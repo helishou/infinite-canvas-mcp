@@ -46,3 +46,26 @@ test("scene and prop with same name have distinct coverage; explicit unknown sou
     const report = assetCoverage({shots:[{id:"s",scene:"门牌",hermesPropNames:["门牌"],characters:["C"]}]});
     assert.deepEqual(report.map(r=>[r.kind,r.name,r.status]),[["character","C","unresolved"],["scene","门牌","missing"],["prop","门牌","missing"]]);
 });
+
+test("verified scene ID wins over ambiguous name; invalid explicit override cannot borrow another scene", () => {
+    const source = { scene_registry:[{id:"A",name:"卫生室"},{id:"B",name:"卫生室"}],
+        asset_plan:[{id:"PA",kind:"scene",entity_id:"A",asset_name:"卫生室"},{id:"PB",kind:"scene",entity_id:"B",asset_name:"卫生室"}],
+        asset_cards:[{id:"PA",asset_kind:"scene"},{id:"PB",asset_kind:"scene"}],
+        shots:[{id:"s",scene_id:"A",hermesSceneName:"卫生室"}] };
+    const report=assetCoverage(source);
+    assert.deepEqual(report.filter(d=>d.shotIds.includes("s")).map(d=>[d.assetId,d.status]),[["PA","registered"]]);
+    const invalid=assetCoverage(source,{s:{sceneAssetId:"unknown"}});
+    assert.deepEqual(invalid.filter(d=>d.shotIds.includes("s")).map(d=>[d.name,d.status]),[["unknown","unresolved"]]);
+});
+test("voice-only character without an image remains informational; a later visible shot requires the asset", () => {
+    const source={ character_registry:[{id:"voice",name:"广播员"}],
+        shots:[{id:"s1",offscreen_character_ids:["voice"],dialogues:[{speaker:"广播员",text:"请注意"}]}]};
+    const report=assetCoverage(source);
+    assert.equal(report.length,1);
+    assert.equal(report[0].requiresImage,false);
+    assert.deepEqual(report[0].voiceShotIds,["s1"]);
+    const visible=assetCoverage({...source,shots:[...source.shots,{id:"s2",characters:["voice"]}]});
+    assert.equal(visible[0].requiresImage,true);
+    assert.deepEqual(visible[0].visualShotIds,["s2"]);
+    assert.deepEqual(visible[0].voiceShotIds,["s1"]);
+});

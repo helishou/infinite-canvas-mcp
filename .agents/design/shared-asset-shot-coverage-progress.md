@@ -1,14 +1,20 @@
-# Shared assets and shot coverage — first implementation batch
+# Shared assets and shot coverage — implementation progress
 
-Implemented:
-- Read-only drama coverage endpoint reports structured Shot/subject/scene/prop demands, unregistered and ambiguous references, current verified shared source catalogue. It can read only the catalogue when preparing a source.
-- Incremental extraction runs before image jobs for partial plans; missing card materialization is keyed by the existing plan. Explicit registry-only entities can be attached to a verified shared source without replacing their existing registry row.
-- New extracted asset registration uses the existing library write and shared production command, then the episode's explicit sharedSource operation. Same ID is reusable; a name-only collision is reported for resolution. Existing independently owned plans are not silently promoted or migrated.
-- Asset stage checks unresolved Shot demand before completing. Shared image generation checks the source again and coalesces in-process concurrent generation for the same source identity.
-- Prop target IDs, explicit voice-only cast and scene membership are preserved. Names mentioned only in dialogue do not count as visual cast.
+First batch (308b5fa):
+- Read-only drama coverage endpoint; exact shared catalogue; incremental repairs for missing cards and registered entities.
+- Explicit canonical shared library registration then per-episode adoption, without rewriting legacy independently owned plans.
+- Shared image generation uses singleflight for identical source identity within the process; no silent image-stage success.
+- Prop IDs, explicit voice-only usage and scene membership preserved.
+
+Second batch:
+- Modern fresh automatic episodes extract characters, scenes and props from episode script and original chapter text before storyboard generation. The catalogue exposes typed IDs, aliases and descriptions. Model must return reuse/new/ambiguous with evidence, and reuse must specify an exact, verified ID. Invalid/unresolved decisions do not write or auto-retry; successful identical extraction receipts are reused. This is incremental episode extraction against a drama-wide catalogue, not a complete upfront all-episode manuscript scan.
+- Reuse carries source and identity revision preconditions through the existing episode adoption transaction. New registrations serialize in-process per drama; same-name/alias collisions stop instead of creating another identity. No legacy data migration. Cross-process duplicate-new detection still requires a durable registration protocol.
+- Exact scene ID wins over redundant display labels; explicit offscreen-only usage is informational and does not require an image. Later visible usage of the same entity does require its image.
+- Fresh automatic storyboard Clip planning uses contiguous duration-safe partitioning with an eight-ordinary-image budget to reserve one possible H3 tail-frame slot. No Shot frame count or dialogue changes; impossible splits fail. The final derived picture list is never truncated. Actual Picture multiplicity (outfits, chosen anchors, etc.) and saved explicit overrides are checked before writer calls, and H3's existing compilation/engine preflight checks actual submitted media. A smaller model-specific budget is not yet used to plan splits.
+- Shared media query resolves exact identities including verified aliases and returns explicit empty when unavailable. Automated prompting must not fall through to a stale local image. This read path uses original saved production, without mutation.
+- Existing saved prompts, manual exclusions, archives and selected takes remain preserved.
 
 Remaining:
-- Whole-drama semantic extraction and persisted model-selected canonical IDs for assets not already linked by ID; explicit ambiguity recovery UX for all types.
-- Existing local plan promotion/migration requires audited stable source mapping and backup; no production data touched here.
-- Reference-capability-driven segmentation/splitting and pre-submit exact required picture completeness (including formal override semantics), durable cross-restart asset generation claims and P1 audio/video acceptance remain unimplemented.
-- Real four-episode acceptance and GPU execution remain to be verified in the user's installation.
+- Complete whole-drama source scan with bounded incremental receipts, migration of old local plans into proven shared sources, and ambiguity recovery UI.
+- Persisted cross-restart shared image/submission claims, repair queues, lower model-specific budgets and accurate actual-submission/formal reference comparison across all manual and MCP paths.
+- P1 actual-duration composition/dialogue quality inspection and real four-episode verification on production data. No actual GPU calls, production DB migrations or deployment performed.

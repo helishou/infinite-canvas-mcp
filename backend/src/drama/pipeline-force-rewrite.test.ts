@@ -54,7 +54,7 @@ interface Fixture {
     close: () => Promise<void>;
 }
 
-async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image"): Promise<Fixture> {
+async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-force-rewrite-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -102,6 +102,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
         } },
     };
 
+    alter?.(production.draft.director);
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c) => chunks.push(Buffer.from(c)));
@@ -435,4 +436,28 @@ test("shutdown returns a bound video to exact receipt observation without waitin
     } finally {
         await f.close();
     }
+});
+
+test("required image overflow refuses writer before any generation call and preserves all references", async () => {
+    const f = await fixture(undefined, "fixture", director => {
+        for (let i=0;i<8;i++) {
+            const id="extra-prop-"+i;
+            director.source.asset_plan.push({id,kind:"prop",asset_name:id});
+            director.assets[id]={storageKey:"image:"+id};
+            director.shotInputs["shot-1"].assetIds.push(id);
+        }
+    });
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP, DRAMA,{forceRewrite:true}), /REFERENCE_BINDINGS_OVER_LIMIT: 第 1 段需要 11 张/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally { await f.close(); }
+});
+test("one missing required image must not be ignored because other pictures exist", async () => {
+    const f = await fixture(undefined, "fixture", director => { delete director.assets.ASSET_PROP; });
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP, DRAMA,{forceRewrite:true}), /REFERENCE_BINDINGS_MISSING: 第 1 段缺少.*ASSET_PROP/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally { await f.close(); }
 });

@@ -71,7 +71,9 @@ export function projectEpisodeReadiness(episodeId: string, inputs: PromptInputs 
         // A writer row can be active before its runtime task/state row exists.
         if (writerParked) promptState = "unverifiable";
         const issues: ReviewSegment["issues"] = [];
-        if (issue) issues.push({ ...issue, severity: issue.code === "SEGMENT_PROMPT_EMPTY" ? "blocking" : "warning" });
+        const blockedReferences = issue?.code === "REFERENCE_BINDINGS_OVER_LIMIT" || issue?.code === "REFERENCE_BINDINGS_MISSING";
+        if (blockedReferences && promptState === "ready") promptState = "unverifiable";
+        if (issue) issues.push({ ...issue, severity: issue.code === "SEGMENT_PROMPT_EMPTY" || blockedReferences ? "blocking" : "warning" });
         if (promptState === "unverifiable") issues.push({ code: "REVIEW_TARGET_UNVERIFIED", message: writerParked ? "原撰写任务正在核对，未重复提交" : "缺少唯一的正式画布 Clip 或内容凭证", severity: "blocking" });
         if (promptState === "stale") issues.push({ code: "REVIEW_PROMPT_STALE", message: "本段内容发生变化，请核对并保存当前提示词", severity: "blocking" });
         if (promptState === "failed" && writer?.error) issues.push({ code: "PROMPT_WRITER_FAILED", message: writer.error, severity: "blocking" });

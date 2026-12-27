@@ -20,7 +20,8 @@ const DEPENDENCY_NOT_READY_CODES = [
     "VIDEO_WORKFLOW_UNVERIFIED", // No fresh submission; preserve the selected take and periodically verify.
     "SEGMENT_PROMPT_WRITER_ACTIVE", // another exact writer already owns the current segment
     "SEGMENT_PROMPT_EMPTY",     // 段视频：本段提示词还没写好，等 prompts 阶段
-    "SEGMENT_UNKNOWN_REFERENCES", // 段视频：还有无效参考绑定，等资产/提示词阶段修正
+    "SEGMENT_UNKNOWN_REFERENCES", // 段视频：无效参考绑定，等资产/提示词阶段修正
+    "REFERENCE_BINDINGS_MISSING", // formal required image is not ready yet
 ] as const;
 const DEPENDENCY_RETRY_MS = 30_000;
 /**
@@ -143,8 +144,8 @@ export function classifyFailure(message: string, attempt: number): Outcome {
     }
     if (message.startsWith("SEGMENT_REVIEW_CHANGED:")) return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
     if (message.startsWith("PROMPT_SUBMISSION_UNVERIFIED:")) return { action: "failed", message };
-    if (message.startsWith("STORYBOARD_DEMAND_INVALID:")) return { action: "failed", message };
-    if (/^(?:ASSET_COVERAGE_(?:AMBIGUOUS|UNRESOLVED|INCOMPLETE)|SHARED_SOURCE_(?:AMBIGUOUS|CONFLICT|UNVERIFIED)):/u.test(message)) return { action: "failed", message };
+    if (message.startsWith("STORYBOARD_DEMAND_INVALID:") || message.startsWith("REFERENCE_BINDINGS_OVER_LIMIT:") || message.startsWith("STORYBOARD_REFERENCE_LIMIT:")) return { action: "failed", message };
+    if (/(?:^|HTTP 409 [^\n]*: )(?:ASSET_COVERAGE_(?:AMBIGUOUS|UNRESOLVED|INCOMPLETE)|SHARED_SOURCE_(?:AMBIGUOUS|CONFLICT|UNVERIFIED|SELECTION_STALE)):/u.test(message)) return { action: "failed", message };
     if (message.startsWith("RESCRIPT_DOWNSTREAM_CHANGED:")) return { action: "failed", message };
     if (message === PAUSED_BY_USER) return { action: "reset", message };
     if ((DEPENDENCY_NOT_READY_CODES as readonly string[]).includes(message.split(":")[0].trim())) {

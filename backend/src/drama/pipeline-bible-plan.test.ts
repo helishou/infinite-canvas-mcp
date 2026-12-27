@@ -51,16 +51,18 @@ test("cast_extract：只补后出现且无外貌的设定，已有角色不覆�
                 character_registry: [{ id: "c1", name: "旧客" }],
                 shots: [{ speaker: "旧客", scene: "山洞" }, { speaker: "新客", scene: "山洞" }],
             } } } } };
+            if (url.includes("asset-coverage?catalogOnly=true")) return { coverage: { catalog: [] } };
             if (url === "/drama/episodes/ep1/production/ops") {
                 f.bodies.push(body || {});
                 return { ok: true, production: { revision: 4 } };
             }
             return { ok: true };
         };
+        (f.pipeline as any).ensureSharedAssetCanvas = async () => "shared";
         (f.pipeline as any).registerNewSharedAsset = async (_drama: string, _episode: string, op: unknown) => op;
         (f.pipeline as any).generateText = async () => JSON.stringify({
-            characters: [{ name: "旧客", appearance: "不该覆盖的假外貌" }, { name: "新客", appearance: "青年侠客，青衣佩剑" }],
-            props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明" }],
+            characters: [{ name: "旧客", appearance: "不该覆盖的假外貌", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }, { name: "新客", appearance: "青年侠客，青衣佩剑", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }],
+            props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }],
         });
         const count = await (f.pipeline as any).extractLateAssets("ep1", "d1");
         assert.ok(count >= 1, "至少补一项新设定");

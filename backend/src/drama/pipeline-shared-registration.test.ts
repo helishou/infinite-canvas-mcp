@@ -72,12 +72,58 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     assert.equal(await (pipeline as any).extractLateAssets("ep1","drama"),1);
     const card=(episode.get("ep1").draft.director!.source.asset_cards as any[]).find(c=>c.id==="canonical-prop");
     assert.equal(card.asset_kind,"prop"); assert.equal(card.asset_id,"canonical-prop");
+    // A model can select a different episode's exact canonical identity by meaning,
+    // even when the episode uses a different name. No lookup is made by that name.
+    db.upsertDramaEpisode({ id: "ep3", dramaId: "drama", episodeNumber: 3, title:"第三集", synopsis:"诊疗室里，医生整理诊疗记录" });
+    ensureProductionCanvas(db,"episode","ep3");
+    await episode.edit("ep3", {expectedRevision:0,operationId:"brief-ep3",ops:[{type:"set_director_brief",brief:"第三集"}]});
+    const receipt = await (pipeline as any).request("GET","/drama/projects/drama/production/asset-coverage?catalogOnly=true");
+    const catalog = receipt.coverage.catalog;
+    const jobId="extract-ep3";
+    store.enqueue({id:jobId,dramaId:"drama",episodeId:"ep3",kind:"assets",stage:"assets",priority:0,dedupeKey:jobId,label:"test",payload:{}});
+    let textCalls=0;
+    (pipeline as any).generateText=async (prompt:string)=>{
+        textCalls++; assert.match(prompt,/canonical-scene/);
+        return JSON.stringify({characters:[],props:[],scenes:[{name:"诊疗室",appearance:"白墙",identityEvidence:"同一卫生室",identityDecision:"reuse",sharedAssetId:"canonical-scene"}]});
+    };
+    const input={chapterTitle:"第三集",synopsis:"诊疗室里进行检查"};
+    const extracted=await (pipeline as any).sharedExtraction("drama",input,jobId);
+    const recovered=await (pipeline as any).sharedExtraction("drama",input,jobId);
+    assert.deepEqual(recovered.assets,extracted.assets); assert.equal(textCalls,1);
+    assert.equal(store.jobPayload(store.job(jobId)!).sharedAssetExtraction instanceof Object,true);
+    const reused = {kind:"scene",name:"诊疗室",appearance:"错误的模型描述不应修改共享源",sharedAssetId:"canonical-scene",identityEvidence:"同一卫生室"};
+    const semanticOp= (pipeline as any).sharedExtractionOp("drama","ep3",reused,catalog);
+    const linkedExact=await (pipeline as any).registerNewSharedAsset("drama","ep3",semanticOp);
+    assert.equal(linkedExact.assetPlan.sharedSource.assetId,"canonical-scene");
+    assert.equal(linkedExact.assetPlan.asset_name,"诊疗室");
+    assert.equal("selectedSharedCandidate" in linkedExact,false);
+    assert.deepEqual(linkedExact.sourceSelection,{identityRevision:semanticOp.selectedSharedCandidate.identityRevision,sourceRevision:semanticOp.selectedSharedCandidate.sourceRevision});
+    await post("/drama/episodes/ep3/production/ops",{operationId:"semantic-reuse",expectedRevision:episode.get("ep3").revision,ops:[linkedExact]});
+    const stale = {...semanticOp,selectedSharedCandidate:{...semanticOp.selectedSharedCandidate,sourceRevision:-1}};
+    await assert.rejects(()=>(pipeline as any).registerNewSharedAsset("drama","ep3",stale),/SHARED_SOURCE_CONFLICT/);
+    assert.equal((episode.get("ep3").draft.director!.source.asset_plan as any[])[0].sharedSource.assetId,"canonical-scene");
+    const media=await (pipeline as any).request("GET","/drama/episodes/ep3/production/shared-reference-media");
+    assert.deepEqual(media.media,[{assetId:"canonical-scene",storageKey:"",status:"resolved"}]);
+    const lookup=await (pipeline as any).sharedAssetStorageMap("drama","ep3",episode.get("ep3").draft.director!.source);
+    assert.equal(lookup.get("canonical-scene"),"");
+
     const before=db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all();
     const response=await fetch(base+"/drama/projects/drama/production/asset-coverage");
     assert.equal(response.status,200); const value=await response.json() as any;
     assert.equal(value.coverage.catalog.length,4);
-    assert.equal(value.coverage.episodes.length,2);
-    for(const [i,e] of value.coverage.episodes.entries()) assert.deepEqual(e.counts,{character:1,scene:1+i,prop:1,registered:3+i,shared:3+i,unresolved:0});
+    assert.equal(value.coverage.episodes.length,3);
+    for(const [i,e] of value.coverage.episodes.entries()) assert.deepEqual(e.counts,i<2?{character:1,scene:1+i,prop:1,registered:3+i,shared:3+i,unresolved:0}:{character:0,scene:1,prop:0,registered:1,shared:1,unresolved:0});
     assert.deepEqual(db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all(),before);
     assert.equal((db.getCanvasProject(shared)!.nodes as any[]).filter(n=>["character","scene","prop"].includes(n.type)).length,4);
+    const voiceOnly={source:{character_registry:[{id:"voice",name:"广播员"}],
+        shots:[{id:"shot",offscreen_character_ids:["voice"],dialogues:[{speaker:"广播员",text:"请注意"}]}]}};
+    const originalGet=(pipeline as any).getProduction;
+    (pipeline as any).getProduction=async()=>({production:{revision:1,draft:{director:voiceOnly}}});
+    const originalRequest=(pipeline as any).request;
+    (pipeline as any).request=async(method:string,url:string,body:any)=>url==="/drama/episodes/ep3"
+        ? {episode:{id:"ep3",synopsis:"广播员发声"},canvas:{id:"ep3"}} : originalRequest.call(pipeline,method,url,body);
+    const result=await (pipeline as any).runAssets("ep3","drama");
+    assert.equal(result.total,0); assert.equal(textCalls,1,"voice-only stage must not request extraction");
+    (pipeline as any).request=originalRequest; (pipeline as any).getProduction=originalGet;
+
 });

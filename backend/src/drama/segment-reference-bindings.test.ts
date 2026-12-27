@@ -1,6 +1,6 @@
 /**
  * 段参考图绑定自动派生的纯函数单测：
- * 顺序/编号/去重、entity→asset 映射、缺 storageKey 跳过、9 张截断、id 稳定、
+ * 顺序/编号/去重、entity→asset 映射、缺 storageKey 跳过、9 张超限保留、id 稳定、
  * 中文参考图编号对齐与越界剔除。
  */
 import assert from "node:assert/strict";
@@ -145,7 +145,7 @@ test("失效或非场景的镜头级覆盖不掩盖已登记的镜头场景", ()
     }
 });
 
-test("超过 9 张参考图截断到 9，编号 1..9 且有告警", () => {
+test("超过 9 张参考图全部保留，完整编号与告警", () => {
     const ids = Array.from({ length: 11 }, (_, i) => `PROP_${i + 1}`);
     const source = { asset_plan: ids.map((id) => ({ id, kind: "prop", asset_name: `道具${id}` })), shots: [{ id: "shot-1" }] };
     const director = {
@@ -153,9 +153,10 @@ test("超过 9 张参考图截断到 9，编号 1..9 且有告警", () => {
         shotInputs: { "shot-1": { assetIds: ids } },
     };
     const derived = deriveSegmentReferenceBindings(source, director, "seg-many", ["shot-1"], source.shots as any);
-    assert.equal(derived.bindings.length, 9);
-    assert.deepEqual(derived.bindings.map((b) => b.order), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    assert.equal(derived.bindings.at(-1)!.label, "<Picture 9>");
+    assert.equal(derived.bindings.length, 11);
+    assert.equal(derived.requiredImageCount, 11);
+    assert.deepEqual(derived.bindings.map((b) => b.order), Array.from({length:11}, (_,i)=>i));
+    assert.equal(derived.bindings.at(-1)!.label, "<Picture 11>");
     assert.ok(derived.warnings.some((warning) => warning.includes("超过 H3 上限 9 张")));
 });
 
@@ -346,4 +347,17 @@ test("voice-only character explicitly marked on a shot never receives a visual r
     const shots=[{id:"voice-shot",scene_id:"ENV_A",offscreen_character_ids:["CHAR_1"],dialogues:[{speaker:"崇良",text:"听见了吗？"}]}];
     const result=deriveSegmentReferenceBindings(source,director,"voice",["voice-shot"],shots);
     assert.ok(!result.bindings.some(b=>b.assetId===CHAR_1));
+});
+
+test("explicit missing canonical image never falls through to stale director cache", () => {
+    const { source, director } = fixture();
+    const result=deriveSegmentReferenceBindings(source,director,"clip",["shot-1"],source.shots,new Map([[CHAR_1,""]]),true);
+    assert.equal(result.bindings.find(row=>row.assetId===CHAR_1)?.storageKey,"");
+    assert.deepEqual(result.missingImageAssetIds,[CHAR_1]);
+});
+test("dialogue-only mention and mixed legacy references do not resurrect explicitly offscreen cast", () => {
+    const { source, director } = fixture();
+    const shots=[{id:"s",scene_id:"ENV_A",visual:"空镜",dialogues:[{speaker:"崇良",text:"提到巨蟒"}],offscreen_character_ids:["CHAR_1"]}];
+    const projected=deriveSegmentReferenceBindings(source,{...director,shotInputs:{s:{assetIds:[CHAR_1]}}},"clip",["s"],shots);
+    assert.deepEqual(projected.bindings.map(row=>row.assetId),[SCENE_A]);
 });

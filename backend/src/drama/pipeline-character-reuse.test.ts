@@ -47,16 +47,12 @@ test("拆镜前种子沿用兄弟集 asset/entity 身份，未登记时才按名
     assert.equal(seeds[1].plan.kind, "character");
 });
 
-test("计划里已有角色时不再追加兄弟集角色；缺角色计划分支确实调用跨集复用", () => {
+test("现代路径先语义提取三类资产再拆镜；旧路径兼容历史角色种子", () => {
     const source = readFileSync(new URL("./pipeline.ts", import.meta.url), "utf8");
-    assert.match(source, /if \(!assets\.some\(item => item\.kind === "character"\)\) \{[\s\S]{0,1600}knownCharactersFromSources\(\[initialSource, \.\.\.siblingSources\]\)/);
-    assert.match(source, /const entityId = asset\.kind === "prop" \? id : textOf\(asset\.entityId\) \|\|/);
-    // 跨集身份只复用真实登记，不能按分场文本凭空造角色。
-    assert.match(source, /synopsisKey\.includes\(normalizeName\(alias\)\)/);
-    // script 阶段必须在算 characterRefs 之前把跨集角色种子登记进 source，并随镜头同批次落库。
-    assert.match(source, /knownCharactersFromSources\(\[source, \.\.\.siblingSources\]\)/);
+    assert.doesNotMatch(source, /knownCharactersFromSources\(\[initialSource, \.\.\.siblingSources\]\)/);
+    assert.match(source, /const extraction = await this.sharedExtraction\(dramaId/);
     assert.match(source, /const characterRefs = characterRefsOf\(source\)/);
-    assert.match(source, /本集注册表为空但兄弟集已有真角色卡时，拆镜前先复用真实登记/);
+    assert.match(source, /if \(!this.versionedReview\(\) && \(authored \|\| !characterRefsOf\(source\).length\)\)/);
     assert.match(source, /cleared\.source\.asset_plan = \[\.\.\.plan, \.\.\.reusedCharacterSeeds/);
 });
 
