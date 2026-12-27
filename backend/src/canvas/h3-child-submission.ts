@@ -148,7 +148,11 @@ export class H3ChildSubmission {
                     } else throw new Error("音频驱动文件必须从当前 Clip 的参考音频中选择");
                 } else params.audioDriveFile = await media.resolveRef(audioRefs[driverIndex]);
             }
-            const prepared = await media.prepare(project, segment, taskMode, composite, imageRefs, audioRefs, videoRefs);
+            const frozenReferences = [...submittedCompilationReferences, ...editableReferences, ...imageRefs, ...videoRefs, ...audioRefs];
+            // The source of a derived sheet must be verified before assembly as
+            // well as after it. Ordinary archives are checked at the final wire boundary.
+            if (composite) await media.verifyFrozenReferences(input, frozenReferences);
+            const prepared = await media.prepare(project, segment, taskMode, composite, imageRefs, audioRefs, videoRefs, input.runPlan?.referenceDigests);
             const continuation = await this.continueClip(parent, plan, media, clip, params, completedByKey);
             const { previousPath, previous, useTailFrame, usePreviousAsReference, previousChildId } = continuation;
             const references = prepared.actualReferences;
@@ -164,7 +168,7 @@ export class H3ChildSubmission {
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
             const wireParams = params;
             const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, wireParams, runtimeTaskMode, plan.numbering?.duration);
-            await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences, ...imageRefs, ...videoRefs, ...audioRefs]);
+            await media.verifyFrozenReferences(input, frozenReferences);
             // Reference preparation and tail extraction can yield while the user cancels.
             this.hooks.assertActive(parent.id);
             const submission = {
@@ -291,7 +295,7 @@ export class H3ChildSubmission {
             if (tailResolved) {
                 return routeTailFrameInput(taskMode, images, actualReferences, {
                     id: `runtime-tail-${plan.segmentId}`, name: `Clip ${sourceClipNumber} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
-                    runtime: true, sourceNodeId, sourceSegmentId: previous?.id, sourceResultStorageKey: previous?.resultStorageKey, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey,
+                    runtime: true, sourceNodeId, sourceSegmentId: previous?.id, sourceResultStorageKey: previous?.resultStorageKey, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey, sha256: tailStorageKey ? this.stores.media.meta(tailStorageKey)?.sha256 : undefined,
                 });
             }
         }

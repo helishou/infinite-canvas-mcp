@@ -733,6 +733,20 @@ export function prepareProductionTargets(owner: ProductionTarget, expectedRevisi
 }>("POST", `${productionPath(owner)}/prepare-targets`, { expectedRevision, targets, operationId }); }
 export function arrangeProductionScene(owner: ProductionTarget, expectedRevision: number, sceneId: string, operationId: string) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(owner)}/arrange-scene`, { expectedRevision, sceneId, operationId }); }
 export type ApprovedSharedAsset = { id: string; assetId: string; dramaId: string; sourceProjectId: string; sourceNodeId: string; sourceVersion: number; storageKey: string; sha256: string; snapshot: { title: string; content?: string; metadata?: Record<string, any> }; evidence: string; reviewStatus: "unreviewed" | "approved"; createdAt: string };
+export type DramaAssetCoverageDemand = {
+    kind: "character" | "scene" | "prop"; name: string; entityId?: string; assetId?: string;
+    shotIds: string[]; visualShotIds: string[]; voiceShotIds: string[]; requiresImage: boolean;
+    status: "registered" | "missing" | "ambiguous" | "unresolved"; shared: boolean;
+};
+export type DramaAssetCoverage = {
+    dramaId: string;
+    episodes: Array<{ episodeId: string; episodeNumber: number; archived: boolean; issue?: string; demands: DramaAssetCoverageDemand[];
+        counts: { character: number; scene: number; prop: number; registered: number; shared: number; unresolved: number } }>;
+    catalog: Array<{ assetId: string; kind: DramaAssetCoverageDemand["kind"]; sourceProjectId: string; sourceNodeId: string; sourceRole: "canonical" | "unresolved" }>;
+};
+export function fetchDramaAssetCoverage(dramaId: string, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; coverage: DramaAssetCoverage }>(`/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage`, signal);
+}
 export function fetchProductionSharedAssets(owner: ProductionTarget, signal?: AbortSignal) { return request<{ ok: boolean; assets: ApprovedSharedAsset[]; versions: ApprovedSharedAsset[] }>("GET", `${productionPath(owner)}/shared-assets`, undefined, { signal }); }
 /** 单个设定的真实版本记录：drama_asset_versions 按 (dramaId, assetId) 只读查询，含 storage_key/来源/快照。 */
 export function fetchDramaAssetVersions(dramaId: string, assetId: string) {

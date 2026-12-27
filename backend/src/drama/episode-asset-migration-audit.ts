@@ -24,7 +24,12 @@ export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string,opt
         const raw=db.db.prepare("SELECT revision,draft_json,published_json,archived_at FROM episode_productions WHERE episode_id=?").get(episode.id);
         if(!raw)continue;
         let draft:Row;
-        try{draft=decodeStoredJson<Row>(raw.draft_json);}catch{
+        try{
+            draft=decodeStoredJson<Row>(raw.draft_json);
+            if(!draft||typeof draft!=="object"||Array.isArray(draft)||draft.director&&
+                (typeof draft.director!=="object"||Array.isArray(draft.director)||!draft.director.source||typeof draft.director.source!=="object"||Array.isArray(draft.director.source)))
+                throw Error("Invalid persisted production source");
+        }catch{
             reports.push({episodeId:episode.id,episodeNumber:episode.episodeNumber,assets:[],issue:"CORRUPT_DRAFT"});continue;
         }
         const director=draft.director||{},source=director.source||{};

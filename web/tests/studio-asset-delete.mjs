@@ -37,6 +37,19 @@ try {
     const get = async p => (await fetch(backend + p, { headers: { Authorization: "Bearer studio-delete-fixture" } })).json();
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep1&theme=" + (process.argv.includes("--dark") ? "dark" : "light"));
     await page.getByRole("button", { name: "项目资产", exact: true }).click({timeout:60000});
+    // Whole-drama coverage is a read-only view of persisted structured facts.
+    await page.getByRole("button", {name:"按集核查",exact:true}).click();
+    const coverage = page.locator("[data-studio-asset-coverage]");
+    await coverage.getByText(/已核查 0\/1 集/).waitFor();
+    assert.match(await coverage.innerText(), /共享源 3/);
+    await coverage.getByRole("button",{name:"查看全剧"}).click();
+    await coverage.getByText("尚未完成分镜",{exact:true}).waitFor();
+    await coverage.getByRole("button",{name:"第 1 集",exact:true}).click();
+    await coverage.getByRole("button",{name:"重新检查"}).click();
+    await coverage.getByText(/已核查 0\/1 集/).waitFor();
+    await coverage.getByRole("button",{name:"收起"}).click();
+    assert.equal(deletes.length,0);
+    await page.getByRole("button",{name:"资产库",exact:true}).click();
     const cast = page.locator("[data-studio-cast]");
     const card = name => cast.locator("[data-studio-cast-card]").filter({ hasText: name });
     const selectTab = name => cast.getByRole("tab", { name: new RegExp("^" + name + "\\s*\\d*\\s*$") }).click();

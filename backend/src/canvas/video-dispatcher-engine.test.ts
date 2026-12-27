@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import http from "node:http";
+import fs from "node:fs";
+import { H3ChildMedia } from "./h3-child-media.js";
+import { videoModelReferences } from "./h3-video-request.js";
 import test from "node:test";
 
 import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -803,4 +806,54 @@ test("dynamic video sends real ordered references once even when catalog's first
         assert.equal((seen[0].fields as Record<string,unknown>).image1,undefined);
         assert.equal(seen[0].model,"omni");
     } finally {db.close();await fake.close();}
+});
+
+test("H3 materializes external references once; binding map and provider bytes remain identical", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [], workflow_revision: null });
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    let reads = 0;
+    const original = Buffer.from("first remote image");
+    const changed = Buffer.from("second remote image");
+    const source = http.createServer((_req,res) => {
+        res.writeHead(200, {"content-type":"image/png"}).end(++reads === 1 ? original : changed);
+    });
+    await new Promise<void>(resolve => source.listen(0, "127.0.0.1", resolve));
+    try {
+        const url = `http://127.0.0.1:${(source.address() as {port:number}).port}/subject.png`;
+        const media = new H3ChildMedia(stores);
+        const prepared = await media.prepare({}, {}, "ref2va", null, [
+            {id:"anchor", name:"first.png", type:"image", usage:"first_frame", url},
+            {id:"subject", name:"second.png", type:"image", usage:"reference", url},
+        ], [], []);
+        assert.equal(reads, 1, "two bindings to one external source must share the same physical intake");
+        assert.deepEqual(prepared.actualReferences.map(r => r.id), ["anchor","subject"]);
+        assert.equal(prepared.actualReferences[0].storageKey, prepared.actualReferences[1].storageKey);
+        assert.equal(prepared.actualReferences[0].sha256, createHash("sha256").update(original).digest("hex"));
+        const wire = videoModelReferences(prepared.actualReferences);
+        assert.deepEqual(wire.references.map(ref=>ref.usage),["first_frame",undefined]);
+        const run = () => (dispatcher as unknown as {dispatchVideoViaEngine:(plan:unknown,id:string)=>Promise<unknown>}).dispatchVideoViaEngine({
+            engine: {baseUrl:fake.url, token:"t0ken", model:"tela-h3"},
+            input: {model:"ch1::tela-h3", prompt:"Anchor <Picture 1>, subject <Picture 2>.", seconds:"7", size:"1280x704",
+                params:{taskMode:"ref2va"}, ...wire},
+        }, "canvas-video-parent");
+        await run();
+        assert.equal(reads, 1, "provider POST must not re-fetch external reference");
+        const expected = `data:image/png;base64,${original.toString("base64")}`;
+        assert.deepEqual(seen[0].images, [expected]);
+        assert.equal(seen[0].first_frame, expected);
+        const proof = stores.tasks.events("canvas-video-parent").find(e => e.type === "engine_reference_fingerprints")!.payload.references as Array<Record<string, unknown>>;
+        assert.deepEqual(proof.map(ref=>[ref.slot,ref.referenceId,ref.sha256,ref.expectedSha256]), [
+            ["images[0]","subject",prepared.actualReferences[1].sha256,prepared.actualReferences[1].sha256],
+            ["first_frame","anchor",prepared.actualReferences[0].sha256,prepared.actualReferences[0].sha256],
+        ]);
+        const archive = stores.media.meta(String(prepared.actualReferences[0].storageKey))!;
+        fs.writeFileSync(archive.filePath, changed);
+        await assert.rejects(run(), /实际提交前已变化/);
+        assert.equal(seen.length, 1);
+        db.db.prepare("DELETE FROM media_files WHERE storage_key=?").run(archive.storageKey);
+        await assert.rejects(run(), /正式参考必须从对应 Backend 归档读取/);
+        assert.equal(seen.length, 1);
+        assert.equal(reads, 1);
+    } finally { db.close(); await fake.close(); await new Promise<void>(resolve=>source.close(()=>resolve())); }
 });

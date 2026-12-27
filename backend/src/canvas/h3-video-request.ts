@@ -217,5 +217,6 @@ function videoModelReference(reference: Record<string, unknown>) {
         ...(stringValue("url") ? { url: stringValue("url") } : {}),
         ...(stringValue("storageKey") ? { storageKey: stringValue("storageKey") } : {}),
         ...(stringValue("mimeType") ? { mimeType: stringValue("mimeType") } : {}),
+        ...(stringValue("sha256") ? { sha256: stringValue("sha256") } : {}),
     };
 }

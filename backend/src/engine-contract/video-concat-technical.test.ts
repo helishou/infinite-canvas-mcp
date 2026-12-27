@@ -39,3 +39,55 @@ test("ordinary assembly measures the output and retains mute source evidence wit
     assert.equal(reused.status,"succeeded");assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
     await assert.rejects(engine.run(keys,"","auto","measured-ordinary",undefined,"sequence",[2,2]),/不同输入/);
 });
+
+test("sequence assembly preserves source video/audio start offsets on a common clock", {timeout:30000}, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "concat-delayed-clock-"));
+    const db = new BackendDatabase(":memory:");
+    t.after(() => { db.close(); rmSync(dir,{recursive:true,force:true}); });
+    const stores = createStores(db), engine = new VideoConcatBackend(stores.tasks, mediaToolPath("ffmpeg"), undefined, stores.media);
+    const ff = (args: string[]) => {
+        const result = spawnSync(mediaToolPath("ffmpeg"), ["-hide_banner","-loglevel","error","-y",...args]);
+        assert.equal(result.status,0,String(result.stderr));
+    };
+    const delayedAudio = join(dir,"audio.mp4");
+    const delayedVideo = join(dir,"video.mp4");
+    ff(["-f","lavfi","-i","color=c=red:s=64x48:r=30:d=2",
+        "-itsoffset","0.6","-f","lavfi","-i","sine=frequency=1000:sample_rate=48000:duration=1",
+        "-map","0:v","-map","1:a","-c:v","libx264","-threads","1","-c:a","aac",delayedAudio]);
+    // Visual transition is at 0.5s into this late-starting video track, i.e. 0.9s into the original MP4.
+    ff(["-itsoffset","0.4","-f","lavfi","-i","color=c=blue:s=64x48:r=30:d=1.6,drawbox=color=lime:t=fill:enable='gte(t,0.5)'",
+        "-f","lavfi","-i","anullsrc=r=48000:cl=stereo:d=2","-map","0:v","-map","1:a","-c:v","libx264","-threads","1","-c:a","aac",delayedVideo]);
+    const keys = [delayedAudio,delayedVideo].map(file=>stores.media.store(readFileSync(file),
+        {name:file,mimeType:"video/mp4",width:64,height:48,durationMs:2000}).storageKey);
+    const taskId = (await engine.run(keys,"","auto","delayed-clock",undefined,"sequence",[2,2])).id;
+    const deadline = Date.now()+15000;
+    while (["queued","running"].includes(stores.tasks.get(taskId)!.status) && Date.now()<deadline) await new Promise(r=>setTimeout(r,20));
+    const task = stores.tasks.get(taskId)!;
+    assert.equal(task.status,"succeeded",task.error||"");
+    const media = db.getMediaFile(String((task.result!.media as {storageKey:string}).storageKey))!;
+    const proof = finalTechnicalProof(task,media)!;
+    assert.equal(proof.timelinePolicy,"preserve-container-clock");
+    assert.ok(Math.abs(proof.durationMs-4000)<36);
+    const source = proof.sourceMedia as {containerStartMs:number; videoStartMs:number;audioStartMs:number}[];
+    assert.ok(source[0].audioStartMs-source[0].containerStartMs>500);
+    assert.ok(source[1].videoStartMs-source[1].containerStartMs>350);
+    const pcm = join(dir,"out.pcm");
+    ff(["-i",media.filePath,"-vn","-ac","1","-ar","48000","-f","s16le",pcm]);
+    const signal = readFileSync(pcm);
+    const peak = (from:number,to:number) => {
+        let max=0;
+        for(let sample=Math.round(from*48000);sample<Math.round(to*48000);sample++) max=Math.max(max,Math.abs(signal.readInt16LE(sample*2)));
+        return max;
+    };
+    assert.ok(peak(0.1,0.5)<100,"opening silence must not be replaced by advanced audio");
+    assert.ok(peak(0.7,1.3)>1000,"delayed audio must remain audible in original time window");
+    assert.ok(peak(1.7,3.9)<100,"trailing silence and second segment remain silent");
+    const rgbAt = (time:number) => {
+        const file = join(dir,"pixel.rgb");
+        ff(["-ss",String(time),"-i",media.filePath,"-frames:v","1","-vf","scale=2:2","-pix_fmt","rgb24","-f","rawvideo",file]);
+        return readFileSync(file);
+    };
+    const before=rgbAt(2.65), after=rgbAt(3.05);
+    assert.ok(before[2]>150 && before[1]<100,"late video transition must not be advanced");
+    assert.ok(after[1]>150 && after[2]<100,"transition must remain at its source-clock position");
+});

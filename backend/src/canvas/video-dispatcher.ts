@@ -837,12 +837,13 @@ export class CanvasVideoDispatcher {
             if (field.type === "text" && (field.isPrompt || field.id.toLowerCase() === "prompt")) values[field.id] = plan.input.prompt;
         }
         const slots = info.mediaInputs;
-        const referenceFingerprints: Array<{ slot: string; mimeType: string; bytes: number; sha256: string; storageKey: string }> = [];
+        const referenceFingerprints: Array<{ slot: string; mimeType: string; bytes: number; sha256: string; storageKey: string; referenceId?: string; expectedSha256?: string }> = [];
         let referenceIndex = 0;
         const wireReference = (slot: string, ref: CanvasVideoReference) => {
             const index = referenceIndex++;
             return this.dataUrl(ref, (bytes, mimeType, storageKey) => {
                 referenceFingerprints[index] = { slot, mimeType, bytes: bytes.length, storageKey,
+                    ...(ref.id ? { referenceId: ref.id } : {}), ...(ref.sha256 ? { expectedSha256: ref.sha256 } : {}),
                     sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
             });
         };
@@ -1132,7 +1133,10 @@ export class CanvasVideoDispatcher {
     }
 
     private prepare(input: CanvasVideoGenerationInput): CanvasVideoGenerationInput {
-        const keep = (reference: CanvasVideoReference) => reference.dataUrl ? this.storeInline(reference) : reference;
+        const keep = (reference: CanvasVideoReference) => {
+            if (reference.sha256 && reference.dataUrl) throw new Error("正式参考不能由内联媒体覆盖");
+            return reference.dataUrl ? this.storeInline(reference) : reference;
+        };
         return { ...input, prompt: String(input.prompt || ""), references: input.references?.map(keep), videoReferences: input.videoReferences?.map(keep), audioReferences: input.audioReferences?.map(keep) };
     }
     private storeInline(reference: CanvasVideoReference) {
@@ -1145,6 +1149,7 @@ export class CanvasVideoDispatcher {
     private async materialize(reference: CanvasVideoReference) {
         const existing = reference.storageKey && this.stores.media.meta(reference.storageKey);
         if (existing) return existing;
+        if (reference.sha256) throw new Error("正式参考必须从对应 Backend 归档读取，不能改取原始 URL");
         if (!reference.url) throw new Error(`参考媒体不存在：${reference.name || reference.id || "unknown"}`);
         const response = await fetch(reference.url);
         if (!response.ok) throw new Error(`读取参考媒体失败（HTTP ${response.status}）`);
@@ -1164,6 +1169,8 @@ export class CanvasVideoDispatcher {
     private async dataUrl(reference: CanvasVideoReference, inspect?: (bytes: Buffer, mimeType: string, storageKey: string) => void) {
         const stored = await this.materialize(reference);
         const bytes = await this.stores.media.read(stored.storageKey);
+        if (reference.sha256 && crypto.createHash("sha256").update(bytes).digest("hex") !== reference.sha256)
+            throw new Error(`参考媒体字节在实际提交前已变化：${reference.name || reference.storageKey || "unknown"}`);
         inspect?.(bytes, stored.mimeType, stored.storageKey);
         return `data:${stored.mimeType};base64,${bytes.toString("base64")}`;
     }

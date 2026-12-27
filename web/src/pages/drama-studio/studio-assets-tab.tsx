@@ -9,6 +9,7 @@ import {
     fetchEpisodeProductionVersions,
     restoreEpisodeProduction,
     fetchProductionSharedAssets,
+    fetchDramaAssetCoverage,
     backendMediaUrl,
     type EpisodeProduction,
     type ApprovedSharedAsset,
@@ -19,7 +20,7 @@ import { StudioSharedSourcePicker } from "./studio-shared-source-picker";
 import type { HandleSourceRecovery, StudioSourceRecovery } from "./studio-shared-source-recovery";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
-import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSharedCanvasQuery, type StudioScope } from "./studio-queries";
+import { studioEpisodeCanvasQuery, studioDramaKey, studioEpisodeKey, studioProductionQuery, studioSharedCanvasQuery, type StudioScope } from "./studio-queries";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { selectAssetExtractionEpisode, type StudioAssetExtractionResult } from "./studio-asset-extraction";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
@@ -27,6 +28,7 @@ import {
     buildAuditUsage, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_ISSUE_LABEL,
     type AuditAssetRow, type AuditKind, type AuditShotRow, type AuditUsage,
 } from "./studio-audit-usage";
+import { StudioAssetCoverage } from "./studio-asset-coverage";
 import "./asset-kind.css";
 
 const AUDIT_KIND_ICON = { character: UsersRound, scene: MapPin, prop: Package, image: ImageIcon };
@@ -205,7 +207,7 @@ function AuditShotsView({ shots, onOpenCast }: {
 }
 
 /** 影策「项目资产 / 按集核查」形态：横向剧集条 + 常驻工具栏 + 只滚动内容区。 */
-function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error, notice, onRefresh, onOpenSegment, onOpenCast }: {
+function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error, notice, onRefresh, coverage, onOpenSegment, onOpenCast }: {
     episodes: StudioEpisode[];
     auditEp: string;
     setAuditEp: (id: string) => void;
@@ -214,6 +216,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     error: string | null;
     notice: string | null;
     onRefresh: () => void;
+    coverage?: React.ReactNode;
     onOpenSegment: (episodeId: string, segmentId: string) => void;
     onOpenCast: (asset: { assetId: string; name: string; kind: AuditKind }) => void;
 }) {
@@ -222,6 +225,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     const [kindFilter, setKindFilter] = useState<"all" | AuditKind>("all");
     const [onlyPending, setOnlyPending] = useState(false);
     const [preview, setPreview] = useState<AuditAssetRow | null>(null);
+    useEffect(() => { setPreview(null); }, [auditEp]);
 
     const q = query.trim().toLowerCase();
     const shown = usage ? usage.segments.map((seg) => ({
@@ -257,6 +261,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                 <span data-audit-intro-note className="text-xs text-muted-foreground">共 {episodes.length} 集</span>
             </div>
 
+            {coverage}
             {episodes.length > 0 && (
                 <>
                     <select aria-label={t("studioLayout.episode")} value={auditEp} onChange={e => { setAuditEp(e.target.value); setPreview(null); }}
@@ -725,6 +730,18 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
         select: auditOf,
         refetchInterval: audit && audit.stage !== "draft" ? 4_000 : false,
     });
+    const coverageQuery = useQuery({
+        queryKey: studioDramaKey(scope, "asset-coverage"),
+        enabled: connected && !!dramaId && sub === "audit",
+        queryFn: async ({signal}) => {
+            const { coverage } = await fetchDramaAssetCoverage(dramaId!, signal);
+            if (!coverage || coverage.dramaId !== dramaId || !Array.isArray(coverage.episodes) || !Array.isArray(coverage.catalog)) {
+                throw new Error("无法读取本剧资产覆盖报告");
+            }
+            return coverage;
+        },
+        staleTime: 0,
+    });
     const auditError = auditQuery.isError ? "请重试，当前无法判断本集使用了哪些资产。" : null;
 
     const versionId = sub === "versions" && episodes.some(ep => ep.id === verEp) ? verEp : "";
@@ -872,6 +889,9 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                     error={auditQuery.data ? null : auditError}
                     notice={auditQuery.data ? auditError : null}
                     onRefresh={() => { void auditQuery.refetch(); }}
+                    coverage={<StudioAssetCoverage report={coverageQuery.data} loading={coverageQuery.isFetching}
+                        failed={coverageQuery.isError || !connected} onRefresh={()=>{if(connected&&dramaId) void coverageQuery.refetch();}}
+                        onSelectEpisode={id=>{if(episodes.some(ep=>ep.id===id))setAuditEp(id);}}/>}
                     onOpenSegment={(episodeId, segmentId) => onOpenSegment?.(episodeId, segmentId)}
                     onOpenCast={(asset) => { setSub("library"); onOpenCast?.(asset); }}
                 />

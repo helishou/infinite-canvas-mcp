@@ -25,7 +25,7 @@ export function validateVideoTrimRange(start: unknown, end: unknown) {
     return { start, end };
 }
 
-export type ConcatProbe = { width: number; height: number; duration: number; hasAudio: boolean; videoDuration?: number; audioDuration?: number; frameDuration?: number };
+export type ConcatProbe = { width: number; height: number; duration: number; hasAudio: boolean; videoDuration?: number; audioDuration?: number; frameDuration?: number; containerStart?: number; videoStart?: number; audioStart?: number };
 export type DeliveryFrame = {width: number; height: number};
 export type VerifiedSequence = {frame?: DeliveryFrame; nativeFrames: DeliveryFrame[]};
 const validFrame = (f: DeliveryFrame) => !!f && [f.width,f.height].every(x => Number.isSafeInteger(x) && x > 0);
@@ -36,10 +36,12 @@ function verifySequenceOutput(output: ConcatProbe, inputs: ConcatProbe[], durati
     if (!output.hasAudio || output.width !== target.width || output.height !== target.height ||
         ![output.duration,output.videoDuration,output.audioDuration].every(close)) throw new Error("成片 ffprobe 实测尺寸、音轨或时长不符，未采用");
     const ms = (s: number) => Math.round(s*1000);
-    return {version: 1, width: output.width,height: output.height,durationMs: ms(output.duration),hasAudio:true,
+    return {version: 1, timelinePolicy: "preserve-container-clock" as const, width: output.width,height: output.height,durationMs: ms(output.duration),hasAudio:true,
         plannedDurationMs: ms(total),videoDurationMs: ms(output.videoDuration!),audioDurationMs: ms(output.audioDuration!),
         sourceMedia: inputs.map((p,i) => ({width:p.width,height:p.height,durationMs:ms(p.duration),videoDurationMs:p.videoDuration ? ms(p.videoDuration) : null,
-            audioDurationMs:p.audioDuration?ms(p.audioDuration):null,hasAudio:p.hasAudio,plannedDurationMs:ms(durations[i])}))};
+            audioDurationMs:p.audioDuration?ms(p.audioDuration):null,hasAudio:p.hasAudio,plannedDurationMs:ms(durations[i]),
+            containerStartMs:p.containerStart===undefined?null:ms(p.containerStart),videoStartMs:p.videoStart===undefined?null:ms(p.videoStart),
+            audioStartMs:p.audioStart===undefined?null:ms(p.audioStart)}))};
 }
 
 /**
@@ -98,7 +100,9 @@ export function buildTrimmedConcatArgs(input: {
             `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
             `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
             "setsar=1",
-            "fps=30",
+            // Input timestamps share the demuxer clock (FFmpeg shifts container start to 0).
+            // Pad a late first video frame on that clock rather than advancing its contents.
+            "fps=30:start_time=0",
             "setpts=PTS-STARTPTS",
         ];
         const short = target > 0 && probe.duration > 0 ? target - probe.duration : 0;
@@ -110,7 +114,9 @@ export function buildTrimmedConcatArgs(input: {
             chain.push("tpad=stop_mode=clone:stop=-1", `trim=end_frame=${segmentFrames}`, "setpts=PTS-STARTPTS");
         } else if (short > 0.05) chain.push(`tpad=stop_mode=clone:stop_duration=${short.toFixed(3)}`);
         filters.push(`[${index}:v]${chain.join(",")}[v${index}]`);
-        const audioChain = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo", "asetpts=PTS-STARTPTS", "apad"];
+        // Align to the same input clock before resetting timestamps for concat. first_pts=0
+        // inserts opening silence for delayed audio and trims negative priming samples.
+        const audioChain = ["aresample=48000:async=1:first_pts=0", "aformat=sample_fmts=fltp:channel_layouts=stereo", "asetpts=PTS-STARTPTS", "apad"];
         if (target > 0) audioChain.push(`atrim=0:${(input.verification ? segmentFrames / 30 : target).toFixed(6)}`);
         filters.push(`${silences[index] || `[${index}:a]`}${audioChain.join(",")}[a${index}]`);
     });
@@ -410,8 +416,8 @@ export class VideoConcatBackend {
                 clearTimeout(timer);
                 try {
                     if (code !== 0) throw new Error("ffprobe");
-                    type Stream = {codec_type?:string;width?:number;height?:number;duration?:string;duration_ts?:number;time_base?:string;tags?:{DURATION?:string};avg_frame_rate?:string;r_frame_rate?:string};
-                    const parsed = JSON.parse(stdout) as {streams?: Stream[];format?:{duration?:string}};
+                    type Stream = {codec_type?:string;width?:number;height?:number;duration?:string;start_time?:string;duration_ts?:number;time_base?:string;tags?:{DURATION?:string};avg_frame_rate?:string;r_frame_rate?:string};
+                    const parsed = JSON.parse(stdout) as {streams?: Stream[];format?:{duration?:string;start_time?:string}};
                     const video = parsed.streams?.find(s=>s.codec_type === "video"), audio = parsed.streams?.find(s=>s.codec_type === "audio");
                     const ratio = (s?: string) => {const [n,d] = String(s || "").split("/").map(Number);return d && n>0 ? n/d : 0;};
                     const seconds = (s?: Stream) => {
@@ -421,8 +427,10 @@ export class VideoConcatBackend {
                         return tag.length === 3 ? tag[0]*3600+tag[1]*60+tag[2] : 0;
                     };
                     const fps = ratio(video?.avg_frame_rate) || ratio(video?.r_frame_rate);
+                    const start = (value?: string) => value !== undefined && Number.isFinite(Number(value)) ? Number(value) : undefined;
                     resolve({width:Number(video?.width)||0,height:Number(video?.height)||0,duration:Number(parsed.format?.duration)||0,hasAudio:!!audio,
-                        videoDuration:seconds(video),audioDuration:seconds(audio),frameDuration:fps>0 ? 1/fps : 0});
+                        videoDuration:seconds(video),audioDuration:seconds(audio),frameDuration:fps>0 ? 1/fps : 0,
+                        containerStart:start(parsed.format?.start_time),videoStart:start(video?.start_time),audioStart:start(audio?.start_time)});
                 } catch { resolve({ width: 0, height: 0, duration: 0, hasAudio: false }); }
             });
         });

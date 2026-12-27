@@ -1750,7 +1750,9 @@ export class EpisodeProductionService {
                 const draft = raw ? decodeStoredJson<EpisodeProductionData>(raw.draft_json) : undefined;
                 if (raw && (!draft || typeof draft !== "object" || Array.isArray(draft))) throw Error("Invalid draft record");
                 director = draft?.director;
+                if (!director) issue = raw ? "UNAUTHORED_DRAFT" : "MISSING_DRAFT";
                 if (director && (!director.source || typeof director.source !== "object" || Array.isArray(director.source))) throw Error("Invalid director source");
+                if (director && !clipRows(director.source.shots).length) issue = "MISSING_SHOTS";
             }
             catch { issue = "CORRUPT_DRAFT"; director = undefined; }
             const demands = assetCoverage(director?.source || {}, director?.shotInputs || {});

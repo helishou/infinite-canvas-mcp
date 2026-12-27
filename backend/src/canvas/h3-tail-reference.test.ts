@@ -7,14 +7,14 @@ import { CanvasH3Runner } from "./h3-runner.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 
 for (const crossNode of [false, true]) for (const prewritten of [false, true]) test(
-    `${crossNode ? "跨节点正式边界" : "同一节点独立运行"}：投递准确尾帧，${prewritten ? "已写入的接续正文只保留一次" : "不补写缺失的接续正文"}`, async (t) => {
+    `${crossNode ? "跨节点正式边界" : "同一节点独立运行"}：投递准确尾帧，${prewritten ? "已写入的接续正文只保留一次" : "仅提交时补写缺失的接续正文"}`, async (t) => {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const stores = createStores(db);
     const previous = stores.media.store(Buffer.from("previous-video"), { name: "previous.mp4", mimeType: "video/mp4", category: "output" });
     const tail = stores.media.store(Buffer.from("captured-image"), { name: "tail.png", mimeType: "image/png", category: "input" });
     const source = { id: "previous", mode: "t2v", prompt: "Previous shot", tailFrameContinuation: !crossNode, motionContextEnabled: false, result: stores.media.url(previous), resultStorageKey: previous.storageKey };
-    const cue = "Keep the hand on the door, then show the transition after the opening.";
+    const cue = "Inherit the previous ending physical state: keep the hand on the door, then show the transition after the opening.";
     const saved = "The next shot follows its own camera plan." + (prewritten ? `\n${cue}` : "");
     const destination = { id: "next", mode: "t2v", prompt: saved };
     db.createCanvasProject({ id: "tail-project", nodes: crossNode ? [
@@ -64,7 +64,14 @@ for (const crossNode of [false, true]) for (const prewritten of [false, true]) t
     assert.equal(submitted[0].params!.mode, "ref2va");
     assert.equal(submitted[0].params!.motionContextEnabled, undefined);
     assert.deepEqual(submitted[0].videoReferences, []);
-    assert.equal(submitted[0].prompt, saved, "尾帧作为媒体提交，不应改写可见正文");
+    if (prewritten) assert.equal(submitted[0].prompt, saved, "已声明尾帧承接的正文不应重复补写");
+    else {
+        assert.ok(submitted[0].prompt.startsWith(saved), "提交时保留原正文");
+        assert.match(submitted[0].prompt, /<Picture 1> is the ending frame from Clip 1/);
+        assert.match(submitted[0].prompt, /<Picture 1>: partially_preserved/);
+        assert.match(submitted[0].prompt, /Start this segment from the physical state shown in <Picture 1>/);
+        assert.equal(submitted[0].prompt.split("is the ending frame from").length - 1, 1);
+    }
     assert.equal(submitted[0].prompt.split(cue).length - 1, prewritten ? 1 : 0);
     const log = stores.logs.list({ projectId: "tail-project", nodeId: "h3", segmentId: "next", limit: 1 })[0];
     assert.equal((log.params.submission as Record<string, any>).actualReferences[0].role, "motion_reference");
