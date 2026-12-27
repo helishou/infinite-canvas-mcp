@@ -383,3 +383,17 @@ test("configured Muse image route preserves channel identity even when another c
     });
     assert.equal((await providers.dispatchDirect(plan.input,"muse-test")).media[0].storageKey,"image:output");
 });
+
+test("muse-image-2.0 与 muse-image 同走直连生图，不被当成执行引擎模型", () => {
+    const model="muse-image-2.0";
+    const aiConfig={channels:[
+        {id:"muse2api-image",kind:"api",apiFormat:"openai",baseUrl:"http://127.0.0.1:18610",apiKey:"fixture",models:[{name:model,capability:"image"}]},
+    ]};
+    const stores={settings:{get:()=>aiConfig},tasks:{get:()=>({status:"running"})},media:{store:()=>({storageKey:"image:output"}),url:()=>"/media/output"}} as never;
+    const planner=new CanvasImagePlanner(stores,{supports:()=>false} as never,{} as never);
+    const plan=planner.plan({model:"muse2api-image::"+model,prompt:"test",size:"16:9"});
+    assert.equal(plan.executor,"direct-image");
+    assert.equal(plan.input.params?.channelId,"muse2api-image");
+    assert.equal(plan.input.size,"16:9");
+    assert.equal(planner.plan(plan.input).input.params?.channelId,"muse2api-image");
+});

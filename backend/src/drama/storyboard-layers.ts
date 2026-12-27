@@ -125,7 +125,7 @@ const normSpeech = (value: string) => normText(value).replace(/[，。！？、�
  * 确定性补齐 ID 绑定：模型不再输出 character_ids / prop_ids / scene_id，
  * 后端按名字命中白名单回填，零额外 token 且不受弱模型漏字段影响。
  */
-export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: LayeredInput): ChapterScenePlan[] {
+export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: Pick<LayeredInput, "characterRefs" | "propRefs" | "sceneRefs" | "environments">): ChapterScenePlan[] {
     const uniqueNames = (refs: Array<{ name: string; id: string }>) => {
         const names = new Map<string, Set<string>>();
         for (const row of refs) if (row.name && row.id) {
@@ -140,9 +140,14 @@ export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: LayeredI
     return scenes.map(scene => ({
         ...scene,
         beats: scene.beats.map(beat => {
-            const text = [beat.title, beat.action || beat.visual, beat.dialogue, beat.speaker].join(" ");
+            // 台词提及、标题和画外音不等于同框。动作与画面两栏都可能单独列出旁听者。
+            const text = [beat.action, beat.visual].join(" ").replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, "");
             const charIds = new Set(beat.characterIds || []);
-            for (const [name, id] of charByName) if (text.includes(name)) charIds.add(id);
+            for (const [name, id] of charByName) {
+                const visible = text.split(/[，。；！？\n]/u).some(part => part.includes(name)
+                    && !/画外音|画外声|未出镜|不在场|提到|谈起|说起|没有出场/.test(part));
+                if (visible || (beat.speaker === name && !/画外音|画外声|广播声|未出镜/.test(text))) charIds.add(id);
+            }
             const propIds = new Set(beat.propIds || []);
             for (const [name, id] of propByName) if (text.includes(name)) propIds.add(id);
             const sceneId = beat.sceneId || (scene.sceneName ? sceneByName.get(scene.sceneName) || "" : "");

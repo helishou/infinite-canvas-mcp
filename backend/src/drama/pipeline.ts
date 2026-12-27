@@ -43,7 +43,7 @@ import {
 import { inheritEpisodeRewriteReferences } from "./scene-storyboard.js";
 import { alignTimedStoryboard, readTimedStoryboard } from "./timed-storyboard.js";
 import {
-    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches,
+    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches, enrichDecisionScenes,
     mergeDecisionReplies, flattenShots, parseExpansionReply, applyExpansion, lastAnchorOf,
     type DecisionReply, type ExpansionItem, type ExpansionTarget, type LayeredInput, type ShotAnchor,
 } from "./storyboard-layers.js";
@@ -3174,6 +3174,8 @@ export class DramaPipeline {
         }
         const aligned = !authored && timedRows && alignTimedStoryboard(draft.scenes, timedRows);
         if (aligned) draft.scenes = aligned;
+        // 逐字稿、单次拆镜和分层拆镜共用最终名单，避免只留下说话者和一个听者。
+        draft.scenes = enrichDecisionScenes(draft.scenes, { characterRefs, propRefs, environments });
         // 共享章节可能仅有部分内容属于本集。仅在原文范围明确时逐句强校验。
         if (!authored && !timedRows && episodeSource && (episode.chapterIds?.length ?? 0) <= 1) {
             restoreQuotedSpeech(episodeSource, characterRefs.map(item => item.name), draft.scenes.flatMap(scene => scene.beats));

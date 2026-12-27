@@ -23,6 +23,13 @@ export type CanvasExecutionRequest = {
   preset?: string;
 };
 
+/**
+ * Muse2API 的网关别名与 Meta 官方版本号（muse-image-1.0 / muse-image-2.0）走同一条
+ * 直连生图通道；它们都不是执行引擎的 ComfyUI 工作流模型。
+ * 这一处是单一真相源：engine-channel 的排除判定与 HTTP 客户端的路由判定共用它。
+ */
+export const MUSE_IMAGE_MODEL_RE = /^muse-image(?:-[0-9]+(?:\.[0-9]+)?)?$/i;
+
 const modelRegistry: CanvasModelDeclaration[] = [
   {
     id: "gpt-image-*",
@@ -36,7 +43,7 @@ const modelRegistry: CanvasModelDeclaration[] = [
     modes: ["image"],
     inputRoles: ["prompt", "image"],
     executor: "direct-image",
-    matches: (model) => /^muse-image$/i.test(model),
+    matches: (model) => MUSE_IMAGE_MODEL_RE.test(model),
   },
   {
     id: "local-style-transfer",

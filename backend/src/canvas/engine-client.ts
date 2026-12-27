@@ -4,6 +4,7 @@ import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import type { WorkflowConfig, WorkflowField } from "../db.js";
 import type { MediaStore, SettingStore } from "../stores/types.js";
 import type { TelaPreviewMode } from "./tela-video-input.js";
+import { MUSE_IMAGE_MODEL_RE } from "./executor-registry.js";
 
 /** 引擎 error 可能是 {code,message} 对象；直接进 task.error 会变成 [object Object]。
  *  与 h3-runner 的 describeFailure 同一口径：取 message 字段，否则 JSON 序列化。 */
@@ -561,10 +562,9 @@ export async function generateImagesOpenAI(input: OpenAIImageInput): Promise<{ u
     const references = input.references ?? [];
 
     let response: Response;
-    // muse-image is the Muse2API gateway alias (distinct from Meta's
-    // muse-image-1.0/2.0 model IDs). Its generations JSON contract accepts
-    // ordered reference images even on deployments without multipart edits.
-    if (input.model.toLowerCase() === "muse-image") {
+    // Muse2API 的网关别名与 Meta 官方版本号（muse-image-1.0/2.0）共用同一条
+    // generations JSON 通道：参考图放进有序 images 数组，不依赖 multipart edits。
+    if (MUSE_IMAGE_MODEL_RE.test(input.model)) {
         const size = input.size?.trim();
         response = await fetch(`${base}/v1/images/generations`, {
             method: "POST", headers: { ...headers, "content-type": "application/json" },
@@ -605,7 +605,7 @@ export async function generateImagesOpenAI(input: OpenAIImageInput): Promise<{ u
 
     if (!response.ok) {
         const text = await response.text().catch(() => "");
-        const route = input.model.toLowerCase() === "muse-image" || !references.length ? "/v1/images/generations" : "/v1/images/edits";
+        const route = MUSE_IMAGE_MODEL_RE.test(input.model) || !references.length ? "/v1/images/generations" : "/v1/images/edits";
         throw new Error(`图片接口 ${route} 返回 HTTP ${response.status}：${text.slice(0, 300)}${response.status === 404 ? "；请核对所选渠道的 Base URL 与接口版本" : ""}`);
     }
     const payload = await response.json() as { data?: Array<{ url?: string; b64_json?: string }> };

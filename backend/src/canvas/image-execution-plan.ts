@@ -3,7 +3,7 @@ import type { CanvasImageReference } from "../engine-contract/contracts.js";
 import type { DirectImageBackend } from "../engine-contract/chatgpt-image.js";
 import type { Stores } from "../stores/types.js";
 import { findChannelConfig, findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
-import { resolveCanvasExecutor } from "./executor-registry.js";
+import { MUSE_IMAGE_MODEL_RE, resolveCanvasExecutor } from "./executor-registry.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import {
   builtinWorkflowName,
@@ -123,7 +123,7 @@ export class CanvasImagePlanner {
       ...(channelId ? { channelId } : {}),
     };
     // 分辨率档位（影策 1k/2k/4k）→ 像素 size：优先级 显式 size > width/height > 档位。
-    const resolvedSize = /^muse-image$/i.test(model) && /^[1-9]\d*:[1-9]\d*$/.test(String(input.size || "").trim())
+    const resolvedSize = MUSE_IMAGE_MODEL_RE.test(model) && /^[1-9]\d*:[1-9]\d*$/.test(String(input.size || "").trim())
       ? String(input.size).trim() : resolveImageSize(input);
     const normalized = {
       ...input,
@@ -174,7 +174,7 @@ export class CanvasImagePlanner {
     // Media2API workflow protocol. Require an explicitly configured channel.
     const configured = findChannelModel(aiConfig, selectedModel);
     const directChannel = findChannelConfig(aiConfig, selectedModel);
-    if (/^muse-image$/i.test(model) && configured?.model.capability === "image" && directChannel
+    if (MUSE_IMAGE_MODEL_RE.test(model) && configured?.model.capability === "image" && directChannel
         && ["api", "local"].includes(directChannel.kind) && directChannel.apiFormat === "openai" && directChannel.baseUrl) {
       return { executor: "direct-image", input: normalized };
     }

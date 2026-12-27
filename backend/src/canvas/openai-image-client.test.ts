@@ -84,33 +84,36 @@ test("baseUrl 结尾带 /v1 不会拼成 /v1/v1；错误响应要抛出可读信
     );
 });
 
-test("Muse2API alias sends three ordered images once to documented JSON generations endpoint", async () => {
-    const seen: Array<{ url?: string; body: any; auth?: string }> = [];
-    const server = http.createServer(async (req,res) => {
-        const chunks: Buffer[] = []; for await(const chunk of req) chunks.push(chunk);
-        seen.push({ url:req.url, body:JSON.parse(Buffer.concat(chunks).toString()), auth:req.headers.authorization });
-        if(req.url !== "/v1/images/generations") {res.writeHead(404); return res.end('{"detail":"Not Found"}');}
-        res.setHeader("content-type","application/json");res.end(JSON.stringify({data:[{b64_json:PNG.toString("base64")}]}));
+for (const model of ["muse-image", "muse-image-1.0", "muse-image-2.0"]) {
+    test(`Muse2API ${model} sends three ordered images once to documented JSON generations endpoint`, async () => {
+        const seen: Array<{ url?: string; body: any; auth?: string }> = [];
+        const server = http.createServer(async (req,res) => {
+            const chunks: Buffer[] = []; for await(const chunk of req) chunks.push(chunk);
+            seen.push({ url:req.url, body:JSON.parse(Buffer.concat(chunks).toString()), auth:req.headers.authorization });
+            if(req.url !== "/v1/images/generations") {res.writeHead(404); return res.end('{"detail":"Not Found"}');}
+            res.setHeader("content-type","application/json");res.end(JSON.stringify({data:[{b64_json:PNG.toString("base64")}]}));
+        });
+        await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+        try {
+            const references = ["first","second","third"].map(x=>({mimeType:"image/png",data:Buffer.from(x)}));
+            const result=await generateImagesOpenAI({baseUrl:"http://127.0.0.1:"+(server.address() as any).port+"/v1", model, token:"fixture", prompt:"compose", size:"16:9", references});
+            assert.equal(result.blobs.length,1);
+            assert.equal(seen.length,1);
+            assert.equal(seen[0].url,"/v1/images/generations");
+            assert.equal(seen[0].auth,"Bearer fixture");
+            assert.equal(seen[0].body.model,model);
+            assert.deepEqual(seen[0].body.images.map((x:any)=>Buffer.from(x.url.split(",")[1],"base64").toString()),["first","second","third"]);
+            assert.equal(seen[0].body.size,"16:9");
+        } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));}
     });
-    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
-    try {
-        const references = ["first","second","third"].map(x=>({mimeType:"image/png",data:Buffer.from(x)}));
-        const result=await generateImagesOpenAI({baseUrl:"http://127.0.0.1:"+(server.address() as any).port+"/v1", model:"muse-image", token:"fixture", prompt:"compose", size:"16:9", references});
-        assert.equal(result.blobs.length,1);
-        assert.equal(seen.length,1);
-        assert.equal(seen[0].url,"/v1/images/generations");
-        assert.equal(seen[0].auth,"Bearer fixture");
-        assert.deepEqual(seen[0].body.images.map((x:any)=>Buffer.from(x.url.split(",")[1],"base64").toString()),["first","second","third"]);
-        assert.equal(seen[0].body.size,"16:9");
-    } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));}
-});
+}
 
 test("Muse 404 identifies the actual endpoint and does not fall back to a second paid submission", async () => {
     let calls=0;
     const server=http.createServer((_req,res)=>{calls++;res.writeHead(404,{"content-type":"application/json"});res.end('{"detail":"Not Found"}');});
     await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
     try {
-        await assert.rejects(generateImagesOpenAI({baseUrl:"http://127.0.0.1:"+(server.address() as any).port,model:"muse-image",prompt:"x",references:[{mimeType:"image/png",data:PNG}]}),/\/v1\/images\/generations.*HTTP 404.*Base URL/);
+        await assert.rejects(generateImagesOpenAI({baseUrl:"http://127.0.0.1:"+(server.address() as any).port,model:"muse-image-2.0",prompt:"x",references:[{mimeType:"image/png",data:PNG}]}),/\/v1\/images\/generations.*HTTP 404.*Base URL/);
         assert.equal(calls,1);
     } finally {await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });

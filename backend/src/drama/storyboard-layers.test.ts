@@ -12,7 +12,7 @@ import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
 import { PipelineStore } from "./pipeline-store.js";
 import { DramaPipeline } from "./pipeline.js";
 import {
-    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches,
+    buildStoryboardBatches, buildDecisionPrompt, buildExpansionPrompt, buildExpansionBatches, enrichDecisionScenes,
     mergeDecisionReplies, parseExpansionReply, applyExpansion, lastAnchorOf, flattenShots,
     extractQuotedDialogue, ensureQuotedDialogue,
     type LayeredInput,
@@ -27,6 +27,17 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
 }
 
 const ENV = "ENV-SHRINE";
+test("补齐同框旁听者及场景，台词提到的人和道具不自动入画", () => {
+    const names = ["老李", "王大爷", "小李", "老张", "老赵", "支书"];
+    const [scene] = enrichDecisionScenes([{ sceneKey: "room", sceneName: "会议室", environmentId: "room",
+        beats: [{ title: "支书的提议", characterIds: ["0","1"], action: "老张、老李和老赵围住桌上的草图。",
+            visual: "王大爷和小李坐在桌边旁听。", speaker: "老李", dialogue: "支书说建大棚。", seconds: 9 }] }],
+        { characterRefs: names.map((name, i) => ({ id: String(i), name })),
+          propRefs: [{id:"greenhouse",name:"大棚"},{id:"map",name:"草图"}], environments: [{id:"room",name:"会议室"}] });
+    assert.deepEqual(scene.beats[0].characterIds, ["0","1","2","3","4"]);
+    assert.deepEqual(scene.beats[0].propIds, ["map"]);
+    assert.equal(scene.beats[0].sceneId, "room");
+});
 const input: LayeredInput = {
     chapterTitle: "第 5 集 · 山神庙",
     chapterBody: "第一段：刀客推门而入，少年抬起头。\n第二段：雨停月出，两人对视。\n\n【小说原文·台词必须逐字从这里提取到 beat 的 dialogue/speaker，不得改写或遗漏引号内的对白】\n刀客说：「你终于来了。」少年答：「我等了三年。」",

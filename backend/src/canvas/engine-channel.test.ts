@@ -60,6 +60,22 @@ test("第三方生图 API 渠道的 gpt-image 不算引擎模型（回归：带�
     assert.equal(findEngineChannel(CONFIG, "eng::2.1")?.baseUrl, "http://127.0.0.1:8300");
 });
 
+test("Muse2API 的 muse-image-2.0 不算引擎模型（回归：请求 /v1/models/muse-image-2.0 得到 404 Not Found）", () => {
+    const muse = {
+        channels: [{
+            id: "muse2api-image", name: "muse2api-image", kind: "api", apiFormat: "openai",
+            baseUrl: "http://127.0.0.1:18610", apiKey: "fixture",
+            models: [{ name: "muse-image", capability: "image" }, { name: "muse-image-2.0", capability: "image" }],
+        }],
+    };
+    for (const model of ["muse-image", "muse-image-2.0"]) {
+        assert.equal(findEngineChannel(muse, `muse2api-image::${model}`), null);
+        assert.equal(findEngineChannel(muse, model), null);
+        assert.equal(isEngineModel(muse, model), false);
+    }
+    assert.equal(findEngineChannel(CONFIG, "eng::2.1")?.baseUrl, "http://127.0.0.1:8300");
+});
+
 test("findComfyuiEngineTarget 不把纯语音/文本渠道当引擎（回归：voiceStudio :3900 瞬失败）", () => {
     // 真实故障：voiceStudio（kind=local, apiFormat=openai, baseUrl=:3900，模型全是 audio/text）
     // 排在 engine-local 前面，被当成图片生成转发目标，端口已关 → 执行引擎不可用：fetch failed。
