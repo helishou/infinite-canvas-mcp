@@ -26,6 +26,7 @@ let fixture, backendBase, sqliteChoice, sqliteReads = 0;
 async function startFixture() {
     const child = fork(path.join(import.meta.dirname,"studio-source-sqlite-fixture.ts"),[sqliteDir],{
         cwd:path.resolve(import.meta.dirname,"../../backend"),
+        env:{...process.env,INFINITE_CANVAS_DATA_DIR:sqliteDir,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},
         execArgv:["--import",new URL("../../backend/node_modules/tsx/dist/loader.mjs",import.meta.url).href],
     });
     fixture=child;

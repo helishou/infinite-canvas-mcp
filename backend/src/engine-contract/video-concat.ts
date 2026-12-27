@@ -4,7 +4,9 @@
  * 放在画布内可以不再依赖引擎包；引擎侧改动时需手工同步。
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { stat } from "node:fs/promises";
@@ -256,6 +258,7 @@ export class VideoConcatBackend {
         this.update(task.id, { status: "running", progress: 0.05 });
         const temporaryFiles: string[] = [];
         let ownedOutput = "";
+        let inputDirectory = "";
         try {
             const verification = task.params.verification as VerifiedSequence | undefined;
             const key = verification ? "video:verified-final-" + crypto.createHash("sha256").update(task.id).digest("hex") : undefined;
@@ -274,7 +277,14 @@ export class VideoConcatBackend {
                 return;
             }
             let proof: ReturnType<typeof verifySequenceOutput> | undefined;
-            const inputs = await Promise.all((task.input.videos as string[]).map((value, index) => verification ? this.archivedInput(value) : this.resolveInput(value, task.id, index, temporaryFiles)));
+            // The exact bytes inspected must also be what FFmpeg reads. Snapshot
+            // one archive at a time so multi-episode assembly cannot multiply RAM.
+            inputDirectory = await mkdtemp(path.join(os.tmpdir(), "canvas-concat-inputs-"));
+            const inputs: string[] = [];
+            for (const [index,value] of (task.input.videos as string[]).entries()) {
+                this.assertActive(task.id);
+                inputs.push(await this.resolveInput(value, inputDirectory, index, Boolean(verification)));
+            }
             const requestedOutput = String(task.params.output || "");
             const output = requestedOutput || path.join(engineDirs().mediaDir, `video-concat-${crypto.randomUUID()}.mp4`);
             if (!requestedOutput && this.media) ownedOutput = output;
@@ -318,20 +328,31 @@ export class VideoConcatBackend {
             this.processes.delete(task.id);
             await Promise.all(temporaryFiles.map((file) => rm(file, { force: true })));
             if (ownedOutput) await rm(ownedOutput, { force: true });
+            if (inputDirectory) await rm(inputDirectory, { recursive: true, force: true });
         }
     }
-    private async archivedInput(key: string): Promise<string> {
-        const archive = this.media?.meta(key);
-        if (!archive || !archive.mimeType.startsWith("video/") || !archive.bytes || (await stat(archive.filePath)).size !== archive.bytes)
-            throw new Error("原分段媒体未完整归档：" + key);
-        return archive.filePath;
-    }
-    private async resolveInput(value: string, taskId: string, index: number, temporaryFiles: string[]) {
-        try { await access(value); return value; } catch {}
-        if (!this.media?.meta(value)) throw new Error(`视频输入不存在：${value}`);
-        const file = path.join(os.tmpdir(), `video-concat-${taskId}-${index}.mp4`);
-        await writeFile(file, await this.media.read(value));
-        temporaryFiles.push(file);
+    private async resolveInput(value: string, directory: string, index: number, verification: boolean) {
+        const archive = this.media?.meta(value);
+        if (!archive) {
+            if (!verification) { try { await access(value); return value; } catch {} }
+            throw new Error(`视频输入不存在或未完整归档：${value}`);
+        }
+        if (!archive.mimeType.startsWith("video/") || !archive.bytes || (verification && !/^[a-f0-9]{64}$/.test(archive.sha256 || "")))
+            throw new Error("原分段媒体未完整归档：" + value);
+        // Legacy ordinary inputs may have no recorded SHA. Do not invent proof.
+        // A present digest is mandatory to match, not merely a size hint.
+        const file = path.join(directory, `clip-${index}.mp4`);
+        const hash = crypto.createHash("sha256");
+        let bytes = 0;
+        const inspect = new Transform({ transform(chunk: Buffer, _encoding, done) {
+            bytes += chunk.length;
+            hash.update(chunk);
+            done(null, chunk);
+        } });
+        await pipeline(createReadStream(archive.filePath), inspect, createWriteStream(file,{flags:"wx"}));
+        if (bytes !== archive.bytes || (archive.sha256 && hash.digest("hex") !== archive.sha256)) {
+            throw new Error("原分段归档内容已变化：" + value);
+        }
         return file;
     }
     private runFfmpeg(taskId: string, list: string, output: string, longEdge: number) {

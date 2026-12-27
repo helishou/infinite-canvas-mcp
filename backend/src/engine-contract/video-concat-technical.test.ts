@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync,readFileSync,rmSync } from "node:fs";
+import { mkdtempSync,readFileSync,rmSync,writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -90,4 +90,34 @@ test("sequence assembly preserves source video/audio start offsets on a common c
     const before=rgbAt(2.65), after=rgbAt(3.05);
     assert.ok(before[2]>150 && before[1]<100,"late video transition must not be advanced");
     assert.ok(after[1]>150 && after[2]<100,"transition must remain at its source-clock position");
+});
+
+test("assembly refuses same-size changed archives before ffmpeg, for ordinary and frozen delivery", {timeout:30000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"concat-digest-"));
+    const db=new BackendDatabase(":memory:");
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    const stores=createStores(db), engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    const file=join(dir,"original.mp4");
+    const generated=spawnSync(mediaToolPath("ffmpeg"),["-v","error","-y","-f","lavfi","-i","color=c=red:s=64x48:r=30:d=1",
+        "-c:v","libx264","-threads","1",file]);
+    assert.equal(generated.status,0,String(generated.stderr));
+    const bytes=readFileSync(file);
+    const media=stores.media.store(bytes,{name:"source.mp4",mimeType:"video/mp4",width:64,height:48,durationMs:1000});
+    const changed=Buffer.from(bytes);changed[changed.length-1]^=1;
+    writeFileSync(media.filePath,changed);
+    for(const frozen of [false,true]){
+        const id=frozen?"digest-frozen":"digest-ordinary";
+        await engine.run([media.storageKey],"","auto",id,undefined,"sequence",[1],frozen?{nativeFrames:[{width:64,height:48}]}:undefined);
+        const deadline=Date.now()+10000;
+        while(["queued","running"].includes(stores.tasks.get(id)!.status)&&Date.now()<deadline) await new Promise(r=>setTimeout(r,20));
+        const result=stores.tasks.get(id)!;
+        assert.equal(result.status,"failed");
+        assert.match(result.error||"",/归档内容已变化/);
+        assert.equal(result.result?.media,undefined);
+    }
+    writeFileSync(media.filePath,bytes);
+    await engine.run([media.storageKey],"","auto","digest-restored",undefined,"sequence",[1]);
+    const deadline=Date.now()+10000;
+    while(["queued","running"].includes(stores.tasks.get("digest-restored")!.status)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
+    assert.equal(stores.tasks.get("digest-restored")!.status,"succeeded",stores.tasks.get("digest-restored")!.error||"");
 });

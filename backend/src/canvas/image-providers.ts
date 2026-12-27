@@ -36,7 +36,10 @@ export class ImageProviders {
     // 预检要走本次「参考图张数 + 提示词」真实路由到的那条流，而不是 /v1/models 的
     // 0 图默认详情（全能模型那条是文生图流，0 图槽）——否则带参考图会被误拦。
     const info = await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
-    const { fieldValues } = imageWorkflowFieldValues(input, info.dynamicRouting ? [] : info.fields, input.params || {});
+    // channelId routes the Canvas request, not a workflow field. Keep the
+    // stored channel identity in the task, but never send it as a node input.
+    const { channelId: _routingChannel, ...workflowParams } = input.params || {};
+    const { fieldValues } = imageWorkflowFieldValues(input, info.dynamicRouting ? [] : info.fields, workflowParams);
     const slots = info.imageInput.fieldIds;
     if (!info.dynamicRouting && references.length > slots.length) {
       throw new Error(`工作流「${workflowName}」只有 ${slots.length} 个图片输入槽，本轮需要 ${references.length} 张（${input.loopInputImages?.length || 0} 张循环图 + ${input.references?.length || 0} 张固定参考图）；请减少参考输入或更换工作流`);

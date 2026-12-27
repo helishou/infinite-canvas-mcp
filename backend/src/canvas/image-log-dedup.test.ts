@@ -56,7 +56,7 @@ test("画布生图通过引擎只提交一次，只写一条 canvas-image 日志
     assert.equal(dispatcher.start(input).taskId, result.taskId);
     const task = db.getTask(result.taskId)!;
     assert.equal(task.status, "succeeded", String(task.error));
-    assert.deepEqual(paths, ["/v1/images/generations", "/v1/models/custom%2FFlux2-Klein.json", "/v1/images/generations", "/media/result.png"]);
+    assert.deepEqual(paths, ["/v1/models/custom%2FFlux2-Klein.json", "/v1/images/generations", "/v1/models/custom%2FFlux2-Klein.json", "/v1/images/generations", "/media/result.png"]);
     assert.equal(submissions.length, 1);
     assert.equal(submissions[0].model, model);
     assert.equal(submissions[0].fields.f_prompt, input.prompt);

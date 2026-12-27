@@ -249,7 +249,7 @@ export function deriveSegmentReferenceBindings(
     };
 
     // 先按镜头收集三类 asset id，再按类别全局去重 → [sceneA, sceneB, char1, char2, prop]。
-    const grouped: Array<{ shotId: string; byCategory: Record<(typeof CATEGORY_ORDER)[number], AssetDesc[]> }> = [];
+    const grouped: Array<{ shotId: string; formalScene: boolean; byCategory: Record<(typeof CATEGORY_ORDER)[number], AssetDesc[]> }> = [];
     for (const rawShotId of (Array.isArray(shotIds) ? shotIds : []).map(String)) {
         const shot = shotById.get(rawShotId);
         if (!shot) continue;
@@ -263,7 +263,53 @@ export function deriveSegmentReferenceBindings(
             // Names are legacy fallbacks, not a replacement for a valid ID.
             || resolveScene(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
             || resolveScene(byText(shot, refIndex.scenes)[0] || "");
-        if (scene) byCategory.scene.push(scene);
+        // Formal scene/prop usages own their Picture selection just as a
+        // character usage does. Preserve legacy scene_id/assetIds only for
+        // entities that do not have a formal usage in this Shot.
+        const coveredProps = new Set<string>();
+        let formalScene = false;
+        for (const usage of rows(shot.subject_usages)) {
+            const subject = subjectById.get(textOf(usage.subjectId));
+            const entity = recordOf(subject?.entityRef);
+            const kind = subject?.kind === "scene" || entity.kind === "scene" ? "scene"
+                : subject?.kind === "prop" ? "prop" : undefined;
+            if (!subject || !kind) continue;
+            const pictures = rows(subject.pictureBindings);
+            const explicit = usage.pictureBindingMode === "explicit" || (Array.isArray(usage.pictureBindingIds) && usage.pictureBindingIds.length > 0);
+            // Initial storyboard registration may precede image-node creation.
+            // Such legacy shells still derive the registered asset, unless the
+            // author explicitly chose no Picture or marked the usage offscreen.
+            if (!explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)
+                && usage.presentation !== "offscreen_voice" && (kind === "scene" || usage.presentation === "visible")) continue;
+            if (kind === "scene") formalScene = true;
+            else {
+                const ownAsset = resolve(textOf(entity.id))?.assetId;
+                if (ownAsset) coveredProps.add(ownAsset);
+                for (const picture of rows(subject.pictureBindings)) {
+                    const assetId = textOf(picture.assetId);
+                    if (assetId) coveredProps.add(propDesc(assetId, byAssetId)?.assetId || assetId);
+                }
+            }
+            const presentation = textOf(usage.presentation);
+            // Scene state_context can carry the background environment image;
+            // other offscreen subjects must not be resurrected as visible assets.
+            if (presentation === "offscreen_voice" || presentation && presentation !== "visible"
+                && !(presentation === "state_context" && (kind === "scene" || explicit))) continue;
+            const resolved = resolveSubjectPictureBindingIds(subject, {
+                ...usage, presentation: presentation || "visible",
+            });
+            for (const issue of resolved.issues) warnings.push(`镜头 ${rawShotId}: ${issue}`);
+            for (const bindingId of resolved.bindingIds) {
+                const binding = rows(subject.pictureBindings).find(row => textOf(row.id) === bindingId);
+                const assetId = textOf(binding?.assetId);
+                if (!binding || !assetId) continue;
+                const selection = recordOf(binding.selection);
+                const desc = resolve(assetId) || { assetId, name: textOf(recordOf(assets[assetId]).name) || assetId, kind };
+                byCategory[kind].push({ ...desc, kind, picture: identityOf(subject, binding),
+                    ...(selection.mode === "selected_result" ? { pinnedResult: textOf(selection.resultId) } : {}) });
+            }
+        }
+        if (scene && !formalScene) byCategory.scene.push(scene);
 
         const structuredCharacters = Array.isArray(shot.characters) && shot.characters.length
             ? shot.characters.map((value: unknown) => textOf((value as Rec)?.id || (value as Rec)?.character_id || value))
@@ -337,19 +383,19 @@ export function deriveSegmentReferenceBindings(
         for (const assetId of propAssetIds) {
             if (!assetId) continue;
             const desc = propDesc(assetId, byAssetId);
-            if (desc && !(desc.kind === "character" && (usagePictureAssets.has(desc.assetId)
+            if (desc && !coveredProps.has(desc.assetId) && !(formalScene && desc.kind === "scene") && !(desc.kind === "character" && (usagePictureAssets.has(desc.assetId)
                 || coveredCharacters.has(desc.assetId) || coveredCharacters.has(assetId)))) byCategory.prop.push(desc);
         }
-        grouped.push({ shotId: rawShotId, byCategory });
+        grouped.push({ shotId: rawShotId, formalScene, byCategory });
     }
 
     // Count registered scenes, not available images. Archive readiness does not
     // make the only available image the correct scene in a multi-scene project.
-    if (grouped.length && !grouped.some(group => group.byCategory.scene.length > 0)) {
+    if (grouped.some(group => !group.formalScene) && !grouped.some(group => group.byCategory.scene.length > 0)) {
         const sceneAssets = [...byAssetId.values()].filter(asset => asset.kind.toLowerCase() === "scene");
         const fallbackScene = sceneAssets[0];
         if (sceneAssets.length === 1 && keyOf(fallbackScene.assetId)) {
-            for (const group of grouped) group.byCategory.scene.push(fallbackScene);
+            for (const group of grouped) if (!group.formalScene) group.byCategory.scene.push(fallbackScene);
             warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已回退到默认场景图 ${fallbackScene.name || fallbackScene.assetId}`);
         } else if (sceneAssets.length > 1) {
             warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已跳过场景参考；需在镜头上指定 sceneAssetId`);

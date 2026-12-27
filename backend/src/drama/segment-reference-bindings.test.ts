@@ -361,3 +361,56 @@ test("dialogue-only mention and mixed legacy references do not resurrect explici
     const projected=deriveSegmentReferenceBindings(source,{...director,shotInputs:{s:{assetIds:[CHAR_1]}}},"clip",["s"],shots);
     assert.deepEqual(projected.bindings.map(row=>row.assetId),[SCENE_A]);
 });
+
+test("formal scene and prop selections supersede repeated legacy scene/prop IDs in the same shot", () => {
+    const { source, director } = fixture();
+    const formal = { ...source, subject_registry: [
+        { id: "ROOM", kind: "scene", entityRef: { id: "ENV_A", kind: "scene" }, pictureBindings: [
+            { id: "night", assetId: SCENE_A, sourceNode: { nodeId: "scene-node" }, provides: ["environment"],
+                selection: { mode: "selected_result", resultId: "image:night" } },
+        ] },
+        { id: "OBJECT", kind: "prop", entityRef: { id: PROP, kind: "asset" }, pictureBindings: [
+            { id: "detail", assetId: PROP, sourceNode: { nodeId: "prop-node" }, provides: ["prop"],
+                selection: { mode: "selected_result", resultId: "image:detail" } },
+        ] },
+    ] };
+    const usages = [
+        { subjectId: "ROOM", presentation: "state_context", referencePurpose: ["environment"], pictureBindingIds: ["night"] },
+        { subjectId: "OBJECT", presentation: "visible", referencePurpose: ["prop"], pictureBindingIds: ["detail"] },
+    ];
+    const shots = [{ id: "shot-1", scene_id: "ENV_A", subject_usages: usages }];
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["shot-1"], shots);
+    assert.deepEqual(result.bindings.map(row => [row.role, row.subjectId, row.pictureBindingId, row.storageKey]), [
+        ["scene", "ROOM", "night", "image:night"], ["prop", "OBJECT", "detail", "image:detail"],
+    ]);
+    assert.deepEqual(result.referencesByShot, { "shot-1": [1, 2] });
+    const removed = deriveSegmentReferenceBindings(formal, director, "clip", ["shot-1"], [
+        { ...shots[0], subject_usages: usages.map(usage => ({ ...usage, pictureBindingMode: "explicit", pictureBindingIds: [] })) },
+    ]);
+    assert.deepEqual(removed.bindings, [], "explicit unbinding cannot be undone by scene_id/legacy props");
+    const singleton = { ...formal, asset_plan: formal.asset_plan.filter(row => row.id !== SCENE_B) };
+    assert.deepEqual(deriveSegmentReferenceBindings(singleton, director, "clip", ["shot-1"], [
+        { ...shots[0], scene_id: "", subject_usages: usages.map(usage => ({ ...usage, pictureBindingMode: "explicit", pictureBindingIds: [] })) },
+    ]).bindings, [], "single-scene fallback cannot override deliberate unbinding");
+});
+
+test("formal scene state-context defaults select environment and prop defaults select prop", () => {
+    const { source, director } = fixture();
+    const formal = { ...source, subject_registry: [
+        { id: "ROOM", kind: "scene", entityRef: { id: "ENV_B", kind: "scene" }, pictureBindings: [
+            { id: "S", assetId: SCENE_B, sourceNode: { nodeId: "scene" }, provides: ["environment"], defaultFor: ["environment"] },
+        ] },
+        { id: "OBJECT", kind: "prop", entityRef: { id: PROP, kind: "asset" }, pictureBindings: [
+            { id: "P", assetId: PROP, sourceNode: { nodeId: "prop" }, provides: ["prop"], defaultFor: ["prop"] },
+        ] },
+    ] };
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["s"], [{
+        id: "s", scene_id: "ENV_A", subject_usages: [
+            { subjectId: "ROOM", presentation: "state_context", referencePurpose: ["environment"] },
+            { subjectId: "OBJECT", presentation: "visible", referencePurpose: ["prop"] },
+        ],
+    }]);
+    assert.deepEqual(result.bindings.map(row => [row.role, row.pictureBindingId, row.storageKey]), [
+        ["scene", "S", "image:sceneB"], ["prop", "P", "image:prop"],
+    ]);
+});
