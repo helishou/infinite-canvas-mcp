@@ -1512,7 +1512,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         queueStopQueued: "Cancel queued job", queueStopRunning: "Stop job", queueStopAccepted: "Stop request accepted",
         queueStopChanged: "The job has changed. Reopen the current job to review it.", queueStopUnknown: "No stop receipt received. Check the job status before trying again.",
         queueEvidence: "Reason", queueWaiting: "Waiting",
-        queueWait: { resource: "Waiting for capacity", upstream: "Waiting for upstream", input: "Action needed", verification: "Awaiting verification", restoring: "Restoring result", retry: "Waiting to retry", dispatch: "Awaiting dispatch", channel: "Waiting for provider", paused: "Paused" },
+        queueWait: { resource: "Waiting for capacity", upstream: "Waiting for upstream", input: "Action needed", verification: "Awaiting verification", restoring: "Restoring result", retry: "Waiting to retry", dispatch: "Awaiting dispatch", channel: "Waiting for provider", paused: "Paused", scope: "Outside authorized scope" },
         queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",
         episodes: "Episodes", backToEpisode: "Back to episode", backToScript: "Back to script",
         versionEpisode: "Choose an episode to compare", versionLeft: "First version", versionRight: "Second version",

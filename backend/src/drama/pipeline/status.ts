@@ -1,6 +1,6 @@
 import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
 import { retryVersion, type PipelineRow, type JobRow, type PoolOccupant } from "../pipeline-store.js";
-import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
+import { jobObservationWait, jobRetryBlockReason, retryTarget, isWorkflowVerificationFailure } from "./execution.js";
 import { archivedVideoFailure, readVideoSubmission } from "./video-submission.js";
 import { segmentStopVersion } from "./segment-stop.js";
 import type { ReviewProjection } from "./episode-readiness.js";
@@ -71,7 +71,7 @@ function jobsAhead(jobs: JobRow[]) {
     return ahead;
 }
 
-type WaitKind = "resource" | "upstream" | "input" | "verification" | "restoring" | "retry" | "dispatch" | "paused";
+type WaitKind = "resource" | "upstream" | "input" | "verification" | "restoring" | "retry" | "dispatch" | "paused" | "scope";
 function wait(waitKind: WaitKind, waitReason: string) { return { waitKind, waitReason }; }
 
 /** 池等待的占用者归属：共享池槽位被谁占着（本剧/哪部剧、第几集、哪个作业、起于何时）。 */
@@ -97,6 +97,7 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     const observing = jobObservationWait(job, payload);
     if (job.status === "running" && input.isRestoring?.(job)) return wait("restoring", "已取得原任务结果，正在补写制作记录，不会重新生成");
     if (observing) return wait("verification", observing);
+    if (isWorkflowVerificationFailure(job)) return wait("verification", "旧成片工作流待核验；保留原片并自动对账，不重复生成");
     if (job.status !== "queued") return null;
     if (!pipeline) return wait("paused", "制作尚未启动；请按当前制作段重新发起任务");
     if (pipeline.status === "paused") return wait("paused", pipeline.pause_reason === "manual" || !pipeline.pause_reason ? "制作已暂停，继续制作后恢复调度" : pipeline.pause_reason);
@@ -108,6 +109,8 @@ function queueWait(job: JobRow, input: StatusInput, ahead: number) {
     // 空位恢复也不能解除缺稿或前段失败。优先显示真实上游原因，避免整集误报同一种排队状态。
     const dependency = queue.dependencyBlock(job);
     if (dependency) return dependency;
+    if (String(payload.lastDependencyWait || "").startsWith("VIDEO_WORKFLOW_UNVERIFIED:"))
+        return wait("verification", String(payload.lastDependencyWait));
     if (input.accountFull) return wait("resource", "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交");
     const pool = POOL_OF_KIND[job.kind as JobKind];
     if (pool) {
@@ -155,6 +158,8 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
             continue;
         }
         if (job.status !== "failed") continue;
+        // Verification remains visible in the queue, not a red duplicate failure.
+        if (isWorkflowVerificationFailure(job)) continue;
         // 影策 inbox 分类：cast_failed / segment_failed / episode_error，前端不再靠 platform+segment_id 猜。
         const payload = queue.payload(job);
         const no = Number(payload.episodeNumber || 0);
@@ -205,7 +210,7 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
     }
     // 成片就绪但仍有失败项：影策 media_ready 提醒用户成片可预览/需返修。
     if (jobs.some(job => job.stage === "render" && job.status === "succeeded")) {
-        const unresolved = jobs.filter(job => job.status === "failed").length;
+        const unresolved = jobs.filter(job => job.status === "failed" && !isWorkflowVerificationFailure(job)).length;
         if (unresolved) items.push({
             id: "media_ready", kind: "media_ready", severity: "warn", title: "成片已合成，但仍有未完成项",
             detail: `还有 ${unresolved} 个失败作业，建议核查后再交付`,
@@ -247,6 +252,10 @@ function waitingSummary(queue: QueueIndex) {
 export function projectQueueStatus(input: StatusInput) {
     const { queue, pipeline, gates } = input;
     const ahead = jobsAhead(queue.jobs);
+    const executionSummary = { executing: 0, dispatchable: 0, waitingResource: 0, waitingUpstream: 0, waitingInput: 0, needsVerification: 0, outsideScope: 0, waitingRetry: 0, paused: 0, restoring: 0 };
+    const episodeExecution: Record<string, typeof executionSummary & { failed: number; awaitingReview: number }> = Object.create(null);
+    let historicalVerificationFailures = 0;
+    let lastProgressAt: string | null = null;
     const byStatus: Record<string, number> = {};
     const stages: Record<string, Record<string, number>> = {};
     const jobs: Record<string, unknown>[] = [], segmentJobs: Record<string, unknown>[] = [];
@@ -270,13 +279,27 @@ export function projectQueueStatus(input: StatusInput) {
         byStatus[job.status] = (byStatus[job.status] || 0) + 1;
         const stage = stages[job.stage] ??= {};
         stage[job.status] = (stage[job.status] || 0) + 1;
+        const waiting = queueWait(job, input, ahead.get(job.id) ?? 0);
+        if (job.status === "failed" && waiting?.waitKind === "verification") historicalVerificationFailures++;
+        const episodeId = job.episode_id;
+        const episode = episodeId ? (episodeExecution[episodeId] ??= { executing: 0, dispatchable: 0, waitingResource: 0, waitingUpstream: 0, waitingInput: 0, needsVerification: 0, outsideScope: 0, waitingRetry: 0, paused: 0, restoring: 0, failed: 0, awaitingReview: 0 }) : undefined;
+        if (job.status === "running" || job.status === "queued" || job.status === "failed" && waiting?.waitKind === "verification") {
+            const keys = { resource: "waitingResource", upstream: "waitingUpstream", input: "waitingInput", verification: "needsVerification",
+                restoring: "restoring", retry: "waitingRetry", dispatch: "dispatchable", paused: "paused", scope: "outsideScope" } as const;
+            const bucket = waiting ? keys[waiting.waitKind] : "executing";
+            executionSummary[bucket]++;
+            if (episode) episode[bucket]++;
+        } else if (episode && job.status === "failed") episode.failed++;
+        else if (episode && job.status === "awaiting_review") episode.awaitingReview++;
+        if (job.status === "succeeded" && job.finished_at && Number.isFinite(Date.parse(job.finished_at))
+            && (!lastProgressAt || Date.parse(lastProgressAt) < Date.parse(job.finished_at))) lastProgressAt = job.finished_at;
         const common = {
             status: job.status, label: job.label ?? null, episodeId: job.episode_id, error: job.error, attempt: job.attempt,
             retryExhausted: job.attempt >= MAX_ATTEMPTS_HARD,
             retryBlockReason: null, ...failures.get(job.id),
             createdAt: job.created_at ?? null, startedAt: job.started_at ?? null, finishedAt: job.finished_at ?? null,
             durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
-            attempts: jobAttempts(job.attempts_json), ...(queueWait(job, input, ahead.get(job.id) ?? 0) ?? { waitKind: null, waitReason: null }),
+            attempts: jobAttempts(job.attempts_json), ...(waiting ?? { waitKind: null, waitReason: null }),
         };
         if (!job.stage.startsWith("segment_")) {
             const scriptPayload = job.kind === "script" ? queue.payload(job) : undefined;
@@ -313,10 +336,10 @@ export function projectQueueStatus(input: StatusInput) {
     }
     const inbox = inboxOf(queue, pipeline, gates, failures, input.episodeReadiness);
     return {
-        jobs, segmentJobs, stages, totals: byStatus,
+        jobs, segmentJobs, stages, totals: byStatus, executionSummary, episodeExecution, lastProgressAt,
         jobCounts: {
             running: byStatus.running || 0, queued: byStatus.queued || 0,
-            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, retryableFailed: eligible.size, byStatus,
+            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, historicalVerificationFailures, retryableFailed: eligible.size, byStatus,
         },
         waitingSummary: waitingSummary(queue),
         inbox, inboxCount: inbox.length, inboxFailureCount: inbox.filter(item => item.severity === "error").length,

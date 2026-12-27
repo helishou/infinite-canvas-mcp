@@ -102,7 +102,7 @@ export function extractQuotedDialogue(sourceBlock: string): string[] {
     let match: RegExpExecArray | null;
     while ((match = quotes.exec(raw))) {
         const line = match[1].trim();
-        if (line && !out.includes(line)) out.push(line);
+        if (line) out.push(line);
     }
     return out;
 }
@@ -126,9 +126,17 @@ const normSpeech = (value: string) => normText(value).replace(/[，。！？、�
  * 后端按名字命中白名单回填，零额外 token 且不受弱模型漏字段影响。
  */
 export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: LayeredInput): ChapterScenePlan[] {
-    const charByName = new Map((input.characterRefs || []).filter(r => r.name && r.id).map(r => [r.name, r.id]));
-    const propByName = new Map((input.propRefs || []).filter(r => r.name && r.id).map(r => [r.name, r.id]));
-    const sceneByName = new Map((input.sceneRefs || input.environments || []).filter(r => r.name && r.id).map(r => [r.name, r.id]));
+    const uniqueNames = (refs: Array<{ name: string; id: string }>) => {
+        const names = new Map<string, Set<string>>();
+        for (const row of refs) if (row.name && row.id) {
+            const ids = names.get(row.name) || new Set<string>();
+            ids.add(row.id); names.set(row.name, ids);
+        }
+        return new Map([...names].filter(([, ids]) => ids.size === 1).map(([name, ids]) => [name, [...ids][0]]));
+    };
+    const charByName = uniqueNames(input.characterRefs || []);
+    const propByName = uniqueNames(input.propRefs || []);
+    const sceneByName = uniqueNames(input.sceneRefs || input.environments || []);
     return scenes.map(scene => ({
         ...scene,
         beats: scene.beats.map(beat => {
@@ -152,41 +160,54 @@ export function ensureQuotedDialogue(scenes: ChapterScenePlan[], sourceBlock: st
     if (!quotes.length) return scenes;
     const dialogueOf = (beat: ChapterBeat) => normSpeech(beat.dialogue || "");
     const allBeats = scenes.flatMap(scene => scene.beats);
-    const missing = quotes.filter(quote => !allBeats.some(beat => dialogueOf(beat).includes(normSpeech(quote))));
-    if (!missing.length) return scenes;
-    for (const quote of missing) {
-        // 从台词 preceding 片段推断「XX说/答/问/道」的说话人；找不到就留空，不编造。
-        const at = sourceBlock.indexOf(quote);
-        const before = at > 0 ? sourceBlock.slice(Math.max(0, at - 24), at) : "";
-        const speakerMatch = /([\u4e00-\u9fa5A-Za-z0-9]{2,8})(?:说道|说|答道|答|问道|问|道)[：:，,、]?[「“『"]?\s*$/.exec(before);
-        const speaker = speakerMatch ? speakerMatch[1] : "";
-        const qNorm = normText(quote);
-        // 有明确说话人时只在说话人对应的镜头里择优选，避免把乙的话补到甲的镜上。
-        const preferred = speaker ? allBeats.filter(beat =>
-            normText(beat.speaker || "") === speaker
-            || (!beat.speaker && normText(beat.action || beat.visual || "").includes(speaker))) : [];
-        const pool = preferred.length ? preferred : allBeats;
-        let best: ChapterBeat | undefined;
-        let bestScore = 0;
-        for (const beat of pool) {
-            const body = normText([beat.title, beat.action || beat.visual, beat.speaker || "", beat.dialogue || ""].join(""));
-            let score = 0;
-            if (speaker && normText(beat.speaker || "") === speaker) score += 3;
-            // 台词与动作共享 2 字以上片段，优先挂到语义相邻的镜。
-            for (let n = 2; n <= Math.min(8, qNorm.length); n++) {
-                const fragment = qNorm.slice(0, n);
-                if (body.includes(fragment)) score += 1;
-            }
-            if (!beat.dialogue) score += 1;
-            if (score > bestScore) { bestScore = score; best = beat; }
+    // Consume occurrences in order, allowing fragments only within one speaker turn.
+    // Never infer ownership from similar action text or another speaker's shot.
+    const turns: Array<{ speaker: string; text: string; last: number }> = [];
+    for (const [index, beat] of allBeats.entries()) {
+        const text = dialogueOf(beat);
+        if (!text) continue;
+        const speaker = normText(beat.speaker || "");
+        const previous = turns.at(-1);
+        if (speaker && previous?.speaker === speaker) {
+            previous.text += text;
+            previous.last = index;
+        } else turns.push({ speaker, text, last: index });
+    }
+    let turn = 0;
+    let previousBeat = -1;
+    let rawCursor = 0;
+    for (const quote of quotes) {
+        const at = sourceBlock.indexOf(quote, rawCursor);
+        rawCursor = Math.max(rawCursor, at + quote.length);
+        const before = at > 0 ? sourceBlock.slice(Math.max(0, at - 40), at) : "";
+        const speaker = /([\u4e00-\u9fa5A-Za-z0-9]{2,8})(?:说道|说|答道|答|问道|问|道)[：:，,、]?[「“『"]?\s*$/.exec(before)?.[1] || "";
+        const normalized = normSpeech(quote);
+        if (!normalized) continue;
+        const match = turns.findIndex((candidate, index) => index >= turn
+            && (!speaker || candidate.speaker === speaker) && candidate.text.includes(normalized));
+        if (match >= 0) {
+            const found = turns[match];
+            found.text = found.text.slice(found.text.indexOf(normalized) + normalized.length);
+            turn = match;
+            previousBeat = found.last;
+            continue;
         }
-        const target = best || pool[pool.length - 1] || allBeats[allBeats.length - 1];
-        if (target) {
-            // 多句台词补挂到同一镜时必须追加，绝不覆盖前一句，保证原文逐字零遗漏。
-            const existing = String(target.dialogue || "").trim();
-            if (!existing) target.dialogue = quote;
-            else if (!normSpeech(existing).includes(normSpeech(quote))) target.dialogue = `${existing}\n${quote}`;
+        // Only a single silent candidate after the previous occurrence is a safe
+        // fallback. Do not append a full quote after a partial spoken fragment.
+        const candidates = allBeats.filter((beat, index) => index > previousBeat
+            && !beat.dialogue && (!speaker || beat.speaker === speaker
+                || (!beat.speaker && normText(beat.action || beat.visual || "").includes(speaker))));
+        // Legacy quote-only blocks with exactly one silent shot have one explicit
+        // destination; keep all unattributed lines together without inventing a speaker.
+        if (!speaker && allBeats.length === 1 && !allBeats[0].speaker && previousBeat === 0) {
+            allBeats[0].dialogue += "\n" + quote;
+            continue;
+        }
+        if (candidates.length === 1) {
+            const target = candidates[0];
+            target.dialogue = quote;
             if (speaker && !target.speaker) target.speaker = speaker;
+            previousBeat = allBeats.indexOf(target);
         }
     }
     return scenes;
@@ -336,7 +357,7 @@ function parseDecisionRaw(raw: string, input: LayeredInput): ChapterScenePlan[] 
 }
 
 function beatKey(beat: ChapterBeat): string {
-    return [beat.sourceQuote, beat.dialogue, beat.title, beat.action || beat.visual]
+    return [beat.speaker, beat.sourceQuote, beat.dialogue, beat.title, beat.action || beat.visual]
         .map(item => String(item || "").trim().replace(/\s+/g, "")).filter(Boolean).join("|");
 }
 
@@ -364,23 +385,35 @@ export function mergeDecisionReplies(
     input: LayeredInput,
 ): { demand: string; scenes: ChapterScenePlan[]; fullEpisodeReply: boolean } {
     const scenes: ChapterScenePlan[] = [];
-    const seen = new Set<string>();
     const expectedTotal = batches.reduce((sum, b) => sum + b.expectedShots, 0);
     let fullEpisodeReply = false;
     for (const reply of replies) {
         const parsedScenes = parseDecisionRaw(reply.raw, input);
         const parsedBeats = parsedScenes.reduce((sum, s) => sum + s.beats.length, 0);
         if (replies.length === 1 && batches.length > 1 && parsedBeats >= expectedTotal) fullEpisodeReply = true;
+        // Batch overlap is a suffix/prefix, not global uniqueness. A scene may
+        // legitimately recur later, and a spoken line may occur repeatedly.
+        const identity = (scene: ChapterScenePlan, beat: ChapterBeat) => JSON.stringify([
+            scene.environmentId, scene.sceneName, beatKey(beat),
+        ]);
+        const existingKeys = scenes.flatMap(scene => scene.beats.map(beat => identity(scene, beat)));
+        const nextKeys = parsedScenes.flatMap(scene => scene.beats.map(beat => identity(scene, beat)));
+        let overlap = Math.min(existingKeys.length, nextKeys.length);
+        while (overlap && !existingKeys.slice(-overlap).every((key, i) => key === nextKeys[i])) overlap--;
+        const quoted = extractQuotedDialogue(splitChapterBody(input.chapterBody).sourceBlock).map(normSpeech);
+        const retained = scenes.flatMap(scene => scene.beats).map(beat => normSpeech(beat.dialogue || ""));
+        const wouldLoseOccurrence = parsedScenes.flatMap(scene => scene.beats).slice(0, overlap).some(beat => {
+            const line = normSpeech(beat.dialogue || "");
+            return line && quoted.filter(q => q === line).length > retained.filter(q => q === line).length;
+        });
+        if (wouldLoseOccurrence) overlap = 0;
         for (const scene of parsedScenes) {
-            const beats = scene.beats.filter(beat => {
-                const key = beatKey(beat);
-                if (!key || seen.has(key)) return false;
-                seen.add(key);
-                return true;
-            });
+            const skip = Math.min(overlap, scene.beats.length);
+            overlap -= skip;
+            const beats = scene.beats.slice(skip).filter(beat => beatKey(beat));
             if (!beats.length) continue;
-            const existing = scenes.find(item => item.environmentId === scene.environmentId && item.sceneName === scene.sceneName);
-            if (existing) existing.beats.push(...beats);
+            const existing = scenes.at(-1);
+            if (existing?.environmentId === scene.environmentId && existing.sceneName === scene.sceneName) existing.beats.push(...beats);
             else scenes.push({ ...scene, beats });
         }
     }

@@ -54,6 +54,10 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
             // and source node agree, never just because it has the same asset ID.
             if (identity) return Boolean(candidate.storageKey && candidate.sourceNodeId
                 && candidate.storageKey === known.storageKey && candidate.sourceNodeId === known.sourceNodeId);
+            if (knownIdentity) return false;
+            if (candidate.role && known.role && candidate.role !== known.role) return false;
+            if (candidate.sourceNodeId && known.sourceNodeId && candidate.sourceNodeId !== known.sourceNodeId) return false;
+            if (candidate.sourceProjectId && known.sourceProjectId && candidate.sourceProjectId !== known.sourceProjectId) return false;
             return true;
         };
         const direct = byKey.get(key);
@@ -62,7 +66,11 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         for (const [knownKey, known] of byKey) {
             const prefixRelated = knownKey.startsWith(`${key}-`) || key.startsWith(`${knownKey}-`);
             const sameMedia = Boolean(storageKey) && storageKey === String(known.storageKey || "");
-            if ((prefixRelated || sameMedia) && isCompatible(known)) return known;
+            // Same bytes do not establish identity. Legacy suffix aliases require
+            // matching actual media; explicit cross-identity sources remain separate.
+            const sameSource = Boolean(candidate.sourceNodeId && candidate.sourceProjectId
+                && candidate.sourceNodeId === known.sourceNodeId && candidate.sourceProjectId === known.sourceProjectId);
+            if (sameMedia && (prefixRelated || sameSource) && isCompatible(known)) return known;
         }
         return undefined;
     };

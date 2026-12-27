@@ -1,5 +1,6 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
 import { readVideoSubmission } from "./video-submission.js";
+import { isWorkflowVerificationFailure } from "./execution.js";
 import { STAGE_REQUIRES } from "./stages.js";
 import { projectEpisodeReadiness, matchesReviewSegment, type EpisodeReadiness, type ReviewReceipt } from "./episode-readiness.js";
 import type { PromptInputs } from "./prompt-input.js";
@@ -207,6 +208,8 @@ export class QueueIndex {
                 });
                 return pending.length ? block("upstream", `等待本轮 ${pending.length} 段视频完成`) : undefined;
             }
+            const verificationPending = [...state?.videoJobsById.values() || []].filter(isWorkflowVerificationFailure);
+            if (verificationPending.length) return block("verification", `等待本集 ${verificationPending.length} 段旧成片工作流核对（保留原片，不重新生成）`);
             if (this.selectedRenderReady(job) && ![...state?.videoJobsById.values() || []].some(row => ["queued","running"].includes(row.status))) return;
             if (state?.pendingVideos) return block("upstream", `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`);
         }
@@ -217,7 +220,7 @@ export class QueueIndex {
         if (waiting.drama_id !== failed.drama_id || waiting.episode_id !== failed.episode_id
             || this.frozenVideoReplay(waiting)) return false;
         if (waiting.stage === "render" && failed.stage === "segment_video") {
-            if (this.selectedRenderReady(waiting)) return false;
+            if (this.selectedRenderReady(waiting) && !isWorkflowVerificationFailure(failed)) return false;
             // Composition really does need all scheduled Clip outputs.
             const id = String(this.payload(failed).segmentId || "");
             return !id || this.progress(episodeOf(waiting, this.payload(waiting)))?.videoJobsById.get(id)?.id === failed.id;
@@ -279,6 +282,28 @@ export class QueueIndex {
             if (current?.promptState === "stale") return block("input", "本段内容已变化，请核对并保存提示词");
         }
         return input.issue?.message ? block("input", input.issue.message) : undefined;
+    }
+
+    /** A scope may be released only when exact physical dependency evidence
+     * proves that every still-queued member ultimately needs a failed take.
+     * A selected usable archive, another active task, missing owner or cycle
+     * is not evidence for retirement. */
+    blockedByTerminalVideo(job: JobRow, members: ReadonlyMap<string, JobRow>, failed: ReadonlySet<string>): boolean {
+        const episodeId = episodeOf(job, this.payload(job));
+        const deps = this.videoDependencies(episodeId);
+        const visited = new Set<string>();
+        let target = String(this.payload(job).segmentId || "");
+        while (target && !visited.has(target)) {
+            visited.add(target);
+            const edge = deps.get(target);
+            if (!edge || edge.previousActive || edge.previousReady) return false;
+            const predecessor = members.get(edge.previousSegmentId);
+            if (!predecessor || String(this.payload(predecessor).canvasSegmentId || "") !== edge.previousCanvasSegmentId) return false;
+            if (failed.has(predecessor.id)) return true;
+            if (predecessor.status !== "queued" || predecessor.task_id || this.payload(predecessor).videoSubmission) return false;
+            target = edge.previousSegmentId;
+        }
+        return false;
     }
 
     private videoDependencies(episodeId: string): SegmentVideoDependencies {

@@ -960,7 +960,7 @@ test("automatic fanout keeps missing and ambiguous mappings visible as queued ta
     } finally { f.close(); }
 });
 
-test("workflow comparison includes manual takes with no row, holds before enqueue, and leaves frozen rows unchanged", async () => {
+test("workflow comparison includes manual takes with no row, queues independent and held targets separately, and leaves frozen rows unchanged", async () => {
     const f = fixture();
     try {
         const clips = segments.map(seg => ({ ...seg, id: `canvas-${seg.id}`, productionClipProjection: { targetId: seg.id }, resultStorageKey: "archived-" + seg.id }));
@@ -974,10 +974,10 @@ test("workflow comparison includes manual takes with no row, holds before enqueu
                 rerunPins: new Map([["seg-a", { "canvas-seg-a": pin }]]) };
         } };
         const run = () => (f.pipeline as any).fanoutSegmentJobs("ep1","d1",{ payload_json: "{}" },"segment_video");
-        await assert.rejects(run, /VIDEO_WORKFLOW_UNVERIFIED/);
-        assert.deepEqual(seen, ["seg-a","seg-b"]); assert.equal(f.store.listEpisodeSegmentJobs("d1", "ep1").length, 0);
+        assert.deepEqual(await run(), { segments: 2, created: 2, revived: 0, skipped: 0, legacyWorkflowUnverified: ["seg-b"], workflowVerificationHeld: ["seg-a"] });
+        assert.deepEqual(seen, ["seg-a","seg-b"]); assert.equal(f.store.listEpisodeSegmentJobs("d1", "ep1").length, 2);
         hold = false;
-        assert.deepEqual(await run(), { segments: 2, created: 2, revived: 0, skipped: 0, legacyWorkflowUnverified: ["seg-b"] });
+        assert.deepEqual(await run(), { segments: 2, created: 0, revived: 0, skipped: 2, legacyWorkflowUnverified: ["seg-b"] });
         const a = targetKey("seg-a"), b = targetKey("seg-b");
         assert.deepEqual(f.store.jobPayload(f.store.job(a)!).expectedWorkflowRevisions, { "canvas-seg-a": pin });
         f.store.setJobRecovery(b, { videoSubmission: snapshot("seg-b","canvas-seg-b","frozen-b") });
@@ -1469,5 +1469,58 @@ test("a newer formal prompt preflight can stop an otherwise ready HTTP snapshot 
         await assert.rejects((f.pipeline as any).runSegmentVideo("ep1", job), /SEGMENT_PROMPT_EMPTY/);
         assert.deepEqual(requests, ["GET /drama/episodes/ep1"]);
         assert.equal(f.store.jobPayload(f.store.job(key)!).videoSubmission, undefined);
+    } finally { f.close(); }
+});
+
+test("40 historical Clips: 30 verified scheduler rows retained, 10 held without consuming attempt, other episode admitted", async () => {
+    const f = fixture();
+    const clips = Array.from({ length: 40 }, (_, i) => ({ id: "target-" + i, prompt: "shot " + i }));
+    const canvas = clips.map(s => ({ ...s, id: "canvas-" + s.id, productionClipProjection: { targetId: s.id }, resultStorageKey: "video:" + s.id }));
+    stubProduction(f.pipeline, clips, { canvasSegments: canvas });
+    try {
+        for (const [index, clip] of clips.entries()) {
+            const id = targetKey(clip.id);
+            f.store.enqueue({ id, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: id, payload: { segmentId: clip.id, canvasSegmentId: canvas[index].id } });
+            f.store.succeed(id, { storageKey: canvas[index].resultStorageKey });
+        }
+        let freshSubmissions = 0;
+        (f.pipeline as any).request = new Proxy((f.pipeline as any).request, { apply: (fn, receiver, args) => {
+            if (args[0] === "POST" && String(args[1]).includes("/canvas/generation")) freshSubmissions++;
+            return Reflect.apply(fn, receiver, args);
+        } });
+        (f.pipeline as any).segmentQueueReader = {
+            reusableScheduledVideos: () => ({ reusable: new Set(clips.slice(0,30).map(s=>s.id)), legacy: new Set(), held: new Set(clips.slice(30).map(s=>s.id)), rerunPins: new Map() }),
+            readPromptInputs: () => new Map(clips.map((s,i)=>[s.id,{ clipId: canvas[i].id }])),
+            readVideoDependencies: () => new Map(clips.map(s=>[s.id,null])),
+        };
+        const outcome = await (f.pipeline as any).fanoutSegmentJobs("ep1","d1",{ payload_json: "{}" },"segment_video");
+        assert.equal(outcome.skipped,30); assert.equal(outcome.revived,10); assert.equal(outcome.workflowVerificationHeld.length,10);
+        const jobs = f.store.listEpisodeSegmentJobs("d1","ep1");
+        assert.equal(jobs.filter(j=>j.status==="succeeded").length,30);
+        assert.equal(jobs.filter(j=>j.status==="queued" && String(f.store.jobPayload(j).lastDependencyWait).startsWith("VIDEO_WORKFLOW_UNVERIFIED:")).length,10);
+        const other = await (f.pipeline as any).fanoutSegmentJobs("ep2","d1",{ payload_json: "{}" },"segment_video");
+        assert.equal(other.created,40);
+        assert.equal(freshSubmissions,0,"fanout reuses/probes local result without any new provider request");
+    } finally { f.close(); }
+});
+
+test("held verification attempt does not submit, retains selected archive, and restores queued state without spending attempt", async () => {
+    const f = fixture();
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos: () => ({ reusable: new Set(), legacy: new Set(), held: new Set(["seg-a"]), rerunPins: new Map() }) };
+    let posts = 0;
+    (f.pipeline as any).request = async (method: string, path: string) => {
+        if (path === "/drama/episodes/ep1") return { canvas: pinCanvas };
+        if (method === "POST" && path === "/canvas/generation") posts++;
+        return { ok: true };
+    };
+    try {
+        await executeVideo(f, key);
+        const row = f.store.job(key)!;
+        assert.equal(posts, 0);
+        assert.equal(row.status, "queued");
+        assert.equal(row.attempt, 0);
+        assert.match(String(f.store.jobPayload(row).lastDependencyWait), /^VIDEO_WORKFLOW_UNVERIFIED:/);
+        assert.equal(f.store.jobPayload(row).videoSubmission, undefined);
     } finally { f.close(); }
 });

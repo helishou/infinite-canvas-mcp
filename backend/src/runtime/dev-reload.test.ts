@@ -1,7 +1,29 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { createDevReloadGate } from "./dev-reload.js";
+import { DatabaseSync } from "node:sqlite";
+import { createDevReloadGate, prepareReloadJobCheck } from "./dev-reload.js";
+
+test("dependency-only polling allows reload, but pending submissions and ordinary new work still protect the process", t => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec("CREATE TABLE drama_pipeline_jobs(status TEXT,updated_at TEXT,task_id TEXT,started_at TEXT,payload_json TEXT)");
+    const check = prepareReloadJobCheck(db);
+    const waiting = { lastDependencyWait: "missing input" };
+    const add = db.prepare("INSERT INTO drama_pipeline_jobs VALUES (?, '2026-01-02', ?, NULL, ?)");
+    add.run("queued", null, JSON.stringify(waiting));
+    assert.equal(check.get("2026-01-01"), undefined);
+    for (const [status, task, payload] of [
+        ["queued", null, "{}"], ["queued", null, "invalid"], ["running", null, JSON.stringify(waiting)],
+        ["queued", "receipt", JSON.stringify(waiting)], ["queued", null, JSON.stringify({ ...waiting, renderSubmissionPending: true })],
+        ...["videoSubmission", "recoveryTaskId", "directWrite", "renderKey", "renderInput", "renderRecoveryTaskId", "renderRecoveryStorageKey", "promptSubmissionId", "receiptMissingForTaskId", "submissionReviewForTaskId", "awaitingObservationForTaskId"].map(key => ["queued", null, JSON.stringify({ ...waiting, [key]: "retained" })] as const),
+    ] as const) {
+        db.exec("DELETE FROM drama_pipeline_jobs");
+        add.run(status, task, payload);
+        assert.ok(check.get("2026-01-01"));
+        assert.equal(check.get("2026-01-03"), undefined);
+    }
+});
 
 test("reload waits for business work and in-flight mutations, then fences new writes", () => {
     const gate = createDevReloadGate();

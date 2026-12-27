@@ -380,6 +380,19 @@ export class PipelineStore {
             .all(dramaId) as JobRow[];
     }
 
+    /** Explicit user request alone widens a temporary episode admission. */
+    resumeWholeDrama(dramaId: string) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            for (const row of this.scopedRenders(dramaId)) this.setJobRecovery(row.id, { episodeOnly: undefined });
+            this.setStatus(dramaId, "running", null);
+            this.db.exec("COMMIT");
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     finishEpisodeScope(dramaId: string) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -394,7 +407,7 @@ export class PipelineStore {
                     // 剧目此前从未起过流水线（draft）：整集跑完回到未开始，不冒充整部已完成。
                     this.db.prepare("DELETE FROM drama_pipelines WHERE drama_id=?").run(dramaId);
                 } else {
-                    this.setStatus(dramaId, prior.previousStatus === "paused" ? "paused" : "completed",
+                    this.setStatus(dramaId, prior.previousStatus === "paused" ? "paused" : prior.previousStatus === "running" ? "running" : "completed",
                         typeof prior.previousPause === "string" ? prior.previousPause : null);
                 }
             }

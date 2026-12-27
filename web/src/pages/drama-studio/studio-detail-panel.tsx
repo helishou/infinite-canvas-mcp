@@ -2182,18 +2182,16 @@ function dialogueKey(line: string): string {
 /** 从小说原文提取引号台词，去重、过滤元指令（对齐影策 quotedLines）。 */
 function quotedSourceLines(text: string): string[] {
     const result: string[] = [];
-    const seen = new Set<string>();
     const re = /[「『“"]([^「」『』“”"]{2,120})[」』”"]/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text))) {
         const line = m[1].trim();
         const key = dialogueKey(line);
-        if (!key || seen.has(key)) continue;
+        if (!key) continue;
         if (/第.章|本节|此处|如下|台词如下|旁白说明/.test(line)) continue;
         // 对齐影策 dialogue_check.go:72：不足 4 字且不带句读的引号多是专有名词/强调/拟声
         // （所谓的"天才"、"哐当"），不算台词，不参与逐字核查告警。
         if ([...key].length < 4 && !/[，。！？…!?,~～、；]/.test(line)) continue;
-        seen.add(key);
         result.push(line);
     }
     return result;
@@ -2201,7 +2199,15 @@ function quotedSourceLines(text: string): string[] {
 /** 没在镜头台词里逐字出现的原文台词（镜头台词按顺序拼接，长句拆镜不算缺失）。 */
 function missingDialogue(sourceLines: string[], shotLines: string[]): string[] {
     const all = shotLines.map(dialogueKey).join("");
-    return sourceLines.filter(line => { const k = dialogueKey(line); return k && !all.includes(k); });
+    let cursor = 0;
+    return sourceLines.filter(line => {
+        const key = dialogueKey(line);
+        if (!key) return false;
+        const at = all.indexOf(key, cursor);
+        if (at < 0) return true;
+        cursor = at + key.length;
+        return false;
+    });
 }
 /** 对白逐字核查告警条：数据来自本集原文引号台词 + 镜头 dialogues（影策 script-view.tsx:271-308）。 */
 function DialogueCheckNotice({ sourceLines, shotLines, busy, onRescript }: { sourceLines: string[]; shotLines: string[]; busy: boolean; onRescript: () => void }) {
@@ -6327,8 +6333,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Download className="size-3.5" /> 下载当前片段
                         </button>
-                        {!previewFinalIsStale ? <StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}
-                            pausePreview={() => videoRef.current?.pause()} clips={auditClips} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} /> : null}
+                        {<StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}
+                            pausePreview={() => videoRef.current?.pause()} finalKey={!finalStale ? finalResource?.storageKey : undefined} clips={auditClips} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, generationLogId: currentClip.generationLogId, label: `第 ${dialogueIndex + 1} 段` } : undefined} />}
                         {/* 影策 final-view.tsx:110-111：无剧情段时禁用导出，title 说明检查内容。 */}
                         <button type="button" disabled={!segments.length} title="检查可用剧情段、缺段与旧版本后，导出剪映草稿" onClick={onExportJianying} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Scissors className="size-3.5" /> 导出剪映草稿

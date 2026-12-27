@@ -73,13 +73,16 @@ function roleForKind(kind: string): Role {
 function buildEntityAssetMap(source: Rec) {
     const byEntity = new Map<string, AssetDesc>();
     const byAssetId = new Map<string, AssetDesc>();
-    const byName = new Map<string, AssetDesc>();
+    const ambiguous = new Set<string>();
+    const register = (id: string, desc: AssetDesc) => {
+        if (byEntity.has(id) && byEntity.get(id)?.assetId !== desc.assetId) ambiguous.add(id);
+        else byEntity.set(id, desc);
+    };
     const registries: Record<string, Rec[]> = {
         character: rows(source?.character_registry),
         scene: rows(source?.scene_registry),
         subject: rows(source?.subject_registry),
     };
-    const allRegistry = [...registries.character, ...registries.scene, ...registries.subject];
 
     for (const row of rows(source?.asset_plan)) {
         const assetId = textOf(row.id || row.asset_id);
@@ -88,38 +91,34 @@ function buildEntityAssetMap(source: Rec) {
         const kind = textOf(row.kind || row.asset_kind);
         const desc: AssetDesc = { assetId, name, kind };
         if (!byAssetId.has(assetId)) byAssetId.set(assetId, desc);
-        if (name && !byName.has(name)) byName.set(name, desc);
 
         const entityId = textOf(row.entity_id);
         if (entityId) {
-            if (!byEntity.has(entityId)) byEntity.set(entityId, desc);
+            register(entityId, desc);
         } else {
             const kindRegistry = registries[kind] || [];
-            const reg = (name ? kindRegistry.find((item) => textOf(item.name) === name) : undefined)
-                || (name ? allRegistry.find((item) => textOf(item.name) === name) : undefined);
+            const matches = name ? kindRegistry.filter(item => textOf(item.name) === name) : [];
+            const reg = matches.length === 1 ? matches[0] : undefined;
             const key = textOf(reg?.id) || stableReferenceId("asset", name || assetId, 0);
-            if (key && !byEntity.has(key)) byEntity.set(key, desc);
+            if (key) register(key, desc);
         }
         // 有些镜头直接拿 asset id 当 entity id 用，双向兜底不吃亏。
-        if (!byEntity.has(assetId)) byEntity.set(assetId, desc);
+        register(assetId, desc);
     }
 
     const resolve = (entityId: string): AssetDesc | undefined => {
         const id = textOf(entityId);
         if (!id) return undefined;
+        if (ambiguous.has(id)) return undefined;
         const direct = byEntity.get(id);
         if (direct) return direct;
         // 同一场次多次出现会写成 `entity-scene-x#6`（出现序号后缀），资产登记仍是基础 id；
         // 影策把同一 cast 的多次出现视为同一场景资产，这里剥掉 #N 后缀再解析一次。
         const canonical = id.replace(/#\d+$/, "");
         if (canonical !== id) {
+            if (ambiguous.has(canonical)) return undefined;
             const base = byEntity.get(canonical);
             if (base) return base;
-        }
-        const reg = allRegistry.find((item) => textOf(item.id) === id || textOf(item.id) === canonical);
-        if (reg) {
-            const named = byName.get(textOf(reg.name));
-            if (named) return named;
         }
         return undefined;
     };
@@ -378,9 +377,9 @@ export function deriveSegmentReferenceBindings(
         const identityKey = stableKeyOf(desc);
         if (aliases.has(identityKey)) continue;
         const storageKey = pictureKeyOf(desc);
-        // Preserve explicit identities across subjects/outfits. Legacy aliases
-        // (notably two scene assets pointing to the same image) share an ordinal.
-        const mediaKey = storageKey ? JSON.stringify([storageKey, desc.picture?.subjectId, desc.picture?.pictureBindingId]) : "";
+        // Actual image bytes are not identity evidence. Only an already canonical
+        // asset or exact formal Picture identity may share an ordinal.
+        const mediaKey = storageKey ? JSON.stringify([storageKey, desc.assetId, desc.picture?.subjectId, desc.picture?.pictureBindingId]) : "";
         const prior = mediaKey ? seen.get(mediaKey) : undefined;
         aliases.set(identityKey, prior ?? identityKey);
         if (prior) continue;

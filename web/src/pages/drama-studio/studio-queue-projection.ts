@@ -1,7 +1,9 @@
+import { studioQueueWaitKind } from "./studio-queue-wait";
 /** Queue filters and counters consume the same rows. Never use a log id as a retry target. */
 export type StudioQueueRowIdentity = {
     id: string;
     status: string;
+    waitKind?: string;
     error?: string;
     episodeId?: string;
     segmentId?: string;
@@ -15,8 +17,8 @@ export type StudioQueueRowIdentity = {
     batchSubmitted?: readonly { id: string; taskId: string; status?: string }[];
 };
 
-export const studioQueueFailure = (row: Pick<StudioQueueRowIdentity, "status">) =>
-    ["failed", "error", "retry", "rejected"].includes(row.status);
+export const studioQueueFailure = (row: Pick<StudioQueueRowIdentity, "status" | "waitKind">) =>
+    ["failed", "error", "retry", "rejected"].includes(row.status) && !studioQueueWaitKind(row);
 
 const slot = (row: StudioQueueRowIdentity) => {
     const target = row.titleTargetId || row.segmentId;
@@ -53,7 +55,7 @@ export function studioQueueProjection<T extends StudioQueueRowIdentity>(rows: re
             if (!existing.jobId && !studioQueueFailure(existing)) return false;
             if (existing.runtimeTaskId && row.runtimeTaskId) return existing.runtimeTaskId === row.runtimeTaskId;
             // An identity-less duplicate cannot override a real/active job with the same stable slot.
-            return studioQueueFailure(existing) || ["running", "queued"].includes(existing.status);
+            return studioQueueFailure(existing) || studioQueueMatches(existing,"active");
         })) continue;
         register(row);
     }
@@ -69,10 +71,10 @@ export function studioQueueProjection<T extends StudioQueueRowIdentity>(rows: re
     return selected.map(row => ({ ...row, aggregateFailure: summarized.has(row.id) }));
 }
 
-export function studioQueueMatches(row: Pick<StudioQueueRowIdentity, "status"> & { aggregateFailure?: boolean }, filter: "all" | "active" | "failed") {
+export function studioQueueMatches(row: Pick<StudioQueueRowIdentity, "status" | "waitKind"> & { aggregateFailure?: boolean }, filter: "all" | "active" | "failed") {
     if (filter === "all") return true;
     if (filter === "failed") return studioQueueFailure(row) && !row.aggregateFailure;
-    return ["running", "checking", "compiling", "applying", "queued"].includes(row.status);
+    return ["running", "checking", "compiling", "applying", "queued"].includes(row.status) || Boolean(studioQueueWaitKind(row));
 }
 
 /** A truncated response can still advertise a whole-project number. Count only

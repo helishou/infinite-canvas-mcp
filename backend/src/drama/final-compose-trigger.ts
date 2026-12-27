@@ -2,6 +2,7 @@ import type { BackendDatabase } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { FinalComposer } from "./final-composer.js";
 import type { PipelineStore } from "./pipeline-store.js";
+import { isWorkflowVerificationFailure } from "./pipeline/execution.js";
 
 type Ports = {
     db: BackendDatabase;
@@ -33,8 +34,16 @@ export function startFinalComposition({db, pipeline, composer, events, onError}:
             // Scheduled delivery owns its render. A running concat is also
             // protected even if it came from the ordinary pipeline.
             if (pipeline.episodeRenderPending(episodeId)) return;
+            // An invalidated/failed frozen delivery still owns its old assembly
+            // authorization. A background event must never reinterpret the
+            // selected archives as approval to publish a mixed new final.
+            const renderRows = pipeline.listJobs(episode.dramaId).filter(row => row.episode_id === episodeId && row.kind === "render");
+            if (renderRows.some(row => ["failed", "canceled"].includes(row.status) && Boolean(pipeline.jobPayload(row).episodeRun))) return;
+            const scopes = pipeline.scopedRenders(episode.dramaId);
+            if (scopes.some(row => ["queued", "running"].includes(row.status)) && !scopes.some(row => row.episode_id === episodeId)) return;
+
             if (db.db.prepare("SELECT 1 FROM tasks WHERE project_id=? AND kind IN ('canvas-h3-run','canvas-video') AND status IN ('queued','running','awaiting_confirmation') LIMIT 1").get(episode.canvasId)) return;
-            if (pipeline.listEpisodeSegmentJobs(episode.dramaId, episodeId).some(job => job.kind === "segment_video" && ["queued","running"].includes(job.status))) return;
+            if (pipeline.listEpisodeSegmentJobs(episode.dramaId, episodeId).some(job => job.kind === "segment_video" && (["queued","running"].includes(job.status) || isWorkflowVerificationFailure(job)))) return;
             const result = await composer.recomposeIfStale(episodeId);
             if (result.status === "failed") onError(episodeId, result.error);
         } catch (error) { onError(episodeId, error); }

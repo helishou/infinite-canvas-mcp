@@ -360,3 +360,21 @@ test("原文真值默认取 source_chapters.body（与前端核查同源），so
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("explicit source speech recognizes quote forms and occurrence without counting headings", async () => {
+    const { explicitQuotedSpeech } = await import("./shot-dialogue-backfill.js");
+    const source = '旁观者把“明天”写在纸上。\n老师：『请听。』学生答：「明白。」\n老师说：“请听。”\n标题：“不要说话”';
+    const lines = explicitQuotedSpeech(source, ["老师", "学生"]);
+    assert.deepEqual(lines.map(x => [x.speaker, x.text]), [["老师", "请听。"], ["学生", "明白。"], ["老师", "请听。"]]);
+    assert.ok(lines[2].offset > lines[0].offset);
+    assert.throws(() => restoreQuotedSpeech(source, ["老师", "学生"], [
+        { speaker: "老师", dialogue: "请听。" }, { speaker: "学生", dialogue: "明白。" },
+    ]), /STORYBOARD_DIALOGUE_MISSING/);
+});
+
+
+test("restoration cannot duplicate the remaining fragment across intervening unknown or different speaker", () => {
+    for (const speaker of ["", "学生"]) assert.throws(() => restoreQuotedSpeech("老师：“请听清楚。”", ["老师", "学生"], [
+        { speaker: "老师", dialogue: "请听" }, { speaker, dialogue: "其他对白" }, { speaker: "老师", dialogue: "清楚。" },
+    ]), /STORYBOARD_DIALOGUE_MISSING/);
+});

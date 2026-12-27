@@ -251,3 +251,24 @@ test("多句原文台词补挂到同一镜时逐句追加，绝不互相覆盖",
     assert.equal(ensureQuotedDialogue(scenes, sourceBlock), scenes, "已补齐时幂等不重复追加");
 });
 
+
+test("原文重复发言保留出现次数，跨镜同说话人不重复补整句", () => {
+    const source = "刀客说：「你终于来了。」刀客说：「你终于来了。」";
+    assert.deepEqual(extractQuotedDialogue(source), ["你终于来了。", "你终于来了。"]);
+    const raw = JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [
+        { title: "前半", action: "刀客说话", seconds: 3, dialogue: "你终于", speaker: "刀客" },
+        { title: "后半", action: "刀客说话", seconds: 3, dialogue: "来了", speaker: "刀客" },
+        { title: "重复", action: "刀客说话", seconds: 3, dialogue: "你终于来了", speaker: "刀客" },
+    ] }] });
+    const one = { ...input, chapterBody: "刀客进门。\n\n【小说原文】\n" + source };
+    const merged = mergeDecisionReplies([{ batchIndex: 0, raw, model: "test" }], buildStoryboardBatches(one), one);
+    assert.deepEqual(merged.scenes.flatMap(s => s.beats.map(b => b.dialogue)), ["你终于", "来了", "你终于来了"]);
+});
+test("回到同场景时保持 A B A 时间顺序", () => {
+    const one = { ...input, chapterBody: "刀客进门。" };
+    const raw = JSON.stringify({ scenes: ["山神庙", "树林", "山神庙"].map((sceneName, i) => ({
+        sceneName, environmentId: ENV, beats: [{ title: "镜" + i, action: "动作" + i, seconds: 3 }],
+    })) });
+    const merged = mergeDecisionReplies([{ batchIndex: 0, raw, model: "test" }], buildStoryboardBatches(one), one);
+    assert.deepEqual(merged.scenes.map(s => s.sceneName), ["山神庙", "树林", "山神庙"]);
+});

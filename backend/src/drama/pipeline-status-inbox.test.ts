@@ -217,3 +217,41 @@ test("原下游占用在拆镜模型调用前可等；模型返回后发生冲�
     const after = "RESCRIPT_DOWNSTREAM_CHANGED: retain original receipt";
     assert.deepEqual(classifyFailure(after, 1), { action: "failed", message: after });
 });
+
+test("status separates exact receipt verification from executing work and uses actual successful finish time", () => {
+    const f = fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running" });
+        for (const id of ["old", "active", "verify"]) f.store.enqueue({ id, dramaId: DRAMA, kind: "script", stage: "script", dedupeKey: id, payload: {} });
+        f.store.claimById("old"); f.store.succeed("old", {});
+        f.store.claimById("active"); f.store.claimById("verify"); f.store.markRunning("verify", "verify-task");
+        f.store.setJobRecovery("verify", { awaitingObservationForTaskId: "verify-task" });
+        const status = statusOf(f.pipeline);
+        assert.equal(status.executionSummary.executing, 1);
+        assert.equal(status.executionSummary.needsVerification, 1);
+        assert.equal(status.lastProgressAt, f.store.job("old")?.finished_at);
+        assert.equal(status.activeScope.kind, "drama");
+    } finally { f.close(); }
+});
+
+
+test("分集状态按真实执行、待核验、失败分桶，避免一集状态覆盖另一集", () => {
+    const f = fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running" });
+        for (const [id,episodeId] of [["active","ep1"],["verify","ep2"],["failure","ep3"],["history","ep2"]]) {
+            f.store.enqueue({id,dramaId:DRAMA,episodeId,kind:"script",stage:"script",dedupeKey:id,payload:{episodeId}});
+            f.store.claimById(id);
+        }
+        f.store.markRunning("verify","verify-task");
+        f.store.setJobRecovery("verify",{awaitingObservationForTaskId:"verify-task"});
+        f.store.fail("failure","explicit failure");
+        f.store.succeed("history",{});
+        const state = statusOf(f.pipeline);
+        assert.equal(state.episodeExecution.ep1.executing,1);
+        assert.equal(state.episodeExecution.ep2.executing,0);
+        assert.equal(state.episodeExecution.ep2.needsVerification,1);
+        assert.equal(state.episodeExecution.ep2.failed,0);
+        assert.equal(state.episodeExecution.ep3.failed,1);
+    } finally { f.close(); }
+});

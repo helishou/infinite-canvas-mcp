@@ -802,3 +802,144 @@ test("执行中唤醒在退出后再次调度，不遗失新入队请求也不�
         assert.equal(plans.length, 2);
     } finally { release(); f.close(); }
 });
+
+
+test("known failed frozen render releases only temporary scope; uncertain and outstanding members retain admission", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const renderId = `${DRAMA}:${EPISODE}:render`;
+        const [a,b,c] = videoJobs(f.store);
+        f.store.fail(a.id, "ENGINE_VIDEO_STATUS_UNVERIFIED: old receipt");
+        f.store.succeed(b.id, { storageKey: "video:existing" });
+        (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        assert.equal(f.store.job(renderId)?.status, "queued");
+        f.store.succeed(c.id, {});
+        (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        assert.equal(f.store.job(renderId)?.status, "queued");
+        f.store.fail(a.id, "known engine failure");
+        (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        assert.equal(f.store.job(renderId)?.status, "failed");
+        assert.match(f.store.job(renderId)?.error || "", /^EPISODE_RUN_BLOCKED:/);
+        f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status, "paused");
+        assert.equal(f.store.job(b.id)?.status, "succeeded");
+    } finally { f.close(); }
+});
+
+test("explicit whole drama resume releases only temporary scope flag, retaining frozen run and historical attempts", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const renderId = `${DRAMA}:${EPISODE}:render`;
+        const before = f.store.jobPayload(f.store.job(renderId)!);
+        f.store.resumeWholeDrama(DRAMA);
+        const after = f.store.jobPayload(f.store.job(renderId)!);
+        const { episodeOnly, ...expected } = before;
+        assert.equal(episodeOnly, true);
+        assert.deepEqual(after, expected);
+        assert.equal(f.store.get(DRAMA)?.status, "running");
+        assert.equal(f.store.scopedRenders(DRAMA).length, 0);
+    } finally { f.close(); }
+});
+
+test("terminal predecessor closes a frozen dependent-only scope but preserves queued members and newer pause", async () => {
+    const f = fixture({ status: "paused" }); stubProduction(f.pipeline);
+    try {
+        await f.pipeline.generateSegments(DRAMA, EPISODE, [], delivery());
+        const [a,b,c] = videoJobs(f.store);
+        const render = `${DRAMA}:${EPISODE}:render`;
+        let independent = true, oldArchive = false;
+        (f.pipeline as any).segmentQueueReader = { readVideoDependencies: () => new Map([
+            ["seg-a",null], ["seg-b",{ previousSegmentId:"seg-a", previousCanvasSegmentId:"canvas-seg-a", previousReady:oldArchive, previousActive:false }],
+            ["seg-c",independent ? null : { previousSegmentId:"seg-b", previousCanvasSegmentId:"canvas-seg-b", previousReady:false, previousActive:false }],
+        ]) };
+        f.store.fail(a.id, "known terminal failed");
+        const reconcile = () => (f.pipeline as any).reconcileEpisodeRuns(DRAMA);
+        reconcile(); assert.equal(f.store.job(render)?.status,"queued", "independent work remains");
+        independent = false; oldArchive = true;
+        reconcile(); assert.equal(f.store.job(render)?.status,"queued", "archive is usable by dependent");
+        oldArchive = false;
+        f.store.setStatus(DRAMA,"paused","new-manual-pause");
+        reconcile(); assert.equal(f.store.job(render)?.status,"queued");
+        f.store.finishEpisodeScope(DRAMA); assert.equal(f.store.get(DRAMA)?.pause_reason,"new-manual-pause");
+        f.store.resumeWholeDrama(DRAMA);
+        reconcile(); assert.equal(f.store.job(render)?.status,"failed");
+        assert.equal(f.store.job(b.id)?.status,"queued"); assert.equal(f.store.job(c.id)?.status,"queued");
+        assert.match(f.store.job(render)?.error || "", /2 段等待其成片/);
+        assert.equal(f.store.scopedRenders(DRAMA).length,0);
+    } finally { f.close(); }
+});
+
+test("40 historical workflow failures reconcile 30 exact selected takes without new provider submit, leave 10 for verification", async () => {
+    const f = fixture();
+    const entries = Array.from({length:40},(_,i)=>({id:"historic-"+i,prompt:"shot "+i}));
+    let probes=0, posts=0, pauseDuringProbe=false, selectedChanged=false;
+    const records=entries.map(s=>({...s,id:"canvas-"+s.id,productionClipProjection:{targetId:s.id},resultStorageKey:"video:"+s.id}));
+    const nodeId="node-1", canvasId="canvas-1";
+    (f.pipeline as any).request=async (method:string,path:string)=>{
+        if(method==="POST")posts++;
+        if(path.includes("/canvas/projects/"))return {project:{nodes:[{id:nodeId,metadata:{segments:records}}]}};
+        return {ok:true};
+    };
+    (f.pipeline as any).segmentQueueReader={
+        readEpisode:()=>({segments:entries,canvasSegmentIds:new Map(entries.map(s=>[s.id,"canvas-"+s.id])),canvasNodeIds:new Map(entries.map(s=>[s.id,nodeId]))}),
+        reusableScheduledVideos: async (_project:string, candidates:any[])=>{
+            probes++;
+            assert.equal(candidates.length,40);
+            if(pauseDuringProbe)f.store.setStatus(DRAMA,"paused","new pause");
+            return {reusable:new Set(entries.slice(0,20).map(s=>s.id)),
+                legacy:new Set(entries.slice(20,30).map(s=>s.id)),held:new Set(entries.slice(30,35).map(s=>s.id)),
+                rerunPins:new Map(entries.slice(35).map(s=>[s.id,{}])),
+                verifiedReceipts:new Map(entries.slice(0,30).map((s,i)=>[s.id,{targetId:s.id,projectId:canvasId,nodeId,clipId:"canvas-"+s.id,
+                    taskId:"child-"+s.id,storageKey:"video:"+s.id,version:i<20?"fixed":"dynamic",stillSelected:()=>!selectedChanged}]))};
+        }
+    };
+    try{
+        for(const [i,s] of entries.entries()){
+            f.store.enqueue({id:s.id,dramaId:DRAMA,episodeId:EPISODE,kind:"segment_video",stage:"segment_video",dedupeKey:s.id,
+                payload:{segmentId:s.id,canvasSegmentId:"canvas-"+s.id,segmentIndex:i,episodeNumber:4}});
+            assert.ok(f.store.claimById(s.id));
+            f.store.fail(s.id,"VIDEO_WORKFLOW_UNVERIFIED: old model lookup");
+        }
+        const reconcile=()=>(f.pipeline as any).reconcileHistoricalWorkflowFailures(DRAMA);
+        f.store.setStatus(DRAMA,"paused","manual"); assert.equal(await reconcile(),0);assert.equal(probes,0);
+        f.store.setStatus(DRAMA,"running",null);pauseDuringProbe=true; assert.equal(await reconcile(),0);
+        assert.equal(f.store.get(DRAMA)?.pause_reason,"new pause");
+        pauseDuringProbe=false;f.store.setStatus(DRAMA,"running",null);
+        selectedChanged=true;assert.equal(await reconcile(),0);selectedChanged=false;
+        assert.equal(await reconcile(),30);
+        assert.equal(await reconcile(),0,"second pass idempotent");
+        const rows=f.store.listEpisodeSegmentJobs(DRAMA,EPISODE);
+        assert.equal(rows.filter(j=>j.status==="succeeded").length,30);
+        assert.equal(rows.filter(j=>j.status==="failed").length,10);
+        for(const j of rows){
+            assert.equal(j.attempt,1);
+            const attempts=JSON.parse(j.attempts_json);
+            assert.match(attempts[0].error,/VIDEO_WORKFLOW_UNVERIFIED/);
+            if(j.status==="succeeded"){
+                assert.equal(j.task_id,"child-"+j.id);
+                assert.equal(attempts.at(-1).result.storageKey,"video:"+j.id);
+                assert.equal(attempts.at(-1).result.reused,true);
+            }
+        }
+        assert.equal(posts,0);
+        // Even if the selected files exist, automatic composition cannot bypass
+        // the ten historical verification holds.
+        f.store.enqueue({id:"render-ordinary",dramaId:DRAMA,episodeId:EPISODE,kind:"render",stage:"render",dedupeKey:"render-ordinary",payload:{}});
+        (f.pipeline as any).commitRender={selectedRenderReady:()=>true};
+        const gate=(f.pipeline as any).queueIndex(f.store.listJobs(DRAMA)).dependencyBlock(f.store.job("render-ordinary"));
+        assert.equal(gate?.waitKind,"verification");
+        assert.match(gate.waitReason,/10 段旧成片/);
+        const state=f.pipeline.status(DRAMA) as any;
+        const waiting=state.segmentJobs.filter((j:any)=>j.status==="failed");
+        assert.equal(waiting.length,10);
+        assert.ok(waiting.every((j:any)=>j.waitKind==="verification" && j.retryBlockReason));
+        assert.equal(state.inboxFailureCount,0,"no duplicate red failure for verification");
+        assert.equal(state.jobCounts.historicalVerificationFailures,10);
+        assert.equal(state.episodeExecution[EPISODE].failed,0);
+        assert.equal(state.episodeExecution[EPISODE].needsVerification,11);
+    }finally{f.close();}
+});

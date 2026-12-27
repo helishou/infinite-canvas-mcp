@@ -91,15 +91,39 @@ export function dialogueKey(line: string): string {
     return String(line || "").replace(DIALOGUE_PUNCT, "").toLowerCase();
 }
 
+/** Extract only speech whose speaker is explicitly attributed in source text.
+ * Quotes in headings, prose and terminology are not automatically dialogue. */
+export function explicitQuotedSpeech(source: string, speakers: string[]): Array<{ speaker: string; text: string; offset: number }> {
+    const known = [...new Set(speakers.map(name => name.trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+    const result: Array<{ speaker: string; text: string; offset: number }> = [];
+    const quotes = /“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"\r\n]+)"/gu;
+    let previousEnd = 0;
+    for (const match of source.matchAll(quotes)) {
+        const offset = match.index!;
+        const preceding = source.slice(previousEnd, offset);
+        previousEnd = offset + match[0].length;
+        // A source label at the beginning of a line or after a previous quote;
+        // narrative attribution additionally requires an explicit speech verb.
+        const speaker = known.find(name => {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const label = new RegExp("(?:^|[\\r\\n。！？；;])\\s*" + escaped
+                + "(?:\\s*[（(][^）)\\r\\n]*[）)])?\\s*[：:]\\s*$", "u");
+            const speech = new RegExp("(?:^|[\\s。！？；，、:：])" + escaped
+                + "(?:\\s*[（(][^）)\\r\\n]*[）)])?\\s*(?:说道|答道|问道|说|答|问|道|喊道|喊|讲道|讲)\\s*[：:，,]?\\s*$", "u");
+            return label.test(preceding) || speech.test(preceding);
+        });
+        const text = match.slice(1).find(Boolean)?.trim() || "";
+        if (speaker && text && dialogueKey(text)) result.push({ speaker, text, offset });
+    }
+    return result;
+}
 /** 只恢复带明确说话人、能逐段对上原文的对白。不能从相似画面猜测漏掉的说话人。 */
 export function restoreQuotedSpeech(source: string, speakers: string[], beats: Array<{
     speaker?: string; dialogue?: string; sourceQuote?: string;
 }>) {
-    const names = new Set(speakers);
-    const lines = Array.from(source.matchAll(/^\s*([^\s：:“”（(]+)(?:（[^）\r\n]*）)?[：:]\s*“([^”]+)”/gmu))
-        .filter(match => names.has(match[1]));
+    const lines = explicitQuotedSpeech(source, speakers).map(row => [row.offset, row.speaker, row.text] as const);
     if (!lines.length) return;
-    const spoken = beats.filter(beat => beat.dialogue?.trim() && beat.speaker?.trim());
+    const spoken = beats.filter(beat => beat.dialogue?.trim());
     let cursor = 0;
     for (const [, speaker, original] of lines) {
         const full = dialogueKey(original);
@@ -122,6 +146,13 @@ export function restoreQuotedSpeech(source: string, speakers: string[], beats: A
         const fragment = spoken.slice(first, cursor).map(beat => beat.dialogue!.trim()).join("");
         if (spoken[cursor]?.speaker === speaker || !original.startsWith(fragment)
             || lines.filter(line => line[1] === speaker && line[2].startsWith(fragment)).length !== 1) continue;
+        // A later fragment of this same source sentence is not missing: it
+        // crossed a speaker boundary. Appending the whole tail would duplicate
+        // words and mask the attribution failure.
+        const remaining = full.slice(prefix.length);
+        if (spoken.slice(cursor).some(beat => beat.speaker === speaker
+            && dialogueKey(beat.dialogue!).length >= 2
+            && remaining.includes(dialogueKey(beat.dialogue!)))) continue;
         const tail = spoken[last];
         tail.dialogue = tail.dialogue!.trim() + original.slice(fragment.length);
         tail.sourceQuote = tail.dialogue;
@@ -132,7 +163,7 @@ export function restoreQuotedSpeech(source: string, speakers: string[], beats: A
         const previous = turns.at(-1);
         const text = dialogueKey(beat.dialogue!);
         if (previous && previous.speaker === beat.speaker) previous.text += text;
-        else turns.push({ speaker: beat.speaker!, text });
+        else turns.push({ speaker: beat.speaker || "", text });
     }
     let turn = 0;
     for (const [, speaker, original] of lines) {
@@ -148,15 +179,13 @@ export function restoreQuotedSpeech(source: string, speakers: string[], beats: A
 /** 前端 quotedSourceLines 的等价实现：原文引号台词，去重、过滤元指令。 */
 export function quotedSourceLines(text: string): string[] {
     const result: string[] = [];
-    const seen = new Set<string>();
     const re = /[「『“"]([^「」『』“”"]{2,120})[」』”"]/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(String(text || "")))) {
         const line = m[1].trim();
         const key = dialogueKey(line);
-        if (!key || seen.has(key)) continue;
+        if (!key) continue;
         if (/第.章|本节|此处|如下|台词如下|旁白说明/.test(line)) continue;
-        seen.add(key);
         result.push(line);
     }
     return result;
@@ -165,9 +194,14 @@ export function quotedSourceLines(text: string): string[] {
 /** 前端 missingDialogue 的等价实现：未逐字出现在镜头台词里的原文台词。 */
 export function missingDialogue(sourceLines: string[], shotLines: string[]): string[] {
     const all = shotLines.map(dialogueKey).join("");
+    let cursor = 0;
     return sourceLines.filter(line => {
         const key = dialogueKey(line);
-        return Boolean(key) && !all.includes(key);
+        if (!key) return false;
+        const at = all.indexOf(key, cursor);
+        if (at < 0) return true;
+        cursor = at + key.length;
+        return false;
     });
 }
 

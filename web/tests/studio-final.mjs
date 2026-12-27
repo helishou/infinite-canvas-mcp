@@ -65,15 +65,15 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === production) return route.fulfill({ json: { ok: true, production: {
             episodeId: "ep0", revision, draft: { director: { source, sourceHash, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
         } } });
-        if (path === "/drama/episodes/ep0/clips/A/dialogue-audit") {
-            const key = request.method() === "POST" ? request.postDataJSON().storageKey : new URL(request.url()).searchParams.get("storageKey");
+        if (path === "/drama/episodes/ep0/dialogue-audit") {
+            const key = request.method() === "POST" ? request.postDataJSON().entries.find(e => e.targetId === "A").storageKey : "video:first";
             assert.equal(key, "video:first");
             auditRequests.push(request.method());
             return route.fulfill({ json: {
-                ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, storageKey: key, message: "已按当前制作稿核对",
+                ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, total: 3, completed: 1, eligible: 1, segments: [{ targetId: "A", storageKey: key, plan: [], message: "已按当前制作稿核对",
                 report: { status: "review", note: "", lines: [{ id: "u1", text: source.utterances[0].text, status: "matched",
                     expectedStart: 0, expectedEnd: 3.5, heardStart: 0, heardEnd: 3.5, heardText: "", message: "",
-                    reviewCues: [{ kind: "intra_line_gap", start: 0.8, end: 3.0 }] }] },
+                    reviewCues: [{ kind: "intra_line_gap", start: 0.8, end: 3.0 }] }] } }],
             } });
         }
         if (path === production + "/ops" && request.method() === "POST") {
@@ -411,9 +411,9 @@ export async function checkStudioFinal(page, origin, theme) {
     const currentA = segments.find(s => s.productionClipProjection.targetId === "A");
     delete currentA.resultStorageKey;
     await notifyClipChange();
-    await page.waitForFunction(() => document.querySelector("[data-studio-dialogue-audit]")?.disabled);
     await recheck.waitFor();
-    assert.equal(await recheck.isDisabled(), true);
+    await recheck.waitFor();
+    assert.equal(await recheck.isEnabled(), true);
     assert.equal(await dialog.getByText(newLine, { exact: true }).count(), 0);
     currentA.resultStorageKey = "video:first";
     await notifyClipChange();

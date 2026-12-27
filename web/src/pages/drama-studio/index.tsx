@@ -53,6 +53,7 @@ import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
 import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
+import { episodeSchedulerLabel } from "./studio-episode-scheduler";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQueryClient } from "@tanstack/react-query";
@@ -277,9 +278,11 @@ const EPISODE_TONE_CELL: Record<EpisodeTone, string> = {
     review: "bg-amber-500/90 text-amber-950 hover:bg-amber-500",
     failed: "bg-rose-500 text-white hover:bg-rose-500/90",
 };
-function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>): EpisodeTone {
+function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>, scheduler?: ReadonlyMap<string, ReturnType<typeof episodeSchedulerLabel>>): EpisodeTone {
     // 手动归档按「完成」落格：用户已经认定这集做完，不再受失败/等待信号影响。
     if (ep.archived) return "done";
+    const observed = scheduler?.get(ep.id);
+    if (observed) return observed.tone;
     if (ep.status === "需要处理" || ep.error || failedIds?.has(ep.id)) return "failed";
     // 影策 dramaService.go:463 / drama_orchestrator.go:627：ready = 手动媒体模式未放行、
     // 卡在资产闸门的集。只凭「有镜头但还没视频」会把排队中的集也算成待生成，
@@ -292,10 +295,10 @@ function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, faile
 }
 /** 影策 episode-rail.tsx:21-28 分页：待生成=ready、待处理=失败+待审阅、制作中=active、已完成=done。
  *  计数与过滤共用这一个判定，保证 tab 数字与实际格子数始终一致。 */
-function episodeMatchesFilter(ep: StudioEpisode, filter: EpisodeFilter, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>): boolean {
-    const tone = episodeTone(ep, awaitingIds, failedIds);
+function episodeMatchesFilter(ep: StudioEpisode, filter: EpisodeFilter, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>, scheduler?: ReadonlyMap<string, ReturnType<typeof episodeSchedulerLabel>>): boolean {
+    const tone = episodeTone(ep, awaitingIds, failedIds, scheduler);
     if (filter === "全部") return true;
-    if (filter === "待生成") return tone === "ready";
+    if (filter === "待生成") return tone === "ready" || (Boolean(scheduler?.get(ep.id)) && tone === "pending");
     if (filter === "需要处理") return tone === "failed" || tone === "review";
     if (filter === "制作中") return tone === "working";
     if (filter === "已完成") return tone === "done";
@@ -490,7 +493,7 @@ function stageFills(ep: StudioEpisode): number[] {
     // 与状态文案「提示词 0/15」自相矛盾（第 4 集实测）。
     const prompts = total > 0 ? ratio(promptReady) : script ? 0.08 : 0;
     const video = total > 0 ? ratio(videoReady) : 0;
-    const render = ep.status === "已完成" ? 1 : 0;
+    const render = ep.episodeFinalStorageKey && !ep.finalStale ? 1 : 0;
     return [script, prompts, video, render];
 }
 
@@ -592,7 +595,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
         (status.approvals || []).join(","), (status.releasedMedia || []).join(","), status.sampleMode,
         status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.heldMicrocredits, status.budget?.exceeded,
         pause?.paused, pause?.reason, jobs, (status as any).jobCounts ? JSON.stringify((status as any).jobCounts) : "",
-        JSON.stringify(status.episodeReadiness || {}),
+        JSON.stringify(status.episodeReadiness || {}), JSON.stringify(status.executionSummary || {}), JSON.stringify(status.episodeExecution || {}), JSON.stringify(status.activeScope || {}), status.lastProgressAt,
         segmentJobs, inbox,
     ].join("\u0003");
 }
@@ -1397,17 +1400,18 @@ function DramaStudioInner() {
         return ids;
     }, [hookInbox, pipeline?.jobs]);
 
+    const episodeScheduler = useMemo(() => new Map(episodes.map(ep => [ep.id, episodeSchedulerLabel(ep, pipeline?.episodeExecution?.[ep.id])])), [episodes, pipeline?.episodeExecution]);
     const visibleEpisodes = useMemo(() => {
         const q = deferredSearch.trim();
         // 影策 episode-rail.tsx:81-89：集号支持「第N集」归一化，标题与简介都参与匹配。
         const noQuery = q.replace(/^第|集$/g, "").trim();
         return episodes.filter((ep) => {
-            if (!episodeMatchesFilter(ep, filter, awaitingMediaIds, failedEpisodeIds)) return false;
+            if (!episodeMatchesFilter(ep, filter, awaitingMediaIds, failedEpisodeIds, episodeScheduler)) return false;
             if (!q) return true;
             const no = String(ep.no);
             return no === noQuery || `第${no}集`.includes(q.replace(/\s+/g, "")) || ep.title.includes(q) || ep.synopsis.includes(q);
         });
-    }, [episodes, filter, deferredSearch, awaitingMediaIds, failedEpisodeIds]);
+    }, [episodes, filter, deferredSearch, awaitingMediaIds, failedEpisodeIds, episodeScheduler]);
     // 固定行高 60px + 间距 2px。选集关闭时容器高度为 0，不实测隐藏的卡片以免污染列表偏移。
     const episodeVirtualizer = useVirtualizer({ count: visibleEpisodes.length, getScrollElement: () => episodeListRef.current, estimateSize: () => 62, overscan: 8 });
 
@@ -1416,13 +1420,13 @@ function DramaStudioInner() {
     const statusTabCounts = useMemo(() => {
         const countsByFilter: Record<"全部" | "待生成" | "需要处理" | "制作中" | "已完成", number> = { 全部: episodes.length, 待生成: 0, 需要处理: 0, 制作中: 0, 已完成: 0 };
         for (const ep of episodes) {
-            if (episodeMatchesFilter(ep, "待生成", awaitingMediaIds, failedEpisodeIds)) countsByFilter.待生成 += 1;
-            else if (episodeMatchesFilter(ep, "需要处理", awaitingMediaIds, failedEpisodeIds)) countsByFilter.需要处理 += 1;
-            else if (episodeMatchesFilter(ep, "已完成", awaitingMediaIds, failedEpisodeIds)) countsByFilter.已完成 += 1;
-            else if (episodeMatchesFilter(ep, "制作中", awaitingMediaIds, failedEpisodeIds)) countsByFilter.制作中 += 1;
+            if (episodeMatchesFilter(ep, "待生成", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.待生成 += 1;
+            else if (episodeMatchesFilter(ep, "需要处理", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.需要处理 += 1;
+            else if (episodeMatchesFilter(ep, "已完成", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.已完成 += 1;
+            else if (episodeMatchesFilter(ep, "制作中", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.制作中 += 1;
         }
         return countsByFilter;
-    }, [episodes, awaitingMediaIds, failedEpisodeIds]);
+    }, [episodes, awaitingMediaIds, failedEpisodeIds, episodeScheduler]);
     // 影策 episode-rail.tsx:142：待生成分页在没有此类集时不显示（选中时仍保留）。
     const allFilters: { key: EpisodeFilter; label: string; count: number }[] = [
         { key: "全部", label: "全部", count: statusTabCounts.全部 },
@@ -2222,7 +2226,7 @@ function DramaStudioInner() {
         });
     };
 
-    const changePipeline = async (action: PipelineRequest["action"], includeBatch = false) => {
+    const changePipeline = async (action: PipelineRequest["action"], includeBatch = false, wholeDrama = false) => {
         if (!dramaId || cannotToggle) return;
         const owner = pipelineOwner;
         setRequest({ owner, action, state: "submitting" });
@@ -2232,7 +2236,7 @@ function DramaStudioInner() {
             if (running && action !== "开始制作") { /* hosted toggle removed with hosted-episode feature */ }
             if (activePipelineOwner.current !== owner) return;
             const result = action === "开始制作" ? await startDramaPipeline(dramaId, pipelineOpts)
-                : action === "暂停" ? await pauseDramaPipeline(dramaId) : await resumeDramaPipeline(dramaId);
+                : action === "暂停" ? await pauseDramaPipeline(dramaId) : await resumeDramaPipeline(dramaId, wholeDrama ? "drama" : "current");
             if (activePipelineOwner.current !== owner) return;
             if (result?.ok === false) {
                 const reason = "error" in result ? String(result.error) : "后台未受理请求";
@@ -2341,7 +2345,7 @@ function DramaStudioInner() {
         });
     };
 
-    const completed = counts["已完成"];
+    const completed = episodes.filter(ep => ep.archived || Boolean(ep.episodeFinalStorageKey && !ep.finalStale)).length;
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
     const queuePipeline = useMemo(() => pipeline ? { ...pipeline, segmentJobs: currentSegmentJobs } : null, [pipeline, currentSegmentJobs]);
@@ -2548,7 +2552,7 @@ function DramaStudioInner() {
         return studioQueueProjection(queueJobs);
     }, [errorInbox, formalRecoveryItems, batches, pipeline, queuePipeline, currentSegmentJobs, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
     const retryCount = useMemo(() => queueBaseRows.filter(row => studioQueueMatches(row, "failed")).length, [queueBaseRows]);
-    const unlistedFailureCount = unlistedStudioFailures(pipeline?.jobCounts?.failed, queueBaseRows.filter(row => studioQueueMatches(row, "failed")));
+    const unlistedFailureCount = unlistedStudioFailures(pipeline?.jobCounts ? Math.max(0, pipeline.jobCounts.failed - (pipeline.jobCounts.historicalVerificationFailures ?? 0)) : undefined, queueBaseRows.filter(row => studioQueueMatches(row, "failed")));
     const queueRows = useMemo(() => !queueOpen && !selectedQueueId ? [] : queueBaseRows.map(j => ({
         ...j, attempts: queueAttemptsOf(j.rawAttempts), kind: j.aggregateFailure ? "批次汇总" : j.kind,
         title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
@@ -2800,6 +2804,10 @@ function DramaStudioInner() {
         : `更多操作：${pipelineLabel} / 工具`;
     const moreMenu: MenuProps = {
         items: [
+            ...(pipeline?.activeScope?.kind === "episode" ? [{
+                key: "resume-whole-drama", label: "继续整剧", disabled: cannotToggle,
+                onClick: () => void changePipeline("继续制作", false, true),
+            }] : []),
             {
                 key: "pipeline",
                 icon: <Zap className="size-3.5" />,
@@ -2846,9 +2854,9 @@ function DramaStudioInner() {
     /** 影策状态格子（drama.css:1378-1406）：一格一集，按真实状态着色；选中集 2px 描边；
      *  title / aria-label 带集号+标题+状态，点击切换当前集。格子默认只显示色块，hover 才显示集号。 */
     const renderStatusCell = (ep: StudioEpisode) => {
-        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds);
+        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds, episodeScheduler);
         const active = current?.id === ep.id;
-        const label = EPISODE_TONE_LABEL[tone];
+        const label = episodeScheduler.get(ep.id)?.text || EPISODE_TONE_LABEL[tone];
         return (
             <button
                 key={ep.id}
@@ -2878,8 +2886,8 @@ function DramaStudioInner() {
         // 影策 episode-rail.tsx:206：总集数 >=100 时集号补三位，否则两位。
         const epNoWidth = episodes.length >= 100 ? 3 : 2;
         const epNoLabel = String(ep.no).padStart(epNoWidth, "0");
-        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds);
-        const statusText = episodeStatusText(ep);
+        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds, episodeScheduler);
+        const statusText = episodeScheduler.get(ep.id)?.text || episodeStatusText(ep);
         // 失败次数进 tooltip，不在 meta 行再挂一个徽标（影策 episode-rail 只有一条状态文本）。
         const statusTitle = ep.jobs.failed > 0 ? `${statusText} · ${ep.jobs.failed} 次失败` : statusText;
         return (
@@ -3353,7 +3361,7 @@ function DramaStudioInner() {
                                 <List className="hidden size-4 min-[375px]:block" /> {t("studioLayout.episodes")}
                             </button>
                             <span className="col-start-2 row-start-1 shrink-0 text-xs text-muted-foreground max-[375px]:text-[11px]">
-                                {current ? (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? headStageLabel(current, { reviewing, rendering }) : `第 ${current.no} 集 · ${headStageLabel(current, { reviewing, rendering })}`) : "未选择剧集"}
+                                {current ? (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? (episodeScheduler.get(current.id)?.text || headStageLabel(current, { reviewing, rendering })) : `第 ${current.no} 集 · ${(episodeScheduler.get(current.id)?.text || headStageLabel(current, { reviewing, rendering }))}`) : "未选择剧集"}
                             </span>
                             {/* 影策 detail.tsx:602-633 的 eyebrow（集号·阶段）与标题是两行；本地并排在同一行，
                                 用极细分隔线断开，避免「第1集·排队中 第1集·标题」读起来像连成一串。 */}
@@ -3399,7 +3407,7 @@ function DramaStudioInner() {
                                 {activeStudioTab !== "shots" && <>{shots.length} 镜{headDurationSec > 0 && " · "}</>}
                                 {headDurationSec > 0 && `${Math.floor(headDurationSec / 60)}:${String(Math.round(headDurationSec) % 60).padStart(2, "0")}`}
                             </span>}
-                            {current && activeStudioTab !== "shots" ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
+                            {current && activeStudioTab !== "shots" ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds, episodeScheduler)} /></span> : null}
                             {activeStudioTab === "shots" && <div ref={setShotToolbarHost} data-studio-shot-toolbar-slot className="col-span-full min-w-0 empty:hidden lg:ml-1 lg:flex-1" />}
                             {activeStudioTab !== "shots" && <StudioEpisodeIssues key={current?.id} issues={currentIssues} />}
                         </div>
@@ -3867,9 +3875,9 @@ function DramaStudioInner() {
                                             ? "text-foreground"
                                             : ["failed", "error", "retry", "rejected"].includes(job.status) ? "text-rose-500" : "text-muted-foreground";
                                 // State remains readable without relying on motion or color.
-                                const waitNote = (job.status === "queued" || job.status === "running") ? job.waitReason || "" : "";
-                                const jobError = ["failed", "error", "rejected", "retry"].includes(job.status) ? localizeJobText(job.error) : "";
                                 const waitKind = studioQueueWaitKind(job);
+                                const waitNote = waitKind || job.status === "queued" || job.status === "running" ? job.waitReason || "" : "";
+                                const jobError = !waitKind && ["failed", "error", "rejected", "retry"].includes(job.status) ? localizeJobText(job.error) : "";
                                 const statusTitle = waitKind ? t(`studioLayout.queueWait.${waitKind}`) : job.status === "awaiting_review" ? t("studioScriptReview.queueStatus") : jobStatusText(job.status);
                                 const detailText = waitKind && waitNote ? `${statusTitle} · ${waitNote}` : jobError || waitNote || statusTitle;
                                 // 影策 queue-bar.tsx:102：完成作业优先显示结束时间，进行中才回退开始/加入时间。
@@ -4202,7 +4210,7 @@ function DramaStudioInner() {
                             </div>
                         </div>
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
-                        {(queueDetail.status === "queued" || queueDetail.status === "running") && queueDetail.waitReason ? (
+                        {(studioQueueWaitKind(queueDetail) || queueDetail.status === "queued" || queueDetail.status === "running") && queueDetail.waitReason ? (
                             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400" data-studio-queue-wait-reason>
                                 {t("studioLayout.queueEvidence")}：{queueDetail.waitReason}
                             </div>

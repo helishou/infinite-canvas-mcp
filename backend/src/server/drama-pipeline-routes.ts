@@ -174,7 +174,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     router.post("/drama/:dramaId/pipeline/resume", async (req, res) => {
-        try { await pipeline.resume(String(req.params.dramaId)); res.json({ ok: true }); }
+        try { await pipeline.resume(String(req.params.dramaId), req.body?.scope === "drama" ? "drama" : "current"); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 

@@ -42,9 +42,27 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
     const characters = new Map<string, string>();
     const props = new Map<string, string>();
     const scenes = new Map<string, string>();
+    // Explicit entity links reconcile the two registered ID domains. A
+    // display name shared by unrelated entities is not identity evidence.
+    const plans = rows(source.asset_plan);
+    const linkedEntity = new Map(plans.flatMap(row => {
+        const asset = text(row.asset_id ?? row.id), entity = text(row.entity_id);
+        return asset && entity ? [[asset, entity] as const] : [];
+    }));
+    const ambiguous = new Map<Map<string, string>, Set<string>>();
     const put = (map: Map<string, string>, name: unknown, id: unknown) => {
-        const n = text(name), key = text(id);
-        if (n && key && !map.has(n)) map.set(n, key);
+        const n = text(name), raw = text(id), key = linkedEntity.get(raw) || raw;
+        if (!key) return;
+        // Stable IDs remain valid even if their names are absent or ambiguous.
+        map.set(key, key);
+        if (raw !== key) map.set(raw, key);
+        if (!n) return;
+        const blocked = ambiguous.get(map) || new Set<string>();
+        ambiguous.set(map, blocked);
+        if (blocked.has(n)) return;
+        if (map.has(n) && map.get(n) !== key) { blocked.add(n); map.delete(n); }
+        else map.set(n, key);
+
     };
     for (const row of rows(source.character_registry)) {
         const id = text(row.id);
@@ -53,26 +71,22 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
             put(characters, typeof alias === "object" ? (alias as Record<string, unknown>).name : alias, id);
         }
     }
-    for (const card of rows(source.asset_cards)) {
-        const kind = text(card.asset_kind ?? card.kind).toLowerCase();
-        const id = text(card.id ?? card.asset_id);
-        if (kind === "character") put(characters, card.asset_name ?? card.name ?? card.character_name, id);
-        else if (kind === "scene") put(scenes, card.asset_name ?? card.name, id);
-        else if (kind === "prop" || kind === "asset") put(props, card.asset_name ?? card.name, id);
+    for (const row of rows(source.scene_registry)) put(scenes, row.name ?? row.scene_name, row.id);
+    for (const row of [...rows(source.asset_cards), ...plans]) {
+        const kind = text(row.asset_kind ?? row.kind).toLowerCase();
+        const id = text(row.id ?? row.asset_id ?? row.entity_id);
+        const name = row.asset_name ?? row.name ?? row.character_name;
+        if (kind === "character") put(characters, name, id);
+        else if (kind === "scene") put(scenes, name, id);
+        else if (kind === "prop" || kind === "asset") put(props, name, id);
     }
-    for (const plan of rows(source.asset_plan)) {
-        const kind = text(plan.kind ?? plan.asset_kind).toLowerCase();
-        const id = text(plan.asset_id ?? plan.id ?? plan.entity_id);
-        if (kind === "character") put(characters, plan.asset_name ?? plan.name, id);
-        else if (kind === "prop" || kind === "asset") put(props, plan.asset_name ?? plan.name, id);
-        else if (kind === "scene") put(scenes, plan.asset_name ?? plan.name, id);
-    }
-    for (const scene of rows(source.scene_registry)) put(scenes, scene.name ?? scene.scene_name, scene.id);
-    // script_scenes 只兜底：它的 id 是剧本场次 ID，不是绑定参考图用的场景资产 ID。
+    // Script occurrence names are a last-resort locator; they must never
+    // disambiguate or override a registered scene asset.
     for (const epScene of rows(source.script_scenes)) {
-        const id = text(epScene.id);
-        put(scenes, epScene.scene_name ?? epScene.title ?? epScene.name, id);
-        put(scenes, epScene.scene_id, id);
+        const id = text(epScene.id), name = text(epScene.scene_name ?? epScene.title ?? epScene.name);
+        if (!scenes.has(name) && !ambiguous.get(scenes)?.has(name)) put(scenes, name, id);
+        const env = text(epScene.scene_id);
+        if (!scenes.has(env) && !ambiguous.get(scenes)?.has(env)) put(scenes, env, id);
     }
     return { characters, props, scenes };
 }

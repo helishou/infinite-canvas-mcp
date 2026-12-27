@@ -41,3 +41,10 @@ test("omitted whole-project failures and executable retries are separate from vi
     assert.deepEqual([...studioBulkRetryTargets(recovery).keys()],["J"]);
     assert.equal(unlistedStudioFailures(0,visible),0);
 });
+
+test("historical workflow verification failure appears only in the active waiting queue", () => {
+    const item = row("verification", { status:"failed", waitKind:"verification", jobId:"J" });
+    assert.equal(studioQueueMatches(item,"active"),true);
+    assert.equal(studioQueueMatches(item,"failed"),false);
+    assert.equal(studioQueueMatches(item,"all"),true);
+});

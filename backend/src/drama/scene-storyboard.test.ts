@@ -130,3 +130,61 @@ test("scene storyboard registration refuses a non-v2 source without touching it"
     assert.throws(() => replaceDirectorSceneStoryboard(d, replacement()), /SUBJECT_SOURCE_VERSION_REQUIRED/);
     assert.deepEqual(d, before);
 });
+
+
+test("scene rebuild retains explicit reference and disabled choice with registered event; unrelated shot does not inherit", async () => {
+    const { rebuildDirectorSceneStoryboard } = await import("./scene-storyboard.js");
+    const d = fixture(), source = d.source as any;
+    source.shots[0].story_beat_ids = ["B1"];
+    const addition = { id: "manual", assetId: "manual", role: "style", usage: "reference", mediaType: "image", storageKey: "image:manual", enabled: false };
+    source.segments[0].referenceOverrides = { mode: "manual", order: ["manual"], disabled: ["manual"], additions: [addition] };
+    const op = replacement() as any;
+    op.shots = [{ ...op.shots[0], id: "NEW", story_beat_ids: ["B1"] }, { ...op.shots[1], id: "OTHER" }];
+    op.segments = [{ id: "N1", shot_ids: ["NEW"], mode: "Ref2VA" }, { id: "N2", shot_ids: ["OTHER"], mode: "Ref2VA" }];
+    op.shotInputs = { NEW: input(), OTHER: input() };
+    rebuildDirectorSceneStoryboard(d, op);
+    const [first, second, outside] = d.source.segments as any[];
+    assert.deepEqual(first.referenceOverrides.additions, [addition]);
+    assert.deepEqual(first.referenceOverrides.disabled, ["manual"]);
+    assert.equal(second.referenceOverrides, undefined);
+    assert.equal(outside.id, "S2");
+    assert.equal(d.shotInputs.A, undefined);
+});
+
+test("failed scene rebuild is atomic and explicit incoming policy is not overridden", async () => {
+    const { rebuildDirectorSceneStoryboard } = await import("./scene-storyboard.js");
+    const d = fixture();
+    const old = { mode: "manual", order: [], disabled: [], additions: [] };
+    (d.source.segments as any[])[0].referenceOverrides = old;
+    const bad = replacement() as any;
+    bad.shots[0].duration_frames = 0;
+    const before = structuredClone(d);
+    assert.throws(() => rebuildDirectorSceneStoryboard(d, bad));
+    assert.deepEqual(d, before);
+    const good = replacement() as any;
+    good.segments[0].referenceOverrides = { mode: "auto", order: [], disabled: [], additions: [] };
+    rebuildDirectorSceneStoryboard(d, good);
+    assert.deepEqual((d.source.segments as any[])[0].referenceOverrides, good.segments[0].referenceOverrides);
+});
+
+
+test("whole-episode rescript inherits reference only from a unique exact original source quote when scene and shot IDs change", async () => {
+    const { inheritEpisodeRewriteReferences } = await import("./scene-storyboard.js");
+    const old = fixture(), oldSource = old.source as any;
+    oldSource.shots[0].sourceQuote = "这段原文逐字保留";
+    oldSource.shots[0].dialogues = [{ speaker: "老师", text: "这段原文逐字保留" }];
+    const addition = { id: "manual", assetId: "manual", role: "style", usage: "reference", storageKey: "image:a" };
+    oldSource.segments[0].referenceOverrides = { mode: "manual", order: ["manual"], disabled: ["manual"], additions: [addition] };
+    const candidate = structuredClone(old), source = candidate.source as any;
+    source.script_scenes[0].id = "SC-NEW";
+    source.shots[0].id = "SHOT-NEW";
+    source.shots[0].source_scene_id = "SC-NEW";
+    source.segments[0] = { id: "CLIP-NEW", shot_ids: ["SHOT-NEW"], mode: "Ref2VA" };
+    candidate.shotInputs = { "SHOT-NEW": input(), B: input() };
+    const duplicate = structuredClone(candidate);
+    inheritEpisodeRewriteReferences(old, duplicate, "这段原文逐字保留，这段原文逐字保留");
+    assert.equal((duplicate.source.segments as any[])[0].referenceOverrides, undefined, "重复原文不得猜第几次出现");
+    inheritEpisodeRewriteReferences(old, candidate, "这段原文逐字保留");
+    assert.deepEqual(source.segments[0].referenceOverrides.disabled, ["manual"]);
+    assert.deepEqual(source.segments[0].referenceOverrides.additions, [addition]);
+});

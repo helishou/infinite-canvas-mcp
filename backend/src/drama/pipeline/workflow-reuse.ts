@@ -1,17 +1,23 @@
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip } from "../../canvas/h3-boundary-source.js";
 import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
-import { CanvasEngineClient } from "../../canvas/engine-client.js";
+import { CanvasEngineClient, EngineRequestError } from "../../canvas/engine-client.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-run-input.js";
 import { resolveVideoEngineTarget, type WorkflowRevisionPin, type WorkflowRevisionPins } from "../../canvas/workflow-revision-pin.js";
 import type { Stores } from "../../stores/types.js";
 import { reusableScheduledVideos, type VideoReuseCandidate } from "./video-reuse.js";
 
+/** Exact no-submit settlement proof. Kept internal; never serialize the callback. */
+export type VerifiedSelectedVideo = {
+    targetId: string; projectId: string; nodeId: string; clipId: string; taskId: string; storageKey: string;
+    version: "fixed" | "dynamic"; stillSelected: () => boolean;
+};
 export type ScheduledVideoDecisions = {
     reusable: ReadonlySet<string>;
     legacy: ReadonlySet<string>;
     held: ReadonlySet<string>;
     rerunPins: ReadonlyMap<string, WorkflowRevisionPins>;
+    verifiedReceipts?: ReadonlyMap<string, VerifiedSelectedVideo>;
 };
 
 /** Check the exact selected child and current route. A lookup is a read, never dry_run.
@@ -24,7 +30,8 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
     const initialHits = new Set(reusable);
     const legacy = new Set<string>(), changed = new Set<string>();
     const rerunPins = new Map<string, WorkflowRevisionPins>();
-    const result = { reusable, legacy, held, rerunPins };
+    const verifiedReceipts = new Map<string, VerifiedSelectedVideo>();
+    const result = { reusable, legacy, held, rerunPins, verifiedReceipts };
     if (!project) return result;
     const ai = stores.settings.get("ai.config"), defaults = h3Defaults(stores.settings);
     const selected = new Map(candidates.map(c => [c.targetId, c]));
@@ -47,7 +54,13 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
             const engine = resolveVideoEngineTarget(ai, model);
             const take = selectedH3Take(clip);
             const child = typeof take?.taskId === "string" ? stores.tasks.get(take.taskId) : undefined;
-            const event = child && stores.tasks.events(child.id).findLast(e => e.type === "engine_submitted");
+            const events = child ? stores.tasks.events(child.id) : [];
+            const event = events.findLast(e => e.type === "engine_submitted");
+            // The accepted event may be legacy or incomplete. A stored request/pin
+            // is also evidence that the original submission required a fixed revision.
+            const requestedFixedRevision = Boolean(child?.input.workflowRevisionPin)
+                || events.some(e => (e.type === "engine_video_request" || e.type === "engine_submitted")
+                    && (Object.hasOwn(e.payload, "workflowRevision") || Object.hasOwn(e.payload, "expectedWorkflowRevision")));
             if (!engine) {
                 if (event || child?.executor === "engine") held.add(id); // old engine removed or moved to a different executor
                 else legacy.add(id); // Direct routes have only the local input proof.
@@ -56,12 +69,31 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
             const binding = recordOf(recordOf(child?.input.params).canvasBinding);
             const scope = (actual: unknown, bound: unknown, wanted: string) =>
                 (actual === wanted || bound === wanted) && (!actual || actual === wanted) && (!bound || bound === wanted);
-            const exact = child?.kind === "canvas-video" && child.status === "succeeded" && child.input.model === model
+            const exactChild = child?.kind === "canvas-video" && child.status === "succeeded" && child.input.model === model
                 && scope(child.projectId, binding.projectId, projectId) && scope(child.nodeId, binding.nodeId, c.nodeId)
                 && scope(child.segmentId, binding.segmentId, c.clipId) && (!take?.generationLogId || binding.generationLogId === take.generationLogId) && Array.isArray(child.result?.media)
-                && child.result.media.some(m => recordOf(m).storageKey === clip.resultStorageKey)
-                && event?.payload.model === model && event.payload.baseUrl === engine.baseUrl
-                && typeof event.payload.engineTaskId === "string" && Boolean(event.payload.engineTaskId.trim());
+                && child.result.media.some(m => recordOf(m).storageKey === clip.resultStorageKey);
+            const exact = Boolean(exactChild && event?.payload.model === model && event.payload.baseUrl === engine.baseUrl
+                && typeof event.payload.engineTaskId === "string" && Boolean(event.payload.engineTaskId.trim()));
+            const recordReceipt = (version: "fixed" | "dynamic") => {
+                if (!exact || !child || !clip.resultStorageKey || typeof take?.taskId !== "string") return;
+                const storageKey = clip.resultStorageKey;
+                const taskId = child.id;
+                const eventSnapshot = JSON.stringify(event);
+                verifiedReceipts.set(id, { targetId: id, projectId, nodeId: c.nodeId, clipId: c.clipId, taskId, storageKey, version,
+                    stillSelected: () => {
+                        // Revalidate after the awaited engine query and under the
+                        // scheduler's write transaction, before altering its row.
+                        const live = stores.projects.get(projectId);
+                        if (live?.revision !== project.revision || JSON.stringify(stores.settings.get("ai.config")) !== JSON.stringify(ai)
+                            || JSON.stringify(h3Defaults(stores.settings)) !== JSON.stringify(defaults)) return false;
+                        const latest = stores.tasks.get(taskId);
+                        if (!latest || latest.status !== "succeeded" || JSON.stringify(latest) !== JSON.stringify(child)) return false;
+                        if (JSON.stringify(stores.tasks.events(taskId).findLast(e=>e.type==="engine_submitted")) !== eventSnapshot) return false;
+                        return reusableScheduledVideos(stores, projectId, candidates, params).has(id);
+                    },
+                });
+            };
             const recorded = exact && typeof event?.payload.workflowRevision === "string" ? event.payload.workflowRevision : null;
             const key = JSON.stringify([engine.channelId, engine.baseUrl, engine.model]);
             let probe = lookups.get(key);
@@ -73,15 +105,26 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
                 lookups.set(key, probe);
             }
             let current: string | null;
-            try { current = await probe; } catch { held.add(id); continue; }
+            try { current = await probe; } catch (error) {
+                // 动态路由只在实际提交时选工作流。仅当原记录也未固定版本、任务与媒体完整匹配时，
+                // 沿用无版本模型的输入核验路径；断网、未知冲突和旧固定版本仍须保留待核对。
+                if (error instanceof EngineRequestError && error.status === 409
+                    && error.code === "workflow_revision_unavailable" && !error.hasTaskRef && !requestedFixedRevision && error.workflowRevision === undefined
+                    && exact && event && !Object.hasOwn(event.payload, "workflowRevision")
+                    && !Object.hasOwn(event.payload, "expectedWorkflowRevision")) {
+                    legacy.add(id); recordReceipt("dynamic");
+                } else held.add(id);
+                continue;
+            }
             if (!current) {
-                if (event && Object.hasOwn(event.payload, "workflowRevision")) held.add(id);
-                else legacy.add(id); // explicitly unverified public API/legacy model; preserve matching archived output
+                if (requestedFixedRevision) held.add(id);
+                else { legacy.add(id); recordReceipt("dynamic"); } // exact receipts can settle historical no-submit rows
                 continue;
             }
             if (!recorded || !/^v1:[a-f0-9]{64}$/.test(recorded)) { held.add(id); continue; }
             pins.set(id, { model, baseUrl: engine.baseUrl, revision: current });
             if (recorded !== current) changed.add(id);
+            else recordReceipt("fixed");
         }
     }
     // A changed latent group must run from its head. A tail/image consumer
@@ -101,8 +144,23 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
         });
     });
     propagateWorkflowGraph(nodeEntries, changed, held, pins, rerunPins);
-    for (const key of [...held, ...changed]) { reusable.delete(key); legacy.delete(key); }
+    for (const key of [...held, ...changed]) { reusable.delete(key); legacy.delete(key); verifiedReceipts.delete(key); }
     for (const key of legacy) reusable.delete(key);
+    // A legacy/direct predecessor without its own exact receipt cannot prove a
+    // historical successor suitable for no-submit settlement. Apply only to the
+    // extra settlement proof; existing normal scheduling decisions stay intact.
+    let proofCount: number;
+    do {
+        proofCount = verifiedReceipts.size;
+        for (const clips of nodeEntries) {
+            for (const [index, clip] of clips.entries()) {
+                if (!verifiedReceipts.has(clip.id)) continue;
+                const prior = index > 0 && clips[index-1].latentToNext ? clips[index-1].id
+                    : clip.requiresPrevious ? clip.previousTargetId : undefined;
+                if (prior !== undefined && !verifiedReceipts.has(prior)) verifiedReceipts.delete(clip.id);
+            }
+        }
+    } while (verifiedReceipts.size !== proofCount);
     // Don't skip or revive based on a canvas/config that changed during async discovery.
     if (lookups.size && (stores.projects.get(projectId)?.revision !== project.revision
         || JSON.stringify(stores.settings.get("ai.config")) !== JSON.stringify(ai)

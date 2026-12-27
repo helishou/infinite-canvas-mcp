@@ -63,6 +63,7 @@ export async function acquireLocalBatchHolds(
     holdId: string,
     models: Iterable<string>,
     fetchImpl: typeof fetch = fetch,
+    refreshMs = HOLD_REFRESH_MS,
 ): Promise<() => Promise<void>> {
     const id = String(holdId || "").trim();
     const targets = id ? localBatchHoldTargets(aiConfig, models) : [];
@@ -79,19 +80,28 @@ export async function acquireLocalBatchHolds(
     const held = results.filter((target): target is HoldTarget => Boolean(target));
     if (!held.length) return async () => {};
 
+    let released = false;
+    let releaseFlight: Promise<void> | undefined;
+    let refreshFlight: Promise<unknown> | undefined;
     const timer = setInterval(() => {
-        for (const target of held) {
-            void postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold`, target.token, { id, ttlMs: HOLD_TTL_MS }).catch(() => {});
-        }
-    }, HOLD_REFRESH_MS);
+        if (released || refreshFlight) return;
+        // A release must be ordered after an already dispatched renewal. A single
+        // renewal flight also avoids a burst of callbacks after a suspended event loop.
+        refreshFlight = Promise.all(held.map(target =>
+            postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold`, target.token, { id, ttlMs: HOLD_TTL_MS }).catch(() => {})))
+            .finally(() => { refreshFlight = undefined; });
+    }, refreshMs);
     timer.unref?.();
 
-    let released = false;
-    return async () => {
-        if (released) return;
+    return () => {
+        if (releaseFlight) return releaseFlight;
         released = true;
         clearInterval(timer);
-        await Promise.all(held.map(target =>
-            postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold/release`, target.token, { id }).catch(() => {})));
+        releaseFlight = (async () => {
+            await refreshFlight;
+            await Promise.all(held.map(target =>
+                postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold/release`, target.token, { id }).catch(() => {})));
+        })();
+        return releaseFlight;
     };
 }

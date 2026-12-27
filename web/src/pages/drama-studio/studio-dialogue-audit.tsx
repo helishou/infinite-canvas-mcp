@@ -65,12 +65,18 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 
 export type StudioAuditClip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
 
-export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips }: {
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips, finalKey }: {
     episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
-    clips?: StudioAuditClip[];
+    clips?: StudioAuditClip[]; finalKey?: string;
 }) {
-    if (clips?.length) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips}
+    if (clips !== undefined) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips} finalKey={finalKey}
         pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} />;
+    return <StudioSingleDialogueAudit {...{ episodeId, clip, pausePreview, sourceHash, revision }} />;
+}
+
+function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision }: {
+    episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
+}) {
     const { t } = useTranslation();
     const activeRun = useRef<AbortController | null>(null);
     const video = useRef<HTMLVideoElement>(null);
@@ -302,7 +308,7 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash,
 
 type EpisodeSegmentAudit = {
     targetId: string; storageKey: string; generationLogId?: string;
-    plan: PlanLine[]; report?: AuditReport;
+    plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string;
 };
 type EpisodeAuditResponse = {
     ok: true;
@@ -318,8 +324,8 @@ type EpisodeAuditResponse = {
 };
 
 /** One batch transcription for the whole episode; results are grouped by take with jump-to-listen cues. */
-export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision }: {
-    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number;
+export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision, finalKey }: {
+    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number; finalKey?: string;
 }) {
     const { t } = useTranslation();
     const runRef = useRef<AbortController | null>(null);
@@ -327,6 +333,23 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     const playback = useRef<{ range: TimeWindow; frame?: number } | null>(null);
     const pendingListen = useRef<TimeWindow | null>(null);
     const [opened, setOpened] = useState(false);
+    const [mode, setMode] = useState<"segments" | "final">("segments");
+    const [openedKey, setOpenedKey] = useState<string | null>(null);
+    const scopeKey = (m: "segments" | "final") => JSON.stringify([episodeId, sourceHash || revision, clips.map(c => [c.targetId, c.storageKey, c.generationLogId || ""]), m, m === "final" ? finalKey : null]);
+    const changed = opened && openedKey !== scopeKey(mode);
+    useEffect(() => {
+        if (!changed) return;
+        runRef.current?.abort();
+        video.current?.pause();
+        clearPlayback();
+        pendingListen.current = null;
+        setOpenedKey(null);
+        setActiveKey("");
+        setState(undefined);
+        setSegments([]);
+        setMessage("");
+        setError(t("dialogueAudit.receiptMismatch"));
+    }, [changed]);
     const [state, setState] = useState<EpisodeAuditResponse["state"]>();
     const [message, setMessage] = useState("");
     const [progress, setProgress] = useState(0);
@@ -387,7 +410,8 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     }
 
     function listen(window: TimeWindow, storageKey: string) {
-        if (activeKey !== storageKey) {
+        if (changed || !storageKey) return;
+        if (activeKey !== storageKey || !video.current?.readyState) {
             pendingListen.current = window;
             clearPlayback();
             setActiveKey(storageKey);
@@ -400,6 +424,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         runRef.current?.abort();
         video.current?.pause();
         setOpened(false);
+        setOpenedKey(null);
         clearPlayback();
         pendingListen.current = null;
         setActiveKey("");
@@ -411,22 +436,33 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         setOnlyIssues(false);
     }
 
-    async function start() {
-        if (!clips.length || (runRef.current && !runRef.current.signal.aborted)) return;
+    async function start(nextMode: "segments" | "final" = "segments") {
+        if ((nextMode === "segments" ? !clips.length : !finalKey) || (runRef.current && !runRef.current.signal.aborted)) return;
         pausePreview?.();
         setOpened(true);
+        setMode(nextMode);
+        setOpenedKey(scopeKey(nextMode));
+        setSegments([]);
+        video.current?.pause();
+        clearPlayback();
+        pendingListen.current = null;
+        setActiveKey(nextMode === "final" ? finalKey || "" : clips[0]?.storageKey || "");
         setError("");
         setOnlyIssues(false);
-        setMessage("正在一次核对整集成片的对白…");
+        setMessage(nextMode === "final" ? "正在核对整集 MP4 原声…" : "正在核对采用的分段成片…");
         setState("pending");
         const run = new AbortController();
         runRef.current = run;
-        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/dialogue-audit`;
+        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/${nextMode === "final" ? "final-dialogue-audit" : "dialogue-audit"}`;
         try {
             const accept = (result: EpisodeAuditResponse) => {
                 if (run.signal.aborted) return false;
-                if (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision) {
+                if ((sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision)
+                    || (nextMode === "final" ? result.segments.some(seg => seg.storageKey !== finalKey)
+                        : result.segments.some(seg => seg.report && !clips.some(clip => clip.targetId === seg.targetId && clip.storageKey === seg.storageKey && (clip.generationLogId || "") === (seg.generationLogId || ""))))) {
                     setSegments([]);
+                    setOpenedKey(null);
+                    setActiveKey("");
                     setError(t("dialogueAudit.receiptMismatch"));
                     setState(undefined);
                     return false;
@@ -440,7 +476,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 return true;
             };
             const entries = clips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
-            let result = await request<EpisodeAuditResponse>("POST", path, { entries }, { signal: run.signal });
+            let result = await request<EpisodeAuditResponse>("POST", path, nextMode === "final" ? { storageKey: finalKey } : { entries }, { signal: run.signal });
             if (!accept(result)) return;
             const deadline = Date.now() + 10 * 60_000;
             let interval = 1200;
@@ -466,34 +502,39 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     const ready = segments.filter(item => item.report);
     const matchedCount = ready.filter(item => item.report?.status === "matched").length;
     const issueCount = ready.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue").length;
-    const shown = onlyIssues ? segments.filter(item => item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue") : segments;
+    const shown = changed ? [] : onlyIssues ? segments.filter(item => item.reason || (item.report && item.report.status !== "matched" && item.report.status !== "no_dialogue")) : segments;
+    const reasons: Record<string, string> = { not_requested: "未选入本次核对", missing_selection: "无采用成片", archive_missing: "归档不可读取", no_plan: "缺少正式镜头", no_dialogue: "无正式对白，未转录", cross_boundary: "对白跨段，单段无法核实", missing_transcript: "缺少词级转录证据" };
 
     return (
         <>
             <button type="button" onClick={() => void start()} disabled={!clips.length}
                 className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
-                data-studio-dialogue-audit title={t("dialogueAudit.title") + "：整集一次转录，汇总疑点并复听"}>
+                data-studio-dialogue-audit title={t("dialogueAudit.title") + "：分段成片核对，汇总疑点并复听"}>
                 <AudioLines className="size-3.5 shrink-0" aria-hidden /> {t("dialogueAudit.title")}
             </button>
-            <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · 整集`} footer={null} width={760} destroyOnHidden>
-                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
+            <button type="button" disabled={!finalKey} onClick={() => void start("final")}
+                className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
+                data-studio-final-dialogue-audit>核对整集 MP4 原声</button>
+            <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · ${mode === "final" ? "整集 MP4" : "分段"}`} footer={null} width={760} destroyOnHidden>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{mode === "final" ? "独立核对实际合成 MP4 原声；正式时窗来自合成清单，不代表剪接点已核验。" : "仅核对采用的分段视频，不代表整集合成 MP4 已核对。"} {t("dialogueAudit.scope")}</p>
+                {changed ? <Button size="small" disabled={mode === "final" ? !finalKey : !clips.length} onClick={() => void start(mode)}>{t("dialogueAudit.recheckCurrent")}</Button> : null}
                 {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
                 {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}
                 {state === "pending" ? (
                     <div className="mb-3 space-y-1" data-studio-dialogue-audit-progress>
-                        <div className="text-xs text-muted-foreground">已完成 {completed}/{total} 段 · {Math.round(progress * 100)}%</div>
+                        <div className="text-xs text-muted-foreground">已比对 {completed}/{total} {mode === "final" ? "成片" : "段"} · 转录执行进度 {Math.round(progress * 100)}%</div>
                         <div className="h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-all" style={{ width: `${Math.max(2, Math.round(progress * 100))}%` }} /></div>
                     </div>
                 ) : null}
-                {ready.length ? (
+                {!changed && state !== "pending" && segments.length ? (
                     <div className="mb-3 flex flex-wrap items-center gap-2 text-xs" data-studio-dialogue-audit-summary>
-                        <span>共 {total} 段 · 相符 {matchedCount} · 疑点 {issueCount}</span>
+                        <span>共 {total} {mode === "final" ? "成片" : "段"} · 已比对 {completed} · 未核实 {total - completed} · 相符 {matchedCount} · 疑点 {issueCount}</span>
                         <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-border px-2 py-0.5">
                             <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} /> 仅看疑点
                         </label>
                     </div>
                 ) : null}
-                {activeKey ? (
+                {!changed && activeKey ? (
                     <div className="mb-3">
                         <video key={activeKey} ref={video} src={backendMediaUrl(activeKey)} controls playsInline preload="metadata"
                             className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
@@ -520,7 +561,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                             return (
                                 <li key={segment.targetId + ":" + segment.storageKey} className="rounded-md border border-border px-2.5 py-2">
                                     <div className="mb-1 flex items-center justify-between gap-2">
-                                        <span className="text-xs font-semibold">{labelOf(segment.targetId)}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
+                                        <span className="text-xs font-semibold">{mode === "final" ? "整集成片" : segment.segmentNumber ? `第 ${segment.segmentNumber} 段` : labelOf(segment.targetId)}{segment.reason ? ` · ${reasons[segment.reason] || segment.reason}` : ""}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
                                         {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
                                     </div>
                                     {report?.unmatchedSpeech?.map((cue, cueIndex) => (
@@ -547,9 +588,13 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                                                             {line.heardText && line.status !== "matched" ? <> · 识别：{line.heardText}</> : null}
                                                         </p>
                                                         {line.status !== "matched" && line.message ? <p className="text-[11px] text-muted-foreground">{line.message}</p> : null}
+                                                        {line.reviewCues?.map((cue, i) => <div key={i} className="flex flex-wrap items-center gap-2 text-xs">
+                                                            <span>{t("dialogueAudit.intraLineGap", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}</span>
+                                                            <Button size="small" onClick={() => listen(cue, segment.storageKey)}>{t("dialogueAudit.listenGap")}</Button>
+                                                        </div>)}
                                                     </div>
                                                     <Button size="small" autoInsertSpace={false} aria-label={t("dialogueAudit.listen")}
-                                                        disabled={!window} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
+                                                        disabled={!window || !segment.storageKey || ["archive_missing", "not_requested"].includes(segment.reason || "")} onClick={() => window && listen(window, segment.storageKey)}>{t("dialogueAudit.listen")}</Button>
                                                 </li>
                                             );
                                         })}

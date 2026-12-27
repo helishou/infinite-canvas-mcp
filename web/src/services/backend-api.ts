@@ -1639,9 +1639,13 @@ export type DramaPipelineStatus = {
         pause_reason: string | null; last_tick_at: string | null; revision: number;
     };
     /** 阶段3单源计数：后端按 drama_id GROUP BY status（前端直读，不再求和）。failed 不进运行/排队/已完成。 */
-    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; retryableFailed?: number; byStatus?: Record<string, number> };
+    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; historicalVerificationFailures?: number; retryableFailed?: number; byStatus?: Record<string, number> };
     /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
     pipelineState?: "draft" | "running" | "paused" | "completed";
+    activeScope?: { kind: "draft" | "drama" | "episode" | "manual"; episodeIds: string[]; operationIds: string[] };
+    executionSummary?: { executing: number; dispatchable: number; waitingResource: number; waitingUpstream: number; waitingInput: number; needsVerification: number; outsideScope: number; waitingRetry: number; paused: number; restoring: number };
+    episodeExecution?: Record<string, NonNullable<DramaPipelineStatus["executionSummary"]> & { failed: number; awaitingReview: number }>;
+    lastProgressAt?: string | null;
     /** 后端待处理投影：失败行含真实 jobId，与仅展示的段队列 id 不同。 */
     inbox?: Array<Record<string, unknown>>;
     jobs?: Array<Record<string, unknown>>;
@@ -1700,8 +1704,8 @@ export function updateDramaPipelineOptions(dramaId: string, options: Record<stri
 export function pauseDramaPipeline(dramaId: string) {
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/pause`, {});
 }
-export function resumeDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/resume`, {});
+export function resumeDramaPipeline(dramaId: string, scope: "current" | "drama" = "current") {
+    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/resume`, { scope });
 }
 export function fetchDramaPipelineStatus(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline/status`);

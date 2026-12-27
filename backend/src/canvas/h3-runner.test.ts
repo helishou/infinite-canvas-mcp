@@ -920,7 +920,7 @@ test("automatic fanout compares the current prompt, compiled picture and effecti
 
 test("scheduler checks the selected take's exact engine receipt and reads a shared workflow just once", async t => {
     const { verifyScheduledVideoReuse } = await import("../drama/pipeline/workflow-reuse.js");
-    const { CanvasEngineClient } = await import("./engine-client.js");
+    const { CanvasEngineClient, EngineRequestError } = await import("./engine-client.js");
     const model = "engine-local::film", baseUrl = "http://127.0.0.1:9", one = "v1:" + "a".repeat(64), two = "v1:" + "b".repeat(64);
     const f = skipFixture(t, ["a", "b"].map(id => ({ ...pendingClip(id), selectedVideoModel: model,
         productionClipProjection: { targetId: id.toUpperCase() } })));
@@ -938,9 +938,10 @@ test("scheduler checks the selected take's exact engine receipt and reads a shar
     assert.equal(children.length, 2);
     const a = children.find(c => (c.params.canvasBinding as Record<string, unknown>).segmentId === "a")!;
     const b = children.find(c => c.id !== a.id)!;
-    let current: string | undefined, unavailable = false, calls = 0;
+    let current: string | undefined, unavailable = false, calls = 0, conflict = "", conflictTaskRef = false;
     t.mock.method(CanvasEngineClient.prototype, "modelInfo", async (name, plan) => {
         assert.equal(name, "film"); assert.deepEqual(plan, { referenceCount: 0 }); calls++;
+        if (conflict) throw new EngineRequestError("conflict", 409, undefined, undefined, conflictTaskRef, conflict);
         if (unavailable) throw new Error("offline");
         return { id: name, workflowRevision: current };
     });
@@ -953,13 +954,38 @@ test("scheduler checks the selected take's exact engine receipt and reads a shar
     };
     let d = await check();
     assert.deepEqual([...d.legacy], ["A","B"]); assert.deepEqual([...d.reusable], []);
+    conflict = "workflow_revision_unavailable";
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]);
+    f.stores.tasks.addEvent(a.id, "engine_submitted", { engineTaskId: "engine-" + a.id, baseUrl, model });
+    d = await check(); assert.deepEqual([...d.legacy], ["A"]); assert.deepEqual([...d.held], ["B"]);
+    assert.deepEqual([...d.verifiedReceipts!.keys()], ["A"]);
+    const exactDynamic = d.verifiedReceipts!.get("A")!;
+    assert.equal(exactDynamic.taskId, a.id); assert.equal(exactDynamic.version,"dynamic"); assert.equal(exactDynamic.stillSelected(),true);
+    assert.equal(d.rerunPins.size, 0);
+    conflictTaskRef = true;
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]);
+    conflictTaskRef = false;
+    // A request can carry a frozen revision even when an incomplete acceptance
+    // event omitted that field; the original requirement still wins.
+    f.stores.tasks.addEvent(a.id, "engine_video_request", { workflowRevision: one });
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]);
+    conflict = "other_conflict";
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]);
+    conflict = "";
     current = one;
     d = await check(); assert.deepEqual([...d.held], ["A","B"]); assert.equal(d.rerunPins.size, 0);
     const prove = (id: string, revision: string) => f.stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "engine-" + id, baseUrl, model, workflowRevision: revision });
     prove(a.id, one); prove(b.id, one);
+    conflict = "workflow_revision_unavailable";
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]);
+    conflict = "";
     d = await check(); assert.deepEqual([...d.reusable], ["A","B"]); assert.equal(d.held.size, 0);
+    assert.deepEqual([...d.verifiedReceipts!.keys()], ["A","B"]);
+    assert.equal(d.verifiedReceipts!.get("A")!.version,"fixed");
+    assert.equal(exactDynamic.stillSelected(),false, "the accepted receipt changed since the earlier proof");
     current = two;
     d = await check(); assert.deepEqual([...d.reusable], []); assert.deepEqual(d.rerunPins.get("A"), { a: { model, baseUrl, revision: two } });
+    assert.equal(d.verifiedReceipts!.size,0,"changed work cannot be settled by old footage");
     f.stores.tasks.addEvent(b.id, "engine_submitted", { engineTaskId: "x", baseUrl: baseUrl + "/another", model, workflowRevision: two });
     d = await check(); assert.deepEqual([...d.held], ["B"]); assert.equal(d.rerunPins.has("B"), false);
     current = undefined;

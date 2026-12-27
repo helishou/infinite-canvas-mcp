@@ -38,15 +38,15 @@ function stableMergedOrder(sequences: readonly string[][], conflict: (reason: st
 
 /** A repartition changes coverage and IDs, but does not authorize dropping Clip references. */
 export function inheritClipReferencePolicy(director: DirectorProduction, parents: Row[],
-    target: { id: string; shotIds: string[] }, conflict: (reason: string) => never, retainOldIds = false) {
+    target: { id: string; shotIds: string[] }, conflict: (reason: string) => never, retainOldIds = false, priorDirector: DirectorProduction = director) {
     const configured = parents.filter(parent => Object.keys(record(parent.referenceOverrides)).length);
     if (!configured.length) return;
     const shots = rows(director.source.shots);
-    const derive = (id: string, shotIds: string[]) => {
+    const derive = (id: string, shotIds: string[], sourceDirector = director) => {
         // The ready and placeholder lists may be capped differently; keep valid
         // identities from both without materializing either list into the source.
         const bindings = [false, true].flatMap(includeMissing =>
-            deriveSegmentReferenceBindings(director.source, director, id, shotIds, shots, undefined, includeMissing).bindings);
+            deriveSegmentReferenceBindings(sourceDirector.source, sourceDirector, id, shotIds, rows(sourceDirector.source.shots), undefined, includeMissing).bindings);
         return [...new Map(bindings.map(binding => [String(binding.id), binding])).values()];
     };
     const next = derive(target.id, target.shotIds);
@@ -64,7 +64,7 @@ export function inheritClipReferencePolicy(director: DirectorProduction, parents
     const requested: string[][] = [];
     const profiles = configured.map(parent => {
         const policy = record(parent.referenceOverrides), coverage = ids(parent.shot_ids);
-        const old = derive(String(parent.id), coverage);
+        const old = derive(String(parent.id), coverage, priorDirector);
         const isInteriorAnchor = (row: Row) => !retainOldIds && (
             row.usage === "first_frame" && coverage[0] !== target.shotIds[0]
             || row.usage === "last_frame" && coverage.at(-1) !== target.shotIds.at(-1));
@@ -125,13 +125,11 @@ export function inheritClipReferencePolicy(director: DirectorProduction, parents
             return [String(mapped.id)];
         };
         const disabled = new Set(ids(policy.disabled).flatMap(translate));
-        if (policy.mode === "manual") {
-            const order = [...new Set(ids(policy.order).flatMap(translate))];
-            requested.push(order);
-            for (const id of new Set([...order, ...disabled])) {
-                if (choices.has(id) && choices.get(id) !== disabled.has(id)) conflict("同一参考图在原 Clip 的启用状态不同");
-                choices.set(id, disabled.has(id));
-            }
+        const order = [...new Set(ids(policy.order).flatMap(translate))];
+        if (policy.mode === "manual") requested.push(order);
+        for (const id of new Set([...order, ...disabled])) {
+            if (choices.has(id) && choices.get(id) !== disabled.has(id)) conflict("同一参考图在原 Clip 的启用状态不同");
+            choices.set(id, disabled.has(id));
         }
         for (const row of rows(policy.excluded)) {
             if (isInteriorAnchor(row)) continue;

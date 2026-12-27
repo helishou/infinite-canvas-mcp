@@ -17,6 +17,7 @@ const DEPENDENCY_NOT_READY_CODES = [
     "PROMPTS_NO_SEGMENTS",      // 提示词：制作稿还没有段
     "ASSETS_NO_SYNOPSIS",       // 资产：分集还没有剧本
     "SEGMENT_VIDEO_WAITING_FOR_CLIP",
+    "VIDEO_WORKFLOW_UNVERIFIED", // No fresh submission; preserve the selected take and periodically verify.
     "SEGMENT_PROMPT_WRITER_ACTIVE", // another exact writer already owns the current segment
     "SEGMENT_PROMPT_EMPTY",     // 段视频：本段提示词还没写好，等 prompts 阶段
     "SEGMENT_UNKNOWN_REFERENCES", // 段视频：还有无效参考绑定，等资产/提示词阶段修正
@@ -64,6 +65,11 @@ export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefi
         && parent.kind === "assets" && parent.stage === "assets" ? parent : undefined;
 }
 
+/** Historical workflow lookup errors prove no new submission, not a failed generation. */
+export function isWorkflowVerificationFailure(job: Pick<JobRow, "kind" | "error" | "status">): boolean {
+    return job.status === "failed" && job.kind === "segment_video" && String(job.error || "").startsWith("VIDEO_WORKFLOW_UNVERIFIED:");
+}
+
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
     if (job.kind === "segment_prompt" && /^(PROMPT_SUBMISSION_UNVERIFIED|PROMPT_RECOVERY_WRITEBACK_FAILED):/.test(job.error || ""))
         return "原撰写请求未核实或已返回正文；请在当前段核对结果，明确重新撰写";
@@ -73,6 +79,8 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
     if (job.kind === "render" && job.error?.startsWith("EPISODE_RUN_INVALIDATED:")) return "请按当前制作稿重新登记整集，原批次不能混用新版成片";
     if (job.kind === "render" && job.error?.startsWith("RENDER_SUBMISSION_UNKNOWN:")) return "合成提交结果未知，请先核对任务中心";
     if (!["video", "segment_video"].includes(job.kind)) return null;
+    if (job.kind === "segment_video" && String(job.error || "").startsWith("VIDEO_WORKFLOW_UNVERIFIED:"))
+        return "旧成片工作流待核验；系统自动对账，明确选择重新生成前不会重拍";
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
         ? "原任务状态未核验；请先检查原任务回执，不会重新派发" : null;
 }
@@ -302,6 +310,14 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     }
     // 执行中 markRunning 可更新 task_id 与恢复凭证，所以先识别同一次领取，再用当前行做 CAS。
     const current = store.job(job.id);
+    // Exact pre-existing final was verified and its job atomically settled by
+    // the render service; don't append another success or report a late result.
+    if (ports.ownsClaim() && job.kind === "render" && outcome.action === "done" && outcome.result.reusedFinal === true
+        && current?.status === "succeeded" && current.task_id === outcome.result.taskId
+        && current.attempt === job.attempt && current.started_at === job.started_at) {
+        ports.afterCommit();
+        return;
+    }
     if (!ports.ownsClaim() || !current || current.status !== "running" || current.attempt !== job.attempt
         || current.started_at !== job.started_at || current.drama_id !== job.drama_id
         || current.episode_id !== job.episode_id || current.kind !== job.kind

@@ -55,3 +55,13 @@ assert.equal(normalizeHermesCamera(""), "");
 const cam = hermesShotToBeat({ title: "c", visual: "v", camera: "Arc Shot" }, index);
 assert.equal(cam.camera, "环绕", "落库运镜为中文枚举");
 
+
+
+const ambiguous = buildReferenceIndex({
+    character_registry: [{ id: "a", name: "同名" }, { id: "b", name: "同名" }],
+    asset_plan: [{ id: "asset-a", entity_id: "a", kind: "character", asset_name: "同名" },
+        { id: "asset-b", entity_id: "b", kind: "character", asset_name: "同名" }],
+});
+assert.equal(ambiguous.characters.has("同名"), false);
+assert.deepEqual(hermesShotToBeat({ title: "x", visual: "x", characterNames: ["同名"] }, ambiguous).characterIds ?? [], []);
+assert.deepEqual(hermesShotToBeat({ title: "x", visual: "x", character_ids: ["a", "b"] }, ambiguous).characterIds, ["a", "b"]);

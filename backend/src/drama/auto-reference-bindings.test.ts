@@ -40,11 +40,11 @@ test("历史派生 id（资产本体 + 后缀哈希）与资产计划 id 认成�
     assert.equal(merged[0].assetId, "asset-character-526xuk", "行内资产键归一到资产计划 id");
 });
 
-test("storageKey 相同但 id 完全不同的两张绑定也只保留一行", () => {
+test("storageKey 相同但不同资产身份和角色不得归并", () => {
     const existing = [{ id: "old", assetId: "asset-scene-legacy", role: "scene", enabled: true, storageKey: "image:room" }];
     const merged = mergeAutoReferenceBindings(existing, [binding("asset-scene-1w0ilak", "image:room")]);
-    assert.equal(merged.length, 1);
-    assert.equal(merged[0].assetId, "asset-scene-1w0ilak");
+    assert.equal(merged.length, 2);
+    assert.deepEqual(merged.map(item => item.assetId), ["asset-scene-legacy", "asset-scene-1w0ilak"]);
 });
 
 test("referenceBindingsChanged 只在资产集合或媒体真值变化时为真", () => {
@@ -68,4 +68,12 @@ test("formal pictures do not collapse multiple outfits for one asset or differen
     const result = mergeAutoReferenceBindings([first], [second, lender, first]);
     assert.deepEqual(result.map(row => row.id), [first.id, second.id, lender.id]);
     assert.deepEqual(mergeAutoReferenceBindings(result, [first, second, lender]), result);
+});
+
+test("相同图片、相同名称或资产前缀不等于相同来源，保留手选与禁用", () => {
+    const prior = binding("asset-a-x", "image:shared", { sourceNodeId: "first", sourceProjectId: "project", enabled: false });
+    const next = binding("asset-a", "image:shared", { sourceNodeId: "second", sourceProjectId: "project" });
+    const result = mergeAutoReferenceBindings([prior], [next]);
+    assert.deepEqual(result.map(x => x.assetId), ["asset-a-x", "asset-a"]);
+    assert.equal(result[0].enabled, false);
 });

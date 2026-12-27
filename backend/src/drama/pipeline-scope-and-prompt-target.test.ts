@@ -134,3 +134,19 @@ for (const scenario of ["moved before claim", "changed while writing", "missing 
         assert.equal(store.listEpisodeSegmentJobs(dramaId, "ep").length, 1);
     });
 }
+
+
+test("scoped prompt writer compares actual inputs rather than unrelated projection revision", async () => {
+    const { samePromptWriteTarget } = await import("./pipeline.js");
+    const before = { nodeId: "n", segmentId: "s", prompt: "a", expectedFields: {
+        productionClipProjection: { targetId: "t", sourceHash: "old" },
+        referenceOrder: ["a", "b"], referenceBindings: [{ id: "a", enabled: true }],
+    } };
+    const after = { ...before, expectedFields: { ...before.expectedFields,
+        productionClipProjection: { sourceHash: "new", targetId: "t" }
+    } };
+    assert.equal(samePromptWriteTarget(before, after, true), true);
+    assert.equal(samePromptWriteTarget(before, after, false), false);
+    assert.equal(samePromptWriteTarget(before, { ...after, expectedFields: { ...after.expectedFields, referenceOrder: ["b", "a"] } }, true), false);
+    assert.equal(samePromptWriteTarget(before, { ...after, prompt: "user edit" }, true), false);
+});

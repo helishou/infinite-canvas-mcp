@@ -122,3 +122,21 @@ test("待核验和恢复不冒充生成；终态忽略陈旧的等待信息，�
     p.jobCounts = { running: 3, queued: 1, succeeded: 1, failed: 0 };
     assert.deepEqual(studioProgressCounts(p), { running: 1, queued: 3, succeeded: 1 });
 });
+
+test("classified execution summary wins over old raw running total; parked receipt is not an executing job", () => {
+    const p = snapshot();
+    p.jobCounts = { running: 2, queued: 0, succeeded: 4, failed: 0 };
+    p.executionSummary = { executing: 0, dispatchable: 0, waitingResource: 0, waitingUpstream: 0,
+        waitingInput: 0, needsVerification: 2, outsideScope: 0, waitingRetry: 0, paused: 0, restoring: 0 };
+    assert.equal(progress(p).label, "待核实");
+    assert.equal(progress(p).state, "queued");
+});
+
+test("historical workflow verification wait preserves raw failed totals but counts only as waiting", () => {
+    const p = snapshot([{id:"J",status:"failed",waitKind:"verification",waitReason:"待核验"}]);
+    p.jobCounts={running:0,queued:0,succeeded:0,failed:1,historicalVerificationFailures:1};
+    p.executionSummary={executing:0,dispatchable:0,waitingResource:0,waitingUpstream:0,waitingInput:0,needsVerification:1,outsideScope:0,waitingRetry:0,paused:0,restoring:0};
+    assert.equal(studioProgressCounts(p)?.queued,1);
+    assert.equal(studioProgressCounts(p)?.running,0);
+    assert.equal(progress(p).label,"待核实");
+});

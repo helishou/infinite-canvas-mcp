@@ -551,7 +551,7 @@ function deriveEpisode(
     // 视频就绪段数取画布真实产物（video: 前缀），用于状态与阶段进度，避免「publish 标记在、视频没有」冒充已完成。
     const readyCount = countStudioOutputs(truth, "current") ?? 0;
     const durationMs = deriveEpisodeDurationMs(truth);
-    const hasFinal = Number(durationMs || 0) > 0;
+    const hasFinal = Boolean(ep.finalResource && !finalStale);
     // 对齐影策 done = finalResourceID && !finalStale：必须「有发布 + 有成片时长 + 当前段全出片」，
     // 不再因旧的 publishedVersion 标记或 0 段就判已完成（那正是「0 视频却 5/5 集成片」的来源）。
     const allVideoReady = prodDerive.segmentCount > 0 && readyCount >= prodDerive.segmentCount;
@@ -560,7 +560,7 @@ function deriveEpisode(
         ? "已完成"
         : logStat.lastError
             ? "需要处理"
-            : prodDerive.publishedVersion > 0 && hasFinal && allVideoReady
+            : hasFinal && allVideoReady
                 ? "已完成"
                 : prodDerive.shotCount > 0
                     ? "待生成"

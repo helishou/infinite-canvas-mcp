@@ -50,7 +50,7 @@ import { CANVAS_BROWSER_TASK_KIND, CanvasBrowserScriptDispatcher } from "./canva
 import { registerCanvasBrowserScriptRoutes } from "./server/browser-script-routes.js";
 import { acquireBackendInstanceLock } from "./instance-lock.js";
 import { CanvasReferenceService } from "./canvas/reference-service.js";
-import { createDevReloadGate } from "./runtime/dev-reload.js";
+import { createDevReloadGate, prepareReloadJobCheck } from "./runtime/dev-reload.js";
 import { startRuntimeMonitor } from "./engine-contract/slow-operation.js";
 import { withSlowDiagnostics } from "./engine-contract/slow-operation-diagnostics.js";
 import { registerCanvasCollaborationRoutes } from "./server/canvas-collaboration-routes.js";
@@ -206,7 +206,7 @@ async function startBackendHttpServer() {
   const devActiveTaskRunning = () => Boolean(devActiveTask?.get(new Date(Date.now() - devActiveTaskTtlMs).toISOString()));
   // 流水线作业同样要新鲜度：库里存在 11-29 起就 queued 的 render/segment_video 行，
   // 只看 activeJobs>0 会让热重载永久 pending，改完后端也永远不生效。
-  const devActiveJob = devReload ? db.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE status IN ('queued','running') AND updated_at >= ? LIMIT 1") : null;
+  const devActiveJob = devReload ? prepareReloadJobCheck(db.db) : null;
   const devActiveJobRunning = () => Boolean(devActiveJob?.get(new Date(Date.now() - devActiveTaskTtlMs).toISOString()));
   const { app, drainHttpConnections } = startServer(runtime.db, config, {
     devReloadMiddleware: devReload?.middleware,

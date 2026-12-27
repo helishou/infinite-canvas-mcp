@@ -70,7 +70,7 @@ export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips
     const waiting = Math.min(Math.max(0, (pipeline?.jobCounts?.running ?? running.length) + delta.running), observed);
     return {
         running: Math.max(0, (pipeline?.jobCounts?.running ?? running.length) + delta.running - waiting) + additional.filter(job => job.status === "running").length,
-        queued: Math.max(0, (pipeline?.jobCounts?.queued ?? queued.length) + delta.queued) + waiting + additional.filter(job => job.status === "queued").length,
+        queued: Math.max(0, (pipeline?.jobCounts?.queued ?? queued.length) + delta.queued) + waiting + (pipeline?.jobCounts?.historicalVerificationFailures ?? jobs.filter(job => job.status === "failed" && studioQueueWaitKind(job) === "verification").length) + additional.filter(job => job.status === "queued").length,
         succeeded: Math.max(0, (pipeline?.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length) + delta.succeeded),
     };
 }
@@ -131,12 +131,27 @@ export function deriveStudioProgress(input: {
     ];
     const active = phases.find(p => p.status === "active");
     if (active) return show("active", `${active.name}执行中`, `正在${active.verb}`, "展开底部队列可查看作业详情。");
-    if (counts?.running) return show("active", "制作中", `${counts.running} 项作业运行中`, "展开底部队列可查看作业详情。");
+    // When the backend provides the classified summary, parked running receipts
+    // are not executing work. Retain legacy row counts only for older servers.
+    const execution = pipeline.executionSummary;
+    const supplementalRunning = pipeline.jobCounts ? Math.max(0, (counts?.running ?? 0) - pipeline.jobCounts.running) : 0;
+    const executing = execution ? execution.executing + supplementalRunning : counts?.running ?? 0;
+    if (executing) return show("active", "制作中", `${executing} 项作业运行中`, "展开底部队列可查看作业详情。");
 
     const queued = phases.find(p => p.status === "queued");
     if (queued) return show("queued", `${queued.name}排队中`, `${queued.name}排队中`,
         String(queued.job?.waitReason || "作业已入队，等待后台调度。"));
-    if (counts?.queued) return show("queued", "等待中", `${counts.queued} 项作业等待中`, "展开底部队列可查看等待原因。");
+    if (counts?.queued || (execution && (execution.needsVerification || execution.restoring))) {
+        const summary = execution;
+        if (summary && !summary.dispatchable && !summary.executing) {
+            if (summary.restoring) return show("queued", "正在恢复", `${summary.restoring} 项已取得原任务产物`, "正在补写制作记录，不会重复生成。");
+            if (summary.needsVerification) return show("queued", "待核实", `${summary.needsVerification} 项作业待核实`, "保留原任务与成片，核对后自动推进。");
+            if (summary.waitingResource) return show("queued", "等待资源", `${summary.waitingResource} 项等待资源`, "资源可用后自动提交。");
+            if (summary.waitingInput || summary.waitingUpstream) return show("queued", "制作受阻", "等待制作前置条件", "展开底部队列查看具体阻塞。");
+            if (summary.outsideScope) return show("queued", "不在本轮范围", `${summary.outsideScope} 项不在当前授权范围`, "可在更多操作中选择继续整剧。");
+        }
+        return show("queued", "等待中", `${counts?.queued ?? 0} 项作业等待中`, "展开底部队列可查看等待原因。");
+    }
 
     const failed = phases.find(p => p.status === "failed");
     if (failed) return {
@@ -144,7 +159,7 @@ export function deriveStudioProgress(input: {
             String(failed.job?.error || "作业未完成，请查看失败详情。")),
         failedJobId: typeof failed.job?.id === "string" ? failed.job.id : undefined,
     };
-    if (pipeline?.jobCounts?.failed || pipeline.jobs?.some(row => row.status === "failed")) {
+    if ((pipeline?.jobCounts?.failed ?? 0) > (pipeline?.jobCounts?.historicalVerificationFailures ?? 0) || pipeline.jobs?.some(row => row.status === "failed" && !studioQueueWaitKind(row))) {
         return show("failed", "有作业失败", "有作业失败", "请在“待处理”中查看失败详情和重试选项。");
     }
     const cancelled = phases.find(p => p.status === "cancelled");

@@ -15,13 +15,13 @@ export function pipelineRecoveryItems(pipeline: DramaPipelineStatus | null | und
     const knownStatus = new Map<string, string>();
     for (const row of pipeline?.jobs || []) {
         const id = text(row.id);
-        if (id && text(row.status)) knownStatus.set(id, text(row.status));
-        if (id && row.status === "failed") byJob.set(id, { ...row, jobId: id });
+        if (id && text(row.status)) knownStatus.set(id, row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
+        if (id && row.status === "failed" && row.waitKind !== "verification") byJob.set(id, { ...row, jobId: id });
     }
     for (const row of pipeline?.segmentJobs || []) {
         const id = text(row.jobId);
-        if (id && text(row.status)) knownStatus.set(id, text(row.status));
-        if (id && row.status === "failed") byJob.set(id, { ...row, jobId: id });
+        if (id && text(row.status)) knownStatus.set(id, row.status === "failed" && row.waitKind === "verification" ? "verification" : text(row.status));
+        if (id && row.status === "failed" && row.waitKind !== "verification") byJob.set(id, { ...row, jobId: id });
     }
     for (const row of pipeline?.inbox || []) {
         const id = text(row.jobId);

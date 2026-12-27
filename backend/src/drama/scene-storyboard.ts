@@ -3,6 +3,7 @@ import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compi
 import crypto from "node:crypto";
 import { CROSS_SCENE_CUT_REASON, defaultDirectorBoundary } from "./continuity-defaults.js";
 import { removeShotContent } from "./shot-edit.js";
+import { inheritClipReferencePolicy } from "./clip-reference-policy.js";
 
 type Row = Record<string, any>;
 type Replacement = { sceneId: string; shots: Row[]; segments: Row[]; shotInputs: Record<string, unknown> };
@@ -19,6 +20,76 @@ const ids = (value: unknown): string[] => Array.isArray(value) ? value.map(Strin
 const timelineOf = (shot: Row) => String(shot.timeline_id || "main");
 function reject(code: string, message: string): never {
     throw new Error(`${code}: ${message}`);
+}
+
+/** Carry reference policy only when the new Clip overlaps stable Shot identity
+ * or a registered story beat in the same source scene. Never infer identity by
+ * names, positions, image bytes, or scene labels. Prior and newly authored
+ * values remain separate: a supplied explicit policy is already authoritative. */
+export function inheritRewrittenSceneReferences(previous: DirectorProduction, next: DirectorProduction, sceneId: string, targets: Row[], originalText = "") {
+    const entry = productionSceneEntries(previous.source).find(scene => scene.id === sceneId);
+    if (!entry) return;
+    const oldIds = new Set(entry.shotIds.map(String));
+    const oldShots = rows(previous.source.shots).filter(shot => oldIds.has(String(shot.id)));
+    const oldSegments = rows(previous.source.segments).filter(segment => ids(segment.shot_ids).some(id => oldIds.has(id)));
+    const incomingShots = rows(next.source.shots);
+    const registeredBeats = new Set(rows(previous.source.script_scenes)
+        .filter(scene => String(scene.id) === sceneId)
+        .flatMap(scene => [...ids(scene.beat_ids), ...rows(scene.blocks).flatMap(block => ids(block.beat_ids))]));
+    const evidence = (shot: Row) => {
+        const quote = String(shot.sourceQuote || "").trim();
+        // Exact original source span must occur once. A repeated utterance
+        // cannot establish which occurrence occupies a new shot.
+        if (!quote || quote.length < 4 || !originalText.includes(quote)
+            || originalText.indexOf(quote) !== originalText.lastIndexOf(quote)) return "";
+        return canonicalProduction([quote, rows(shot.dialogues).map(line => [line.speaker, line.text])]);
+    };
+    const hasStableEvidence = (a: Row, b: Row) => String(a.id) === String(b.id)
+        || ids(a.story_beat_ids).some(id => registeredBeats.has(id) && ids(b.story_beat_ids).includes(id))
+        || Boolean(evidence(a) && evidence(a) === evidence(b)
+            && oldShots.filter(shot => evidence(shot) === evidence(a)).length === 1
+            && incomingShots.filter(shot => evidence(shot) === evidence(b)).length === 1);
+    for (const target of targets) {
+        if (Object.hasOwn(target, "referenceOverrides")) continue;
+        const targetIds = ids(target.shot_ids);
+        const covered = incomingShots.filter(shot => targetIds.includes(String(shot.id)));
+        const parents = oldSegments.filter(parent => oldShots.some(old => ids(parent.shot_ids).includes(String(old.id))
+            && covered.some(shot => hasStableEvidence(old, shot))));
+        if (!parents.length) continue;
+        const policy = inheritClipReferencePolicy(next, parents, { id: String(target.id), shotIds: targetIds },
+            reason => reject("SCENE_STORYBOARD_REFERENCE_CONFLICT", reason), false, previous);
+        if (policy) target.referenceOverrides = policy;
+    }
+}
+
+/** The scheduler registers a new whole-episode source in one batch. Before it
+ * clears old Shots/Clips, attach policies by source proof against the candidate
+ * graph. No old policy is copied on positional or name similarity. */
+export function inheritEpisodeRewriteReferences(previous: DirectorProduction, candidate: DirectorProduction, originalText: string) {
+    const oldScenes = productionSceneEntries(previous.source);
+    const newScenes = productionSceneEntries(candidate.source);
+    const nextSegments = rows(candidate.source.segments);
+    const oldShots = rows(previous.source.shots);
+    const currentShots = rows(candidate.source.shots);
+    for (const scene of newScenes) {
+        const targetIds = new Set(scene.shotIds.map(String));
+        const targets = nextSegments.filter(segment => ids(segment.shot_ids).some(id => targetIds.has(id)));
+        const exact = oldScenes.find(old => old.id === scene.id);
+        if (exact) {
+            inheritRewrittenSceneReferences(previous, candidate, exact.id, targets, originalText);
+            continue;
+        }
+        // Changed scene identity: only a unique literal original event can
+        // establish predecessor identity. Stable Shot IDs are also accepted.
+        const linked = oldScenes.filter(old => oldShots.filter(shot => old.shotIds.includes(String(shot.id))).some(prior =>
+            currentShots.filter(shot => targetIds.has(String(shot.id))).some(shot => {
+                const quote = String(prior.sourceQuote || "").trim();
+                return String(shot.id) === String(prior.id) || Boolean(quote.length >= 4 && quote === String(shot.sourceQuote || "").trim()
+                    && originalText.includes(quote) && originalText.indexOf(quote) === originalText.lastIndexOf(quote)
+                    && canonicalProduction(rows(prior.dialogues)) === canonicalProduction(rows(shot.dialogues)));
+            })));
+        if (linked.length === 1) inheritRewrittenSceneReferences(previous, candidate, linked[0].id, targets, originalText);
+    }
 }
 
 /**
@@ -165,6 +236,7 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
     source.segments = nextSegmentArray;
     for (const id of ownedIds) delete next.shotInputs[id];
     Object.assign(next.shotInputs, structuredClone(op.shotInputs));
+    inheritRewrittenSceneReferences(director, next, op.sceneId, newSegments);
     const oldEdges = new Map(next.boundaries.map(edge => [`${edge.from}\0${edge.to}`, edge] as const));
     next.boundaries = nextSegmentArray.slice(0, -1).map((segment, index) => {
         const from = String(segment.id), to = String(nextSegmentArray[index + 1].id);
@@ -186,23 +258,35 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
  */
 export function rebuildDirectorSceneStoryboard(director: DirectorProduction, op: Replacement) {
     if (!isSubjectPromptAssembly(director.source)) reject("SUBJECT_SOURCE_VERSION_REQUIRED", "场次分镜登记仅用于 Subject Prompt v2 制作稿");
-    // 直接在原 director 上移除该场旧镜头与 Clip，让紧随的 replace 看到「空场次」：
-    // replace 内部会新建 Clip、并用 canonicalProduction(next.source) 重算 sourceHash 后
-    // Object.assign 回传入对象。因此这里绝不手动碰 sourceHash——手动重算会与 replace 写回值冲突。
-    const source = director.source as Row;
+    const next = structuredClone(director);
+    const source = next.source as Row;
     const scene = productionSceneEntries(source).find(entry => entry.id === op.sceneId);
     if (!scene) reject("SCENE_STORYBOARD_SCENE_NOT_FOUND", `剧本场次未登记：${op.sceneId}`);
     const ownedIds = new Set(scene.shotIds.map(String));
     if (ownedIds.size) {
-        const droppedSegments = new Set(rows(source.segments)
-            .filter(segment => ids(segment.shot_ids).some(id => ownedIds.has(id)))
-            .map(segment => String(segment.id)));
+        const dropped = rows(source.segments).filter(segment => ids(segment.shot_ids).some(id => ownedIds.has(id)));
+        if (dropped.some(segment => ids(segment.shot_ids).some(id => !ownedIds.has(id)))) reject("SCENE_STORYBOARD_SCOPE", "场次 Clip 跨场次");
+        const droppedSegments = new Set(dropped.map(segment => String(segment.id)));
         source.segments = rows(source.segments).filter(segment => !droppedSegments.has(String(segment.id)));
+        removeShotContent(source, ownedIds);
         source.shots = rows(source.shots).filter(shot => !ownedIds.has(String(shot.id)));
         for (const shotId of ownedIds) {
-            delete (director as Row).keyframes?.[shotId];
-            delete (director as Row).keyframeReviews?.[shotId];
+            delete next.shotInputs[shotId];
+            delete (next as Row).keyframes?.[shotId];
+            delete (next as Row).keyframeReviews?.[shotId];
         }
+        // Close the gap in story_order prior to inserting the replacement.
+        const original = rows(director.source.shots).filter(shot => ownedIds.has(String(shot.id)));
+        const removedTimeline = timelineOf(original[0]);
+        const removedOrders = original.map(shot => Number(shot.story_order));
+        for (const shot of rows(source.shots)) if (timelineOf(shot) === removedTimeline)
+            shot.story_order = Number(shot.story_order) - removedOrders.filter(order => order < Number(shot.story_order)).length;
     }
-    replaceDirectorSceneStoryboard(director, op);
+    replaceDirectorSceneStoryboard(next, op);
+    const targets = rows(next.source.segments).filter(segment => op.segments.some(row => String(row.id) === String(segment.id)));
+    inheritRewrittenSceneReferences(director, next, op.sceneId, targets);
+    next.sourceHash = crypto.createHash("sha256").update(canonicalProduction(next.source)).digest("hex");
+    next.artifacts = next.artifacts.map(artifact => currentCompilationArtifact(next, artifact) ? artifact : { ...artifact, status: "stale" });
+    Object.assign(director, directorProductionSchema.parse(next));
+
 }

@@ -1,5 +1,5 @@
 import { h3PreviousClip } from "./h3-boundary-source.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
@@ -828,7 +828,9 @@ export class CanvasH3Runner {
                         const params = extractParams(segment, input.params || {}, metadata, defaults);
                         models.add(String(params.selectedVideoModel || ""));
                     }
-                    releaseBatchHolds = await acquireLocalBatchHolds(this.stores.settings.get("ai.config"), task.id, models);
+                    // Each execution owns its own lease, including overlapping finally/resume.
+                    const holdId = `h3-${randomUUID()}`;
+                    releaseBatchHolds = await acquireLocalBatchHolds(this.stores.settings.get("ai.config"), holdId, models);
                 } catch { /* 批次持有登记是尽力而为，绝不阻塞生成主流程 */ }
             }
             const effectiveFingerprints = new Map<string, string>();

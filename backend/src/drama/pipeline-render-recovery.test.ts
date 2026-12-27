@@ -589,6 +589,44 @@ test("Automatic deferred concat rechecks takes, durations, and final pointers in
 });
 
 
+test("ordinary pending render reuses an already adopted exact final, with zero new concat tasks", async t => {
+    const f = await fixture(t);
+    const { db, production, store } = f;
+    const canvasId = db.getDramaEpisode("e")!.canvasId!;
+    const groups = production.get("e").draft.clipGroups;
+    const planner = new H3RunPlanner(createStores(db));
+    const selection = resolveCurrentFinalSelection("e", production.get("e"), db.getCanvasProject(canvasId), planner);
+    assert.equal(selection.reason, undefined);
+    const clips = selection.clips;
+    // Valid adopted media and original concat receipt; reuse has to probe it.
+    const key = "already-assembled.mp4", filePath = join(f.dir, key);
+    const created = spawnSync(mediaToolPath("ffmpeg"), ["-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=32x32:d=5:r=5", "-c:v", "mpeg4", filePath], { windowsHide: true });
+    assert.equal(created.status, 0, String(created.stderr));
+    const bytes = readFileSync(filePath);
+    db.upsertMediaFile({storageKey:key,filePath,mimeType:"video/mp4",bytes:bytes.length,width:32,height:32,durationMs:5000,
+        sha256:createHash("sha256").update(bytes).digest("hex"),createdAt:new Date().toISOString()});
+    const priorTask = db.createTask("manual-concat", "video-concat", {videos:clips.map(c=>c.storageKey),durations:clips.map(c=>c.duration)}, {layout:"sequence"});
+    db.updateTask(priorTask.id,{status:"succeeded",result:{media:{storageKey:key}}});
+    const {finalClipManifest} = await import("./final-compose-guards.js");
+    await production.edit("e",{operationId:"prior-manual",ops:[{type:"set_director_workflow",patch:{finalResource:{
+        storageKey:key,taskId:priorTask.id,at:new Date().toISOString(),stale:false,clipManifest:finalClipManifest(clips)}}}]});
+    db.setEpisodeFinalResource("e",{storageKey:key,stale:false});
+    const revision = production.get("e").revision;
+    f.state.offline = false;
+    await f.runtime().execute();
+    const row = store.job("render")!;
+    assert.equal(row.status,"succeeded",row.error || "");
+    assert.equal(row.task_id,priorTask.id);
+    assert.equal(JSON.parse(row.attempts_json).length,1);
+    assert.equal(JSON.parse(row.attempts_json)[0].result.reusedFinal,true);
+    assert.equal(f.submitted.length,0);
+    assert.equal(production.get("e").revision,revision);
+    assert.equal(db.getDramaEpisode("e")!.finalResource,key);
+    assert.equal(db.listTasks({kind:"video-concat"}).length,1);
+    assert.equal(groups.length,2);
+});
+
 test("committed last Clip wakes first automatic final, uses real FFmpeg, retains unverified flags and writes one final", async t => {
     const f = await fixture(t);
     const {db, production, store} = f;
@@ -649,4 +687,29 @@ test("committed last Clip wakes first automatic final, uses real FFmpeg, retains
     assert.equal(db.listTasks({kind:"video-concat"}).length,1);
     const project = db.getCanvasProject(canvasId)!;
     assert.deepEqual(new H3RunPlanner(stores).selectedOutputStates(project).map(row=>row.state),["outdated","outdated"]);
+});
+
+
+test("automatic final cannot bypass a failed frozen episode delivery or unrelated active scope", async t => {
+    const f = await fixture(t);
+    const {db,store} = f;
+    const { BackendEventBus } = await import("../events.js");
+    const { startFinalComposition } = await import("./final-compose-trigger.js");
+    const events = new BackendEventBus();
+    let calls = 0;
+    const auto = startFinalComposition({db,pipeline:store,events,composer:{recomposeIfStale: async episodeId => {calls++;return {status:"skipped",episodeId,reason:"not-stale"};}},onError:(_episode,error)=>assert.fail(String(error))});
+    t.after(()=>auto.stop());
+    store.setJobRecovery("render", {episodeRun:{operationId:"frozen"}});
+    store.fail("render", "EPISODE_RUN_BLOCKED: test");
+    const request = async () => {auto.request("e"); await new Promise(resolve=>setImmediate(resolve));};
+    await request(); assert.equal(calls,0);
+    store.setJobRecovery("render", {episodeRun:undefined});
+    store.enqueue({id:"other-render",kind:"render",stage:"render",dramaId:"d",episodeId:"other",dedupeKey:"other-render",payload:{episodeOnly:true,episodeRun:{operationId:"other"}}});
+    await request(); assert.equal(calls,0);
+    store.cancelById("other-render");
+    store.enqueue({id:"historical",kind:"segment_video",stage:"segment_video",dramaId:"d",episodeId:"e",dedupeKey:"historical",payload:{segmentId:"seg-a"}});
+    store.fail("historical","VIDEO_WORKFLOW_UNVERIFIED: old result");
+    await request(); assert.equal(calls,0);
+    store.succeed("historical",{reconciledSelectedTake:true});
+    await request(); assert.equal(calls,1);
 });

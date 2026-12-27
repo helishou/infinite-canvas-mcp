@@ -122,7 +122,7 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     const keys = ["video:clip-1", "video:clip-2"];
     db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: now });
     const node = { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep",
-        segments: keys.map((storageKey, index) => ({ id: `clip-${index + 1}`, productionClipProjection: { targetId: `clip-${index + 1}` }, resultStorageKey: storageKey })) } };
+        segments: keys.map((storageKey, index) => ({ id: `clip-${index + 1}`, productionClipProjection: { targetId: `clip-${index + 1}` }, duration: 2, resultStorageKey: storageKey })) } };
     db.createCanvasProject({ id: "canvas", connections: [], nodes: [node] });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "", canvasId: "canvas" });
     for (const [index, storageKey] of keys.entries()) {
@@ -152,7 +152,7 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
     t.after(async () => { await new Promise<void>(r => server.close(() => r())); db.close(); rmSync(dir, { force: true, recursive: true }); });
     const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/ep/dialogue-audit`;
-    const post = () => fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+    const post = (body: unknown = {}) => fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const get = (taskId: string) => fetch(base + "?" + new URLSearchParams({ taskId }));
     const pending = await (await post()).json();
     assert.equal(pending.state, "pending");
@@ -161,7 +161,7 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.equal(invocations, 1);
     assert.equal((await (await get(pending.taskId)).json()).state, "pending");
     assert.equal(invocations, 1, "polling never starts another task");
-    assert.equal((await (await fetch(base + "?taskId=" + pending.taskId.replace("clip-audit-episode-v1", "forged"))).json()).ok, false);
+    assert.equal((await (await fetch(base + "?taskId=" + pending.taskId.replace("clip-audit-episode-v2", "forged"))).json()).ok, false);
     stores.tasks.update(pending.taskId, { status: "succeeded", progress: 1, result: { transcripts: [
         { storageKey: keys[0], durationSeconds: 2, words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }], noSpeechProbability: 0.02 },
         { storageKey: keys[1], durationSeconds: 2, words: [], noSpeechProbability: 0.9 },
@@ -173,4 +173,57 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.equal(done.segments[1].report.status, "inconclusive", "no-speech clips stay inconclusive instead of accusing an omission");
     assert.equal((await (await post()).json()).state, "ready", "reopening reuses the completed batch");
     assert.equal(invocations, 1);
+    const subset = await (await post({ entries: [{ targetId: "clip-1", storageKey: keys[0], generationLogId: "" }] })).json();
+    assert.deepEqual(submittedKeys, [keys[0]]);
+    stores.tasks.update(subset.taskId, { status: "running", progress: 0.9 });
+    const polled = await (await get(subset.taskId)).json();
+    assert.equal(polled.total, 2);
+    assert.equal(polled.eligible, 1);
+    assert.equal(polled.completed, 0);
+    assert.equal(polled.segments[1].reason, "not_requested");
+    stores.tasks.update(subset.taskId, { status: "succeeded", result: { transcripts: [] } });
+    const incomplete = await (await get(subset.taskId)).json();
+    assert.equal(incomplete.completed, 0);
+    assert.equal(incomplete.segments[0].reason, "missing_transcript");
+    assert.equal((await post({ entries: [{ targetId: "clip-1", storageKey: keys[1] }] })).status, 409);
+    // Separate final MP4 receipt; timestamps of the second line must be on its final-video clock.
+    const finalKey = "video:final", finalFile = path.join(dir, "final.mp4");
+    writeFileSync(finalFile, "fixture");
+    db.upsertMediaFile({ storageKey: finalKey, filePath: finalFile, mimeType: "video/mp4", bytes: 7, width: null, height: null,
+        durationMs: 4000, createdAt: now, sha256: "f".repeat(64) });
+    stores.tasks.create("concat-final", "video-concat", { videos: keys, durations: [2, 2] }, { layout: "sequence" });
+    stores.tasks.update("concat-final", { status: "succeeded", result: { media: { storageKey: finalKey } } });
+    const finalResource = { storageKey: finalKey, taskId: "concat-final", clipManifest: { version: 1, clips: keys.map((storageKey, i) => ({
+        targetId: "clip-" + (i + 1), nodeId: "h3", segmentId: "clip-" + (i + 1), storageKey, duration: 2, generationLogId: "",
+    })) } };
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'")
+        .run(JSON.stringify({ director: { sourceHash: "draft-A", source, workflow: { finalResource } } }));
+    db.setEpisodeFinalResource("ep", { storageKey: finalKey, stale: false });
+    const finalBase = base.replace("/dialogue-audit", "/final-dialogue-audit");
+    const finalPending = await (await fetch(finalBase, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ storageKey: finalKey }) })).json();
+    assert.equal(finalPending.state, "pending", JSON.stringify(finalPending));
+    assert.deepEqual(submittedKeys, [finalKey]);
+    assert.notEqual(finalPending.taskId, pending.taskId);
+    stores.tasks.update(finalPending.taskId, { status: "succeeded", result: { transcripts: [{ storageKey: finalKey, durationSeconds: 4,
+        words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }, { word: "等等", start: 2.1, end: 3, probability: 0.99 }], noSpeechProbability: 0.02 }] } });
+    const finalReport = await (await fetch(finalBase + "?taskId=" + finalPending.taskId)).json();
+    assert.equal(finalReport.segments[0].report.lines[1].heardStart, 2.1);
+    assert.equal(finalReport.segments[0].report.lines[1].expectedStart, 2);
+    assert.equal((await get(finalPending.taskId)).status, 409, "final receipt cannot masquerade as batch coverage");
+    // The automated composer may produce a sequence concat receipt even for one segment.
+    const singleSource = { ...source, shots: [source.shots[0]], segments: [source.segments[0]], utterances: [source.utterances[0]] };
+    stores.tasks.create("concat-single", "video-concat", { videos: [keys[0]], durations: [2] }, { layout: "sequence" });
+    stores.tasks.update("concat-single", { status: "succeeded", result: { media: { storageKey: finalKey } } });
+    const singleFinal = { ...finalResource, taskId: "concat-single", clipManifest: { version: 1, clips: [finalResource.clipManifest.clips[0]] } };
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'")
+        .run(JSON.stringify({ director: { sourceHash: "draft-single", source: singleSource, workflow: { finalResource: singleFinal } } }));
+    const singlePending = await (await fetch(finalBase, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ storageKey: finalKey }) })).json();
+    assert.equal(singlePending.state, "pending", JSON.stringify(singlePending));
+    stores.tasks.update(singlePending.taskId, { status: "succeeded", result: { transcripts: [{ storageKey: finalKey, durationSeconds: 4,
+        words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }], noSpeechProbability: 0.02 }] } });
+    const durationMismatch = await (await fetch(finalBase + "?taskId=" + singlePending.taskId)).json();
+    assert.equal(durationMismatch.segments[0].report.status, "review", "actual duration mismatch cannot be a timing pass");
+    assert.match(durationMismatch.segments[0].report.note, /实际时长与记录或计划不符/);
+
+
 });

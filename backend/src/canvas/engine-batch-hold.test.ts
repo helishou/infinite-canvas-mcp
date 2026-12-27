@@ -44,3 +44,36 @@ test("acquireLocalBatchHolds degrades gracefully when endpoint rejects or is unr
     const releaseErr = await acquireLocalBatchHolds(aiConfig, "h3-run-3", ["engine-local::全能视频模型V"], failing);
     await releaseErr();
 });
+
+test("release drains an in-flight renewal and concurrent releases share the result", async () => {
+    const calls: string[] = [];
+    let finishRenewal!: () => void;
+    let renewStarted!: () => void;
+    const started = new Promise<void>(resolve => { renewStarted = resolve; });
+    const pending = new Promise<void>(resolve => { finishRenewal = resolve; });
+    const fetchImpl = (async (url: unknown) => {
+        const route = String(url);
+        calls.push(route.endsWith("/release") ? "release" : "hold");
+        if (calls.length === 2) {
+            renewStarted();
+            await pending;
+        }
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const release = await acquireLocalBatchHolds(aiConfig, "h3-run-renewal", ["engine-local::全能视频模型V"], fetchImpl, 10);
+    // Keep the test alive while the unref'ed timer fires.
+    const keepAlive = setTimeout(() => {}, 2000);
+    try {
+        await started;
+        const first = release(), second = release();
+        assert.equal(first, second);
+        assert.deepEqual(calls, ["hold", "hold"]);
+        finishRenewal();
+        await first;
+        assert.deepEqual(calls, ["hold", "hold", "release"]);
+    } finally {
+        finishRenewal();
+        await release();
+        clearTimeout(keepAlive);
+    }
+});

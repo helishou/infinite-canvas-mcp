@@ -1,4 +1,6 @@
-import { statSync } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { probeMedia } from "../../engine-contract/media-tools.js";
 import { dramaVideoResolutionToH3, dramaVideoPixels } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { EpisodeVideoRequest } from "../pipeline.js";
 import { isDeepStrictEqual } from "node:util";
@@ -6,7 +8,7 @@ import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
 import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
-import { finalClipManifest } from "../final-compose-guards.js";
+import { finalClipManifest, sequenceConcatMatches } from "../final-compose-guards.js";
 import { resolveCurrentFinalSelection, resolveSelectedFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
@@ -67,6 +69,65 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         }
         return { version: RENDER_INPUT_VERSION, canvasId: episode.canvas_id, revision: current.revision, ...(verification ? {verification} : {}),
             previousFinal: episode.final_resource || "", clips: selection.clips };
+    }
+
+    /** A previously adopted final may satisfy a newly claimed ordinary render
+     * without any new FFmpeg submission. Frozen delivery still requires its own
+     * run receipt and technical verification. A missing/unknown original
+     * submission must be reconciled separately, not superseded here. */
+    async function reuseSelectedFinal(job: JobRow, input: ReturnType<typeof readInputs>) {
+        const episodeId = job.episode_id;
+        const payload = store.jobPayload(job);
+        if (!episodeId || job.kind !== "render" || job.status !== "running" || payload.episodeRun || job.task_id
+            || payload.renderInput || payload.renderKey || payload.renderSubmissionPending || payload.renderRecoveryTaskId
+            || payload.renderRecoveryStorageKey || payload.recoveryTaskId) return;
+        const expectedManifest = finalClipManifest(input.clips);
+        const readFinal = () => {
+            const current = production.get(episodeId);
+            if (current.archivedAt) return;
+            const final = current.draft.director?.workflow.finalResource as Record<string, any> | undefined;
+            const episode = readEpisode(episodeId);
+            const key = final?.storageKey;
+            if (!key || (episode?.final_resource || key) !== key || episode?.canvas_id !== input.canvasId
+                || final.stale === true || !isDeepStrictEqual(final.clipManifest, expectedManifest)) return;
+            // A single-Clip direct adoption is the only legitimate taskless final.
+            const taskId = typeof final.taskId === "string" && final.taskId ? final.taskId : null;
+            if (taskId ? !sequenceConcatMatches(db.getTask(taskId), key, input.clips)
+                : input.clips.length !== 1 || key !== input.clips[0].storageKey) return;
+            const archive = db.getMediaFile(key);
+            try {
+                const stat = archive && statSync(archive.filePath, {throwIfNoEntry: false});
+                if (!archive?.mimeType.startsWith("video/") || !stat?.isFile() || stat.size <= 0 || stat.size !== archive.bytes) return;
+                return {key, taskId, at: final.at, archive, identity: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]};
+            } catch { return; }
+        };
+        const prior = readFinal();
+        if (!prior) return;
+        try {
+            if (prior.archive.sha256) {
+                const hash = createHash("sha256");
+                for await (const chunk of createReadStream(prior.archive.filePath)) hash.update(chunk);
+                if (hash.digest("hex") !== prior.archive.sha256) return;
+            }
+            const info = await probeMedia(prior.archive.filePath);
+            if (!info?.width || !info.height || !info.durationMs) return;
+        } catch { return; }
+        const result = {taskId: prior.taskId, storageKey: prior.key, videos: input.clips.length, reusedFinal: true};
+        // The same SQLite ledger sees both job and production. Recheck exact
+        // selection and file identity inside the write lock; never adopt a
+        // different final or overwrite unrelated edits.
+        const accepted = store.commitCurrentJob(job, () => {
+            const fresh = readInputs(job);
+            if (!isDeepStrictEqual(fresh.clips, input.clips) || !isDeepStrictEqual(readFinal(), prior)) return false;
+            if (prior.taskId) store.markRunning(job.id, prior.taskId);
+            store.setJobRecovery(job.id, {lastDependencyWait: undefined, retryAfter: undefined});
+            store.succeed(job.id, result);
+            return true;
+        });
+        if (accepted) return result;
+        // The attempted adoption raced another edit/claim. Do not submit a
+        // new concat using the pre-probe snapshot.
+        throw new Error("RENDER_SEGMENTS_NOT_READY: 合成核对期间选定版本已变化，请重新核对");
     }
 
     async function commit(job: JobRow) {
@@ -168,5 +229,5 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         return task?.kind === "video-concat" && (task.status === "failed" || task.status === "cancelled")
             && !isLegacyTaskObservationError(task.error);
     }
-    return Object.assign(commit, { readInputs, taskDefinitelyFailed, selectedRenderReady });
+    return Object.assign(commit, { readInputs, taskDefinitelyFailed, selectedRenderReady, reuseSelectedFinal });
 }
