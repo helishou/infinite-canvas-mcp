@@ -1191,7 +1191,22 @@ test("逐段预检期间用户主动暂停：不覆盖暂停状态、不建作�
     } finally { f.close(); }
 });
 
-test("用户在已暂停的流水线点出片会按产品约定恢复，但恢复失败不写队列", async () => {
+test("already-paused preflight cannot override a later manual pause", async () => {
+    const f=fixture(true); stubProduction(f.pipeline,segments);
+    f.store.upsert({dramaId:"d1",status:"paused",reviewMode:"auto",pauseReason:"manual"});
+    const request=(f.pipeline as any).request;
+    (f.pipeline as any).request=async(method:string,url:string,body?:unknown)=>{
+        if(url.startsWith("/canvas/projects/")) await f.pipeline.pause("d1","manual");
+        return request(method,url,body);
+    };
+    try {
+        await assert.rejects(f.pipeline.generateSegments("d1","ep1",["seg-a"]),/GENERATE_SEGMENTS_PIPELINE_PAUSED/);
+        assert.equal(f.store.get("d1")?.status,"paused");
+        assert.deepEqual(f.store.listJobs("d1"),[]);
+    } finally { f.close(); }
+});
+
+test("用户在暂停的流水线只生成选中段，保留暂停及未选作业", async () => {
     for (const modelsReady of [true, false]) {
         const f = fixture(modelsReady);
         stubProduction(f.pipeline, segments);
@@ -1200,11 +1215,22 @@ test("用户在已暂停的流水线点出片会按产品约定恢复，但恢�
         try {
             if (modelsReady) {
                 assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-a"])).created, 1);
-                assert.equal(f.store.get("d1")!.status, "running");
-            } else {
-                await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /PIPELINE_MODEL_MISSING/);
                 assert.equal(f.store.get("d1")!.status, "paused");
-                assert.deepEqual(f.store.listJobs("d1"), []);
+                (f.pipeline as any).segmentQueueReader = {readPromptInputs:()=>new Map([["seg-a",{projectId:"canvas-1",nodeId:"node-1",clipId:"canvas-seg-a",issue:null}]]),readVideoDependencies:()=>new Map([["seg-a",null]])};
+                seedPromptJobs(f.store,1);
+                f.store.enqueue({id:"prompts",dramaId:"d1",episodeId:"ep1",kind:"prompts",stage:"prompts",dedupeKey:"prompts"});
+                f.store.succeed("prompts",{});
+                const unrelated = targetKey("seg-b");
+                f.store.enqueue({id:unrelated,dramaId:"d1",episodeId:"ep1",kind:"segment_video",stage:"segment_video",dedupeKey:unrelated,payload:{episodeId:"ep1",segmentId:"seg-b",segmentIndex:1,canvasSegmentId:"canvas-seg-b"}});
+                const launched: string[] = [];
+                (f.pipeline as any).launchJob = (_: unknown, job: {id:string}) => launched.push(job.id);
+                (f.pipeline as any).dispatch(f.store.get("d1"));
+                assert.deepEqual(launched, [targetKey("seg-a")]);
+                assert.equal(f.store.job(unrelated)?.status,"queued");
+            } else {
+                // A manual video does not require unrelated text/image models.
+                assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-a"])).created,1);
+                assert.equal(f.store.get("d1")!.status, "paused");
             }
         } finally { f.close(); }
     }

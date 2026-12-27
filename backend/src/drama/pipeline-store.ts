@@ -225,7 +225,7 @@ export class PipelineStore {
     }
 
     running(limit = 20): PipelineRow[] {
-        return this.db.prepare("SELECT * FROM drama_pipelines WHERE status='running' ORDER BY last_tick_at ASC LIMIT ?").all(limit) as PipelineRow[];
+        return this.db.prepare("SELECT * FROM drama_pipelines WHERE status='running' OR (status='paused' AND EXISTS (SELECT 1 FROM drama_pipeline_jobs j WHERE j.drama_id=drama_pipelines.drama_id AND j.status='queued' AND json_extract(j.payload_json,'$.manualPauseRevision')=drama_pipelines.revision)) ORDER BY last_tick_at ASC LIMIT ?").all(limit) as PipelineRow[];
     }
 
     all(): PipelineRow[] {
@@ -321,17 +321,18 @@ export class PipelineStore {
      * 原子领取。调度期间有人换了恢复凭证、改成 directWrite 或重建作业时，
      * 不得按旧快照放行。updated_at 只有毫秒精度，不能代替任务、载荷和归属校验。
      */
-    claimById(id: string, observed?: JobRow, accountLimit?: number): JobRow | undefined {
+    claimById(id: string, observed?: JobRow, accountLimit?: number, pipelineRevision?: number): JobRow | undefined {
         if (observed && (observed.id !== id || observed.status !== "queued")) return;
         const now = new Date().toISOString();
         const guard = observed ? " AND " + snapshotWhere : "";
         const args = observed ? snapshotValues(observed) : [];
         const capacityGuard = accountLimit === undefined ? "" : ` AND ${accountOccupancySql} < ?`;
+        const admissionGuard = pipelineRevision === undefined ? "" : ` AND EXISTS (SELECT 1 FROM drama_pipelines p WHERE p.drama_id=drama_pipeline_jobs.drama_id AND p.revision=? AND (p.status='running' OR (p.status='paused' AND json_extract(drama_pipeline_jobs.payload_json,'$.manualPauseRevision')=p.revision)))`;
         // UPDATE owns the SQLite write lock before evaluating occupancy. Different
         // schedulers (even on different dramas) cannot claim the same last slot.
         return this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
-            WHERE id=? AND status='queued'${guard}${capacityGuard}${manualClaimGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit])) as JobRow | undefined;
+            WHERE id=? AND status='queued'${guard}${capacityGuard}${manualClaimGuard}${admissionGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit]), ...(pipelineRevision === undefined ? [] : [pipelineRevision])) as JobRow | undefined;
     }
 
     isCurrentJob(observed: JobRow): boolean {
@@ -862,12 +863,14 @@ export class PipelineStore {
                     recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined });
             }
             const scope = this.jobPayload(observed).manualRescriptScope as ManualRescriptScope | undefined;
-            // A genuine successful split authorizes its normal downstream
-            // stages. Other review closures sharing the temporary scope must
-            // not revert that authorization to the old paused/draft state.
-            if (scope && this.get(dramaId)?.revision === scope.revision) this.setStatus(dramaId, "running", null);
+            // An isolated script candidate does not authorize downstream whole-drama dispatch.
             this.setJobRecovery(observed.id, { lastManualRescriptId: this.jobPayload(observed).manualRescriptId,
                 manualRescriptId: undefined, manualRescriptPrior: undefined, manualRescriptScope: undefined });
+            // Successful isolated rescript is not permission to start every episode.
+            if (scope && this.get(dramaId)?.revision === scope.revision && !this.manualRescriptScope(dramaId)) {
+                if (scope.previousStatus === "draft") this.db.prepare("DELETE FROM drama_pipelines WHERE drama_id=?").run(dramaId);
+                else this.setStatus(dramaId, scope.previousStatus, scope.previousPause);
+            }
             return true;
         });
     }

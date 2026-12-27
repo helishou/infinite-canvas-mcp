@@ -322,20 +322,20 @@ test("rewritePrompts 选段：onlyIndexes 只写指定段，其余不动", async
     } finally { await f.close(); }
 });
 
-test("rewritePrompts：恢复前缺少必要模型时保留暂停和原任务，不向文本服务提交", async () => {
+test("rewritePrompts：缺少全剧图片模型不影响独立文本重写，且保持暂停", async () => {
     const f = await fixture(undefined, "");
     try {
         f.p.pause(DRAMA, "manual");
         f.p.store.enqueue({ id: "j-assets", dramaId: DRAMA, episodeId: EP, kind: "assets", stage: "assets", dedupeKey: "dk-assets" });
-        await assert.rejects(f.p.rewritePrompts(EP), /PIPELINE_MODEL_MISSING.*图片/);
+        assert.equal((await f.p.rewritePrompts(EP)).written, 1);
         assert.equal(f.p.store.get(DRAMA)?.status, "paused");
         assert.equal((f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA).pause_reason, "manual");
-        assert.equal(f.state.generationCalls, 0);
-        assert.equal(f.state.ops.length, 0);
+        assert.equal(f.state.generationCalls, 1);
+        assert.equal(f.state.ops.length, 1);
     } finally { await f.close(); }
 });
 
-test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不重置已失败的出片作业", async () => {
+test("rewritePrompts：显式重写通过模型门禁后保留暂停状态，不重置已失败的出片作业", async () => {
     const f = await fixture();
     try {
         // 模拟「手动暂停」+ 带旧提示词生成的下游作业（video/render 已 failed、script/assets 已 succeeded）
@@ -352,11 +352,9 @@ test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不
 
         const result = await f.p.rewritePrompts(EP);
         assert.equal(result.written, 1, "即使处于暂停态，显式重写也能完成");
-        // requestDramaWork 是显式恢复，不能出现「pause_reason=manual 但 status=running」
-        // 那种界面显示暂停、调度器仍在派发出片的分裂状态。
-        assert.equal(f.p.store.get(DRAMA)?.status, "running");
+        assert.equal(f.p.store.get(DRAMA)?.status, "paused");
         const pausedRow = (f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA);
-        assert.equal(pausedRow?.pause_reason, null, "恢复必须清理暂停原因");
+        assert.equal(pausedRow?.pause_reason, "manual", "单独重写不得清理暂停原因");
         const byId = (id: string) => f.p.store.job(id)!;
         assert.equal(byId("j-video").status, "failed", "重写不重置失败的出片作业");
         assert.equal(byId("j-video").attempt, 5, "视频作业 attempt 不被重置");

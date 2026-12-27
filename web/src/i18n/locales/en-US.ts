@@ -1447,7 +1447,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         issueCopied: "Issue details copied",
         selectToCopy: "Clipboard unavailable. Select the details to copy them manually.",
         statusDetails: "Status details",
-        pauseExplanation: "New jobs are paused; submitted jobs continue. Generate or retry to resume. If a model or budget is unavailable production stays paused. Editing does not resume it.",
+        pauseExplanation: "Automatic dispatch is paused; submitted jobs continue. Manual generation or retry runs only the selected work. Explicitly resume production to continue the whole drama.",
         pausedControls: "Paused · Controls",
         dramaQueue: "Project queue",
         closeQueue: "Collapse project queue",

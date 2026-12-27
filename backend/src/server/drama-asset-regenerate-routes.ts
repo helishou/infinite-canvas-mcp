@@ -96,7 +96,7 @@ export type RegenerateReferenceDeps = {
     db: BackendDatabase;
     stores: Stores;
     generation: CanvasGenerationService;
-    /** 影策 requestDramaWork：产出类动作（重做参考图）在暂停时先过门禁恢复，MCP/直调接口也生效。 */
+    /** 重做指定参考图不改变全剧暂停状态。 */
     requestWork?: (dramaId: string) => void;
     /** 缺少正式实体节点时，用现成 prepareTargets 幂等补齐（只用 asset: 目标，不造节点身份）。 */
     prepareAssetNode?: (episodeId: string, assetId: string) => Promise<void>;
@@ -376,7 +376,7 @@ export async function regenerateDramaAssetReference(deps: RegenerateReferenceDep
             nodeId: shared.nodeId, assetId: input.assetId, taskId: shared.taskId, affectedSegments };
     }
 
-    // 真出图前先恢复暂停；共享分支在完整身份验证后才恢复。
+    // 只提交已验证的指定参考图，不恢复整剧。
     deps.requestWork?.(input.dramaId);
     // 每次点击都是一次真实重做；idempotencyKey 用本次请求的随机值，只保护提交阶段的重试。
     // 脸锁接线：实体节点已有 canonical 正脸时挂成参考图，重 roll 复用同一张脸；首代无图则不挂。

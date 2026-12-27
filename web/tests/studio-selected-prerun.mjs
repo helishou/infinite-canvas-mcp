@@ -231,14 +231,15 @@ try {
     await toggle(1);
     await toggle(2);
     await generate(2);
-    const resumePassed = page.getByRole("button", { name: "继续制作并仅提交通过的 1 段", exact: true });
+    const resumePassed = page.getByRole("button", { name: "仅提交通过的 1 段", exact: true });
     await resumePassed.waitFor();
-    await report.getByText(/可能恢复本剧目已有的队列/).waitFor();
+    await report.getByText(/整剧保持暂停/).waitFor();
     assert.equal(resumes, 0, "mixed preflight is read-only even while production is paused");
     assert.equal(submits.length, 5);
     await resumePassed.click();
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
-    assert.equal(resumes, 1);
+    assert.equal(resumes, 0, "manual batch must not resume the drama");
+    assert.equal(paused, true);
     assert.equal(submits.length, 6);
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
 

@@ -311,7 +311,7 @@ async function startBackendHttpServer() {
   registerCanvasGenerationRoutes(app, canvasGeneration);
   registerDramaRestyleRoutes(app, runtime.db, runtime.stores, canvasGeneration);
   // 影策审计缺口#6：按当前方案一键重做参考图（资产卡反查 → 真出图 → 写回 → 可选标脏）。
-  // 路由在全自动编排器创建之后注册，才能把 requestDramaWork 注入：产出类动作（含 MCP 直调）自动恢复暂停。
+  // 路由在编排器创建之后注册；局部操作唤醒状态对账，保留全剧暂停。
   episodeProduction = new EpisodeProductionService(runtime.db, runtime.events);
 
   // 首次合成及重新合成共同消费已选段视频，并在任务和制作绑定收口后检查。

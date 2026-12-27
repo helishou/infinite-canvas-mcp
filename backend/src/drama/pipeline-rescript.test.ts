@@ -437,6 +437,22 @@ test("rescript 只登记 script，候选期间下游原作业与回执不变；�
     } finally { await f.close(); }
 });
 
+test("successful isolated rescript restores manual pause without dispatching downstream", async()=>{
+    const f=await fixture();
+    try {
+        await f.p.pause(DRAMA,"manual");
+        const id=`${DRAMA}:${EP}:script`, unrelated=`${DRAMA}:else:assets`;
+        f.store.enqueue({id:unrelated,dramaId:DRAMA,episodeId:"else",kind:"assets",stage:"assets",dedupeKey:unrelated});
+        await f.p.rescript(EP,{instruction:"only this episode"});
+        const claim=f.store.claimById(id)!;
+        await executeClaim(claim,{store:f.store,execute:()=> (f.p as any).execute(claim),ownsClaim:()=>true,afterCommit:()=>{}});
+        assert.equal(f.store.job(id)?.status,"succeeded");
+        assert.equal(f.store.get(DRAMA)?.status,"paused");
+        assert.equal(f.store.get(DRAMA)?.pause_reason,"manual");
+        assert.equal(f.store.job(unrelated)?.status,"queued");
+    } finally {await f.close();}
+});
+
 test("首次改编无阶段作业记录时，直接入队本集并正确透传所有设置", async () => {
     const f = await fixture();
     try {

@@ -1450,7 +1450,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         issueCopied: "已复制异常详情",
         selectToCopy: "无法访问剪贴板，可选中详情手动复制",
         statusDetails: "状态说明",
-        pauseExplanation: "不再派发新任务，已提交任务会继续。生成或重试会自动恢复；模型或预算不可用时会提示并保持暂停；只改内容不会自动继续。",
+        pauseExplanation: "整剧停止自动派发；已提交任务会继续。手动生成或重试仅执行指定任务，只有明确继续制作才恢复整剧。",
         pausedControls: "已暂停 · 控制",
         dramaQueue: "全剧队列",
         closeQueue: "收起全剧队列",
