@@ -4361,7 +4361,7 @@ export class DramaPipeline {
      */
     private readonly interactivePromptWrites = new Map<string, { fingerprint: string; future: Promise<{ segments: number; written: number; skipped: number }> }>();
 
-    async rewritePrompts(episodeId: string, onlyIndexes?: number[]): Promise<{ segments: number; written: number; skipped: number }> {
+    async rewritePrompts(episodeId: string, onlyIndexes?: number[], expectedDramaId?: string): Promise<{ segments: number; written: number; skipped: number }> {
         const indexes = onlyIndexes?.length ? [...new Set(onlyIndexes)].sort((a, b) => a - b) : undefined;
         const key = JSON.stringify([episodeId, indexes || null]);
         // Snapshot the authoritative source, selected stable Clip and authored
@@ -4370,6 +4370,7 @@ export class DramaPipeline {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const dramaId = String(episodeRes?.episode?.dramaId || "");
         if (!dramaId) throw new Error("EPISODE_DRAMA_MISSING: 分集缺少所属剧目 ID，无法强制重写提示词");
+        if (expectedDramaId && dramaId !== expectedDramaId) throw new Error("EPISODE_DRAMA_MISMATCH: 分集不属于指定剧目");
         const director = (await this.getProduction(episodeId)).production?.draft?.director;
         const options = this.optionsOf(dramaId);
         const nodes = Array.isArray(episodeRes?.canvas?.nodes) ? episodeRes.canvas.nodes : [];
@@ -4416,10 +4417,11 @@ export class DramaPipeline {
         return readAuthoredStoryboard(value, result.chapters);
     }
 
-    async rescript(episodeId: string, opts?: { instruction?: string; model?: string; options?: DramaPipelineRuntimeOptions }): Promise<{ dramaId: string; episodeId: string; resetJobs: number; status: string; manualRescriptId: string }> {
+    async rescript(episodeId: string, opts?: { instruction?: string; model?: string; options?: DramaPipelineRuntimeOptions; expectedDramaId?: string }): Promise<{ dramaId: string; episodeId: string; resetJobs: number; status: string; manualRescriptId: string }> {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const dramaId = String(episodeRes?.episode?.dramaId || "");
         if (!dramaId) throw new Error("EPISODE_DRAMA_MISSING: 分集缺少所属剧目 ID，无法重新改编");
+        if (opts?.expectedDramaId && dramaId !== opts.expectedDramaId) throw new Error("EPISODE_DRAMA_MISMATCH: 分集不属于指定剧目");
         const initialRevision = this.store.get(dramaId)?.revision;
         // 重新改编携带的是「本集」制作设置：放进 script 作业 payload，绝不覆盖剧目 runOptions（五集会串集）。
         // runScript 用 payload.options 覆盖全局默认，其它集保持自己的拆镜规则。
@@ -6047,8 +6049,7 @@ export class DramaPipeline {
 
     /**
      * 影策 requestDramaWork 的本地等价：所有「要产出」的入口（审批、媒体放行、重试、
-     * 重新改编、视频生成）共用。暂停时先过模型/预算门禁恢复，再唤醒调度；
-     * 恢复失败直接抛错，保持暂停，不让调用方误报成功。
+     * 重新改编、视频生成）共用。已完成可重开；人工暂停不被局部操作解除。
      */
     requestDramaWork(dramaId: string): void {
         // A local generation or retry never clears a manual pause.

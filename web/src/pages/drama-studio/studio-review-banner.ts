@@ -1,12 +1,7 @@
 /** The backend owns content readiness and approval. Fanout success is not a
  * promise that a single target has a saved prompt. */
-export type EpisodeReviewReadiness = {
-    total: number;
-    counts: Record<string, number>;
-    segments: Array<{ segmentId: string; number: number; promptState: string; issues: Array<{code: string; message: string; severity: string}> }>;
-    review: { state: string; required: boolean; action: "none" | "approve_content" | "approve_sample";
-        expectedFingerprint?: string; sampleWaiting?: boolean; blockingSegmentIds: string[] };
-};
+import type { EpisodeReviewReadiness } from "@basketikun/canvas-agent/drama/pipeline-api";
+export type { EpisodeReviewReadiness };
 export type BannerPipelineStatus = {
     pipeline?: { status?: string; review_mode?: string; media_mode?: string } | null;
     approvals?: string[];

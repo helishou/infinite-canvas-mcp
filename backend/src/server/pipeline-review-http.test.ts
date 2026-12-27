@@ -7,12 +7,20 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { BackendDatabase } from "../db.js";
 import { DramaPipeline } from "../drama/pipeline.js";
+import { segmentStopVersion } from "../drama/pipeline/segment-stop.js";
 import { PipelineStore } from "../drama/pipeline-store.js";
 import type { PromptInput } from "../drama/pipeline/prompt-input.js";
 import { startServer } from "../server.js";
+import express from "express";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { registerBackendMcpHttpRoutes } from "../mcp.js";
 import { registerDramaPipelineRoutes } from "./drama-pipeline-routes.js";
 
 test("real HTTP and SQLite: partial prompts, atomic approval, stale versions, exact sample receipt, restart, retry and revoke", async t => {
+    const oldToken=process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    t.after(()=>{if(oldToken===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=oldToken;});
     const dir = mkdtempSync(join(tmpdir(),"pipeline-review-http-"));
     const file = join(dir,"runtime.sqlite");
     const db = new BackendDatabase(file);
@@ -35,9 +43,22 @@ test("real HTTP and SQLite: partial prompts, atomic approval, stale versions, ex
     const {app}= startServer(db,{url:"http://127.0.0.1",token:"test",port:0,origins:[]});
     registerDramaPipelineRoutes(app,pipeline,db);
     const server=app.listen(0,"127.0.0.1");
-    t.after(async()=>{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await pipeline.stop(); store.close();db.close();rmSync(dir,{recursive:true,force:true});});
     await once(server,"listening");
-    const base=`http://127.0.0.1:${(server.address() as AddressInfo).port}/drama/drama/pipeline`;
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const base = origin + "/drama/drama/pipeline";
+    const host = express();
+    host.use(express.json());
+    const mcp = registerBackendMcpHttpRoutes(host, { url: origin, token: "test", port: 0, origins: [], listenHost: "127.0.0.1" });
+    const mcpServer=host.listen(0,"127.0.0.1");
+    const client = new Client({ name: "pipeline-contract-test", version: "1" });
+    t.after(async()=>{await client.close();await mcp.closeAll();mcpServer.closeAllConnections();await new Promise<void>(r=>mcpServer.close(()=>r()));server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await pipeline.stop();store.close();db.close();rmSync(dir,{recursive:true,force:true});});
+    await once(mcpServer,"listening");
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}/mcp?token=test&profile=production`)));
+    const call = async (control: Record<string, unknown>) => {
+        const response = await client.callTool({name: "drama_pipeline_control", arguments: {dramaId:"drama",control}});
+        const value = JSON.parse(String((response.content as any[]).find(entry=>entry.type==="text")?.text));
+        return {response,value};
+    };
     const get=async()=> (await fetch(base+"/status",{headers:{Authorization:"Bearer test"}})).json() as Promise<any>;
     const post=async(path:string,body:object)=> {const r=await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer test","Content-Type":"application/json"},body:JSON.stringify(body)});return {status:r.status,body:await r.json()};};
     for(const ep of episodes) for(const stage of ["prompts","video"]) {
@@ -51,6 +72,9 @@ test("real HTTP and SQLite: partial prompts, atomic approval, stale versions, ex
     assert.equal(partial.inbox.filter((x:any)=>x.kind==="review").length,0);
     const attempt={episodeId:"ep1",kind:"content",expectedFingerprint:partial.episodeReadiness.ep1.contentFingerprint,operationId:"op-1"};
     assert.equal((await post("/approve",attempt)).status,400);
+    const partialMcp=await call({action:"approve",...attempt});
+    assert.equal(partialMcp.response.isError,true);
+    assert.equal(partialMcp.value.error.code,"REVIEW_CONTENT_NOT_READY",JSON.stringify(partialMcp.value));
     assert.equal(store.reviewOperation("op-1"),undefined);
     assert.deepEqual(store.approvalTargets("drama","approve"),[]);
     for(const [id,value] of inputs) inputs.set(id,{...value,hasSavedPrompt:true,activeWriter:false,promptStatus:"ready",issue:null});
@@ -58,11 +82,19 @@ test("real HTTP and SQLite: partial prompts, atomic approval, stale versions, ex
     assert.equal(ready.episodeReadiness.ep1.review.action,"approve_content");
     assert.equal(ready.inbox.filter((x:any)=>x.kind==="review").length,2);
     const confirmed={...attempt,expectedFingerprint:ready.episodeReadiness.ep1.contentFingerprint};
-    assert.equal((await post("/approve",confirmed)).status,200);
-    assert.equal((await post("/approve",confirmed)).status,200);
+    const tools = await client.listTools();
+    assert.ok(tools.tools.some(tool=>tool.name==="drama_pipeline_control"));
+    const approvedMcp=await call({action:"approve",...confirmed});
+    assert.equal(approvedMcp.response.isError,undefined,JSON.stringify(approvedMcp.value));
+    const replayHttp=await post("/approve",confirmed);
+    assert.equal(replayHttp.status,200);
+    assert.deepEqual({...approvedMcp.value.receipt, revokedAt:approvedMcp.value.receipt.revokedAt??null},replayHttp.body.receipt);
     assert.deepEqual(store.reviewReceipts("drama").map(r=>r.operationId),["op-1"]);
     inputs.set("s14",{...inputs.get("s14")!,contentFingerprint:"edited"});
     assert.equal((await post("/approve",{...confirmed,operationId:"op-stale"})).status,409);
+    const staleMcp=await call({action:"approve",...confirmed,operationId:"op-stale"});
+    assert.equal(staleMcp.response.isError,true);
+    assert.equal(staleMcp.value.error.code,"REVIEW_CONTENT_CHANGED",JSON.stringify(staleMcp.value));
     assert.equal(store.reviewOperation("op-stale"),undefined);
     assert.equal((await get()).episodeReadiness.ep1.review.state,"changed");
     for (const id of ["s0","s14"]) {
@@ -74,6 +106,22 @@ test("real HTTP and SQLite: partial prompts, atomic approval, stale versions, ex
     assert.equal(queue.permission(store.job("video-s0"),store.get("drama"),gates),undefined);
     assert.match(queue.permission(store.job("video-s14"),store.get("drama"),gates),/等待审阅/);
     assert.ok(store.reviewOperation("op-1"),"the old receipt is retained");
+    const paused=await call({action:"pause"});
+    assert.equal(paused.value.ok,true);
+    assert.equal(store.get("drama")?.status,"paused");
+    const stopId="video-s0";
+    const stopVersion=segmentStopVersion(store.job(stopId)!,store.jobPayload(store.job(stopId)!))!;
+    assert.equal((await post("/cancel-job",{jobId:stopId,stopVersion:"b".repeat(64)})).status,409);
+    const stopped=await call({action:"cancel_job",jobId:stopId,stopVersion});
+    assert.equal(stopped.value.ok,true,JSON.stringify(stopped.value));
+    assert.equal(store.job(stopId)?.status,"canceled");
+    assert.equal(store.job("video-s14")?.status,"queued");
+    assert.equal(store.get("drama")?.status,"paused");
+    assert.equal((await post("/cancel-job",{jobId:stopId,stopVersion})).status,409);
+    const options=await call({action:"options",options:{episodeWindow:3}});
+    assert.equal(options.value.ok,true,JSON.stringify(options.value));
+    assert.equal(pipeline.optionsOf("drama").episodeWindow,3);
+    assert.equal(store.get("drama")?.status,"paused");
 
     const render="ep1-render";
     store.enqueue({id:render,dramaId:"drama",episodeId:"ep1",kind:"render",stage:"render",dedupeKey:render,payload:{episodeNumber:1}});

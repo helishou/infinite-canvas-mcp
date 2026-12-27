@@ -20,7 +20,7 @@ test("HTTP MCP exposes drama-studio pipeline, rescript and restyle tools with pa
   ], ...(req.query.segmentJobs === "1" ? { segmentJobs: [
     { id: "seg-1", episodeId: "ep-1" }, { id: "seg-2", episodeId: "ep-2" },
   ] } : {}) }); });
-  for (const action of ["pause", "approve", "retry-job", "retry-failed"]) backend.post(`/drama/d1/pipeline/${action}`, (req, res) => { calls.push({ method: "POST", path: req.originalUrl, body: req.body }); res.json({ ok: true, affected: action, resetJobs: ["job-1"] }); });
+  for (const action of ["pause", "approve", "retry-job", "retry-failed", "start", "resume", "cancel-job", "segments/generate", "revoke", "options"]) backend.post(`/drama/d1/pipeline/${action}`, (req, res) => { calls.push({ method: "POST", path: req.originalUrl, body: req.body }); res.json({ ok: true, affected: action, resetJobs: ["job-1"] }); });
   backend.post("/drama/pipeline/script/rewrite", (req, res) => { calls.push({ method: "POST", path: req.originalUrl, body: req.body }); res.json({ ok: true, resetJobs: ["job-1"] }); });
   backend.post("/drama/projects/d1/episodes", (req, res) => {
     calls.push({ method: "POST", path: req.originalUrl, body: req.body });
@@ -102,8 +102,24 @@ test("HTTP MCP exposes drama-studio pipeline, rescript and restyle tools with pa
   assert.deepEqual(paused.nextRead, { tool: "drama_pipeline_status", input: { dramaId: "d1" } });
   assert.deepEqual(calls.at(-1)?.body, {});
 
-  await client.callTool({ name: "drama_pipeline_control", arguments: { dramaId: "d1", control: { action: "approve", episodeId: "ep-1" } } });
-  assert.deepEqual(calls.at(-1)?.body, { episodeId: "ep-1" });
+  const beforeMissing = calls.length;
+  const missingApproval = await client.callTool({ name: "drama_pipeline_control", arguments: { dramaId: "d1", control: { action: "approve", episodeId: "ep-1" } } });
+  assert.equal(missingApproval.isError, true);
+  assert.equal(calls.length, beforeMissing);
+  const approval = { episodeId: "ep-1", kind: "content", expectedFingerprint: "a".repeat(64), operationId: "approval-1" };
+  await client.callTool({ name: "drama_pipeline_control", arguments: { dramaId: "d1", control: { action: "approve", ...approval } } });
+  assert.deepEqual(calls.at(-1)?.body, approval);
+  for (const [control, suffix, body] of [
+    [{ action: "start", episodes: ["ep-1"], options: { episodeWindow: 3 } }, "start", { reviewMode: "auto", mediaMode: "auto", episodes: ["ep-1"], options: { episodeWindow: 3 } }],
+    [{ action: "resume", scope: "drama" }, "resume", { scope: "drama" }],
+    [{ action: "cancel_job", jobId: "job-1", stopVersion: "b".repeat(64) }, "cancel-job", { jobId: "job-1", stopVersion: "b".repeat(64) }],
+    [{ action: "generate_segments", episodeId: "ep-1", segmentIds: ["s1"] }, "segments/generate", { episodeId: "ep-1", segmentIds: ["s1"] }],
+  ] as const) {
+    const result = await client.callTool({ name: "drama_pipeline_control", arguments: { dramaId: "d1", control } });
+    assert.equal(result.isError, undefined, textOf(result));
+    assert.match(calls.at(-1)!.path, new RegExp(suffix + "$"));
+    assert.deepEqual(calls.at(-1)?.body, body);
+  }
   const beforeStale = calls.length;
   const missingVersion = await client.callTool({ name: "drama_pipeline_control", arguments: { dramaId: "d1", control: { action: "retry_job", jobId: "job-1" } } });
   assert.equal(missingVersion.isError, true);
@@ -115,7 +131,7 @@ test("HTTP MCP exposes drama-studio pipeline, rescript and restyle tools with pa
 
   const rescript = JSON.parse(textOf(await client.callTool({ name: "drama_rescript_episode", arguments: { dramaId: "d1", episodeId: "ep-1", instruction: "重写" } })));
   assert.equal(rescript.dramaId, "d1");
-  assert.deepEqual(calls.at(-1)?.body, { episodeId: "ep-1", instruction: "重写" });
+  assert.deepEqual(calls.at(-1)?.body, { dramaId: "d1", episodeId: "ep-1", instruction: "重写" });
 
   const firstImpact = JSON.parse(textOf(await client.callTool({ name: "drama_restyle_impact", arguments: { dramaId: "d1", assetId: "a1", lookId: "look-1", pageSize: 2 } })));
   assert.equal(firstImpact.total, 3);

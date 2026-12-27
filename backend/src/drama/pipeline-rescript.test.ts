@@ -407,6 +407,9 @@ test("rescript 只登记 script，候选期间下游原作业与回执不变；�
             dedupeKey: oldSegment, payload: { episodeId: EP, segmentId: OLD_SEG } });
         f.store.succeed(oldSegment, { storageKey: "video:old" });
         const downstream = f.store.listJobs(DRAMA).filter(row => row.id !== id("script"));
+        const beforeWrongOwner = f.store.listJobs(DRAMA);
+        await assert.rejects(() => f.p.rescript(EP, { expectedDramaId: "another-drama" }), /EPISODE_DRAMA_MISMATCH/);
+        assert.deepEqual(f.store.listJobs(DRAMA), beforeWrongOwner);
         const first = await f.p.rescript(EP, { instruction: "写作技能要点", model: "plan-model-x" });
         assert.equal(first.resetJobs, 1);
         assert.deepEqual(f.store.listJobs(DRAMA).filter(row => row.id !== id("script")), downstream,

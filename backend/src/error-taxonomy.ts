@@ -85,6 +85,19 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   UNSUPPORTED_PRODUCTION_FORMAT: "input",
   MEDIA_MODE_PROMPT_ONLY: "input",
   // 冲突：目标正被占用或版本已变。定向回读后重算，不换 ID。
+  PIPELINE_RETRY_STALE: "conflict",
+  PIPELINE_STOP_STALE: "conflict",
+  REVIEW_VERSION_REQUIRED: "input",
+  REVIEW_OWNER_MISMATCH: "input",
+  EPISODE_DRAMA_MISMATCH: "input",
+  REVIEW_CONTENT_NOT_READY: "conflict",
+  REVIEW_CONTENT_CHANGED: "conflict",
+  REVIEW_OPERATION_CONFLICT: "input",
+  SCRIPT_REVIEW_STALE: "conflict",
+  SCRIPT_REVIEW_RECEIPT_INVALID: "conflict",
+  SCRIPT_REVIEW_RESOLVED: "conflict",
+  SCRIPT_REVIEW_NOT_FOUND: "input",
+  SCRIPT_REVIEW_NOT_SAVED: "transient",
   REVISION_CONFLICT: "conflict",
   TARGET_BUSY: "conflict",
   TARGET_OCCUPIED: "conflict",
@@ -192,6 +205,13 @@ function fixForCode(code: string, message: string, tool?: string): ErrorFix | un
       return { summary: "先在 Infinite Canvas 网页建立连接；Backend 原生 MCP 工具不依赖网页" };
     case "STALE_H3_PREVIEW":
       return { tool: "h3_preview_run", summary: "重新预检拿到新 planHash 后，用原 idempotencyKey 提交" };
+    case "REVIEW_VERSION_REQUIRED":
+    case "REVIEW_CONTENT_NOT_READY":
+    case "REVIEW_CONTENT_CHANGED":
+      return { summary: "读取当前分集审阅状态并明确核对后再确认，禁止自动批准新内容", tool: "drama_pipeline_status" };
+    case "SCRIPT_REVIEW_STALE":
+    case "SCRIPT_REVIEW_RECEIPT_INVALID":
+      return { summary: "重新读取原候选并核对，不自动采纳或重跑改编", tool: "drama_get_script_review" };
     case "REVISION_CONFLICT":
       return { summary: "定向回读当前 revision 与目标状态后重算，不要换 ID 重来" };
     case "H3_CLIP_OCCUPIED":

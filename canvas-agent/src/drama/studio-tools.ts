@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DRAMA_VIDEO_ASPECT_RATIOS, DRAMA_VIDEO_RESOLUTION_TIERS } from "./video-resolution.js";
+import { pipelineControlSchema, pipelineControlRequest, pipelineStatusPath, rewriteScriptSchema, PIPELINE_REWRITE_SCRIPT_PATH, scriptReviewTargetSchema, scriptReviewResolveSchema, scriptProposalReviewPath } from "./pipeline-api.js";
 
 /** 剧目制作台（/drama-studio）的原生 MCP 工具：复用 Backend 权威路由，不另建第二份数据。 */
 const dramaId = z.string().trim().min(1).describe("剧目 ID，来自 drama_create_project / drama_get_project");
@@ -7,26 +7,14 @@ const episodeId = z.string().trim().min(1).describe("分集 ID，来自 drama_li
 const assetId = z.string().trim().min(1).describe("资产 ID，来自资产库或造型面板");
 const lookId = z.string().trim().min(1).optional().describe("造型 ID；与 outfitId / pictureBindingId 对齐，省略时按造型别名解析");
 
-const pipelineControl = z.discriminatedUnion("action", [
-    z.object({ action: z.literal("generate_episode").describe("按当前分镜登记全集视频并自动合成，后台继续执行。重放须用原 operationId。"),
-        episodeId, operationId: z.string().uuid(), model: z.string().trim().min(1).optional(),
-        resolution: z.enum(DRAMA_VIDEO_RESOLUTION_TIERS).optional(), aspectRatio: z.enum(DRAMA_VIDEO_ASPECT_RATIOS).optional(),
-        forceRegenerate: z.boolean().default(false) }).strict(),
-    z.object({ action: z.literal("start"), reviewMode: z.enum(["auto", "sample", "every"]).default("auto"), mediaMode: z.enum(["auto", "manual"]).default("auto"), options: z.record(z.unknown()).optional().describe("运行期制作设置，原样透传，不落库") }),
-    z.object({ action: z.literal("pause") }),
-    z.object({ action: z.literal("resume") }),
-    z.object({ action: z.literal("approve"), episodeId }),
-    z.object({ action: z.literal("release"), target: z.enum(["assets", "episodes", "all"]).default("all") }),
-    z.object({ action: z.literal("retry_failed") }),
-    z.object({ action: z.literal("retry_job"), jobId: z.string().trim().min(1).describe("失败作业 ID：jobs[].id 或 segmentJobs[].jobId"), retryVersion: z.string().regex(/^[a-f0-9]{64}$/).describe("同一失败作业行的 retryVersion；若拒绝请重新读取状态") }),
-]);
-
 export const studioToolSchemas = {
     drama_pipeline_status: z.object({ dramaId, view: z.literal("episode_progress").optional().describe("与 episodeId 一起读取本集视频进度：按当前正式段汇总完成/生成中/等待/失败/过期计数、合成状态和首个失败；有整集登记批次时带 operationId，不返回日志"), episodeId: z.string().trim().min(1).optional().describe("只返回该集作业、段明细和段摘要；流水线总体计数仍为整部剧目"), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional(),
         // 段级明细（每集每段的提示词/视频记录）默认只给数量与状态分布；需要逐段时显式打开。
         segmentJobs: z.boolean().default(false).describe("是否返回段级明细（每集每段的提示词/视频记录）。默认 false 只回 segmentJobsSummary 的数量与状态分布；需要逐段核对时显式传 true，返回体会明显变大") }).strict(),
-    drama_pipeline_control: z.object({ dramaId, control: pipelineControl }).strict(),
-    drama_rescript_episode: z.object({ dramaId, episodeId, instruction: z.string().optional(), model: z.string().trim().min(1).optional() }).strict(),
+    drama_pipeline_control: z.object({ dramaId, control: pipelineControlSchema }).strict(),
+    drama_rescript_episode: rewriteScriptSchema.extend({ dramaId, episodeId }).strict(),
+    drama_get_script_review: scriptReviewTargetSchema,
+    drama_resolve_script_review: scriptReviewResolveSchema,
     drama_restyle_impact: z.object({ dramaId, assetId, lookId, groupId: z.string().trim().min(1).optional(), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional() }).strict(),
     drama_restyle_apply: z.object({ dramaId, assetId, lookId, groupId: z.string().trim().min(1).optional(), restyleSegments: z.boolean().default(true), submitGeneration: z.boolean().default(false).describe("默认 false；仅在用户明确授权重新生成媒体时传 true") }).strict(),
     drama_get_legacy_clips: z.object({ episodeId, pageSize: z.number().int().min(1).max(50).default(20), cursor: z.string().optional() }).strict(),
@@ -36,8 +24,10 @@ export type StudioToolName = keyof typeof studioToolSchemas;
 
 export const studioToolDescriptions: Record<StudioToolName, string> = {
     drama_pipeline_status: "只读读取剧目全自动流水线状态：运行/暂停状态、分集作业、闸门与失败计数。jobs 默认每页 20 条、最多 100 条，用 cursor 续读并给出 totalJobs 与 nextCursor；传 episodeId 仅回该集作业和段级数据，总体计数仍为整部剧目。段级明细（每集每段的提示词/视频记录）默认只回 segmentJobsSummary 的数量与状态分布，需要逐段核对时显式传 segmentJobs:true。手动重试使用同一失败行的 jobId（jobs 中为 id）及 retryVersion。页面「制作」tab 的进度与待处理卡片同源；不启动、不暂停、不生成。",
-    drama_pipeline_control: "控制剧目全自动流水线。generate_episode 按 episodeId 一次登记整集并自动合成，必填稳定 UUID operationId，可选 model、resolution、aspectRatio（缺省用剧目画幅）和 forceRegenerate。用 control.action 显式指定动作：start（可带 reviewMode/mediaMode/options）、pause、resume、approve（需 episodeId）、release（需 target）、retry_failed、retry_job（需 status 同一失败行返回的 jobId 与 retryVersion）。先读 drama_pipeline_status 核对当前状态与作业 ID；pause/resume 幂等。approve、release、retry_failed、retry_job 与重新改编/提示词重写一样属于「产出类」动作：暂停时会先过模型与预算门禁恢复制作，门禁失败则报错并保持暂停；只改内容的编辑不会自动恢复。retry_job 仅用于人工确认后绕过熔断上限。start 的 options 与原制作台设置同源。",
-    drama_rescript_episode: "按章编辑原文后对单集重新改编：重置该集 script/assets/prompts/video/render 作业并按新稿重拆，返回被重置的作业与本集状态。dramaId 只用于回执定位，不参与写入；不会改动其他分集。重新改编会把暂停/已完成的制作恢复为运行（仍不自动放行媒体）；预算或模型门禁失败时报错并保持暂停。",
+    drama_pipeline_control: "控制剧目制作流水线。先读 drama_pipeline_status；start 可指定 episodes、reviewMode、mediaMode、options；resume(scope=current|drama) 为显式恢复；pause 保持人工暂停。approve 必须携带当前 episodeReadiness.review 对应 kind、expectedFingerprint 和稳定 operationId，仅在用户确认当前内容后提交；revoke 撤销审批。generate_episode 带稳定 UUID operationId 和出片参数；generate_segments 指定 segmentIds；cancel_job 使用同一作业的 jobId 和段凭据 stopVersion；retry_job 使用 retryVersion；retry_failed、release、options、rewrite_prompts 均与制作台同源。单独的产出操作不解除整剧人工暂停。不要用整剧启动代替局部任务。",
+    drama_rescript_episode: "仅登记指定剧目与分集的改编候选；保留旧制作稿和成片到新拆镜完成。可传 instruction、model 和本集 options。改编阶段的临时执行范围仅限本集候选，不自动放行其他制作。",
+    drama_get_script_review: "读取待审改编候选及当前稿正文、operationId 和 reviewToken；只读，不发起模型请求。",
+    drama_resolve_script_review: "仅在明确核对候选后 apply 或 decline；使用原候选的 episodeId、jobId、operationId、reviewToken，冲突重新读取，不自动采纳。",
     drama_restyle_impact: "只读预览更换造型影响的分集与 Clip：targets 默认每页 20 条、最多 100 条，用 cursor 续读；hasVideo/inputOutdated/hasActiveTask 与制作台造型面板同源。lookId 优先按 outfitId/pictureBindingId 精确匹配，省略时按别名解析。",
     drama_restyle_apply: "把造型变更投影到受影响段：默认 restyleSegments=true 只标脏引用段、不提交媒体；submitGeneration 默认 false，只有用户明确授权重新生成视频时才传 true。返回 affectedSegments、跳过计数与 impact 摘要；用 drama_restyle_impact 回读。",
     drama_get_legacy_clips: "只读列出改编前留在画布 H3 节点里的旧 Clip 及其真实生成历史（generation_logs 与画布结果），按当前制作稿段身份排除仍在使用的 Clip。Vn 只编号成功且有视频产物的日志，失败保持无编号；旧 Clip 不与当前段建立归属，不提供设为当前。默认每页 20 条、最多 50 条，用 cursor 续读。",
@@ -48,28 +38,18 @@ export function studioToolRequest(name: StudioToolName, raw: unknown) {
     const base = `/drama/${encodeURIComponent(String(input.dramaId))}`;
     switch (name) {
         case "drama_pipeline_status": {
-            const query = new URLSearchParams({ segmentJobs: input.segmentJobs ? "1" : "0" });
-            if (input.episodeId) query.set("episodeId", input.episodeId);
-            if (input.view === "episode_progress") {
-                if (!input.episodeId || input.cursor || input.segmentJobs) throw new Error("整集进度需要 episodeId，不能同时分页或展开段明细");
-                query.set("view", input.view);
-            }
-            return { method: "GET" as const, path: `${base}/pipeline/status?${query}` };
+            if (input.view === "episode_progress" && (!input.episodeId || input.cursor || input.segmentJobs)) throw new Error("整集进度需要 episodeId，不能同时分页或展开段明细");
+            return { method: "GET" as const, path: pipelineStatusPath(input.dramaId, { segmentJobs: input.segmentJobs, episodeId: input.episodeId, view: input.view }) };
         }
-        case "drama_pipeline_control": {
-            const control = input.control as Record<string, any>;
-            const action = String(control.action);
-            if (action === "generate_episode") {
-                const { action: _, episodeId, ...delivery } = control;
-                return { method: "POST" as const, path: `${base}/pipeline/segments/generate`, body: { episodeId, delivery } };
-            }
-            const suffix = action === "retry_failed" ? "retry-failed" : action === "retry_job" ? "retry-job" : action;
-            const { action: _action, ...rest } = control;
-            return { method: "POST" as const, path: `${base}/pipeline/${suffix}`, body: rest };
-        }
-        case "drama_rescript_episode": {
-            const { dramaId: _dramaId, ...body } = input;
-            return { method: "POST" as const, path: "/drama/pipeline/script/rewrite", body };
+        case "drama_pipeline_control":
+            return pipelineControlRequest(input.dramaId, input.control);
+        case "drama_rescript_episode":
+            return { method: "POST" as const, path: PIPELINE_REWRITE_SCRIPT_PATH, body: input };
+        case "drama_get_script_review":
+            return { method: "GET" as const, path: scriptProposalReviewPath(input.episodeId, input.jobId) };
+        case "drama_resolve_script_review": {
+            const { episodeId, jobId, ...body } = input;
+            return { method: "POST" as const, path: scriptProposalReviewPath(episodeId, jobId), body };
         }
         case "drama_restyle_impact": {
             const query = new URLSearchParams({ pageSize: String(input.pageSize) });
@@ -156,6 +136,7 @@ export function studioWriteReceipt(name: StudioToolName, input: Record<string, a
     const envelope = response && typeof response === "object" ? response as Record<string, any> : {};
     const { ok, ...rest } = envelope;
     const dramaId = String(input.dramaId || "");
+    if (name === "drama_resolve_script_review") return { ...envelope, tool: name, nextRead: { tool: "drama_get_episode", input: { episodeId: input.episodeId } } };
     const nextRead = name === "drama_restyle_apply"
         ? { tool: "drama_restyle_impact", input: { dramaId, assetId: input.assetId, lookId: input.lookId, groupId: input.groupId, pageSize: 20 } }
         : { tool: "drama_pipeline_status", input: { dramaId, ...(input.control?.action === "generate_episode" ? {episodeId: input.control.episodeId, view: "episode_progress"} : {}) } };

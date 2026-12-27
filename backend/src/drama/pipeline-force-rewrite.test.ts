@@ -251,6 +251,8 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
 test("rewritePrompts(episodeId)：从 episode 查 dramaId，再以 forceRewrite 重写已有提示词", async () => {
     const f = await fixture();
     try {
+        await assert.rejects(() => f.p.rewritePrompts(EP, [0], "another-drama"), /EPISODE_DRAMA_MISMATCH/);
+        assert.equal(f.state.generationCalls, 0);
         const result = await (f.p as any).rewritePrompts(EP);
         assert.deepEqual(result, { segments: 1, written: 1, skipped: 0 });
         assert.ok(f.state.episodeReads >= 1, "通过 episode 查询拿到所属 dramaId");

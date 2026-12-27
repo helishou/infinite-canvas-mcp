@@ -1,3 +1,5 @@
+import type { ReviewReceipt, PromptReadiness, ReviewSegment, EpisodeReadiness, ReviewProjection } from "@basketikun/canvas-agent/drama/pipeline-api";
+export type { ReviewReceipt, PromptReadiness, ReviewSegment, EpisodeReadiness, ReviewProjection };
 import { createHash } from "node:crypto";
 import { canonicalProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { JobRow } from "../pipeline-store.js";
@@ -43,25 +45,6 @@ export function reviewSegmentFingerprint(source: Record<string, any>, segment: R
         contentMedia(authoritativeReferences), editGeneration ?? 0,
     ]);
 }
-
-export type PromptReadiness = "ready" | "writing" | "queued" | "missing" | "stale" | "failed" | "unverifiable";
-export type ReviewSegment = {
-    segmentId: string; number: number; clipId?: string; nodeId?: string;
-    promptState: PromptReadiness; hasSavedPrompt: boolean; contentFingerprint?: string;
-    issues: Array<{ code: string; message: string; severity: "blocking" | "warning" }>;
-};
-export type EpisodeReadiness = {
-    episodeId: string; contentFingerprint: string | null; total: number;
-    counts: Record<PromptReadiness, number>; segments: ReviewSegment[];
-    ready: boolean;
-};
-export type ReviewReceipt = { operationId: string; dramaId: string; episodeId: string; kind: "content" | "sample";
-    fingerprint: string; segments: Record<string, string>; approvedAt: string; revokedAt?: string | null };
-export type ReviewProjection = EpisodeReadiness & {
-    review: { state: "not_required" | "not_ready" | "pending" | "approved" | "changed" | "unverifiable";
-        required: boolean; action: "none" | "approve_content" | "approve_sample"; approvedFingerprint?: string;
-        sampleWaiting?: boolean; blockingSegmentIds: string[]; expectedFingerprint?: string };
-};
 
 export function projectEpisodeReadiness(episodeId: string, inputs: PromptInputs | undefined,
     writers: ReadonlyMap<string, JobRow> = new Map()): EpisodeReadiness {

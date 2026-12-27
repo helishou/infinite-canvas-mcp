@@ -1,3 +1,4 @@
+import { SCRIPT_REVIEW_SUFFIX, scriptReviewDecisionSchema as reviewDecisionSchema } from "@basketikun/canvas-agent/drama/pipeline-api";
 import type { Router } from "express";
 import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
@@ -457,11 +458,6 @@ export const scriptBodySchema = z.object({
  */
 const SCRIPT_PROPOSAL_SCOPE = "script-proposal";
 type ScriptProposal = Awaited<ReturnType<typeof proposeEpisodeScript>>;
-const reviewDecisionSchema = z.object({
-    operationId: z.string().trim().min(1),
-    reviewToken: z.string().regex(/^[a-f0-9]{64}$/),
-    decision: z.enum(["apply", "decline"]),
-}).strict();
 type ScriptReviewDecision = z.infer<typeof reviewDecisionSchema>;
 class ScriptReviewError extends Error {
     constructor(readonly status: number, readonly code: string, message: string) {
@@ -531,13 +527,13 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
             console.error("[script-proposal-review] decision failed", error instanceof Error ? error.message : String(error));
         }
     };
-    router.get<Record<string, string>>(`${base}/script-proposal-review/:jobId`, (req, res) => {
+    router.get<Record<string, string>>(`${base}${SCRIPT_REVIEW_SUFFIX}`, (req, res) => {
         try {
             const { episode, job, operationId, reviewToken, candidate, current } = readLiveScriptReview(db, pipeline, String(req.params.episodeId), String(req.params.jobId));
             res.json({ ok: true, episodeId: episode.id, jobId: job.id, operationId, reviewToken, candidate, current });
         } catch (error) { respondReviewError(res, error); }
     });
-    router.post<Record<string, string>>(`${base}/script-proposal-review/:jobId`, (req, res) => {
+    router.post<Record<string, string>>(`${base}${SCRIPT_REVIEW_SUFFIX}`, (req, res) => {
         const parsed = reviewDecisionSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "候选确认参数无效。" });
         const { operationId, reviewToken, decision } = parsed.data;

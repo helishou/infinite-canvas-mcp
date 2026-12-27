@@ -45,8 +45,12 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(!names.has("production_diagnose_clips"));
         assert.ok(!names.has("production_compile"));
         assert.ok(!names.has("production_apply_compilation"));
-        const expectedCounts = { full: 160, canvas: 79, h3: 75, production: 95, diagnostics: 49 } as const;
+        const expectedCounts = { full: 162, canvas: 83, h3: 79, production: 103, diagnostics: 53 } as const;
         assert.equal(tools.length, expectedCounts[profile], `${profile} catalog size`);
+        for (const name of ["drama_pipeline_status", "drama_get_script_review"]) assert.ok(names.has(name), `${profile} missing ${name}`);
+        for (const name of ["drama_pipeline_control", "drama_resolve_script_review"]) {
+            assert.equal(names.has(name), profile === "full" || profile === "production", `${profile} write scope for ${name}`);
+        }
         if (profile === "full") {
             const imageOps = await client.callTool({ name: "canvas_image_ops", arguments: { op: "colors", storageKey: "image:fixture" } });
             assert.notEqual(imageOps.isError, true);

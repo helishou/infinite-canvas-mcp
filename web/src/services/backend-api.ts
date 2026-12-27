@@ -1,6 +1,7 @@
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
 /** 总后台 API client（Web 端）。 */
 
+import { pipelineRequest, pipelineStatusPath, startSchema, PIPELINE_REWRITE_SCRIPT_PATH, type PipelineOptions, type PipelineStartInput, type PipelineDelivery, type VersionedApproval, type PipelineRewriteScript, type PipelineAction, type ScriptProposalReview, type ScriptReviewDecisionInput, scriptProposalReviewPath } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { backendConnection } from "@/lib/backend-connection";
 import { coalesceInFlightRequest } from "@/lib/in-flight-request";
@@ -1658,7 +1659,7 @@ export type DramaPipelineStatus = {
     byStage?: Record<string, number>;
     /** 闸门放行记录（backend 持久化表，重启后恢复）：已 approve 的 episodeId / 已 release 的 target。 */
     approvals?: string[];
-    episodeReadiness?: Record<string, import("../pages/drama-studio/studio-review-banner").EpisodeReviewReadiness>;
+    episodeReadiness?: Record<string, import("@basketikun/canvas-agent/drama/pipeline-api").EpisodeReviewReadiness>;
     releasedMedia?: string[];
     /** 制作设置「样片模式」：第 1 集视频阶段也需人工 approve。 */
     sampleMode?: boolean;
@@ -1667,62 +1668,48 @@ export type DramaPipelineStatus = {
     budget?: { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits?: number; exceeded: boolean };
 };
 
-export type DramaPipelineStartOptions = {
-    storyboardModel?: string; assetExtractModel?: string; videoPromptModel?: string; planModel?: string;
-    imageResolution?: "1k" | "2k" | "4k"; sampleMode?: boolean;
-    textThinking?: { plan?: string; storyboard?: string; extract?: string; prompt?: string };
-    videoModel?: string; referenceLimit?: number; independent?: boolean;
-    /** 参考图模型按资产类型写入各集 production.settings.imageModelsByKind。 */
-    imageModelsByKind?: { character?: string; scene?: string; prop?: string };
-    storyboardRules?: {
-        episodeSeconds?: number; segmentRange?: { min: number; max: number };
-        dialogueDensity?: string; transitionMode?: string; transitionMs?: number; pacing?: string;
-    };
-    /** 影策单值并发：后端 text/image/video/render 四池各自按它独立计数（1-16）。 */
-    concurrency?: number;
-    /** 参考图提示词模板（角色/场景/道具/默认）：空则后端用内置方案模板拼装。 */
-    assetPromptTemplates?: { default?: string; character?: string; scene?: string; prop?: string };
-    /** 写作技能引用（plan/extract/storyboard/prompt）：后端按 name 读 SKILL.md 方法要点注入对应生成步骤。 */
-    textSkills?: {
-        plan?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        extract?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        storyboard?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        prompt?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-    };
-};
-export function startDramaPipeline(dramaId: string, opts?: { reviewMode?: string; mediaMode?: string; options?: DramaPipelineStartOptions; episodes?: string[] }) {
-    return request<{ ok: boolean; [k: string]: unknown }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/start`, {
+function callPipeline<A extends PipelineAction>(
+    dramaId: string, action: A, body: Parameters<typeof pipelineRequest<A>>[2], options?: { signal?: AbortSignal },
+) {
+    const command = pipelineRequest(dramaId, action, body);
+    return <T>() => request<T>(command.method, command.path, command.body, options);
+}
+
+export type DramaPipelineStartOptions = PipelineOptions;
+export function startDramaPipeline(dramaId: string, opts?: Omit<PipelineStartInput, "options"> & { options?: Omit<PipelineOptions, "videoResolution"> & { videoResolution?: string } }) {
+    // Stored settings may predate this contract. Validate instead of silently
+    // substituting a different resolution or sending an impossible request.
+    const parsed = startSchema.safeParse({
         reviewMode: opts?.reviewMode ?? "auto", mediaMode: opts?.mediaMode ?? "auto",
         ...(opts?.options ? { options: opts.options } : {}),
         ...(opts?.episodes?.length ? { episodes: opts.episodes } : {}),
     });
+    if (!parsed.success) return Promise.reject(new Error(parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ")));
+    return callPipeline(dramaId, "start", parsed.data)<{ ok: boolean; [k: string]: unknown }>();
 }
 /** 制作设置保存后热更新剧目运行选项；视频模型会同步写进各分集 H3 Clip。 */
 export function updateDramaPipelineOptions(dramaId: string, options: Record<string, unknown>) {
-    return request<{ ok: boolean; appliedSegments?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/options`, { options });
+    return callPipeline(dramaId, "options", { options })<{ ok: boolean; appliedSegments?: number }>();
 }
 export function pauseDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/pause`, {});
+    return callPipeline(dramaId, "pause", {})<{ ok: boolean }>();
 }
 export function resumeDramaPipeline(dramaId: string, scope: "current" | "drama" = "current") {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/resume`, { scope });
+    return callPipeline(dramaId, "resume", { scope })<{ ok: boolean }>();
 }
 export function fetchDramaPipelineStatus(dramaId: string) {
-    return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline/status`);
+    return request<DramaPipelineStatus>("GET", pipelineStatusPath(dramaId));
 }
 /** 兼容历史入口：与 status 同样过滤已删除和已归档集，仅将 jobs 截为末 120 条。 */
 export function fetchDramaPipelineHistory(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline?history=1`);
 }
-export function approveDramaPipelineEpisode(dramaId: string, episodeId: string, review: { kind: "content" | "sample"; expectedFingerprint: string; operationId: string }) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId, ...review });
+export function approveDramaPipelineEpisode(dramaId: string, episodeId: string, review: Omit<VersionedApproval, "episodeId">) {
+    return callPipeline(dramaId, "approve", { episodeId, ...review })<{ ok: boolean }>();
 }
 /** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
-export function generateDramaPipelineEpisode(dramaId: string, episodeId: string, delivery: {
-    operationId: string; resolution?: string; aspectRatio?: "16:9" | "9:16"; model?: string; forceRegenerate: boolean;
-}) {
-    return request<{ ok: boolean; requested: number; renderJobId: string; replayed?: boolean }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, delivery });
+export function generateDramaPipelineEpisode(dramaId: string, episodeId: string, delivery: PipelineDelivery) {
+    return callPipeline(dramaId, "generate_segments", { episodeId, delivery })<{ ok: boolean; requested: number; renderJobId: string; replayed?: boolean }>();
 }
 /** 整集后台生成进度：只读本轮登记的段作业计数、合成状态与首个失败；没有整集运行返回 null。 */
 export type DramaEpisodeRunProgress = {
@@ -1734,43 +1721,30 @@ export type DramaEpisodeRunProgress = {
 };
 export function fetchDramaEpisodeRunProgress(dramaId: string, episodeId: string, options?: { signal?: AbortSignal }) {
     return request<{ ok: boolean; progress: DramaEpisodeRunProgress | null }>("GET",
-        `/drama/${encodeURIComponent(dramaId)}/pipeline/status?view=episode_progress&episodeId=${encodeURIComponent(episodeId)}`, undefined, options);
+        pipelineStatusPath(dramaId, { view: "episode_progress", episodeId }), undefined, options);
 }
 
 export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[], options?: { signal?: AbortSignal }) {
-    return request<{ ok: boolean; requested: number; created: number; reused: number }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds }, options);
+    return callPipeline(dramaId, "generate_segments", { episodeId, segmentIds }, options)<{ ok: boolean; requested: number; created: number; reused: number }>();
 }
 export function releaseDramaPipelineMedia(dramaId: string, target: "assets" | "episodes" | "all" = "all") {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/release`, { target });
+    return callPipeline(dramaId, "release", { target })<{ ok: boolean }>();
 }
 export function retryFailedDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean; requeued?: number; skippedByLimit?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-failed`, {});
+    return callPipeline(dramaId, "retry_failed", {})<{ ok: boolean; requeued?: number; skippedByLimit?: number }>();
 }
 /** 人工确认的单作业重试：显式重置 attempt 绕过熔断上限（自动 retryFailed 不会重排超限作业）。 */
 export function retryDramaPipelineJob(dramaId: string, jobId: string, retryVersion?: string) {
-    return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId, retryVersion });
+    return callPipeline(dramaId, "retry_job", { jobId, retryVersion })<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>();
 }
 /** 段作业须携带打开详情时的执行凭据；旧的集级排队作业仅按 jobId 取消。 */
 export function cancelDramaPipelineJob(dramaId: string, jobId: string, stopVersion?: string) {
-    return request<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId, stopVersion });
+    return callPipeline(dramaId, "cancel_job", { jobId, stopVersion })<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>();
 }
 /** A script candidate is durable and addressed by episode, script job and operation. */
-export type DramaScriptProposalReview = {
-    ok: boolean;
-    episodeId: string;
-    jobId: string;
-    operationId: string;
-    reviewToken: string;
-    candidate: { text: string; synopsis: string; hook?: string; cliffhanger?: string };
-    current: { fullPlot: string; synopsis: string };
-};
-export type DramaScriptProposalDecision = "apply" | "decline";
+export type DramaScriptProposalReview = ScriptProposalReview;
+export type DramaScriptProposalDecision = ScriptReviewDecisionInput["decision"];
 
-function scriptProposalReviewPath(episodeId: string, jobId: string) {
-    return `/drama/episodes/${encodeURIComponent(episodeId)}/script-proposal-review/${encodeURIComponent(jobId)}`;
-}
 export function fetchDramaScriptProposalReview(episodeId: string, jobId: string, signal?: AbortSignal) {
     return request<DramaScriptProposalReview>("GET", scriptProposalReviewPath(episodeId, jobId), undefined, { signal });
 }
@@ -1780,8 +1754,8 @@ export function resolveDramaScriptProposalReview(review: DramaScriptProposalRevi
         { operationId: review.operationId, reviewToken: review.reviewToken, decision });
 }
 /** 按章编辑原文后重新改编：后端先接纳 script 并保留现有制作，成功重拆同步后才更新下游。 */
-export function rewriteDramaEpisodeScript(episodeId: string, opts?: { instruction?: string; model?: string; options?: Record<string, unknown> }) {
-    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string; manualRescriptId?: string; jobId?: string }>("POST", "/drama/pipeline/script/rewrite", {
+export function rewriteDramaEpisodeScript(episodeId: string, opts?: Omit<PipelineRewriteScript, "episodeId" | "dramaId">) {
+    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string; manualRescriptId?: string; jobId?: string }>("POST", PIPELINE_REWRITE_SCRIPT_PATH, {
         episodeId,
         ...(opts?.instruction ? { instruction: opts.instruction } : {}),
         ...(opts?.model ? { model: opts.model } : {}),

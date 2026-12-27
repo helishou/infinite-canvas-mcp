@@ -66,7 +66,7 @@ async function storyBeatsFixture(t: TestContext) {
         modelGate = () => { entered.resolve(); return release.promise; };
         return { entered: entered.promise, release: () => { modelGate = undefined; release.resolve(); } };
     };
-    return { db, service, req, mcp, events, url: config.url, count: () => calls, holdModel,
+    return { db, service, req, mcp, client, events, url: config.url, count: () => calls, holdModel,
         nextProposalRequest: () => new Promise<void>(resolve => { onProposalRequest = () => { onProposalRequest = undefined; resolve(); }; }) };
 }
 
@@ -294,8 +294,16 @@ test("真实 HTTP 分场候选采纳：授权/身份/CAS/原作业及成片回�
     const refreshed = await f.req("GET", reviewUrl);
     assert.equal(refreshed.status, 200); assert.notEqual(refreshed.json.reviewToken, body.reviewToken);
     const chosen = { ...body, reviewToken: refreshed.json.reviewToken };
-    const applied = await f.req("POST", reviewUrl, chosen);
-    assert.equal(applied.status, 200, JSON.stringify(applied.json));
+    const reviewMcp = await f.client.callTool({name:"drama_get_script_review",arguments:{episodeId:"ep",jobId}});
+    assert.equal(reviewMcp.isError,undefined);
+    const modelRead=JSON.parse(String((reviewMcp.content as any[])[0].text));
+    assert.equal(modelRead.reviewToken,refreshed.json.reviewToken);
+    assert.deepEqual(modelRead.candidate,refreshed.json.candidate);
+    const staleMcp = await f.client.callTool({name:"drama_resolve_script_review",arguments:{episodeId:"ep",jobId,...body}});
+    assert.equal(staleMcp.isError,true);
+    assert.equal(JSON.parse(String((staleMcp.content as any[])[0].text)).error.code,"SCRIPT_REVIEW_STALE");
+    const applied = await f.client.callTool({name:"drama_resolve_script_review",arguments:{episodeId:"ep",jobId,...chosen}});
+    assert.equal(applied.isError,undefined,JSON.stringify(applied.content));
     assert.equal(f.db.getDramaEpisode("ep")?.fullPlot, result.json.text.trim());
     assert.equal(f.db.getDramaEpisode("ep")?.synopsis, result.json.synopsis.trim() || result.json.text.trim());
     assert.deepEqual(f.service.get("ep"), currentProduction);

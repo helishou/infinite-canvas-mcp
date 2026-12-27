@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/production-contract";
-import { DRAMA_VIDEO_RESOLUTION_TIERS, dramaVideoResolutionShortSide, type DramaVideoAspectRatio } from "@basketikun/canvas-agent/drama/video-resolution";
+import { DRAMA_VIDEO_RESOLUTION_TIERS, dramaVideoResolutionShortSide, type DramaVideoResolutionTier, type DramaVideoAspectRatio } from "@basketikun/canvas-agent/drama/video-resolution";
 import { modelOptionLabel, selectableModelsByCapability, useConfigStore, VIDEO_CONCAT_MODEL, type ReasoningEffort } from "@/stores/use-config-store";
 import { cn } from "@/lib/utils";
 
@@ -56,7 +56,7 @@ export function reviewPolicyForMode(mode: (typeof REVIEW_POLICY_MODES)[number], 
 }
 
 /** 剧目级视频分辨率档位（短边像素）+「模型默认」；档位真值来自共享 drama/video-resolution 模块。 */
-export const VIDEO_RESOLUTION_OPTIONS: Array<{ value: string; label: string }> = [
+export const VIDEO_RESOLUTION_OPTIONS: Array<{ value: DramaVideoResolutionTier | ""; label: string }> = [
     { value: "", label: "模型默认" },
     ...DRAMA_VIDEO_RESOLUTION_TIERS.map((tier) => ({ value: tier, label: tier })),
 ];

@@ -1,3 +1,4 @@
+import { PIPELINE_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { MAX_TOOL_OUTPUT_BYTES } from "./mcp-payload-limit.js";
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { compileH3Submission } from "./canvas/h3-clip-compilation.js";
@@ -8,6 +9,7 @@ import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolR
 import { isH3ProductionNodeForOwner } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -179,48 +181,41 @@ async function createBackendMcpInstance(
   installMcpStageActivity(server);
   const context = buildPluginMcpContext(directBackend, backendComfy);
   const registry = new PluginMcpRegistry(server, context, visible);
-  const schemas = toolNames.filter(visible).map(name => ({ name, description: schemaMode === "compact" && name === "production_edit" ? COMPACT_EDIT_DESCRIPTION : toolDescriptions[name], schema: zodToolContract(schemaMode === "compact" && name === "production_edit" ? compactProductionEditSchema : toolInputSchemas[name]) }));
+  // Hash the actual registration catalog, including compatibility and Studio tools
+  // which are not in the generic toolNames inventory.
+  const registeredSchemas = new Map<string, unknown>();
+  let captureStaticSchemas = true;
+  const registrationTarget = server as unknown as { registerTool: McpToolRegistration };
+  const registerContractTool = registrationTarget.registerTool.bind(server);
+  registrationTarget.registerTool = (name, options, handler) => {
+    const tool = registerContractTool(name, options, handler);
+    if (captureStaticSchemas && visible(name)) {
+      const entry = recordOf(options);
+      const schema = entry.inputSchema;
+      runtime = undefined;
+      registeredSchemas.set(name, { name, description: entry.description, schema: schema ? toJsonSchemaCompat(schema && typeof schema === "object" && !("_def" in schema) && !("_zod" in schema) ? z.object(schema as z.ZodRawShape) : schema as z.ZodTypeAny, { strictUnions: true, pipeStrategy: "input" }) : null });
+    }
+    return tool;
+  };
   let runtimeRevision = -1;
   let runtime: Record<string, unknown> | undefined;
   state.runtimeInfo = () => {
     if (runtime && runtimeRevision === registry.contractRevision) return runtime;
     const pluginTools = registry.contractSnapshot().map(plugin => ({ ...plugin, tools: plugin.tools.filter(tool => visible(tool.id)) }));
     const h3 = pluginTools.find(plugin => plugin.id === "minimax-h3");
-    const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ schemas, plugins: pluginTools })).digest("hex");
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ schemas: [...registeredSchemas.entries()].sort(([a], [b]) => a.localeCompare(b)), plugins: pluginTools })).digest("hex");
     runtimeRevision = registry.contractRevision;
-    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
+    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, pipelineApiContractVersion: PIPELINE_API_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
   };
   installMcpToolObservability(server, state, recordEvent, backendApi);
   registerBackendCanvasTools(server, config, backendApi, state, recordEvent, getBrowserActiveProjectId);
   registerDirectComfyTools(server, backendApi);
   registerAgentSessionCompatibilityTools(server, config);
+  captureStaticSchemas = false;
   const declarations = await loadPluginDeclarations(config, reader);
   await registry.apply(declarations);
   pluginDeclarationFingerprints.set(registry, crypto.createHash("sha256").update(JSON.stringify(declarations)).digest("hex"));
   return { server, registry, profile, schemaMode };
-}
-
-function zodToolContract(value: unknown, seen = new Set<object>()): unknown {
-  if (!value || typeof value !== "object") return value;
-  if (seen.has(value)) return "[circular]";
-  seen.add(value);
-  const schema = value as { description?: string; _def?: Record<string, unknown> };
-  const definition = schema._def || {};
-  const shapeValue = definition.shape;
-  const shape = typeof shapeValue === "function" ? (shapeValue as () => Record<string, unknown>)() : recordOf(shapeValue);
-  const items = definition.type || definition.innerType;
-  const options = Array.isArray(definition.options) ? definition.options : undefined;
-  const properties = Object.keys(shape).sort().map(key => [key, zodToolContract(shape[key], seen)]);
-  return {
-    type: definition.typeName || "unknown",
-    ...(schema.description ? { description: schema.description } : {}),
-    ...(properties.length ? { properties } : {}),
-    ...(items && typeof items === "object" ? { item: zodToolContract(items, seen) } : {}),
-    ...(options ? { options: options.map(option => zodToolContract(option, seen)) } : {}),
-    ...(Array.isArray(definition.values) ? { values: definition.values } : {}),
-    ...(definition.unknownKeys ? { unknownKeys: definition.unknownKeys } : {}),
-    ...(Array.isArray(definition.checks) ? { checks: definition.checks.map(check => recordOf(check).kind) } : {}),
-  };
 }
 
 async function refreshPluginDeclarations(
@@ -2125,7 +2120,7 @@ function registerBackendCanvasTools(
   };
   for (const name of studioToolNames) {
     server.registerTool(name, { description: descriptionOf(name), inputSchema: schemaOf(name) as any }, async (rawInput: Record<string, unknown>) => {
-      const raw = stripTransportArgs(rawInput);
+      const raw = schemaOf(name).parse(stripTransportArgs(rawInput)) as Record<string, any>;
       let value: unknown;
       if (name === "drama_get_legacy_clips") {
         const input = schemaOf(name).parse(raw) as Record<string, any>;
@@ -4517,7 +4512,7 @@ function classifyToolError(
     ? `${productionDiagnostics.length > 1 ? `共 ${productionDiagnostics.length} 处问题；` : ""}${String(editFailure.message)}`
     : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
-  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED"].includes(backendError.code || "") ? backendError.code : undefined;
+  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED", "REVIEW_VERSION_REQUIRED", "REVIEW_CONTENT_NOT_READY", "REVIEW_CONTENT_CHANGED", "REVIEW_OPERATION_CONFLICT", "REVIEW_OWNER_MISMATCH", "EPISODE_DRAMA_MISMATCH", "SCRIPT_REVIEW_STALE", "SCRIPT_REVIEW_RECEIPT_INVALID", "SCRIPT_REVIEW_RESOLVED", "SCRIPT_REVIEW_NOT_FOUND", "SCRIPT_REVIEW_NOT_SAVED", "PIPELINE_RETRY_STALE", "PIPELINE_STOP_STALE"].includes(backendError.code || "") ? backendError.code : undefined;
   const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH", "SERVICE_UNAVAILABLE"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
@@ -4584,6 +4579,9 @@ function classifyToolError(
     ? error.issues.map(issue => compactEditOperationForIssue(input, issue.path)).find(Boolean) : undefined;
   const suggestedAction = compactOperation
     ? { tool: "production_get_contract", input: { operationType: compactOperation, ...(compactOperation === "patch_director_source" ? { includePatchFields: true } : {}) }, action: "本次未提交，只有 issues 里列出的这几处字段不合格；按 issues 的 path/unexpectedKeys 改完可直接用原 operationId 与同一 expectedRevision 重提，不需要重读合同或整份源稿。" }
+    : domainCode?.startsWith("SCRIPT_REVIEW_") ? { tool: "drama_get_script_review", input: { episodeId: input.episodeId, jobId: input.jobId }, action: "重新核对原候选，不自动采纳或重跑改编。" }
+    : domainCode?.startsWith("PIPELINE_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || ""), segmentJobs: true }, action: "重新核对当前作业身份及版本，再决定停止或重试。" }
+    : domainCode?.startsWith("REVIEW_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || "") }, action: "读取当前审阅状态并重新核对；不得自动批准变化后的内容。" }
     : productionNextActions.length ? productionNextActions[0] : commandCode === "OPERATION_ID_REUSED" || commandCode === "MCP_COMMAND_MISMATCH" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE"
     ? { tool: "mcp_get_command_receipt", input: { operationId: String(input.operationId || "") } }
     : cancelled

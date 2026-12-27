@@ -243,7 +243,7 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 - 补充严格对齐验收：刷新后从后端 `status.pipelineState` 读到 draft/running/paused/completed（不再由集进度猜）；draft 点顶栏开始制作后才有流水线记录。已完成制作后只改制作稿内容应交回调度；暂停中改内容仍保持暂停。直接调用参考图重做的 HTTP/MCP 接口（不经过制作台按钮）也应先恢复暂停再出图。
 
-- 制作台暂停/恢复流转：点「暂停」后横幅出现，3s 内后端真值同步；横幅显示真实暂停原因（如预算耗尽）而非默认话术。此时点「重新改编」应自动继续制作并完成重拆镜（队列出现 script 作业并派发，横幅消失）；点「生成视频」「全部生成视频」「放行媒体」「确认样片」「全部重试」「重做参考图」「合成成品」同样先自动恢复再执行。预算耗尽或模型缺失时应就地报错且保持暂停，不能提示「已恢复」；调高预算后点继续应真恢复。未开始制作（无流水线记录）时顶栏显示「开始制作」，不会凭空造出暂停态；有记录时分别为「继续制作/暂停」。待处理页出现「制作已暂停」分组且按钮是「去设置」。只改剧本/镜头/设定/增删集仍保持暂停。有在跑批次时点暂停/继续也要同步全自动流水线。MCP `drama_pipeline_control` 的 approve/release/retry 也应恢复暂停。
+- 制作台与 MCP 的手动暂停：暂停后只停止自动派发，在途按真实终态收敛；单段生成、审批、放行、重试与改编不得自动恢复整剧。只有明确 start/resume 才扩展执行范围。单集改编候选可临时独立执行并恢复原暂停状态。
 
 - 按影策口径收掉删除设定：项目资产右栏不再出现「删除设定」按钮，改为说明「设定本体不可删除；造型可在造型页删除，声音可在上方清除；共享资产请在共享画布处理」。造型页仍可删除造型，并确认引用它的镜头回到角色本体、受影响段按 restyle 开关标脏；声音选择仍可清除绑定。
 
@@ -259,7 +259,7 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 - 剧目原文以章节为唯一真值：在剧目里先「按章编辑」改某章正文并保存，再点「按原文批量建集」——新建集应带改后的章节正文，而不是最初导入的全文（全文与章节内容有差异时可明显区分）。改编/拆镜同样用改后的章节正文。原文对照区只显示「按章编辑」，不再有「全文」编辑按钮；原文页签提示仅作导入留档。已有剧目的原文与章节数据不被本次改动清除。
 
-- MCP 对接剧目制作台：在连接到本地 Backend 的 Agent/MCP 会话中，先 `drama_pipeline_status` 看状态与作业（按集过滤与分页），用 `drama_pipeline_control` 的 start/pause/resume/approve/release/retry_failed/retry_job 核对制作台按钮的同一效果；`drama_rescript_episode` 后确认只有目标集重拆、其他集不变；`drama_restyle_impact` 能按 lookId 预览影响集，`drama_restyle_apply` 默认只标脏不提交媒体，显式 submitGeneration 才生成；`drama_get_legacy_clips` 只列改编前仍有产物的旧 Clip，不把它们归属到当前段。工作台读取可用 `production_get_workbench` 的 targetName 按页面名称定位（同名要改用 targetId），`site_navigate` 传 `production:{kind:"episode",id,workId,view:"studio"}` 直达剧目制作台。改动同名目标、并发改编与重复提交时的身份/回执也要核对。
+- MCP 对接剧目制作台：在连接到本地 Backend 的 Agent/MCP 会话中，先 `drama_pipeline_status` 看状态与作业（按集过滤与分页），用 `drama_pipeline_control` 的 start/pause/resume/approve/revoke/release/retry_failed/retry_job/cancel_job/generate_segments/options/rewrite_prompts 核对制作台按钮的同一效果；`drama_rescript_episode` 后确认只有目标集重拆、其他集不变；`drama_restyle_impact` 能按 lookId 预览影响集，`drama_restyle_apply` 默认只标脏不提交媒体，显式 submitGeneration 才生成；`drama_get_legacy_clips` 只列改编前仍有产物的旧 Clip，不把它们归属到当前段。工作台读取可用 `production_get_workbench` 的 targetName 按页面名称定位（同名要改用 targetId），`site_navigate` 传 `production:{kind:"episode",id,workId,view:"studio"}` 直达剧目制作台。改动同名目标、并发改编与重复提交时的身份/回执也要核对。 审阅必须携带当前 kind、expectedFingerprint、operationId；start 可带 episodes，resume 可指定 scope，段取消须携带 stopVersion。旧审批工具参数不能绕过版本校验。 改编候选由 drama_get_script_review 读取，以 drama_resolve_script_review 显式采纳或放弃；旧 reviewToken 拒绝。
 
 - 场景等制作资产出图后自动回写制作台：在设定详情点「生成参考图」（或用「一键准备全部」），出图完成后无需再手动采用，资产卡应变为已生成，缩略图与实体节点的 sceneImage / characterImages / propImage 都显示新图；共享资产写共享画布 canonical 节点并传播到消费分集。出图失败或无归档媒体时不写回。另核对已有真实归档图但状态字段缺失的历史资产，不再被「一键准备全部」当成待生成反复准备、覆盖提示词。
 
