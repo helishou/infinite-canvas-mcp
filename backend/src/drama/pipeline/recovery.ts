@@ -21,7 +21,7 @@ type Recovery =
 
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
-        | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
+        | "requeue" | "markPaused" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
         | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "settleAbsentStandaloneVideo" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure" | "finishManualRescriptFailure" | "job">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
@@ -172,6 +172,19 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
     const { store } = ports;
     for (const job of store.listJobs(dramaId, ["queued", "running"])) {
         const payload = store.jobPayload(job);
+        // Assets is a fanout, not a single provider task. Its newest task cannot
+        // establish completion of the entire episode. Re-enter the idempotent
+        // executor after losing the in-process claim; durable shared image
+        // intents independently observe original tasks and preserve charges.
+        if ((job.kind === "assets" && payload.sharedImageRecovery === true || job.kind === "plan" && payload.sharedScanRecovery === true)
+            && job.status === "running" && !parkedOnly && !ports.locallyRunning(job.id)) {
+            const committed=store.commitCurrentJob(job,()=>{
+                if (ports.locallyRunning(job.id)) return false;
+                return store.markPaused(job.id,"SHARED_IMAGE_RECOVERY: 重新核对本集全部资产");
+            });
+            if (committed) ports.afterCommit(job);
+            continue;
+        }
         const direct = Boolean(payload.directWrite);
         if (parkedOnly && !direct && (!job.task_id || job.status !== "running")) continue;
         if (direct ? job.kind !== "segment_prompt" : job.status !== "running") continue;

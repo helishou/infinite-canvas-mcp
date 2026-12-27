@@ -147,8 +147,8 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
 }
 
 /** Real scoped source records, archived media catalog and production rows. Only model calls are simulated. */
-function sharedFixture(t: test.TestContext, sameNodeId = false) {
-    const db = new BackendDatabase(":memory:");
+function sharedFixture(t: test.TestContext, sameNodeId = false, file = ":memory:") {
+    const db = new BackendDatabase(file);
     t.after(() => db.close());
     db.upsertCanvasFolder({ id: DRAMA, name: "剧目", isDrama: true, createdAt: "now" });
     const shared = ensureProductionCanvas(db, "shared-assets", DRAMA).project;
@@ -477,4 +477,65 @@ test("shared regeneration recovers an already committed dispatcher adoption inst
     assert.equal(f.commands.length, 1);
     assert.equal(db.db.prepare("SELECT count(*) AS n FROM drama_asset_versions WHERE storage_key=?").get(STORAGE_KEY)?.n, 1);
     assert.equal(f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY).length, 1);
+});
+
+test("automatic first image persists an exact task before submission and recovers through a second DB connection", async t => {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"durable-first-image-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite");
+    const {f,db,source}=sharedFixture(t,false,file);
+    let reservedId="";
+    f.stores.tasks.get=(id:string)=>db.getTask(id);
+    f.generation.start=async(command:any)=>{
+        f.commands.push(command); reservedId=command.idempotencyKey;
+        assert.equal(db.db.prepare("SELECT task_id FROM shared_asset_image_intents").get()?.task_id,reservedId);
+        db.createTask(reservedId,"canvas-image",{projectId:command.projectId,nodeId:command.nodeId,mode:"image"},{projectId:command.projectId,nodeId:command.nodeId});
+        db.updateTask(reservedId,{status:"running"});
+        throw new Error("模拟 HTTP 连接中断");
+    };
+    const first=responseStub();
+    await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true,model:"test-model"}},first);
+    assert.equal(first.statusCode,409); assert.match(first.body.error,/SHARED_IMAGE_RECEIPT_PENDING/);
+    const reopened=new BackendDatabase(file); t.after(()=>reopened.close());
+    const recovered={...f,db:reopened,stores:{tasks:{get:(id:string)=>reopened.getTask(id),getTombstone:(id:string)=>reopened.getTaskTombstone(id)}}};
+    reopened.updateTask(reservedId,{status:"succeeded",result:{media:[{storageKey:STORAGE_KEY}]}});
+    const second=responseStub();
+    await register(recovered)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true,model:"different-model"}},second);
+    assert.equal(second.statusCode,200,JSON.stringify(second.body));
+    assert.equal(second.body.taskId,reservedId);
+    assert.equal(f.commands.length,1);
+    assert.equal(reopened.db.prepare("SELECT state FROM shared_asset_image_intents").get()?.state,"committed");
+    assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM drama_asset_versions").get()?.n,1);
+    const third=responseStub();
+    await register(recovered)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true}},third);
+    assert.equal(third.statusCode,200,JSON.stringify(third.body));
+    assert.equal(f.commands.length,1);
+    assert.equal((rawProject(reopened,source.sourceProjectId)!.nodes as any[])[0].metadata.storageKey,STORAGE_KEY);
+});
+test("reservation without task receipt cannot resubmit; aged unknown becomes explicit review", async t => {
+    const {f,db}=sharedFixture(t);
+    f.stores.tasks.get=()=>null;
+    f.generation.start=async(command:any)=>{f.commands.push(command);throw new Error("lost before acknowledgement")};
+    const route=register(f)[0];
+    const body={ensureOnly:true,model:"test-model"};
+    const first=responseStub(); await route.handler({params:{dramaId:DRAMA,assetId:ASSET},body},first);
+    const second=responseStub(); await route.handler({params:{dramaId:DRAMA,assetId:ASSET},body},second);
+    assert.equal(first.statusCode,409);
+    assert.equal(second.statusCode,409);
+    assert.equal(second.body.taskId,first.body.taskId);
+    assert.equal(f.commands.length,1);
+    db.db.prepare("UPDATE shared_asset_image_intents SET created_at=?").run("2000-01-01T00:00:00Z");
+    const third=responseStub(); await route.handler({params:{dramaId:DRAMA,assetId:ASSET},body},third);
+    assert.match(third.body.error,/SHARED_IMAGE_RECEIPT_UNVERIFIED/);
+    assert.equal(f.commands.length,1);
+});
+test("automatic request will not overwrite a user-selected image or silently run with no model", async t => {
+    const {f,db,source}=sharedFixture(t);
+    const missing=responseStub();
+    await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true}},missing);
+    assert.equal(missing.statusCode,400); assert.equal(f.commands.length,0);
+    adoptSharedAssetImage(db,{projectId:source.sourceProjectId,nodeId:source.sourceNodeId,storageKey:STORAGE_KEY,operationId:"manual-picture"});
+    const reuse=responseStub();
+    await register(f)[0].handler({params:{dramaId:DRAMA,assetId:ASSET},body:{ensureOnly:true}},reuse);
+    assert.equal(reuse.statusCode,200,JSON.stringify(reuse.body)); assert.equal(reuse.body.storageKey,STORAGE_KEY); assert.equal(f.commands.length,0);
 });
