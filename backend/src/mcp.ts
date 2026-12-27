@@ -57,7 +57,7 @@ import {
 } from "@basketikun/canvas-agent/operations";
 import { createH3NodeMetadata, isH3NodeType, readH3Layout } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
-import { configuredModelCatalog, resolveWorkflowForModel } from "@basketikun/canvas-agent/model-workflow";
+import { configuredModelCatalog, resolveWorkflowForModel, resolveWorkflowBindingForModel } from "@basketikun/canvas-agent/model-workflow";
 import type { CanvasImageGenerationInput } from "./canvas/image-dispatcher.js";
 import type { CanvasTextGenerationInput } from "./canvas/text-dispatcher.js";
 import { splitImageBuffer } from "./canvas/image-split.js";
@@ -812,7 +812,12 @@ async function executeDirectCanvasTool(
         if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
         bindings.push({ scenario, workflow: resolved.workflow });
       }
-      return { model, bindings };
+      const inputScenarios = ([0, 1, 2] as const).map(referenceCount => {
+        const route = resolveWorkflowBindingForModel(config, model.id, referenceCount);
+        return route.ok ? { scenario: route.scenario, binding: route.binding } :
+          { scenario: route.scenario, status: route.reason === "unsupported" ? "unsupported" : "unverified" };
+      });
+      return { model, bindings, inputScenarios };
     });
     // 仅当前页绑定了本地工作流时才读取一次目录；纯远端模型和空页不需要字段数。
     let fieldCounts: Map<string, number> | null = null;
@@ -842,7 +847,7 @@ async function executeDirectCanvasTool(
       return params;
     };
     const described: Record<string, unknown>[] = [];
-    for (const { model, bindings } of resolvedPage) {
+    for (const { model, bindings, inputScenarios } of resolvedPage) {
       const primary = bindings[0];
       const paramCount = primary
         ? (fieldCounts?.get(primary.workflow) ?? (withParams ? (await loadParams(primary.workflow))?.length : 0) ?? 0)
@@ -854,6 +859,7 @@ async function executeDirectCanvasTool(
         : undefined;
       described.push({
         ...model,
+        inputScenarios,
         ...(primary?.workflow ? { workflow: primary.workflow, inputScenario: primary.scenario } : {}),
         paramCount,
         ...(bindings.length > 1

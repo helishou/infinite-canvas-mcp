@@ -145,3 +145,10 @@ check or a complete workflow-capability migration.
 Still open: migrate the legacy optimistic global asset sync to per-item
 versioned diffs, complete plugin/skill inventory and workflow capability
 DTOs, and run real deployments after the user installs the updates.
+
+### M5 — workflow routing and gateway-owned continuation
+
+- Shared resolver honors explicit scenario binding/unsupported before single-workflow fallback. MCP exposes each configured scenario, with unknown engine capabilities labeled unverified.
+- Actual named media counts drive video model discovery/preflight. Dynamic engine model catalog is not a concrete workflow descriptor: submit real media once, let engine select eligible workflow using LLM; no keyword/default-driven reroute. Actual execution receipts remain authoritative.
+- H3 video/latent continuation uses a dedicated Media2API protocol; previous selected archive bytes + exact original gateway task (never canvas task ID), with version and content verification. Older gateways reject the dedicated endpoint rather than silently executing a normal generation.
+- Existing asset bulk-sync cleanup, full live capability catalogue, local GPU verification remain separate work; no production migration.

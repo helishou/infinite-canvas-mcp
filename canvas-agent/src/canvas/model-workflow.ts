@@ -130,56 +130,14 @@ export function resolveWorkflowForModel(
   model: string,
   referenceCount: number,
 ): WorkflowResolution {
-  const scenario = scenarioFromReferenceCount(referenceCount);
-  const decoded = decodeChannelModel(String(model || ""));
-  const found = findChannelModel(aiConfig, String(model || ""));
-  const modelName = modelOptionName(String(model || ""));
-  const channelId =
-    decoded?.channelId || (found ? String(found.channel.id || "") : undefined);
-  if (found) {
-    if (String(found.model.capability || "") === "video") {
-      const bindings = asRecord(found.model.workflowBindings);
-      const routing = asRecord(found.model.workflowRouting);
-      // 与 ab713fe5 的场景语义一致：「不支持」先于绑定与路由判定；本场景显式路由优先，
-      // 其次本场景绑定，再次任一 comfyui 统一绑定，最后旧的 workflows 列表第一项。
-      const routed = String(routing[scenario] || "").trim();
-      if (routed === WORKFLOW_ROUTE_UNSUPPORTED)
-        return { ok: false, reason: "unsupported", scenario, channelId, modelName };
-      const scenarioBinding = asBinding(bindings[scenario]);
-      const unifiedBinding = (["text", "single", "multi"] as const)
-        .map((key) => asBinding(bindings[key]))
-        .find((binding) => binding?.provider === "comfyui");
-      const workflow = scenarioBinding?.provider === "comfyui" ? scenarioBinding.workflow
-        : routed || (unifiedBinding?.provider === "comfyui" ? unifiedBinding.workflow : asStringArray(found.model.workflows)[0]);
-      if (workflow) return { ok: true, workflow, scenario, channelId, params: workflowParamsFor(found.model, scenario) };
-      // RunningHub video models have no local workflow name; callers that need
-      // provider-aware execution use resolveWorkflowBindingForModel instead.
-      if (asBinding(bindings.text)?.provider === "runninghub")
-        return { ok: false, reason: "no-workflow", scenario, channelId, modelName };
-    }
-    const routed = String(
-      asRecord(found.model.workflowRouting)[scenario] || "",
-    ).trim();
-    if (routed === WORKFLOW_ROUTE_UNSUPPORTED)
-      return {
-        ok: false,
-        reason: "unsupported",
-        scenario,
-        channelId,
-        modelName,
-      };
-    const params = workflowParamsFor(found.model, scenario);
-    if (routed)
-      return { ok: true, workflow: routed, scenario, channelId, params };
-    const workflows = asStringArray(found.model.workflows);
-    if (workflows.length)
-      return { ok: true, workflow: workflows[0], scenario, channelId, params };
+  const resolved = resolveWorkflowBindingForModel(aiConfig, model, referenceCount);
+  if (!resolved.ok) return resolved;
+  if (resolved.binding.provider === "comfyui") {
+    const { binding, ...rest } = resolved;
+    return { ...rest, workflow: binding.workflow };
   }
-
-  const builtin = builtinWorkflowName(model);
-  if (builtin)
-    return { ok: true, workflow: builtin, scenario, channelId, params: {} };
-  return { ok: false, reason: "no-workflow", scenario, channelId, modelName };
+  return { ok: false, reason: "no-workflow", scenario: resolved.scenario,
+    channelId: resolved.channelId, modelName: modelOptionName(model) };
 }
 
 export function usesWorkflowExecutor(
@@ -264,39 +222,30 @@ export function resolveWorkflowBindingForModel(
     decoded?.channelId || (found ? String(found.channel.id || "") : undefined);
   const params = found ? workflowParamsFor(found.model, scenario) : {};
   if (found) {
-    if (String(found.model.capability || "") === "video") {
-      // Video inputs include images and video clips, so reference count is not a
-      // reliable way to choose an implementation. Video models use one workflow.
-      const bindings = asRecord(found.model.workflowBindings);
-      const routing = asRecord(found.model.workflowRouting);
-      const unified = (["text", "single", "multi"] as const)
-        .map((key) => asBinding(bindings[key]))
-        .find((binding): binding is WorkflowBinding => Boolean(binding));
-      if (unified) return { ok: true, binding: unified, scenario, channelId, params };
-      const workflow = (["text", "single", "multi"] as const)
-        .map((key) => String(routing[key] || "").trim())
-        .find((value) => value && value !== WORKFLOW_ROUTE_UNSUPPORTED);
-      if (workflow) return { ok: true, binding: { provider: "comfyui", workflow }, scenario, channelId, params };
-      const workflows = asStringArray(found.model.workflows);
-      if (workflows.length) return { ok: true, binding: { provider: "comfyui", workflow: workflows[0] }, scenario, channelId, params };
-    }
-    // 「不支持」是显式声明的场景状态，必须先于绑定判定：否则一个残留的绑定
-    // 会把标记为不支持的场景重新路由到某个实现，用户改了也没有效果。
-    const routed = String(
-      asRecord(found.model.workflowRouting)[scenario] || "",
-    ).trim();
+    // Both the display and execution must honor the exact scenario before
+    // considering the legacy single-workflow video model convention.
+    const routing = asRecord(found.model.workflowRouting);
+    const routed = String(routing[scenario] || "").trim();
     if (routed === WORKFLOW_ROUTE_UNSUPPORTED)
       return { ok: false, reason: "unsupported", scenario, channelId, modelName };
     const explicit = workflowBindingFor(found.model, scenario);
     if (explicit) return { ok: true, binding: explicit, scenario, channelId, params };
     if (routed)
-      return {
-        ok: true,
-        binding: { provider: "comfyui", workflow: routed },
-        scenario,
-        channelId,
-        params,
-      };
+      return { ok: true, binding: { provider: "comfyui", workflow: routed }, scenario, channelId, params };
+    if (String(found.model.capability || "") === "video") {
+      // A legacy video model configured with just one route can use that route
+      // for all inputs. Multiple conflicting routes must not be guessed.
+      const candidates = (["text", "single", "multi"] as const).flatMap(key => {
+        const route = String(routing[key] || "").trim();
+        if (route === WORKFLOW_ROUTE_UNSUPPORTED) return [];
+        const binding = workflowBindingFor(found.model, key) ||
+          (route ? { provider: "comfyui" as const, workflow: route } : null);
+        return binding ? [binding] : [];
+      });
+      const unique = new Map(candidates.map(binding => [JSON.stringify(binding), binding]));
+      if (unique.size === 1) return { ok: true, binding: [...unique.values()][0], scenario, channelId, params };
+      if (unique.size > 1) return { ok: false, reason: "no-workflow", scenario, channelId, modelName };
+    }
     const workflows = asStringArray(found.model.workflows);
     if (workflows.length)
       return {
@@ -307,7 +256,7 @@ export function resolveWorkflowBindingForModel(
         params,
       };
   }
-  const builtin = builtinWorkflowName(model);
+  const builtin = decoded && !found ? "" : builtinWorkflowName(model);
   if (builtin)
     return {
       ok: true,

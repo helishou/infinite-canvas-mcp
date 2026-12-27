@@ -42,6 +42,7 @@ export type EngineModelInfo = {
     title?: string;
     capability?: string;
     driver?: string;
+    dynamicRouting?: boolean;
     fields: WorkflowField[];
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
@@ -96,6 +97,7 @@ export type EngineImageRequest = {
 export type EngineVideoRequest = {
     model: string;
     expectedWorkflowRevision?: string;
+    continuation?: { mode: "video" | "latent"; save_latent: boolean; source_task_id?: string; source_video?: string };
     requestId?: string;
     prompt?: string;
     fields: Record<string, unknown>;
@@ -200,7 +202,7 @@ export class CanvasEngineClient {
 
     async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; capability?: string; model_type?: string; driver?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             video_size?: unknown; run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
@@ -213,6 +215,7 @@ export class CanvasEngineClient {
             title: body.title,
             ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
+            ...(body.routing_mode === "llm" && body.workflow_capability_provisional === true ? { dynamicRouting: true } : {}),
             ...(typeof body.driver === "string" ? { driver: body.driver } : {}),
             ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
@@ -242,6 +245,10 @@ export class CanvasEngineClient {
      * 再读那条流的真实槽位；路由失败则退回默认详情，由调用方给出原有可读错误。
      */
     async modelInfoForRequest(name: string, options: { prompt?: string; referenceCount: number }): Promise<EngineModelInfo> {
+        const catalog = await this.modelInfo(name);
+        // A modern dynamic engine must resolve exactly once against the actual
+        // uploaded inputs. The catalog's first candidate isn't a capability proof.
+        if (catalog.dynamicRouting) return catalog;
         const placeholder = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg==";
         let resolved = "";
         try {
@@ -255,18 +262,21 @@ export class CanvasEngineClient {
                 }),
             });
             resolved = String(preview.model ?? "").trim();
-        } catch {
-            // 0 图请求撞到纯图生图流等场景会在这里被拒；退回默认详情保留原错误文案。
+        } catch (error) {
+            // A server's negative route decision is authoritative, never
+            // replace it with a zero-reference catalog descriptor.
+            if (error instanceof EngineRequestError && error.status !== 404 && error.status !== 405) throw error;
+            return catalog;
         }
-        return this.modelInfo(resolved || name);
+        return resolved ? this.modelInfo(resolved) : catalog;
     }
 
     /** 异步视频：提交即返回任务 id，进度用 `waitVideo` 轮询。 */
-    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string; workflowRevision?: string }> {
+    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string; workflowRevision?: string; executionRoute?: Record<string, unknown> }> {
         const expected = request.expectedWorkflowRevision;
         if (expected !== undefined && !/^v1:[a-f0-9]{64}$/.test(expected)) throw new EngineRequestError("无效的工作流版本", 400);
         // A separate path fails closed on old engines. Never retry a rejected pin as an ordinary POST.
-        const body = await this.request<{ id?: string; workflow_revision?: string }>(expected ? "/v1/videos/pinned" : "/v1/videos", {
+        const body = await this.request<{ id?: string; workflow_revision?: string; execution_route?: Record<string, unknown> }>(request.continuation ? (expected ? "/v1/videos/pinned-continuation" : "/v1/videos/continuation") : expected ? "/v1/videos/pinned" : "/v1/videos", {
             method: "POST", redirect: "error",
             ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId } } : {}),
             body: JSON.stringify({
@@ -274,6 +284,7 @@ export class CanvasEngineClient {
                 ...(expected ? { expected_workflow_revision: expected } : {}),
                 prompt: request.prompt,
                 fields: request.fields,
+                ...(request.continuation ? { continuation: request.continuation } : {}),
                 ...(request.images?.length ? { images: request.images } : {}),
                 ...(request.videos?.length ? { videos: request.videos } : {}),
                 ...(request.audios?.length ? { audios: request.audios } : {}),
@@ -288,7 +299,7 @@ export class CanvasEngineClient {
         if (!taskId) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
         // Keep the real task ID even for an incomplete receipt. A missing or mismatched
         // revision is unknown, never evidence that the workflow matched or should be rerun.
-        return { taskId, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
+        return { taskId, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}), ...(body.execution_route && typeof body.execution_route === "object" ? { executionRoute: body.execution_route } : {}) };
     }
 
     /** Only the exact, versioned engine receipt is evidence. A missing row/HTTP 404 is not rejection. */

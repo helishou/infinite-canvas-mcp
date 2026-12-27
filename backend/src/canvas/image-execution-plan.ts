@@ -136,6 +136,8 @@ export class CanvasImagePlanner {
     // comfyui 渠道的模型也交给引擎：画布不再自己跑工作流执行器。
     const engineTarget = findEngineChannel(aiConfig, selectedModel) ?? findComfyuiEngineTarget(aiConfig, selectedModel);
     if (engineTarget && !input.maskEdit) {
+      const legacy = resolveWorkflowBindingForModel(aiConfig, selectedModel, executionImageInputs(input).length);
+      if (!legacy.ok && legacy.reason === "unsupported") throw new Error(workflowResolutionMessage(legacy));
       return { executor: "engine-image", input: normalized, engine: engineTarget };
     }
     if (usesWorkflowExecutor(aiConfig, selectedModel)) {

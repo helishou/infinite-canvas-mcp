@@ -228,7 +228,7 @@ test("HTTP MCP models_list reads the workflow catalog only for a page with local
 
     const page = await list({ pageSize: 1 });
     assert.equal(page.total, 3);
-    assert.deepEqual(page.models, [{ id: "demo::remote", name: "remote", capability: "text", paramCount: 0 }]);
+    assert.deepEqual(page.models, [{ id: "demo::remote", name: "remote", capability: "text", paramCount: 0, inputScenarios: ["text","single","multi"].map(scenario=>({scenario,status:"unverified"})) }]);
     const remote = await list({ model: "demo::remote", detail: "params" });
     assert.deepEqual(remote.models[0].params, []);
     assert.ok(remote.models[0].paramsNote);

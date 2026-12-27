@@ -44,11 +44,18 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             else { probe.status = "missing"; fail("所选视频模型未找到可用的执行渠道，请检查渠道及模型设置"); }
             return;
         }
-        const key = JSON.stringify([target.channelId, target.baseUrl, target.model]);
+        const referenceCount = counts.images + counts.videos + counts.audios;
+        const key = JSON.stringify([target.channelId, target.baseUrl, target.model, referenceCount]);
         let lookup = lookups.get(key);
         if (!lookup) {
-            // The wire request submits all references in named fields, not in the top-level images list.
-            lookup = new CanvasEngineClient(target.baseUrl, target.token, 5_000).modelInfo(target.model, { referenceCount: 0 });
+            const client = new CanvasEngineClient(target.baseUrl, target.token, 5_000);
+            lookup = client.modelInfo(target.model, { referenceCount }).catch(async error => {
+                if (error instanceof EngineRequestError && error.code === "workflow_revision_unavailable") {
+                    const catalog = await client.modelInfo(target.model);
+                    if (catalog.dynamicRouting) return catalog;
+                }
+                throw error;
+            });
             lookups.set(key, lookup);
         }
         let info: EngineModelInfo;
@@ -58,6 +65,12 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             if (status === 404) { probe.status = "missing"; fail("目标执行引擎找不到所选模型或其工作流（HTTP 404）"); }
             else if (status === 401 || status === 403) fail(`目标执行引擎拒绝读取模型工作流（HTTP ${status}），请检查渠道权限`);
             else fail(`未能核验目标执行引擎的模型工作流${status ? `（HTTP ${status}）` : ""}，请检查引擎连接`);
+            return;
+        }
+        if (info.dynamicRouting) {
+            probe.status = "unverified";
+            probe.resolvedModel = info.id;
+            warn("动态模型将在提交时根据实际素材及提示词选择工作流，当前未核验具体槽位、分辨率和执行引擎");
             return;
         }
         probe.status = "verified_model";

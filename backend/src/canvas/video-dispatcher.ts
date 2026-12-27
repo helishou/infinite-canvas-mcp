@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { projectTelaPictures, telaRequestSettings } from "./tela-video-input.js";
-import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_EXPLICIT_WORKFLOW_SIZE, H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize, h3TierGridSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
 import type { CanvasProject, RuntimeTask, RuntimeTaskEvent, WorkflowConfig, WorkflowField } from "../db.js";
@@ -74,6 +74,7 @@ export type CanvasVideoGenerationInput = {
     workflowReferenceCount?: number;
     /** Optional backend-owned plan pin; never substitute a newly discovered revision. */
     workflowRevisionPin?: WorkflowRevisionPin;
+    continuation?: { saveLatent: boolean; source?: { storageKey?: string; url: string; taskId?: string } };
     size?: string;
     seconds?: string;
     /** Only a source-backed Studio Clip owns its duration over per-model defaults. */
@@ -804,21 +805,33 @@ export class CanvasVideoDispatcher {
         if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, target);
         const engine = new CanvasEngineClient(target!.baseUrl, target!.token);
         const workflowName = target!.model;
-        // References are already routed into named workflow fields. This wire
-        // request sends no separate uploads/images, so the engine route count is zero.
+        // Named media fields are still counted by Media2API. Match the real
+        // input scenario during discovery instead of always inspecting text.
         let info: EngineModelInfo;
         try {
-            info = await engine.modelInfo(workflowName, pin || isDramaVideoResolutionTier(plan.input.params?.[H3_WORKFLOW_RESOLUTION_TIER])
-                ? { referenceCount: 0 } : undefined);
+            const catalog = pin ? undefined : await engine.modelInfo(workflowName);
+            const count = (plan.input.references?.length || 0) + (plan.input.videoReferences?.length || 0) + (plan.input.audioReferences?.length || 0);
+            info = catalog?.dynamicRouting || (catalog && !count && !isDramaVideoResolutionTier(plan.input.params?.[H3_WORKFLOW_RESOLUTION_TIER]))
+                ? catalog : await engine.modelInfo(workflowName, { referenceCount: count });
         } catch (error) {
             if (pin && error instanceof EngineRequestError && [400, 404, 409, 422].includes(error.status)) {
                 throw workflowRevisionChanged("引擎不再提供本次已核对的工作流");
             }
             throw error;
         }
+        const dynamic = info.dynamicRouting === true;
+        if (dynamic && pin) throw workflowRevisionChanged("动态模型必须根据真实素材分析，不能固定工作流版本");
+        if (dynamic) info = { ...info, fields: [], standardParams: undefined, videoSize: undefined, workflowRevision: undefined };
         const expected = pin?.revision ?? info.workflowRevision;
         if (expected !== undefined && info.workflowRevision !== expected) throw workflowRevisionChanged("工作流版本已变化或引擎不支持版本固定");
         const values = workflowValues(plan.input, workflowName);
+        if (dynamic) {
+            const modelLevel = recordOf(plan.input.params?.selectedVideoModelFieldValues);
+            const ownValues = recordOf(modelLevel[plan.input.model]);
+            Object.assign(values, ownValues);
+            // Candidate-specific field addresses are not safe until the engine chooses its workflow.
+            for (const key of Object.keys(values)) if (key.startsWith("f_") || key.includes("::")) delete values[key];
+        }
         if (values.seconds === undefined && plan.input.seconds !== undefined) values.seconds = plan.input.seconds;
         for (const field of info.fields) {
             if (field.type === "text" && (field.isPrompt || field.id.toLowerCase() === "prompt")) values[field.id] = plan.input.prompt;
@@ -840,7 +853,7 @@ export class CanvasVideoDispatcher {
             }
         };
         const tela = info.driver === "tela";
-        if (!tela) {
+        if (!tela && !dynamic) {
             await fill(slots.images, plan.input.references || [], "图片");
             await fill(slots.videos, plan.input.videoReferences || [], "视频");
             await fill(slots.audios, plan.input.audioReferences || [], "音频");
@@ -851,14 +864,54 @@ export class CanvasVideoDispatcher {
         // OpenAI seconds is translated by the engine before it overlays custom
         // fields. Do not let an old Clip preset override that mapped value.
         if (plan.input.sourceClipTiming) applySourceSeconds(info, values, Number(plan.input.seconds));
-        const output = engineVideoOutput(plan.input, info, values, isH3,
-            videoCapabilitiesOf(this.stores.settings.get("ai.config"), plan.input.model).videoResolutions);
+        const dynamicTier = dynamic && isH3 && isDramaVideoResolutionTier(values[H3_WORKFLOW_RESOLUTION_TIER])
+            ? h3TierGridSize(values[H3_WORKFLOW_RESOLUTION_TIER], values[H3_WORKFLOW_RESOLUTION_RATIO]) : null;
+        if (dynamicTier) {
+            delete values[H3_WORKFLOW_RESOLUTION_TIER]; delete values[H3_WORKFLOW_RESOLUTION_RATIO];
+            delete values.width; delete values.height; delete values.size;
+        }
+        const output = dynamicTier ? { size: `${dynamicTier.width}x${dynamicTier.height}`, dimensions: dynamicTier, firstPassEstimate: undefined }
+            : engineVideoOutput(plan.input, info, values, isH3,
+                videoCapabilitiesOf(this.stores.settings.get("ai.config"), plan.input.model).videoResolutions);
         const projection = tela ? projectTelaPictures(plan.input.references || [], plan.input.prompt,
             String(values.taskMode ?? values.mode ?? ""), mapH3PromptOutsideDialogue) : null;
         const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined) : null;
+        const continuation = plan.input.continuation;
+        if (tela && continuation) throw new Error("Tela H3 不支持 ComfyUI 视频/latent 续接");
+        let engineContinuation: import("./engine-client.js").EngineVideoRequest["continuation"];
+        if (continuation) {
+            const source = continuation.source;
+            let sourceId: string | undefined;
+            let sourceVideo: string | undefined;
+            if (source) {
+                if (!source.storageKey || !this.stores.media.meta(source.storageKey)?.mimeType.startsWith("video/"))
+                    throw new Error("续接必须使用上一段选中的已归档视频");
+                sourceVideo = await this.dataUrl({ storageKey: source.storageKey, url: source.url });
+                const previous = source.taskId ? this.stores.tasks.get(source.taskId) : undefined;
+                if (previous?.status === "succeeded") {
+                    const receipt = this.engineReceipt(previous, this.stores.tasks.events(previous.id));
+                    const media = Array.isArray(previous.result?.media) ? previous.result.media as Array<{storageKey?: string}> : [];
+                    if (receipt && !receipt.incomplete && receipt.baseUrl === target!.baseUrl.replace(/\/+$/, "")
+                        && media.some(item => item.storageKey === source.storageKey)) sourceId = receipt.engineTaskId;
+                }
+            }
+            engineContinuation = { mode: "latent", save_latent: continuation.saveLatent,
+                ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}) };
+            // Never send relative canvas media URLs or canvas-local task IDs as generic workflow fields.
+            for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
+        }
         if (tela && (values.latent_save === true || values.latent_prev_task || values.prev_video)) {
             throw new Error("Tela H3 直连不支持 ComfyUI 潜变量或上一段视频续写，请改用参考图或首帧接续");
         }
+        const dynamicFirst = dynamic ? plan.input.references?.find(ref => ref.usage === "first_frame") : undefined;
+        const dynamicLast = dynamic ? plan.input.references?.find(ref => ref.usage === "last_frame") : undefined;
+        const dynamicMedia = dynamic ? {
+            images: await Promise.all((plan.input.references || []).filter(ref=> ref !== dynamicFirst && ref !== dynamicLast).map((ref, index) => wireReference(`images[${index}]`, ref))),
+            ...(dynamicFirst ? { firstFrame: await wireReference("first_frame", dynamicFirst) } : {}),
+            ...(dynamicLast ? { lastFrame: await wireReference("last_frame", dynamicLast) } : {}),
+            videos: await Promise.all((plan.input.videoReferences || []).map((ref, index) => wireReference(`videos[${index}]`, ref))),
+            audios: await Promise.all((plan.input.audioReferences || []).map((ref, index) => wireReference(`audios[${index}]`, ref))),
+        } : undefined;
         const native = projection && settings ? {
             prompt: projection.prompt,
             fields: {},
@@ -878,7 +931,7 @@ export class CanvasVideoDispatcher {
             if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, configuredTarget());
             const requestId = crypto.randomUUID();
             if (referenceFingerprints.length) {
-                const diagnostic = { requestId, driver: tela ? "tela" : "comfyui", references: referenceFingerprints };
+                const diagnostic = { requestId, driver: dynamic ? "pending_route" : tela ? "tela" : "comfyui", references: referenceFingerprints };
                 this.stores.tasks.addEvent(taskId, "engine_reference_fingerprints", diagnostic);
                 // Save the materialized source alongside the attempt, even if POST
                 // fails before a receipt. Never replace another attempt's diagnostics.
@@ -890,7 +943,7 @@ export class CanvasVideoDispatcher {
             }
             if (native) this.stores.tasks.addEvent(taskId, "tela_submission_started", {});
             const wireSize = isH3 ? parseVideoPixelSize(native?.size ?? output.size) : null;
-            this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl, driver: tela ? "tela" : "comfyui",
+            this.stores.tasks.addEvent(taskId, "engine_video_request", { requestId, baseUrl: target!.baseUrl, driver: dynamic ? "pending_route" : tela ? "tela" : "comfyui",
                 channelId: target!.channelId, canvasModel: plan.input.model, model: workflowName,
                 ...(wireSize ? { effectiveSize: { ...wireSize, size: `${wireSize.width}x${wireSize.height}` } } : {}),
                 ...(expected ? { workflowRevision: expected } : {}) });
@@ -902,8 +955,10 @@ export class CanvasVideoDispatcher {
                     ...(expected ? { expectedWorkflowRevision: expected } : {}),
                     prompt: plan.input.prompt,
                     fields: values,
+                    ...(engineContinuation ? { continuation: engineContinuation } : {}),
                     seconds: plan.input.seconds,
                     size: output.size,
+                    ...dynamicMedia,
                     ...native,
                 });
             } catch (error) {
@@ -942,13 +997,14 @@ export class CanvasVideoDispatcher {
                 }
             }
             this.recordEngineAcceptance(taskId, target!, plan.input.model, created, expected,
-                { requestId, driver: tela ? "tela" : "comfyui", ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
+                { requestId, driver: dynamic ? String(created.executionRoute?.engine ?? "unverified") : tela ? "tela" : "comfyui",
+                    ...(created.executionRoute ? { executionRoute: created.executionRoute } : {}), ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
                     ...(output.firstPassEstimate ? { firstPassVideoSizeEstimate: output.firstPassEstimate } : {}) });
             this.assertActive(taskId);
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
             const log = isH3 && typeof binding.generationLogId === "string" ? this.stores.logs.get(binding.generationLogId) : null;
-            if (log?.runtimeTaskId === taskId && (output.dimensions || projection)) {
+            if (log?.runtimeTaskId === taskId && (output.dimensions || projection || created.executionRoute)) {
                 const prior = recordOf(log.params.generationSettings);
                 const generationSettings = generationSettingsSnapshot(values, {
                     executor: "engine", workflowReferenceCount: prior.workflowReferenceCount,
@@ -956,6 +1012,7 @@ export class CanvasVideoDispatcher {
                     ...(plan.input.sourceClipTiming ? { seconds: plan.input.seconds, duration: Number(plan.input.seconds) } : {}),
                 }, info.fields);
                 this.stores.logs.update(log.id, { params: { ...log.params, generationSettings,
+                    ...(created.executionRoute ? { executionRoute: created.executionRoute } : {}),
                     ...(output.dimensions ? { requestedVideoSize: output.dimensions } : {}),
                     ...(output.firstPassEstimate ? { firstPassVideoSizeEstimate: output.firstPassEstimate } : {}),
                     ...(projection && settings ? { providerSubmission: { driver: "tela", prompt: projection.prompt,
@@ -992,6 +1049,9 @@ export class CanvasVideoDispatcher {
         const engineTarget = input.comfyUrl ? null : resolveVideoEngineTarget(config, input.model);
         if (pin) assertWorkflowRevisionTarget(pin, input.model, engineTarget);
         if (engineTarget) {
+            // Explicit unsupported legacy scenario must not be bypassed by engine transport.
+            const legacy = resolveWorkflowBindingForModel(config, input.model, Number.isSafeInteger(input.workflowReferenceCount) ? Number(input.workflowReferenceCount) : (input.references || []).length);
+            if (!legacy.ok && legacy.reason === "unsupported") throw new Error(workflowResolutionMessage(legacy));
             // 引擎渠道提交时读的是顶层 input.size/seconds（见 executeEngine：createVideo({ size: plan.input.size })），
             // 而 H3 runner 把尺寸放进 params.selectedVideoParams → params.size。若不在 plan 阶段提到顶层，
             // 引擎收不到 size，工作流的 megapixels 派生字段算不出值，就会用工作流默认 MP（实测 1.1→800p）。
