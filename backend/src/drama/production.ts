@@ -1720,10 +1720,10 @@ export class EpisodeProductionService {
 
     /** Exact identity and current canonical media, including verified historical aliases.
      * Empty storageKey is authoritative; never substitute projection/cache media. */
-    sharedReferenceMedia(episodeId: string) {
+    sharedReferenceMedia(episodeId: string, snapshotSource?: Record<string, unknown>) {
         const episode = this.db.getDramaEpisode(episodeId);
         if (!episode) throw Object.assign(new Error("分集不存在"), { code: "EPISODE_NOT_FOUND" });
-        const source = this.get(episodeId, true, false).draft.director?.source || {};
+        const source = snapshotSource ?? this.get(episodeId, true, false).draft.director?.source ?? {};
         const nodes = new Map<string, Map<string, Record<string, any>>>();
         return clipRows((source as any).asset_plan).filter(plan => plan.sharedSource).map(plan => {
             const assetId = String(plan.id || plan.asset_id || "");

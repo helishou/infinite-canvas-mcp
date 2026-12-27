@@ -196,7 +196,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                     }
                 }
                 for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
-                if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) {
+                if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId, source)) {
                     storageOverride.set(row.assetId, row.storageKey);
                     sharedKeys.set(row.assetId, row.storageKey);
                 }
@@ -438,7 +438,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 if (key) storage.set(assetId, key);
             }
         }
-        if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) storage.set(row.assetId, row.storageKey);
+        if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId, source)) storage.set(row.assetId, row.storageKey);
         const videoEdges = dependencies(episodeId, project);
         for (let index = 0; index < rows.length; index++) {
             const row = rows[index];

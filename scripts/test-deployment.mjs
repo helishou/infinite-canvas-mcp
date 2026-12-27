@@ -172,6 +172,17 @@ if (process.argv.includes('--browser')) {
             const connection = await page.evaluate(() => JSON.parse(sessionStorage.getItem('backend-connection')));
             assert.equal(connection.url, base);
         } catch (error) {
+            // Distinguish an incorrect route/remount from a slow chunk or a failed
+            // realtime handshake. Do not capture search params, tokens or page text.
+            try {
+                const view = await page.evaluate((id) => ({
+                    pathMatches: location.pathname === `/canvas/${id}`,
+                    readyState: document.readyState,
+                    hasCanvas: Boolean(document.querySelector(`[data-canvas-project-id="${id}"]`)),
+                    backendConfirmed: (window.__deploymentBackendConnected || 0) > 0,
+                }), fixture.id);
+                console.error('Browser deployment view:', JSON.stringify(view));
+            } catch { /* browser may already have closed */ }
             console.error('Browser deployment diagnostics:', JSON.stringify(trace));
             throw error;
         } finally {
