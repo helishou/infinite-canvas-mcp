@@ -1,3 +1,5 @@
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_BATCH_PATH, assetLibraryPath, type AssetScope } from "../canvas/asset-library-api.js";
+import { canvasOpsPath, canvasCommandBody } from "../canvas/collaboration-api.js";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -418,7 +420,7 @@ export class BackendClient {
       project?: Record<string, unknown>;
       revision?: number;
       operationResults?: unknown[];
-    }>(`/canvas/projects/${encodeURIComponent(projectId)}/ops`, {
+    }>(canvasOpsPath(projectId), canvasCommandBody({
       expectedRevision,
       operations,
       operationId,
@@ -428,7 +430,7 @@ export class BackendClient {
         label: "Canvas Agent",
       },
       ...(mcpCommand ? { mcpCommand } : {}),
-    }, signal);
+    }), signal);
     if (!data.project)
       throw new Error(`Backend canvas ops returned no project: ${projectId}`);
     return {
@@ -453,7 +455,7 @@ export class BackendClient {
   }
 
   async commitMcpAssetCommand(input: { operationId: string; tool: string; request: unknown; assets: Array<Record<string, unknown>> }) {
-    return this.post<Record<string, unknown>>("/canvas/assets/mcp-upsert-batch", input);
+    return this.post<Record<string, unknown>>(ASSET_LIBRARY_BATCH_PATH, input);
   }
 
   async diagnoseCanvasProject(projectId: string) {
@@ -489,29 +491,25 @@ export class BackendClient {
 
   // ── Assets ───────────────────────────────────────────────────────────
 
-  async listAssets(options: { kind?: string; folderId?: string } = {}) {
-    const params = new URLSearchParams();
-    if (options.kind) params.set("kind", options.kind);
-    if (options.folderId) params.set("folderId", options.folderId);
-    const qs = params.toString();
+  async listAssets(options: AssetScope = {}) {
     const data = await this.get<{
       ok: boolean;
       assets?: unknown[];
       folders?: unknown[];
-    }>(`/canvas/assets${qs ? `?${qs}` : ""}`);
+    }>(assetLibraryPath(options));
     return { assets: data.assets || [], folders: data.folders || [] };
   }
 
   async upsertAsset(asset: Record<string, unknown>) {
     const data = await this.post<{ asset?: Record<string, unknown> }>(
-      "/canvas/assets",
+      ASSET_LIBRARY_PATH,
       asset,
     );
     return data.asset || asset;
   }
 
   async replaceAssets(assets: unknown[], folders: unknown[]) {
-    return this.put<{ ok: boolean }>("/canvas/assets", { assets, folders });
+    return this.put<{ ok: boolean }>(ASSET_LIBRARY_PATH, { assets, folders });
   }
 
   /** 本地图像计算：只传媒体库 storageKey，由 Backend 读字节并计算。 */

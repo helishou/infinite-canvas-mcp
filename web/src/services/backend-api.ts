@@ -1,6 +1,10 @@
+import { workAssetImportPath, type ImportWorkAsset, type ImportWorkAssetsInput, type ImportWorkReplacement, type ImportWorkCandidate, type ImportWorkAssetsResult } from "@basketikun/canvas-agent/drama/work-asset-import-api";
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext } from "@basketikun/canvas-agent/asset-library-api";
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
 /** 总后台 API client（Web 端）。 */
 
+import { productionOwnerPath, productionReceiptPath, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX, PRODUCTION_PREFLIGHT_SUFFIX } from "@basketikun/canvas-agent/drama/production-owner";
+import { canvasOpsPath, canvasReceiptPath, canvasCommandBody, canvasReferenceAssetsPath, type CanvasCommandReceipt, type CanvasOperationReceipt } from "@basketikun/canvas-agent/collaboration-api";
 import { pipelineRequest, pipelineStatusPath, startSchema, PIPELINE_REWRITE_SCRIPT_PATH, type PipelineOptions, type PipelineStartInput, type PipelineDelivery, type VersionedApproval, type PipelineRewriteScript, type PipelineAction, type ScriptProposalReview, type ScriptReviewDecisionInput, scriptProposalReviewPath } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { backendConnection } from "@/lib/backend-connection";
@@ -333,30 +337,13 @@ export function deleteBackendDramaProject(id: string, freeCanvasIds: string[] = 
 }
 
 /** 跨作品素材导入：按真值节点把来源剧目共享画布的角色/场景/道具复制进本项目共享资产画布。 */
-export type WorkAssetImport = {
-    sourceNodeId: string;
-    kind: "character" | "scene" | "prop";
-    name: string;
-    description?: string;
-    aliases?: string[];
-    storageKeys: string[];
-    independent?: boolean;
-    replacement?: WorkAssetReplacement;
-};
-export type WorkAssetReplacement = {
-    targetNodeId: string; sourceAssetId: string; targetAssetId: string;
-    sourceIdentityRevision: number; sourceRevision: number;
-    targetIdentityRevision: number; targetSourceRevision: number; confirmed:true;
-};
-export type WorkAssetCandidate = {
-    sourceNodeId:string; kind:"character"|"scene"|"prop"; name:string;
-    sourceAssetId:string; sourceIdentityRevision:number; sourceRevision:number;
-    targets:Array<{targetNodeId:string;name:string;assetId:string;targetIdentityRevision:number;targetSourceRevision:number;storageKey?:string;selectable:boolean;reason?:string}>;
-};
-export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[]; matchByName?: boolean; replaceExisting?: boolean; previewOnly?: boolean }) {
-    return request<{ ok: boolean; imported: number; replaced?: number; candidates?: WorkAssetCandidate[]; skipped: number | Array<{ item: string; reason: string }>; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
+export type WorkAssetImport = ImportWorkAsset;
+export type WorkAssetReplacement = ImportWorkReplacement;
+export type WorkAssetCandidate = ImportWorkCandidate;
+export function importWorkAssets(dramaId: string, payload: ImportWorkAssetsInput) {
+    return request<ImportWorkAssetsResult>(
         "POST",
-        `/drama/projects/${encodeURIComponent(dramaId)}/import-work-assets`,
+        workAssetImportPath(dramaId),
         payload,
     );
 }
@@ -762,11 +749,9 @@ export function fetchDramaAssetVersions(dramaId: string, assetId: string) {
 export type SharedAssetPromotionPreview = { episodeId: string; episodeRevision: number; publishedVersion: number; sourceHash: string; sourceCanvasId: string; sourceCanvasRevision: number; sourceNodeId: string; assetId: string; assetName: string; storageKey: string; sha256: string; evidence: string; reviewStatus: "unreviewed" | "approved"; sourceGenerationTaskId: string; dramaId: string; sharedCanvasId: string | null; sharedCanvasRevision: number | null; targetNodeId: string; approvedId: string | null; eligible: true };
 export function previewProductionSharedAssetPromotion(owner: ProductionTarget, assetId: string, expectedRevision: number) { return request<{ ok: boolean; preview: SharedAssetPromotionPreview; mediaSubmitted: false }>("POST", `${productionPath(owner)}/shared-assets/promotions/preview`, { assetId, expectedRevision }); }
 export function promoteExistingProductionSharedAsset(owner: ProductionTarget, input: { assetId: string; expectedRevision: number; expectedSourceCanvasRevision: number; expectedSharedCanvasRevision: number | null; operationId: string }) { return request<{ ok: boolean; promotion: { approvedId: string; canvasId: string; nodeId: string; replayed: boolean }; mediaSubmitted: false }>("POST", `${productionPath(owner)}/shared-assets/promotions`, input); }
-const productionPath = (target: ProductionTarget) => typeof target === "string"
-    ? `/drama/episodes/${encodeURIComponent(target)}/production`
-    : "sceneId" in target
-        ? `/drama/scenes/${encodeURIComponent(target.sceneId)}/production`
-        : `/canvas/projects/${encodeURIComponent(target.projectId)}/production`;
+const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof target === "string"
+    ? { kind: "episode", id: target }
+    : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
 export function previewStudioSubmission(episodeId: string, input: {
@@ -810,7 +795,7 @@ export function saveStudioClipVideoModels(episodeId: string, segmentIds: string[
     return request<{ ok: boolean; mediaSubmitted: false } & StudioClipVideoModelReceipt>("POST", `${productionPath(episodeId)}/segment-video-models`,
         { operationId, segmentIds, model });
 }
-export function fetchProductionOperationReceipt(owner: ProductionTarget, operationId: string) { return request<{ ok: boolean; found: boolean; production?: EpisodeProduction }>("GET", `${productionPath(owner)}/operations/${encodeURIComponent(operationId)}/receipt`); }
+export function fetchProductionOperationReceipt(owner: ProductionTarget, operationId: string) { return request<{ ok: boolean; found: boolean; production?: EpisodeProduction }>("GET", productionReceiptPath(productionPath(owner), operationId)); }
 
 // ── 制作稿版本对比：全部字段由后端从 episode_production_versions.snapshot_json 真派生，前端只渲染 ──
 export type VersionCompareSummary = {
@@ -918,9 +903,9 @@ export function commitStudioFinal(episodeId: string, input: StudioFinalCompose) 
 }
 export function preflightStudioAssetCreate(episodeId: string, command: { expectedRevision: number; operationId: string; ops: ProductionOperation[] }) {
     const { expectedRevision, operationId, ops } = command;
-    return request<{ ok: boolean; preflight: { diagnostics?: unknown[] } }>("POST", `${productionPath(episodeId)}/preflight`, { action: "edit", request: { expectedRevision, operationId, ops } });
+    return request<{ ok: boolean; preflight: { diagnostics?: unknown[] } }>("POST", productionPath(episodeId) + PRODUCTION_PREFLIGHT_SUFFIX, { action: "edit", request: { expectedRevision, operationId, ops } });
 }
-export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/ops`, { operationId, expectedRevision, ops }); }
+export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_EDIT_SUFFIX, { operationId, expectedRevision, ops }); }
 // ── 段视频后处理重跑（对齐影策 ReprocessDramaSegmentVideo，本地不调模型不扣费）──────────
 /** GET 只读预览：前端据此决定「重新处理视频」按钮是否可用；不产生任何写入。 */
 export type SegmentVideoReprocessPreview = {
@@ -1009,11 +994,11 @@ export function prerunEpisode(episodeId: string, options: { model?: string; incl
 }
 
 export function previewEpisodeProductionImpact(episodeId: ProductionTarget, stage: "script" | "shots" | "director") { return request<{ ok: boolean; impact: NonNullable<EpisodeProduction["impact"]> }>("GET", `${productionPath(episodeId)}/impact?stage=${stage}`); }
-export function publishEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, stage: "script" | "shots" | "director", operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/publish`, { operationId, expectedRevision, stage }); }
+export function publishEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, stage: "script" | "shots" | "director", operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_PUBLISH_SUFFIX, { operationId, expectedRevision, stage }); }
 export function fetchEpisodeProductionVersions(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; versions: Array<{ version: number; stage: "script" | "shots" | "director"; impact: NonNullable<EpisodeProduction["impact"]>; createdAt: string }> }>(`${productionPath(episodeId)}/versions`, signal); }
 export type ProductionSceneArchive = { archiveId: string; sceneId: string; sceneTitle: string; deletedAt: string; expiresAt: string; shotCount: number; clipCount: number };
 export function fetchProductionSceneArchives(target: ProductionTarget) { return request<{ ok: boolean; archives: ProductionSceneArchive[] }>("GET", `${productionPath(target)}/scene-archives`); }
-export function restoreEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, version: number, operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/restore`, { operationId, expectedRevision, version }); }
+export function restoreEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, version: number, operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_RESTORE_SUFFIX, { operationId, expectedRevision, version }); }
 export function syncEpisodeProductionClips(episodeId: ProductionTarget, options?: { allowBlocked?: boolean; allowEmptySegment?: boolean }) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/sync-clips`, options); }
 // 编译：提交后返回 operationId，沿同一 operationId 轮询状态；成功后用 preparedId 应用回执写回正式源稿。
 export type ProductionCompilationStatus = {
@@ -1108,14 +1093,14 @@ export function createBackendProject(project: Record<string, unknown>) {
 }
 
 export function applyBackendCanvasOperations(projectId: string, operations: Array<Record<string, unknown>>, baseRevision?: number, operationId = nanoid(), source = getCanvasCollaborationClient(), options?: { strictRevision?: boolean }) {
-    return request<{ ok: boolean; project: Record<string, unknown>; revision: number; operationId: string; operationResults?: unknown[] }>(
-        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, { baseRevision, operations, operationId, source, ...(options?.strictRevision && { strictRevision: true, expectedRevision: baseRevision }) },
+    return request<CanvasCommandReceipt & { project: Record<string, unknown> }>(
+        "POST", canvasOpsPath(projectId), canvasCommandBody({ baseRevision, operations, operationId, source, ...(options?.strictRevision && { strictRevision: true, expectedRevision: baseRevision }) }),
     );
 }
 
 export function fetchBackendCanvasOperationReceipt(projectId: string, operationId: string) {
-    return request<{ ok: boolean; committed: boolean; revision?: number; snapshotAvailable?: boolean }>(
-        "GET", `/canvas/projects/${encodeURIComponent(projectId)}/ops/${encodeURIComponent(operationId)}/receipt`,
+    return request<CanvasOperationReceipt>(
+        "GET", canvasReceiptPath(projectId, operationId),
     );
 }
 
@@ -1124,19 +1109,19 @@ export function deleteBackendProject(id: string) {
 }
 
 export function fetchProjectReferenceAssets(projectId: string) {
-    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("GET", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets`);
+    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("GET", canvasReferenceAssetsPath(projectId));
 }
 
 export function upsertProjectReferenceAsset(projectId: string, asset: Record<string, unknown>) {
-    return request<{ ok: boolean; asset: import("@/types/canvas-plugin").CanvasReferenceAsset }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets`, asset);
+    return request<{ ok: boolean; asset: import("@/types/canvas-plugin").CanvasReferenceAsset }>("POST", canvasReferenceAssetsPath(projectId), asset);
 }
 
 export function upsertProjectReferenceAssets(projectId: string, assets: Array<Record<string, unknown>>) {
-    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets/batch`, { assets });
+    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("POST", canvasReferenceAssetsPath(projectId) + "/batch", { assets });
 }
 
 export function deleteProjectReferenceAsset(projectId: string, assetId: string) {
-    return request<{ ok: boolean; deleted: number }>("DELETE", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets/${encodeURIComponent(assetId)}`);
+    return request<{ ok: boolean; deleted: number }>("DELETE", canvasReferenceAssetsPath(projectId) + "/" + encodeURIComponent(assetId));
 }
 
 export function validateProjectReferences(projectId: string, nodeId: string, segmentId: string) {
@@ -1164,39 +1149,33 @@ export function detectImageSplitLineInset(input: { dataUrl: string; rows: number
 
 // ── Assets ───────────────────────────────────────────────────────────────
 
-export function fetchBackendAssets(options: { kind?: string; folderId?: string; dramaId?: string } = {}, signal?: AbortSignal) {
-    const params = new URLSearchParams();
-    if (options.kind) params.set("kind", options.kind);
-    if (options.folderId) params.set("folderId", options.folderId);
-    if (options.dramaId) params.set("dramaId", options.dramaId);
-    const qs = params.toString();
-    return sharedGet<{ ok: boolean; assets?: unknown[]; folders?: unknown[] }>(`/canvas/assets${qs ? `?${qs}` : ""}`, signal);
+export function fetchBackendAssets(options: AssetScope = {}, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; assets?: unknown[]; folders?: unknown[] }>(assetLibraryPath(options), signal);
 }
 
 export function saveBackendAssets(assets: unknown[], folders: unknown[]) {
-    return request<{ ok: boolean }>("PUT", "/canvas/assets", { assets, folders });
+    return request<{ ok: boolean }>("PUT", ASSET_LIBRARY_PATH, { assets, folders });
 }
 
 export function upsertBackendAsset(asset: Record<string, unknown>) {
-    return request<{ ok: boolean; asset?: Record<string, unknown> }>("POST", "/canvas/assets", asset);
+    return request<{ ok: boolean; asset?: Record<string, unknown> }>("POST", ASSET_LIBRARY_PATH, asset);
 }
 
-export type SharedAssetWrite = { operationId: string; canvasSource?: { projectId: string; nodeId: string }; discardLocal?: boolean; resolveConflicts?: "local" };
+export type SharedAssetWrite = AssetWriteContext;
 export function updateBackendAsset(id: string, patch: Record<string, unknown>, command?: SharedAssetWrite) {
-    return request<{ ok: boolean; asset: Record<string, unknown>; replayed?: boolean }>("PATCH", `/canvas/assets/${encodeURIComponent(id)}`, { ...patch, ...command });
+    return request<{ ok: boolean; asset: Record<string, unknown>; replayed?: boolean }>("PATCH", assetLibraryItemPath(id), { ...patch, ...command });
 }
 
 export function deleteBackendAsset(id: string, source?: { sourceProjectId: string; sourceNodeId: string }) {
-    const query = source ? `?${new URLSearchParams({ sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId })}` : "";
-    return request<{ ok: boolean; deleted?: number }>("DELETE", `/canvas/assets/${encodeURIComponent(id)}${query}`);
+    return request<{ ok: boolean; deleted?: number }>("DELETE", assetLibraryItemPath(id, source));
 }
 
 export function upsertBackendAssetFolder(folder: Record<string, unknown>) {
-    return request<{ ok: boolean; folder?: Record<string, unknown> }>("POST", "/canvas/assets/folders", folder);
+    return request<{ ok: boolean; folder?: Record<string, unknown> }>("POST", ASSET_LIBRARY_FOLDERS_PATH, folder);
 }
 
 export function deleteBackendAssetFolder(id: string) {
-    return request<{ ok: boolean; deleted?: number }>("DELETE", `/canvas/assets/folders/${encodeURIComponent(id)}`);
+    return request<{ ok: boolean; deleted?: number }>("DELETE", assetLibraryFolderPath(id));
 }
 
 export type InstalledPluginRecord = {

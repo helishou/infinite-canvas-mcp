@@ -1,3 +1,4 @@
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_ITEM_ROUTE, ASSET_LIBRARY_BATCH_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetBatchEnvelopeSchema } from "@basketikun/canvas-agent/asset-library-api";
 import type { Response, Express } from "express";
 import { assetConsumers, sourceOf, type AssetWriteCommand } from "../canvas/drama-asset-library.js";
 import type { Asset, AssetFolder } from "../db.js";
@@ -12,9 +13,9 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
   events: BackendEventBus;
 }) {
   // ── Assets ───────────────────────────────────────────────────────────
-  app.get("/canvas/assets", (req, res) => {
+  app.get(ASSET_LIBRARY_PATH, (req, res) => {
     if (req.query.view === "summary") {
-      return void res.json({ ok: true, ...db.listAssetsPage({ kind: req.query.kind as string | undefined, keyword: req.query.keyword as string | undefined, page: Number(req.query.page) || 1, pageSize: Number(req.query.pageSize) || 20 }) });
+      return void res.json({ ok: true, ...db.listAssetsPage({ kind: req.query.kind as string | undefined, folderId: req.query.folderId as string | undefined, dramaId: req.query.dramaId as string | undefined, keyword: req.query.keyword as string | undefined, page: Number(req.query.page) || 1, pageSize: Number(req.query.pageSize) || 20 }) });
     }
     const kind = req.query.kind as string | undefined;
     const folderId = req.query.folderId as string | undefined;
@@ -25,17 +26,18 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
       folders: stores.assets.folders(),
     });
   });
-  app.get("/canvas/assets/:id", (req, res) => {
+  app.get(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
     const asset = db.getAsset(String(req.params.id));
     if (!asset) return void res.status(404).json({ ok: false, code: "ASSET_NOT_FOUND", error: "素材不存在" });
     res.json({ ok: true, asset });
   });
-  app.post("/canvas/assets/mcp-upsert-batch", (req, res) => {
-    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {};
-    if (!Array.isArray(body.assets) || !body.request || typeof body.request !== "object" || typeof body.operationId !== "string" || typeof body.tool !== "string")
+  app.post(ASSET_LIBRARY_BATCH_PATH, (req, res) => {
+    const parsed = assetBatchEnvelopeSchema.safeParse(req.body);
+    if (!parsed.success)
       return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "素材命令参数不完整" });
+    const body = parsed.data;
     try {
-      const receipt = db.commitMcpAssetCommand({ operationId: body.operationId, tool: body.tool, request: body.request, assets: body.assets as Asset[] });
+      const receipt = db.commitMcpAssetCommand({ operationId: body.operationId, tool: body.tool, request: body.request, assets: body.assets as unknown as Asset[] });
       const assetIds = Array.isArray(receipt.assetIds) ? receipt.assetIds.map(String) : [];
       if (receipt.replayed === false) for (const id of assetIds) {
         const asset = db.getAsset(id);
@@ -47,7 +49,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
       res.status(value.code === "OPERATION_ID_REUSED" ? 409 : 400).json({ ok: false, code: value.code || "MCP_COMMAND_REJECTED", error: value.message });
     }
   });
-  app.put("/canvas/assets", (req, res) => {
+  app.put(ASSET_LIBRARY_PATH, (req, res) => {
     const body = req.body as { assets?: Asset[]; folders?: AssetFolder[] };
     const assets = Array.isArray(body.assets)
       ? body.assets.filter(
@@ -74,7 +76,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     res.status(value.code === "FIELD_CONFLICT" || value.code === "ASSET_IN_USE" || value.code === "OPERATION_ID_REUSED" ? 409 : 400)
       .json({ ok: false, code: value.code || "INVALID_ASSET", error: value.message, consumers: value.consumers, conflictTargets: value.conflictTargets });
   };
-  app.post("/canvas/assets", (req, res) => {
+  app.post(ASSET_LIBRARY_PATH, (req, res) => {
     const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...asset } = req.body;
     if (!asset?.id) return void res.status(400).json({ ok: false, error: "asset.id 必填" });
     try {
@@ -89,7 +91,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
         ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
     } catch (error) { assetError(res, error); }
   });
-  app.patch("/canvas/assets/:id", (req, res) => {
+  app.patch(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
     const current = stores.assets.get(req.params.id);
     if (!current) return void res.status(404).json({ ok: false, error: "asset not found" });
     const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...patch } = req.body;
@@ -102,7 +104,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
         ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
     } catch (error) { assetError(res, error); }
   });
-  app.delete("/canvas/assets/:id", (req, res) => {
+  app.delete(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
     try {
       const source = sourceOf(db.getAssetRecord(req.params.id));
       if (source && !assetConsumers(db, source).length && (req.query.sourceProjectId !== source.sourceProjectId || req.query.sourceNodeId !== source.sourceNodeId))
@@ -114,7 +116,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
   });
 
   // ── Asset folders ────────────────────────────────────────────────────
-  app.post("/canvas/assets/folders", (req, res) => {
+  app.post(ASSET_LIBRARY_FOLDERS_PATH, (req, res) => {
     const folder = req.body as AssetFolder;
     if (!folder?.id)
       return void res.status(400).json({ ok: false, error: "folder.id 必填" });
@@ -126,7 +128,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     });
     res.status(201).json({ ok: true, folder: result });
   });
-  app.delete("/canvas/assets/folders/:id", (req, res) => {
+  app.delete(`${ASSET_LIBRARY_FOLDERS_PATH}/:id` as const, (req, res) => {
     const deleted = stores.assets.deleteFolder(req.params.id);
     events.publish({
       type: "asset.updated",

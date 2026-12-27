@@ -1,3 +1,4 @@
+import { canvasOpsPath, canvasCommandBody, canvasTextPath } from "@basketikun/canvas-agent/collaboration-api";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
@@ -41,14 +42,13 @@ export function getCanvasTextSession(projectId: string, target: CanvasTextTarget
     if (existing) sessions.delete(key);
     const records = new Map<string, StoredDraft>();
     const source = getCanvasCollaborationClient();
-    const path = `/canvas/projects/${encodeURIComponent(projectId)}`;
     const assertBackend = () => { if (getBackendUrl() !== backend) throw new Error("后台地址已切换，旧文本草稿仍保留在原后台名下"); };
     const assertTarget = () => { if (!targetExists(projectId, target)) throw new CanvasTextTargetUnavailableError(i18n.t("canvasRecovery.textTargetRemoved")); };
     const readState = async () => {
         assertBackend();
         await prepareDocument();
         assertTarget();
-        return request<{ state: string; documentId: string }>("GET", `${path}/text?${new URLSearchParams(Object.entries(target).filter((entry): entry is [string, string] => typeof entry[1] === "string"))}`);
+        return request<{ state: string; documentId: string }>("GET", canvasTextPath(projectId, target));
     };
     const session = new CollaborativeTextSession({
         nextId: nanoid,
@@ -71,7 +71,7 @@ export function getCanvasTextSession(projectId: string, target: CanvasTextTarget
             assertTarget();
             const record = records.get(draft.operationId);
             if (!record) throw new Error("协作文本草稿不存在");
-            const response = await request<{ revision: number; operations: Array<Record<string, any>>; project: Record<string, unknown> }>("POST", `${path}/ops`, { operationId: draft.operationId, source: record.source, operations: [{ type: "text_update", target, documentId: draft.documentId, update: draft.update }] });
+            const response = await request<{ revision: number; operations: Array<Record<string, any>>; project: Record<string, unknown> }>("POST", canvasOpsPath(projectId), canvasCommandBody({ operationId: draft.operationId, source: record.source, operations: [{ type: "text_update", target, documentId: draft.documentId, update: draft.update }] }));
             // Backend 已在本事务回执里给出权威 Yjs 增量（db.applyCanvasTextOperation 的 textUpdate）。
             // 直接应用它，不再逐字回读整份文本状态：readState 会触发 prepareDocument→整图同步，
             // 把文本 outbox 与画布 outbox 串成一条串行链，连续输入时表现为画布卡住。
@@ -143,7 +143,7 @@ export async function replaceCanvasText(projectId: string, target: CanvasTextTar
     await session.flush();
     if (session.getDocumentId() !== documentId || session.text.toString() !== expectedText) return false;
     try {
-        const response = await request<{ operations: Array<Record<string, any>>; revision: number; project: Record<string, unknown> }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, { operationId: nanoid(), source: getCanvasCollaborationClient(), operations: [{ type: "text_replace", target, documentId, expectedText, text }] });
+        const response = await request<{ operations: Array<Record<string, any>>; revision: number; project: Record<string, unknown> }>("POST", canvasOpsPath(projectId), canvasCommandBody({ operationId: nanoid(), source: getCanvasCollaborationClient(), operations: [{ type: "text_replace", target, documentId, expectedText, text }] }));
         for (const operation of response.operations) if (operation.textUpdate) session.receive({ state: operation.textUpdate.update, documentId: operation.textUpdate.documentId });
         commitListeners.forEach((listener) => listener({ type: "canvas.updated", entityId: projectId, revision: response.revision, payload: response.project }));
         return true;

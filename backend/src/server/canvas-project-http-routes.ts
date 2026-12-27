@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { CANVAS_OPS_ROUTE, CANVAS_RECEIPT_ROUTE, CANVAS_TEXT_ROUTE, CANVAS_TEXT_SUGGESTIONS_ROUTE, parseCanvasCommandBody } from "@basketikun/canvas-agent/collaboration-api";
 import { summarizeCanvasState, validateCanvasStateInput, type StateInput } from "@basketikun/canvas-agent/state-summary";
 import { ensureProductionCanvas, productionCanvasContext } from "../drama/production-canvas.js";
 import { withDerivedStoryboardTracks } from "../drama/storyboard-track.js";
@@ -6,7 +7,6 @@ import type { CanvasFolder, CanvasProject } from "../db.js";
 import type { createLogger } from "../logger.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus, CanvasEventSource } from "../events.js";
-import type { CanvasOperation } from "../canvas/project-ops.js";
 import type { CanvasRealtimeHub } from "../canvas/realtime-hub.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { confirmSelectedH3Output, SelectedOutputConfirmError } from "../canvas/h3-output-confirm.js";
@@ -237,7 +237,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         .json({ ok: false, error: message });
     }
   });
-  app.get("/canvas/projects/:id/text", (req, res) => {
+  app.get(CANVAS_TEXT_ROUTE, (req, res) => {
     try {
       res.json({
         ok: true,
@@ -257,7 +257,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         });
     }
   });
-  app.get("/canvas/projects/:id/text-suggestions", (req, res) => {
+  app.get(CANVAS_TEXT_SUGGESTIONS_ROUTE, (req, res) => {
     try {
       res.json({
         ok: true,
@@ -349,25 +349,17 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       res.status(value.code === "OPERATION_ID_REUSED" ? 409 : 400).json({ ok: false, code: value.code || "INVALID_INPUT", error: value.message });
     }
   });
-  app.get("/canvas/projects/:id/ops/:operationId/receipt", (req, res) => {
+  app.get(CANVAS_RECEIPT_ROUTE, (req, res) => {
     if (db.getCanvasProjectRevision(req.params.id) === null)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
     res.json({ ok: true, ...db.getCanvasOperationReceipt(req.params.id, req.params.operationId) });
   });
-  app.post("/canvas/projects/:id/ops", (req, res) => {
-    const expectedRevision =
-      req.body?.expectedRevision === undefined
-        ? undefined
-        : Number(req.body.expectedRevision);
-    const operations = Array.isArray(req.body?.operations)
-      ? (req.body.operations as CanvasOperation[])
-      : [];
-    const operationId = String(req.body?.operationId || crypto.randomUUID());
-    const source = canvasEventSource(req.body?.source);
-    if (!operations.length)
-      return void res
-        .status(400)
-        .json({ ok: false, error: "operations 不能为空" });
+  app.post(CANVAS_OPS_ROUTE, (req, res) => {
+    let command: ReturnType<typeof parseCanvasCommandBody>;
+    try { command = parseCanvasCommandBody(req.body, () => crypto.randomUUID()); }
+    catch (error) { return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: error instanceof Error ? error.message : String(error) }); }
+    const { expectedRevision, operations, operationId, baseRevision, strictRevision, mcpCommand } = command;
+    const source = canvasEventSource(command.source);
     try {
       const response = req.query.response === "delta" ? "delta" : "full";
       const result = db.applyCanvasProjectOperations(
@@ -377,13 +369,9 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         {
           operationId,
           source,
-          strictRevision: req.body?.strictRevision === true,
-          ...(req.body?.baseRevision !== undefined
-            ? { baseRevision: Number(req.body.baseRevision) }
-            : {}),
-          ...(req.body?.mcpCommand && typeof req.body.mcpCommand === "object"
-            ? { mcpCommand: req.body.mcpCommand as { tool: string; targetId: string; request: unknown } }
-            : {}),
+          strictRevision,
+          ...(baseRevision !== undefined ? { baseRevision } : {}),
+          ...(mcpCommand ? { mcpCommand } : {}),
         },
         response,
       );

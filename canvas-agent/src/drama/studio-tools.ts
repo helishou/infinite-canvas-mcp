@@ -1,3 +1,4 @@
+import { workAssetImportSchema, workAssetImportPath } from "./work-asset-import-api.js";
 import { z } from "zod";
 import { pipelineControlSchema, pipelineControlRequest, pipelineStatusPath, rewriteScriptSchema, PIPELINE_REWRITE_SCRIPT_PATH, scriptReviewTargetSchema, scriptReviewResolveSchema, scriptProposalReviewPath } from "./pipeline-api.js";
 
@@ -17,6 +18,7 @@ export const studioToolSchemas = {
     drama_resolve_script_review: scriptReviewResolveSchema,
     drama_restyle_impact: z.object({ dramaId, assetId, lookId, groupId: z.string().trim().min(1).optional(), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional() }).strict(),
     drama_restyle_apply: z.object({ dramaId, assetId, lookId, groupId: z.string().trim().min(1).optional(), restyleSegments: z.boolean().default(true), submitGeneration: z.boolean().default(false).describe("默认 false；仅在用户明确授权重新生成媒体时传 true") }).strict(),
+    drama_import_work_assets: workAssetImportSchema.extend({ dramaId, previewOnly: z.boolean().default(true) }).strict(),
     drama_get_legacy_clips: z.object({ episodeId, pageSize: z.number().int().min(1).max(50).default(20), cursor: z.string().optional() }).strict(),
 };
 export const studioToolNames = Object.keys(studioToolSchemas) as Array<keyof typeof studioToolSchemas>;
@@ -30,6 +32,7 @@ export const studioToolDescriptions: Record<StudioToolName, string> = {
     drama_resolve_script_review: "仅在明确核对候选后 apply 或 decline；使用原候选的 episodeId、jobId、operationId、reviewToken，冲突重新读取，不自动采纳。",
     drama_restyle_impact: "只读预览更换造型影响的分集与 Clip：targets 默认每页 20 条、最多 100 条，用 cursor 续读；hasVideo/inputOutdated/hasActiveTask 与制作台造型面板同源。lookId 优先按 outfitId/pictureBindingId 精确匹配，省略时按别名解析。",
     drama_restyle_apply: "把造型变更投影到受影响段：默认 restyleSegments=true 只标脏引用段、不提交媒体；submitGeneration 默认 false，只有用户明确授权重新生成视频时才传 true。返回 affectedSegments、跳过计数与 impact 摘要；用 drama_restyle_impact 回读。",
+    drama_import_work_assets: "其他剧目的共享角色、场景和道具导入本剧目；默认 previewOnly=true 只读候选。实际导入传 false，同名替换须提交候选的精确身份和版本以及 confirmed:true；不按名称覆盖、不启动生成。",
     drama_get_legacy_clips: "只读列出改编前留在画布 H3 节点里的旧 Clip 及其真实生成历史（generation_logs 与画布结果），按当前制作稿段身份排除仍在使用的 Clip。Vn 只编号成功且有视频产物的日志，失败保持无编号；旧 Clip 不与当前段建立归属，不提供设为当前。默认每页 20 条、最多 50 条，用 cursor 续读。",
 };
 
@@ -65,6 +68,7 @@ export function studioToolRequest(name: StudioToolName, raw: unknown) {
             const { dramaId: _dramaId, assetId: _assetId, lookId: _lookId, groupId: _groupId, ...body } = input;
             return { method: "POST" as const, path: `${base}/cast/${encodeURIComponent(String(input.assetId))}/restyle${query.size ? `?${query.toString()}` : ""}`, body };
         }
+        case "drama_import_work_assets": { const { dramaId, ...body } = input; return { method: "POST" as const, path: workAssetImportPath(dramaId), body }; }
         case "drama_get_legacy_clips":
             return { method: "GET" as const, path: `/drama/episodes/${encodeURIComponent(String(input.episodeId))}` };
     }
@@ -136,6 +140,7 @@ export function studioWriteReceipt(name: StudioToolName, input: Record<string, a
     const envelope = response && typeof response === "object" ? response as Record<string, any> : {};
     const { ok, ...rest } = envelope;
     const dramaId = String(input.dramaId || "");
+    if (name === "drama_import_work_assets") return { ...envelope, tool: name, dramaId };
     if (name === "drama_resolve_script_review") return { ...envelope, tool: name, nextRead: { tool: "drama_get_episode", input: { episodeId: input.episodeId } } };
     const nextRead = name === "drama_restyle_apply"
         ? { tool: "drama_restyle_impact", input: { dramaId, assetId: input.assetId, lookId: input.lookId, groupId: input.groupId, pageSize: 20 } }

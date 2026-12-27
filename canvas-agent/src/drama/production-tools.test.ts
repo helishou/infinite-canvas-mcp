@@ -46,6 +46,7 @@ const cases: Record<string, { input?: Record<string, unknown>; method: string; s
     production_edit: { input: { operationId: "original", expectedRevision: 2, ops: [{ type: "set_director_brief", brief: "中文\n原文" }] }, method: "POST", suffix: "/ops" },
     production_split_scene: { input: { operationId: "original", expectedRevision: 2, sourceSceneId: "SCENE1", sourceScenePatch: { text: "Remaining." }, newScene: { id: "SCENE2", scene_id: "ENV2", scene_name: "Dining room", location: "Dining room", time_of_day: "Morning", text: "Moved scene.", beat_ids: [] }, shotIds: ["SHOT2"], environmentSubjectId: "SUBJECT2", environmentPictureBindingId: "BINDING2" }, method: "POST", suffix: "/ops" },
     production_publish: { input: { operationId: "original", expectedRevision: 2, stage: "director" }, method: "POST", suffix: "/publish" },
+    production_get_operation_receipt: { input: { operationId: "original" }, method: "GET", suffix: "/operations/original/receipt" },
     production_restore: { input: { operationId: "original", expectedRevision: 2, version: 1 }, method: "POST", suffix: "/restore" },
     production_sync_clips: { method: "POST", suffix: "/sync-clips" },
     production_get_run: { input: { version: 2 }, method: "GET", suffix: "/runs/2" },
@@ -57,8 +58,8 @@ const cases: Record<string, { input?: Record<string, unknown>; method: string; s
         suffix: "/ops",
     },
 };
-test("28 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
-    assert.equal(productionToolNames.length, 28);
+test("29 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
+    assert.equal(productionToolNames.length, 29);
     for (const name of productionToolNames) for (const kind of ["episode", "canvas"] as const) {
         if (!cases[name]) { assert.throws(() => productionToolRequest(name, { kind, id: "x" })); continue; }
         const c = cases[name], raw = { kind, id: "same:id", ...c.input };

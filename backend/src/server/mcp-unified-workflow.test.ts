@@ -66,7 +66,19 @@ test("unified MCP keeps same-ID owners isolated across sessions and completes ed
         const initial = await call("production_get", input);
         const edit = { ...input, operationId: `original-${kind}`, expectedRevision: initial.production.revision, ops: [{ type: "upsert_scene", scene: { id: "scene", heading: "内景", location: "房间", timeOfDay: "夜", blocks: [{ id: "block", kind: "action", text: `${kind} 中文\n正文😀` }] } }] };
         const changed = await call("production_edit", edit);
+        const { kind: _kind, id: _id, ...webBody } = edit;
+        const webReplay = await fetch(`${config.url}${kind === "episode" ? "/drama/episodes" : "/canvas/projects"}/same/production/ops`, {
+            method: "POST", headers: { Authorization: "Bearer fixture", "content-type": "application/json" }, body: JSON.stringify(webBody),
+        });
+        assert.equal(webReplay.status, 200);
+        assert.equal((await webReplay.json() as any).production.replayed, true);
         const replay = await call("production_edit", edit); assert.equal(replay.production.replayed, true);
+        const historicalReceipt = await call("production_get_operation_receipt", { ...input, operationId: edit.operationId });
+        assert.equal(historicalReceipt.found, true);
+        assert.equal(historicalReceipt.production.revision, changed.production.revision);
+        assert.equal(historicalReceipt.production.draft, undefined);
+        const absent = await call("production_get_operation_receipt", { ...input, operationId: "missing" });
+        assert.equal(absent.found, false);
         const check = await call("production_preflight", { ...input, action: "publish", request: { operationId: `publish-${kind}`, expectedRevision: changed.production.revision, stage: "script" } });
         assert.equal(check.preflight.valid, true);
         const published = await call("production_publish", { ...input, operationId: `publish-${kind}`, expectedRevision: changed.production.revision, stage: "script" });

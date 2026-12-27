@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { canvasOperationSchema, canvasCommandFields } from "./collaboration-api.js";
 
 export const textTargetSchema = z.object({
     nodeId: z.string().optional(), segmentId: z.string().optional(), textItemId: z.string().optional(),
@@ -17,7 +18,7 @@ export const isCollaborationTool = (name: string): name is CollaborationToolName
 export function isSmartCanvasNodeType(value: string) {
     return value === "config" || value === "loop" || /^(?:minimax-h3|smart-minimax|minimax)(?::|$)/i.test(value) || value.includes(":");
 }
-const collaborationOperationSchema = z.record(z.unknown()).superRefine((operation, context) => {
+const collaborationOperationSchema = canvasOperationSchema.superRefine((operation, context) => {
     if (operation.type === "add_node") {
         const nodeType = typeof operation.nodeType === "string" ? operation.nodeType : "config";
         const metadata = operation.metadata && typeof operation.metadata === "object" && !Array.isArray(operation.metadata)
@@ -40,7 +41,7 @@ const collaborationOperationSchema = z.record(z.unknown()).superRefine((operatio
 export const collaborationSchemas = {
     canvas_get_collaboration_state: z.object({ projectId: z.string().min(1) }),
     canvas_read_text: targetInput,
-    canvas_apply_commands: z.object({ projectId: z.string().min(1), operationId: z.string().min(1), baseRevision: z.number().int().nonnegative(), operations: z.array(collaborationOperationSchema).nonempty() }),
+    canvas_apply_commands: z.object({ projectId: z.string().min(1), ...canvasCommandFields, operations: z.array(collaborationOperationSchema).nonempty() }),
     canvas_edit_text: textWriteInput.extend({
         baseState: z.string().min(1).describe("canvas_read_text 返回的 state，必须保持原样"),
         edits: z.array(z.object({ index: z.number().int().nonnegative(), deleteCount: z.number().int().nonnegative(), insert: z.string() })).nonempty(),

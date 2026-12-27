@@ -1,3 +1,4 @@
+import { WORK_ASSET_IMPORT_ROUTE, workAssetImportSchema } from "@basketikun/canvas-agent/drama/work-asset-import-api";
 import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
 import { bindingDiagnosisPage } from "../drama/binding-diagnosis-page.js";
@@ -8,6 +9,8 @@ import { EpisodeProductionService, ProductionConflictError, type ProductionRecor
 import { importWorkAssets } from "../drama/import-work-assets.js";
 import { JianyingRevisionConflictError, JianyingZipWriter, writeJianyingExport, type SubtitleCalibration } from "../drama/jianying-export.js";
 import { JianyingLocalImportError } from "../drama/jianying-local-import.js";
+import { PRODUCTION_OWNER_ROUTES, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX, PRODUCTION_PREFLIGHT_SUFFIX, PRODUCTION_RECEIPT_SUFFIX } from "@basketikun/canvas-agent/drama/production-owner";
+import { productionRestoreSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionRunner } from "../drama/production-runner.js";
 import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
@@ -545,7 +548,7 @@ function productionIdentity(backend: ReturnType<EpisodeProductionService["storag
     };
 }
 
-export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
+export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base: string = PRODUCTION_OWNER_ROUTES.episode, events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
     const refreshes = new ClipRefreshCoordinator(service, runner, base);
     const scenes = new SceneWorkCoordinator(service, runner, base, agents);
     sceneCoordinators.set(`${service.compilationRoot()}:${base}`, scenes);
@@ -741,7 +744,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }
         catch (error) { handle(res, error); }
     });
-    router.post<Record<string, string>>(`${base}/preflight`, async (req, res) => {
+    router.post<Record<string, string>>(base + PRODUCTION_PREFLIGHT_SUFFIX, async (req, res) => {
         try {
             const input = productionPreflightSchema.parse(req.body);
             res.json({ ok: true, preflight: await service.preflight(req.params.episodeId, input) });
@@ -782,27 +785,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         } catch (error) { handle(res, error); }
     });
     // 跨作品素材导入是剧目级固定路径（非 episode 子路由），只在主 drama 注册一次，避免同路径重复挂载。
-    if (base === "/drama/episodes/:episodeId/production") router.post<Record<string, string>>("/drama/projects/:dramaId/import-work-assets", (req, res) => {
+    if (base === "/drama/episodes/:episodeId/production") router.post<Record<string, string>>(WORK_ASSET_IMPORT_ROUTE, (req, res) => {
         try {
-            const input = z.object({
-                sourceDramaId: z.string().min(1),
-                assets: z.array(z.object({
-                    sourceNodeId: z.string().min(1),
-                    kind: z.enum(["character", "scene", "prop"]),
-                    name: z.string().min(1),
-                    description: z.string().optional(),
-                    aliases: z.array(z.string()).optional(),
-                    storageKeys: z.array(z.string()),
-                    independent: z.boolean().optional(),
-                    replacement: z.object({ targetNodeId:z.string().min(1),sourceAssetId:z.string().min(1),targetAssetId:z.string().min(1),
-                        sourceIdentityRevision:z.number().int().nonnegative(),sourceRevision:z.number().int().nonnegative(),
-                        targetIdentityRevision:z.number().int().nonnegative(),targetSourceRevision:z.number().int().nonnegative(),confirmed:z.literal(true) }).strict().optional(),
-                })).min(1),
-                // 影策 matchByName / replaceExisting：严格保护的同名合并（同名不唯一/已关联来源拒绝）。
-                matchByName: z.boolean().optional(),
-                replaceExisting: z.boolean().optional(),
-                previewOnly: z.boolean().optional(),
-            }).parse(req.body);
+            const input = workAssetImportSchema.parse(req.body);
             res.json(importWorkAssets(service.storageDatabase(), req.params.dramaId, input));
         } catch (error) { handle(res, error); }
     });
@@ -1081,7 +1066,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             res.json({ ok: true, impact: await service.previewImpact(req.params.episodeId, stage) });
         } catch (error) { handle(res, error); }
     });
-    router.post<Record<string, string>>(`${base}/ops`, async (req, res) => {
+    router.post<Record<string, string>>(base + PRODUCTION_EDIT_SUFFIX, async (req, res) => {
         const startedAt = performance.now();
         let serviceMs: number | undefined;
         const stages: Record<string, number> = {};
@@ -1113,23 +1098,22 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             handle(res, error);
         }
     });
-    router.get<Record<string, string>>(`${base}/operations/:operationId/receipt`, (req, res) => {
+    router.get<Record<string, string>>(base + PRODUCTION_RECEIPT_SUFFIX, (req, res) => {
         try {
             const intentHash = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query.intentHash);
             const production = service.operationReceipt(req.params.episodeId, req.params.operationId, intentHash);
             res.json(production ? { ok: true, found: true, production: publicProductionRecord(intentHash ? { ...production, replayed: true } : production) } : { ok: true, found: false });
         } catch (error) { handle(res, error); }
     });
-    router.post<Record<string, string>>(`${base}/publish`, async (req, res) => {
+    router.post<Record<string, string>>(base + PRODUCTION_PUBLISH_SUFFIX, async (req, res) => {
         try {
             const production = await service.publish(req.params.episodeId, req.body);
             res.json({ ok: true, production: publicProductionRecord(production) });
         } catch (error) { handle(res, error); }
     });
-    router.post<Record<string, string>>(`${base}/restore`, async (req, res) => {
+    router.post<Record<string, string>>(base + PRODUCTION_RESTORE_SUFFIX, async (req, res) => {
         try {
-            const { version, operationId, expectedRevision } = req.body || {};
-            if (!Number.isInteger(version) || !Number.isInteger(expectedRevision) || typeof operationId !== "string" || !operationId) throw new Error("缺少有效版本、operationId 或 expectedRevision");
+            const { version, operationId, expectedRevision } = productionRestoreSchema.parse(req.body);
             res.json({ ok: true, production: publicProductionRecord(await service.restore(req.params.episodeId, version, operationId, expectedRevision)) });
         } catch (error) { handle(res, error); }
     });

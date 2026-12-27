@@ -100,6 +100,9 @@ test("asset pagination filters before paging, uses stable order, and treats LIKE
     assert.equal(first.total, 2);
     assert.deepEqual([first.items[0].id, second.items[0].id], ["a", "b"]);
     assert.equal(db.listAssetsPage({ keyword: "中文素材普通" }).total, 1);
+    assert.equal(db.listAssetsPage({ kind: "character" }).total, 0);
+    assert.equal(db.listAssetsPage({ dramaId: "missing" }).total, 0);
+    assert.equal(db.listAssetsPage({ folderId: "missing" }).total, 0);
   } finally { db.close(); }
 });
 

@@ -5,12 +5,12 @@ import { H3_PARAM_KEYS } from "./runtime-params.js";
 import type { AgentCanvasNode, McpToolHandler, PluginMcpContext, PluginMcpModule, PluginMcpToolWire } from "../../server/plugin-mcp.js";
 import { H3_PLUGIN_VERSION } from "./version.js";
 import { normalizeH3GenerationSettings, normalizePlannedSegment, validateVideoPlan, type H3PlannedSegment } from "./video-plan.js";
-import { REFERENCE_ROLES, authoredPromptForWrite, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
+import { REFERENCE_ROLES, authoredPromptForWrite, compileReferenceSubmission, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
 import { validateH3CharacterGroups } from "../../canvas/character-reference-contract.js";
 import { buildCharacterGroupFromExistingNode, buildLookReplacementRefs } from "./character-groups.js";
 import { mergeStoryboardInput, writeStoryboardPrompt } from "./storyboard-write.js";
 import { aspectRatioOf, buildStoryboardAsset, findStoryboardAsset, listStoryboardGroups, matchesAspectRatio, parseAspectRatio, readNodeImage, resolveStoryboardGroupSlots } from "./storyboard-slots.js";
-import { isReferenceNameEcho } from "./prompt-rules.js";
+import { canvasReferenceAssetsPath, canvasReferenceAnalysisPath, referenceAnalysisSchema } from "../../canvas/collaboration-api.js";
 import { createHash, randomUUID } from "node:crypto";
 import { H3_RUNTIME_SEGMENT_FIELDS } from "../../canvas/runtime-fields.js";
 import { protectedClipFields, withFieldEntry } from "../../drama/field-authority.js";
@@ -997,39 +997,22 @@ export const pluginMcp: PluginMcpModule = {
             h3_reset_defaults: async () => { await context.backend.resetH3Defaults(); return { ok: true, defaults: null }; },
             canvas_list_reference_assets: async (input) => {
                 const projectId = String(input.projectId || "");
-                const project = await context.getCanvasProject(projectId);
-                return { ok: true, projectId, assets: referenceCatalogOf(project) };
+                if (!projectId || !context.backend.get) throw new Error("缺少 projectId 或 Backend 参考资产接口");
+                const result = await context.backend.get(canvasReferenceAssetsPath(projectId));
+                return { ...(result as Record<string, unknown>), projectId };
             },
             canvas_update_reference_asset: async (input) => {
                 const projectId = String(input.projectId || "");
-                const patch = input.asset && typeof input.asset === "object" && !Array.isArray(input.asset) ? { ...(input.asset as Record<string, unknown>) } : {};
-                if (!projectId || !patch.id) throw new Error("projectId 和 asset.id 必填");
-                const project = await context.getCanvasProject(projectId);
-                const existing = referenceCatalogOf(project).find((item) => item.id === String(patch.id || ""));
-                const asset = { ...existing, ...patch } as Record<string, unknown>;
-                asset.label = String(asset.label || asset.name || asset.id);
-                asset.mediaType = inferReferenceMediaType(asset);
-                asset.role = inferReferenceRole(asset);
-                asset.tags = Array.isArray(asset.tags) ? asset.tags.map(String) : [];
-                asset.createdAt = existing?.createdAt || new Date().toISOString();
-                asset.updatedAt = new Date().toISOString();
-                const result = await context.backend.applyCanvasOperations(projectId, [{ type: "upsert_reference_asset", asset }], Number(project.revision || 0));
-                return { ok: true, projectId, asset, revision: result.revision };
+                const patch = input.asset && typeof input.asset === "object" && !Array.isArray(input.asset) ? input.asset as Record<string, unknown> : {};
+                if (!projectId || !patch.id || !context.backend.post) throw new Error("projectId 和 asset.id 必填，并需要 Backend 参考资产接口");
+                return context.backend.post(canvasReferenceAssetsPath(projectId), patch);
             },
             canvas_analyze_reference_asset: async (input) => {
                 const projectId = String(input.projectId || "");
-                const assetId = String(input.assetId || "");
-                const project = await context.getCanvasProject(projectId);
-                const asset = referenceCatalogOf(project).find((item) => item.id === assetId);
-                if (!asset) throw new Error(`参考资产不存在:${assetId}`);
-                const role = inferReferenceRole({ ...asset, role: input.role });
-                const tags = Array.isArray(input.tags) ? input.tags.map(String) : [];
-                const summary = String(input.summary || "");
-                // 摘要写成素材名回显时会直接污染自动生成提示词（分镜图描述里出现文件名），这里直接拒绝写入。
-                if (summary && isReferenceNameEcho(summary, [asset.label, asset.id])) throw new Error(`summary 不能是素材名回显（${asset.label}），请写视觉内容摘要`);
-                const next = { ...asset, role, tags, analysis: { summary, suggestedRole: role, suggestedTags: tags, model: String(input.model || "MCP caller"), updatedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() };
-                const result = await context.backend.applyCanvasOperations(projectId, [{ type: "upsert_reference_asset", asset: next }], Number(project.revision || 0));
-                return { ok: true, projectId, asset: next, revision: result.revision };
+                if (!projectId || !context.backend.post) throw new Error("缺少 projectId 或 Backend 参考资产接口");
+                return context.backend.post(canvasReferenceAnalysisPath(projectId), referenceAnalysisSchema.parse({
+                    assetId: input.assetId, role: input.role, tags: input.tags, summary: input.summary, model: input.model,
+                }));
             },
             h3_set_reference_bindings: async (input) => {
                 const projectId = String(input.projectId || "");

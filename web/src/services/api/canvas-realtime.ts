@@ -1,3 +1,4 @@
+import { canvasCollaborationPath } from "@basketikun/canvas-agent/collaboration-api";
 import { BackendApiError, getBackendUrl, getCanvasCollaborationClient, request } from "@/services/backend-api";
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { applyBackendCanvasEvent, flushCanvasSyncNow, getCanvasAcknowledgedRevision, useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -71,7 +72,7 @@ export function connectCanvasRealtime(projectId: string, onPeers: (peers: Canvas
     };
     const open = async () => {
         // 浏览器不暴露 WebSocket 握手 HTTP 状态；先鉴权以区分不可重试错误。
-        try { await request("GET", `/canvas/projects/${encodeURIComponent(projectId)}/collaboration`); }
+        try { await request("GET", canvasCollaborationPath(projectId)); }
         catch (error) {
             if (disposed) return;
             if (error instanceof BackendApiError && [401, 403, 404].includes(error.status)) {

@@ -9,6 +9,8 @@
  *    因此重复导入不会在目标画布产生重复节点（幂等）；
  *  - 只写共享资产画布，不触碰分集制作稿 / H3 段 / 成片绑定。
  */
+import type { ImportWorkAssetsInput, ImportWorkAssetsResult, ImportWorkCandidate } from "@basketikun/canvas-agent/drama/work-asset-import-api";
+export type { ImportWorkAsset, ImportWorkAssetsInput, ImportWorkAssetsResult, ImportWorkCandidate, ImportWorkReplacement } from "@basketikun/canvas-agent/drama/work-asset-import-api";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { libraryAssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
@@ -19,53 +21,6 @@ import { resolveExactSharedIdentity, isSharedKind, type ExactSource, type Shared
 import { decodeStoredJson } from "../json-storage.js";
 
 type Row = Record<string, any>;
-
-export type ImportWorkAsset = {
-    sourceNodeId: string;
-    kind: "character" | "scene" | "prop";
-    name: string;
-    description?: string;
-    aliases?: string[];
-    storageKeys: string[];
-    /** Deliberately create/keep a distinct target identity despite a name match. */
-    independent?: boolean;
-    replacement?: ImportWorkReplacement;
-};
-export type ImportWorkReplacement = {
-    targetNodeId: string; sourceAssetId: string; targetAssetId: string;
-    sourceIdentityRevision: number; sourceRevision: number;
-    targetIdentityRevision: number; targetSourceRevision: number; confirmed: true;
-};
-export type ImportWorkCandidate = {
-    sourceNodeId: string; kind: SharedKind; name: string;
-    sourceAssetId: string; sourceIdentityRevision: number; sourceRevision: number;
-    targets: Array<{ targetNodeId: string; name: string; assetId: string; targetIdentityRevision: number;
-        targetSourceRevision: number; storageKey?: string; selectable: boolean; reason?: string }>;
-};
-
-export type ImportWorkAssetsInput = {
-    sourceDramaId: string;
-    assets: ImportWorkAsset[];
-    /** Names only produce candidate suggestions; they never authorize a merge. */
-    matchByName?: boolean;
-    /** Deprecated compatibility flag: never authorizes a write without per-asset replacement proof. */
-    replaceExisting?: boolean;
-    previewOnly?: boolean;
-};
-
-export type ImportWorkAssetsResult = {
-    ok: true;
-    /** 成功新增/替换的节点数（不含幂等跳过）。 */
-    imported: number;
-    /** 同名合并替换了已有设定参考图的节点数。 */
-    replaced: number;
-    /** 跳过明细：伪造/不存在的源节点、类型不符、媒体缺失、已导入、同名冲突保护。 */
-    skipped: Array<{ item: string; reason: string }>;
-    /** 与 skipped 同长度的计数，便于只关心数量的调用方。 */
-    skippedCount: number;
-    candidates: ImportWorkCandidate[];
-    nodes: Array<{ nodeId: string; kind: string; name: string }>;
-};
 
 const text = (value: unknown) => String(value ?? "").trim();
 

@@ -1,3 +1,5 @@
+import { assetLibraryPath, assetLibraryItemPath } from "@basketikun/canvas-agent/asset-library-api";
+import { CANVAS_COLLABORATION_API_VERSION, canvasOpsPath, canvasCommandBody } from "@basketikun/canvas-agent/collaboration-api";
 import { PIPELINE_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { MAX_TOOL_OUTPUT_BYTES } from "./mcp-payload-limit.js";
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
@@ -205,7 +207,7 @@ async function createBackendMcpInstance(
     const h3 = pluginTools.find(plugin => plugin.id === "minimax-h3");
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ schemas: [...registeredSchemas.entries()].sort(([a], [b]) => a.localeCompare(b)), plugins: pluginTools })).digest("hex");
     runtimeRevision = registry.contractRevision;
-    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, pipelineApiContractVersion: PIPELINE_API_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
+    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, pipelineApiContractVersion: PIPELINE_API_CONTRACT_VERSION, canvasCollaborationApiVersion: CANVAS_COLLABORATION_API_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
   };
   installMcpToolObservability(server, state, recordEvent, backendApi);
   registerBackendCanvasTools(server, config, backendApi, state, recordEvent, getBrowserActiveProjectId);
@@ -1663,7 +1665,7 @@ function registerBackendCanvasTools(
   );
   server.registerTool("assets_get", { description: toolDescriptions.assets_get, inputSchema: toolInputSchemas.assets_get }, async (rawInput: Record<string, unknown>) => {
     const input = toolInputSchemas.assets_get.parse(rawInput) as Record<string, unknown>;
-    const response = await backendApi.get<{ asset?: Record<string, unknown> }>(`/canvas/assets/${encodeURIComponent(String(input.id))}`);
+    const response = await backendApi.get<{ asset?: Record<string, unknown> }>(assetLibraryItemPath(String(input.id)));
     if (!response.asset) throw Object.assign(new Error("素材不存在"), { code: "ASSET_NOT_FOUND" });
     return textResult(response.asset);
   });
@@ -1677,10 +1679,7 @@ function registerBackendCanvasTools(
         if (repaired.changed) logger.warn("素材工具参数在传输层损坏，已按最小规则修复", { tool: name, ...repaired.repairs });
         const input = schema.parse(repaired.input) as Record<string, unknown>;
         if (name === "assets_list") {
-          const query = new URLSearchParams({ view: "summary", page: String(Math.max(1, Number(input.page || 1))), pageSize: String(Math.max(1, Number(input.pageSize || 20))) });
-          if (typeof input.kind === "string") query.set("kind", input.kind);
-          if (typeof input.keyword === "string") query.set("keyword", input.keyword);
-          return textResult(await backendApi.get(`/canvas/assets?${query}`));
+          return textResult(await backendApi.get(assetLibraryPath({ ...input, page: Number(input.page || 1), pageSize: Number(input.pageSize || 20) }, "summary")));
         }
         if (name === "assets_add" || name === "assets_upsert_batch") return textResult(await executeMcpAssetCommand(backendApi, name, input));
         throw new Error(`不支持的素材工具：${name}`);
@@ -4582,6 +4581,8 @@ function classifyToolError(
     : domainCode?.startsWith("SCRIPT_REVIEW_") ? { tool: "drama_get_script_review", input: { episodeId: input.episodeId, jobId: input.jobId }, action: "重新核对原候选，不自动采纳或重跑改编。" }
     : domainCode?.startsWith("PIPELINE_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || ""), segmentJobs: true }, action: "重新核对当前作业身份及版本，再决定停止或重试。" }
     : domainCode?.startsWith("REVIEW_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || "") }, action: "读取当前审阅状态并重新核对；不得自动批准变化后的内容。" }
+    : (commandCode === "OPERATION_RECEIPT_UNAVAILABLE" || domainCode === "IDEMPOTENCY_CONFLICT") && (input.kind === "episode" || input.kind === "canvas") && input.id && input.operationId
+    ? { tool: "production_get_operation_receipt", input: { kind: input.kind, id: input.id, operationId: input.operationId }, action: "核对原制作操作回执，不要换新 ID 重发。" }
     : productionNextActions.length ? productionNextActions[0] : commandCode === "OPERATION_ID_REUSED" || commandCode === "MCP_COMMAND_MISMATCH" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE"
     ? { tool: "mcp_get_command_receipt", input: { operationId: String(input.operationId || "") } }
     : cancelled
@@ -5110,18 +5111,18 @@ async function applyBackendCanvasOperations(
   signal?: AbortSignal,
 ) {
   const response = await fetch(
-    `${config.url.replace(/\/$/, "")}/canvas/projects/${encodeURIComponent(projectId)}/ops?token=${encodeURIComponent(config.token)}`,
+    `${config.url.replace(/\/$/, "")}${canvasOpsPath(projectId)}?token=${encodeURIComponent(config.token)}`,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal,
-      body: JSON.stringify({
+      body: JSON.stringify(canvasCommandBody({
         ...(strictRevision ? { expectedRevision, strictRevision: true } : { baseRevision: expectedRevision }),
         operations,
         operationId,
         source: { clientId, kind: "mcp", label: "MCP" },
         ...(mcpCommand ? { mcpCommand } : {}),
-      }),
+      })),
     },
   );
   const body = (await response.json().catch(() => ({}))) as {

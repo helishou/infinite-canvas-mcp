@@ -46,3 +46,39 @@ Verification: the shared route-to-MCP mapping test enumerates every
 registered pipeline write route; real HTTP/SQLite/MCP tests exercise
 versioned approval, retry, cancel, script candidate read/decision and
 paused-scope behavior. The browser review fixture verifies actual UI clicks.
+
+## M2 — canvas collaboration, production owner and reference catalog
+
+M1 is published as 2001893 on dot/canvas-next. The next slice shares the
+browser-safe collaboration API, including command envelope, exact revision
+fields, full/delta response and receipt paths. Browser text/outbox and
+candidate clients, Agent and MCP use the same paths. The DB transaction,
+frozen MCP receipt payload, canonical fingerprint and old write route are
+unchanged. MCP smart-node restrictions remain separate from the browser
+operation envelope; old canvas_apply_ops generation orchestration is retained.
+
+Production owner paths and edit/publish/restore/preflight/receipt suffixes
+now come from one module for Web, MCP, workspace and Backend. Restore
+validation and publish schema are shared. The new read-only
+production_get_operation_receipt uses the actual production receipt, not
+the unrelated generic MCP command receipt; it returns a compact historical
+projection without submitting any work.
+
+Project-level project reference asset reads and writes now run through the
+same CanvasReferenceService in Backend. MCP no longer merges a stale
+whole asset on its side or changes tags/subject identity from an omitted
+field. Analysis name-echo checks apply at the service boundary; repeat
+analysis uses the existing timestamp when the content is unchanged.
+This is the Clip reference catalog, distinct from the drama shared asset
+identity resolver and global asset library. No schema/data migration,
+service restart or model call is needed in this slice.
+
+Global asset catalog route/scope contracts now cover Web and MCP; paged
+MCP reads support character/scene/prop, folder and drama filters. Frozen
+asset batch receipts remain separate from single-asset writes. Cross-drama
+asset import shares the exact replacement-proof schema with Web, HTTP and
+MCP; MCP defaults to preview-only and cannot bypass stable identity checks.
+
+Remaining: global asset write/patch receipt unification, layout/subject
+authoring route inventory, generation and engine
+control (M3), remaining tool/skill discovery (M4) and integrated rollout (M5).

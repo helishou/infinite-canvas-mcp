@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { productionSourceFieldsSchema, assertProductionSourceFields } from "./production-source-fields.js";
-import { directorRunStartFields, validateDirectorRunScope, canonicalProduction, activeProductionEditSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
+import { directorRunStartFields, validateDirectorRunScope, canonicalProduction, activeProductionEditSchema, productionPublishSchema, productionRestoreSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
 import { productionReadQuery, productionSourceSectionSchema, productionWriteReceipt } from "./production-read.js";
-import { productionOwnerPath } from "./production-owner.js";
+import { productionOwnerPath, productionReceiptPath, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX, PRODUCTION_PREFLIGHT_SUFFIX } from "./production-owner.js";
 import { planStoryboardWriteOps } from "./chapter-storyboard.js";
 import { auditSegment, planLinePatches, selectSegments, extractClipDialogues, sourceLinesForSegment, type LinePatchLineInput } from "./production-lines.js";
 import { productionNumbering } from "./production-numbering.js";
@@ -29,7 +29,6 @@ const workbenchRead = z.object({ ...owner, ...readSnapshot, targetId: z.string()
     shotNumber: z.number().int().positive().optional().describe("全片镜头编号，从 1 开始"),
     shotInClip: z.number().int().positive().optional().describe("配合 clipNumber 定位 Clip 内第几镜，从 1 开始"),
     view: z.enum(["subject_workbench", "shot_workbench", "clip_workbench"]), includeContext: z.boolean().default(false), includeRuntime: z.boolean().default(false), chunkBytes: z.number().int().min(1).max(65536).default(32768), cursor: z.string().optional() }).strict();
-const write = { operationId: z.string().min(1), expectedRevision: z.number().int().nonnegative() };
 const edit = activeProductionEditSchema.omit({ orchestrationIntentHash: true }).extend(owner).strict();
 /** shotInputs 定点补丁工具：只改镜头输入字段，走 production_edit 的 patch_shot_inputs 操作。 */
 const patchShotInputs = z.object({
@@ -128,8 +127,9 @@ export const productionToolSchemas = {
     production_audit_lines: productionAuditLinesSchema,
     production_patch_lines: productionPatchLinesSchema,
     production_write_storyboard: storyboardWrite,
-    production_publish: identity.extend({ ...write, stage }),
-    production_restore: version.extend(write),
+    production_publish: productionPublishSchema.extend(owner),
+    production_restore: productionRestoreSchema.extend(owner).strict(),
+    production_get_operation_receipt: identity.extend({ operationId: z.string().min(1) }),
     production_sync_clips: identity,
     production_get_run: runRead,
     production_export_markdown: identity.extend({ stage, version: z.number().int().min(1).optional() }),
@@ -163,6 +163,7 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_write_storyboard: "按场景一次性写入分镜（改编草案 beats 直接开写，不必手拼 ops）。入参 chapterId + scene{environmentId, sceneName?, sourceSceneId?, beats[]} + operationId/expectedRevision；beats 沿用改编草案字段：title/action/shotSize/camera/imagePrompt/videoPrompt/seconds/dialogue/speaker/sourceQuote/characterIds/propIds。内部复用制作台改编的同一套装箱与诊断（shotSize 定景别、单镜钳 15s、可拍性诊断），整场以 replace_director_scene_storyboard 一次原子替换，因此不会触发“不能单独删 Clip 最后一个镜头”。dryRun=true 只回 preview（镜头数、Clip 数、总秒、景别分布、诊断）不写库；真写返回写入回执。分镜保存后，在提示词撰写步骤为受影响的 Clip 写入完整正文。",
     production_publish: "按 kind/id 发布指定制作阶段；保留 operationId、expectedRevision，返回短回执。",
     production_restore: "按 kind/id 恢复历史版本为草稿；保留 operationId 和 expectedRevision，不修改历史快照。",
+    production_get_operation_receipt: "按明确制作 owner 和原 operationId 查询已提交的历史回执；只读，found=false 不代表允许用新 ID 重发。",
     production_sync_clips: "同步 kind/id 当前发布 Clip 输入，不提交媒体；相同输入、绑定和顺序不推进版本。",
     production_get_run: "读取 kind/id 指定发布版本的制作运行。默认返回状态、目标和任务摘要；传 view: \"full\" 读取完整运行参数与执行快照。",
     production_export_markdown: "按 kind/id/stage 导出指定或当前发布版本的制作文档。",
@@ -188,7 +189,7 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
             for (const id of input.targetIds ?? []) query.append("targetIds", id);
             return get(base + `/readiness?${query}`);
         }
-        case "production_preflight": return post(base + "/preflight", { action: input.action, request: input.request });
+        case "production_preflight": return post(base + PRODUCTION_PREFLIGHT_SUFFIX, { action: input.action, request: input.request });
         case "production_start_run": return post(base + "/runs", input);
         case "production_get_batch": {
             const query = new URLSearchParams();
@@ -207,10 +208,10 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_audit_lines":
         case "production_patch_lines":
             throw new Error(`${name} 由 executeProductionTool 本地编排执行（读源稿与画布，按需原子写入源稿），不直连后端路由`);
-        case "production_edit": return post(base + "/ops", input);
+        case "production_edit": return post(base + PRODUCTION_EDIT_SUFFIX, input);
         case "production_patch_shot_inputs": {
             const { kind: _kind, id: _id, operationId, expectedRevision, patch } = input as { kind: string; id: string; operationId: string; expectedRevision?: number; patch: Record<string, Record<string, unknown>> };
-            return post(base + "/ops", {
+            return post(base + PRODUCTION_EDIT_SUFFIX, {
                 operationId,
                 ...(expectedRevision === undefined ? {} : { expectedRevision }),
                 ops: [{ type: "patch_shot_inputs", patch }],
@@ -219,10 +220,11 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_write_storyboard": {
             if (input.dryRun) throw new Error("STORYBOARD_WRITE_DRYRUN_LOCAL: dryRun 由调用层直接返回 preview，不发起写入");
             const planned = planStoryboardWrite(input as StoryboardWriteInput);
-            return post(base + "/ops", { operationId: input.operationId, expectedRevision: input.expectedRevision, ops: planned.ops });
+            return post(base + PRODUCTION_EDIT_SUFFIX, { operationId: input.operationId, expectedRevision: input.expectedRevision, ops: planned.ops });
         }
-        case "production_publish": return post(base + "/publish", input);
-        case "production_restore": return post(base + "/restore", input);
+        case "production_publish": return post(base + PRODUCTION_PUBLISH_SUFFIX, input);
+        case "production_restore": return post(base + PRODUCTION_RESTORE_SUFFIX, input);
+        case "production_get_operation_receipt": return get(productionReceiptPath(base, input.operationId));
         case "production_sync_clips": return post(base + "/sync-clips", {});
         case "production_get_run": return get(`${base}/runs/${input.version}`);
         case "production_export_markdown": return get(`${base}/export?stage=${input.stage}${input.version ? `&version=${input.version}` : ""}`);
@@ -345,7 +347,7 @@ function orchestrationIntent(tool: string, input: unknown) {
 
 async function orchestrationReceipt(api: LinesApi, input: { kind: string; id: string; operationId: string }, intentHash: string) {
     const base = linesBase(input.kind, input.id);
-    const receipt: any = await api.get(`${base}/operations/${encodeURIComponent(input.operationId)}/receipt?intentHash=${intentHash}`);
+    const receipt: any = await api.get(productionReceiptPath(base, input.operationId) + `?intentHash=${intentHash}`);
     if (!receipt?.found) return undefined;
     if (receipt.production?.replayed !== true || !Number.isInteger(receipt.production.revision)) {
         throw new Error("ORCHESTRATION_RECEIPT_UNAVAILABLE: 未收到绑定原请求的回执，不重新提交");
@@ -457,7 +459,7 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
             if (!ops.length || planned.some(row => row.status === "rejected")) {
                 return { ok: true, tool: name, dryRun: false, applied: false, sourceSaved: false, status: "rejected", revisionBefore: revision, revision, lines: hitTable };
             }
-            editResult = await api.post(`${linesBase(input.kind, input.id)}/ops`, { operationId: input.operationId, expectedRevision: input.expectedRevision, orchestrationIntentHash, ops });
+            editResult = await api.post(linesBase(input.kind, input.id) + PRODUCTION_EDIT_SUFFIX, { operationId: input.operationId, expectedRevision: input.expectedRevision, orchestrationIntentHash, ops });
         }
         const revisionAfter = editResult?.production?.revision ?? editResult?.revision;
         if (!Number.isInteger(revisionAfter) || revisionAfter <= revision) {
@@ -575,6 +577,10 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     }
     // 写工具一律只回操作投影（契约要求）：写镜与准备目标都走同一类写端点，返回结构含完整 production，
     // 此前漏登记导致把后端完整响应（写镜实测一次 239,651 字符）原样交给模型。
+    if (name === "production_get_operation_receipt") {
+        const receipt = result as Record<string, any>;
+        return receipt.found ? { ...productionWriteReceipt(receipt, { tool: name, input: raw as Record<string, any> }), found: true } : receipt;
+    }
     const projected = ["production_edit", "production_patch_shot_inputs", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard", "production_prepare_targets"].includes(name)
         ? productionWriteReceipt(result, { tool: name, input: raw as Record<string, any> }) : result;
     if (["production_start_run","production_pause_run","production_resume_run"].includes(name) || (["production_get_batch", "production_get_run"].includes(name) && (raw as Record<string, any>)?.view !== "full")) return productionBatchSummary(projected);

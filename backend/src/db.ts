@@ -930,10 +930,12 @@ export class BackendDatabase {
             .run(JSON.stringify(receipt), revision, new Date().toISOString(), operationId);
     }
 
-    listAssetsPage(options: { kind?: string; keyword?: string; page?: number; pageSize?: number } = {}) {
+    listAssetsPage(options: { kind?: string; folderId?: string; dramaId?: string; keyword?: string; page?: number; pageSize?: number } = {}) {
         const clauses: string[] = [];
         const values: Array<string | number> = [];
         if (options.kind && options.kind !== "all") { clauses.push("kind = ?"); values.push(options.kind); }
+        if (options.folderId) { clauses.push("folder_id = ?"); values.push(options.folderId); }
+        if (options.dramaId) { clauses.push("drama_id = ?"); values.push(options.dramaId); }
         if (options.keyword?.trim()) {
             clauses.push("(instr(lower(title || ' ' || COALESCE(json_extract(data_json, '$.description'), '') || ' ' || COALESCE(json_extract(data_json, '$.content'), '') || ' ' || COALESCE(json_extract(data_json, '$.data.description'), '') || ' ' || COALESCE(json_extract(data_json, '$.data.content'), '')), lower(?)) > 0 OR EXISTS (SELECT 1 FROM canvas_nodes n WHERE n.project_id=json_extract(assets.metadata_json, '$.sharedAssetSource.sourceProjectId') AND n.node_id=json_extract(assets.metadata_json, '$.sharedAssetSource.sourceNodeId') AND instr(lower(COALESCE(json_extract(n.node_json, '$.metadata.characterDescription'), json_extract(n.node_json, '$.metadata.sceneDescription'), json_extract(n.node_json, '$.metadata.content'), '')), lower(?)) > 0))");
             values.push(options.keyword.trim(), options.keyword.trim());
@@ -2926,7 +2928,7 @@ export class BackendDatabase {
     listAssets(options: { kind?: string; folderId?: string; dramaId?: string } = {}): Asset[] {
         const clauses: string[] = [];
         const values: Array<string | null> = [];
-        if (options.kind) { clauses.push("kind = ?"); values.push(options.kind); }
+        if (options.kind && options.kind !== "all") { clauses.push("kind = ?"); values.push(options.kind); }
         if (options.folderId) { clauses.push("folder_id = ?"); values.push(options.folderId); }
         if (options.dramaId) { clauses.push("drama_id = ?"); values.push(options.dramaId); }
         const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";

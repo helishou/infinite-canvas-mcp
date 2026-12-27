@@ -1,3 +1,4 @@
+import { assetPageSchema } from "./asset-library-api.js";
 import { directorSubagentSchema, directorSubagentDescription } from "../agent/delegation.js";
 import { productionToolNames, productionToolSchemas, productionToolDescriptions } from "../drama/production-tools.js";
 import { nodePatchSchema } from "./edit-validation.js";
@@ -744,15 +745,7 @@ export const toolInputSchemas = {
     page: z.number().optional(),
     pageSize: z.number().optional(),
   }),
-  assets_list: z.object({
-    kind: z
-      .enum(["all", "text", "image", "video", "audio"])
-      .optional()
-      .describe("素材类型过滤；all=全部"),
-    keyword: z.string().optional().describe("关键词模糊搜索"),
-    page: z.number().int().min(1).optional(),
-    pageSize: z.number().int().min(1).optional(),
-  }),
+  assets_list: assetPageSchema,
   assets_get: z.object({ id: z.string().min(1).describe("assets_list 返回的精确素材 ID") }),
   assets_add: z.object({
     dramaId: z.string().optional().describe("目标剧目；存在时保存到该剧目的唯一共享资产画布"),
@@ -953,7 +946,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   prompts_search:
     "搜索提示词库（第三方提示词合集），支持 keyword、category、tags 过滤和 page/pageSize 分页，返回标题、提示词、分类、标签、封面等。tags 传 string 数组，例如 ['古风','人物']。",
   assets_list:
-    "分页列出「我的素材」摘要，默认第 1 页、每页 20 条。支持 kind、keyword、page、pageSize；筛选与分页在 Backend 存储层完成，不返回内联媒体和完整文本。用 assets_get({id}) 精确读取单项详情。",
+    "分页列出「我的素材」摘要，默认第 1 页、每页 20 条。支持 kind、folderId、dramaId、keyword、page、pageSize；筛选与分页在 Backend 存储层完成，不返回内联媒体和完整文本。用 assets_get({id}) 精确读取单项详情。",
   assets_get: "按 assets_list 返回的精确 ID 读取一项素材完整详情。",
   assets_add:
     "向「我的素材」新增素材。必填 operationId；响应未知时用原 ID 和相同内容恢复回执。kind=text 用 content，kind=image 用 imageUrl。成功只返回 assetId 和哈希摘要；详情用 assets_get 按 ID 读取。",

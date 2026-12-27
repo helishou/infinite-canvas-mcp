@@ -1090,6 +1090,7 @@ export const activeProductionOperationSchema = z.discriminatedUnion("type", [act
 export const activeProductionEditSchema: typeof productionEditSchema = productionEditSchema.extend({
     ops: z.array(activeProductionOperationSchema.superRefine(validateProductionOperationInput)).min(1),
 });
+export const productionRestoreSchema = z.object({ operationId: id, expectedRevision: z.number().int().nonnegative(), version: z.number().int().positive() }).strip();
 export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionPublishScopeSchema.optional() }).strict();
 export const directorRunStartFields = { runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id), scope: z.enum(["selected", "all_ready"]).default("selected") };
 export function validateDirectorRunScope(input: {scope?: string; targets: string[]; inputBasis?: string; kind?: string}, ctx: z.RefinementCtx) {
