@@ -439,6 +439,7 @@ export function createManualAsset(
         projectDirector(draft);
         return;
     }
+    if (op.attachExistingEntity && (!op.assetPlan.sharedSource || ctx.owner.kind !== "episode")) throw new Error("ASSET_ATTACH_REQUIRES_VERIFIED_SHARED_SOURCE");
     if (op.sourceDecision && op.assetPlan.sharedSource || op.sourceSelection && !op.assetPlan.sharedSource)
         throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "来源选择和独立创建不能同时提交");
     if (!op.assetPlan.sharedSource && !sharedCanvas) manualCharacterSource(draft.director, op, ctx);

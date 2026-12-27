@@ -853,6 +853,17 @@ CREATE TABLE IF NOT EXISTS drama_pipeline_review_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_review_receipt_scope ON drama_pipeline_review_receipts(drama_id, episode_id, kind, approved_at);
 
+-- Durable automatic first-image intent; one exact source cannot be charged twice
+-- after an HTTP disconnect or backend restart. No historical rows are rewritten.
+CREATE TABLE IF NOT EXISTS shared_asset_image_intents (
+    drama_id TEXT NOT NULL, asset_id TEXT NOT NULL, project_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE, identity_revision INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('submitting','committed')),
+    storage_key TEXT, created_at TEXT NOT NULL,
+    PRIMARY KEY(drama_id,asset_id,project_id,node_id)
+);
+
+
 `;
 
 /**

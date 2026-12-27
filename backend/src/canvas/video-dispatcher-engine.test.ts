@@ -44,7 +44,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                 if (!dimensions.workflow_revision || seen.at(-1)?.expected_workflow_revision !== dimensions.workflow_revision) return json(409, { error: "wrong pin" });
                 return json(202, { id: "engine-video-1", workflow_revision: dimensions.workflow_revision });
             }
-            if (url.pathname === "/v1/videos" && req.method === "POST") {
+            if (["/v1/videos", "/v1/videos/continuation"].includes(url.pathname) && req.method === "POST") {
                 seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
                 if (dimensions.rejectPng === true) return json(400, { error: { message: "png chunk too big" } });
                 return json(202, { id: "engine-video-1", object: "video", status: "queued" });
@@ -765,4 +765,42 @@ test("native V17: all advertised tiers and aspect ratios reach HTTP size without
         assert.ok(ordinary);
         assert.equal((seen.at(-1)?.fields as Record<string, unknown>).megapixels, 1.2);
     } finally { db.close(); await fake.close(); }
+});
+
+test("gateway continuation sends the selected archive bytes and matching engine task, never canvas-local identity", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen);
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model="ch1::custom/pipe.json";
+        const archive=stores.media.store(MP4,{mimeType:"video/mp4",category:"output",name:"prev.mp4"});
+        stores.tasks.create("canvas-old","canvas-video",{model},{});
+        stores.tasks.update("canvas-old",{status:"succeeded",result:{media:[{storageKey:archive.storageKey}]}});
+        stores.tasks.addEvent("canvas-old","engine_submitted",{engineTaskId:"engine-old",baseUrl:fake.url,model});
+        const dispatch=(sourceKey:string)=> (dispatcher as any).dispatchVideoViaEngine({
+            kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model:"custom/pipe.json"},
+            input:{model,prompt:"next",continuation:{saveLatent:true,source:{storageKey:sourceKey,url:"/media/incorrect",taskId:"canvas-old"}},
+                params:{resume_prev:true,prev_video:"/media/wrong",latent_prev_task:"canvas-old"}},
+        },"canvas-video-parent");
+        await dispatch(archive.storageKey);
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:true,source_task_id:"engine-old",source_video:"data:video/mp4;base64,"+MP4.toString("base64")});
+        assert.equal((seen.at(-1)?.fields as Record<string,unknown>).latent_prev_task,undefined);
+        const alternate=stores.media.store(Buffer.concat([MP4,Buffer.from("changed")]),{mimeType:"video/mp4",category:"output",name:"alt.mp4"});
+        await dispatch(alternate.storageKey);
+        assert.equal((seen.at(-1)?.continuation as Record<string,unknown>).source_task_id,undefined);
+    } finally {db.close();await fake.close();}
+});
+
+test("dynamic video sends real ordered references once even when catalog's first workflow has fewer slots", async () => {
+    const seen:Array<Record<string,unknown>>=[];
+    const fake=await startFakeEngine(seen,{routing_mode:"llm",workflow_capability_provisional:true});
+    const {db,stores,dispatcher}=makeDispatcher(fake.url);
+    try {
+        const image=stores.media.store(Buffer.from("synthetic image"),{mimeType:"image/png",category:"output",name:"ref.png"});
+        await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model:"omni"},
+            input:{model:"ch1::omni",prompt:"semantic",references:Array.from({length:5},()=>({storageKey:image.storageKey})),params:{}}},"canvas-video-parent");
+        assert.equal(seen.length,1);assert.equal((seen[0].images as string[]).length,5);
+        assert.equal((seen[0].fields as Record<string,unknown>).image1,undefined);
+        assert.equal(seen[0].model,"omni");
+    } finally {db.close();await fake.close();}
 });

@@ -75,7 +75,7 @@ export function sharedSourceOfAsset(db: BackendDatabase, episodeId: string, asse
     return {sourceProjectId:first.canonical.sourceProjectId,sourceNodeId:first.canonical.sourceNodeId};
 }
 
-function readArchivedImage(db: BackendDatabase, storageKey: string, prefix: "PIPELINE_ASSET_IMAGE" | "SHARED_ASSET_ADOPT") {
+export function readArchivedImage(db: BackendDatabase, storageKey: string, prefix: "PIPELINE_ASSET_IMAGE" | "SHARED_ASSET_ADOPT") {
     const media = db.getMediaFile(storageKey);
     if (!media || !fs.existsSync(media.filePath)) throw new Error(`${prefix}_MEDIA_MISSING: 归档媒体不存在 ${storageKey}`);
     const data = fs.readFileSync(media.filePath);

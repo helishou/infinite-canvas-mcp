@@ -122,10 +122,17 @@ export function createManualDirectorAsset(director: DirectorProduction, operatio
     const registryKind = kind === "character" || kind === "scene" ? kind : undefined;
     const entityId = registryKind ? String(plan.entity_id || "") : id;
     const registryEntity = operation.registryEntity ? structuredClone(operation.registryEntity) as Row : undefined;
+    let attachedExistingEntity = false;
     if (registryKind) {
         if (operation.registryKind !== registryKind || !registryEntity || String(registryEntity.id || "") !== entityId || !String(registryEntity.name || "").trim()) throw new Error(`MANUAL_ASSET_REGISTRY_MISMATCH: ${id}`);
         const registry = registryKind === "character" ? "character_registry" : "scene_registry";
-        if (rows(source[registry]).some(row => String(row.id || "") === entityId)) throw new Error(`ASSET_ENTITY_ALREADY_EXISTS: ${entityId}`);
+        const existing = rows(source[registry]).filter(row => String(row.id || "") === entityId);
+        if (existing.length) {
+            if (!operation.attachExistingEntity || existing.length !== 1 || String(existing[0].name || existing[0].scene_name || "").trim() !== String(registryEntity.name).trim()
+                || rows(source.asset_plan).some(row => String(row.entity_id || "") === entityId && String(row.kind || row.asset_kind) === kind))
+                throw new Error(`ASSET_ENTITY_ALREADY_EXISTS: ${entityId}`);
+            attachedExistingEntity = true;
+        } else if (operation.attachExistingEntity) throw new Error(`ASSET_ENTITY_MISSING: ${entityId}`);
     } else if (operation.registryKind || operation.registryEntity) throw new Error(`MANUAL_ASSET_REGISTRY_UNEXPECTED: ${id}`);
 
     // The registered rows must never alias the caller's operation objects: the same operation set
@@ -146,7 +153,7 @@ export function createManualDirectorAsset(director: DirectorProduction, operatio
         asset_plan: [...rows(source.asset_plan), plan],
         asset_cards: [...rows(source.asset_cards), card],
     };
-    if (registryKind) {
+    if (registryKind && !attachedExistingEntity) {
         const registry = registryKind === "character" ? "character_registry" : "scene_registry";
         nextSource[registry] = [...rows(source[registry]), registryEntity];
     }

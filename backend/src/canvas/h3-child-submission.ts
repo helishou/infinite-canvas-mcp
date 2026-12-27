@@ -1,4 +1,4 @@
-import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, h3SourceMediaProblem, h3TailSourceTask } from "./h3-boundary-source.js";
 import { assertReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 import { isH3StyleTemplateId } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
@@ -150,7 +150,7 @@ export class H3ChildSubmission {
             }
             const prepared = await media.prepare(project, segment, taskMode, composite, imageRefs, audioRefs, videoRefs);
             const continuation = await this.continueClip(parent, plan, media, clip, params, completedByKey);
-            const { previousPath, previous, useTailFrame, usePreviousAsReference } = continuation;
+            const { previousPath, previous, useTailFrame, usePreviousAsReference, previousChildId } = continuation;
             const references = prepared.actualReferences;
             const routed = useTailFrame && previous
                 ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references, dependency.sourceClipNumber ?? plan.segmentIndex)
@@ -183,10 +183,15 @@ export class H3ChildSubmission {
                     ...compilation.issues.filter((issue) => issue.severity === "warning"),
                     ...(audioLimitNote ? [{ severity: "warning" as const, code: "audio_reference_limit", message: audioLimitNote }] : []),
                 ],
-                continuation: { tailFrame: useTailFrame, previousVideo: usePreviousAsReference, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
+                continuation: { tailFrame: useTailFrame, previousVideo: previous?.videoContinuation === true, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
             };
             const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
-            const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
+            const continuationSource = previous?.videoContinuation === true && previous.result
+                ? { storageKey: previous.resultStorageKey, url: previous.result,
+                    taskId: String(previousChildId || selectedH3Take(previous)?.taskId || "") } : undefined;
+            const continuationIntent = segment.videoContinuation === true || continuationSource
+                ? { saveLatent: segment.videoContinuation === true, ...(continuationSource ? { source: continuationSource } : {}) } : undefined;
+            const request = { model: selectedVideoModel, prompt, seconds, ...(continuationIntent ? { continuation: continuationIntent } : {}), ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
                 workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({
@@ -254,7 +259,7 @@ export class H3ChildSubmission {
             : "";
         const previousChildId = completed?.childTaskId;
         params.selectedVideoModelFieldValues = continuationFields(plan, params, segment.videoContinuation === true, previous, previousSnapshot, previousChildId);
-        return { previousPath, previous, useTailFrame, usePreviousAsReference };
+        return { previousPath, previous, useTailFrame, usePreviousAsReference, previousChildId };
     }
 
     private async routeTail(

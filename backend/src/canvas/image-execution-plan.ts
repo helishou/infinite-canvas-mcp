@@ -9,6 +9,8 @@ import {
   builtinWorkflowName,
   decodeChannelModel,
   findChannelModel,
+  resolveConfiguredModelIdentity,
+  modelIdentityError,
   modelOptionName,
   resolveWorkflowBindingForModel,
   usesWorkflowExecutor,
@@ -117,7 +119,9 @@ export class CanvasImagePlanner {
     const model = modelOptionName(selectedModel).trim();
     if (!model) throw new Error("画布图片生成缺少模型");
     const aiConfig = this.stores.settings.get("ai.config");
-    const channelId = decodeChannelModel(selectedModel)?.channelId;
+    const identity = resolveConfiguredModelIdentity(aiConfig, selectedModel);
+    if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(selectedModel))) throw modelIdentityError(selectedModel, identity.status);
+    const channelId = decodeChannelModel(selectedModel)?.channelId || (identity.status === "resolved" ? String(identity.channel.id) : undefined);
     const params = {
       ...(input.params || {}),
       ...(channelId ? { channelId } : {}),
@@ -136,6 +140,8 @@ export class CanvasImagePlanner {
     // comfyui 渠道的模型也交给引擎：画布不再自己跑工作流执行器。
     const engineTarget = findEngineChannel(aiConfig, selectedModel) ?? findComfyuiEngineTarget(aiConfig, selectedModel);
     if (engineTarget && !input.maskEdit) {
+      const legacy = resolveWorkflowBindingForModel(aiConfig, selectedModel, executionImageInputs(input).length);
+      if (!legacy.ok && legacy.reason === "unsupported") throw new Error(workflowResolutionMessage(legacy));
       return { executor: "engine-image", input: normalized, engine: engineTarget };
     }
     if (usesWorkflowExecutor(aiConfig, selectedModel)) {

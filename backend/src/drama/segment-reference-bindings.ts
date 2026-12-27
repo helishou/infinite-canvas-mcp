@@ -32,10 +32,12 @@ export type DerivedSegmentReferenceBindings = {
     bindings: Rec[];
     referenceOrder: string[];
     legend: SegmentReferenceLegendEntry[];
-    /** 超出 H3 9 张上限、缺 storageKey 等可观测告警，由调用方写 pipeline 日志。 */
+    /** 所有引用均保留；超限与缺图可诊断，禁止静默截断。 */
     warnings: string[];
     /** shotId → 该镜在最终 legend 中的参考图编号（1 起），供 segment-writer 使用。 */
     referencesByShot: Record<string, number[]>;
+    requiredImageCount: number;
+    missingImageAssetIds: string[];
 };
 
 type PictureIdentity = { subjectId: string; pictureBindingId: string; sourceNodeId: string; picturePurpose?: string[]; declaredIdentity?: boolean };
@@ -200,8 +202,7 @@ export function deriveSegmentReferenceBindings(
     // 权威源：共享画布资产节点的真图 storageKey（override）；分集 director.assets 只是冗余缓存，
     // 可能与节点真值漂移（重拆/生图失败后尤其），只在 override 缺失时兜底。
     const keyOf = (assetId: string): string => {
-        const authoritative = storageOverride?.get(assetId);
-        if (authoritative) return authoritative;
+        if (storageOverride?.has(assetId)) return storageOverride.get(assetId) || "";
         return cachedKeyOf(assetId);
     };
     const shotInputs = recordOf(director?.shotInputs);
@@ -227,9 +228,9 @@ export function deriveSegmentReferenceBindings(
      * 做最长匹配解析，历史稿与新稿都不依赖上游把 ID 写对；名字不在白名单绝不猜。
      */
     const byText = (shot: Rec, index: Map<string, string>): string[] => {
-        const text = [shot.visual, shot.title, shot.action, shot.imagePrompt,
-            ...(Array.isArray(shot.dialogues) ? shot.dialogues.map((d: Rec) => [d.text, d.speaker].filter(Boolean).join(" ")) : []),
-        ].filter(Boolean).join(" ");
+        // Dialogue text/speaker cannot prove a person or a referenced prop
+        // appears on screen. Only visual/action descriptions are legacy hints.
+        const text = [shot.visual, shot.title, shot.action, shot.imagePrompt].filter(Boolean).join(" ");
         if (!text) return [];
         const out: string[] = [];
         // 长名优先，避免「女子」先命中把「红衣女子」吞掉。
@@ -269,7 +270,8 @@ export function deriveSegmentReferenceBindings(
             : [];
         // The Shot usage owns the selection; the old characters/name lists can
         // still fill unrelated legacy actors, but must not resurrect this subject's main image.
-        const coveredCharacters = new Set<string>();
+        const coveredCharacters = new Set<string>(Array.isArray(shot.offscreen_character_ids)
+            ? shot.offscreen_character_ids.flatMap((id: unknown) => [textOf(id), resolve(textOf(id))?.assetId || ""]).filter(Boolean) : []);
         // Shot input assetIds historically mixed actors with props. The actor's
         // formal usage already owns these assets, including when it chooses no
         // image. The raw asset alone cannot independently select the lender.
@@ -335,7 +337,8 @@ export function deriveSegmentReferenceBindings(
         for (const assetId of propAssetIds) {
             if (!assetId) continue;
             const desc = propDesc(assetId, byAssetId);
-            if (desc && !(desc.kind === "character" && usagePictureAssets.has(desc.assetId))) byCategory.prop.push(desc);
+            if (desc && !(desc.kind === "character" && (usagePictureAssets.has(desc.assetId)
+                || coveredCharacters.has(desc.assetId) || coveredCharacters.has(assetId)))) byCategory.prop.push(desc);
         }
         grouped.push({ shotId: rawShotId, byCategory });
     }
@@ -390,10 +393,9 @@ export function deriveSegmentReferenceBindings(
     const withMedia = ordered.filter(item => item.storageKey);
 
     // includeMissing 只用于读时占位（段卡 chip + 未附图原因），不用于提交：提交仍只带 withMedia。
-    let kept = includeMissing ? ordered : withMedia;
+    const kept = includeMissing ? ordered : withMedia;
     if (kept.length > MAX_H3_REFERENCE_IMAGES) {
-        warnings.push(`段 ${segmentId} 派生参考图 ${kept.length} 张，超过 H3 上限 ${MAX_H3_REFERENCE_IMAGES} 张，已截断`);
-        kept = kept.slice(0, MAX_H3_REFERENCE_IMAGES);
+        warnings.push(`段 ${segmentId} 派生参考图 ${kept.length} 张，超过 H3 上限 ${MAX_H3_REFERENCE_IMAGES} 张，需调整 Clip 边界或显式选择引用，全部保留`);
     }
 
     const bindings: Rec[] = [];
@@ -455,6 +457,8 @@ export function deriveSegmentReferenceBindings(
         legend,
         warnings,
         referencesByShot,
+        requiredImageCount: ordered.length,
+        missingImageAssetIds: [...new Set(ordered.filter(item => !item.storageKey).map(item => item.desc.assetId))],
     };
 }
 

@@ -184,25 +184,25 @@ export default function AssetsPage() {
         setSelection([]);
         message.success(t("assets.deletedBulk", { count: selection.length }));
     };
-    const bulkMoveToFolder = (folderId: string | null) => {
-        const now = new Date().toISOString();
-        selection.forEach((id) => {
-            const asset = useAssetStore.getState().assets.find((a) => a.id === id);
-            if (asset) void updateAsset(id, { folderId, updatedAt: now }).catch(error => message.error(libraryErrorText(error)));
-        });
-        setSelection([]);
-        message.success(t("assets.movedToFolder", { count: selection.length }));
+    const bulkMoveToFolder = async (folderId: string | null) => {
+        let count=0;
+        try {
+            for (const id of selection) { await updateAsset(id,{folderId});count++; }
+            setSelection([]);
+            message.success(t("assets.movedToFolder",{count}));
+        } catch(error) {message.error(libraryErrorText(error));}
     };
-    const bulkAddTag = (tag: string) => {
-        let count = 0;
-        selection.forEach((id) => {
-            const asset = useAssetStore.getState().assets.find((a) => a.id === id);
-            if (asset && asset.kind !== "character" && asset.kind !== "scene" && asset.kind !== "prop" && !(asset.tags || []).includes(tag)) {
-                void updateAsset(id, { tags: [...(asset.tags || []), tag] }).catch(error => message.error(libraryErrorText(error)));
-                count += 1;
+    const bulkAddTag = async (tag: string) => {
+        let count=0;
+        try {
+            for(const id of selection) {
+                const asset=useAssetStore.getState().assets.find(a=>a.id===id);
+                if(asset && !["character","scene","prop"].includes(asset.kind) && !asset.tags.includes(tag)) {
+                    await updateAsset(id,{tags:[...asset.tags,tag]});count++;
+                }
             }
-        });
-        if (count) message.success(t("assets.tagged", { count, tag }));
+            if(count)message.success(t("assets.tagged",{count,tag}));
+        } catch(error) {message.error(libraryErrorText(error));}
     };
     const bulkMoveToDrama = async (dramaId: string | null) => {
         const count = selection.length;
@@ -603,9 +603,9 @@ export default function AssetsPage() {
                         <span>{facetCounts.folders.get(folderId) ?? 0}</span>
                         <Dropdown trigger={["click"]} menu={{
                             items: [
-                                { key: "new", label: t("assets.folder.newFolder"), onClick: () => addFolder("新文件夹", folderId) },
-                                { key: "rename", label: t("common.edit"), onClick: () => { const name = window.prompt(t("assets.folder.rename"), folder.name); if (name?.trim()) renameFolder(folder.id, name); } },
-                                { key: "delete", label: t("common.delete"), danger: true, onClick: () => { removeFolder(folder.id); if (folderFilter === folderId) setFolderFilter(null); } },
+                                { key: "new", label: t("assets.folder.newFolder"), onClick: () => void addFolder("新文件夹", folderId).catch(error=>message.error(libraryErrorText(error))) },
+                                { key: "rename", label: t("common.edit"), onClick: () => { const name = window.prompt(t("assets.folder.rename"), folder.name); if (name?.trim()) void renameFolder(folder.id, name).catch(error=>message.error(libraryErrorText(error))); } },
+                                { key: "delete", label: t("common.delete"), danger: true, onClick: () => void removeFolder(folder.id).then(()=>{if(folderFilter===folderId)setFolderFilter(null);}).catch(error=>message.error(libraryErrorText(error))) },
                             ],
                         }}>
                             <button type="button" aria-label={t("common.edit")} className="ui-icon-button rounded text-muted-foreground hover:text-foreground"><MoreHorizontal className="size-4" /></button>
@@ -682,7 +682,7 @@ export default function AssetsPage() {
                         <button
                             type="button"
                             className="mt-1 flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                            onClick={() => { const id = addFolder("新文件夹", null); setFolderFilter(id); setPage(1); }}
+                            onClick={() => void addFolder("新文件夹", null).then(id=>{setFolderFilter(id);setPage(1);}).catch(error=>message.error(libraryErrorText(error)))}
                         >
                             <FolderPlus className="size-4" />
                             {t("assets.folder.newFolder")}
@@ -743,7 +743,7 @@ export default function AssetsPage() {
                                 <div className="mt-2 max-h-64 overflow-y-auto">
                                     <button type="button" className="ui-body mb-1 min-h-11 w-full rounded-md px-3 py-2 text-left hover:bg-muted" onClick={() => { setFolderFilter(null); setPage(1); }}>{t("assets.folder.all")}</button>
                                     {rootFolders.map((folder) => renderFolderItem(folder.id, 0))}
-                                    <Button type="text" icon={<FolderPlus className="size-4" />} onClick={() => { const id = addFolder("新文件夹", currentFolderId); setFolderFilter(id); setPage(1); }}>{t("assets.folder.newFolder")}</Button>
+                                    <Button type="text" icon={<FolderPlus className="size-4" />} onClick={() => void addFolder("新文件夹", currentFolderId).then(id=>{setFolderFilter(id);setPage(1);}).catch(error=>message.error(libraryErrorText(error)))}>{t("assets.folder.newFolder")}</Button>
                                 </div>
                             </details>
                             <div className="flex items-start gap-2">
@@ -772,7 +772,7 @@ export default function AssetsPage() {
                             </div>
                             <div className="flex flex-wrap gap-2">
                                 {keyword || kindFilter !== "all" || dramaFilter !== ALL_DRAMAS || folderFilter ? <Button size="small" type="text" onClick={() => { setKeyword(""); setKindFilter("all"); setDramaFilter(ALL_DRAMAS); setFolderFilter(null); setPage(1); }}>{t("assets.workspace.clearFilters")}</Button> : null}
-                                <Button size="small" type="text" className="!hidden md:!inline-flex" icon={<FolderPlus className="size-4" />} onClick={() => { const id = addFolder("新文件夹", currentFolderId); setFolderFilter(id); setPage(1); }}>{t("assets.folder.newFolder")}</Button>
+                                <Button size="small" type="text" className="!hidden md:!inline-flex" icon={<FolderPlus className="size-4" />} onClick={() => void addFolder("新文件夹", currentFolderId).then(id=>{setFolderFilter(id);setPage(1);}).catch(error=>message.error(libraryErrorText(error)))}>{t("assets.folder.newFolder")}</Button>
                             </div>
                         </div>
                     </div>
@@ -801,7 +801,7 @@ export default function AssetsPage() {
                                             ]
                                             : []),
                                         { type: "divider" as const },
-                                        { key: "new", label: t("assets.folder.newFolder"), onClick: () => bulkMoveToFolder(addFolder("新文件夹", null)) },
+                                        { key: "new", label: t("assets.folder.newFolder"), onClick: () => void addFolder("新文件夹", null).then(bulkMoveToFolder).catch(error=>message.error(libraryErrorText(error))) },
                                     ],
                                 }}
                             >

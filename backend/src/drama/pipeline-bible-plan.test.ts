@@ -51,15 +51,18 @@ test("cast_extract：只补后出现且无外貌的设定，已有角色不覆�
                 character_registry: [{ id: "c1", name: "旧客" }],
                 shots: [{ speaker: "旧客", scene: "山洞" }, { speaker: "新客", scene: "山洞" }],
             } } } } };
+            if (url.includes("asset-coverage?catalogOnly=true")) return { coverage: { catalog: [] } };
             if (url === "/drama/episodes/ep1/production/ops") {
                 f.bodies.push(body || {});
                 return { ok: true, production: { revision: 4 } };
             }
             return { ok: true };
         };
+        (f.pipeline as any).ensureSharedAssetCanvas = async () => "shared";
+        (f.pipeline as any).registerNewSharedAsset = async (_drama: string, _episode: string, op: unknown) => op;
         (f.pipeline as any).generateText = async () => JSON.stringify({
-            characters: [{ name: "旧客", appearance: "不该覆盖的假外貌" }, { name: "新客", appearance: "青年侠客，青衣佩剑" }],
-            props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明" }],
+            characters: [{ name: "旧客", appearance: "不该覆盖的假外貌", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }, { name: "新客", appearance: "青年侠客，青衣佩剑", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }],
+            props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明", sharedAssetId: null, identityDecision: "new", identityEvidence: "剧本" }],
         });
         const count = await (f.pipeline as any).extractLateAssets("ep1", "d1");
         assert.ok(count >= 1, "至少补一项新设定");
@@ -175,4 +178,64 @@ test("bible 读真实路由的顶层规划字段：四步全已填时零模型�
         assert.equal((result as any).skippedExisting, true);
         assert.deepEqual((result as any).steps, []);
     } finally { f.close(); }
+});
+
+test("whole manuscript scan registers catalogue only, resumes saved batches and skips scoped starts", async()=>{
+    const f=fixture([{id:"ep1",episodeNumber:1}]);
+    try{
+        const {DatabaseSync}=await import("node:sqlite");
+        const sql=new DatabaseSync(path.join(f.dir,"runtime.sqlite"));
+        sql.exec("CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value_json TEXT,updated_at TEXT)");
+        sql.close();
+        const chapters=[{id:"chapter1",title:"第一章",body:"医生进入卫生室"},{id:"chapter2",title:"第二章",body:"医生查看病历"}];
+        const catalogue:any[]=[];
+        let calls=0;
+        (f.pipeline as any).versionedReview=()=>true;
+        (f.pipeline as any).request=async(method:string,url:string)=>{
+            if(url.endsWith("/episode-grouping-auto"))return {ok:true,planDone:true,episodes:[{id:"ep1"}]};
+            if(url.endsWith("/planning/chapters"))return {chapters};
+            if(url.includes("asset-coverage?catalogOnly=true"))return {coverage:{catalog:catalogue}};
+            throw Error(method+" "+url);
+        };
+        (f.pipeline as any).sharedExtraction=async(_drama:string,input:any)=>{
+            calls++;
+            return {catalog:[...catalogue],assets:[{kind:"character",name:"医生",appearance:"白大褂",identityEvidence:input.synopsis,sharedAssetId:catalogue[0]?.assetId??null}]};
+        };
+        (f.pipeline as any).registerNewSharedAsset=async(_drama:string,episodeId:string,op:any)=>{
+            assert.equal(episodeId,"","scan may not adopt to a random episode");
+            if(!catalogue.length)catalogue.push({assetId:op.assetPlan.id,kind:"character",name:"医生",sourceRole:"canonical",sourceProjectId:"shared",sourceNodeId:"node",identityRevision:1,sourceRevision:1});
+            assert.equal(op.assetPlan.id,catalogue[0].assetId);
+            return op;
+        };
+        const first=await (f.pipeline as any).runPlan("d1");
+        assert.equal(first.sharedScan.batches,2); assert.equal(calls,2);assert.equal(catalogue.length,1);
+        const repeat=await (f.pipeline as any).runPlan("d1");
+        assert.equal(repeat.sharedScan.reused,2);assert.equal(calls,2);
+        (f.pipeline as any).forcedPlanEpisodes.set("d1",new Set(["ep1"]));
+        const scoped=await (f.pipeline as any).runPlan("d1");assert.equal(scoped.sharedScan,undefined);assert.equal(calls,2);
+    }finally{f.close()}
+});
+
+test("whole scan text intent is persisted before generation; lost reply observes exact task without another request",async()=>{
+    const f=fixture([]);
+    try{
+        const sql=new DatabaseSync(path.join(f.dir,"runtime.sqlite"));
+        sql.exec("CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value_json TEXT,updated_at TEXT)");sql.close();
+        let taskId="",calls=0;
+        (f.pipeline as any).ensureSharedAssetCanvas=async()=>"shared";
+        (f.pipeline as any).request=async(method:string,url:string)=>{
+            if(url.includes("asset-coverage"))return {coverage:{catalog:[]}};
+            if(url==="/tasks/"+encodeURIComponent(taskId))return {task:{id:taskId,kind:"canvas-text",status:"succeeded",result:{texts:[{content:'{"characters":[],"scenes":[],"props":[]}'}]}}};
+            throw Error(method+" "+url);
+        };
+        (f.pipeline as any).generateText=async (_body:string,opts:any)=>{
+            calls++; taskId=opts.exactTaskId;
+            assert.equal((f.store.runtimeSetting<any>("batch.text-intent"))?.taskId,taskId);
+            throw Error("lost response");
+        };
+        const input={chapterTitle:"第一章",synopsis:"空镜"};
+        await assert.rejects(()=>(f.pipeline as any).sharedExtraction("d1",input,undefined,undefined,"batch"),/lost response/);
+        const recovered=await (f.pipeline as any).sharedExtraction("d1",input,undefined,undefined,"batch");
+        assert.equal(calls,1);assert.deepEqual(recovered.assets,[]);
+    }finally{f.close()}
 });

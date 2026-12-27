@@ -7,7 +7,7 @@ export type SharedKind = "character" | "scene" | "prop";
 export type IdentityOwner = {kind: "canvas" | "episode"; id: string};
 export type ExactSource = {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string};
 type IdentityInput = Partial<ExactSource> & {consumerOwner: IdentityOwner; kind: SharedKind; entityRef?: {kind: string; id: string; ownerKind?:string;ownerId?:string}};
-type Candidate = ExactSource & {kind: SharedKind; name:string; aliases:string[]; identityRevision:number; sourceRevision:number; sourceRole:"canonical"|"unresolved"; storageKey?:string};
+type Candidate = ExactSource & {kind: SharedKind; name:string; aliases:string[]; description?:string; identityRevision:number; sourceRevision:number; sourceRole:"canonical"|"unresolved"; storageKey?:string};
 type Res = {status:"resolved";canonical:ExactSource;identityRevision:number;sourceRevision:number;matchedBy:"canonical"|"explicit-source"|"verified-alias"}
  | {status:"missing"|"conflict"|"ambiguous";code:"SHARED_SOURCE_MISSING"|"SHARED_SOURCE_CONFLICT"|"SHARED_SOURCE_AMBIGUOUS";reason:string;candidates:Candidate[]}
  | {status:"forbidden";code:"SHARED_SOURCE_OWNER_MISMATCH"};
@@ -83,7 +83,7 @@ function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
   const chosen=row?.canonical_asset_id||preferred?.id||(proof.length===1?proof[0].id:authoredConfig?str(m.productionAssetId):"");
   const ambiguous=!chosen||(!row && m.directorNodeRole==="projection")||(!row && m.productionEntity && !preferred && !verifiedVersion && !proof.some(a=>a.id===m.productionAssetId || a.metadata?.assetId===m.productionAssetId));
   for(const assetId of (chosen?[chosen]:proof.length?proof.map(a=>a.id):[""])){
-   out.push({dramaId:s.dramaId,assetId,sourceProjectId:s.projectId,sourceNodeId:n.id,kind,name:str(m[kind+"Name"])||str(n.title),aliases:Array.isArray(m[kind+"Aliases"])?m[kind+"Aliases"].filter((x:any)=>typeof x==="string"):[],identityRevision:row?.identity_revision||0,sourceRevision:row?.source_revision||sourceContentRevision(n),sourceRole:ambiguous?"unresolved":"canonical",
+   out.push({dramaId:s.dramaId,assetId,sourceProjectId:s.projectId,sourceNodeId:n.id,kind,name:str(m[kind+"Name"])||str(n.title),aliases:Array.isArray(m[kind+"Aliases"])?m[kind+"Aliases"].filter((x:any)=>typeof x==="string"):[],description:str(m[kind+"Description"])||str(proof.find(a=>a.id===assetId)?.data?.description),identityRevision:row?.identity_revision||0,sourceRevision:row?.source_revision||sourceContentRevision(n),sourceRole:ambiguous?"unresolved":"canonical",
     ...(str(m.storageKey)?{storageKey:str(m.storageKey)}:{})});
   }
  }

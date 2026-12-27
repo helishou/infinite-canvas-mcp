@@ -1,4 +1,5 @@
-import { findChannelModel } from "./model-workflow.js";
+import { findChannelModel, normalizeVideoCapabilities, canonicalVideoRatios as canonicalRatios, capabilityStringArray as stringArray, type ModelVideoCapabilities } from "./model-workflow.js";
+export { normalizeVideoCapabilities, type ModelVideoCapabilities };
 
 /**
  * 视频模型能力字段（影策 DramaModelOption 的同名五项 + promptMaxChars）的本地真值读取与登记派生。
@@ -14,16 +15,6 @@ import { findChannelModel } from "./model-workflow.js";
  * 尺寸是连续 megapixels number 字段，prompt 字段也没有长度上限；故这两个能力不臆造。
  */
 
-export type ModelVideoCapabilities = {
-  videoRatios?: string[];
-  videoResolutions?: string[];
-  generateAudio?: boolean;
-  tailFrameChain?: boolean;
-  maxVideoSeconds?: number;
-  /** 模型级提示词字数硬上限（影策 VideoReferenceConfig.PromptMaxChars，按码点/RuneCount 计）。 */
-  promptMaxChars?: number;
-};
-
 /** 生成链超限拒绝的统一错误码。 */
 export const PROMPT_TOO_LONG = "PROMPT_TOO_LONG";
 
@@ -35,67 +26,12 @@ function isRecord(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function stringArray(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const items = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-  return items.length === value.length ? items.slice() : undefined;
-}
-
-function booleanOf(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
 function positiveNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 function positiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-/**
- * 画幅选项归一到影策/DramaModelOption 契约的裸 "16:9" 形式。
- * H3 下拉选项是 "16:9 (Widescreen)" 这类带后缀写法，直接登记会让设置页按
- * "16:9" 比对时永远不匹配、误报「不支持画幅」。只保留能解析出比例的项，
- * "原图比例" 这种非比例选项不属于 videoRatios 的可枚举取值，不登记。
- */
-function canonicalRatios(value: unknown): string[] | undefined {
-  const options = stringArray(value);
-  if (!options) return undefined;
-  const out: string[] = [];
-  for (const option of options) {
-    const match = /^(\d+)\s*:\s*(\d+)/.exec(option.trim());
-    if (!match) continue;
-    const a = Number(match[1]);
-    const b = Number(match[2]);
-    if (!a || !b) continue;
-    const gcd = (x: number, y: number): number => (y ? gcd(y, x % y) : x);
-    const divisor = gcd(a, b);
-    const canonical = `${a / divisor}:${b / divisor}`;
-    if (!out.includes(canonical)) out.push(canonical);
-  }
-  return out;
-}
-
-/** 从一个记录里原样读取全部能力字段（兼容引擎 snake_case 与影策 camelCase）。
- * 只做类型校验与画幅归一，不做任何猜测/补默认；非法或缺失的键一律不返回。
- */
-export function normalizeVideoCapabilities(record: unknown): ModelVideoCapabilities {
-  if (!isRecord(record)) return {};
-  const out: ModelVideoCapabilities = {};
-  const ratios = canonicalRatios(record.videoRatios ?? record.video_ratios);
-  if (ratios?.length) out.videoRatios = ratios;
-  const resolutions = stringArray(record.videoResolutions ?? record.video_resolutions);
-  if (resolutions) out.videoResolutions = resolutions;
-  const generateAudio = booleanOf(record.generateAudio ?? record.generate_audio);
-  if (generateAudio !== undefined) out.generateAudio = generateAudio;
-  const tailFrameChain = booleanOf(record.tailFrameChain ?? record.tail_frame_chain);
-  if (tailFrameChain !== undefined) out.tailFrameChain = tailFrameChain;
-  const maxVideoSeconds = positiveNumber(record.maxVideoSeconds ?? record.max_video_seconds);
-  if (maxVideoSeconds !== undefined) out.maxVideoSeconds = maxVideoSeconds;
-  const promptMaxChars = positiveInt(record.promptMaxChars ?? record.prompt_max_chars);
-  if (promptMaxChars !== undefined) out.promptMaxChars = promptMaxChars;
-  return out;
 }
 
 /** 从 ai.config 的当前模型读显式登记值；模型未登记或缺字段时返回空对象。 */

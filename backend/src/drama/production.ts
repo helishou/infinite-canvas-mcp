@@ -1,3 +1,6 @@
+import { resolveExactSharedIdentity, searchSharedIdentityCandidates } from "./shared-identity.js";
+import { assetCoverage } from "./asset-coverage.js";
+import { imageStorageKey } from "./reference-storage.js";
 import { SubjectSourceError, subjectSourceImpact } from "./production-edit/subject-source.js";
 import { summarizeBatchPreflight } from "@basketikun/canvas-agent/generation-contract";
 import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
@@ -1711,6 +1714,47 @@ export class EpisodeProductionService {
                 return { assetId, sourceVersion: plan?.version, sourceStatus: plan?.status, draftBinding: active, publishedBinding: old, nodeTitle: node?.title, activeStorageKeys: activeMedia, actualSha256: actualHash, issues,
                     consumers: draft?.artifacts.filter(a => a.references.some(r => r.nodeId === active?.nodeId || r.nodeId === old?.nodeId)).map(a => ({ targetId: a.targetId, references: a.references.filter(r => r.nodeId === active?.nodeId || r.nodeId === old?.nodeId) })) || [] };
             }) };
+    }
+
+    /** Exact identity and current canonical media, including verified historical aliases.
+     * Empty storageKey is authoritative; never substitute projection/cache media. */
+    sharedReferenceMedia(episodeId: string) {
+        const episode = this.db.getDramaEpisode(episodeId);
+        if (!episode) throw Object.assign(new Error("分集不存在"), { code: "EPISODE_NOT_FOUND" });
+        const source = this.get(episodeId, true, false).draft.director?.source || {};
+        const nodes = new Map<string, Map<string, Record<string, any>>>();
+        return clipRows((source as any).asset_plan).filter(plan => plan.sharedSource).map(plan => {
+            const assetId = String(plan.id || plan.asset_id || "");
+            const proof = resolveExactSharedIdentity(this.db, { ...plan.sharedSource, consumerOwner: {kind:"episode", id:episodeId}, kind: plan.kind });
+            if (proof.status !== "resolved") return { assetId, storageKey:"", status:proof.status };
+            const {sourceProjectId, sourceNodeId} = proof.canonical;
+            if (!nodes.has(sourceProjectId)) nodes.set(sourceProjectId, new Map(clipRows(this.db.getCanvasProject(sourceProjectId)?.nodes).map(node=>[String(node.id),node])));
+            const node = nodes.get(sourceProjectId)?.get(sourceNodeId);
+            return {assetId, storageKey:node ? imageStorageKey(node.metadata || {}) : "", status:node?"resolved":"missing"};
+        });
+    }
+
+    diagnoseDramaAssetCoverage(dramaId: string, catalogOnly = false) {
+        if (!this.db.isDramaProject(dramaId)) throw Object.assign(new Error("剧目不存在"), { code: "DRAMA_NOT_FOUND" });
+        const episodes = (catalogOnly ? [] : this.db.listDramaEpisodes(dramaId)).map(episode => {
+            const production = this.get(episode.id, true, false);
+            const director = production.draft.director;
+            const demands = assetCoverage(director?.source || {}, director?.shotInputs || {});
+            for (const demand of demands) {
+                if (!demand.shared || !demand.assetId) continue;
+                const plan = clipRows(director?.source?.asset_plan).find(row => String(row.id || row.asset_id || "") === demand.assetId);
+                const proof = resolveExactSharedIdentity(this.db, { ...plan?.sharedSource, consumerOwner: { kind: "episode", id: episode.id }, kind: demand.kind });
+                if (proof.status !== "resolved") { demand.shared = false; demand.status = proof.status === "ambiguous" ? "ambiguous" : "unresolved"; }
+            }
+            return { episodeId: episode.id, episodeNumber: episode.episodeNumber, archived: Boolean(production.archivedAt), demands,
+                counts: { character: demands.filter(d => d.kind === "character").length, scene: demands.filter(d => d.kind === "scene").length,
+                    prop: demands.filter(d => d.kind === "prop").length, registered: demands.filter(d => d.status === "registered").length,
+                    shared: demands.filter(d => d.shared).length, unresolved: demands.filter(d => d.requiresImage && d.status !== "registered").length } };
+        });
+        const sharedId = this.db.listCanvasFolders().find(folder => folder.id === dramaId)?.sharedAssetCanvasId;
+        const catalog = sharedId ? (["character", "scene", "prop"] as const).flatMap(kind =>
+            searchSharedIdentityCandidates(this.db, { consumerOwner: { kind: "canvas", id: sharedId }, kind })) : [];
+        return { dramaId, episodes, catalog };
     }
 
     diagnoseDramaBindings(dramaId: string, onlySegmentId?: string) {

@@ -63,3 +63,19 @@ test("an exact parked H3 parent releases scheduler occupancy without erasing the
     assert.equal(resolved.task_id, null);
     assert.match(resolved.error!, /ENGINE_VIDEO_NOT_SUBMITTED/);
 });
+
+test("orphaned shared-only asset fanout resumes executor instead of declaring every asset complete from one child", async t => {
+    const dir=mkdtempSync(join(tmpdir(),"shared-assets-recovery-"));
+    const file=join(dir,"runtime.sqlite");
+    const db=new BackendDatabase(file); const store=new PipelineStore(file);
+    t.after(()=>{store.close();db.close();rmSync(dir,{recursive:true,force:true})});
+    store.upsert({dramaId:"drama",status:"running",reviewMode:"auto",mediaMode:"auto"});
+    store.enqueue({id:"assets",dramaId:"drama",episodeId:"ep",dedupeKey:"assets",kind:"assets",stage:"assets",payload:{sharedImageRecovery:true}});
+    store.markRunning(store.claimById("assets")!.id,"old-child");
+    const ports:Parameters<typeof recoverTasks>[1]={store,episodeIds:async()=>[],segmentIds:async()=>undefined,
+        locallyRunning:()=>false,readTask:async()=>assert.fail("do not infer fanout completion from child"),
+        repairResult:async()=>assert.fail("no direct material write"),retryTime:()=>0,afterCommit:()=>{}};
+    await recoverTasks("drama",ports);
+    assert.equal(store.job("assets")?.status,"queued"); assert.equal(store.job("assets")?.attempt,0);
+    assert.equal(store.jobPayload(store.job("assets")!).sharedImageRecovery,true);
+});

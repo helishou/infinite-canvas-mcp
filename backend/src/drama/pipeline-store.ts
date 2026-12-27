@@ -480,11 +480,11 @@ export class PipelineStore {
      * 段级记录行（P4）状态更新：由集级 prompts/video 作业执行时逐段写回，
      * 不经过 dispatch 领取。started_at 在首次 running 时落，终态写 finished_at。
      */
-    setSegmentJobState(id: string, status: "running" | "succeeded" | "failed", error: string | null, taskId: string | null, at: string) {
+    setSegmentJobState(id: string, status: "queued" | "running" | "succeeded" | "failed", error: string | null, taskId: string | null, at: string) {
         const existing = this.job(id);
         if (!existing || this.jobPayload(existing).directWrite) return;
         const started = existing.started_at || at;
-        const finished = status === "running" ? null : at;
+        const finished = status === "running" || status === "queued" ? null : at;
         this.db.prepare(`UPDATE drama_pipeline_jobs SET status=?, error=?, task_id=?, started_at=?, finished_at=?, updated_at=?
             WHERE id=? AND status=? AND ${snapshotWhere}`)
             .run(status, error, taskId ?? existing.task_id, started, finished, at, id, existing.status, ...snapshotValues(existing));

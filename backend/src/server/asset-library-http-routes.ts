@@ -97,13 +97,14 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     assetWriteContextSchema.parse(body);
   };
   app.post(ASSET_LIBRARY_PATH, (req, res) => {
-    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...asset } = req.body;
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, ...asset } = req.body;
     if (!asset?.id) return void res.status(400).json({ ok: false, error: "asset.id 必填" });
     try {
       verifyContext(req.body);
       const replay = operationId && replayLibraryWrite(db, operationId, commandFingerprint(req.body));
       if (replay) return void sendWrite(res, replay, operationId, true, 201);
       const current = db.getAssetRecord(asset.id);
+      if (createOnly === true && current) throw Object.assign(new Error("素材已存在，请刷新后编辑"),{code:"FIELD_CONFLICT"});
       if (sourceOf(current) && asset.dramaId !== undefined && asset.dramaId !== current?.dramaId)
         throw new Error("共享资产剧目归属请使用单项编辑入口；拒绝旧资产列表覆盖共享来源");
       const result = db.upsertAsset(asset as Asset, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: req.body } as AssetWriteCommand);
@@ -111,7 +112,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     } catch (error) { assetError(res, error); }
   });
   app.patch(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
-    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...patch } = req.body;
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, ...patch } = req.body;
     try {
       verifyContext(req.body);
       const id = String(req.params.id);
@@ -121,7 +122,22 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
       if (replay) return void sendWrite(res, replay, operationId, true, 200);
       const current = stores.assets.get(id);
       if (!current) return void res.status(404).json({ ok: false, code: "ASSET_NOT_FOUND", error: "素材不存在" });
-      const result = db.upsertAsset({ ...current, ...patch, id: current.id }, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request });
+      if (expectedFields !== undefined) {
+        if (!expectedFields || typeof expectedFields !== "object" || Array.isArray(expectedFields)) throw new Error("素材字段基线无效");
+        const allowed = new Set(["kind","title","data","coverUrl","tags","folderId","dramaId","note","source","metadata"]);
+        const conflicts = Object.keys(expectedFields).filter(key => {
+          if (!allowed.has(key) || !Object.hasOwn(patch,key)) throw new Error("素材字段基线必须对应修改字段");
+          const live = (current as unknown as Record<string,unknown>)[key];
+          return commandFingerprint(live ?? null) !== commandFingerprint(expectedFields[key] ?? null)
+            && commandFingerprint(live ?? null) !== commandFingerprint(patch[key] ?? null);
+        });
+        if (conflicts.length && resolveConflicts !== "local") throw Object.assign(new Error("素材相同字段已变化："+conflicts.join("、")), {code:"FIELD_CONFLICT",conflictTargets:conflicts});
+      }
+      const contentBase = assetBase ? {
+        title: Object.hasOwn(patch,"title") ? assetBase.title : current.title,
+        data: Object.hasOwn(patch,"data") ? assetBase.data : current.data,
+      } : undefined;
+      const result = db.upsertAsset({ ...current, ...patch, id: current.id, updatedAt: new Date().toISOString() }, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase:contentBase, request });
       sendWrite(res, result, operationId, false, 200);
     } catch (error) { assetError(res, error); }
   });
@@ -138,10 +154,13 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
 
   // ── Asset folders ────────────────────────────────────────────────────
   app.post(ASSET_LIBRARY_FOLDERS_PATH, (req, res) => {
-    const folder = req.body as AssetFolder;
+    const { expectedName, createOnly, ...folder } = req.body as AssetFolder & {expectedName?:string;createOnly?:boolean};
     if (!folder?.id)
       return void res.status(400).json({ ok: false, error: "folder.id 必填" });
-    const result = stores.assets.upsertFolder(folder);
+    const existing=stores.assets.folders().find(item=>item.id===folder.id);
+    if ((createOnly && existing) || (expectedName !== undefined && (!existing || (existing.name!==expectedName && existing.name!==folder.name))))
+      return void res.status(409).json({ok:false,code:"FIELD_CONFLICT",error:"文件夹已变化，请刷新后重试"});
+    const result = stores.assets.upsertFolder(expectedName !== undefined && existing ? {...existing,name:folder.name} : folder);
     events.publish({
       type: "asset.updated",
       entityId: result.id,
@@ -150,12 +169,8 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     res.status(201).json({ ok: true, folder: result });
   });
   app.delete(`${ASSET_LIBRARY_FOLDERS_PATH}/:id` as const, (req, res) => {
-    const deleted = stores.assets.deleteFolder(req.params.id);
-    events.publish({
-      type: "asset.updated",
-      entityId: req.params.id,
-      payload: { deleted },
-    });
-    res.json({ ok: true, deleted });
+    const result = db.deleteAssetFolderWithContents(req.params.id);
+    events.publish({ type: "asset.updated", payload: { folders: result.folders, movedAssetIds: result.movedAssetIds } });
+    res.json({ ok: true, deleted: result.deleted, folders: result.folders });
   });
 }

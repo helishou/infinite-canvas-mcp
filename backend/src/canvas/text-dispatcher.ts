@@ -7,7 +7,7 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import type { ResolvedConfig } from "../config.js";
 import type { GenerationLog, RuntimeTask } from "../db.js";
 import type { Stores } from "../stores/types.js";
-import { decodeChannelModel, modelOptionName } from "./model-workflow.js";
+import { modelOptionName, resolveConfiguredModelIdentity, modelIdentityError } from "./model-workflow.js";
 import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
@@ -74,14 +74,11 @@ export function resolveTextProvider(
     params?: { systemPrompt?: unknown; reasoningEffort?: unknown },
 ): TextProvider {
     const config = recordOf(aiConfig);
-    const decoded = decodeChannelModel(modelValue);
     const model = modelOptionName(modelValue).trim();
-    const channels = arrayRecords(config.channels);
-    const channel = decoded
-        ? channels.find((item) => String(item.id || "") === decoded.channelId)
-        : channels.find((item) => arrayRecords(item.models).some((entry) => String(entry.name || "") === model)) || channels[0];
-    if (!channel) throw new Error(`文本模型「${model}」没有可用渠道配置`);
-    const declaration = arrayRecords(channel.models).find((entry) => String(entry.name || "") === model);
+    const identity = resolveConfiguredModelIdentity(aiConfig, modelValue);
+    if (identity.status === "missing" || identity.status === "ambiguous") throw modelIdentityError(modelValue, identity.status);
+    const channel = recordOf(identity.channel);
+    const declaration = identity.status === "resolved" ? identity.model : undefined;
     if (String(declaration?.script || "").trim()) throw new Error(`文本模型「${model}」使用浏览器自定义脚本，Backend 无头执行暂不支持该脚本`);
     const id = `${channel.id}::${model}`;
     const name = `${channel.name || channel.id} / ${model}`;
@@ -96,8 +93,8 @@ export function resolveTextProvider(
     }
     const apiFormat = String(channel.apiFormat || config.apiFormat || "openai");
     if (apiFormat !== "openai" && apiFormat !== "openai-chat") throw new Error(`Backend 文本执行器暂不支持渠道协议：${apiFormat}`);
-    const baseUrl = String(channel.baseUrl || config.baseUrl || "").trim();
-    const apiKey = String(channel.apiKey || config.apiKey || "").trim();
+    const baseUrl = String(channel.baseUrl || "").trim();
+    const apiKey = String(channel.apiKey || "").trim();
     if (!baseUrl) throw new Error(`文本模型「${model}」缺少 Base URL`);
     // 本机引擎（comfyui2api 默认不设 COMFYUI2API_TOKEN）不需要密钥：回环地址允许空 key。
     const loopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl);

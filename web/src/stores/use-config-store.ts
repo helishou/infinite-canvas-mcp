@@ -6,7 +6,8 @@ import { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, resolveWorkflowForMode
 import i18n from "@/i18n";
 import { fetchStructuredSetting, saveStructuredSetting } from "@/services/settings-api";
 
-import { resolveWorkflowBindingForModel } from "@basketikun/canvas-agent/model-workflow";
+import { resolveWorkflowBindingForModel, resolveConfiguredModelIdentity, DEFAULT_VIDEO_MAX_AUDIOS, normalizeMaxAudios, normalizeVideoCapabilities, isAudioReferenceMode } from "@basketikun/canvas-agent/model-workflow";
+export { DEFAULT_VIDEO_MAX_AUDIOS, isAudioReferenceMode };
 
 export { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, scenarioFromReferenceCount, encodeChannelModel, decodeChannelModel, modelOptionName } from "@basketikun/canvas-agent/model-workflow";
 export type { ModelInputScenario } from "@basketikun/canvas-agent/model-workflow";
@@ -267,6 +268,15 @@ function findChannelModelExact(config: AiConfig, value: string): { channel: Mode
     return channel && model ? { channel, model } : null;
 }
 
+/** Historical compatibility reads do not grant permission to edit another channel. */
+function findModelForCapabilityEdit(config: AiConfig, value: string) {
+    const identity = resolveConfiguredModelIdentity(config, value);
+    return identity.status === "resolved" ? findChannelModelExact(config, value) : null;
+}
+export function isConfiguredModelExact(config: AiConfig, value: string): boolean {
+    return findModelForCapabilityEdit(config, value) !== null;
+}
+
 /** 跨渠道按精确模型名找：无 :: 时的原有语义，陈旧 channelId 时作为回退复用同一语义。 */
 function findModelByNameAcrossChannels(config: AiConfig, name: string): { channel: ModelChannel; model: ChannelModel } | null {
     const channel = config.channels.find((item) => item.models.some((model) => model.name === name));
@@ -285,18 +295,8 @@ function findChannelModel(config: AiConfig, value: string): { channel: ModelChan
     return decoded ? findModelByNameAcrossChannels(config, decoded.model) : null;
 }
 
-/** H3 原生 V15 节点的 3 个参考音频槽位；模型未声明 maxAudios 时的回落值。 */
-export const DEFAULT_VIDEO_MAX_AUDIOS = 3;
-
 export function modelCapabilityOf(config: AiConfig, value: string): ModelCapability | undefined {
     return findChannelModel(config, value)?.model.capability;
-}
-
-function normalizeMaxAudios(value: unknown): number | undefined {
-    if (typeof value !== "number" && typeof value !== "string") return undefined;
-    if (String(value).trim() === "") return undefined;
-    const count = Number(value);
-    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 /** 当前视频模型的参考音频上限（影策 profile.MaxAudios）；显式配置优先，否则按 H3 原生默认。 */
@@ -306,7 +306,7 @@ export function modelMaxAudiosOf(config: AiConfig, value: string): number {
 
 /** 段级实际上限：只有 ref2va 模式才允许参考音频（影策其它模式 MaxAudios=0）。 */
 export function segmentAudioLimitOf(config: AiConfig, value: string, taskMode: unknown): number {
-    return String(taskMode || "").toLowerCase() === "ref2va" ? modelMaxAudiosOf(config, value) : 0;
+    return isAudioReferenceMode(taskMode) ? modelMaxAudiosOf(config, value) : 0;
 }
 
 /**
@@ -315,45 +315,8 @@ export function segmentAudioLimitOf(config: AiConfig, value: string, taskMode: u
  */
 export type ModelVideoCapabilities = Pick<ChannelModel, "videoRatios" | "videoResolutions" | "generateAudio" | "tailFrameChain" | "maxVideoSeconds" | "promptMaxChars">;
 
-/** 把 H3 下拉的 "16:9 (Widescreen)" 归一到影策契约的裸 "16:9"；非比例选项不登记。 */
-function canonicalRatios(value: unknown): string[] | undefined {
-    if (!Array.isArray(value)) return undefined;
-    const out: string[] = [];
-    for (const item of value) {
-        if (typeof item !== "string" || !item.trim()) return undefined;
-        const match = /^(\d+)\s*:\s*(\d+)/.exec(item.trim());
-        if (!match) continue;
-        const a = Number(match[1]);
-        const b = Number(match[2]);
-        if (!a || !b) continue;
-        const gcd = (x: number, y: number): number => (y ? gcd(y, x % y) : x);
-        const canonical = `${a / gcd(a, b)}:${b / gcd(a, b)}`;
-        if (!out.includes(canonical)) out.push(canonical);
-    }
-    return out;
-}
-
-/** 只做类型校验与画幅归一，不补任何默认值；非法/缺失字段不进入结果。 */
-export function normalizeModelVideoCapabilities(value: unknown): ModelVideoCapabilities {
-    const model = value && typeof value === "object" && !Array.isArray(value) ? value as ChannelModel : undefined;
-    if (!model) return {};
-    const out: ModelVideoCapabilities = {};
-    const ratios = canonicalRatios(model.videoRatios);
-    if (ratios?.length) out.videoRatios = ratios;
-    const resolutions = Array.isArray(model.videoResolutions) && model.videoResolutions.every((item) => typeof item === "string" && item.trim())
-        ? model.videoResolutions.slice()
-        : undefined;
-    if (resolutions) out.videoResolutions = resolutions;
-    if (typeof model.generateAudio === "boolean") out.generateAudio = model.generateAudio;
-    if (typeof model.tailFrameChain === "boolean") out.tailFrameChain = model.tailFrameChain;
-    if (typeof model.maxVideoSeconds === "number" && Number.isFinite(model.maxVideoSeconds) && model.maxVideoSeconds > 0) {
-        out.maxVideoSeconds = model.maxVideoSeconds;
-    }
-    if (typeof model.promptMaxChars === "number" && Number.isSafeInteger(model.promptMaxChars) && model.promptMaxChars > 0) {
-        out.promptMaxChars = model.promptMaxChars;
-    }
-    return out;
-}
+/** Shared validation; display-only defaults are applied by modelVideoCapabilitiesOf. */
+export const normalizeModelVideoCapabilities = normalizeVideoCapabilities;
 
 /**
  * 读取已登记模型的有效能力。视频模型默认可出声，显式 false 优先；
@@ -371,7 +334,7 @@ export function modelVideoCapabilitiesOf(config: AiConfig, value: string): Model
  * 清空则删除字段回到「缺省不限制」。本地引擎实测不上报该值，这里不填任何隐式默认值。
  */
 export function setModelPromptMaxChars(config: AiConfig, value: string, maxChars: number | undefined): AiConfig {
-    const match = findChannelModel(config, value);
+    const match = findModelForCapabilityEdit(config, value);
     if (!match) return config;
     const { promptMaxChars: _previous, ...rest } = match.model;
     const valid = typeof maxChars === "number" && Number.isSafeInteger(maxChars) && maxChars > 0;
@@ -387,7 +350,7 @@ export function setModelPromptMaxChars(config: AiConfig, value: string, maxChars
  * 正整数才写入，留空/非法删除字段回到「未知/不限制」。不写 0，也不补默认 15。
  */
 export function setModelMaxVideoSeconds(config: AiConfig, value: string, seconds: number | undefined): AiConfig {
-    const match = findChannelModel(config, value);
+    const match = findModelForCapabilityEdit(config, value);
     if (!match) return config;
     const { maxVideoSeconds: _previous, ...rest } = match.model;
     const valid = typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0;
@@ -397,8 +360,6 @@ export function setModelMaxVideoSeconds(config: AiConfig, value: string, seconds
         : channel);
     return { ...config, channels };
 }
-
-export const isAudioReferenceMode = (taskMode: unknown): boolean => String(taskMode || "").toLowerCase() === "ref2va";
 
 export function modelMatchesCapability(config: AiConfig, value: string, capability?: ModelCapability) {
     if (capability === "video" && value === VIDEO_CONCAT_MODEL) return true;
@@ -505,7 +466,7 @@ function isAiConfigReady(config: AiConfig, model: string) {
     if (model === VIDEO_CONCAT_MODEL) return true;
     // 用严格 matcher：回退只用于读能力，不能让已下线渠道的同名模型被当成「可用」，
     // 否则已删除 provider 的旧段会被误判为可重试。
-    const match = findChannelModelExact(config, model);
+    const match = findModelForCapabilityEdit(config, model);
     if (!match) return false;
     const channel = match.channel;
     // codex-cli 与 hermes（本地 ACP 导演 agent）的鉴权都在 agent 进程侧，不需要渠道 apiKey。

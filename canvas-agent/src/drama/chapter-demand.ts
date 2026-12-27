@@ -103,7 +103,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
     const systemLines = [
         "你是短剧分镜编剧。把给定章节改写成可拍摄的分镜草案，只输出一个 JSON 对象，不要解释、不要 Markdown 围栏。",
         "JSON 结构：",
-        `{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{${numbered ? '"sourceShotNumber":原表镜号整数,' : ""}"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}`,
+        `{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{${numbered ? '"sourceShotNumber":原表镜号整数,' : ""}"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"offscreen_character_ids":["仅画外发声角色ID"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}`,
         "硬性要求：",
         numbered ? `1. 原文含有已排定时码的分镜表。每一行只生成一个 beat，严格按原镜号顺序逐一填写 sourceShotNumber，首镜为 1。seconds 抄录每行时长。总镜数：${input.timedShotCount}。`
             : `1. 每个 beat 的 seconds 是时长提示：${pacingBandText}单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
@@ -116,6 +116,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         "4. demand 是给人看的需求正文：【场景：X】与【时间：Y】各占一行（不要写在同一行），每个镜头用【镜头 N】单独起行，镜头正文原样叙述，不要写 JSON。",
         "5. 不要新增原文没有的人物关系；不要写音乐、字幕、转场特效。",
         "6. 每个 beat 的 character_ids / prop_ids / scene_id 用于自动绑定参考图：id 只能从下方对应清单里逐字复制，不得新编、不得改写、不得用名称代替 id；清单里没有就 character_ids/prop_ids 给空数组、scene_id 给空串；同一镜内按出场顺序去重，同一个 id 只写一次。",
+        "6a. character_ids 只填画面中实际可见的全部角色；画外发声且不出镜的角色填 offscreen_character_ids。不得因为对白提到某人就把他算作出镜。",
         // 下面三条是分镜可拍性的硬要求：缺了它们，镜头只会剩一句结果陈述。
         // 影策靠结构分层防重复：action 只写本镜动作，环境/构图只在 imagePrompt 写且每场首次写一次。
         "7. 不要写 visual（画面描述）字段——影策分镜没有这一栏。画面/构图写在 imagePrompt，动作写在 action，两者分工不重复。禁止把「夜色笼罩…两侧黑林…湿滑石阶」这类整段环境在每镜重复写一遍：场景环境只在该场景首次出现的镜头 imagePrompt 写完整，同一场景后续镜头只写本镜新增/变化的部分；人物外貌/服装用角色名与参考图锚定，不要每镜复述。禁止写「神情坚定」「气氛紧张」这类不可拍的判断，改成可见表现（手指收紧、喉结动了一下、视线避开）。",
@@ -241,10 +242,8 @@ export type ChapterDemandParseOptions = {
 function byNameResolve(value: string, refs?: ChapterDemandRef[], allowed?: Set<string>): string {
     if (!value) return "";
     if (!allowed || allowed.has(value)) return value;
-    for (const ref of refs || []) {
-        if (asText(ref.name) === value && asText(ref.id) && (!allowed || allowed.has(asText(ref.id)))) return asText(ref.id);
-    }
-    return "";
+    const matches = new Set((refs || []).filter(ref => asText(ref.name) === value && asText(ref.id) && (!allowed || allowed.has(asText(ref.id)))).map(ref => asText(ref.id)));
+    return matches.size === 1 ? [...matches][0] : "";
 }
 
 /**
@@ -257,13 +256,17 @@ function filterRefIds(value: unknown, allowed?: Set<string>, refs?: ChapterDeman
     // 模型常回「显示名」而非逐字 ID；旧的纯白名单过滤会把名字全丢掉 → shot.characters 恒空 →
     // 段参考图派生拿不到角色/道具。这里在白名单内做 name→id 解析，仍绝不收编造项。
     const byName = new Map<string, string>();
+    const ambiguous = new Set<string>();
     for (const ref of refs || []) {
         const name = asText(ref.name), id = asText(ref.id);
-        if (name && id && (!allowed || allowed.has(id)) && !byName.has(name)) byName.set(name, id);
+        if (name && id && (!allowed || allowed.has(id))) {
+            if (byName.has(name) && byName.get(name) !== id) ambiguous.add(name);
+            else byName.set(name, id);
+        }
     }
     for (const raw of Array.isArray(value) ? value : []) {
         const given = asText(raw);
-        const id = (allowed && given && !allowed.has(given)) ? (byName.get(given) || "") : given;
+        const id = (allowed && given && !allowed.has(given)) ? (ambiguous.has(given) ? "" : byName.get(given) || "") : given;
         if (!id || seen.has(id) || (allowed && !allowed.has(id))) continue;
         seen.add(id);
         out.push(id);
@@ -367,6 +370,7 @@ export function parseChapterDemand(text: string, options: ChapterDemandParseOpti
                 dialogue: asText(row.dialogue) || undefined,
                 speaker: asText(row.speaker) || undefined,
                 characterIds: filterRefIds(row.character_ids, options.allowedCharacterIds, options.characterRefs),
+                ...(Array.isArray(row.offscreen_character_ids) ? { offscreenCharacterIds: filterRefIds(row.offscreen_character_ids, options.allowedCharacterIds, options.characterRefs) } : {}),
                 propIds: filterRefIds(row.prop_ids, options.allowedPropIds, options.propRefs),
                 sceneId: sceneId || byNameResolve(rawSceneId || asText(row.scene_id), options.sceneRefs, options.allowedSceneIds),
                 // 分镜可拍性字段：模型给了就透传，缺了由 chapter-storyboard 按旧逻辑兜底。

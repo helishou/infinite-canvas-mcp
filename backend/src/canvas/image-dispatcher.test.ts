@@ -397,3 +397,25 @@ test("muse-image-2.0 与 muse-image 同走直连生图，不被当成执行引�
     assert.equal(plan.input.size,"16:9");
     assert.equal(planner.plan(plan.input).input.params?.channelId,"muse2api-image");
 });
+
+test("direct image cannot fall back to another account when model is missing or ambiguous", async t => {
+    const config = { apiKey: "global-secret", channels: [
+        { id: "a", kind: "api", baseUrl: "https://a.invalid", apiFormat: "openai", apiKey: "a-secret", models: [{ name: "gpt-image-2" }] },
+        { id: "b", kind: "api", baseUrl: "https://b.invalid", apiFormat: "openai", apiKey: "", models: [{ name: "gpt-image-2" }] },
+    ] };
+    const stores = { settings: { get: () => config }, tasks: { get: () => ({ status: "running" }) }, media: { store: () => ({ storageKey: "image:output" }), url: () => "/media/output" } } as never;
+    const planner = new CanvasImagePlanner(stores, { supports: () => true } as never, {} as never);
+    assert.throws(() => planner.plan({ model: "gpt-image-2", prompt: "x" }), { code: "MODEL_AMBIGUOUS" });
+    assert.throws(() => planner.plan({ model: "a::gpt-image-removed", prompt: "x" }), { code: "MODEL_NOT_FOUND" });
+    const providers = new ImageProviders(stores, {} as never, new ImageInputMedia({} as never, stores));
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        calls++;
+        assert.equal(url, "https://b.invalid/v1/images/generations");
+        assert.equal(new Headers(init?.headers).get("authorization"), null);
+        return Response.json({ data: [{ b64_json: "aGVsbG8=" }] });
+    });
+    await assert.rejects(providers.dispatchDirect({ model: "gpt-image-2", prompt: "test", params: { channelId: "removed" } }, "missing"), { code: "MODEL_NOT_FOUND" });
+    await providers.dispatchDirect({ model: "gpt-image-2", prompt: "test", params: { channelId: "b" } }, "valid");
+    assert.equal(calls, 1);
+});

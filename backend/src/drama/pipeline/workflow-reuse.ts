@@ -95,12 +95,13 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
                 });
             };
             const recorded = exact && typeof event?.payload.workflowRevision === "string" ? event.payload.workflowRevision : null;
-            const key = JSON.stringify([engine.channelId, engine.baseUrl, engine.model]);
+            const requestInput = child?.input ?? {};
+            const count = ["references","videoReferences","audioReferences"].reduce((sum,key)=>sum+(Array.isArray(requestInput[key]) ? requestInput[key].length : 0),0);
+            const key = JSON.stringify([engine.channelId, engine.baseUrl, engine.model, count]);
             let probe = lookups.get(key);
             if (!probe) {
-                // dispatchVideoViaEngine sends references inside named fields. Its actual
-                // /v1/videos body has no top-level images or multipart uploads (route count 0).
-                probe = new CanvasEngineClient(engine.baseUrl, engine.token, 5_000).modelInfo(engine.model, { referenceCount: 0 })
+                // The accepted child owns its input count, including named fields.
+                probe = new CanvasEngineClient(engine.baseUrl, engine.token, 5_000).modelInfo(engine.model, { referenceCount: count })
                     .then(info => info.workflowRevision ?? null);
                 lookups.set(key, probe);
             }

@@ -22,7 +22,7 @@ test("Studio readiness checks exact selected model and reference slots once, nev
         assert.equal(req.get("authorization"), "Bearer synthetic-secret");
         assert.equal(req.path, "/selected/v1/models/alias");
         assert.equal(req.method, "GET");
-        assert.equal(req.query.reference_count, "0");
+        assert.ok(["0","1"].includes(String(req.query.reference_count)));
         assert.equal(req.query.video_workflow_plan, "1");
         res.status(response).json(response === 200 ? descriptor : { error: { message: "synthetic-secret" } });
     });
@@ -58,7 +58,7 @@ test("Studio readiness checks exact selected model and reference slots once, nev
     assert.equal(report.items[0].engineCheck.runner, "not_verified");
     assert.equal(report.items[1].engineCheck.status, "incompatible", JSON.stringify(report));
     assert.ok(report.items[1].issues.some((v: string) => /图片槽.*需要 1/.test(v)));
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
     for (const code of [404, 401, 503]) {
         response = code;
         const denied = await read();
@@ -67,7 +67,7 @@ test("Studio readiness checks exact selected model and reference slots once, nev
         assert.ok(!JSON.stringify(denied).includes(origin));
         assert.equal(denied.planHash, undefined);
     }
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 8);
     response = 200;
     descriptor = { id: "legacy-openai-model" };
     const legacy = await read();
@@ -88,7 +88,21 @@ test("Studio readiness checks exact selected model and reference slots once, nev
     db.setSetting("ai.config", { channels: [] });
     const absent = await read();
     assert.ok(absent.items.every((item: any) => item.engineCheck.status === "missing" && item.status === "error"));
-    assert.equal(calls.length, 8, "no random-channel fallback or generation calls");
+    assert.equal(calls.length, 16, "no random-channel fallback or generation calls");
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM tasks").get()?.n, 0);
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM generation_logs").get()?.n, 0);
+});
+
+// The same identity gate runs before a remote descriptor is consulted.
+test("preflight rejects an ambiguous or deleted configured model without any engine calls", async t => {
+    const { checkPrerunEngineWorkflows } = await import("../drama/prerun-engine-workflow.js");
+    const config = { channels: [{ id: "a", models: [{ name: "same" }] }, { id: "b", models: [{ name: "same" }] }] };
+    const segments: any[] = ["same", "a::removed"].map(model => ({ model, references: [] }));
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => { calls++; throw new Error("unexpected engine request"); });
+    await checkPrerunEngineWorkflows(segments, config);
+    assert.equal(calls, 0);
+    assert.deepEqual(segments.map(segment=>segment.engineCheck.status), ["incompatible", "missing"]);
+    assert.match(segments[0].compilationIssues[0], /多个配置/);
+    assert.match(segments[1].compilationIssues[0], /未在原渠道登记/);
 });

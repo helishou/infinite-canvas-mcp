@@ -88,7 +88,8 @@ test("findComfyuiEngineTarget 不把纯语音/文本渠道当引擎（回归：v
               models: [{ name: "全能图片模型P", capability: "image" }, { name: "H3", capability: "video" }] },
         ],
     };
-    const target = findComfyuiEngineTarget(cfg, "全能图片模型P");
+    assert.equal(findComfyuiEngineTarget(cfg, "全能图片模型P"), null, "同名渠道必须明确选择");
+    const target = findComfyuiEngineTarget(cfg, "comfy::全能图片模型P");
     assert.ok(target, "comfyui 渠道模型应解析到引擎目标");
     assert.equal(target!.baseUrl, "http://127.0.0.1:8300", "必须选图像引擎渠道，不能选纯语音渠道 :3900");
 });
@@ -129,4 +130,30 @@ test("engineModel 覆盖：条目名不变、派发用引擎侧模型名（老�
         ],
     };
     assert.equal(findComfyuiEngineTarget(comfyCfg, "老模型")?.model, "new-model");
+});
+
+test("engine target cannot silently select an ambiguous model or removed registered model", () => {
+    const config = { channels: [...CONFIG.channels, { id: "legacy", kind: "local", baseUrl: "http://127.0.0.1:8300" }] };
+    assert.equal(findEngineChannel(config, "2.1"), null);
+    assert.equal(findComfyuiEngineTarget(config, "2.1"), null);
+    assert.equal(findChannelConfig(config, "2.1"), null);
+    assert.equal(findEngineChannel(config, "eng::removed"), null);
+    assert.equal(findComfyuiEngineTarget(config, "local::removed"), null);
+    assert.equal(findEngineChannel(config, "legacy::old")?.model, "old");
+    assert.equal(findEngineChannel(config, "eng::2.1")?.channelId, "eng");
+});
+
+test("gateway environment override never forwards an unrelated configured token", t => {
+    const envKeys = ["COMFYUI2API_URL", "MEDIA_ENGINE_URL", "COMFYUI2API_TOKEN", "MEDIA_ENGINE_TOKEN"] as const;
+    const before = Object.fromEntries(envKeys.map(key=>[key, process.env[key]]));
+    t.after(() => { for(const key of envKeys) { if(before[key] === undefined) delete process.env[key]; else process.env[key] = before[key]; } });
+    for (const key of envKeys) delete process.env[key];
+    const config = { channels: [{ id: "comfy", kind: "comfyui", models: [{ name: "v" }] }, { id: "engine", kind: "local", baseUrl: "http://127.0.0.1:8300", apiKey: "original" }] };
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8400";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, undefined);
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8300/";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, "original");
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8400";
+    process.env.COMFYUI2API_TOKEN = "explicit";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, "explicit");
 });

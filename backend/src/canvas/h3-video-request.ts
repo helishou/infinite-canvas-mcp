@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { hasH3WorkflowOutputOverride } from "./h3-run-input.js";
 import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, dramaVideoPixels, dramaVideoResolutionToH3, isDramaVideoResolutionTier, parseVideoPixelSize, savedH3ResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -117,9 +118,8 @@ export function continuationFields(
     // 潜空间续写同边界语义：本段开关 → 本次运行导出 latent（latent_save）；上一段开关 →
     // 本次运行携带上一段运行 ID（latent_prev_task），执行器探测到 H3 AV 结构时优先无损续写，
     // 探测不到或种子缺失才回落到这里的 mp4 输入。批内来源取 completedByKey 的 childTaskId
-    // （runPlan 冻结快照看不到本批回写），跨批/缓存复用取 results 末条的 taskId。
-    const previousResults = Array.isArray(recordOf(previousSnapshot).results) ? recordOf(previousSnapshot).results as Array<Record<string, unknown>> : [];
-    const latentPrevTask = String(previousChildId || previousResults.at(-1)?.taskId || "");
+    // （runPlan 冻结快照看不到本批回写），跨批/缓存复用只取当前选中的成片回执 taskId。
+    const latentPrevTask = String(previousChildId || selectedH3Take(previous)?.taskId || "");
     if ((useVideoContinuation && previous?.result) || latentSave) {
         const clipNumber = plan.numbering?.clipNumber ?? plan.segmentIndex + 1;
         const configured = recordOf(params.selectedVideoModelFieldValues);

@@ -145,3 +145,64 @@ check or a complete workflow-capability migration.
 Still open: migrate the legacy optimistic global asset sync to per-item
 versioned diffs, complete plugin/skill inventory and workflow capability
 DTOs, and run real deployments after the user installs the updates.
+
+### M5 — workflow routing and gateway-owned continuation
+
+- Shared resolver honors explicit scenario binding/unsupported before single-workflow fallback. MCP exposes each configured scenario, with unknown engine capabilities labeled unverified.
+- Actual named media counts drive video model discovery/preflight. Dynamic engine model catalog is not a concrete workflow descriptor: submit real media once, let engine select eligible workflow using LLM; no keyword/default-driven reroute. Actual execution receipts remain authoritative.
+- H3 video/latent continuation uses a dedicated Media2API protocol; previous selected archive bytes + exact original gateway task (never canvas task ID), with version and content verification. Older gateways reject the dedicated endpoint rather than silently executing a normal generation.
+- Existing asset bulk-sync cleanup, full live capability catalogue, local GPU verification remain separate work; no production migration.
+
+### M6 — scoped global asset commands
+
+- The browser no longer continuously uploads its complete asset library or
+  deletes entries inferred from a stale list. Create, patch, delete and folder
+  changes wait for the canonical Backend command response. Legacy composite
+  display compatibility is read-only; WebDAV imports compare against the
+  captured import baseline and do not delete omitted entries.
+- Partial asset edits carry field-level baselines (including shared content
+  bases). A concurrent change to the same field returns a structured conflict;
+  unrelated changes survive. Stable operation receipts precede create-only
+  collision checks. Browser write lanes and snapshot fences avoid stale
+  receipt or event updates. Folder removal and asset relocation are atomic.
+- The legacy explicit bulk API remains compatible for older external clients;
+  this slice removes implicit Web bulk writes, not the legacy contract.
+- Verified with temporary SQLite, HTTP/MCP regression coverage and a Chromium
+  store harness that edits one item after an independent backend edit, checks
+  the actual network write scope, removes a folder, deletes and reloads.
+  No production data or model execution was used.
+
+### M7 — declared model capabilities
+
+- M6 published as 627568f. Browser model configuration, Backend validators,
+  local model-list/detail proxy and MCP now consume the same pure capability
+  normalization contract for ratio, resolution, duration, prompt limits,
+  audio and image reference declarations. Explicit false/zero/empty and
+  unknown remain distinguishable; camelCase and engine snake_case agree.
+- MCP model discovery reports configured capabilities with an explicit source
+  label. This is not a live engine probe; missing capability keys stay absent.
+  The existing H3 default audio slot count and historical UI-only capability
+  display fallback are preserved as consumer policies, not provider evidence.
+- Updating model limits uses exact configured model identity, rather than
+  writing a same-name model in another channel through a historical fallback.
+  Missing identity is explained in Studio. Existing data and model selections
+  are not modified. This is a shared configured capability slice, not a
+  complete live engine catalog or a production GPU acceptance run.
+
+### M8 — exact execution channel identity
+
+- M7 published as 885ef69. New image, text and video execution and Studio
+  video preflight use the same configured model identity resolver as Web
+  readiness. Ambiguous bare names and explicitly removed model selections
+  are rejected before provider submission, instead of picking a first
+  channel. Existing unqualified builtin image/video tools remain supported.
+- A qualified legacy channel with no stored inventory is explicitly distinct
+  from a channel with an empty or changed model list. The former retains
+  compatibility for existing receipts and installations; Web readiness still
+  requires a registered selection. Historical display fallback is unchanged.
+- Direct image/text credentials now remain with the selected channel. The
+  global key cannot silently fill an empty selected-channel key. Configured
+  gateway tokens cannot be forwarded to an unrelated environment override.
+- Temporary SQLite/HTTP and synthetic engine tests cover model selection,
+  preflight, no wrong-provider submissions, cancellation, restart recovery
+  and receipt reuse. No live generation or runtime migration is involved.

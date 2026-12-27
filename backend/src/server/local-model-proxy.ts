@@ -2,6 +2,7 @@ import type { Express, Request, Response } from "express";
 import { isIP } from "node:net";
 
 import { normalizeVideoCapabilities } from "../canvas/model-video-capability.js";
+import { maxAudiosFromEngineInfo } from "../canvas/model-audio-capability.js";
 
 const MODEL_LIST_TIMEOUT_MS = 12_000;
 
@@ -81,11 +82,7 @@ export function registerLocalModelProxyRoutes(app: Express, fetchUpstream: typeo
                 ? payload.data
                     .filter((model) => typeof model?.id === "string" && Boolean(model.id))
                     .map((model) => {
-                        const media = model.media_inputs && typeof model.media_inputs === "object" && !Array.isArray(model.media_inputs)
-                            ? model.media_inputs as Record<string, unknown> : {};
-                        const audios = media.audios;
-                        const maxAudios = Array.isArray(audios) ? audios.length
-                            : (typeof audios === "number" && Number.isSafeInteger(audios) && audios >= 0 ? audios : undefined);
+                        const maxAudios = maxAudiosFromEngineInfo(model);
                         return {
                             name: String(model.id),
                             ...(typeof model.capability === "string" ? { capability: model.capability } : {}),
@@ -134,11 +131,7 @@ export function registerLocalModelProxyRoutes(app: Express, fetchUpstream: typeo
                 return void res.status(status).json({ ok: false, error: `读取模型详情失败（HTTP ${upstream.status}）` });
             }
             const payload = await upstream.json() as Record<string, unknown>;
-            const media = payload.media_inputs && typeof payload.media_inputs === "object" && !Array.isArray(payload.media_inputs)
-                ? payload.media_inputs as Record<string, unknown> : {};
-            const audios = media.audios;
-            const maxAudios = Array.isArray(audios) ? audios.length
-                : (typeof audios === "number" && Number.isSafeInteger(audios) && audios >= 0 ? audios : undefined);
+            const maxAudios = maxAudiosFromEngineInfo(payload);
             return void res.json({
                 ok: true,
                 id: String(payload.id ?? req.body?.model ?? ""),
