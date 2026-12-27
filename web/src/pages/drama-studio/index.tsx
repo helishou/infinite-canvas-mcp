@@ -53,7 +53,7 @@ import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
 import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
-import { episodeSchedulerLabel } from "./studio-episode-scheduler";
+import { currentStudioBlocker, episodeSchedulerLabel } from "./studio-episode-scheduler";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQueryClient } from "@tanstack/react-query";
@@ -1400,7 +1400,18 @@ function DramaStudioInner() {
         return ids;
     }, [hookInbox, pipeline?.jobs]);
 
-    const episodeScheduler = useMemo(() => new Map(episodes.map(ep => [ep.id, episodeSchedulerLabel(ep, pipeline?.episodeExecution?.[ep.id])])), [episodes, pipeline?.episodeExecution]);
+    const episodeScheduler = useMemo(() => {
+        const rowsByEpisode = new Map<string, Array<Record<string, unknown>>>();
+        for (const row of [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])]) {
+            const id = String(row.episodeId || "");
+            if (!id) continue;
+            const group = rowsByEpisode.get(id) || [];
+            group.push(row);
+            rowsByEpisode.set(id, group);
+        }
+        return new Map(episodes.map(ep => [ep.id, episodeSchedulerLabel(ep, pipeline?.episodeExecution?.[ep.id], rowsByEpisode.get(ep.id))]));
+    }, [episodes, pipeline?.episodeExecution, pipeline?.jobs, pipeline?.segmentJobs]);
+    const studioBlocker = useMemo(() => currentStudioBlocker(episodes, episodeScheduler, pipeline), [episodes, episodeScheduler, pipeline]);
     const visibleEpisodes = useMemo(() => {
         const q = deferredSearch.trim();
         // 影策 episode-rail.tsx:81-89：集号支持「第N集」归一化，标题与简介都参与匹配。
@@ -2925,7 +2936,7 @@ function DramaStudioInner() {
                         <span className={cn("min-w-0 truncate tabular-nums",
                             tone === "failed" ? "text-rose-500"
                                 : tone === "review" ? "text-amber-600 dark:text-amber-400" : "")}
-                            title={statusTitle}>
+                            title={[statusTitle, episodeScheduler.get(ep.id)?.detail].filter(Boolean).join(" · ")}>
                             {statusText}
                         </span>
                         <StagePips episode={ep} tone={tone} />
@@ -3316,6 +3327,34 @@ function DramaStudioInner() {
                         ) : null}
                     </div>
 
+                    {studioBlocker ? (
+                        <section data-studio-current-blocker className="shrink-0 border-t border-border px-2.5 py-2 text-xs" aria-label="当前阻塞">
+                            <div className="flex items-center justify-between gap-1">
+                                <span className="font-medium">当前阻塞 · 第 {studioBlocker.episode.no} 集</span>
+                                <span className="text-[10px] text-muted-foreground">{studioBlocker.count} 集待处理</span>
+                            </div>
+                            <div className="mt-1 truncate font-medium" title={studioBlocker.status.text}>{studioBlocker.status.text}</div>
+                            {studioBlocker.status.detail ? <p className="mt-0.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground" title={studioBlocker.status.detail}>{studioBlocker.status.detail}</p> : null}
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                <button type="button" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                    onClick={() => {
+                                        const ep = studioBlocker.episode.id, action = studioBlocker.status.action;
+                                        if (action === "assets") openAssetsFor(ep);
+                                        else if (action === "final") openEpisodeWorkspace(ep, "clips");
+                                        else if (action === "shots" || action === "review") openEpisodeWorkspace(ep, "shots");
+                                        else { setQueueFilter("all"); setQueueFocusEpisode(ep); setQueueOpen(true); }
+                                    }}>查看详情</button>
+                                {studioBlocker.status.tone === "review" ? <button type="button" title="只刷新核验与成片状态，不提交生成" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                    onClick={() => void Promise.allSettled([readPipeline(), refreshAll()])}>刷新核验状态</button> : null}
+                                {pipeline?.activeScope?.kind === "episode" || paused ? <button type="button" disabled={cannotToggle}
+                                    className="rounded border border-primary/40 px-2 py-1 min-h-9 lg:min-h-0 text-[11px] text-primary disabled:opacity-40"
+                                    onClick={() => modal.confirm({
+                                        title: "继续整剧制作？", content: "扩大执行范围至全部未归档分集；后台将按待处理条件推进，可能派发尚未完成的生成任务。", okText: "继续整剧", cancelText: "取消",
+                                        onOk: () => changePipeline("继续制作", false, true),
+                                    })}>继续整剧</button> : null}
+                            </div>
+                        </section>
+                    ) : null}
                     <div className="shrink-0 space-y-1.5 border-t border-border p-2 max-lg:[&>button]:h-10">
                         {studioInfo.excludedCount > 0 ? (
                             <button

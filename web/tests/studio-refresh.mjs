@@ -21,6 +21,7 @@ const checkCovers = process.argv.includes("--covers");
 const checkFinalEntry = process.argv.includes("--final-entry");
 const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers") || checkFinalEntry;
 const checkEpisodes = process.argv.includes("--episodes");
+const checkScheduler = process.argv.includes("--scheduler-summary");
 const checkBatchGeneration = process.argv.includes("--batch-generation");
 const checkClipEdits = process.argv.includes("--clip-edits");
 const checkSegmentModels = process.argv.includes("--segment-models");
@@ -39,7 +40,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout || checkSettings, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkVoice && !checkInbox && !checkProfile && !checkClipEdits && !checkSegmentModels && !checkBatchGeneration) await page.clock.install();
+    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkVoice && !checkInbox && !checkProfile && !checkClipEdits && !checkSegmentModels && !checkBatchGeneration && !checkScheduler) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -95,7 +96,11 @@ try {
         }
         return route.fulfill({ json });
     });
-    if (checkClipEdits) {
+    if (checkScheduler) {
+        const { checkSchedulerSummary } = await import("./studio-scheduler-summary.mjs");
+        await checkSchedulerSummary(page, origin, theme);
+        assert.deepEqual(errors, []);
+    } else if (checkClipEdits) {
         const { checkStudioClipEdits } = await import("./studio-clip-edits.mjs");
         await checkStudioClipEdits(page, origin);
         assert.deepEqual(errors, []);

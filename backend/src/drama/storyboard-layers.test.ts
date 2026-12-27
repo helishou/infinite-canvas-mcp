@@ -272,3 +272,92 @@ test("回到同场景时保持 A B A 时间顺序", () => {
     const merged = mergeDecisionReplies([{ batchIndex: 0, raw, model: "test" }], buildStoryboardBatches(one), one);
     assert.deepEqual(merged.scenes.map(s => s.sceneName), ["山神庙", "树林", "山神庙"]);
 });
+
+test("whole episode paid receipt survives reopen and changing model invalidates it", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-full-receipt-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    let store = new PipelineStore(file);
+    try {
+        const body = ["刀客推开山神庙大门".repeat(45), "少年抬起头".repeat(60)].join("\n");
+        const testInput = { ...input, chapterBody: body };
+        const batches = buildStoryboardBatches(testInput);
+        assert.ok(batches.length > 1);
+        const total = batches.reduce((n, batch) => n + batch.expectedShots, 0);
+        const reply = JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: Array.from({ length: total }, (_, n) =>
+            ({ title: "镜" + n, action: n === total - 1 ? batches.at(-1)!.bodyText.slice(-32) : "动作" + n, shotSize: "中景", seconds: 3 })) }] });
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        let calls = 0;
+        const args = { input: testInput, dramaId: "d", episodeId: "ep-full", allowExpand: false, modelKey: "first",
+            generateStoryboard: async () => { calls++; return reply; } };
+        await pipeline.runLayeredStoryboard(args);
+        assert.equal(calls, 1);
+        store.close();
+        store = new PipelineStore(file);
+        pipeline.store = store;
+        await pipeline.runLayeredStoryboard(args);
+        assert.equal(calls, 1, "restart must not pay for the remaining batches");
+        await pipeline.runLayeredStoryboard({ ...args, modelKey: "second" });
+        assert.equal(calls, 2, "changed model invalidates the old receipt");
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("invalid completed decision performs one narrow repair, never backup model rewrites", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-bounded-repair-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    const store = new PipelineStore(file);
+    try {
+        store.saveRuntimeSetting("storyboard.layers.modelFallback", ["backup-one", "backup-two"]);
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        const phases: string[] = [];
+        const args = { input: { ...input, chapterBody: "一段正文" }, dramaId: "d", episodeId: "ep-repair",
+            allowExpand: false, primaryModel: "primary",
+            generateStoryboard: async (_prompt: string, phase: string) => {
+                phases.push(phase);
+                return phase === "repair" ? JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [
+                    { title: "镜1", action: "刀客推门", shotSize: "中景", seconds: 3 },
+                ] }] }) : '{"title":"镜1","bad":';
+            } };
+        await pipeline.runLayeredStoryboard(args);
+        assert.deepEqual(phases, ["storyboard", "repair"]);
+        phases.length = 0;
+        await assert.rejects(() => pipeline.runLayeredStoryboard({ ...args, episodeId: "no-structure",
+            generateStoryboard: async (_prompt: string, phase: string) => { phases.push(phase); return "没有分镜的散文"; } }), /STORYBOARD_DEMAND_INVALID/);
+        assert.deepEqual(phases, ["storyboard"]);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a padded first batch without later source evidence never suppresses the remaining batch", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-padded-receipt-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    const store = new PipelineStore(file);
+    try {
+        const testInput = { ...input, chapterBody: ["刀客推开山神庙大门".repeat(45), "少年走到镇上查看钟楼".repeat(60)].join("\n") };
+        const batches = buildStoryboardBatches(testInput);
+        const total = batches.reduce((n, batch) => n + batch.expectedShots, 0);
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        let calls = 0;
+        await pipeline.runLayeredStoryboard({ input: testInput, dramaId: "d", episodeId: "ep-padded", allowExpand: false,
+            generateStoryboard: async () => {
+                calls++;
+                return JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: Array.from({ length: calls === 1 ? total : 1 }, (_, n) =>
+                    ({ title: "镜" + calls + "-" + n, action: calls === 1 ? "刀客推门" : "少年走到镇上查看钟楼", shotSize: "中景", seconds: 3 })) }] });
+            } });
+        assert.equal(calls, batches.length);
+        assert.notEqual(store.runtimeSetting<any>("storyboard.layers.receipt.ep-padded").fullEpisodeReply, true);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

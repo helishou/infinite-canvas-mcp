@@ -467,3 +467,62 @@ test("automatic writer derives Clip-local windows from formal order and never sk
         } finally { await h.close(); }
     }
 });
+
+test("legacy segment writer sends only requested shot for dialogue and skips derivation when all prompts already exist", async () => {
+    const source = simpleSource([]);
+    source.segments.push({ id: "seg-b", shot_ids: ["shot-b"] });
+    source.shots.push({ id: "shot-b", visual: "妻在山顶观察独有远景", duration_frames: 48 });
+    const h = await harness({
+        source, canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: WRITER_TEXT }, { id: "cs-b", targetId: "seg-b", prompt: "" }],
+        respond: prompt => prompt.includes("你是短剧对白编剧") ? DIALOGUE_RESPONSE : WRITER_TEXT,
+    });
+    try {
+        await (h.p as any).runPrompts(EP, DRAMA, { onlyIndexes: [1], forceRewrite: true });
+        assert.equal(h.state.generationPrompts.length, 2);
+        assert.match(h.state.generationPrompts[0], /独有远景/);
+        assert.doesNotMatch(h.state.generationPrompts[0], /崇良持灯引妻入洞府/);
+        h.state.generationPrompts.length = 0;
+        await (h.p as any).runPrompts(EP, DRAMA, { onlyIndexes: [0] });
+        assert.equal(h.state.generationPrompts.length, 0);
+    } finally { await h.close(); }
+});
+
+test("concurrent identical manual rewriting joins one paid writer but future explicit rewrite runs anew", async () => {
+    const h = await harness({
+        source: simpleSource([{ start: { shotId: "shot-a" }, speaker: "妻", text: "我在" }]),
+        canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: "" }],
+        respond: () => WRITER_TEXT,
+    });
+    try {
+        // No real background scheduling in this targeted HTTP harness.
+        (h.p as any).requestDramaWork = () => {};
+        const [a, b] = await Promise.all([h.p.rewritePrompts(EP, [0]), h.p.rewritePrompts(EP, [0, 0])]);
+        assert.deepEqual(a, b);
+        assert.equal(h.state.generationPrompts.length, 1);
+        await h.p.rewritePrompts(EP, [0]);
+        assert.equal(h.state.generationPrompts.length, 2);
+    } finally { await h.close(); }
+});
+
+test("changed source during pending manual rewrite does not join stale promise", async () => {
+    const source = simpleSource([{ start: { shotId: "shot-a" }, speaker: "妻", text: "我在" }]);
+    const h = await harness({ source, canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: "" }], respond: () => WRITER_TEXT });
+    try {
+        const p = h.p as any;
+        let release!: () => void;
+        let started!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const entered = new Promise<void>(resolve => { started = resolve; });
+        const original = p.runPrompts.bind(p);
+        p.requestDramaWork = () => {};
+        p.runPrompts = async (...args: unknown[]) => { started(); await gate; return original(...args); };
+        const first = h.p.rewritePrompts(EP, [0]);
+        await entered;
+        source.shots[0].visual = "新分镜动作";
+        await assert.rejects(() => h.p.rewritePrompts(EP, [0]), /PROMPT_REWRITE_INPUT_CHANGED/);
+        release();
+        await first;
+        await h.p.rewritePrompts(EP, [0]);
+        assert.equal(h.state.generationPrompts.length, 2);
+    } finally { await h.close(); }
+});

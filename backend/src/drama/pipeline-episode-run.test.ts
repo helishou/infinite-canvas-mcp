@@ -943,3 +943,63 @@ test("40 historical workflow failures reconcile 30 exact selected takes without 
         assert.equal(state.episodeExecution[EPISODE].needsVerification,11);
     }finally{f.close();}
 });
+
+test("62-member isolated scope with 46 successes, archived failed attempts and live unknown closes only when local attempts terminal", async () => {
+    const f=fixture({status:"paused"});
+    const source=Array.from({length:62},(_,i)=>({id:"s"+i,prompt:"shot "+i,referenceBindings:[{id:"r",storageKey:"image:a"}]}));
+    stubProduction(f.pipeline,source);
+    try {
+        await f.pipeline.generateSegments(DRAMA,EPISODE,[],delivery());
+        const jobs=videoJobs(f.store);const renderId=`${DRAMA}:${EPISODE}:render`;
+        for(const [i,row] of jobs.entries()){
+            if(i<46)f.store.succeed(row.id,{storageKey:"video:s"+i});
+            else if(i<61)f.store.fail(row.id,i%2===0?"ENGINE_VIDEO_RECEIPT_ARCHIVED: local attempt closed":"definitive task failure");
+            else f.store.fail(row.id,"ENGINE_VIDEO_STATUS_UNVERIFIED: still unknown");
+        }
+        for(const [id,kind] of [["ep1-render","render"],["ep3-prompts","segment_prompt"],["ep4-assets","assets"]]){
+            f.store.enqueue({id,dramaId:DRAMA,episodeId:id.split("-")[0],kind,stage:kind,dedupeKey:id,payload:{segmentId:id}});
+        }
+        const p=f.pipeline as any;
+        p.reconcileEpisodeRuns(DRAMA);f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.job(renderId)?.status,"queued");
+        assert.equal(f.store.get(DRAMA)?.status,"running");
+        f.store.fail(jobs[61].id,"ENGINE_VIDEO_RECEIPT_ARCHIVED: local attempt closed");
+        const original=jobs.slice(46).map(j=>f.store.job(j.id));
+        p.reconcileEpisodeRuns(DRAMA);f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.job(renderId)?.status,"failed");
+        assert.match(f.store.job(renderId)?.error||"",/EPISODE_RUN_BLOCKED:.*原引擎回执未核实/);
+        assert.equal(f.store.get(DRAMA)?.status,"paused","restore original authorization, not auto-resume whole drama");
+        assert.equal(f.store.scopedRenders(DRAMA).length,0);
+        assert.deepEqual(jobs.slice(46).map(j=>f.store.job(j.id)),original,"preserve exact attempts and error history");
+        assert.ok(["ep1-render","ep3-prompts","ep4-assets"].every(id=>f.store.job(id)?.status==="queued"));
+    }finally{f.close();}
+});
+
+test("archived frozen scope restores previously-running authorization; a newer pause wins", async () => {
+    const f=fixture({status:"paused"});stubProduction(f.pipeline);
+    try{
+        await f.pipeline.generateSegments(DRAMA,EPISODE,[],delivery());
+        const renderId=`${DRAMA}:${EPISODE}:render`;
+        // Legacy isolated admission with persisted previous running intent.
+        f.store.setJobRecovery(renderId,{previousStatus:"running",previousPause:null});
+        for(const row of videoJobs(f.store)) f.store.fail(row.id,"ENGINE_VIDEO_RECEIPT_ARCHIVED: locally terminal");
+        const p=f.pipeline as any;
+        f.store.setStatus(DRAMA,"paused","user latest pause");
+        p.reconcileEpisodeRuns(DRAMA);f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.pause_reason,"user latest pause");
+        assert.equal(f.store.job(renderId)?.status,"queued");
+        // Explicit current-scope resume restores the persisted previous
+        // authorization after the terminal isolated attempt settles.
+        f.store.setStatus(DRAMA,"running",null);
+        p.reconcileEpisodeRuns(DRAMA);f.store.finishEpisodeScope(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.status,"running");
+        assert.equal(f.store.scopedRenders(DRAMA).length,0);
+        const launched:string[]=[];
+        p.launchJob=(_row:unknown,job:JobRow)=>launched.push(job.id);
+        f.store.enqueue({id:"authorized-other",dramaId:DRAMA,episodeId:"ep3",kind:"segment_prompt",stage:"segment_prompt",dedupeKey:"authorized-other",payload:{segmentId:"s"}});
+        // Tests dispatch admission, independent of paid work.
+        p.jobAllowed=()=>true;
+        p.dispatch(f.store.get(DRAMA));
+        assert.ok(launched.includes("authorized-other"));
+    }finally{f.close();}
+});

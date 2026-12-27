@@ -75,10 +75,10 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
      * without any new FFmpeg submission. Frozen delivery still requires its own
      * run receipt and technical verification. A missing/unknown original
      * submission must be reconciled separately, not superseded here. */
-    async function reuseSelectedFinal(job: JobRow, input: ReturnType<typeof readInputs>) {
+    async function reuseSelectedFinal(job: JobRow, input: ReturnType<typeof readInputs>, reconcileQueued?: () => boolean) {
         const episodeId = job.episode_id;
         const payload = store.jobPayload(job);
-        if (!episodeId || job.kind !== "render" || job.status !== "running" || payload.episodeRun || job.task_id
+        if (!episodeId || job.kind !== "render" || (job.status !== "running" && !(job.status === "queued" && reconcileQueued)) || payload.episodeRun || job.task_id
             || payload.renderInput || payload.renderKey || payload.renderSubmissionPending || payload.renderRecoveryTaskId
             || payload.renderRecoveryStorageKey || payload.recoveryTaskId) return;
         const expectedManifest = finalClipManifest(input.clips);
@@ -117,17 +117,37 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         // selection and file identity inside the write lock; never adopt a
         // different final or overwrite unrelated edits.
         const accepted = store.commitCurrentJob(job, () => {
+            if (reconcileQueued && !reconcileQueued()) return false;
             const fresh = readInputs(job);
             if (!isDeepStrictEqual(fresh.clips, input.clips) || !isDeepStrictEqual(readFinal(), prior)) return false;
-            if (prior.taskId) store.markRunning(job.id, prior.taskId);
-            store.setJobRecovery(job.id, {lastDependencyWait: undefined, retryAfter: undefined});
-            store.succeed(job.id, result);
+            if (job.status === "queued") {
+                // No claim/attempt or new task. Keep the original finish
+                // evidence and append the adoption receipt separately.
+                const at = new Date().toISOString();
+                store.setSegmentJobState(job.id, "succeeded", null, prior.taskId, at);
+                store.appendAttemptRecord(job.id, {at, attempt: job.attempt, result});
+                store.setJobRecovery(job.id, {lastDependencyWait: undefined, retryAfter: undefined});
+            } else {
+                if (prior.taskId) store.markRunning(job.id, prior.taskId);
+                store.setJobRecovery(job.id, {lastDependencyWait: undefined, retryAfter: undefined});
+                store.succeed(job.id, result);
+            }
             return true;
         });
         if (accepted) return result;
         // The attempted adoption raced another edit/claim. Do not submit a
         // new concat using the pre-probe snapshot.
         throw new Error("RENDER_SEGMENTS_NOT_READY: 合成核对期间选定版本已变化，请重新核对");
+    }
+
+    /** Only adoption of an exact already committed final (no fallback to concat). */
+    async function reconcileSelectedFinal(job: JobRow, allowed: () => boolean) {
+        if (job.status !== "queued" || !allowed()) return;
+        const payload = store.jobPayload(job);
+        if (payload.episodeRun || payload.renderSubmissionPending || payload.renderInput || payload.renderRecoveryTaskId
+            || payload.renderRecoveryStorageKey || payload.recoveryTaskId || payload.renderKey || job.task_id) return;
+        try { return await reuseSelectedFinal(job, readInputs(job), allowed); }
+        catch { return; }
     }
 
     async function commit(job: JobRow) {
@@ -229,5 +249,5 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         return task?.kind === "video-concat" && (task.status === "failed" || task.status === "cancelled")
             && !isLegacyTaskObservationError(task.error);
     }
-    return Object.assign(commit, { readInputs, taskDefinitelyFailed, selectedRenderReady, reuseSelectedFinal });
+    return Object.assign(commit, { readInputs, taskDefinitelyFailed, selectedRenderReady, reuseSelectedFinal, reconcileSelectedFinal });
 }

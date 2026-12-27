@@ -28,3 +28,24 @@ function normalizeHex(value: unknown) {
 function recordOf(value: unknown): Record<string, unknown> {
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
+
+/** Scope palette context by exact formal asset/node identifiers. Names are
+ * labels only. If there is no identity proof on old data, retain the prior
+ * contextual behaviour rather than guessing which palette applies. */
+export function scenePaletteBlocksForReferences(scenes: SceneNode[], referenceBindings: Record<string, unknown>[], assetNodes: Record<string, unknown>) {
+    const sceneRefs = referenceBindings.filter(row => row.role === "scene");
+    const identities = new Set(sceneRefs.flatMap(row => {
+        const assetId = String(row.assetId || "");
+        const registered = recordOf(assetNodes[assetId]);
+        return [assetId, String(row.sourceNodeId || ""), String(registered.nodeId || "")].filter(Boolean);
+    }));
+    if (!identities.size) return scenePaletteBlocks(scenes).slice(0, 6);
+    const matching = scenes.filter(node => {
+        const metadata = recordOf(node.metadata);
+        return [node.id, metadata.sceneAssetId, metadata.productionAssetId, metadata.sharedLibraryAssetId]
+            .some(value => value != null && identities.has(String(value)));
+    });
+    // A mismatching, proven formal reference must never receive another
+    // scene's palette. Old scenes without identity evidence retain context.
+    return scenePaletteBlocks(matching).slice(0, 6);
+}

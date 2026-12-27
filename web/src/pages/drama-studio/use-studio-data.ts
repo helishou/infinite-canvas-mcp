@@ -2,6 +2,7 @@ import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-pr
 import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { authoritativeEpisodeOutputs } from "./studio-episode-scheduler";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
 import { projectStudioTaskEvent, refreshStudioLiveTaskQueries, studioTaskEventProjectId, type StudioCanvasTaskCache } from "./studio-live-task-sync";
 import { requireStudioLiveClip, studioClipHistoryRows, studioLiveClipIndex, studioPhysicalClipIdCounts } from "./studio-live-clips";
@@ -147,6 +148,7 @@ export type StudioEpisode = {
     /** 该集已产出真实视频的段数（画布段 resultStorageKey 以 video: 开头）；无数据源时缺省。 */
     videoReady?: number;
     videoReview?: number;
+    videoSyncPending?: number;
     /** 该集已写好真实提示词的段数（制作稿 segments[].prompt 非空）；无数据源时缺省。 */
     promptReady?: number;
     /** 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 「已修改 · 待重新合成」。 */
@@ -455,6 +457,7 @@ type EpisodeTruthInput = {
     clips?: readonly { storageKey: string; targetId?: string; inputOutdated?: boolean; outputState?: SelectedClipOutputState }[];
     /** 当前制作稿 segment id 集合：只数当前段产物，改编后画布残留的旧段 video 不算就绪。 */
     currentSegmentIds?: ReadonlySet<string>;
+    outputCounts?: ReturnType<typeof authoritativeEpisodeOutputs>;
     /** 已发布快照派生出的成片时长（毫秒，后端从 media_files.duration_ms 取真值）。 */
     versionDurationMs?: number | null;
     versionDurationSource?: string | null;
@@ -549,7 +552,7 @@ function deriveEpisode(
     // 例如蟒妻 ep1/ep2/ep4 的失败都是旧 gpt-image-2.6 残留，后来已用 2.1 重出并出成片，
     // 不应再显示已被后续成功结果取代的历史错误。
     // 视频就绪段数取画布真实产物（video: 前缀），用于状态与阶段进度，避免「publish 标记在、视频没有」冒充已完成。
-    const readyCount = countStudioOutputs(truth, "current") ?? 0;
+    const readyCount = truth.outputCounts ? truth.outputCounts.current ?? 0 : countStudioOutputs(truth, "current") ?? 0;
     const durationMs = deriveEpisodeDurationMs(truth);
     const hasFinal = Boolean(ep.finalResource && !finalStale);
     // 对齐影策 done = finalResourceID && !finalStale：必须「有发布 + 有成片时长 + 当前段全出片」，
@@ -586,7 +589,8 @@ function deriveEpisode(
         publishedVersion: prodDerive.publishedVersion,
         error: logStat.lastError,
         jobs: { failed: logStat.failed, succeeded: logStat.succeeded, running: logStat.running },
-        videoReady: readyCount, videoReview: countStudioOutputs(truth, "unverified"),
+        videoReady: truth.outputCounts ? truth.outputCounts.current : readyCount, videoReview: truth.outputCounts ? truth.outputCounts.review : countStudioOutputs(truth, "unverified"),
+        videoSyncPending: truth.outputCounts?.pending,
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
         episodeFinalStorageKey: ep.finalResource,
@@ -1220,6 +1224,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 promptReady: promptReadyByEpisodeId.get(ep.id),
             };
             // 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 集卡显示「已修改 · 待重新合成」。
+            truth.outputCounts = authoritativeEpisodeOutputs(truth.currentSegmentIds!, clipVideosByEpisodeId.get(ep.id),
+                ep.id === episodeId && clipMediaQuery.data ? clipMedia : undefined);
             const stale = deriveFinalStale(production, truth.clips ?? [], ep.id === episodeId && Boolean(clipMediaQuery.data));
             const derived = deriveEpisode(ep, stageByNo.get(ep.episodeNumber), stat, derive, truth, stale);
             // 段卡已显示失败但该集日志尚未到达时，集卡也不能继续显示「制作中」。

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { H3ClipInputs } from "../canvas/h3-clip-inputs.js";
@@ -268,3 +270,38 @@ for (const [name, error] of [["unverified observation", "TASK_OBSERVATION_PENDIN
         }
     });
 }
+
+test("already committed exact final reconciles queued ordinary row outside admission without claim or new concat", async t => {
+    const f = await fixture(t);
+    await f.runtime().execute();
+    assert.equal(f.submitted.length,1);
+    const final = f.db.getMediaFile("final.mp4")!;
+    // Only synthesize a tiny local test fixture; no engine/provider invocation.
+    execFileSync("ffmpeg",["-v","error","-y","-f","lavfi","-i","color=c=black:s=16x16:r=24","-t","5","-c:v","mpeg4",final.filePath],{stdio:"pipe"});
+    const bytes=readFileSync(final.filePath);
+    f.db.upsertMediaFile({...final,bytes:statSync(final.filePath).size,width:16,height:16,durationMs:5000,sha256:createHash("sha256").update(bytes).digest("hex")});
+    f.store.enqueue({id:"render-reconciled",kind:"render",stage:"render",dramaId:"d",episodeId:"e",dedupeKey:"render-reconciled",payload:{episodeId:"e"}});
+    const row=f.store.job("render-reconciled")!;
+    assert.equal(await f.commit.reconcileSelectedFinal(row,()=>false),undefined);
+    assert.equal(f.store.job(row.id)?.status,"queued");
+    f.store.enqueue({id:"foreign-frozen-render",kind:"render",stage:"render",dramaId:"d",episodeId:"other",dedupeKey:"foreign-frozen-render",
+        payload:{episodeOnly:true,episodeRun:{operationId:"foreign"},renderTargets:["foreign"],previousStatus:"paused"}});
+    const pipeline=new DramaPipeline({store:f.store,token:"test",baseUrl:"http://127.0.0.1:9",commitRender:f.commit});
+    (pipeline as any).wake=()=>{};
+    try {
+        assert.equal(await (pipeline as any).reconcileExistingFinals("d"),1);
+    } finally { await pipeline.stop(); }
+    const after=f.store.job(row.id)!;
+    assert.equal(after.status,"succeeded");
+    assert.equal(after.attempt,0,"no execution claim");
+    assert.equal(after.task_id,"concat");
+    assert.equal(f.submitted.length,1);
+    assert.equal(f.takes().length,1,"do not mint another take");
+    assert.equal(await f.commit.reconcileSelectedFinal(after,()=>true),undefined);
+    // Same bytes but changed selected take is a distinct archived final input.
+    f.select(1,"B","another-version-B");
+    f.store.enqueue({id:"render-mismatch",kind:"render",stage:"render",dramaId:"d",episodeId:"e",dedupeKey:"render-mismatch",payload:{episodeId:"e"}});
+    assert.equal(await f.commit.reconcileSelectedFinal(f.store.job("render-mismatch")!,()=>true),undefined);
+    assert.equal(f.store.job("render-mismatch")?.status,"queued");
+    assert.equal(f.submitted.length,1);
+});
