@@ -4,7 +4,7 @@ import type { DirectImageBackend } from "../engine-contract/chatgpt-image.js";
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { RuntimeTask } from "../db.js";
 import { findChannelConfig, type EngineChannelTarget } from "./engine-channel.js";
-import { modelOptionName } from "./model-workflow.js";
+import { decodeChannelModel, modelOptionName, resolveConfiguredModelIdentity, modelIdentityError } from "./model-workflow.js";
 import { imageWorkflowFieldValues } from "./image-engine-fields.js";
 import type { ImageInputMedia } from "./image-input-media.js";
 import {
@@ -87,18 +87,21 @@ export class ImageProviders {
     const childTaskId = `image-child-${taskId}`;
     return this.withChild(taskId, childTaskId, async () => {
       const aiConfig = this.stores.settings.get("ai.config");
-      const provider = configuredProvider(aiConfig, input.params?.channelId);
       // OpenAI 兼容渠道（含引擎渠道）：走画布自己的 /v1/images/*，不再依赖引擎包的 provider
       // Planner normalizes the model name; use the saved channel ID to avoid
       // executing a same-named model on a different provider.
       const selectedChannelId = String(input.params?.channelId || "").trim();
-      const channel = findChannelConfig(aiConfig, selectedChannelId ? `${selectedChannelId}::${modelOptionName(input.model)}` : input.model);
+      const selected = selectedChannelId ? `${selectedChannelId}::${modelOptionName(input.model)}` : input.model;
+      const identity = resolveConfiguredModelIdentity(aiConfig, selected);
+      if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(selected))) throw modelIdentityError(selected, identity.status);
+      const channel = findChannelConfig(aiConfig, selected);
+      const provider = channel ? { baseUrl: channel.baseUrl, apiKey: channel.apiKey } : configuredProvider(aiConfig, input.params?.channelId);
       if (channel && channel.apiFormat === "openai") {
-        const baseUrl = channel.baseUrl || provider?.baseUrl || "";
+        const baseUrl = channel.baseUrl;
         if (!baseUrl) throw new Error(`渠道「${channel.channelId || input.model}」没有配置 baseUrl`);
         const result = await generateImagesOpenAI({
           baseUrl,
-          token: channel.apiKey || provider?.apiKey,
+          token: channel.apiKey || undefined,
           model: modelOptionName(input.model).trim(),
           prompt: input.prompt,
           size: input.size || sizeFromDimensions(input.width, input.height),
@@ -117,7 +120,7 @@ export class ImageProviders {
             const origin = new URL(baseUrl).origin;
             // Gateway media may be relative or authenticated; never send the
             // provider token to a third-party CDN or follow an authenticated redirect.
-            const token = channel.apiKey || provider?.apiKey;
+            const token = channel.apiKey;
             return fetch(url, url.origin === origin && token
               ? { headers: { authorization: `Bearer ${token}` }, redirect: "error" } : undefined);
           });

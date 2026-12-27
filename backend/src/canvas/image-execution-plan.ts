@@ -9,6 +9,8 @@ import {
   builtinWorkflowName,
   decodeChannelModel,
   findChannelModel,
+  resolveConfiguredModelIdentity,
+  modelIdentityError,
   modelOptionName,
   resolveWorkflowBindingForModel,
   usesWorkflowExecutor,
@@ -117,7 +119,9 @@ export class CanvasImagePlanner {
     const model = modelOptionName(selectedModel).trim();
     if (!model) throw new Error("画布图片生成缺少模型");
     const aiConfig = this.stores.settings.get("ai.config");
-    const channelId = decodeChannelModel(selectedModel)?.channelId;
+    const identity = resolveConfiguredModelIdentity(aiConfig, selectedModel);
+    if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(selectedModel))) throw modelIdentityError(selectedModel, identity.status);
+    const channelId = decodeChannelModel(selectedModel)?.channelId || (identity.status === "resolved" ? String(identity.channel.id) : undefined);
     const params = {
       ...(input.params || {}),
       ...(channelId ? { channelId } : {}),

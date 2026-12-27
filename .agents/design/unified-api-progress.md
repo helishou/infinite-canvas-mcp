@@ -188,3 +188,21 @@ DTOs, and run real deployments after the user installs the updates.
   Missing identity is explained in Studio. Existing data and model selections
   are not modified. This is a shared configured capability slice, not a
   complete live engine catalog or a production GPU acceptance run.
+
+### M8 — exact execution channel identity
+
+- M7 published as 885ef69. New image, text and video execution and Studio
+  video preflight use the same configured model identity resolver as Web
+  readiness. Ambiguous bare names and explicitly removed model selections
+  are rejected before provider submission, instead of picking a first
+  channel. Existing unqualified builtin image/video tools remain supported.
+- A qualified legacy channel with no stored inventory is explicitly distinct
+  from a channel with an empty or changed model list. The former retains
+  compatibility for existing receipts and installations; Web readiness still
+  requires a registered selection. Historical display fallback is unchanged.
+- Direct image/text credentials now remain with the selected channel. The
+  global key cannot silently fill an empty selected-channel key. Configured
+  gateway tokens cannot be forwarded to an unrelated environment override.
+- Temporary SQLite/HTTP and synthetic engine tests cover model selection,
+  preflight, no wrong-provider submissions, cancellation, restart recovery
+  and receipt reuse. No live generation or runtime migration is involved.

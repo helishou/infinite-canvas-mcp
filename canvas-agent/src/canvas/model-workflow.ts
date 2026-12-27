@@ -19,6 +19,7 @@ type ChannelModel = {
   name?: unknown;
   capability?: unknown;
   script?: unknown;
+  supportsImages?: unknown;
   workflows?: unknown;
   workflowRouting?: unknown;
   workflowParams?: unknown;
@@ -110,6 +111,30 @@ export function findChannelModel(
     (item) => String(item.name || "") === name,
   );
   return channel && model ? { channel, model } : null;
+}
+
+/** Exact model identity for new commands. Legacy display lookups can still use
+ * findChannelModel, but a bare duplicate is not a valid execution identity. */
+export function resolveConfiguredModelIdentity(aiConfig: unknown, value: string) {
+  const raw = String(value || "").trim();
+  const decoded = decodeChannelModel(raw);
+  const channels = asRecord(aiConfig).channels;
+  const entries = Array.isArray(channels) ? channels.filter(isRecord) : [];
+  const name = decoded?.model ?? raw;
+  const owners = entries.filter(channel => String(channel.id || "") && (!decoded || String(channel.id) === decoded.channelId));
+  const matches = owners.flatMap(channel => modelsOf(channel).filter(model => String(model.name || "") === name).map(model => ({ channel, model, id: encodeChannelModel(String(channel.id), name) })));
+  if (matches.length === 1) return { status: "resolved" as const, ...matches[0] };
+  if (matches.length > 1) return { status: "ambiguous" as const, candidates: [...new Set(matches.map(match => match.id))] };
+  // An old channel may have no stored inventory at all. Keep this distinct
+  // from an explicitly registered empty list or a removed model.
+  if (decoded && owners.length === 1 && !Array.isArray(owners[0].models) && name) return { status: "legacy-unlisted" as const, channel: owners[0], id: raw };
+  return { status: "missing" as const };
+}
+
+export function modelIdentityError(value: string, status: "ambiguous" | "missing") {
+  return Object.assign(new Error(status === "ambiguous"
+    ? `模型「${value}」存在多个配置，请选择完整渠道模型标识`
+    : `模型「${value}」未在原渠道登记，请重新选择模型`), { code: status === "ambiguous" ? "MODEL_AMBIGUOUS" : "MODEL_NOT_FOUND" });
 }
 
 /** Returns the immutable browser-side executor body attached to a model. */

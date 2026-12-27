@@ -53,3 +53,14 @@ test("configured capabilities preserve exact identity and unknown fields; do not
     assert.equal(isAudioReferenceMode("REF2VA"), true);
     assert.equal(isAudioReferenceMode("i2v"), false);
 });
+
+import { resolveConfiguredModelIdentity } from "./model-workflow.js";
+test("execution identity rejects ambiguity and removed inventory, preserves explicit legacy channels", () => {
+    const config = { channels: [{ id: "a", models: [{ name: "same" }] }, { id: "b", models: [{ name: "same" }] }, { id: "empty", models: [] }, { id: "legacy" }] };
+    assert.deepEqual(resolveConfiguredModelIdentity(config, "same"), { status: "ambiguous", candidates: ["a::same", "b::same"] });
+    assert.equal(resolveConfiguredModelIdentity(config, "b::same").status, "resolved");
+    assert.equal(resolveConfiguredModelIdentity(config, "empty::same").status, "missing");
+    assert.equal(resolveConfiguredModelIdentity(config, "a::removed").status, "missing");
+    assert.equal(resolveConfiguredModelIdentity(config, "legacy::same").status, "legacy-unlisted");
+    assert.equal(resolveConfiguredModelIdentity(config, "removed::same").status, "missing");
+});

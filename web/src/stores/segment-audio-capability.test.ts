@@ -115,3 +115,11 @@ test("回退只影响能力读取：readiness 仍把已下线渠道的同名模�
     assert.equal(ready(registered, "xq3BUgABCDEFG::YZ金鱼"), false);
     assert.equal(ready(registered, "H3 展开流"), true); // 裸名仍按原语义可用
 });
+
+test("readiness rejects duplicate bare name but accepts exact configured option", () => {
+    const config = configWith([{ id: "first", models: [{ name: "same" }] }, { id: "second", models: [{ name: "same" }] }]);
+    const ready = useConfigStore.getState().isAiConfigReady;
+    assert.equal(ready(config, "same"), false);
+    assert.equal(ready(config, "second::same"), true);
+    assert.equal(ready(config, "second::removed"), false);
+});

@@ -84,7 +84,7 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     const modelApp = express();
     modelApp.get("/v1/models/:model", (req, res) => {
         assert.equal(req.query.video_workflow_plan, "1");
-        assert.equal(req.query.reference_count, "0");
+        assert.ok(["0", "1", "2"].includes(String(req.query.reference_count)), "preflight uses the actual reference count");
         res.json({ id: req.params.model, capability: "video", media_inputs: { images: ["i1", "i2"], videos: [], audios: [] } });
     });
     const modelServer = modelApp.listen(0, "127.0.0.1");
@@ -116,7 +116,7 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     const report = await response.json() as any;
     assert.equal(report.ok, false);
     assert.equal(report.total, 9, "已有成功结果的段按 skipCompleted 口径跳过");
-    assert.equal(report.failed, 4);
+    assert.equal(report.failed, 4, JSON.stringify(report.items.map((item:any)=>({id:item.segmentId, model:item.engineCheck?.model,issues:item.issues}))));
     assert.equal(report.warnings, 2, JSON.stringify(report.items));
     assert.deepEqual(report.items.map((item: any) => item.segmentId), ["seg-ok", "seg-missing", "seg-bad-tag", "seg-no-ref", "seg-empty", "seg-untagged", "seg-capped", "seg-ok", "seg-next"]);
     assert.equal(report.items[0].status, "ok");

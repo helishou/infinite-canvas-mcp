@@ -92,3 +92,17 @@ test("Studio readiness checks exact selected model and reference slots once, nev
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM tasks").get()?.n, 0);
     assert.equal(db.db.prepare("SELECT COUNT(*) n FROM generation_logs").get()?.n, 0);
 });
+
+// The same identity gate runs before a remote descriptor is consulted.
+test("preflight rejects an ambiguous or deleted configured model without any engine calls", async t => {
+    const { checkPrerunEngineWorkflows } = await import("../drama/prerun-engine-workflow.js");
+    const config = { channels: [{ id: "a", models: [{ name: "same" }] }, { id: "b", models: [{ name: "same" }] }] };
+    const segments: any[] = ["same", "a::removed"].map(model => ({ model, references: [] }));
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => { calls++; throw new Error("unexpected engine request"); });
+    await checkPrerunEngineWorkflows(segments, config);
+    assert.equal(calls, 0);
+    assert.deepEqual(segments.map(segment=>segment.engineCheck.status), ["incompatible", "missing"]);
+    assert.match(segments[0].compilationIssues[0], /多个配置/);
+    assert.match(segments[1].compilationIssues[0], /未在原渠道登记/);
+});

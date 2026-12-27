@@ -462,3 +462,15 @@ test("Hermes 直连文本收到取消信号，已取消请求不重复提交", a
     await assert.rejects(requestOpenAiText(provider, "test", [], controller.signal), { name: "AbortError" });
     assert.equal(calls, 1);
 });
+
+test("text model identity and credentials cannot fall back to a different configured channel", () => {
+    const config = { apiKey: "must-not-leak", baseUrl: "https://global.invalid", channels: [
+        { id: "a", baseUrl: "https://a.invalid", apiKey: "a-key", models: [{ name: "same" }] },
+        { id: "b", baseUrl: "http://127.0.0.1:8000", apiKey: "", models: [{ name: "same" }] },
+    ] };
+    assert.throws(() => resolveTextProvider(config, "same"), { code: "MODEL_AMBIGUOUS" });
+    assert.throws(() => resolveTextProvider(config, "a::removed"), { code: "MODEL_NOT_FOUND" });
+    assert.throws(() => resolveTextProvider(config, "removed"), { code: "MODEL_NOT_FOUND" });
+    assert.equal(resolveTextProvider(config, "b::same").apiKey, "");
+    assert.equal(resolveTextProvider(config, "a::same").apiKey, "a-key");
+});

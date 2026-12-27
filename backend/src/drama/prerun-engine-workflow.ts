@@ -1,6 +1,6 @@
 import { CanvasEngineClient, EngineRequestError, type EngineModelInfo } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
-import { builtinWorkflowName, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
+import { builtinWorkflowName, decodeChannelModel, resolveConfiguredModelIdentity, modelIdentityError, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
 import { telaRequestSettings } from "../canvas/tela-video-input.js";
 import type { PrerunSegment, PrerunEngineCheck } from "./video-prerun.js";
 import { nativeH3RequestTier, resolveEngineTierSize } from "../canvas/engine-video-resolution.js";
@@ -22,6 +22,12 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             if (type === "image") counts.images++;
             if (type === "video") counts.videos++;
             if (type === "audio") counts.audios++;
+        }
+        const identity = resolveConfiguredModelIdentity(aiConfig, model);
+        if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(model))) {
+            probe.status = identity.status === "ambiguous" ? "incompatible" : "missing";
+            fail(modelIdentityError(model, identity.status).message);
+            return;
         }
         const target = resolveVideoEngineTarget(aiConfig, model);
         if (!target) {

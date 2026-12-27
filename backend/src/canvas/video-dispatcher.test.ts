@@ -226,3 +226,13 @@ test("智能循环视频轮次各有独立节点，重跑保留旧媒体并复�
     assert.equal(afterRetry.length, 2);
     assert.equal(afterRetry.find((item) => item.metadata.loopRoundIndex === 1)?.metadata.loopOutputHistory?.length, 2);
 });
+
+test("new video commands reject removed or ambiguous configured model before any engine POST", t => {
+    const f = fixture(t);
+    const config = f.stores.settings.get("ai.config") as { channels: Array<Record<string, unknown>> };
+    f.stores.settings.set("ai.config", { ...config, channels: [...config.channels, { id: "other", kind: "local", baseUrl: "http://127.0.0.1:9999", models: [{ name: "movie", capability: "video" }] }] });
+    assert.throws(() => f.dispatcher.start({ ...f.input, model: "movie", clientTaskId: "ambiguous" }), { code: "MODEL_AMBIGUOUS" });
+    assert.throws(() => f.dispatcher.start({ ...f.input, model: "local::removed", clientTaskId: "removed" }), { code: "MODEL_NOT_FOUND" });
+    assert.equal(f.calls(), 0);
+    assert.equal(f.stores.tasks.get("ambiguous"), null);
+});

@@ -9,7 +9,7 @@ import { findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } 
 import { validateVideoTrimRange, type VideoConcatBackend } from "../engine-contract/video-concat.js";
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
-import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
+import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveConfiguredModelIdentity, modelIdentityError, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
 import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { CanvasImageReference } from "./image-dispatcher.js";
 import { DirectVideoBackend } from "../engine-contract/direct-video.js";
@@ -1045,6 +1045,8 @@ export class CanvasVideoDispatcher {
         }
         if (input.model === CANVAS_VIDEO_CONCAT_MODEL) return { input, kind: "concat" };
         const config = this.stores.settings.get("ai.config");
+        const identity = resolveConfiguredModelIdentity(config, input.model);
+        if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(input.model))) throw modelIdentityError(input.model, identity.status);
         // 引擎渠道：模型属于 media-engine，执行走 /v1/videos 异步协议（自定义 comfyUrl 仍本地）
         const engineTarget = input.comfyUrl ? null : resolveVideoEngineTarget(config, input.model);
         if (pin) assertWorkflowRevisionTarget(pin, input.model, engineTarget);

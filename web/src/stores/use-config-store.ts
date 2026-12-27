@@ -6,7 +6,7 @@ import { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, resolveWorkflowForMode
 import i18n from "@/i18n";
 import { fetchStructuredSetting, saveStructuredSetting } from "@/services/settings-api";
 
-import { resolveWorkflowBindingForModel, DEFAULT_VIDEO_MAX_AUDIOS, normalizeMaxAudios, normalizeVideoCapabilities, isAudioReferenceMode } from "@basketikun/canvas-agent/model-workflow";
+import { resolveWorkflowBindingForModel, resolveConfiguredModelIdentity, DEFAULT_VIDEO_MAX_AUDIOS, normalizeMaxAudios, normalizeVideoCapabilities, isAudioReferenceMode } from "@basketikun/canvas-agent/model-workflow";
 export { DEFAULT_VIDEO_MAX_AUDIOS, isAudioReferenceMode };
 
 export { WORKFLOW_ROUTE_UNSUPPORTED, builtinWorkflowName, scenarioFromReferenceCount, encodeChannelModel, decodeChannelModel, modelOptionName } from "@basketikun/canvas-agent/model-workflow";
@@ -270,8 +270,8 @@ function findChannelModelExact(config: AiConfig, value: string): { channel: Mode
 
 /** Historical compatibility reads do not grant permission to edit another channel. */
 function findModelForCapabilityEdit(config: AiConfig, value: string) {
-    if (!decodeChannelModel(value) && config.channels.filter(channel => channel.models.some(model => model.name === value)).length !== 1) return null;
-    return findChannelModelExact(config, value);
+    const identity = resolveConfiguredModelIdentity(config, value);
+    return identity.status === "resolved" ? findChannelModelExact(config, value) : null;
 }
 export function isConfiguredModelExact(config: AiConfig, value: string): boolean {
     return findModelForCapabilityEdit(config, value) !== null;
@@ -466,7 +466,7 @@ function isAiConfigReady(config: AiConfig, model: string) {
     if (model === VIDEO_CONCAT_MODEL) return true;
     // 用严格 matcher：回退只用于读能力，不能让已下线渠道的同名模型被当成「可用」，
     // 否则已删除 provider 的旧段会被误判为可重试。
-    const match = findChannelModelExact(config, model);
+    const match = findModelForCapabilityEdit(config, model);
     if (!match) return false;
     const channel = match.channel;
     // codex-cli 与 hermes（本地 ACP 导演 agent）的鉴权都在 agent 进程侧，不需要渠道 apiKey。
