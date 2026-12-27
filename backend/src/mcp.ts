@@ -1,3 +1,5 @@
+import { canvasGenerationBatchSchema } from "@basketikun/canvas-agent/generation-contract";
+import { GENERATION_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/generation-api";
 import { assetLibraryPath, assetLibraryItemPath } from "@basketikun/canvas-agent/asset-library-api";
 import { CANVAS_COLLABORATION_API_VERSION, canvasOpsPath, canvasCommandBody } from "@basketikun/canvas-agent/collaboration-api";
 import { PIPELINE_API_CONTRACT_VERSION } from "@basketikun/canvas-agent/drama/pipeline-api";
@@ -168,7 +170,7 @@ async function createBackendMcpInstance(
     getTask: (id) => backendApi.getTask(id),
     listTasks: (options) => backendApi.listTasks(options || {}),
     health: () => backendApi.health(),
-    cancelTask: (id) => backendApi.cancelTask(id),
+    cancelTask: (id, binding) => backendApi.cancelTask(id, binding),
     reclaimTask: (id) => backendApi.reclaimTask(id),
     getH3Defaults: () => backendApi.getH3Defaults(),
     setH3Defaults: (settings) => backendApi.setH3Defaults(settings),
@@ -207,7 +209,7 @@ async function createBackendMcpInstance(
     const h3 = pluginTools.find(plugin => plugin.id === "minimax-h3");
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ schemas: [...registeredSchemas.entries()].sort(([a], [b]) => a.localeCompare(b)), plugins: pluginTools })).digest("hex");
     runtimeRevision = registry.contractRevision;
-    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, pipelineApiContractVersion: PIPELINE_API_CONTRACT_VERSION, canvasCollaborationApiVersion: CANVAS_COLLABORATION_API_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
+    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, pipelineApiContractVersion: PIPELINE_API_CONTRACT_VERSION, canvasCollaborationApiVersion: CANVAS_COLLABORATION_API_VERSION, generationApiContractVersion: GENERATION_API_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
   };
   installMcpToolObservability(server, state, recordEvent, backendApi);
   registerBackendCanvasTools(server, config, backendApi, state, recordEvent, getBrowserActiveProjectId);
@@ -525,6 +527,9 @@ const BACKEND_CANVAS_TOOLS = [
   "canvas_run_generation",
   "canvas_task_status",
   "canvas_task_cancel",
+  "canvas_task_reclaim",
+  "canvas_task_retry",
+  "canvas_generate_video_batch",
   "canvas_wait_tasks",
   "canvas_next",
   "canvas_h3_confirmation",
@@ -710,7 +715,7 @@ async function executeDirectCanvasTool(
     const taskIds = Array.isArray(input.taskIds)
       ? input.taskIds.map(String).filter(Boolean).slice(0, 32)
       : [];
-    const target = await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId);
+    const target = taskId || taskIds.length ? { projectId: "" } : await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId);
     const query = {
       ...input,
       ...(taskIds.length ? { taskIds } : {}),
@@ -720,7 +725,7 @@ async function executeDirectCanvasTool(
       ...(name === "canvas_task_status" && input.nodeId
         ? { nodeIds: [String(input.nodeId)] }
         : {}),
-      ...(name === "canvas_task_status" ? { scope: "canvas" } : {}),
+      ...(name === "canvas_task_status" ? { scope: "canvas", limit: input.limit ?? 10 } : {}),
     };
     if (name === "canvas_task_status" && !taskId && !taskIds.length && !query.projectId)
       throw new Error("缺少 projectId；请先选择活动画布，或用 taskId / taskIds 精确指定任务");
@@ -729,10 +734,23 @@ async function executeDirectCanvasTool(
     if (taskId && !result.tasks.length) throw new Error(`生成任务不存在：${taskId}`);
     return summarizeCanvasTasks(result.tasks, query);
   }
+  if (name === "canvas_generate_video_batch") {
+    const body = canvasGenerationBatchSchema.parse(input);
+    if (!body.command.idempotencyKey && !body.command.clientTaskId) throw Object.assign(new Error("批量提交必须提供稳定幂等键"), { code: "INVALID_INPUT" });
+    return backendApi.canvasRunGenerationBatch(body, signal);
+  }
+  if (name === "canvas_task_reclaim" || name === "canvas_task_retry") {
+    const id = String(input.taskId || "");
+    const task = name === "canvas_task_reclaim" ? await backendApi.reclaimTask(id) : await backendApi.retryTask(id);
+    return { ok: true, task: toCanvasTask(task) };
+  }
   if (name === "canvas_task_cancel") {
     const taskId = String(input.taskId || "");
     if (!taskId) throw Object.assign(new Error("缺少 taskId"), { code: "INVALID_INPUT" });
-    const task = await backendApi.cancelTask(taskId);
+    const receipt = await backendApi.stopTask(taskId, toolInputSchemas.canvas_task_cancel.parse(input).binding);
+    if (receipt.releasedBinding) return { ok: true, releasedBinding: receipt.releasedBinding };
+    const task = receipt.task;
+    if (!task || task.id !== taskId || task.status !== "cancelled") throw Object.assign(new Error("未取得原任务取消回执"), { code: "TASK_CANCEL_NOT_APPLIED" });
     return {
       ok: true,
       taskId: task.id,
@@ -3113,10 +3131,12 @@ async function listTasksFromBackend(
   );
   const projectId = String(input.projectId || "");
   const scope = String(input.scope || "all");
-  const exactTaskQuery = Boolean(taskId);
+  const exactTaskQuery = Boolean(taskId || taskIds.length);
   const tasks = source
     .filter((task): task is NonNullable<typeof task> => Boolean(task))
     .filter((task) => {
+      if (taskIds.length && !taskIds.includes(String(task.id || ""))) return false;
+      if (taskId && task.id !== taskId) return false;
       const taskInput = task.input || {};
       const params = task.params || {};
       const taskProjectId = String(
@@ -3150,7 +3170,7 @@ async function listTasksFromBackend(
         return false;
       return true;
     })
-    .slice(0, Math.max(1, Math.min(500, Number(input.limit || 5))))
+    .slice(0, exactTaskQuery ? Math.max(1, taskIds.length) : Math.max(1, Math.min(500, Number(input.limit || 5))))
     .map(toCanvasTask);
   return { tasks };
 }
@@ -3160,7 +3180,7 @@ async function getTaskForQuery(
   taskId: string,
 ) {
   try {
-    return (await backend.getTask(taskId)).task;
+    return (await backend.getTask(taskId, "receipt")).task;
   } catch (error) {
     const details = backendErrorInfo(error);
     const missing =
@@ -3459,6 +3479,7 @@ function summarizeCanvasTasks(
       nodeId: query.nodeId || undefined,
     },
     summary: { total: tasks.length, byStatus: counts },
+    ...(Array.isArray(query.taskIds) && query.taskIds.length ? { missingTaskIds: query.taskIds.filter(id => !tasks.some(task => task.taskId === id)) } : {}),
     tasks: tasks.map((task) => ({
       ...task,
       suggestedAction:
@@ -4433,7 +4454,7 @@ function mcpToolErrorContext(
       errorKind: backendError.kind,
       httpStatus: backendError.status,
       message: safeErrorMessage(error),
-      createdTaskIds: new Set(["canvas_generate_text", "canvas_generate_image", "canvas_generate_video", "canvas_generate_audio", "canvas_generate_image_batch", "canvas_run_generation"]).has(tool) ? taskIds : [],
+      createdTaskIds: new Set(["canvas_generate_video_batch", "canvas_generate_text", "canvas_generate_image", "canvas_generate_video", "canvas_generate_audio", "canvas_generate_image_batch", "canvas_run_generation"]).has(tool) ? taskIds : [],
       waitsForTasks: input.waitForCompletion === true || Array.isArray(input.taskIds),
       ...(Object.keys(preflight).length ? { preflight } : {}),
       ...(revision ? { ...revision } : {}),
@@ -4511,7 +4532,7 @@ function classifyToolError(
     ? `${productionDiagnostics.length > 1 ? `共 ${productionDiagnostics.length} 处问题；` : ""}${String(editFailure.message)}`
     : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
-  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED", "REVIEW_VERSION_REQUIRED", "REVIEW_CONTENT_NOT_READY", "REVIEW_CONTENT_CHANGED", "REVIEW_OPERATION_CONFLICT", "REVIEW_OWNER_MISMATCH", "EPISODE_DRAMA_MISMATCH", "SCRIPT_REVIEW_STALE", "SCRIPT_REVIEW_RECEIPT_INVALID", "SCRIPT_REVIEW_RESOLVED", "SCRIPT_REVIEW_NOT_FOUND", "SCRIPT_REVIEW_NOT_SAVED", "PIPELINE_RETRY_STALE", "PIPELINE_STOP_STALE"].includes(backendError.code || "") ? backendError.code : undefined;
+  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED", "REVIEW_VERSION_REQUIRED", "REVIEW_CONTENT_NOT_READY", "REVIEW_CONTENT_CHANGED", "REVIEW_OPERATION_CONFLICT", "REVIEW_OWNER_MISMATCH", "EPISODE_DRAMA_MISMATCH", "SCRIPT_REVIEW_STALE", "SCRIPT_REVIEW_RECEIPT_INVALID", "SCRIPT_REVIEW_RESOLVED", "SCRIPT_REVIEW_NOT_FOUND", "SCRIPT_REVIEW_NOT_SAVED", "PIPELINE_RETRY_STALE", "PIPELINE_STOP_STALE", "TASK_BINDING_CHANGED", "TASK_CANCEL_NOT_APPLIED", "TASK_HISTORY_PRUNED", "H3_BATCH_SCOPE_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
   const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH", "SERVICE_UNAVAILABLE"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
@@ -4578,6 +4599,8 @@ function classifyToolError(
     ? error.issues.map(issue => compactEditOperationForIssue(input, issue.path)).find(Boolean) : undefined;
   const suggestedAction = compactOperation
     ? { tool: "production_get_contract", input: { operationType: compactOperation, ...(compactOperation === "patch_director_source" ? { includePatchFields: true } : {}) }, action: "本次未提交，只有 issues 里列出的这几处字段不合格；按 issues 的 path/unexpectedKeys 改完可直接用原 operationId 与同一 expectedRevision 重提，不需要重读合同或整份源稿。" }
+    : domainCode === "TASK_HISTORY_PRUNED" ? { action: "历史任务已清理，不能回捞或自动重提。请检查已有媒体。" }
+    : domainCode === "TASK_BINDING_CHANGED" ? { action: "重新读取当前 Clip 和原任务身份；不要停止新绑定的任务。" }
     : domainCode?.startsWith("SCRIPT_REVIEW_") ? { tool: "drama_get_script_review", input: { episodeId: input.episodeId, jobId: input.jobId }, action: "重新核对原候选，不自动采纳或重跑改编。" }
     : domainCode?.startsWith("PIPELINE_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || ""), segmentJobs: true }, action: "重新核对当前作业身份及版本，再决定停止或重试。" }
     : domainCode?.startsWith("REVIEW_") ? { tool: "drama_pipeline_status", input: { dramaId: String(input.dramaId || "") }, action: "读取当前审阅状态并重新核对；不得自动批准变化后的内容。" }
@@ -4675,7 +4698,7 @@ function classifyToolError(
       // 写操作定位信息：第几个操作、哪个字段、多了哪些键。调用方据此一次改对。
       ...(recordOf(item.resolution).action === "retry_create_with_shared_source" && Array.isArray(item.candidates) ? { resolution: item.resolution, candidates: item.candidates } : {}), ...(typeof item.opIndex === "number" ? { opIndex: item.opIndex } : {}), ...(typeof item.opType === "string" ? { opType: item.opType } : {}), ...(typeof item.fieldPath === "string" ? { fieldPath: item.fieldPath } : {}), ...(Array.isArray(item.unexpectedKeys) ? { unexpectedKeys: item.unexpectedKeys.filter((key) => typeof key === "string") } : {}) };
   }) : [];
-  const retryPolicy = domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" ? "observe_original" : domainCode === "ENGINE_VIDEO_RECEIPT_ARCHIVED" ? "explicit_new_generation_only" : commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
+  const retryPolicy = domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" ? "observe_original" : (domainCode === "ENGINE_VIDEO_RECEIPT_ARCHIVED" || domainCode === "TASK_HISTORY_PRUNED") ? "explicit_new_generation_only" : commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
   const availableAction = "tool" in suggestedAction && typeof suggestedAction.tool === "string" && !isToolInProfile(state.profile, suggestedAction.tool)
     ? { action: `恢复入口 ${suggestedAction.tool} 不在当前 ${state.profile} 工具集；需要该操作时新建 /mcp?profile=full 连接并沿原身份恢复。` } : suggestedAction;
   // P7a：统一分级。scope/doNotRetry/fix 由 error-taxonomy 单点判定，
@@ -4957,7 +4980,7 @@ function mcpToolResultContext(
   const firstTask = tasks[0] || {};
   // Only submission tools own task creation. A taskId returned by status,
   // wait, cancel, or ComfyUI lookup is a reference, not a creation receipt.
-  const createsTasks = new Set(["canvas_generate_text", "canvas_generate_image", "canvas_generate_video", "canvas_generate_audio", "canvas_generate_image_batch", "canvas_run_generation"]).has(String(tool || ""));
+  const createsTasks = new Set(["canvas_generate_video_batch", "canvas_generate_text", "canvas_generate_image", "canvas_generate_video", "canvas_generate_audio", "canvas_generate_image_batch", "canvas_run_generation"]).has(String(tool || ""));
   const createdTaskIds = createsTasks ? [...new Set([
     ...tasks.map((task) => String(task.taskId || "")).filter(Boolean),
     ...(typeof result.taskId === "string" ? [result.taskId] : []),
@@ -5320,11 +5343,11 @@ function registerDirectComfyTools(
   server.registerTool(
     "comfyui_cancel_task",
     {
-      description: "取消 ComfyUI 任务。",
+      description: toolDescriptions.comfyui_cancel_task,
       inputSchema: z.object({ taskId: z.string() }).shape,
     },
     async ({ taskId }) => {
-      const result = await backend.comfyCancel(taskId);
+      const result = await backend.cancelTask(taskId);
       enforceToolOutputLimit("comfyui_cancel_task", result);
       return {
         content: [

@@ -151,6 +151,7 @@ export type CanvasGenerationCommand = z.infer<
 export type CanvasGenerationTaskStatus =
   | "queued"
   | "running"
+  | "awaiting_confirmation"
   | "succeeded"
   | "failed"
   | "cancelled";

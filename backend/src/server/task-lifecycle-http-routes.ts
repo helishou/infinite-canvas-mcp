@@ -3,8 +3,8 @@ import { publicRecoverySummary } from "../drama/media-recovery.js";
 import type { RuntimeTaskStatus } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
-import { CANVAS_TASKS_PATH, CANVAS_TASK_ROUTE, canvasTaskActionRoute } from "@basketikun/canvas-agent/generation-api";
-import type { H3ConfirmationAction } from "../canvas/h3-runner.js";
+import { h3ConfirmationSchema } from "@basketikun/canvas-agent/generation-contract";
+import { CANVAS_TASK_STATUS_ROUTE, H3_CONFIRMATION_ROUTE, CANVAS_TASKS_PATH, CANVAS_TASK_ROUTE, canvasTaskActionRoute } from "@basketikun/canvas-agent/generation-api";
 import { resolveTaskLivePreview } from "../canvas/engine-preview.js";
 import type { Express } from "express";
 import type { BackendDatabase } from "../db.js";
@@ -16,6 +16,11 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
   events: BackendEventBus;
   deps: Pick<ServerDeps, "cancelTask" | "reclaimTask" | "retryTask" | "resolveH3Confirmation">;
 }) {
+  const missingTask = (id: string) => {
+    const tombstone = stores.tasks.getTombstone(id);
+    return tombstone ? { status: 410, body: { ok: false, code: "TASK_HISTORY_PRUNED", retryable: false, ...tombstone, error: "任务历史已被容量清理，原始结果不可恢复" } }
+        : { status: 404, body: { ok: false, code: "TASK_NOT_FOUND", error: "task not found" } };
+  };
   // ── Tasks ────────────────────────────────────────────────────────────
   app.get(CANVAS_TASKS_PATH, (req, res) => {
     if (req.query.modelUsage === "true") {
@@ -67,16 +72,14 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     const tasks = useSummary ? stores.tasks.listSummaries(filter) : stores.tasks.list(filter);
     res.json({ ok: true, tasks });
   });
-  app.get(`${CANVAS_TASK_ROUTE}/status`, (req, res) => {
+  app.get(CANVAS_TASK_STATUS_ROUTE, (req, res) => {
     const task = db.getTaskStatus(req.params.id);
-    if (!task)
-      return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+    if (!task) { const missing = missingTask(req.params.id); return void res.status(missing.status).json(missing.body); }
     res.json({ ok: true, task: { id: task.id, status: task.status } });
   });
   app.get(CANVAS_TASK_ROUTE, async (req, res) => {
     const task = stores.tasks.get(req.params.id);
-    if (!task)
-      return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+    if (!task) { const missing = missingTask(req.params.id); return void res.status(missing.status).json(missing.body); }
     // 影策媒体恢复检查点 json:"-"：对外只透 canRecoverMedia 摘要，不暴露私有 params.mediaRecovery。
     const recovery = publicRecoverySummary(task.params, task.status);
     const publicTask = recovery
@@ -92,13 +95,13 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
       }),
     });
   });
-  app.post(`${CANVAS_TASKS_PATH}/:id/h3-confirmation`, (req, res) => {
+  app.post(H3_CONFIRMATION_ROUTE, (req, res) => {
     if (!deps.resolveH3Confirmation) return void res.status(501).json({ ok: false, error: "H3 confirmation unavailable" });
-    const body = req.body as Partial<H3ConfirmationAction> | undefined;
-    if (!body || !["confirm", "keep_first_pass", "discard"].includes(String(body.action)) || typeof body.segmentId !== "string" || !Number.isSafeInteger(body.expectedRevision) || Number(body.expectedRevision) < 0 || (body.postpassParams !== undefined && (!body.postpassParams || typeof body.postpassParams !== "object" || Array.isArray(body.postpassParams))))
+    const parsed = h3ConfirmationSchema.safeParse(req.body);
+    if (!parsed.success)
       return void res.status(400).json({ ok: false, error: "H3 确认需要 action、segmentId 和 expectedRevision" });
     try {
-      const task = deps.resolveH3Confirmation(String(req.params.id), body as H3ConfirmationAction);
+      const task = deps.resolveH3Confirmation(String(req.params.id), parsed.data);
       res.json({ ok: true, task });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -160,10 +163,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
         const releasedBinding = checkH3StopBinding(stores, taskId, current ?? null, req.body.binding);
         if (releasedBinding) return void res.json({ ok: true, releasedBinding });
       }
-      if (!current)
-        return void res
-          .status(404)
-          .json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+      if (!current) { const missing = missingTask(taskId); return void res.status(missing.status).json(missing.body); }
       const requested = deps.cancelTask
         ? await deps.cancelTask(current)
         : stores.tasks.cancel(taskId);
@@ -212,7 +212,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     try {
       const taskId = String(req.params.id);
       const current = stores.tasks.get(taskId);
-      if (!current) return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+      if (!current) { const missing = missingTask(taskId); return void res.status(missing.status).json(missing.body); }
       if (!deps.reclaimTask) return void res.status(409).json({ ok: false, error: "回捞执行器未注册", code: "RECLAIM_UNAVAILABLE" });
       const task = await deps.reclaimTask(current);
       events.publish({ type: "task.updated", entityId: task.id, payload: task });
@@ -225,11 +225,9 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
   });
   app.post(canvasTaskActionRoute("retry"), async (req, res) => {
     try {
-      const current = stores.tasks.get(String(req.params.id));
-      if (!current)
-        return void res
-          .status(404)
-          .json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+      const taskId = String(req.params.id);
+      const current = stores.tasks.get(taskId);
+      if (!current) { const missing = missingTask(taskId); return void res.status(missing.status).json(missing.body); }
       if (!deps.retryTask)
         return void res
           .status(409)

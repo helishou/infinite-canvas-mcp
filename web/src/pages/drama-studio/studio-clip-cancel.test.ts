@@ -21,10 +21,10 @@ test("Clip target uses formal owner and refuses ambiguous or unverified projecti
 });
 
 test("exact child or its proven batch can be stopped; a terminal or other node cannot", async () => {
-    assert.deepEqual(await verifyStudioClipStopTarget(selected, async () => [child]), { taskId: child.id, batch: false });
+    assert.deepEqual(await verifyStudioClipStopTarget(selected, async () => [child]), { taskId: child.id, batch: false, scope: "child" });
     const batch = { ...child, params: { parentTaskId: parent.id } };
     const read = async (id: string) => id === child.id ? [batch] : [parent];
-    assert.deepEqual(await verifyStudioClipStopTarget(selected, read), { taskId: parent.id, batch: true, plannedClips: 2 });
+    assert.deepEqual(await verifyStudioClipStopTarget(selected, read), { taskId: parent.id, batch: true, plannedClips: 2, scope: "parent" });
     assert.equal(await verifyStudioClipStopTarget(selected, async () => [{ ...child, nodeId: "N2" }]), undefined);
     assert.equal(await verifyStudioClipStopTarget(selected, async () => [{ ...child, status: "succeeded" }]), undefined);
     assert.equal(await verifyStudioClipStopTarget(selected, async () => [{ ...batch, parentTaskId: "different-parent" }]), undefined);
@@ -35,17 +35,17 @@ test("exact child or its proven batch can be stopped; a terminal or other node c
 test("a queued parent can be stopped before a child exists, but must own the selected Clip", async () => {
     const queued: BackendRuntimeTask = { ...parent, status: "queued" };
     const intent = { ...selected, childTaskId: queued.id };
-    assert.deepEqual(await verifyStudioClipStopTarget(intent, async () => [queued]), { taskId: queued.id, batch: true, plannedClips: 2 });
+    assert.deepEqual(await verifyStudioClipStopTarget(intent, async () => [queued]), { taskId: queued.id, batch: true, plannedClips: 2, scope: "parent" });
     assert.equal(await verifyStudioClipStopTarget({ ...intent, nodeId: "wrong" }, async () => [queued]), undefined);
     assert.equal(await verifyStudioClipStopTarget(intent, async () => [{ ...queued, input: { projectId: "C" } }]), undefined);
     const succeededChild: BackendRuntimeTask = { ...child, status: "succeeded", params: { parentTaskId: parent.id } };
-    assert.deepEqual(await verifyStudioClipStopTarget(selected, async id => id === child.id ? [succeededChild] : [parent]), { taskId: parent.id, batch: true, plannedClips: 2 });
+    assert.deepEqual(await verifyStudioClipStopTarget(selected, async id => id === child.id ? [succeededChild] : [parent]), { taskId: parent.id, batch: true, plannedClips: 2, scope: "parent" });
 });
 
 test("待确认的一采仍可停止其所属批次", async () => {
     const pending = { ...parent, status: "awaiting_confirmation" as const };
     assert.deepEqual(await verifyStudioClipStopTarget({ ...selected, childTaskId: parent.id }, async () => [pending]),
-        { taskId: parent.id, batch: true, plannedClips: 2 });
+        { taskId: parent.id, batch: true, plannedClips: 2, scope: "parent" });
 });
 
 test("本地取消回执立即生效；不能误认其他任务的回执", async () => {

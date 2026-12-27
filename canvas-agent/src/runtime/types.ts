@@ -1,4 +1,5 @@
-export type RuntimeTaskStatus = "queued" | "running" | "awaiting_confirmation" | "succeeded" | "failed" | "cancelled";
+export type { CanvasGenerationTaskStatus as RuntimeTaskStatus } from "../canvas/generation-contract.js";
+import type { CanvasGenerationTaskStatus as RuntimeTaskStatus } from "../canvas/generation-contract.js";
 
 export type RuntimeTask = {
     id: string;

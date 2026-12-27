@@ -304,3 +304,30 @@ test("H3 本地停止：缺失父任务只解除原 Clip 旧绑定，活动子�
     assert.equal((await request(livePath, { binding: { ...binding, segmentId: "b", childTaskId: "" } })).task.status, "cancelled");
     assert.deepEqual(calls, []);
 });
+
+test("stale child or parent binding cannot stop another task; historical pruned IDs are never missing or retried", async t => {
+    const { db, stores, request, calls } = await fixture(t);
+    const projectId = "bound", nodeId = "h3", segmentId = "s";
+    const binding = { projectId, nodeId, segmentId, childTaskId: "child-current" };
+    db.createCanvasProject({ id: projectId, nodes: [{ id: nodeId, type: "minimax-h3:video", metadata: { segments: [
+        { id: segmentId, status: "loading", runtimeTaskId: "child-current", parentTaskId: "parent" },
+    ] } }], connections: [] });
+    stores.tasks.create("parent", "canvas-h3-run", { projectId }, {});
+    stores.tasks.create("child-current", "canvas-video", {}, { parentTaskId: "parent", canvasBinding: { projectId, nodeId, segmentId } });
+    stores.tasks.create("child-stale", "canvas-video", {}, { parentTaskId: "parent", canvasBinding: { projectId, nodeId, segmentId } });
+    const wrong = await request(canvasTaskActionPath("child-stale", "cancel"), { binding: { ...binding, childTaskId: "child-stale", scope: "child" } }, 409);
+    assert.equal(wrong.code, "TASK_BINDING_CHANGED");
+    assert.equal((await request(canvasTaskActionPath("parent", "cancel"), { binding: { ...binding, childTaskId: "child-stale", scope: "parent" } }, 409)).code, "TASK_BINDING_CHANGED");
+    assert.equal(stores.tasks.get("child-stale")?.status, "queued");
+    assert.equal(stores.tasks.get("parent")?.status, "queued");
+    const cancelled = await request(canvasTaskActionPath("child-current", "cancel"), { binding: { ...binding, scope: "child" } });
+    assert.equal(cancelled.task.status, "cancelled");
+    assert.equal(stores.tasks.get("parent")?.status, "queued");
+    const now = new Date().toISOString();
+    db.recordTaskTombstone("gone", "canvas-video", "succeeded", now, now, 1);
+    for (const route of [canvasTaskPath("gone"), canvasTaskPath("gone") + "/status", canvasTaskPath("gone") + "?view=receipt"])
+        assert.equal((await request(route, undefined, 410)).code, "TASK_HISTORY_PRUNED");
+    for (const action of ["cancel", "retry", "reclaim"] as const)
+        assert.equal((await request(canvasTaskActionPath("gone", action), {}, 410)).code, "TASK_HISTORY_PRUNED");
+    assert.deepEqual(calls, []);
+});

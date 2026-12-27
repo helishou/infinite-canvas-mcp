@@ -561,7 +561,19 @@ export async function generateImagesOpenAI(input: OpenAIImageInput): Promise<{ u
     const references = input.references ?? [];
 
     let response: Response;
-    if (references.length) {
+    // muse-image is the Muse2API gateway alias (distinct from Meta's
+    // muse-image-1.0/2.0 model IDs). Its generations JSON contract accepts
+    // ordered reference images even on deployments without multipart edits.
+    if (input.model.toLowerCase() === "muse-image") {
+        const size = input.size?.trim();
+        response = await fetch(`${base}/v1/images/generations`, {
+            method: "POST", headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify({ ...(input.extra ?? {}), model: input.model, prompt: input.prompt ?? "",
+                ...(size ? { size } : {}), n: count, response_format: "b64_json",
+                ...(references.length ? { images: references.map(reference => ({ url: `data:${reference.mimeType || "image/png"};base64,${reference.data.toString("base64")}` })) } : {}),
+            }), signal: AbortSignal.timeout(600_000),
+        });
+    } else if (references.length) {
         const form = new FormData();
         form.append("model", input.model);
         if (input.prompt) form.append("prompt", input.prompt);
@@ -593,7 +605,8 @@ export async function generateImagesOpenAI(input: OpenAIImageInput): Promise<{ u
 
     if (!response.ok) {
         const text = await response.text().catch(() => "");
-        throw new Error(`图片接口返回 ${response.status}：${text.slice(0, 300)}`);
+        const route = input.model.toLowerCase() === "muse-image" || !references.length ? "/v1/images/generations" : "/v1/images/edits";
+        throw new Error(`图片接口 ${route} 返回 HTTP ${response.status}：${text.slice(0, 300)}${response.status === 404 ? "；请核对所选渠道的 Base URL 与接口版本" : ""}`);
     }
     const payload = await response.json() as { data?: Array<{ url?: string; b64_json?: string }> };
     const urls: string[] = [];

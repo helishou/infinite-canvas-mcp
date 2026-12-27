@@ -1,3 +1,4 @@
+import { mcpGenerationBatchSchema, h3ConfirmationSchema, h3StopBindingSchema } from "./generation-contract.js";
 import { assetPageSchema } from "./asset-library-api.js";
 import { directorSubagentSchema, directorSubagentDescription } from "../agent/delegation.js";
 import { productionToolNames, productionToolSchemas, productionToolDescriptions } from "../drama/production-tools.js";
@@ -81,6 +82,9 @@ export const toolNames = [
   "canvas_run_generation",
   "canvas_task_status",
   "canvas_task_cancel",
+  "canvas_task_reclaim",
+  "canvas_task_retry",
+  "canvas_generate_video_batch",
   "canvas_wait_tasks",
   "canvas_h3_confirmation",
   "generation_get_status",
@@ -612,6 +616,7 @@ export const toolInputSchemas = {
     limit: z.number().int().min(1).max(100).optional().describe("最多返回多少条，默认 10"),
   }),
   canvas_task_cancel: z.object({
+    binding: h3StopBindingSchema.optional(),
     taskId: z.string().min(1).describe("要取消的 Backend 画布任务 ID；会取消对应父任务及其执行子任务"),
   }),
   canvas_wait_tasks: z.object({
@@ -635,18 +640,16 @@ export const toolInputSchemas = {
       .optional()
       .describe("轮询间隔，默认 2000ms"),
   }),
-  canvas_h3_confirmation: z.object({
-    taskId: z.string().min(1).describe("原始 H3 父任务 ID；不创建新父任务"),
-    action: z.enum(["confirm", "keep_first_pass", "discard"]).describe("由用户明确选择：精修二采、保留一采或放弃整个未完成运行"),
-    segmentId: z.string().min(1).describe("当前待确认的 Clip ID"),
-    expectedRevision: z.number().int().min(0).describe("从任务 confirmation.revision 读取的决议版本；二采失败后需重新读取"),
-    postpassParams: z.record(z.unknown()).optional().describe("仅 confirm 使用；当前二采专属参数，Backend 会按允许字段冻结"),
-  }),
+  canvas_h3_confirmation: h3ConfirmationSchema.extend({ taskId: z.string().min(1) }),
+  canvas_task_reclaim: z.object({ taskId: z.string().min(1) }),
+  canvas_task_retry: z.object({ taskId: z.string().min(1) }),
+  canvas_generate_video_batch: mcpGenerationBatchSchema,
   generation_get_status: canvasProjectSchema.extend({
     scope: z
       .enum(["all", "canvas", "image", "video"])
       .optional()
       .describe("过滤来源；不传则返回全部"),
+    taskIds: z.array(z.string()).max(32).optional(),
     taskId: z.string().optional().describe("精确查询某个工作台任务 ID"),
     nodeIds: z
       .array(z.string())
@@ -917,6 +920,9 @@ export const toolDescriptions: Record<ToolName, string> = {
     "触发指定节点生成。图片模式提交前解析真实参考图；多图 character 节点须通过 characterImageKeys 或节点已有选择指定具体图片，可传 expectedReferenceManifestHash 锁定预检清单。referenceNodeIds 会替换现有媒体参考连线；H3 节点可用 segmentId 单跑某分镜。预检返回 ready=false 时先修复 blockingIssues，不要重提同一输入。",
   canvas_task_status:
     "即时查询 MCP 发起的画布生成任务。优先传 taskId 精确查询；传入 taskId 后忽略 projectId/nodeId 等过滤条件。不传 taskId 时默认使用当前活动画布，可用 nodeId 缩小范围。运行中任务建议使用 canvas_wait_tasks 等待收口；本工具用于即时查看，不会提交或重试任务。",
+  canvas_task_reclaim: "仅回捞原 Backend 任务的已有结果，不重新生成；使用原 taskId。",
+  canvas_task_retry: "重试指定失败任务；可能重新提交，须明确授权，原 taskId 不得换成其他任务。",
+  canvas_generate_video_batch: "按明确 nodeId/segmentId 对提交选中 Clip，共用制作台批次 API；command 必须是 video/h3-run，传稳定幂等键，未知响应先查原回执。不自动扩大范围。",
   canvas_task_cancel:
     "取消指定 Backend 画布任务，并通过 Backend 统一取消其执行子任务。仅 queued/running 可取消；先用 canvas_task_status 按 taskId 确认状态。用于明确放弃本任务或清理已确认错误的排队任务；不取消其他任务。返回简短终态摘要。",
   canvas_wait_tasks:
@@ -934,7 +940,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "读取 H3 视频节点的历史运行产物（视频 url/storageKey/segmentId/createdAt），按时间倒序去重。可选 segmentId 仅返回该片段的历史。替代老的 metadata.materials 与 segments[i].results[].params 字段——这两类从画布 schema 迁出（v4/v5）后不再随 canvas_get_state 返回，模型要看历史需要主动调用本工具。需要 prompt / refs / comfy params 等输入快照用 generation_get_status({scope: 'video', nodeIds, segmentIds})。",
   comfyui_status: "检查本地 ComfyUI 连接和系统状态。",
   comfyui_get_task: "默认只读取本地 ComfyUI 任务状态摘要；需要完整任务和事件历史时传 view='full'。",
-  comfyui_cancel_task: "取消本地 ComfyUI 任务。",
+  comfyui_cancel_task: "兼容名称：仅取消已知 Backend 画布任务 ID，走统一 /tasks 停止接口；引擎原始 ID 不可混用。",
   workbench_image_get_config:
     "需要已连接的 Infinite Canvas 网页来读取生图当前默认参数和可选项（模型、质量、尺寸/宽高比、张数范围）；网页未连接时先连接再调用。",
   workbench_image_generate:

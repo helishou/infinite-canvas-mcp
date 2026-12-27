@@ -23,3 +23,23 @@ export function canvasTaskActionPath(id: string, action: CanvasTaskAction) {
 export function canvasTaskActionRoute(action: CanvasTaskAction) {
     return `${CANVAS_TASK_ROUTE}/${action}`;
 }
+
+export const GENERATION_API_CONTRACT_VERSION = 2;
+export const CANVAS_TASK_STATUS_ROUTE = `${CANVAS_TASK_ROUTE}/status` as const;
+export const H3_CONFIRMATION_ROUTE = `${CANVAS_TASK_ROUTE}/h3-confirmation` as const;
+export function canvasTaskStatusPath(id: string) { return canvasTaskPath(id) + "/status"; }
+export function canvasTaskReceiptPath(id: string) { return canvasTaskPath(id) + "?view=receipt"; }
+
+export type CanvasTaskQuery = {
+    projectId?: string; nodeIds?: string[]; segmentIds?: string[];
+    scope?: "all" | "canvas" | "image" | "video"; status?: string; kind?: string; model?: string;
+    taskId?: string; taskIds?: string[]; limit?: number; offset?: number; summary?: boolean;
+};
+export function canvasTaskListPath(options: CanvasTaskQuery = {}) {
+    const query = new URLSearchParams();
+    for (const key of ["status", "kind", "model", "scope", "projectId", "nodeIds", "segmentIds", "taskId", "taskIds", "limit", "offset", "summary"] as const) {
+        const value = options[key];
+        if (Array.isArray(value) ? value.length : value) query.set(key, Array.isArray(value) ? value.join(",") : String(value));
+    }
+    return CANVAS_TASKS_PATH + (query.size ? "?" + query : "");
+}

@@ -361,3 +361,25 @@ test("OpenAI image children are released on both early return and HTTP failure",
     assert.deepEqual(providers.cancelChildren("two"), []);
     assert.equal(calls, 2);
 });
+
+test("configured Muse image route preserves channel identity even when another channel has the same model", async t => {
+    const model="muse-image";
+    const aiConfig={channels:[
+        {id:"wrong",kind:"api",apiFormat:"openai",baseUrl:"https://wrong.invalid",models:[{name:model,capability:"image"}]},
+        {id:"muse",kind:"api",apiFormat:"openai",baseUrl:"https://muse.invalid/v1",apiKey:"fixture",models:[{name:model,capability:"image"}]},
+    ]};
+    const stores={settings:{get:()=>aiConfig},tasks:{get:()=>({status:"running"})},media:{store:()=>({storageKey:"image:output"}),url:()=>"/media/output"}} as never;
+    const planner=new CanvasImagePlanner(stores,{supports:()=>false} as never,{} as never);
+    const plan=planner.plan({model:"muse::"+model,prompt:"test",size:"16:9"});
+    assert.equal(plan.executor,"direct-image");
+    assert.equal(plan.input.params?.channelId,"muse");
+    assert.equal(plan.input.size,"16:9");
+    assert.equal(planner.plan(plan.input).input.params?.channelId,"muse");
+    const providers=new ImageProviders(stores,{} as never,new ImageInputMedia({} as never,stores));
+    t.mock.method(globalThis,"fetch",async (url:string,init:RequestInit)=>{
+        assert.equal(url,"https://muse.invalid/v1/images/generations");
+        assert.equal(new Headers(init.headers).get("authorization"),"Bearer fixture");
+        return Response.json({data:[{b64_json:"aGVsbG8="}]});
+    });
+    assert.equal((await providers.dispatchDirect(plan.input,"muse-test")).media[0].storageKey,"image:output");
+});

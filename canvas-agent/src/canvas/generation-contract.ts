@@ -172,6 +172,7 @@ export type CanvasGenerationCommand = z.infer<
 export type CanvasGenerationTaskStatus =
   | "queued"
   | "running"
+  | "awaiting_confirmation"
   | "succeeded"
   | "failed"
   | "cancelled";
@@ -202,3 +203,50 @@ export type CanvasGenerationStartResult = {
   task?: CanvasGenerationTask;
   executor: string;
 };
+
+export const canvasGenerationBatchTargetSchema = z.object({ nodeId: z.string().min(1), segmentId: z.string().min(1) }).strict();
+export const canvasGenerationBatchFieldsSchema = z.object({
+    command: canvasGenerationCommandSchema,
+    targets: z.array(canvasGenerationBatchTargetSchema).min(1).max(200),
+}).strict();
+export const canvasGenerationBatchSchema = canvasGenerationBatchFieldsSchema.superRefine(({ command, targets }, context) => {
+    if (command.mode !== "video" || command.operation !== "h3-run" || !command.projectId)
+        context.addIssue({ code: "custom", path: ["command"], message: "批量 Clip 提交必须是指定画布的 H3 视频生成" });
+    const keys = targets.map(target => JSON.stringify([target.nodeId, target.segmentId]));
+    if (new Set(keys).size !== keys.length) context.addIssue({ code: "custom", path: ["targets"], message: "批次包含重复 Clip 身份" });
+});
+export type CanvasGenerationBatchInput = z.infer<typeof canvasGenerationBatchSchema>;
+export type CanvasGenerationBatchTarget = z.infer<typeof canvasGenerationBatchTargetSchema>;
+export type CanvasGenerationBatchOutcome = CanvasGenerationBatchTarget & (
+    { status: "scheduled" | "reused" | "unconfirmed" } | { status: "blocked"; reason: string }
+);
+export type CanvasGenerationBatchResult = {
+    ok: boolean;
+    tasks: Array<CanvasGenerationBatchTarget & { segmentIds?: string[]; nodeIds?: string[]; taskId: string; executor?: string; plans?: number; outcomes?: CanvasGenerationBatchOutcome[] }>;
+    failures: Array<CanvasGenerationBatchTarget & { error: string; code?: string; taskId?: string }>;
+};
+
+export const h3ConfirmationSchema = z.object({
+    action: z.enum(["confirm", "keep_first_pass", "discard"]),
+    segmentId: z.string().min(1), expectedRevision: z.number().int().nonnegative(),
+    postpassParams: z.record(z.unknown()).optional(),
+});
+export type H3ConfirmationInput = z.infer<typeof h3ConfirmationSchema>;
+export const h3StopBindingSchema = z.object({
+    projectId: z.string().min(1), nodeId: z.string().min(1), segmentId: z.string().min(1),
+    childTaskId: z.string(),
+    // Omitted = original Web parent cancel shape. Explicit child cancel never promotes to parent.
+    scope: z.enum(["parent", "child"]).optional(),
+});
+export type H3StopBinding = z.infer<typeof h3StopBindingSchema>;
+export type H3ReleasedBinding = { taskId: string; projectId: string; nodeId: string; segmentId: string };
+
+/** MCP batch requires a stable key and only exposes H3 controls; other fields
+ * remain accepted by the shared HTTP command as before. */
+export const mcpGenerationBatchSchema = canvasGenerationBatchFieldsSchema.extend({
+    command: canvasGenerationCommandSchema.pick({
+        mode: true, operation: true, projectId: true, expectedPlanHash: true, expectedCanvasRevision: true,
+        params: true, skipCompleted: true, forceRegenerate: true, idempotencyKey: true, clientTaskId: true,
+        inputBasis: true, runFromCurrent: true,
+    }).extend({ mode: z.literal("video"), operation: z.literal("h3-run"), projectId: z.string().min(1) }).passthrough(),
+});

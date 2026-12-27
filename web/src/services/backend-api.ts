@@ -10,8 +10,8 @@ import { getBackendTokenShared } from "@/lib/backend-token";
 import { backendConnection } from "@/lib/backend-connection";
 import { coalesceInFlightRequest } from "@/lib/in-flight-request";
 import { nanoid } from "nanoid";
-import type { CanvasGenerationCommand, CanvasGenerationStartResult, CanvasLoopPrepare, DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
-import { CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
+import type { CanvasGenerationCommand, CanvasGenerationBatchTarget, CanvasGenerationBatchResult, H3ConfirmationInput, H3StopBinding, H3ReleasedBinding, CanvasGenerationStartResult, CanvasLoopPrepare, DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
+import { H3_EXECUTION_PREVIEW_PATH, canvasTaskListPath, canvasTaskReceiptPath, canvasTaskStatusPath, type CanvasTaskQuery, CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
 import { ensureCanvasDraftLease } from "@/lib/canvas/canvas-draft-session";
 import { browserOperationName, watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
 import type { EpisodeProductionData, ProductionOperation, DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
@@ -208,26 +208,18 @@ export async function startCanvasGeneration(input: CanvasGenerationCommand, sign
     return result;
 }
 
-export type CanvasGenerationBatchOutcome = { nodeId: string; segmentId: string } & (
-    | { status: "scheduled" | "reused" | "unconfirmed" }
-    | { status: "blocked"; reason: string }
-);
-export type CanvasGenerationBatchResult = {
-    ok: boolean;
-    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number; outcomes?: CanvasGenerationBatchOutcome[] }>;
-    failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }>;
-};
+export type { CanvasGenerationBatchOutcome, CanvasGenerationBatchResult } from "@basketikun/canvas-agent/generation-contract";
 
 /**
  * 一次请求提交多个 Clip：与逐段提交等价（同一 command，各自 nodeId/segmentId），
  * 但只走一次 HTTP、只解析一次画布，避免 18 段全选时把后端单线程占满。
  */
-export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: Array<{ nodeId: string; segmentId: string }>, signal?: AbortSignal) {
+export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: CanvasGenerationBatchTarget[], signal?: AbortSignal) {
     // 常量来自共享契约 dist：开发环境偶发拿到旧 dist 时它是 undefined，退化成字面路径也不会发错地址。
-    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH || "/canvas/generation/batch", { command: input, targets }, { signal });
+    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH, { command: input, targets }, { signal });
 }
 export function previewH3Generation(input: CanvasGenerationCommand) {
-    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', '/canvas/generation/h3-preview', input);
+    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', H3_EXECUTION_PREVIEW_PATH, input);
 }
 
 export type CanvasLoopPrepareResult = { runId: string; outputGroupId: string; slotNodeIds: string[]; totalRounds: number };
@@ -1506,15 +1498,15 @@ export function fetchBackendTask(id: string, signal?: AbortSignal) {
 
 /** Scalar status for observing an accepted task; no input, output, preview or history. */
 export function fetchBackendTaskStatus(id: string, signal?: AbortSignal) {
-    return request<{ ok: boolean; task?: Pick<BackendRuntimeTask, "id" | "status"> }>("GET", `${canvasTaskPath(id)}/status`, undefined, { signal });
+    return request<{ ok: boolean; task?: Pick<BackendRuntimeTask, "id" | "status"> }>("GET", canvasTaskStatusPath(id), undefined, { signal });
 }
 
 /** Check original ownership and media recovery without polling the engine or fetching event history. */
 export function fetchBackendTaskReceipt(id: string, signal?: AbortSignal) {
-    return request<{ ok: boolean; task?: BackendRuntimeTask }>("GET", `${canvasTaskPath(id)}?view=receipt`, undefined, { signal });
+    return request<{ ok: boolean; task?: BackendRuntimeTask }>("GET", canvasTaskReceiptPath(id), undefined, { signal });
 }
 
-export function resolveBackendH3Confirmation(id: string, input: { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> }) {
+export function resolveBackendH3Confirmation(id: string, input: H3ConfirmationInput) {
     return request<{ ok: boolean; task: BackendRuntimeTask }>("POST", h3ConfirmationPath(id), input);
 }
 
@@ -1525,23 +1517,8 @@ export function confirmBackendH3Output(projectId: string, input: { nodeId: strin
     );
 }
 
-export function fetchBackendTasks(options: { projectId?: string; nodeIds?: string[]; segmentIds?: string[]; scope?: "all" | "canvas" | "image" | "video"; status?: string; kind?: string; model?: string; taskId?: string; limit?: number; offset?: number; summary?: boolean } = {}, signal?: AbortSignal) {
-    const params = new URLSearchParams();
-    if (options.projectId) params.set("projectId", options.projectId);
-    if (options.nodeIds?.length) params.set("nodeIds", options.nodeIds.join(","));
-    if (options.segmentIds?.length) params.set("segmentIds", options.segmentIds.join(","));
-    if (options.scope) params.set("scope", options.scope);
-    if (options.status) params.set("status", options.status);
-    if (options.kind) params.set("kind", options.kind);
-    if (options.model) params.set("model", options.model);
-    if (options.taskId) params.set("taskId", options.taskId);
-    if (options.limit) params.set("limit", String(options.limit));
-    if (options.offset) params.set("offset", String(options.offset));
-    // summary：纯展示列表只回标量 + 输出媒体引用，裁掉多 MB 的提示词大列。
-    if (options.summary) params.set("summary", "true");
-    const qs = params.toString();
-    const path = `${CANVAS_TASKS_PATH}${qs ? `?${qs}` : ""}`;
-    return sharedGet<{ ok: boolean; tasks?: BackendRuntimeTask[] }>(path, signal);
+export function fetchBackendTasks(options: CanvasTaskQuery = {}, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; tasks?: BackendRuntimeTask[] }>(canvasTaskListPath(options), signal);
 }
 
 export function fetchCanvasModelUsage() {
@@ -1556,8 +1533,8 @@ export function updateBackendTask(id: string, patch: { status?: "queued" | "runn
     return request<{ ok: boolean; task?: BackendRuntimeTask }>("PATCH", canvasTaskPath(id), patch);
 }
 
-export function cancelBackendTask(id: string) {
-    return request<{ ok: boolean; task?: Record<string, unknown> }>("POST", canvasTaskActionPath(id, "cancel"));
+export function cancelBackendTask(id: string, binding?: H3StopBinding) {
+    return request<{ ok: boolean; task?: Record<string, unknown>; releasedBinding?: H3ReleasedBinding }>("POST", canvasTaskActionPath(id, "cancel"), binding ? { binding } : undefined);
 }
 
 export function retryBackendTask(id: string) {

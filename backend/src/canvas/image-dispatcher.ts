@@ -325,7 +325,7 @@ export class CanvasImageDispatcher {
         : undefined);
     this.active.add(task.id);
     return withChannelSlot(
-      this.stores, "image", channelIdOfModel(normalized.model),
+      this.stores, "image", String(normalized.params?.channelId || "") || channelIdOfModel(normalized.model),
       () => this.execute(plan, task, effectiveHooks, logId, startedAt),
       waitReasonHooks(this.stores, task.id, logId),
     ).catch(async (error) => {

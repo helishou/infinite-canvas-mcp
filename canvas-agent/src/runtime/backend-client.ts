@@ -8,10 +8,10 @@ import type { ProductionDiagnostic, ProductionNextAction } from "../drama/produc
 import type { RuntimeTask, RuntimeTaskEvent } from "./types.js";
 import type {
   CanvasGenerationCommand,
-  CanvasGenerationStartResult,
+  CanvasGenerationStartResult, CanvasGenerationBatchInput, CanvasGenerationBatchResult, H3ConfirmationInput, H3StopBinding, H3ReleasedBinding,
 } from "../canvas/generation-contract.js";
 import {
-  CANVAS_GENERATION_PATH,
+  CANVAS_GENERATION_PATH, CANVAS_GENERATION_BATCH_PATH, H3_EXECUTION_PREVIEW_PATH, canvasTaskListPath, canvasTaskReceiptPath, type CanvasTaskQuery,
   CANVAS_TASKS_PATH,
   canvasTaskActionPath,
   canvasTaskPath,
@@ -118,7 +118,9 @@ function errorPayload(value: unknown) {
     diagnostics: Array.isArray(body.diagnostics) ? body.diagnostics as ProductionDiagnostic[] : undefined,
     nextActions: Array.isArray(body.nextActions) ? body.nextActions as ProductionNextAction[] : undefined,
     // 未识别的结构化上下文字段（details）只在确实是对象时透传，避免把字符串错误体当成上下文。
-    details: body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details as Record<string, unknown> : undefined,
+    details: Array.isArray(body.failures)
+      ? { ...(body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details : {}), failures: body.failures }
+      : body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details as Record<string, unknown> : undefined,
   };
 }
 
@@ -485,8 +487,19 @@ export class BackendClient {
     return data;
   }
 
+  async canvasRunGenerationBatch(input: CanvasGenerationBatchInput, signal?: AbortSignal) {
+    try {
+      return await this.post<CanvasGenerationBatchResult>(CANVAS_GENERATION_BATCH_PATH, input, signal);
+    } catch (error) {
+      if (error instanceof BackendClientError && error.status === 400 && Array.isArray(error.details?.failures)) {
+        return { ok: false, tasks: [], failures: error.details.failures as CanvasGenerationBatchResult["failures"] };
+      }
+      throw error;
+    }
+  }
+
   async previewH3Generation(input: CanvasGenerationCommand) {
-    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>('/canvas/generation/h3-preview', input);
+    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>(H3_EXECUTION_PREVIEW_PATH, input);
   }
 
   // ── Assets ───────────────────────────────────────────────────────────
@@ -650,13 +663,13 @@ export class BackendClient {
   // ── Tasks ────────────────────────────────────────────────────────────
 
   async getTask(
-    id: string,
+    id: string, view: "full" | "receipt" = "full",
   ): Promise<{ task: RuntimeTask; events: RuntimeTaskEvent[] }> {
     const data = await this.get<{
       ok: boolean;
       task?: RuntimeTask;
       events?: RuntimeTaskEvent[];
-    }>(canvasTaskPath(id));
+    }>(view === "receipt" ? canvasTaskReceiptPath(id) : canvasTaskPath(id));
     if (!data.task)
       throw new BackendClientError(
         `Backend ${canvasTaskPath(id)} returned no task`,
@@ -733,38 +746,11 @@ export class BackendClient {
   }
 
   async listTasks(
-    options: {
-      status?: string;
-      kind?: string;
-      model?: string;
-      scope?: "all" | "canvas" | "image" | "video";
-      projectId?: string;
-      nodeIds?: string[];
-      segmentIds?: string[];
-      taskId?: string;
-      taskIds?: string[];
-      limit?: number;
-      offset?: number;
-    } = {},
+    options: CanvasTaskQuery = {},
     signal?: AbortSignal,
   ) {
-    const query = new URLSearchParams();
-    if (options.status) query.set("status", options.status);
-    if (options.kind) query.set("kind", options.kind);
-    if (options.model) query.set("model", options.model);
-    if (options.scope) query.set("scope", options.scope);
-    if (options.projectId) query.set("projectId", options.projectId);
-    if (options.nodeIds?.length)
-      query.set("nodeIds", options.nodeIds.join(","));
-    if (options.segmentIds?.length)
-      query.set("segmentIds", options.segmentIds.join(","));
-    if (options.taskId) query.set("taskId", options.taskId);
-    if (options.taskIds?.length)
-      query.set("taskIds", options.taskIds.join(","));
-    if (options.limit) query.set("limit", String(options.limit));
-    if (options.offset) query.set("offset", String(options.offset));
     const data = await this.get<{ tasks?: RuntimeTask[] }>(
-      `${CANVAS_TASKS_PATH}${query.size ? `?${query.toString()}` : ""}`,
+      canvasTaskListPath(options),
       signal,
     );
     return data.tasks || [];
@@ -790,10 +776,12 @@ export class BackendClient {
     return data.task;
   }
 
-  async cancelTask(id: string): Promise<RuntimeTask> {
-    const data = await this.post<{ ok: boolean; task?: RuntimeTask }>(
-      canvasTaskActionPath(id, "cancel"),
-    );
+  async stopTask(id: string, binding?: H3StopBinding) {
+    return this.post<{ ok: boolean; task?: RuntimeTask; releasedBinding?: H3ReleasedBinding }>(canvasTaskActionPath(id, "cancel"), binding ? { binding } : undefined);
+  }
+
+  async cancelTask(id: string, binding?: H3StopBinding): Promise<RuntimeTask> {
+    const data = await this.stopTask(id, binding);
     if (!data.task)
       throw new Error(`backend task cancel returned no task: ${id}`);
     return data.task;
@@ -817,7 +805,7 @@ export class BackendClient {
     return data.task;
   }
 
-  async resolveH3Confirmation(id: string, request: { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> }): Promise<RuntimeTask> {
+  async resolveH3Confirmation(id: string, request: H3ConfirmationInput): Promise<RuntimeTask> {
     const data = await this.post<{ ok: boolean; task?: RuntimeTask }>(h3ConfirmationPath(id), request);
     if (!data.task) throw new Error(`backend H3 confirmation returned no task: ${id}`);
     return data.task;

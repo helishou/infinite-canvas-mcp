@@ -20,7 +20,7 @@ export type StudioClipStopIntent = {
     segmentId: string;
     childTaskId: string;
 };
-export type StudioClipStopTarget = { taskId: string; batch: boolean; plannedClips?: number };
+export type StudioClipStopTarget = { taskId: string; batch: boolean; plannedClips?: number; scope: "parent" | "child" };
 
 export function studioClipStopIntent(
     projectId: string, productionSegmentId: string, clipGroups: unknown, clips: readonly StudioClipMedia[],
@@ -54,7 +54,7 @@ export async function verifyStudioClipStopTarget(intent: StudioClipStopIntent, r
     if (!parentId) {
         // Contradictory parent claims must not silently turn a batch task into a single task.
         if (taskOwnerClaims(child, "parentTaskId").size) return;
-        if (active(child)) return { taskId: child.id, batch: false };
+        if (active(child)) return { taskId: child.id, batch: false, scope: "child" };
         return;
     }
     const parents = await readTasks(parentId, false);
@@ -70,7 +70,7 @@ function verifyParent(intent: StudioClipStopIntent, parent: BackendRuntimeTask, 
     const plans = Array.isArray(runPlan?.plans) ? runPlan.plans : Array.isArray(result?.plans) ? result.plans : undefined;
     if (requirePlan && !plans) return;
     if (plans && !plans.some(plan => plan?.nodeId === intent.nodeId && plan?.segmentId === intent.segmentId)) return;
-    return { taskId: parent.id, batch: !plans || plans.length > 1, plannedClips: plans?.length };
+    return { taskId: parent.id, batch: !plans || plans.length > 1, plannedClips: plans?.length, scope: "parent" };
 }
 
 type StudioStopReceipt = { id?: unknown; status?: unknown; stopAfterCurrent?: unknown };

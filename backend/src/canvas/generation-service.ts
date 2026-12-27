@@ -85,13 +85,17 @@ export class CanvasGenerationService {
         if (expectedWorkflowRevisions && (command.operation !== "h3-run" || !key || !command.nodeId || !command.segmentIds?.length)) {
             throw new Error("固定工作流只能提交到有明确 Clip 范围和幂等键的 H3 任务");
         }
-        const callerHash = inputHash(expectedWorkflowRevisions ? { command, expectedWorkflowRevisions } : command);
+        // Bind exact pairs, not just the separate node and segment arrays. A replay
+        // can return its original receipt before consulting the current canvas.
+        const callerHash = inputHash(options?.h3BatchTargets
+            ? { command, h3BatchTargets: options.h3BatchTargets }
+            : expectedWorkflowRevisions ? { command, expectedWorkflowRevisions } : command);
         const existing = key ? this.stores.tasks.get(key) : null;
         if (existing?.input.params && (existing.input.params as Record<string, unknown>).canvasCallerHash) {
             if ((existing.input.params as Record<string, unknown>).canvasCallerHash !== callerHash) throw new Error("幂等键已用于不同生成请求");
             const context = (existing.input.params as Record<string, unknown>).canvasProductionTarget;
             if (context) this.productionObserver?.submitted(existing.id, context);
-            return { task: existing, taskId: existing.id, executor: 'canvas' };
+            return { task: existing, taskId: existing.id, executor: existing.kind === "canvas-h3-run" ? "h3" : "canvas" };
         }
         if (expectedWorkflowRevisions && options?.workflowProductionTargets) {
             const project = command.projectId ? this.stores.projects.get(command.projectId) : null;
@@ -106,7 +110,7 @@ export class CanvasGenerationService {
             }
         }
         const prepared = options?.productionManaged ? { command } : this.productionObserver?.prepare(command) || { command };
-        if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject || (key && prepared.command.mode === "audio")) {
+        if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject || (key && (prepared.command.mode === "audio" || options?.h3BatchTargets))) {
             prepared.command = { ...prepared.command, params: { ...prepared.command.params, canvasCallerHash: callerHash, canvasProductionTarget: prepared.context || null } };
         }
         if (prepared.command.mode === "image" && prepared.command.projectId && prepared.command.nodeId && !prepared.command.loopOutput) {

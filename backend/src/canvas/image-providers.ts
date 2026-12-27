@@ -89,7 +89,10 @@ export class ImageProviders {
       const aiConfig = this.stores.settings.get("ai.config");
       const provider = configuredProvider(aiConfig, input.params?.channelId);
       // OpenAI 兼容渠道（含引擎渠道）：走画布自己的 /v1/images/*，不再依赖引擎包的 provider
-      const channel = findChannelConfig(aiConfig, input.model);
+      // Planner normalizes the model name; use the saved channel ID to avoid
+      // executing a same-named model on a different provider.
+      const selectedChannelId = String(input.params?.channelId || "").trim();
+      const channel = findChannelConfig(aiConfig, selectedChannelId ? `${selectedChannelId}::${modelOptionName(input.model)}` : input.model);
       if (channel && channel.apiFormat === "openai") {
         const baseUrl = channel.baseUrl || provider?.baseUrl || "";
         if (!baseUrl) throw new Error(`渠道「${channel.channelId || input.model}」没有配置 baseUrl`);
@@ -109,7 +112,15 @@ export class ImageProviders {
           return { url: this.stores.media.url(file), storageKey: file.storageKey, mimeType: blob.mimeType, filename: "openai-image.png", bytes: blob.data.length };
         });
         if (result.urls.length) {
-          const imported = await importEngineMedia(this.stores.media, result.urls.map((url) => ({ url })), (target) => fetch(target));
+          const imported = await importEngineMedia(this.stores.media, result.urls.map((url) => ({ url })), (target) => {
+            const url = new URL(target, baseUrl);
+            const origin = new URL(baseUrl).origin;
+            // Gateway media may be relative or authenticated; never send the
+            // provider token to a third-party CDN or follow an authenticated redirect.
+            const token = channel.apiKey || provider?.apiKey;
+            return fetch(url, url.origin === origin && token
+              ? { headers: { authorization: `Bearer ${token}` }, redirect: "error" } : undefined);
+          });
           media.push(...imported.map((file) => ({ url: file.url, storageKey: file.storageKey, mimeType: file.mimeType, filename: file.filename, bytes: file.bytes })));
         }
         return { taskId, media };

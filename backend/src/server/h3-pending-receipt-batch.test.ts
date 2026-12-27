@@ -93,9 +93,10 @@ test("14-Clip batch: pending receipts block only the exact paid attempts and dep
     assert.equal(stores.tasks.list({ kind: "canvas-h3-run" }).length, 0);
     stores.tasks.addEvent("original-3", "submission_not_submitted", { outcome: "not_submitted" });
     const checked = await preview();
-    const result = await post("batch", { command: { ...command, expectedPlanHash: checked.body.planHash }, targets });
+    const result = await post("batch", { command: { ...command, expectedPlanHash: checked.body.planHash, idempotencyKey: "studio-h3-batch-exact" }, targets });
     assert.equal(result.status, 201, JSON.stringify(result.body));
     const parent = result.body.tasks[0];
+    assert.equal(parent.taskId, "studio-h3-batch-exact");
     assert.equal(parent.plans, 12);
     assert.deepEqual(parent.outcomes.map((o: any) => o.status), ["blocked", "blocked", ...ids.slice(2).map(() => "scheduled")]);
     assert.match(parent.outcomes[0].reason, /original-1/);

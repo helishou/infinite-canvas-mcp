@@ -82,3 +82,39 @@ MCP; MCP defaults to preview-only and cannot bypass stable identity checks.
 Remaining: global asset write/patch receipt unification, layout/subject
 authoring route inventory, generation and engine
 control (M3), remaining tool/skill discovery (M4) and integrated rollout (M5).
+
+## M3 — generation and task lifecycle slice
+
+M2 is published as c7329a0. Browser and MCP now use the same exact selected
+Clip batch endpoint and receipt model, including per-target scheduled,
+reused, blocked and unconfirmed outcomes. The generic MCP batch requires a
+stable request key. Selection pairs are validated before dispatch; a
+duplicate pair or non-H3 generation request cannot start a batch.
+Task query paths, confirmation schema and stop-binding payload are shared.
+A pending first-pass confirmation is a real task status. MCP exact-ID
+reads bypass canvas selection, retrieve the persisted receipt without
+live preview, and preserve the whole explicitly requested ID list.
+MCP can retry or reclaim through the existing task lifecycle routes.
+The old ComfyUI cancellation tool now targets the existing Backend task
+ID through the canonical stop service, never guessing an engine task ID.
+Task history tombstones return 410, not a fake 404.
+Clip-scoped MCP cancellation checks exact scope and observed binding again
+at Backend stop time; no child-to-parent implicit escalation.
+
+External gateway lifecycle remains owned by Media2API (ComfyUI/Tela);
+no changes to remote-engine provider internals, production data, or
+active tasks in this slice. Subsequent work must finish the remaining
+model/workflow catalog and execution-channel DTOs, global asset write
+receipts, plugin/skill compatibility inventory and deployment checks.
+
+Exact batch caller hashes now include the ordered node/Clip pairs: the saved
+receipt survives an edited or deleted canvas and cannot be replayed against
+a different selection. Studio generates a unique request ID before submit;
+network errors identify that original ID instead of recommending a replay.
+MCP preserves structured per-Clip HTTP 400 failures, including recovery IDs.
+
+Muse2API image alias is an explicit direct image route, not a Media2API
+workflow. Reference-image requests use its documented JSON generations
+endpoint in original order, with exact channel affinity and no speculative
+fallback POST. Same-origin authenticated result imports do not leak the
+channel token to other origins.

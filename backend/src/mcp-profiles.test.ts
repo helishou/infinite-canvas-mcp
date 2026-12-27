@@ -45,7 +45,7 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(!names.has("production_diagnose_clips"));
         assert.ok(!names.has("production_compile"));
         assert.ok(!names.has("production_apply_compilation"));
-        const expectedCounts = { full: 164, canvas: 84, h3: 80, production: 105, diagnostics: 54 } as const;
+        const expectedCounts = { full: 167, canvas: 87, h3: 83, production: 108, diagnostics: 54 } as const;
         assert.equal(tools.length, expectedCounts[profile], `${profile} catalog size`);
         for (const name of ["drama_pipeline_status", "drama_get_script_review"]) assert.ok(names.has(name), `${profile} missing ${name}`);
         for (const name of ["drama_pipeline_control", "drama_resolve_script_review"]) {

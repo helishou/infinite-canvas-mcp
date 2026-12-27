@@ -32,6 +32,13 @@ const modelRegistry: CanvasModelDeclaration[] = [
     matches: (model) => /^gpt-image(?:-|$)/i.test(model),
   },
   {
+    id: "muse-image",
+    modes: ["image"],
+    inputRoles: ["prompt", "image"],
+    executor: "direct-image",
+    matches: (model) => /^muse-image$/i.test(model),
+  },
+  {
     id: "local-style-transfer",
     modes: ["image"],
     inputRoles: ["image"],

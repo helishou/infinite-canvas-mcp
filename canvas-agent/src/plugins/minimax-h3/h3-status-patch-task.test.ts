@@ -267,3 +267,10 @@ test("MCP authoring context distinguishes scene, character and first-frame; a co
     assert.equal(calls.length, 0);
     assert.equal(segment.prompt, prompt);
 });
+
+test("a stale or unrelated explicit task ID cannot override current Clip ownership; child stop never escalates", async () => {
+    const f = fixture();
+    await assert.rejects(f.handlers.h3_cancel_clip_task!({ projectId: "project-1", nodeId: "h3-1", segmentId: "s1", taskId: "other" }), (error: any) => error.code === "TASK_BINDING_CHANGED");
+    const queued = fixture({ segment: { runtimeTaskId: "", parentTaskId: "parent-1", status: "queued" } });
+    await assert.rejects(queued.handlers.h3_cancel_clip_task!({ projectId: "project-1", nodeId: "h3-1", segmentId: "s1" }), (error: any) => error.code === "TASK_NOT_FOUND");
+});

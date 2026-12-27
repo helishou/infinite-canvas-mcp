@@ -78,6 +78,8 @@ try {
         }
         if (url.pathname === "/canvas/generation/batch") {
             const submitted = request.postDataJSON();
+            assert.match(submitted.command.idempotencyKey, /^studio-h3-batch-/);
+            assert.ok(submits.every(previous => previous.command.idempotencyKey !== submitted.command.idempotencyKey), "each new consent gets a new request ID");
             submits.push(submitted);
             const reused = alreadyCompleted && !submitted.command.forceRegenerate;
             const outcomes = submitted.targets.map(target => ({ ...target, status: reused ? "reused" : "scheduled" }));

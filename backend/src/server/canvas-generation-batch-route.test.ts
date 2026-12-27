@@ -78,3 +78,14 @@ test("批量回执按目标对归集冻结计划，不从计划数推断复用",
     assert.equal(receipt.plans, 1);
     assert.deepEqual(receipt.outcomes, [outcomes[1], outcomes[0], outcomes[2], { ...d, status: "unconfirmed" }]);
 });
+
+test("non-H3 or duplicate Clip targets fail before the generation service runs", async () => {
+    let calls = 0;
+    const submit = harness(async () => { calls++; return { taskId: "unexpected" }; });
+    const target = { nodeId: "n", segmentId: "s" };
+    for (const body of [
+        { command: { mode: "image", projectId: "p" }, targets: [target] },
+        { command: { mode: "video", operation: "h3-run", projectId: "p" }, targets: [target, target] },
+    ]) assert.equal((await submit(body)).code, 400);
+    assert.equal(calls, 0);
+});

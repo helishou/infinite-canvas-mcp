@@ -3103,8 +3103,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
             }
             // Keep the selected Clips in one run so the backend can account for
             // predecessors that will be regenerated before tail-frame consumers.
+            const batchTaskId = `studio-h3-batch-${nanoid()}`;
             const result = await startCanvasGenerationBatch({
-                mode: "video", operation: "h3-run", projectId: ep.canvasId, ...execution,
+                mode: "video", operation: "h3-run", projectId: ep.canvasId, ...execution, idempotencyKey: batchTaskId,
                 expectedPlanHash: review.planHash,
             }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal).catch(error => {
                 // The batch route reports explicit per-target rejections with HTTP 400.
@@ -3114,7 +3115,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                 if (!controller.signal.aborted) setBatchReceipt({ owner: batchOwner, rows: targets.map(({ targetId, nodeId, segmentId }) => ({
                     targetId, outcome: { nodeId, segmentId, status: "unconfirmed" },
                 })) });
-                throw error;
+                throw new Error(`提交回执未确认（任务 ${batchTaskId}），请先按任务标识检查队列，避免重复生成：${(error as Error).message}`);
             });
             confirmedPlans = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             const outcomes = new Map(result.tasks.flatMap(task => task.outcomes ?? []).map(outcome => [targetKey(outcome), outcome]));
@@ -3243,9 +3244,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                 onOk: async () => {
                     try {
                         const current = await verify();
-                        if (!current || current.taskId !== target.taskId || current.batch !== target.batch
+                        if (!current || current.taskId !== target.taskId || current.batch !== target.batch || current.scope !== target.scope
                             || useBackendStore.getState().url !== backendUrl) { unconfirmed(); return; }
-                        const receipt = await cancelBackendTask(target.taskId).then(
+                        const receipt = await cancelBackendTask(target.taskId, { ...intent, scope: target.scope }).then(
                             ({ task }) => task,
                             (error: unknown) => {
                                 if (error instanceof BackendApiError && error.status === 409

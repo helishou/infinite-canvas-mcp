@@ -350,7 +350,7 @@ const TOOLS: PluginMcpToolWire[] = [
         version: "1.0.0",
         name: "H3 按 Clip 取消任务",
         description: "按 Clip 发现并取消其当前任务：先由段上 runtimeTaskId/parentTaskId 发现子任务与父任务，scope=child（默认）取消子任务、scope=parent 取消父任务（canonical 取消入口 h3_cancel_task/canvas_task_cancel 仍保留）。返回结构化回执（task/parentTask/taskId/parentTaskId/status）；无可取消任务时返回 TASK_NOT_FOUND 并带 expected/actual。先用 h3_get_clip 或 h3_status 确认状态。",
-        inputJsonSchema: { type: "object", properties: { projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 }, scope: { type: "string", enum: ["child", "parent"], default: "child" }, taskId: { type: "string", description: "显式指定要取消的任务（覆盖发现结果）" } }, required: ["projectId", "segmentId"], additionalProperties: false },
+        inputJsonSchema: { type: "object", properties: { projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 }, scope: { type: "string", enum: ["child", "parent"], default: "child" }, taskId: { type: "string", description: "显式指定原任务 ID，必须与当前 Clip 和 scope 匹配" } }, required: ["projectId", "segmentId"], additionalProperties: false },
         annotations: { destructiveHint: true },
     },
     {
@@ -1827,19 +1827,21 @@ export const pluginMcp: PluginMcpModule = {
                 const discovered = await discoverClipTasks(context, segment);
                 const child = recordOf(discovered.task);
                 const parent = recordOf(discovered.parentTask);
-                const taskId = String(input.taskId || child.id || segment.runtimeTaskId || "");
-                const parentTaskId = String(child.parentTaskId || parent.id || segment.parentTaskId || "");
+                const childTaskId = String(segment.runtimeTaskId || "");
+                const parentTaskId = String(segment.parentTaskId || child.parentTaskId || parent.id || (child.kind === "canvas-h3-run" ? child.id : ""));
                 const scope = input.scope === "parent" ? "parent" : "child";
-                const targetId = scope === "parent" ? (parentTaskId || taskId) : taskId;
-                if (!targetId) {
-                    throw Object.assign(new Error("该 Clip 当前没有可取消的任务"), {
+                const targetId = scope === "parent" ? parentTaskId : childTaskId;
+                if (input.taskId && String(input.taskId) !== targetId)
+                    throw Object.assign(new Error("Clip 的任务绑定已变化，未停止其他任务"), { code: "TASK_BINDING_CHANGED" });
+                if (!targetId || scope === "child" && targetId === parentTaskId) {
+                    throw Object.assign(new Error("该 Clip 当前没有可取消的子任务；整批停止请明确传 scope=parent"), {
                         code: "TASK_NOT_FOUND",
                         details: { projectId, nodeId, segmentId, runtimeTaskId: String(segment.runtimeTaskId || ""), parentTaskId, expected: { taskId: null, storageKey: String(segment.resultStorageKey || "") }, actual: { taskId: String(input.taskId || ""), storageKey: "" } },
                     });
                 }
                 let cancelled: ReturnType<typeof summarizeRuntimeTask>;
                 try {
-                    cancelled = summarizeRuntimeTask(await context.backend.cancelTask(targetId));
+                    cancelled = summarizeRuntimeTask(await context.backend.cancelTask(targetId, { projectId, nodeId, segmentId, childTaskId, scope }));
                 } catch (cause) {
                     const source = cause && typeof cause === "object" ? cause as Record<string, unknown> : {};
                     throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), {
