@@ -130,6 +130,12 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
         ? {episode:{id:"ep3",synopsis:"广播员发声"},canvas:{id:"ep3"}} : originalRequest.call(pipeline,method,url,body);
     const result=await (pipeline as any).runAssets("ep3","drama");
     assert.equal(result.total,0); assert.equal(textCalls,1,"voice-only stage must not request extraction");
+    // A registered voice-only actor is equally non-visual, even if it has an existing plan/card.
+    const voicePlan={...voiceOnly,source:{...voiceOnly.source,asset_plan:[{id:"voice-asset",kind:"character",entity_id:"voice",asset_name:"广播员"}],asset_cards:[{id:"voice-asset",asset_kind:"character"}]}};
+    (pipeline as any).getProduction=async()=>({production:{revision:1,draft:{director:voicePlan}}});
+    (pipeline as any).segmentQueueReader={versionedReview:true};
+    const voiceResult=await (pipeline as any).runAssets("ep3","drama");
+    assert.equal(voiceResult.total,0); assert.equal(textCalls,1,"registered voice-only stage must not request extraction or images");
     (pipeline as any).request=originalRequest; (pipeline as any).getProduction=originalGet;
 
 });

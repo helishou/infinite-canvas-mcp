@@ -54,7 +54,7 @@ interface Fixture {
     close: () => Promise<void>;
 }
 
-async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void): Promise<Fixture> {
+async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void, fixedSlots?:number): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-force-rewrite-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -113,6 +113,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
             res.setHeader("Content-Type", "application/json");
             const send = (data: unknown, status = 200) => { res.statusCode = status; res.end(JSON.stringify(data)); };
 
+            if (req.method === "GET" && url === "/v1/models/fixed") return send({id:"fixed",capability:"video",media_inputs:{images:Array.from({length:fixedSlots??0},(_,i)=>"i"+i)}});
             if (req.method === "GET" && url === `/drama/episodes/${EP}`) {
                 state.episodeReads += 1;
                 return send({ ok: true, episode: { id: EP, dramaId: DRAMA, title: "第1集" }, canvas: { id: CANVAS, nodes: canvasNodes } });
@@ -158,7 +159,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
-    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model", resolveImageModel: () => imageModel });
+    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model", resolveImageModel: () => imageModel, ...(fixedSlots===undefined ? {} : {segmentQueueReader:{versionedReview:true,listEpisodes:()=>[],readEpisode:()=>({segments:[],canvasSegmentIds:new Map()})},settings:{get:(key:string)=>key==="ai.config"?{videoModel:"engine::fixed",channels:[{id:"engine",kind:"api",apiFormat:"openai",baseUrl:`http://127.0.0.1:${port}`,models:[{name:"fixed",capability:"video"}]}]}:undefined,set:()=>{}}}) });
 
     return {
         p, state,
@@ -461,3 +462,9 @@ test("one missing required image must not be ignored because other pictures exis
         assert.equal(f.state.ops.length,0);
     } finally { await f.close(); }
 });
+
+ test("fixed two-image workflow rejects three required pictures before any text generation",async()=>{
+    const f=await fixture(undefined,"fixture",undefined,2);
+    try {await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 3 张参考图（可用 2 张）/);assert.equal(f.state.generationCalls,0);assert.equal(f.state.ops.length,0);}
+    finally{await f.close();}
+ });

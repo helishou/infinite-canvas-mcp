@@ -6,7 +6,7 @@ const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter(v =>
 const str = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 const normalize = (value: string) => value.normalize("NFKC").trim().toLocaleLowerCase();
 const kindOf = (row: Row): Kind | undefined => {
-    const kind = row.kind || row.asset_kind;
+    const kind = row.kind || row.asset_kind || (row.entityRef?.kind === "asset" ? "prop" : row.entityRef?.kind);
     return ["character", "scene", "prop"].includes(kind) ? kind : undefined;
 };
 const idOf = (row: Row) => str(row.id || row.asset_id);
@@ -49,11 +49,24 @@ export function assetCoverage(source: Row = {}, shotInputs: Row = {}): AssetDema
             const subject = subjects.get(str(usage.subjectId));
             const kind = subject && kindOf(subject);
             const entity = str(subject?.entityRef?.id);
+            if (!subject || !kind || !entity) {
+                // An explicit broken subject must appear in the coverage report, never disappear.
+                const missingId = str(usage.subjectId);
+                if (missingId && usage.presentation === "visible") {
+                    const identity = JSON.stringify(["unresolved_subject",missingId]);
+                    const demand = out.get(identity) || {kind:kind || "character",name:missingId,shotIds:[],visualShotIds:[],voiceShotIds:[],requiresImage:true,status:"unresolved",shared:false};
+                    if (!demand.shotIds.includes(id)) demand.shotIds.push(id);
+                    if (!demand.visualShotIds.includes(id)) demand.visualShotIds.push(id);
+                    out.set(identity,demand);
+                }
+                continue;
+            }
             if (kind === "character" && entity) {
                 if (usage.presentation === "offscreen_voice") offscreen.add(entity);
                 else if (!usage.presentation || usage.presentation === "visible") explicitVisible.add(entity);
             }
-            if (kind && usage.presentation !== "state_context") add(kind, entity, id, true, kind === "character" && usage.presentation === "offscreen_voice");
+            if (kind && (usage.presentation !== "state_context" || kind === "scene" && Array.isArray(usage.referencePurpose) && usage.referencePurpose.includes("environment")))
+                add(kind, entity, id, true, kind === "character" && usage.presentation === "offscreen_voice");
         }
         const knownOffscreenNames = new Set(registries.character.filter(r => offscreen.has(idOf(r)))
             .flatMap(r=>[nameOf(r),...refs(r.aliases),...refs(r.alias),...refs(r.identity?.aliasNames)]).map(normalize));
@@ -83,7 +96,11 @@ export function assetCoverage(source: Row = {}, shotInputs: Row = {}): AssetDema
     function registryHasScene(id: string) { return registries.scene.some(r => idOf(r) === id) || plans.some(p => kindOf(p) === "scene" && (idOf(p) === id || str(p.entity_id) === id)); }
     // Include explicitly registered assets even when the Shot list is not yet authored.
     for (const kind of ["character", "scene", "prop"] as const) {
-        for (const plan of plans.filter(p => kindOf(p) === kind)) add(kind, idOf(plan), "", true);
+        for (const plan of plans.filter(p => kindOf(p) === kind)) {
+            // Register unused assets, but never promote a known voice-only actor into an image demand.
+            const existing = [...out.values()].filter(d=>d.kind===kind && d.assetId===idOf(plan));
+            if (!existing.length) add(kind,idOf(plan),"",true);
+        }
     }
     return [...out.values()];
 }

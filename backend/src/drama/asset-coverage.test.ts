@@ -69,3 +69,15 @@ test("voice-only character without an image remains informational; a later visib
     assert.deepEqual(visible[0].visualShotIds,["s2"]);
     assert.deepEqual(visible[0].voiceShotIds,["s1"]);
 });
+
+test("registered voice-only plan remains voice-only; broken visible Subject is explicit; context scene needs a picture",()=>{
+    const source={character_registry:[{id:"speaker",name:"播音员"}],scene_registry:[{id:"room",name:"房间"}],
+        asset_plan:[{id:"voice-asset",kind:"character",entity_id:"speaker",asset_name:"播音员"},{id:"room-asset",kind:"scene",entity_id:"room",asset_name:"房间"}],
+        asset_cards:[{id:"voice-asset",asset_kind:"character"},{id:"room-asset",asset_kind:"scene"}],
+        subject_registry:[{id:"voice",entityRef:{kind:"character",id:"speaker"}},{id:"space",entityRef:{kind:"scene",id:"room"}}],
+        shots:[{id:"s",subject_usages:[{subjectId:"voice",presentation:"offscreen_voice"},{subjectId:"unknown",presentation:"visible"},{subjectId:"space",presentation:"state_context",referencePurpose:["environment"]}]}]};
+    const report=assetCoverage(source);
+    assert.equal(report.find(d=>d.assetId==="voice-asset")?.requiresImage,false);
+    assert.equal(report.find(d=>d.assetId==="room-asset")?.requiresImage,true);
+    assert.equal(report.find(d=>d.name==="unknown")?.status,"unresolved");
+});

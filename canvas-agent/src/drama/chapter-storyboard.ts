@@ -130,6 +130,8 @@ export type ChapterStoryboardInput = {
     episodeSeconds?: number;
     /** Explicit reference budget for newly planned clips. Reserve any runtime-added frame outside this value. */
     maxReferenceImages?: number;
+    /** Capacity includes a possible extra tail image at same-scene boundaries. */
+    reserveTailImage?: boolean;
 };
 
 /** 编译器（canvas_source_contract.py）只认这七个景别，写别的值直接判非法。 */
@@ -557,7 +559,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
     }
 
     if (mode === "Ref2VA" && input.maxReferenceImages !== undefined) {
-        const budgeted = splitStoryboardReferenceBudget(shots, segments, input.maxReferenceImages, fps, input.chapterId);
+        const budgeted = splitStoryboardReferenceBudget(shots, segments, input.maxReferenceImages, fps, input.chapterId, input.reserveTailImage);
         if (budgeted.length !== segments.length)
             diagnostics.push(`参考图预算 ${input.maxReferenceImages} 张：${segments.length} 段调整为 ${budgeted.length} 段，镜头顺序、帧数及对白保持不变`);
         segments.splice(0, segments.length, ...budgeted);
@@ -606,8 +608,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
  * avoids a greedy split stranding a <4s tail. No Shot, frame or dialogue is
  * altered; an unsplittable dense shot/short group is explicitly rejected.
  */
-export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: PlannedSegment[], budget: number, fps: number, chapterId: string): PlannedSegment[] {
-    if (!Number.isInteger(budget) || budget < 1 || budget > 9) throw new Error("STORYBOARD_REFERENCE_LIMIT: 无效的图片槽位预算");
+export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: PlannedSegment[], budget: number, fps: number, chapterId: string, reserveTail = false): PlannedSegment[] {
+    if (!Number.isInteger(budget) || budget < 0 || budget > 9) throw new Error("STORYBOARD_REFERENCE_LIMIT: 无效的图片槽位预算");
     const byId = new Map(shots.map(shot => [shot.id, shot]));
     const refsOf = (shot: PlannedShot) => [
         `scene:${shot.sceneEnvironmentId || shot.scene_id}`,
@@ -615,12 +617,15 @@ export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: P
         ...(shot.propAssetIds || []).map(id => `prop:${id}`),
     ];
     const out: PlannedSegment[] = [];
+    let previous: PlannedShot | undefined;
+    const sceneOf = (shot:PlannedShot|undefined) => shot?.scene_id;
     for (const segment of segments) {
-        if (segment.mode !== "Ref2VA") { out.push(segment); continue; }
+        if (segment.mode !== "Ref2VA") { out.push(segment);previous=byId.get(segment.shot_ids.at(-1)||"");continue; }
         const group = segment.shot_ids.map(id => byId.get(id));
         if (group.some(shot => !shot)) throw new Error(`STORYBOARD_REFERENCE_LIMIT: ${segment.id} 镜头不存在`);
         const rows = group as PlannedShot[];
-        if (new Set(rows.flatMap(refsOf)).size <= budget) { out.push(segment); continue; }
+        const budgetAt = (start:number) => budget - Number(reserveTail && Boolean(sceneOf(start ? rows[start-1] : previous)) && sceneOf(start ? rows[start-1] : previous) === sceneOf(rows[start]));
+        if (new Set(rows.flatMap(refsOf)).size <= budgetAt(0)) { out.push(segment);previous=rows.at(-1);continue; }
         const n = rows.length;
         const best: Array<number[] | undefined> = Array(n + 1);
         best[n] = [];
@@ -630,7 +635,7 @@ export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: P
             for (let end = i + 1; end <= n; end++) {
                 refsOf(rows[end - 1]).forEach(ref => refs.add(ref));
                 frames += rows[end - 1].duration_frames;
-                if (refs.size > budget || frames > Math.round(15 * fps)) break;
+                if (refs.size > budgetAt(i) || frames > Math.round(15 * fps)) break;
                 if (frames < Math.round(4 * fps) || !best[end]) continue;
                 const candidate = [end, ...best[end]!];
                 if (!best[i] || candidate.length < best[i]!.length || candidate.length === best[i]!.length && end > best[i]![0]) best[i] = candidate;
@@ -643,6 +648,7 @@ export function splitStoryboardReferenceBudget(shots: PlannedShot[], segments: P
             out.push({ ...segment, id: stableId("clip", chapterId, segment.id, ids.join(",")), shot_ids: ids });
             begin = end;
         }
+        previous=rows.at(-1);
     }
     return out;
 }

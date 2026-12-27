@@ -1,3 +1,4 @@
+import { lookupReferenceBudget, ordinaryReferenceBudget, type ReferenceBudgetEvidence } from "./model-reference-budget.js";
 import { defaultDirectorBoundary } from "./continuity-defaults.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, hasH3WorkflowOutputOverride } from "../canvas/h3-run-input.js";
 import { scenePaletteBlocksForReferences } from "../canvas/scene-generation-context.js";
@@ -3398,13 +3399,21 @@ export class DramaPipeline {
             rapid: "rapid", fast: "fast", standard: "standard", relaxed: "relaxed", slow: "slow",
         };
         const pacing = pacingMap[String(rules.pacing || "").trim()] || "relaxed";
+        const referenceEvidence = this.versionedReview() && this.settingsStore
+            ? await lookupReferenceBudget(this.settingsStore.get("ai.config"), String(scriptOpts.videoModel || "")) : undefined;
+        // A 0/1-multi route cannot prove the separate single-reference route's capacity.
+        // Keep its exact validation for actual segment inputs rather than rejecting every single-picture storyboard.
+        const planningEvidence = referenceEvidence?.limit !== undefined && referenceEvidence.limit < 2 ? undefined : referenceEvidence;
+        const referenceBudget = ordinaryReferenceBudget(planningEvidence, scriptOpts.referenceLimit, false);
+        if (this.versionedReview() && referenceEvidence?.status === "verified") this.store.log(dramaId,
+            `工作流 ${referenceEvidence.workflow} 多参考图片槽 ${referenceEvidence.limit}，总图片预算 ${referenceBudget}（同场衔接预留尾帧，实际按段复核）`,"info",episodeId);
         const plan = planChapterStoryboard({
             chapterId: episodeId,
             scenes: planScenes,
             fps: this.fpsOf(source),
             // 对齐影策：剧情段目标 8–15 秒（影策真实段多为 10–11 秒），不再用旧的 5 秒。
             clipSeconds: 10,
-            ...(this.versionedReview() ? { maxReferenceImages: 8 } : {}),
+            ...(this.versionedReview() ? { maxReferenceImages: referenceBudget, reserveTailImage: true } : {}),
             pacing,
             // 制作台设置的真实切段规则：不下发时 planChapterStoryboard 走旧的按场景装箱，
             // 镜头 6–7 秒就会一镜一段。这里把 auto / range / fixed 与时长上下限一并透传。
@@ -3686,8 +3695,10 @@ export class DramaPipeline {
             if (late) initialProduction = (await this.getProduction(episodeId)).production as any;
         }
         const initialSource = initialProduction?.draft?.director?.source || {};
-        const unresolved = assetCoverage(initialSource, initialProduction?.draft?.director?.shotInputs || {})
-            .filter(d => d.requiresImage && d.shotIds.length && (d.status === "ambiguous" || d.status === "unresolved"));
+        const initialCoverage = assetCoverage(initialSource, initialProduction?.draft?.director?.shotInputs || {});
+        const voiceOnlyAssetIds = new Set(initialCoverage.filter(d=>d.kind==="character" && d.assetId && !d.requiresImage && d.voiceShotIds.length
+            && !initialCoverage.some(other=>other.assetId===d.assetId && other.requiresImage)).map(d=>d.assetId));
+        const unresolved = initialCoverage.filter(d => d.requiresImage && d.shotIds.length && (d.status === "ambiguous" || d.status === "unresolved"));
         if (unresolved.length) throw new Error(`ASSET_COVERAGE_UNRESOLVED: ${unresolved.map(d => `${d.kind}:${d.name} (${d.status})`).join("、")}`);
 
         const initialPlan = [
@@ -3707,6 +3718,7 @@ export class DramaPipeline {
                 const name = String(row?.asset_name || row?.name || "").trim();
                 const stableId = String(row.id || row.asset_id || "");
                 if (!kind || !name || !stableId || seen.has(stableId)) continue;
+                if (this.versionedReview() && voiceOnlyAssetIds.has(stableId)) continue;
                 seen.add(stableId);
                 const cardPrompt = String(row?.prompt || "").trim();
                 const desc = String(row?.description || row?.purpose || "").trim();
@@ -4134,6 +4146,29 @@ export class DramaPipeline {
             return Boolean(target && (options.forceRewrite || !isH3Prompt(target.prompt)));
         });
         if (!segments.length) throw new Error("PROMPTS_NO_SEGMENTS: 制作稿还没有可写提示词的段");
+        const promptOpts = this.optionsOf(dramaId);
+        const referenceEvidenceByModel = new Map<string, Promise<ReferenceBudgetEvidence>>();
+        const referenceLimitFor = async (id: string, images: number, tail: boolean) => {
+            const target = this.findCanvasSegment(canvasNodes,id);
+            const owner = target && canvasNodes.find(node=>String(node.id)===target.nodeId);
+            const clip = owner?.metadata?.segments?.find((row:Record<string,unknown>)=>String(row.id)===target?.segmentId);
+            const defaults = this.settingsStore ? h3Defaults(this.settingsStore) : {};
+            // Match actual scheduler policy: a manually selected Clip model wins; otherwise drama defaults apply.
+            const wanted = String(promptOpts.videoModel || "").trim();
+            const saved = String(clip?.selectedVideoModel || "").trim();
+            const override = wanted && !keepsPinnedVideoModel(saved,wanted)
+                ? {selectedVideoModel:wanted,selectedVideoModelEnabled:true,...(promptOpts.referenceLimit!==undefined?{referenceLimit:promptOpts.referenceLimit}:{})}
+                : !wanted && promptOpts.referenceLimit!==undefined ? {referenceLimit:promptOpts.referenceLimit} : {};
+            const params = effectiveH3Runtime(clip || {},override,owner?.metadata || {},defaults,true).params;
+            const model = String(params.selectedVideoModel || "");
+            let evidence:ReferenceBudgetEvidence|undefined;
+            // Images alone prove the multi scenario only at >=2; an unknown future voice sample cannot change that scenario.
+            if (this.versionedReview() && this.settingsStore && images + Number(tail) >= 2) {
+                if (!referenceEvidenceByModel.has(model)) referenceEvidenceByModel.set(model,lookupReferenceBudget(this.settingsStore.get("ai.config"),model));
+                evidence = await referenceEvidenceByModel.get(model);
+            }
+            return ordinaryReferenceBudget(evidence,params.referenceLimit,tail);
+        };
         // The budget and missing-media invariant is checked before even dialogue
         // inference can spend tokens. Complete derivation is filtered through the
         // exact authored override policy, so deliberate exclusions remain respected.
@@ -4148,12 +4183,11 @@ export class DramaPipeline {
             const ordinal = segments.indexOf(pending) + 1;
             if (absent.length) throw new Error(`REFERENCE_BINDINGS_MISSING: 第 ${ordinal} 段缺少 ${absent.map(binding => binding.name || binding.assetId).join("、")} 参考图，未提交提示词撰写`);
             const previousBoundary = rowsOf(director.boundaries).find(boundary => boundary.to === id);
-            const imageLimit = previousBoundary?.tailFrame === true ? 8 : 9;
+            const imageLimit = await referenceLimitFor(id,images.length,previousBoundary?.tailFrame === true);
             if (images.length > imageLimit) throw new Error(`REFERENCE_BINDINGS_OVER_LIMIT: 第 ${ordinal} 段需要 ${images.length} 张参考图（可用 ${imageLimit} 张），全部保留；请调整 Clip 边界或显式选择引用，未提交提示词撰写`);
         }
 
 
-        const promptOpts = this.optionsOf(dramaId);
         const promptRules = promptOpts.storyboardRules || {};
         // 分镜规则 → 段提示词的 style 软约束（与前端手动撰写同源，全自动流水线现在也读设置）。
         const ruleStyle: string[] = [];
@@ -4310,8 +4344,8 @@ export class DramaPipeline {
                 referenceOrder = keptBindings.map(binding => String(binding.id || "")).filter(Boolean);
             }
             const previousBoundary = rowsOf(director.boundaries).find(boundary => boundary.to === segmentId);
-            const imageLimit = previousBoundary?.tailFrame === true ? 8 : 9;
             const enabledImages = bindings.filter(binding => binding.enabled !== false && inferReferenceMediaType(binding) === "image");
+            const imageLimit = await referenceLimitFor(segmentId,enabledImages.length,previousBoundary?.tailFrame === true);
             if (enabledImages.length > imageLimit) throw new Error(`REFERENCE_BINDINGS_OVER_LIMIT: 第 ${index + 1} 段需要 ${enabledImages.length} 张参考图（可用 ${imageLimit} 张），全部保留；请调整 Clip 边界或显式选择引用，未提交提示词撰写`);
             const sceneColorNotes = scenePaletteBlocksForReferences(sceneNodes, bindings, director.assets || {});
             const pictureCount = legend.length;
