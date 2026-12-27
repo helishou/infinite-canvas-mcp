@@ -30,7 +30,7 @@ export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string,opt
         const director=draft.director||{},source=director.source||{};
         const project=episode.canvasId?readRawProject(db.db,episode.canvasId):null;
         const owned=rows(project?.nodes);
-        const frozen=Boolean(raw.archived_at||episode.finalResource||raw.published_json);
+        const frozen=Boolean(raw.archived_at||episode.finalResource||raw.published_json||director.workflow?.finalResource);
         const running=active.some(t=>t.projectId===episode.canvasId);
         const jobs=db.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND status IN ('queued','running','awaiting_review') LIMIT 1").get(episode.id);
         const assets=rows(source.asset_plan).map(plan=>{
@@ -67,11 +67,15 @@ export function auditEpisodeAssetMigration(db:BackendDatabase,dramaId:string,opt
             const candidates=isSharedKind(kind)?catalog.filter(c=>c.kind===kind&&[c.name,...c.aliases].some(n=>norm(n)===norm(name)))
                 .map(c=>({assetId:c.assetId,sourceProjectId:c.sourceProjectId,sourceNodeId:c.sourceNodeId,sourceRole:c.sourceRole})):[];
             const subjects=rows(source.subject_registry).filter(sub=>sub.entityRef?.id===entityId);
-            const pinned=subjects.flatMap(sub=>rows(sub.pictureBindings)).filter(p=>p.selection?.mode==="selected_result");
+            // A borrowed outfit can pin this asset on an entirely different Subject.
+            const pinned=rows(source.subject_registry).flatMap(sub=>rows(sub.pictureBindings).filter(p=>
+                (subjects.includes(sub)||p.assetId===assetId||p.sourceNode?.projectId===episode.canvasId&&p.sourceNode?.nodeId===node?.id)
+                && p.selection?.mode==="selected_result"));
             if(pinned.length)blockers.push("PINNED_PICTURES");
             const consumers=rows(source.shots).filter(shot=>rows(shot.subject_usages).some(u=>rows(source.subject_registry)
                 .some(sub=>sub.id===u.subjectId&&sub.entityRef?.id===entityId))
                 ||(Array.isArray(shot.characters)&&shot.characters.some((c:any)=>(typeof c==="string"?c:c?.id)===entityId))
+                ||rows(shot.subject_usages).some(u=>rows(source.subject_registry).some(sub=>sub.id===u.subjectId&&rows(sub.pictureBindings).some(p=>p.assetId===assetId&&Array.isArray(u.pictureBindingIds)&&u.pictureBindingIds.includes(p.id))))
                 ||shot.scene_id===entityId||director.shotInputs?.[shot.id]?.sceneAssetId===assetId
                 ||director.shotInputs?.[shot.id]?.assetIds?.includes(assetId)).map(s=>String(s.id));
             const status=blockers.length?"blocked":proved?(plan.sharedSource?"already_shared":"verified_source_candidate"):

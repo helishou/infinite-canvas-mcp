@@ -54,7 +54,7 @@ interface Fixture {
     close: () => Promise<void>;
 }
 
-async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void, fixedSlots?:number): Promise<Fixture> {
+async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void, fixedSlots?:number | { dynamicBounds: number[]; incomplete?: boolean }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-force-rewrite-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -113,7 +113,19 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
             res.setHeader("Content-Type", "application/json");
             const send = (data: unknown, status = 200) => { res.statusCode = status; res.end(JSON.stringify(data)); };
 
-            if (req.method === "GET" && url === "/v1/models/fixed") return send({id:"fixed",capability:"video",media_inputs:{images:Array.from({length:fixedSlots??0},(_,i)=>"i"+i)}});
+            if (req.method === "GET" && url === "/v1/models/fixed") {
+                if (typeof fixedSlots === "object") {
+                    if (req.url?.includes("omni_reference_budget=1")) return send({
+                        id:"fixed", requested_model:"fixed", routing_mode:"llm", workflow_capability_provisional:true,
+                        omni_reference_budget:{version:1,scope:"enabled_candidates_total_image_upper_bound",
+                            status:fixedSlots.incomplete?"unverified":"verified",
+                            max_images:Math.max(...fixedSlots.dynamicBounds),
+                            candidates:fixedSlots.dynamicBounds.map((n,i)=>({workflow:"candidate-"+i,status:"verified",max_images:n}))}
+                    });
+                    return send({error:{code:"workflow_revision_unavailable",message:"dynamic"}},409);
+                }
+                return send({id:"fixed",capability:"video",media_inputs:{images:Array.from({length:fixedSlots??0},(_,i)=>"i"+i)}});
+            }
             if (req.method === "GET" && url === `/drama/episodes/${EP}`) {
                 state.episodeReads += 1;
                 return send({ ok: true, episode: { id: EP, dramaId: DRAMA, title: "第1集" }, canvas: { id: CANVAS, nodes: canvasNodes } });
@@ -468,3 +480,43 @@ test("one missing required image must not be ignored because other pictures exis
     try {await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 3 张参考图（可用 2 张）/);assert.equal(f.state.generationCalls,0);assert.equal(f.state.ops.length,0);}
     finally{await f.close();}
  });
+
+test("dynamic union upper bound stops writer before text generation; incomplete proof is advisory only",async()=>{
+    const f=await fixture(undefined,"fixture",undefined,{dynamicBounds:[1,2]});
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 3 张参考图（可用 2 张）/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally{await f.close();}
+    for(const budget of [{dynamicBounds:[1,4]},{dynamicBounds:[1,2],incomplete:true}]){
+        const g=await fixture(undefined,"fixture",undefined,budget);
+        try {
+            const result=await (g.p as any).runPrompts(EP,DRAMA,{forceRewrite:true});
+            assert.equal(result.written,1);
+            assert.equal(g.state.generationCalls,1);
+        } finally{await g.close();}
+    }
+});
+
+test("one picture dynamic zero-capacity stops before writer; fixed multi zero does not prove single route",async()=>{
+    const onlyScene=(director:any)=>{
+        director.source.shots[0].characters=[];
+        director.shotInputs["shot-1"].assetIds=[];
+        director.source.utterances=[];
+    };
+    const f=await fixture(undefined,"fixture",onlyScene,{dynamicBounds:[0]});
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 1 张参考图（可用 0 张）/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally{await f.close();}
+    const fixed=await fixture(undefined,"fixture",onlyScene,0);
+    try {
+        // The fixture's writer is still offered the one reference; the multi
+        // route's zero slots must not block the unrelated single-ref route.
+        try { await (fixed.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}); } catch (e) {
+            assert.doesNotMatch(String(e),/REFERENCE_BINDINGS_OVER_LIMIT/);
+        }
+        assert.equal(fixed.state.generationCalls,1);
+    } finally{await fixed.close();}
+});

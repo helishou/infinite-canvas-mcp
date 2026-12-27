@@ -76,9 +76,10 @@ async function planCopy(db:BackendDatabase,dramaId:string,mediaRoot:string|null)
         for(const a of ep.assets){
             if(a.status!=="verified_source_candidate")continue;
             const blockers:string[]=[];
-            // The formal production reader still requires text drafts; do not silently recode a BLOB.
+            // The common decoder is already used above. Legacy projection mirrors still need
+            // their own migration; do not conflate decoding with identity repair.
             if(!source||!isSubjectPromptAssembly(source)||director.sourceHash!==directorHash(source)||
-                typeof raw.draft_json!=="string"||["scenes","shots","clipGroups"].some(k=>Object.hasOwn(draft,k)))blockers.push("SOURCE_FORMAT_REVIEW");
+                ["scenes","shots","clipGroups"].some(k=>Object.hasOwn(draft,k)))blockers.push("SOURCE_FORMAT_REVIEW");
             if(raw.published_version||director?.workflow?.finalResource||director?.executionAuthorized||director?.workflow?.currentWork||
                 Object.keys(director?.workflow?.sceneWorks||{}).length||busy)blockers.push("ACTIVE_OR_FROZEN_SOURCE");
             const node=nodes.find(n=>n.id===a.nodeId),ref=node?.metadata?.sharedAssetReference;
@@ -162,7 +163,7 @@ export async function applyEpisodeCopy(directory:string,dramaId:string,planHash:
     const db=await openCopy(staged,path.join(dir,"runtime"));
     const {EpisodeProductionService}=await import("../drama/production.js");
     const {readRawProject}=await import("../stores/canvas-project-storage.js");
-    const {decodeStoredJson}=await import("../json-storage.js");
+    const {decodeStoredJson,storedJsonText}=await import("../json-storage.js");
     const {resolveExactSharedIdentity}=await import("../drama/shared-identity.js");
     const {sharedSourceOfAsset}=await import("../drama/pipeline-asset-image.js");
     try{
@@ -180,6 +181,17 @@ export async function applyEpisodeCopy(directory:string,dramaId:string,planHash:
         const before=immutable(),service=new EpisodeProductionService(db);
         for(const episodeId of affected){
             const actions=plan.actions.filter(a=>a.episodeId===episodeId),a=actions[0];
+            // The ordinary production service currently reads TEXT. On this disposable
+            // staging DB only, losslessly unwrap the validated draft before the formal edit.
+            // The original BLOB and its uncheckpointed WAL remain in the immutable backup.
+            const encoded=db.db.prepare("SELECT revision,draft_json,published_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId)!;
+            if(typeof encoded.draft_json!=="string"){
+                if(encoded.revision!==a.revision||encoded.published_json!==null||encoded.archived_at!==null)throw Error("Compressed draft is no longer eligible");
+                const text=storedJsonText(encoded.draft_json);
+                if(!same(JSON.parse(text),decodeStoredJson(encoded.draft_json)))throw Error("Draft codec round-trip failed");
+                const updated=db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=? AND revision=? AND draft_json=?").run(text,episodeId,a.revision,encoded.draft_json);
+                if(updated.changes!==1)throw Error("Compressed draft changed before formal edit");
+            }
             const sourceBefore=decodeStoredJson<Row>(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId)!.draft_json).director.source;
             const expected=structuredClone(sourceBefore);
             const canvasBefore=readRawProject(db.db,a.canvasId);

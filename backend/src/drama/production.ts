@@ -1,3 +1,4 @@
+import { decodeStoredJson } from "../json-storage.js";
 import { resolveExactSharedIdentity, searchSharedIdentityCandidates } from "./shared-identity.js";
 import { assetCoverage } from "./asset-coverage.js";
 import { auditEpisodeAssetMigration } from "./episode-asset-migration-audit.js";
@@ -1740,8 +1741,18 @@ export class EpisodeProductionService {
     diagnoseDramaAssetCoverage(dramaId: string, catalogOnly = false) {
         if (!this.db.isDramaProject(dramaId)) throw Object.assign(new Error("剧目不存在"), { code: "DRAMA_NOT_FOUND" });
         const episodes = (catalogOnly ? [] : this.db.listDramaEpisodes(dramaId)).map(episode => {
-            const production = this.get(episode.id, true, false);
-            const director = production.draft.director;
+            // Inspect persisted source directly; a corrupt/legacy row cannot make the
+            // whole-drama coverage report fail or masquerade as a valid empty draft.
+            const raw = this.db.db.prepare("SELECT draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episode.id);
+            let director: EpisodeProductionData["director"] = undefined;
+            let issue: string | undefined;
+            try {
+                const draft = raw ? decodeStoredJson<EpisodeProductionData>(raw.draft_json) : undefined;
+                if (raw && (!draft || typeof draft !== "object" || Array.isArray(draft))) throw Error("Invalid draft record");
+                director = draft?.director;
+                if (director && (!director.source || typeof director.source !== "object" || Array.isArray(director.source))) throw Error("Invalid director source");
+            }
+            catch { issue = "CORRUPT_DRAFT"; director = undefined; }
             const demands = assetCoverage(director?.source || {}, director?.shotInputs || {});
             for (const demand of demands) {
                 if (!demand.shared || !demand.assetId) continue;
@@ -1749,7 +1760,7 @@ export class EpisodeProductionService {
                 const proof = resolveExactSharedIdentity(this.db, { ...plan?.sharedSource, consumerOwner: { kind: "episode", id: episode.id }, kind: demand.kind });
                 if (proof.status !== "resolved") { demand.shared = false; demand.status = proof.status === "ambiguous" ? "ambiguous" : "unresolved"; }
             }
-            return { episodeId: episode.id, episodeNumber: episode.episodeNumber, archived: Boolean(production.archivedAt), demands,
+            return { episodeId: episode.id, episodeNumber: episode.episodeNumber, archived: Boolean(raw?.archived_at), demands, ...(issue ? {issue} : {}),
                 counts: { character: demands.filter(d => d.kind === "character").length, scene: demands.filter(d => d.kind === "scene").length,
                     prop: demands.filter(d => d.kind === "prop").length, registered: demands.filter(d => d.status === "registered").length,
                     shared: demands.filter(d => d.shared).length, unresolved: demands.filter(d => d.requiresImage && d.status !== "registered").length } };

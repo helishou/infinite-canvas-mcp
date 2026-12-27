@@ -14,7 +14,7 @@ import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/productio
 import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { fileHash } from "./shared-identity-plan.js";
 import { businessHash } from "./shared-identity-rehearsal.js";
-import { compressStoredJsonText } from "../json-storage.js";
+import { compressStoredJsonText,decodeStoredJson } from "../json-storage.js";
 import { readRawProject } from "../stores/canvas-project-storage.js";
 const script=fileURLToPath(new URL("./episode-asset-rehearsal.ts",import.meta.url));
 const scope="drama";
@@ -65,8 +65,7 @@ function fixture(t:test.TestContext){
 test("CLI copy-only rehearsal: exact candidate adopts via formal edit, rejects all unsafe candidates, independent/archive/history/original and media unchanged",t=>{
     const f=fixture(t),before=businessHash(f.db.db),dbHash=fileHash(f.source),walHash=fileHash(f.source+"-wal"),mediaHash=fileHash(f.media);
     const p=f.prep(),plan=JSON.parse(fs.readFileSync(path.join(f.workspace,"plan.json"),"utf8"));
-    assert.deepEqual(plan.actions.map((a:any)=>a.episodeId),["exact"],JSON.stringify(plan.reports));
-    assert.ok(plan.reports.episodes.find((e:any)=>e.episodeId==="compressed").assets[0].rehearsalBlockers.includes("SOURCE_FORMAT_REVIEW"));
+    assert.deepEqual(plan.actions.map((a:any)=>a.episodeId),["exact","compressed"],JSON.stringify(plan.reports));
     const args=["--workspace",f.workspace,"--drama",scope,"--expect-hash",p.planHash,"--backup",p.backupHash];
     const result=f.run("apply",...args);assert.equal(result.status,0,result.stderr);
     const copy=new DatabaseSync(path.join(f.workspace,"applied.sqlite"),{readOnly:true});
@@ -75,7 +74,14 @@ test("CLI copy-only rehearsal: exact candidate adopts via formal edit, rejects a
         const draft=JSON.parse(String(row.draft_json)),old=JSON.parse(String(f.db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='exact'").get()!.draft_json));
         assert.equal(row.revision,2);assert.deepEqual(draft.director.source.asset_plan[0],{...old.director.source.asset_plan[0],sharedSource:f.tuple});
         assert.deepEqual(draft.director.source.subject_registry,old.director.source.subject_registry);
-        assert.deepEqual(copy.prepare("SELECT * FROM episode_productions WHERE episode_id!='exact' ORDER BY episode_id").all(),f.db.db.prepare("SELECT * FROM episode_productions WHERE episode_id!='exact' ORDER BY episode_id").all());
+        assert.deepEqual(copy.prepare("SELECT * FROM episode_productions WHERE episode_id NOT IN ('exact','compressed') ORDER BY episode_id").all(),f.db.db.prepare("SELECT * FROM episode_productions WHERE episode_id NOT IN ('exact','compressed') ORDER BY episode_id").all());
+        const compressedBefore=f.db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='compressed'").get()!.draft_json;
+        assert.ok(compressedBefore instanceof Uint8Array);
+        const compressedAfter=copy.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id='compressed'").get()!;
+        assert.equal(compressedAfter.revision,2);
+        const expectedCompressed=decodeStoredJson<any>(compressedBefore).director.source;
+        expectedCompressed.asset_plan[0].sharedSource=f.tuple;
+        assert.deepEqual(decodeStoredJson<any>(compressedAfter.draft_json).director.source,expectedCompressed);
         assert.equal(copy.prepare("SELECT count(*) n FROM episode_production_operations WHERE episode_id='exact'").get()!.n,1);
         const raw=readRawProject(copy,"canvas-exact")!.nodes!;assert.equal(raw.length,1);assert.equal((raw[0] as any).id,"node");
         assert.deepEqual((raw[0] as any).position,{x:100,y:20});

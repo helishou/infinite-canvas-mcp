@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {createServer} from "node:http";
 import {once} from "node:events";
-import {lookupReferenceBudget,ordinaryReferenceBudget,fixedImageCapacity} from "./model-reference-budget.js";
+import {lookupReferenceBudget,ordinaryReferenceBudget,fixedImageCapacity,dynamicImageCapacity} from "./model-reference-budget.js";
 import type {EngineModelInfo} from "../canvas/engine-client.js";
 const descriptor=(images:string[],extra:Partial<EngineModelInfo>={}):EngineModelInfo => ({id:"movie",capability:"video",fields:[],outputNodes:[],runTarget:"local",imageInput:{counts:[],fieldIds:[]},mediaInputs:{images,videos:[],audios:[]},reportedMediaSlots:{images:true,videos:true,audios:true},...extra});
 test("capacity distinguishes named finite slots, duplicate slots, arrays and dynamic catalogs",()=>{
@@ -32,4 +32,16 @@ test("read-only discovery uses the selected engine identity and multi-input scen
     status=503;response={error:{message:"offline"}};
     assert.equal((await lookupReferenceBudget(config,"")).status,"unverified");
     assert.ok(requests.every(r=>r.startsWith("GET ")));
+});
+
+test("dynamic union requires complete versioned candidate bounds for the same model",()=>{
+    const proof={id:"real",requested_model:"real",routing_mode:"llm",workflow_capability_provisional:true,
+        omni_reference_budget:{version:1,scope:"enabled_candidates_total_image_upper_bound",status:"verified",max_images:4,
+            candidates:[{workflow:"a",status:"verified",max_images:2},{workflow:"b",status:"verified",max_images:4}]}};
+    assert.deepEqual(dynamicImageCapacity(proof,"real"),{limit:4,dynamicCandidateCount:2});
+    assert.equal(dynamicImageCapacity(proof,"other"),undefined);
+    for(const fields of [{max_images:3},{version:2},{status:"unverified"},
+        {candidates:[]},{candidates:[{workflow:"tela",status:"unverified",max_images:4}]},
+        {candidates:[{workflow:"a",status:"verified",max_images:4},{workflow:"a",status:"verified",max_images:1}]}
+    ])assert.equal(dynamicImageCapacity({...proof,omni_reference_budget:{...proof.omni_reference_budget,...fields}},"real"),undefined);
 });

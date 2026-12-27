@@ -1,4 +1,4 @@
-import { resolveExactSharedIdentity, identityAt, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity } from "../drama/shared-identity.js";
+import { resolveExactSharedIdentity, identityAt, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity, searchSharedIdentityCandidates } from "../drama/shared-identity.js";
 import crypto from "node:crypto";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { entityImageTarget } from "./image-result-slots.js";
@@ -19,6 +19,9 @@ import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimar
 
 export type AssetWriteCommand = {
     operationId?: string;
+    createOnly?: boolean;
+    creationIntent?: "automatic-shared-registration" | "manual";
+    onReplay?: () => void;
     canvasSource?: { projectId: string; nodeId: string };
     discardLocal?: boolean;
     resolveConflicts?: "local";
@@ -782,16 +785,59 @@ export function replayLibraryWrite(db: BackendDatabase, operationId: string, fin
 }
 
 export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: AssetWriteCommand = {}): Asset {
+    // The HTTP preflight cannot serialize two backends sharing a SQLite file.
+    // Hold the write lock across replay, existence/candidate checks, identity
+    // registration, node materialization and receipt. Do not impose the automatic
+    // no-guess policy on manually created independent same-name assets.
+    if (command.createOnly && !command.withinTransaction) {
+        const commits: CanvasCommit[] = [];
+        db.db.exec("BEGIN IMMEDIATE");
+        let saved: Asset;
+        try {
+            saved = writeDramaAsset(db, asset, { ...command, withinTransaction: true, deferredCommits: commits });
+            db.db.exec("COMMIT");
+        } catch (error) {
+            db.db.exec("ROLLBACK");
+            throw error;
+        }
+        for (const commit of commits) db.notifyCanvasCommit(commit);
+        return saved;
+    }
     const requestedAsset = asset;
     const operationId = command.operationId || crypto.randomUUID();
-    const fingerprint = commandFingerprint(command.request || { asset: requestedAsset, canvasSource: command.canvasSource, discardLocal: command.discardLocal, resolveConflicts: command.resolveConflicts, assetBase: command.assetBase });
+    const fingerprint = commandFingerprint(command.request || { asset: requestedAsset, canvasSource: command.canvasSource, discardLocal: command.discardLocal, resolveConflicts: command.resolveConflicts, assetBase: command.assetBase, createOnly: command.createOnly, creationIntent: command.creationIntent });
     // Before inspecting the current owner or source, resolve the immutable
     // command receipt. In particular a replay must never relocate a source.
     if (command.operationId) {
         const replay = replayLibraryWrite(db, operationId, fingerprint);
-        if (replay) return replay;
+        if (replay) { command.onReplay?.(); return replay; }
     }
     const existing = rawAsset(db, asset.id);
+    if (command.creationIntent === "automatic-shared-registration" && !command.createOnly)
+        throw collaborationError("SHARED_SOURCE_CONFLICT", "自动共享登记必须使用仅创建模式");
+    if (command.createOnly) {
+        if (existing) throw collaborationError("FIELD_CONFLICT", "素材已存在，请刷新后编辑");
+        // Older pipeline callers only provided source + createOnly. Manual
+        // imports now explicitly opt out while retaining their provenance.
+        const automatic = command.creationIntent === "automatic-shared-registration"
+            || (command.creationIntent === undefined && asset.source === "pipeline" && isSharedKind(asset.kind));
+        if (automatic) {
+            if (!isSharedKind(asset.kind) || !asset.dramaId || !db.isDramaProject(asset.dramaId) || command.canvasSource || command.discardLocal)
+                throw collaborationError("SHARED_SOURCE_CONFLICT", "自动共享登记必须创建剧目内的新源");
+            const shared = ensureProductionCanvas(db, "shared-assets", asset.dramaId, undefined, true).project.id;
+            const alias = db.db.prepare("SELECT canonical_asset_id FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type='asset' AND alias_project_id='' AND alias_id=?")
+                .get(asset.dramaId, asset.kind, asset.id);
+            const candidates = searchSharedIdentityCandidates(db, { consumerOwner: { kind: "canvas", id: shared }, kind: asset.kind });
+            if (alias || candidates.some(c => c.assetId === asset.id))
+                throw collaborationError("SHARED_SOURCE_CONFLICT", `SHARED_SOURCE_CONFLICT: ${asset.id} 已有共享身份，请明确核对来源`);
+            const norm = (name: unknown) => typeof name === "string" ? name.normalize("NFKC").trim().toLocaleLowerCase() : "";
+            const aliases = Array.isArray(asset.data?.aliases) ? asset.data.aliases : [];
+            const wanted = new Set([asset.title, asset.data?.name, ...aliases].map(norm).filter(Boolean));
+            if (!wanted.size) throw collaborationError("SHARED_SOURCE_CONFLICT", "自动共享登记缺少名称");
+            if (candidates.some(c => [c.name, ...c.aliases].some(n => wanted.has(norm(n)))))
+                throw collaborationError("SHARED_SOURCE_AMBIGUOUS", `SHARED_SOURCE_AMBIGUOUS: ${asset.kind}:${asset.title} 已有同名或别名来源，请明确选择`);
+        }
+    }
     let source = sourceOf(existing);
     // A canvas publishes content only; concurrent directory edits belong to the library UI.
     if (existing && command.canvasSource) asset = { ...asset, tags: existing.tags, folderId: existing.folderId, note: existing.note, source: existing.source,

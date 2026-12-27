@@ -201,6 +201,11 @@ export class CanvasEngineClient {
         }
     }
 
+    /** Read-only union capacity evidence, never resolves or pins a dynamic route. */
+    async omniReferenceBudget(name: string): Promise<unknown> {
+        return this.request<unknown>(`/v1/models/${encodeURIComponent(name)}?omni_reference_budget=1`, { cache: "no-store", redirect: "error" });
+    }
+
     async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
             id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];

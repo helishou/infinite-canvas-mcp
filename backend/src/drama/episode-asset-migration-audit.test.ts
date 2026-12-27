@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {BackendDatabase} from "../db.js";
 import {ensureProductionCanvas} from "./production-canvas.js";
 import {sourceOf} from "../canvas/drama-asset-library.js";
+import {EpisodeProductionService} from "./production.js";
+import {compressStoredJsonText} from "../json-storage.js";
 import {auditEpisodeAssetMigration} from "./episode-asset-migration-audit.js";
 test("legacy audit confirms exact identity, never merges names, freezes archived/published jobs and writes nothing",t=>{
     const db=new BackendDatabase(":memory:");t.after(()=>db.close());
@@ -24,6 +26,13 @@ test("legacy audit confirms exact identity, never merges names, freezes archived
         if(mode==="busy")db.createTask("task","canvas-image",{projectId:canvas,nodeId:"node"},{projectId:canvas,nodeId:"node"});
     };
     seed("same-name","name");seed("exact","proof");seed("old","frozen");seed("in-flight","busy");
+    seed("compressed-final","proof");seed("borrowed-pin","proof");
+    const read=(id:string)=>JSON.parse(String(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(id)!.draft_json));
+    const final=read("compressed-final");final.director.workflow={finalResource:{storageKey:"video:final"}};
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(compressStoredJsonText(JSON.stringify(final)),"compressed-final");
+    const borrowed=read("borrowed-pin");borrowed.director.source.subject_registry=[{id:"borrower",entityRef:{id:"another"},pictureBindings:[{id:"clothing",assetId:"local",selection:{mode:"selected_result",resultId:"look"}}]}];
+    borrowed.director.source.shots=[{id:"borrowed-shot",subject_usages:[{subjectId:"borrower",pictureBindingIds:["clothing"]}]}];
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(borrowed),"borrowed-pin");
     const snapshot=()=>JSON.stringify(["episode_productions","canvas_nodes","shared_asset_identities","shared_asset_aliases"].map(table=>db.db.prepare("SELECT * FROM "+table+" ORDER BY rowid").all()));
     const before=snapshot(),result=auditEpisodeAssetMigration(db,"drama");
     const get=(id:string)=>result.episodes.find(e=>e.episodeId===id)!.assets[0];
@@ -32,5 +41,17 @@ test("legacy audit confirms exact identity, never merges names, freezes archived
     assert.deepEqual(get("exact").shotIds,["shot"]);
     assert.ok(get("old").blockers.includes("FROZEN_OR_PUBLISHED"));
     assert.ok(get("in-flight").blockers.includes("ACTIVE_WORK"));
+    assert.ok(get("compressed-final").blockers.includes("FROZEN_OR_PUBLISHED"));
+    assert.ok(get("borrowed-pin").blockers.includes("PINNED_PICTURES"));
+    assert.deepEqual(get("borrowed-pin").shotIds,["borrowed-shot"]);
     assert.equal(snapshot(),before);
+    // The standalone coverage endpoint must decode old BLOBs and isolate malformed rows.
+    seed("corrupt","name");
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='corrupt'").run(new Uint8Array([1,2,3]));
+    const coverageBefore=snapshot();
+    const coverage=new EpisodeProductionService(db).diagnoseDramaAssetCoverage("drama");
+    assert.equal(coverage.episodes.find(e=>e.episodeId==="corrupt")?.issue,"CORRUPT_DRAFT");
+    assert.equal(coverage.episodes.find(e=>e.episodeId==="compressed-final")?.demands.length,1);
+    assert.equal(coverage.episodes.find(e=>e.episodeId==="exact")?.demands.length,1);
+    assert.equal(snapshot(),coverageBefore);
 });

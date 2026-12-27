@@ -74,7 +74,7 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
   });
   const assetError = (res: Response, error: unknown) => {
     const value = error as Error & { code?: string; consumers?: unknown; conflictTargets?: unknown; committed?: boolean; assetId?: string; operationId?: string };
-    res.status(value.code === "ASSET_RECEIPT_TARGET_MISSING" ? 410 : ["FIELD_CONFLICT", "ASSET_IN_USE", "OPERATION_ID_REUSED", "ASSET_SOURCE_CHANGED"].includes(value.code || "") ? 409 : 400)
+    res.status(value.code === "ASSET_RECEIPT_TARGET_MISSING" ? 410 : ["FIELD_CONFLICT", "ASSET_IN_USE", "OPERATION_ID_REUSED", "ASSET_SOURCE_CHANGED", "SHARED_SOURCE_AMBIGUOUS", "SHARED_SOURCE_CONFLICT"].includes(value.code || "") ? 409 : 400)
       .json({ ok: false, code: value.code || "INVALID_ASSET", error: value.message, consumers: value.consumers, conflictTargets: value.conflictTargets, committed: value.committed, assetId: value.assetId, operationId: value.operationId });
   };
   // Read-only recovery never copies a stale asset snapshot back into the library.
@@ -97,24 +97,25 @@ export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, event
     assetWriteContextSchema.parse(body);
   };
   app.post(ASSET_LIBRARY_PATH, (req, res) => {
-    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, ...asset } = req.body;
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, creationIntent, ...asset } = req.body;
     if (!asset?.id) return void res.status(400).json({ ok: false, error: "asset.id 必填" });
     try {
       verifyContext(req.body);
       const replay = operationId && replayLibraryWrite(db, operationId, commandFingerprint(req.body));
       if (replay) return void sendWrite(res, replay, operationId, true, 201);
       const current = db.getAssetRecord(asset.id);
-      if (createOnly === true && current) throw Object.assign(new Error("素材已存在，请刷新后编辑"),{code:"FIELD_CONFLICT"});
       if (sourceOf(current) && asset.dramaId !== undefined && asset.dramaId !== current?.dramaId)
         throw new Error("共享资产剧目归属请使用单项编辑入口；拒绝旧资产列表覆盖共享来源");
-      const result = db.upsertAsset(asset as Asset, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: req.body } as AssetWriteCommand);
-      sendWrite(res, result, operationId, false, 201);
+      let replayed = false;
+      const result = db.upsertAsset(asset as Asset, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, createOnly: createOnly === true, creationIntent, request: req.body, onReplay: () => { replayed = true; } } as AssetWriteCommand);
+      sendWrite(res, result, operationId, replayed, 201);
     } catch (error) { assetError(res, error); }
   });
   app.patch(ASSET_LIBRARY_ITEM_ROUTE, (req, res) => {
-    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, ...patch } = req.body;
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, expectedFields, createOnly, creationIntent, ...patch } = req.body;
     try {
       verifyContext(req.body);
+      if (creationIntent !== undefined) throw new Error("创建意图仅适用于新建素材");
       const id = String(req.params.id);
       if (patch.id !== undefined && patch.id !== id) throw new Error("请求中的素材 ID 与路径不一致");
       const request = { ...req.body, id };

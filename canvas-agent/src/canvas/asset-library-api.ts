@@ -35,6 +35,7 @@ export const assetWriteContextSchema = z.object({
     resolveConflicts: z.literal("local").optional(),
     expectedFields: z.record(z.unknown()).optional(),
     createOnly: z.boolean().optional(),
+    creationIntent: z.enum(["automatic-shared-registration", "manual"]).optional(),
     assetBase: z.object({ title: z.string(), data: z.record(z.unknown()) }).optional(),
 });
 export type AssetWriteContext = z.infer<typeof assetWriteContextSchema>;

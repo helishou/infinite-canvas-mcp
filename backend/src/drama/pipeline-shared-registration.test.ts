@@ -139,3 +139,97 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     (pipeline as any).request=originalRequest; (pipeline as any).getProduction=originalGet;
 
 });
+
+// The losing HTTP backend runs in a different process. Its preflight read must
+// occur before the winner commits and its authoritative check after that commit.
+test("a cross-process createOnly registration rejects names and aliases without merging; exact replay and manual names remain valid", {timeout:30_000}, async t => {
+    const { fork } = await import("node:child_process");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shared-registration-race-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const db = new BackendDatabase(file);
+    t.after(() => { db.close(); fs.rmSync(dir, { recursive:true, force:true }); });
+    db.upsertCanvasFolder({ id:"drama", name:"共享", isDrama:true, createdAt:new Date().toISOString() });
+    const shared = ensureProductionCanvas(db,"shared-assets","drama").project.id;
+    const { fileURLToPath } = await import("node:url");
+    const sourceFile = fileURLToPath(new URL("./pipeline-shared-registration-race.fixture.ts",import.meta.url));
+    const child = fork(sourceFile, [file], { execArgv:["--import","tsx"], stdio:["ignore","ignore","inherit","ipc"] });
+    t.after(async () => { if (child.exitCode === null) { child.kill(); await once(child,"exit"); } });
+    const waitMessage = async () => (await once(child,"message"))[0] as Record<string,any>;
+    const ready = await waitMessage();
+    const base = "http://127.0.0.1:"+ready.port;
+    const make = (id:string, name:string, aliases:string[] = [], source = "pipeline", kind = "character") => ({
+        id, kind, dramaId:"drama", title:name, coverUrl:"", tags:[], folderId:null, note:null,
+        source, metadata:{}, data:{name,aliases,description:"original"}, createdAt:"2026-01-01T00:00:00.000Z", updatedAt:"2026-01-01T00:00:00.000Z",
+        createOnly:true, operationId:id+"-write",
+    });
+    const post = async (body:any) => {
+        const res = await fetch(base+"/canvas/assets",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+        return {status:res.status, body:await res.json() as any};
+    };
+    const write = (body:any) => {
+        const {createOnly,creationIntent,operationId,...asset} = body;
+        return db.upsertAsset(asset, {createOnly,creationIntent,operationId,request:body,withinTransaction:true,deferredCommits:[]});
+    };
+    const compete = async (winner:any, loser:any) => {
+        db.db.exec("BEGIN IMMEDIATE");
+        try {
+            const armed = waitMessage();
+            child.send({watchId:loser.id});
+            assert.equal((await armed).armed,loser.id);
+            const observed = waitMessage();
+            const response = post(loser);
+            // Child has observed an absent asset under its independent connection.
+            assert.equal((await observed).preflight,loser.id);
+            write(winner);
+            db.db.exec("COMMIT");
+            return await response;
+        } catch (error) {
+            if(db.db.isTransaction) db.db.exec("ROLLBACK");
+            throw error;
+        }
+    };
+    const first = make("winner","医生",["医师"]);
+    const nameConflict = await compete(first,make("loser","　医生　"));
+    assert.equal(nameConflict.status,409);
+    assert.equal(nameConflict.body.code,"SHARED_SOURCE_AMBIGUOUS");
+    assert.equal(db.getAssetRecord("loser"),null);
+
+    const aliasConflict=await compete(make("doctor2","李医生",["Dr. Li"]),make("alias-loser","Ｄｒ． Ｌｉ"));
+    assert.equal(aliasConflict.status,409);
+    assert.equal(aliasConflict.body.code,"SHARED_SOURCE_AMBIGUOUS");
+    assert.equal(db.getAssetRecord("alias-loser"),null);
+    const sameId = {...make("same-id","护士"),creationIntent:"automatic-shared-registration"};
+    const losingUpdate = {...sameId,operationId:"different-operation",data:{...sameId.data,description:"must not overwrite"}};
+    const conflict=await compete(sameId,losingUpdate);
+    assert.equal(conflict.status,409);
+    assert.equal(conflict.body.code,"FIELD_CONFLICT");
+    assert.equal(db.getAsset("same-id")?.data.description,"original");
+
+    const sameReceipt=make("replay","院长");
+    const replay=await compete(sameReceipt,sameReceipt);
+    assert.equal(replay.status,201);
+    assert.equal(replay.body.replayed,true);
+
+    // Explicit independent identities, different types, and unrelated names still work.
+    assert.equal((await post(make("manual","医生",[],"manual"))).status,201);
+    assert.equal((await post({...make("imported","医生"),creationIntent:"manual"})).status,201);
+    assert.equal(db.getAssetRecord("imported")?.source,"pipeline");
+    assert.equal((await post(make("different-kind","医生",[],"pipeline","scene"))).status,201);
+    assert.equal((await post(make("independent","护士长"))).status,201);
+    const registered=db.db.prepare("SELECT canonical_asset_id FROM shared_asset_identities WHERE source_drama_id=? ORDER BY canonical_asset_id").all("drama").map(r=>r.canonical_asset_id);
+    const expected=["doctor2","different-kind","independent","imported","manual","replay","same-id","winner"].sort();
+    assert.deepEqual(registered,[...expected]);
+    assert.equal((db.getCanvasProject(shared)?.nodes || []).length,expected.length);
+    assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM shared_library_receipts").get()?.n,expected.length);
+    assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM shared_asset_aliases").get()?.n,0);
+    // An existing evidence-backed alias ID is already owned even if its old
+    // directory row is absent and the incoming name differs completely.
+    db.db.prepare("INSERT INTO shared_asset_aliases(source_drama_id,kind,alias_type,alias_project_id,alias_id,canonical_asset_id,evidence) VALUES(?,?,'asset','',?,?,?)")
+        .run("drama","character","historic-id","winner","fixture-exact-proof");
+    const historical = await post(make("historic-id","完全不同的名称"));
+    assert.equal(historical.status,409);
+    assert.equal(historical.body.code,"SHARED_SOURCE_CONFLICT");
+    assert.equal(db.getAssetRecord("historic-id"),null);
+    assert.equal(db.db.prepare("SELECT canonical_asset_id FROM shared_asset_aliases WHERE alias_id=?").get("historic-id")?.canonical_asset_id,"winner");
+    assert.equal(db.getAsset("winner")?.data.name,"医生");
+});

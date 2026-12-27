@@ -3403,10 +3403,10 @@ export class DramaPipeline {
             ? await lookupReferenceBudget(this.settingsStore.get("ai.config"), String(scriptOpts.videoModel || "")) : undefined;
         // A 0/1-multi route cannot prove the separate single-reference route's capacity.
         // Keep its exact validation for actual segment inputs rather than rejecting every single-picture storyboard.
-        const planningEvidence = referenceEvidence?.limit !== undefined && referenceEvidence.limit < 2 ? undefined : referenceEvidence;
+        const planningEvidence = referenceEvidence?.limit !== undefined && referenceEvidence.limit < 2 && !referenceEvidence.dynamicCandidateCount ? undefined : referenceEvidence;
         const referenceBudget = ordinaryReferenceBudget(planningEvidence, scriptOpts.referenceLimit, false);
         if (this.versionedReview() && referenceEvidence?.status === "verified") this.store.log(dramaId,
-            `工作流 ${referenceEvidence.workflow} 多参考图片槽 ${referenceEvidence.limit}，总图片预算 ${referenceBudget}（同场衔接预留尾帧，实际按段复核）`,"info",episodeId);
+            `${referenceEvidence.dynamicCandidateCount ? `全能模型 ${referenceEvidence.dynamicCandidateCount} 个启用候选的图片数上界` : `工作流 ${referenceEvidence.workflow} 多参考图片槽`} ${referenceEvidence.limit}，总图片预算 ${referenceBudget}（同场衔接预留尾帧，实际按段复核）`,"info",episodeId);
         const plan = planChapterStoryboard({
             chapterId: episodeId,
             scenes: planScenes,
@@ -3626,7 +3626,7 @@ export class DramaPipeline {
             const asset = { id, kind, dramaId, title: plan.asset_name, coverUrl: "", tags: [], folderId: null, note: null,
                 source: "pipeline", metadata: {}, data: { name: plan.asset_name, description: plan.description,
                     ...(kind === "character" ? { aliases: op.registryEntity?.identity?.aliasNames || [], voiceDescription: op.registryEntity?.voice_description || "", images: [], primaryIndex: 0 } : {}) },
-                createdAt: now, updatedAt: now, createOnly: true, operationId: randomUUID() };
+                createdAt: now, updatedAt: now, createOnly: true, creationIntent: "automatic-shared-registration", operationId: randomUUID() };
             try { await this.request("POST", "/canvas/assets", asset); }
             catch (error) {
                 // A lost write or concurrent creation is recoverable by rereading the exact ID,
@@ -4162,10 +4162,15 @@ export class DramaPipeline {
             const params = effectiveH3Runtime(clip || {},override,owner?.metadata || {},defaults,true).params;
             const model = String(params.selectedVideoModel || "");
             let evidence:ReferenceBudgetEvidence|undefined;
-            // Images alone prove the multi scenario only at >=2; an unknown future voice sample cannot change that scenario.
-            if (this.versionedReview() && this.settingsStore && images + Number(tail) >= 2) {
+            // Images alone prove the fixed multi scenario only at >=2. The
+            // dynamic union, however, bounds every scenario without selecting one.
+            if (this.versionedReview() && this.settingsStore) {
                 if (!referenceEvidenceByModel.has(model)) referenceEvidenceByModel.set(model,lookupReferenceBudget(this.settingsStore.get("ai.config"),model));
-                evidence = await referenceEvidenceByModel.get(model);
+                const candidate = await referenceEvidenceByModel.get(model);
+                if (images + Number(tail) >= 2 || candidate?.dynamicCandidateCount) evidence = candidate;
+            }
+            if (tail && evidence?.status === "verified" && evidence.limit === 0) {
+                throw new Error("REFERENCE_BINDINGS_OVER_LIMIT: 当前模型所有可核实候选的图片槽上界为 0，无法保留接续尾帧，未提交提示词撰写");
             }
             return ordinaryReferenceBudget(evidence,params.referenceLimit,tail);
         };

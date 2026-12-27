@@ -351,7 +351,7 @@ export const useAssetStore = create<AssetStore>()((set, get) => ({
             addAsset: async (asset) => {
                 const now = new Date().toISOString();
                 const id = asset.id || nanoid();
-                await saveLibraryAsset({ ...asset, id, createdAt: now, updatedAt: now } as Asset, {createOnly:true,operationId:nanoid()});
+                await saveLibraryAsset({ ...asset, id, createdAt: now, updatedAt: now } as Asset, {createOnly:true,creationIntent:"manual",operationId:nanoid()});
                 return id;
             },
             updateAsset: async (id, patch, base, resolveConflicts) => {
@@ -389,7 +389,7 @@ export const useAssetStore = create<AssetStore>()((set, get) => ({
                 for (const asset of dedupeAssetSources(migrateAssetsInPlace(assets))) {
                     const base=before.get(asset.id);
                     if(base) await get().updateAsset(asset.id,asset,base);
-                    else await saveLibraryAsset(asset,{createOnly:true,operationId:nanoid()});
+                    else await saveLibraryAsset(asset,{createOnly:true,creationIntent:"manual",operationId:nanoid()});
                 }
             },
             addFolder: async (name, parentId = null) => {
