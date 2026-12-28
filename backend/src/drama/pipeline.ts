@@ -954,6 +954,16 @@ export function registerStoryboardSubjects(
         if (!bindingId) return { subjectId, presentation };
         return { subjectId, presentation, referencePurpose: [purpose], pictureBindingIds: [bindingId] };
     };
+    const sceneSubjectFor = (key: string) => {
+        if (subjects.get(key)?.kind === "scene") return key;
+        const matched = rowsOf(source.asset_plan).filter(plan =>
+            String(plan.kind || plan.asset_kind || "").toLowerCase() === "scene"
+            && String(plan.id || plan.asset_id || "") === key);
+        const entityId = matched.length === 1 ? String(matched[0].entity_id || "") : "";
+        if (subjects.get(entityId)?.kind === "scene") return entityId;
+        const base = key.replace(/#\d+$/, "");
+        return base !== key && subjects.get(base)?.kind === "scene" ? base : "";
+    };
     for (const op of ops) {
         if (op.type !== "replace_director_scene_storyboard") continue;
         const shotInputs = (op.shotInputs || {}) as Record<string, any>;
@@ -965,8 +975,15 @@ export function registerStoryboardSubjects(
             for (const raw of Array.isArray(shot.offscreen_character_ids) ? shot.offscreen_character_ids.map(String) : []) {
                 if (subjects.get(raw)?.kind === "character" && !usages.some(u => u.subjectId === raw)) usages.push({ subjectId: raw, presentation: "offscreen_voice" });
             }
-            const sceneId = String(shot.scene_id || "");
-            if (subjects.has(sceneId)) usages.push(usageOf(sceneId, "state_context", "environment"));
+            // scene_id identifies the script occurrence, not necessarily
+            // the actual on-screen environment. The planner writes a concrete
+            // scene entity or asset ID in shotInputs.sceneAssetId.
+            const sceneInput = String(shotInputs[String(shot.id || "")]?.sceneAssetId || "").trim();
+            // A known explicit scene must never acquire the occurrence's
+            // environment Picture instead. Leave unresolvable overrides to
+            // the existing coverage diagnostics and legacy resolver.
+            const sceneId = sceneInput ? sceneSubjectFor(sceneInput) : sceneSubjectFor(String(shot.scene_id || ""));
+            if (sceneId) usages.push(usageOf(sceneId, "state_context", "environment"));
             const assetIds = shotInputs[String(shot.id || "")]?.assetIds;
             for (const raw of Array.isArray(assetIds) ? assetIds.map(String) : []) {
                 if (subjects.has(raw)) usages.push(usageOf(raw, "visible", "prop"));

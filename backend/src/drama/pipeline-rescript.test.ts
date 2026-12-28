@@ -683,6 +683,47 @@ test("造型绑定指向本集实体节点，并在镜头 usage 里选中对应�
     assert.deepEqual(resolved.issues, []);
 });
 
+test("重拆镜按镜头实际场景实体或资产 ID 选择图片，不被剧本场次背景抢占", async () => {
+    const { registerStoryboardSubjects } = await import("./pipeline.js");
+    const { deriveSegmentReferenceBindings } = await import("./segment-reference-bindings.js");
+    const source = {
+        scene_registry: [{ id: "ENV_A", name: "章节环境" }, { id: "ENV_B", name: "实际环境" }],
+        asset_plan: [
+            { id: "ASSET_A", entity_id: "ENV_A", kind: "scene" },
+            { id: "ASSET_B", entity_id: "ENV_B", kind: "scene" },
+        ],
+    };
+    const op = {
+        type: "replace_director_scene_storyboard",
+        shots: [
+            { id: "SH1", scene_id: "ENV_A" },
+            { id: "SH2", scene_id: "ENV_A#2" },
+            { id: "SH3", scene_id: "ENV_A" },
+            { id: "SH4", scene_id: "ENV_A" },
+        ] as Array<Record<string, any>>,
+        shotInputs: {
+            SH1: { sceneAssetId: "ENV_B" },
+            SH2: { sceneAssetId: "ASSET_B" },
+            SH3: { sceneAssetId: "UNKNOWN" },
+            SH4: {},
+        },
+    };
+    const assets = {
+        ASSET_A: { nodeId: "node-a", storageKey: "image:a" },
+        ASSET_B: { nodeId: "node-b", storageKey: "image:b" },
+    };
+    const subjects = registerStoryboardSubjects(source, [op], "ep1", "canvas1", assets);
+    assert.deepEqual(op.shots[0].subject_usages.map((u: any) => u.subjectId), ["ENV_B"]);
+    assert.deepEqual(op.shots[1].subject_usages.map((u: any) => u.subjectId), ["ENV_B"]);
+    assert.equal(op.shots[2].subject_usages, undefined, "未核实覆盖不能被自动正式绑定到其他场景");
+    assert.deepEqual(op.shots[3].subject_usages.map((u: any) => u.subjectId), ["ENV_A"]);
+    const result = deriveSegmentReferenceBindings({ ...source, subject_registry: subjects },
+        { assets, shotInputs: op.shotInputs }, "seg", ["SH1", "SH2"], op.shots);
+    assert.deepEqual(result.bindings.map(b => b.assetId), ["ASSET_B"]);
+    assert.equal(result.bindings[0].storageKey, "image:b");
+    assert.deepEqual(result.referencesByShot, { SH1: [1], SH2: [1] });
+});
+
 test("subject_usages 通过真实 directorSourceV2Diagnostics 校验", async () => {
     const { directorSourceV2Diagnostics } = await import("@basketikun/canvas-agent/drama/production-contract");
     const source = {

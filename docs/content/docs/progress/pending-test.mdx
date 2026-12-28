@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Rewrite a scene occurrence containing Shots with a different explicit scene entity or asset ID. Both storyboard writers must derive the intended scene Picture without adding the occurrence background. Unresolved overrides retain existing diagnostics.
+
 - Verify storyboard rewrite (normal and Hermes): preserve the unique existing projection, use the proven shared source when absent, and never substitute stale cached media for a missing archive. A failed verification request must not commit a replacement storyboard.
 
 - Verify that aliases for the same physical shared source preserve episode bindings and original image-task provenance; conflicting, unknown or cross-source pointers remain rejected. Existing drafts are not rewritten.
