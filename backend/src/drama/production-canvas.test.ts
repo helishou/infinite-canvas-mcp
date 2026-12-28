@@ -4102,3 +4102,37 @@ test("duration-only Shot patch projects new boundary timecodes into the saved Cl
     assert.equal(live().promptCustom, true);
     assert.equal(formalClipScheduleIssue(saved.draft.director!.source, "seg1", live().prompt), undefined);
 });
+
+test("live formal picture on a verified historical source follows canonical bytes; explicit archived pin and unrelated source do not", t=>{
+    const f=fixture(t), ep=ensureProductionCanvas(f.db,"episode","ep").project.id;
+    const png=(key:string,text:string)=>{
+        const bytes=Buffer.from(text),filePath=path.join(f.directory,key.replace(":","-")+".png");fs.writeFileSync(filePath,bytes);
+        f.db.upsertMediaFile({storageKey:key,filePath,bytes:bytes.length,mimeType:"image/png",width:8,height:8,durationMs:null,createdAt:"now",sha256:crypto.createHash("sha256").update(bytes).digest("hex")});
+    };
+    png("image:old","old archived bytes");png("image:current","current authoritative bytes");
+    const a=f.db.upsertAsset({id:"canonical",kind:"character",title:"Role",coverUrl:"",tags:[],folderId:null,dramaId:"drama",source:"studio",note:null,data:{description:"Role",images:[{storageKey:"image:current"}]},metadata:{},createdAt:"now",updatedAt:"now"});
+    const canonical=sourceOf(a)!,p=canonical.sourceProjectId;
+    f.db.applyCanvasProjectOperations(p,undefined,[{type:"add_node",id:"historical-card",nodeType:"character",title:"Role",metadata:{directorNodeRole:"projection",characterImages:[{storageKey:"image:old"}],characterPrimaryIndex:0}}],{runtimeWrite:true});
+    const source={...canonical,assetId:"historical-directory",sourceNodeId:"historical-card"};
+    f.db.upsertAssetRecord({...a,id:source.assetId,data:{},metadata:{sharedAssetSource:source}});
+    f.db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','asset','','historical-directory','canonical','fixture')").run();
+    f.db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','node',?,'historical-card','canonical','fixture')").run(p);
+    const d=director();
+    Object.assign(d.source.asset_plan[0],{id:"ROLE",kind:"character",entity_id:"ROLE",canvas_scope:"shared",sharedSource:source});
+    d.source.character_registry=[{id:"ROLE",name:"Role",description:"Role",appearance:"Role"}];
+    const binding={id:"pic",assetId:"ROLE",sourceNode:{projectId:p,nodeId:"historical-card"},selection:{mode:"node_selection"},provides:["identity"],retain:[],exclude:[],applicableState:{},defaultFor:["identity"]};
+    d.source.subject_registry=[{id:"SUB",kind:"character",entityRef:{ownerKind:"episode",ownerId:"ep",kind:"character",id:"ROLE"},pictureBindings:[binding]} as any];
+    Object.assign(d.source.segments[0],{mode:"Ref2VA",mode_lock:"Ref2VA"});
+    d.source.shots[0].subject_usages=[{subjectId:"SUB",presentation:"visible",pictureBindingIds:["pic"],referencePurpose:["identity"],continuityFactIds:[],stateRequirements:[]}];
+    const resolved=f.episode.resolveSubjectPictureInputs("ep",d,["seg1"],true);
+    assert.equal(resolved.assets.ROLE.storageKey,"image:current");
+    assert.equal(resolved.assets.ROLE.selectedResult?.nodeId,canonical.sourceNodeId);
+    assert.equal((resolved.source.subject_registry[0] as any).pictureBindings[0].sourceNode.nodeId,"historical-card");
+    const pinned=structuredClone(d);(pinned.source.subject_registry[0] as any).pictureBindings[0].selection={mode:"selected_result",resultId:"image:old"};
+    assert.equal(f.episode.resolveSubjectPictureInputs("ep",pinned,["seg1"],true).assets.ROLE.storageKey,"image:old");
+    const wrong=structuredClone(d);(wrong.source.asset_plan[0] as any).sharedSource={...source,assetId:"not-the-source"};
+    assert.throws(()=>f.episode.resolveSubjectPictureInputs("ep",wrong,["seg1"],true),/历史来源无法验证/);
+    // Node card remains historical and no backend task was submitted.
+    assert.equal(f.db.getTask("anything"),null);
+    assert.equal(ep,f.db.getDramaEpisode("ep")?.canvasId);
+});

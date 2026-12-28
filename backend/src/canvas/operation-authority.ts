@@ -22,7 +22,15 @@ export function stripCanvasLocalViewState<T extends Record<string, unknown>>(inp
     if (!Array.isArray(project.nodes)) return project;
     project.nodes = project.nodes.map((value) => {
         const node = recordOf(value);
-        return isH3CanvasNode(node) ? { ...node, metadata: withoutH3LocalViewFields(node.metadata) } : node;
+        // Historical-alias status is a backend read projection, not imported or
+        // client-authored metadata. The registry reattaches it on live reads.
+        const metadata=recordOf(node.metadata);
+        if (isH3CanvasNode(node)) { const next=withoutH3LocalViewFields(metadata); delete next.sharedAssetHistoricalAlias; return {...node,metadata:next}; }
+        if (Object.hasOwn(metadata,"sharedAssetHistoricalAlias")) {
+            const next={...metadata}; delete next.sharedAssetHistoricalAlias;
+            return {...node,metadata:next};
+        }
+        return node;
     });
     return project as T;
 }

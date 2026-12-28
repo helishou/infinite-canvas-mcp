@@ -934,7 +934,7 @@ export const CanvasNode = React.memo(function CanvasNode({
         window.addEventListener("blur", cancel, { signal });
     };
 
-    const panelContent = showPanel && !isGroup && renderPanel ? renderPanel(data) : null;
+    const panelContent = showPanel && !isGroup && !data.metadata?.sharedAssetHistoricalAlias && renderPanel ? renderPanel(data) : null;
     // Anchored editors have their own keyboard shortcuts but still own a Back step.
     useMobileBack(Boolean(active && panelContent && !panelContainer), () => onClosePanel?.(), "panel");
     useCanvasTransientEscape(Boolean(panelContent && panelContainer), () => onClosePanel?.(), true);
@@ -947,7 +947,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             node={data}
             theme={theme}
             scale={scale}
-            onEditEntity={isEntityAssetNode(data) ? onEditEntity : undefined}
+            onEditEntity={isEntityAssetNode(data) && !data.metadata?.sharedAssetHistoricalAlias ? onEditEntity : undefined}
             isEditingContent={isEditingContent}
             textareaRef={textareaRef}
             isBatchRoot={isBatchRoot}
@@ -1088,6 +1088,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             title={t("canvas.node.renameHint")}
                             onDoubleClick={(event) => {
                                 event.stopPropagation();
+                                if (data.metadata?.sharedAssetHistoricalAlias) return;
                                 if (isEntityAssetNode(data) && onEditEntity) {
                                     onEditEntity(data);
                                 } else {
@@ -1144,11 +1145,11 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                     if (isEntityAssetNode(data)) {
                         event.stopPropagation();
-                        onEditEntity?.(data);
+                        if (!data.metadata?.sharedAssetHistoricalAlias) onEditEntity?.(data);
                     }
                 }}
                 onDragOver={(event) => {
-                    if (!isEntityAssetNode(data)) return;
+                    if (!isEntityAssetNode(data) || data.metadata?.sharedAssetHistoricalAlias) return;
                     const types = Array.from(event.dataTransfer?.types || []);
                     if (types.includes("application/x-infinite-canvas-ref")) {
                         event.preventDefault();
@@ -1156,7 +1157,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                 }}
                 onDrop={(event) => {
-                    if (!isEntityAssetNode(data)) return;
+                    if (!isEntityAssetNode(data) || data.metadata?.sharedAssetHistoricalAlias) return;
                     const raw = event.dataTransfer.getData("application/x-infinite-canvas-ref") || event.dataTransfer.getData("application/json") || event.dataTransfer.getData("text/plain");
                     if (!raw) return;
                     try {
@@ -1183,6 +1184,9 @@ export const CanvasNode = React.memo(function CanvasNode({
                 >
                     {data.metadata?.sharedAssetReference && <SharedReferenceSource origin={data.metadata.sharedAssetReference} theme={theme} localChanges={Boolean(Object.keys(data.metadata.sharedAssetReference.edits || {}).length)} />}
                     {data.metadata?.sharedAssetOrigin && <SharedReferenceSource origin={data.metadata.sharedAssetOrigin as { sourceProjectId: string; sourceNodeId: string }} theme={theme} />}
+                    {data.metadata?.sharedAssetHistoricalAlias && (typeof data.metadata.sharedAssetHistoricalAlias === "object"
+                        ? <SharedReferenceSource origin={data.metadata.sharedAssetHistoricalAlias} theme={theme} historical />
+                        : <span className="absolute left-1 top-1 z-20 px-1 text-[10px]" style={{color:theme.node.text,background:theme.node.panel}}>{t("productionCanvas.historicalSharedReference")}</span>)}
                     {nodeContent}
                 </div>
 
@@ -2548,11 +2552,11 @@ function ConnectionHandleDot({ side, visible, onMouseDown }: { side: "left" | "r
     );
 }
 
-function SharedReferenceSource({ origin, theme, localChanges = false }: { origin: { sourceProjectId: string; sourceNodeId: string }; theme: CanvasTheme; localChanges?: boolean }) {
+function SharedReferenceSource({ origin, theme, localChanges = false, historical = false }: { origin: { sourceProjectId: string; sourceNodeId: string }; theme: CanvasTheme; localChanges?: boolean; historical?: boolean }) {
     const navigate = useNavigate();
     const { t } = useTranslation();
     return <button type="button" className="absolute left-1 top-1 z-20 px-1 text-[10px]" style={{ color: theme.node.text, background: theme.node.panel, pointerEvents: "auto" }}
-        title={t("productionCanvas.sharedReference")} onMouseDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); navigate(`/canvas/${encodeURIComponent(origin.sourceProjectId)}?nodeId=${encodeURIComponent(origin.sourceNodeId)}`); }}>
-        {t(localChanges ? "canvas.sharedLibrary.localChanges" : "productionCanvas.sharedReference")} · {t("productionCanvas.source")}
+        title={t(historical ? "productionCanvas.historicalSharedReference" : "productionCanvas.sharedReference")} onMouseDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); navigate(`/canvas/${encodeURIComponent(origin.sourceProjectId)}?nodeId=${encodeURIComponent(origin.sourceNodeId)}`); }}>
+        {t(historical ? "productionCanvas.historicalSharedReference" : localChanges ? "canvas.sharedLibrary.localChanges" : "productionCanvas.sharedReference")} · {t("productionCanvas.source")}
     </button>;
 }

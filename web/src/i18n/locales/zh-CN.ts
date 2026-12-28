@@ -450,6 +450,7 @@ export default {
         pauseFollow: "暂停跟随", follow: "回到当前制作", tasks: "任务与交付", prepare: "准备节点", prepareDone: "已准备节点", commandDone: "已完成", noOwner: "当前画布没有绑定制作对象", actionNeedsProduction: "这个操作在制作页执行，已切换到该对象", story: "故事与制作需求", script: "本场剧本",
         assets: "角色与资产", advanced: "高级与历史",
         sharedReference: "共享资产引用", source: "查看源资产",
+        historicalSharedReference: "历史共享节点（只读）",
         fixedBinding: "画布绑定已固定", arrange: "整理本场", archiveScene: "删除场次", archiveSceneConfirm: "确认删除“{{scene}}”？场次、镜头、Clip 和绑定的 H3 节点将归档 30 天，可在期限内还原。", deleteClip: "删除 Clip", deleteClipConfirm: "确认删除“{{clip}}”？该 Clip 及其镜头将从正式制作源稿和 H3 轨中删除，此操作不可还原。", restoreScene: "还原场次", restoreSceneConfirm: "还原“{{scene}}”及其镜头、Clip 和 H3 节点？", archivedScenes: "已删除场次（30 天内可还原）", archiveCounts: "{{shots}} 个镜头 · {{clips}} 个 Clip · 到期 {{expires}}", awaitingUpdate: "等待共享资产更新与提示词校验",
         outdatedMedia: "此媒体来自旧共享输入。原结果已保留；请查看后明确继续采用或退回重做。",
         tools: "画布工具与设置",

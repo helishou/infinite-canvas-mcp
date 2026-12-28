@@ -162,3 +162,42 @@ test("legacy self-pointing projection with formal source elsewhere stays unresol
   assert.equal(db.getAssetRecord("legacy")?.metadata.sharedAssetSource.sourceNodeId,"legacy-projection");
  }finally{db.close();}
 });
+
+test("verified physical aliases do not expose a second editable source or send another generation",async ()=>{
+ const db=new BackendDatabase(":memory:");try {
+  folder(db);
+  const c=sourceOf(db.upsertAsset(asset("authority")))!;
+  const p=c.sourceProjectId,owner={kind:"canvas" as const,id:p};
+  db.applyCanvasProjectOperations(p,undefined,[{type:"add_node",id:"old-card",nodeType:"character",title:"凤凌霄",metadata:{directorNodeRole:"projection",characterDescription:"historical"}}],{runtimeWrite:true});
+  const old={...c,assetId:"old-directory",sourceNodeId:"old-card"};
+  db.upsertAssetRecord({...asset("old-directory"),data:{},metadata:{sharedAssetSource:old}});
+  db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','asset','','old-directory','authority','fixture')").run();
+  db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','node',?,'old-card','authority','fixture')").run(p);
+  assert.equal(searchSharedIdentityCandidates(db,{consumerOwner:owner,kind:"character",name:"凤凌霄"}).length,1);
+  assert.deepEqual(db.listAssets({dramaId:"drama"}).map(a=>a.id),["authority"]);
+  assert.equal(db.listAssetsPage({dramaId:"drama"}).total,1);
+  assert.equal(db.getAsset("old-directory")?.data.description,"景");
+  const revision=db.getCanvasProjectRevision(p);
+  assert.throws(()=>db.applyCanvasProjectOperations(p,undefined,[{type:"update_node",id:"old-card",metadata:{characterDescription:"bad"}}]),/权威源节点/);
+  assert.throws(()=>db.applyCanvasProjectOperations(p,undefined,[{type:"delete_node",ids:["old-card"]}],{runtimeWrite:true}),/权威源节点/);
+  assert.throws(()=>db.upsertAsset({...asset("old-directory"),data:{description:"bad"}}),/权威素材/);
+  assert.throws(()=>db.deleteAsset("old-directory"),/保留用于追溯/);
+  assert.equal(db.getCanvasProjectRevision(p),revision);
+  const {createStores}=await import("../stores/index.js");
+  const {prepareCanvasGenerationTarget}=await import("../canvas/generation-target.js");
+  assert.throws(()=>prepareCanvasGenerationTarget(createStores(db),{mode:"image",model:"test",prompt:"test",projectId:p,nodeId:"old-card"},"fixture"),/权威源节点/);
+  db.applyCanvasProjectOperations(p,undefined,[{type:"update_node",id:c.sourceNodeId,metadata:{characterDescription:"new authoritative content"}}]);
+  assert.equal(db.getAsset("old-directory")?.data.description,"new authoritative content");
+  db.applyCanvasProjectOperations(p,undefined,[{type:"update_node",id:"old-card",patch:{position:{x:80,y:90}}}]);
+  const physical=JSON.parse(String(db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id='old-card'").get(p)?.node_json));
+  assert.equal(physical.metadata.characterDescription,"historical");
+  assert.equal(physical.metadata.sharedAssetHistoricalAlias,undefined);
+  assert.deepEqual(physical.position,{x:80,y:90});
+  // A portable copy or an untrusted seed cannot carry the server-only read marker.
+  db.createCanvasProject({id:"ordinary",nodes:[{id:"fake",type:"character",metadata:{sharedAssetHistoricalAlias:true}}],connections:[]});
+  assert.equal((db.getCanvasProject("ordinary")!.nodes as any[])[0].metadata.sharedAssetHistoricalAlias,undefined);
+  db.applyCanvasProjectOperations("ordinary",undefined,[{type:"add_node",id:"fake2",nodeType:"character",metadata:{sharedAssetHistoricalAlias:true}}]);
+  assert.equal((db.getCanvasProject("ordinary")!.nodes as any[]).find(n=>n.id==="fake2").metadata.sharedAssetHistoricalAlias,undefined);
+  assert.equal(count(db,"shared_asset_identities"),1);
+ } finally{db.close();}
+});

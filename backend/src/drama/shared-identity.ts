@@ -25,12 +25,23 @@ function scope(db:BackendDatabase,owner:IdentityOwner):Scope|undefined {
 export function identityAt(db:BackendDatabase, project:string,node:string){
  return db.db.prepare("SELECT * FROM shared_asset_identities WHERE source_project_id=? AND source_node_id=?").get(project,node) as (Row & {kind:string;source_drama_id:string})|undefined;
 }
+/** A verified historical physical address is never another editable source.
+ * Use the registry itself rather than a mutable node flag; even if the old
+ * node disappears the redirect remains authoritative and reserves its ID. */
+export function sharedNodeAlias(db:BackendDatabase, project:string, node:string) {
+ return db.db.prepare(`SELECT a.kind,a.source_drama_id,a.canonical_asset_id,i.source_node_id,i.state
+  FROM shared_asset_aliases a JOIN shared_asset_identities i
+  ON i.source_drama_id=a.source_drama_id AND i.kind=a.kind AND i.canonical_asset_id=a.canonical_asset_id
+  WHERE a.alias_type='node' AND a.alias_project_id=? AND a.alias_id=?
+  ORDER BY a.kind`).all(project,node) as Array<{kind:SharedKind;source_drama_id:string;canonical_asset_id:string;source_node_id:string;state:string}>;
+}
 function conflict(message:string):never {throw Object.assign(new Error(message),{code:"SHARED_SOURCE_CONFLICT",status:409});}
 /** Writer only. No existing mapping can be claimed by a different asset or revived after retirement. */
 export function registerSharedIdentity(db:BackendDatabase,kind:SharedKind,source:ExactSource,evidence:string){
  if(!db.db.isTransaction)throw new Error("共享来源登记必须随所属写事务提交");
  const s=scope(db,{kind:"canvas",id:source.sourceProjectId});
  if(!s || s.dramaId!==source.dramaId || s.projectId!==source.sourceProjectId)conflict("共享来源不属于该剧目");
+ if(sharedNodeAlias(db,source.sourceProjectId,source.sourceNodeId).length) conflict("历史共享节点已建立来源映射，请在权威源节点编辑");
  const existing=identityAt(db,source.sourceProjectId,source.sourceNodeId);
  if(existing){if(existing.state!=="active"||existing.kind!==kind||existing.source_drama_id!==s.dramaId||existing.canonical_asset_id!==source.assetId)conflict("共享来源节点已有不同归属");return;}
  // Library saves and media review are also identity writers; an old projection
@@ -82,12 +93,13 @@ function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
   byNode.set(p.sourceNodeId,[...(byNode.get(p.sourceNodeId)||[]),a]);
  }
  const registry=new Map((db.db.prepare("SELECT * FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND source_project_id=?").all(s.dramaId,kind,s.projectId) as Row[]).map(r=>[r.source_node_id,r]));
+ const redirectedNodes=new Set((db.db.prepare("SELECT alias_id FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type='node' AND alias_project_id=?").all(s.dramaId,kind,s.projectId)).map(r=>r.alias_id));
  const out:Candidate[]=[];
  const canvasNodes=readOrderedNodes(db.db,s.projectId);
  let configPlan: Record<string,any>|undefined;
  for(const n of canvasNodes as Record<string,any>[]){
   const m=obj(n.metadata),row=registry.get(n.id),all=byNode.get(n.id)||[];
-  if(m.sharedAssetReference||m.sharedAssetOrigin||row?.state==="retired")continue;
+  if(m.sharedAssetReference||m.sharedAssetOrigin||row?.state==="retired"||redirectedNodes.has(n.id))continue;
   const config=n.type==="config"&&str(m.productionAssetId)&&str(m.storageKey).startsWith("image:");
   if((config || m.productionEntity) && !configPlan) {
    configPlan=sourceDirector(db,s.projectId);

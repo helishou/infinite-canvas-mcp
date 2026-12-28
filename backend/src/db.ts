@@ -945,7 +945,7 @@ export class BackendDatabase {
         const pageSize = Math.max(1, Math.floor(options.pageSize || 20));
         const offset = (page - 1) * pageSize;
         const allRows = this.db.prepare(`SELECT id, kind, title, metadata_json, tags_json, folder_id, drama_id, updated_at, created_at, length(COALESCE(json_extract(data_json, '$.content'), json_extract(data_json, '$.data.content'), '')) AS content_chars, (cover_url <> '') AS has_cover, COALESCE(json_extract(data_json, '$.storageKey'), json_extract(data_json, '$.assetRef.storageKey'), json_extract(data_json, '$.data.storageKey')) AS storage_key, COALESCE(json_extract(data_json, '$.mimeType'), json_extract(data_json, '$.assetRef.mimeType'), json_extract(data_json, '$.data.mimeType')) AS mime_type FROM assets ${where} ORDER BY updated_at DESC, id ASC`).all(...values) as Array<Record<string, unknown>>;
-        const canonicalIds = canonicalSharedAssetIds(this, allRows.map(row => ({ id: String(row.id), createdAt: String(row.created_at || ""), metadata: JSON.parse(String(row.metadata_json || "{}")) })));
+        const canonicalIds = canonicalSharedAssetIds(this, allRows.map(row => ({ id: String(row.id), kind: String(row.kind), createdAt: String(row.created_at || ""), metadata: JSON.parse(String(row.metadata_json || "{}")) })));
         const visibleRows = allRows.filter(row => canonicalIds.has(String(row.id)));
         const total = visibleRows.length;
         const rows = visibleRows.slice(offset, offset + pageSize);

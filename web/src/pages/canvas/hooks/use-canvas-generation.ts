@@ -75,6 +75,12 @@ export function useCanvasGeneration(options: GenerationOptions) {
                 metadata: { ...loopOwner.metadata, smart: true, generationMode: mode, loopOutputSlot: true, loopSourceId: loopContext.nodeId,
                     loopOutputGroupId: loopContext.loopOutput.outputGroupId, loopSlotIndex: loopContext.loopOutput.slotIndex },
             } : undefined);
+            if (sourceNode?.metadata?.sharedAssetHistoricalAlias) {
+                const detail=t("productionCanvas.historicalSharedReference");
+                if(loopContext)throw new Error(detail);
+                message.error(detail);
+                return;
+            }
             const generationNodes = loopContext?.initialNodes && sourceNode
                 ? [...loopContext.initialNodes.values()].filter((node) => node.id !== nodeId).concat({
                     ...sourceNode, type: CanvasNodeType.Config,

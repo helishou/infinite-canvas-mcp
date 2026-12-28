@@ -449,6 +449,7 @@ export default {
         pauseFollow: "Pause following", follow: "Return to production", tasks: "Tasks and delivery", prepare: "Prepare node", prepareDone: "Nodes prepared", commandDone: "Done", noOwner: "This canvas is not bound to a production object", actionNeedsProduction: "This action runs on the production page — switched to that object", story: "Story and brief", script: "Scene script",
         assets: "Characters and assets", advanced: "Advanced and history",
         sharedReference: "Shared asset reference", source: "View source asset",
+        historicalSharedReference: "Historical shared node (read-only)",
         fixedBinding: "Canvas binding is fixed", arrange: "Arrange scene", archiveScene: "Archive scene", archiveSceneConfirm: "Archive “{{scene}}” for 30 days? Its shots, Clips, and bound H3 nodes can be restored before expiry.", deleteClip: "Delete Clip", deleteClipConfirm: "Delete “{{clip}}” and its Shots from the formal source and H3 track? This cannot be undone.", restoreScene: "Restore scene", restoreSceneConfirm: "Restore “{{scene}}” with its shots, Clips, and H3 nodes?", archivedScenes: "Archived scenes (restorable for 30 days)", archiveCounts: "{{shots}} shots · {{clips}} Clips · expires {{expires}}", awaitingUpdate: "Waiting for shared asset update and prompt validation",
         outdatedMedia: "This media uses an earlier shared input. The original is preserved; review it before accepting or returning it for regeneration.",
         tools: "Canvas tools and settings",

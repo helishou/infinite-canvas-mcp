@@ -1,5 +1,5 @@
 import { decodeStoredJson } from "../json-storage.js";
-import { resolveExactSharedIdentity, searchSharedIdentityCandidates } from "./shared-identity.js";
+import { resolveExactSharedIdentity, searchSharedIdentityCandidates, sharedNodeAlias, isSharedKind } from "./shared-identity.js";
 import { assetCoverage } from "./asset-coverage.js";
 import { auditEpisodeAssetMigration } from "./episode-asset-migration-audit.js";
 import { imageStorageKey } from "./reference-storage.js";
@@ -637,7 +637,8 @@ export class EpisodeProductionService {
             const bindingPath = sourcePath || `subject_registry.${subjectId}.pictureBindings.${bindingId}`;
             const plan = assetPlans.find(asset => String(asset.asset_id || asset.id) === assetId);
             const ref = binding.sourceNode && typeof binding.sourceNode === "object" ? binding.sourceNode as Record<string, any> : {};
-            const projectId = String(ref.projectId || ""), nodeId = String(ref.nodeId || "");
+            const projectId = String(ref.projectId || ""), authoredNodeId = String(ref.nodeId || "");
+            let nodeId=authoredNodeId;
             const pendingEditPicture = Boolean(editBindingIds && !shared?.strictEditBindingIds?.has(bindingId) && (!productionCanvasId || projectId === productionCanvasId)
                 && binding.selection?.mode !== "selected_result" && !director.assets[assetId]?.storageKey);
             if (!productionCanvasId) {
@@ -647,11 +648,29 @@ export class EpisodeProductionService {
             }
             const project = projectId ? projectCache.get(projectId) || this.db.getCanvasProject(projectId) : null;
             if (projectId && !projectCache.has(projectId)) projectCache.set(projectId, project);
+            const planSharedSource = plan?.sharedSource && typeof plan.sharedSource === "object" ? plan.sharedSource as SharedAssetIdentity : undefined;
+            let sharedSource = planSharedSource;
+            const isSharedAsset = Boolean(sharedSource || String(plan?.canvas_scope || "episode") === "shared");
+            // Resolve a historical node address only with the formal asset's
+            // full identity. Pinned choices remain on their original archived
+            // node/result; only live node_selection follows the canonical bytes.
+            const archivedAlias = nodeId && projectId ? sharedNodeAlias(this.db,projectId,nodeId) : [];
+            let verifiedAddress=false;
+            if (sharedSource && isSharedKind(String(plan?.kind||"")) && (archivedAlias.length || sharedNodeAlias(this.db,sharedSource.sourceProjectId,sharedSource.sourceNodeId).length)) {
+                const kind=String(plan!.kind) as "character"|"scene"|"prop";
+                const exact=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,...sharedSource});
+                if (exact.status==="resolved") {
+                    if(projectId===sharedSource.sourceProjectId) {
+                        const bound=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,
+                            dramaId:sharedSource.dramaId,assetId:sharedSource.assetId,sourceProjectId:projectId,sourceNodeId:nodeId});
+                        verifiedAddress=bound.status==="resolved"&&bound.canonical.assetId===exact.canonical.assetId;
+                        if(verifiedAddress && binding.selection?.mode!=="selected_result") nodeId=exact.canonical.sourceNodeId;
+                    }
+                    if(binding.selection?.mode!=="selected_result") sharedSource=exact.canonical;
+                }
+            }
             const node = (project?.nodes as Array<Record<string, any>> | undefined)?.find(item => item.id === nodeId);
             const old = director.assets[assetId], metadata = node?.metadata || {};
-            const planSharedSource = plan?.sharedSource && typeof plan.sharedSource === "object" ? plan.sharedSource as Record<string, any> : undefined;
-            const sharedSource = planSharedSource;
-            const isSharedAsset = Boolean(sharedSource || String(plan?.canvas_scope || "episode") === "shared");
             const archivedQuickStoryboardReference = Boolean(old?.storageKey && projectId === productionCanvasId
                 && node && isH3NodeType(String(node.type || ""))
                 && [
@@ -722,8 +741,26 @@ export class EpisodeProductionService {
                 } catch (error) {
                     sharedBindingError("projection_validation", "production_projection_invalid", error instanceof Error ? error.message : String(error));
                 }
-                if (projectId === productionCanvasId) {
-                    if (!sharedAssetNodeMatchesSource(node, expectedSharedSource as any)) {
+                if (archivedAlias.length && !verifiedAddress) {
+                    sharedBindingError("source_resolution", "canonical_source_mismatch", "历史图片节点与正式共享来源身份不一致");
+                }
+                // A verified historical address on the shared canvas is itself
+                // an allowed source, even when the draft owner is that canvas.
+                if (verifiedAddress) {
+                    // Current bytes now resolve through the canonical node, or
+                    // stay on the explicitly pinned historical result.
+                } else if (projectId === productionCanvasId) {
+                    const localRefs=[node?.metadata?.sharedAssetReference,node?.metadata?.sharedAssetOrigin].filter(Boolean);
+                    const verifiedLocal=planSharedSource && isSharedKind(String(plan?.kind||"")) && localRefs.length>0
+                        && localRefs.every(ref=>{
+                            if(!ref.sourceProjectId || !ref.sourceNodeId || !sharedNodeAlias(this.db,ref.sourceProjectId,ref.sourceNodeId).length)return false;
+                            const kind=String(plan!.kind) as "character"|"scene"|"prop";
+                            const a=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,
+                                dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
+                            const b=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,...expectedSharedSource});
+                            return a.status==="resolved"&&b.status==="resolved"&&a.canonical.assetId===b.canonical.assetId;
+                        });
+                    if (!verifiedLocal && !sharedAssetNodeMatchesSource(node, expectedSharedSource as any)) {
                         sharedBindingError("projection_validation", "binding_projection_identity_mismatch", "图片绑定指向的本地节点没有声明当前共享来源身份");
                     }
                 } else if (projectId !== expectedSharedSource.sourceProjectId || nodeId !== expectedSharedSource.sourceNodeId) {
@@ -883,7 +920,7 @@ export class EpisodeProductionService {
             }
             // Keep the compiler manifest node on the production canvas; the picture binding remains
             // the source of truth for the shared node and the exact image selected in the UI.
-            const boundNodeId = projectId === productionCanvasId ? nodeId : (old?.nodeId || nodeId);
+            const boundNodeId = projectId === productionCanvasId ? authoredNodeId : (old?.nodeId || authoredNodeId);
             const { sharedSource: _legacySharedSource, ...priorAsset } = (old || {}) as Record<string, any>;
             director.assets[assetId] = { ...priorAsset, version: String(priorAsset.version || plan?.version || `node:${nodeId}`), nodeId: boundNodeId, storageKey,
                 generationTaskId: generationTaskId || undefined, sha256: digest, status: old?.status === "approved" && old.sha256 === digest ? "approved" : "generated",

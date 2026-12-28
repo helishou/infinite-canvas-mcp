@@ -188,3 +188,49 @@ test("schema 54 may be audited but prepare will not upgrade the source",t=>{
     assert.equal(readPlan(f.source,scope,f.md).plan.schema,54);assert.throws(()=>prepareCopy(f.source,f.dir,scope,f.md),/schema 55/);
     assert.equal(f.db.prepare("SELECT max(version) AS v FROM schema_migrations").get()?.v,54);
 });
+
+test("legacy self-pointer is B only with exact formal proof; real registration and conflicting media are not merged",t=>{
+    const f=fixture(t);
+    f.db.prepare("UPDATE canvas_nodes SET node_json=json_set(node_json,'$.metadata.sharedLibraryAssetId','historical-b') WHERE project_id='p' AND node_id='another-node'").run();
+    const candidate=()=>readPlan(f.source,scope,f.md).plan.groups.find(g=>g.nodeId==="another-node")!;
+    assert.equal(candidate().level,"B");
+    assert.equal(candidate().canonicalId,"official");
+    assert.ok(candidate().pending);
+    assert.ok(!readPlan(f.source,scope,f.md).plan.actions.some(a=>a.assetId==="historical-b"));
+    f.db.prepare("INSERT INTO shared_library_receipts VALUES('independent','h',?)").run(JSON.stringify({assetId:"historical-b",source:f.src("another-node","historical-b")}));
+    assert.equal(candidate().level,"C","an actual independent registration receipt must be retained");
+    f.db.prepare("DELETE FROM shared_library_receipts").run();
+    f.db.prepare("INSERT INTO shared_asset_identities(source_drama_id,kind,canonical_asset_id,source_project_id,source_node_id,evidence) VALUES('drama','character','historical-b','p','another-node','registered')").run();
+    assert.equal(candidate().level,"C");
+});
+
+test("opt-in B projection mapping is deferred with active work; isolated idle copy creates flat redirects without touching source, history or nodes",async t=>{
+    const f=fixture(t);
+    f.db.prepare("UPDATE canvas_nodes SET node_json=json_set(node_json,'$.metadata.sharedLibraryAssetId','historical-b') WHERE project_id='p' AND node_id='another-node'").run();
+    assert.match(readPlan(f.source,scope,f.md,true).plan.groups.find(g=>g.nodeId==="another-node")!.pending!,/active/);
+    f.db.prepare("UPDATE tasks SET status='completed' WHERE id='running'").run();
+    const before=businessHash(f.db),plan=readPlan(f.source,scope,f.md,true);
+    assert.deepEqual(plan.plan.actions.map(a=>[a.type,a.assetId]),[["canonical","official"],["asset-alias","old-alias"],["asset-alias","historical-b"],["node-alias","another-node"]]);
+    const p=prepareCopy(f.source,f.dir,scope,f.md,true);
+    assert.equal(p.planHash,plan.hash);
+    const run=(action:"apply"|"rollback")=>executeCopy(action,f.dir,scope,plan,p.planHash,p.backupHash);
+    assert.equal(run("apply").status,"applied-to-copy");
+    const work=new DatabaseSync(path.join(f.dir,"rehearsal.sqlite"));
+    try {
+        for(const table of ["canvas_nodes","assets","canvas_productions","canvas_production_versions","canvas_production_operations","tasks","media_files","production_clip_source_dependencies"])
+            assert.deepEqual(get(work,table),get(f.db,table),table);
+        assert.deepEqual(get(work,"shared_asset_aliases").map(r=>[r.alias_type,r.alias_id,r.canonical_asset_id]),[
+            ["asset","old-alias","official"],["asset","historical-b","official"],["node","another-node","official"]]);
+        const resolver=await import("../drama/shared-identity.js");
+        const decode=(a:any)=>({id:a.id,kind:a.kind,dramaId:a.drama_id,metadata:JSON.parse(String(a.metadata_json)),data:{}});
+        const ctx={db:work,listSharedAssetRecordsForProject:(project:string)=>work.prepare("SELECT * FROM assets WHERE json_extract(metadata_json,'$.sharedAssetSource.sourceProjectId')=?").all(project).map(decode),
+            getAssetRecord:(id:string)=>{const row=work.prepare("SELECT * FROM assets WHERE id=?").get(id);return row?decode(row):null;}} as any;
+        const got=resolver.resolveExactSharedIdentity(ctx,{consumerOwner:{kind:"canvas",id:"p"},kind:"character",...f.src("another-node","historical-b")});
+        assert.equal(got.status,"resolved");if(got.status==="resolved")assert.deepEqual(got.canonical,f.src("authority","official"));
+        assert.deepEqual(resolver.searchSharedIdentityCandidates(ctx,{consumerOwner:{kind:"canvas",id:"p"},kind:"character",name:"同名"}).filter(c=>c.sourceRole==="canonical").map(c=>c.assetId).sort(),["costume","independent","official"]);
+        assert.equal(run("apply").status,"already-applied");
+        assert.equal(run("rollback").status,"undone");
+        assert.equal(businessHash(work),before);
+    } finally {work.close();}
+    assert.equal(businessHash(f.db),before);
+});

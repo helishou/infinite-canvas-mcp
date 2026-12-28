@@ -33,7 +33,7 @@ type Ref = { table:string; row:string; field:string; path:string; value:string; 
 type Group = { nodeId:string; kind:string; assetIds:string[]; level:"A"|"B"|"C"|"D"|"E"; reason:string; canonicalId?:string; canonicalNodeId?:string;
     sources: Array<{directoryId:string; declaredAssetId:string; projectId:string; nodeId:string; dramaId:string}>;
     media:Media[]; references:Ref[]; revision?:number; pending?:string; suggestions?:Array<{ref:Ref;to:string}> };
-type Op = { type:"canonical"|"asset-alias"; kind:string; assetId:string; nodeId:string; canonicalId:string };
+type Op = { type:"canonical"|"asset-alias"|"node-alias"; kind:string; assetId:string; nodeId:string; canonicalId:string };
 export type Plan = ReturnType<typeof makePlan>;
 const sameAddress = (s: Row, owner:string, project:string, node:string) => s.dramaId === owner && s.sourceProjectId === project && s.sourceNodeId === node;
 function mediaFor(db: DatabaseSync, n:Row, mediaRoot:string|undefined, cache:Map<string, Media>): Media[] {
@@ -140,7 +140,7 @@ function content(n:Row):unknown {
     const walkSorted=(v:any):any=>Array.isArray(v)?v.map(walkSorted):v && typeof v==="object"?Object.fromEntries(Object.keys(v).sort().map(k=>[k,walkSorted(v[k])])):v;
     return walkSorted({type:n.type,title:n.title,metadata:m});
 }
-export function makePlan(db:DatabaseSync, dramaId:string, mediaRoot?:string) {
+export function makePlan(db:DatabaseSync, dramaId:string, mediaRoot?:string, includeProjections=false) {
     const schema=Number(db.prepare("SELECT max(version) AS version FROM schema_migrations").get()?.version);
     if (![54,55].includes(schema)) throw new Error("Unrecognized database schema; no plan produced.");
     const drama=db.prepare("SELECT * FROM drama_projects WHERE folder_id=?").get(dramaId);
@@ -197,7 +197,13 @@ export function makePlan(db:DatabaseSync, dramaId:string, mediaRoot?:string) {
         }
         const registeredIds=identities.filter(i=>i.source_project_id===project&&i.source_node_id===nodeId);
         const nodeRedirect=aliases.find(a=>a.kind===kind && a.alias_type==="node" && a.alias_project_id===project && a.alias_id===nodeId);
-        if(nodeRedirect) { group.level="C";group.reason="node address already redirects; cannot register an independently editable source";continue; }
+        if(nodeRedirect) {
+            const target=identities.find(i=>i.kind===kind&&i.canonical_asset_id===nodeRedirect.canonical_asset_id&&i.state==="active"&&i.source_project_id===project);
+            const valid=target&&nodes.has(target.source_node_id)&&group.assetIds.every(id=>aliases.some(a=>a.kind===kind&&a.alias_type==="asset"&&a.alias_id===id&&a.canonical_asset_id===target.canonical_asset_id));
+            group.level=valid?"E":"C";group.reason=valid?"verified historical redirect; preserve original node and directory":"node redirect lacks consistent directory authority";
+            if(valid){group.canonicalId=target!.canonical_asset_id;group.canonicalNodeId=target!.source_node_id;group.revision=target!.identity_revision;}
+            continue;
+        }
         const explicit=sorted([str(m.sharedLibraryAssetId),...Array.from(registered.get(nodeId)??[]),...registeredIds.map(i=>i.canonical_asset_id)].filter(Boolean));
         if(explicit.length>1 || explicit.length===1 && !group.assetIds.includes(explicit[0]) || registeredIds.some(i=>i.kind!==kind||i.state!=="active")) {group.level="C";group.reason="competing explicit directory authorities";continue;}
         if(!explicit.length) continue;
@@ -216,14 +222,24 @@ export function makePlan(db:DatabaseSync, dramaId:string, mediaRoot?:string) {
     // A user's visible node fields, ID prefixes, a matching name, or SHA alone are never enough.
     for(const g of groups) {
         const node=nodes.get(g.nodeId), entity=obj(node?.metadata?.productionEntity);
-        if(!node || entity.ownerKind!=="canvas" || entity.ownerId!==project || entity.kind!==g.kind || !us(entity.entityId)) continue;
+        if(!node || entity.ownerKind!=="canvas" || entity.ownerId!==project || entity.kind!==g.kind || !us(entity.entityId) || (g.canonicalNodeId && g.canonicalNodeId!==g.nodeId)) continue;
         const matching=plans.filter((p:Row)=> p?.kind===g.kind && p.entity_id===entity.entityId && bindings[p.id]?.nodeId===g.nodeId && p.sharedSource);
         if(!matching.length)continue;
         const targets=sorted(matching.map((p:Row)=>str(p.sharedSource.sourceNodeId)));
         if(targets.length===1&&targets[0]===g.nodeId) continue;
         const target=targets.length===1?byNode.get(targets[0]):undefined;
+        // The old synchronizer wrote sharedLibraryAssetId on the projection
+        // itself, so a mere self-directory record does not establish independent
+        // authority. A registered identity, explicit library write receipt,
+        // entity link or conflicting payload still is competing evidence.
+        const selfDirectoryOnly=!!g.canonicalId && g.canonicalId!==target?.canonicalId
+            && !identities.some(i=>i.source_project_id===project&&i.source_node_id===g.nodeId)
+            && !registered.get(g.nodeId)?.size
+            && !links.some(l=>l.kind===g.kind&&g.assetIds.includes(l.canonical_asset_id))
+            && !aliases.some(a=>a.kind===g.kind&&((a.alias_type==="node"&&a.alias_project_id===project&&a.alias_id===g.nodeId)||
+                (a.alias_type==="asset"&&g.assetIds.includes(a.alias_id))));
         if(!target || !target.canonicalId || target.canonicalNodeId!==target.nodeId || !["A","E"].includes(target.level) || matching.some((p:Row)=>!sameAddress(p.sharedSource,dramaId,project,target.nodeId) || p.sharedSource.assetId!==target.canonicalId) ||
-            (g.canonicalId&&g.canonicalId!==target.canonicalId) || target.kind!==g.kind || !g.sources.length || g.sources.some(s=>!sameAddress({dramaId:s.dramaId,sourceProjectId:s.projectId,sourceNodeId:s.nodeId},dramaId,project,g.nodeId)) ||
+            (g.canonicalId&&g.canonicalId!==target.canonicalId&&!selfDirectoryOnly) || target.kind!==g.kind || !g.sources.length || g.sources.some(s=>!sameAddress({dramaId:s.dramaId,sourceProjectId:s.projectId,sourceNodeId:s.nodeId},dramaId,project,g.nodeId)) ||
             g.level==="C"||g.reason.includes("independent look")) { g.level="C"; g.reason="draft binding conflicts with source authority"; continue; }
         if(!g.media.length||g.media.some(m=>!m.verified)) {g.level="D";g.reason="incomplete projection media evidence";continue;}
         if(digest(content(node))!==digest(content(nodes.get(target.nodeId)!))) {g.level="C";g.reason="different current source contents; preserve both";continue;}
@@ -231,18 +247,52 @@ export function makePlan(db:DatabaseSync, dramaId:string, mediaRoot?:string) {
         g.pending="requires alias-aware live consumers and read-only retirement of old physical node; no changes planned";
     }
     issues.push(...inspectReferences(db,project,byNode,byAsset));
+    // B is opt-in even on a prepared copy. A running/uncertain request may still
+    // write to the historical physical node. Never rewrite its receipt or retire
+    // the address while any scoped task can still be executing.
+    const activeTasks=includeProjections?query(db,`SELECT id,status,project_id FROM tasks WHERE status IN ('queued','running','awaiting_confirmation')
+        AND (project_id IS NULL OR project_id=? OR project_id IN (SELECT canvas_id FROM drama_episodes WHERE drama_id=?)) ORDER BY id`,project,dramaId):[];
+    const activeJobs=includeProjections&&tables(db,"drama_pipeline_jobs")?query(db,"SELECT id,status FROM drama_pipeline_jobs WHERE drama_id=? AND status IN ('queued','running','awaiting_review') ORDER BY id",dramaId):[];
+    remember("projection-admission",[includeProjections,activeTasks,activeJobs]);
+    const canonicalPlanned=new Set<string>();
+    function ensureCanonical(g:Group) {
+        const canonicalId=g.canonicalId!,kind=g.kind,nodeId=g.canonicalNodeId!;
+        const key=kind+"\0"+canonicalId;
+        if(!identities.some(i=>i.kind===kind&&i.canonical_asset_id===canonicalId)&&!canonicalPlanned.has(key)) {
+            canonicalPlanned.add(key); actions.push({type:"canonical",assetId:canonicalId,canonicalId,kind,nodeId});
+        }
+    }
     for(const g of groups) {
         if(g.level==="B") g.suggestions=g.references.filter(r=>r.status==="live"&&!r.needsContext).map(ref=>({ref,to:ref.matches==="asset"?g.canonicalId!:g.canonicalNodeId!}));
         if(g.level!=="A"||!g.canonicalId||issues.length)continue;
         const canonicalId=g.canonicalId,kind=g.kind,nodeId=g.nodeId;
-        if(!identities.some(i=>i.kind===kind&&i.canonical_asset_id===canonicalId)) actions.push({type:"canonical",assetId:canonicalId,canonicalId,kind,nodeId});
+        ensureCanonical(g);
         for(const assetId of g.assetIds) if(assetId!==canonicalId && !aliases.some(a=>a.kind===kind&&a.alias_type==="asset"&&a.alias_id===assetId&&a.canonical_asset_id===canonicalId))
             actions.push({type:"asset-alias",assetId,canonicalId,kind,nodeId});
     }
+    for(const g of groups.filter(g=>g.level==="B")) {
+        if(!includeProjections) continue;
+        if(activeTasks.length||activeJobs.length) {g.pending="scope contains active or unowned tasks; projection mapping deferred";continue;}
+        if(issues.length||g.references.some(r=>r.status==="live"&&r.needsContext&&r.table!=="canvas_nodes"&&r.table!=="canvas_productions")) {
+            g.pending="unknown active reference context; projection mapping deferred";continue;
+        }
+        const target=byNode.get(g.canonicalNodeId!)!;
+        if(g.sources.some(a=>a.declaredAssetId!==a.directoryId&&a.declaredAssetId!==g.canonicalId)
+            || g.assetIds.some(id=>id===g.canonicalId || identities.some(i=>i.canonical_asset_id===id)
+                || links.some(l=>l.canonical_asset_id===id)
+                || aliases.some(a=>a.alias_type==="asset"&&a.alias_id===id))
+            || aliases.some(a=>a.alias_type==="node"&&a.alias_project_id===project&&a.alias_id===g.nodeId)) {
+            g.pending="competing registry or directory evidence; projection mapping deferred";continue;
+        }
+        ensureCanonical(target);
+        for(const assetId of g.assetIds) actions.push({type:"asset-alias",assetId,canonicalId:g.canonicalId!,kind:g.kind,nodeId:g.nodeId});
+        actions.push({type:"node-alias",assetId:g.nodeId,canonicalId:g.canonicalId!,kind:g.kind,nodeId:g.nodeId});
+        g.pending="verified redirect planned on isolated copy only; original media and physical node retained";
+    }
     const revisions={sharedDraft:sharedDraft?Number(sharedDraft.revision):null, canvasCommit:db.prepare("SELECT max(revision) AS revision FROM canvas_operation_batches WHERE project_id=?").get(project)?.revision??null};
     const counts={sourceNodes:nodes.size, directoryRows:[...grouped.values()].reduce((sum,g)=>sum+g.length,0), currentIdentities:identities.length,
-        currentAliases:aliases.length, entityLinks:links.length, plannedIdentities:actions.filter(a=>a.type==="canonical").length, plannedAliases:actions.filter(a=>a.type==="asset-alias").length,
+        currentAliases:aliases.length, entityLinks:links.length, plannedIdentities:actions.filter(a=>a.type==="canonical").length, plannedAliases:actions.filter(a=>a.type==="asset-alias").length, plannedNodeAliases:actions.filter(a=>a.type==="node-alias").length,
         referencesObservedLive:groups.reduce((s,g)=>s+g.references.filter(r=>r.status==="live").length,0),referencesObservedFrozen:groups.reduce((s,g)=>s+g.references.filter(r=>r.status==="frozen").length,0)};
-    return {algorithm:"shared-source-rehearsal/1",schema,revisions,counts,scope:"drama:"+dramaId,project,baseline:digest(guard),issues:sorted(issues),groups,actions,
+    return {algorithm:"shared-source-rehearsal/2",includeProjections,schema,revisions,counts,scope:"drama:"+dramaId,project,baseline:digest(guard),issues:sorted(issues),groups,actions,
         frozenPolicy:"No source, draft, published snapshot, task/engine receipt, physical node, or media file is rewritten."};
 }

@@ -49,11 +49,11 @@ const normalizeScope=(s:string)=>{ if (!s.startsWith("drama:")||!s.slice(6).trim
 const verifiedRoot=(p:string|undefined)=> p?fs.realpathSync(p):undefined;
 function tx<T>(db:DatabaseSync,sql:string,fn:()=>T) {db.exec(sql);try {const result=fn();db.exec("COMMIT");return result;}catch(e){db.exec("ROLLBACK");throw e;}}
 type Envelope={plan:Plan;hash:string};
-export function readPlan(source:string,scope:string,mediaRoot?:string):Envelope {
-    const db=ro(source);try{return tx(db,"BEGIN",()=>{const plan=makePlan(db,normalizeScope(scope),verifiedRoot(mediaRoot));return {plan,hash:digest(plan)};});}finally {db.close();}
+export function readPlan(source:string,scope:string,mediaRoot?:string,includeProjections=false):Envelope {
+    const db=ro(source);try{return tx(db,"BEGIN",()=>{const plan=makePlan(db,normalizeScope(scope),verifiedRoot(mediaRoot),includeProjections);return {plan,hash:digest(plan)};});}finally {db.close();}
 }
 const jsonFile=(file:string,value:unknown)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+"\n",{flag:"wx",mode:0o600});
-export function prepareCopy(source:string,directory:string,scope:string,mediaRoot?:string) {
+export function prepareCopy(source:string,directory:string,scope:string,mediaRoot?:string,includeProjections=false) {
     const src=fs.realpathSync(source), input=ro(src), root=verifiedRoot(mediaRoot);
     const dir=path.resolve(directory);fs.mkdirSync(dir,{mode:0o700}); // no pre-existing directory, symlinks, or overwrite
     const work=path.join(dir,"rehearsal.sqlite");
@@ -65,10 +65,10 @@ export function prepareCopy(source:string,directory:string,scope:string,mediaRoo
         const backup=createDatabaseSnapshot(input,work,"identity-backup");
         const snap=ro(backup);
         let base:Envelope;
-        try { integrity(snap);base=tx(snap,"BEGIN",()=>{const plan=makePlan(snap,drama,root);return {plan,hash:digest(plan)};}); }finally{snap.close();}
+        try { integrity(snap);base=tx(snap,"BEGIN",()=>{const plan=makePlan(snap,drama,root,includeProjections);return {plan,hash:digest(plan)};}); }finally{snap.close();}
         const backupHash=fileHash(backup);fs.copyFileSync(backup,work,fs.constants.COPYFILE_EXCL);fs.chmodSync(work,0o600);
         copy=new DatabaseSync(work); const db=copy;
-        const conf={directory:actualDir,scope,source:src,mediaRoot:root??null,backup:path.basename(backup),backupHash};
+        const conf={directory:actualDir,scope,source:src,mediaRoot:root??null,includeProjections,backup:path.basename(backup),backupHash};
         tx(db,"BEGIN IMMEDIATE",()=>{
             db.exec("CREATE TABLE "+marker+"(id INTEGER PRIMARY KEY CHECK(id=1),manifest TEXT NOT NULL); CREATE TABLE "+journal+"(hash TEXT PRIMARY KEY, status TEXT NOT NULL, before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, immutable_hash TEXT NOT NULL, inverse_json TEXT NOT NULL)");
             db.prepare("INSERT INTO "+marker+" VALUES(1,?)").run(JSON.stringify(conf));
@@ -95,10 +95,11 @@ function openPrepared(dir:string,scope:string,backupHash:string) {
 }
 export function executeCopy(action:"apply"|"rollback",dir:string,scope:string,env:Envelope,expectHash:string,backupHash:string) {
     const drama=normalizeScope(scope);
-    if(!expectHash || env.hash!==expectHash || digest(env.plan)!==expectHash || env.plan.scope!==scope || env.plan.algorithm!=="shared-source-rehearsal/1")throw Error("Plan checksum, scope or algorithm mismatch.");
+    if(!expectHash || env.hash!==expectHash || digest(env.plan)!==expectHash || env.plan.scope!==scope || env.plan.algorithm!=="shared-source-rehearsal/2")throw Error("Plan checksum, scope or algorithm mismatch.");
     const {db,conf,backup}=openPrepared(dir,scope,backupHash);
     try {
-        const base=readPlan(backup,scope,conf.mediaRoot??undefined);
+        if (Boolean(conf.includeProjections)!==env.plan.includeProjections) throw Error("Projection rehearsal mode mismatch.");
+        const base=readPlan(backup,scope,conf.mediaRoot??undefined,env.plan.includeProjections);
         if(base.hash!==expectHash)throw Error("Plan or verified source media no longer matches backup.");
         return tx(db,"BEGIN IMMEDIATE",()=>{
             const prev=db.prepare("SELECT * FROM "+journal+" WHERE hash=?").get(expectHash);
@@ -110,7 +111,7 @@ export function executeCopy(action:"apply"|"rollback",dir:string,scope:string,en
                 // Derive inverse exclusively from re-verified plan, not arbitrary journal-supplied SQL.
                 if(prev.inverse_json!==JSON.stringify([...env.plan.actions].reverse()))throw Error("Journal inverse does not match the verified plan.");
                 for(const op of [...env.plan.actions].reverse()) {
-                    const count=op.type==="asset-alias" ? db.prepare("DELETE FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type='asset' AND alias_project_id='' AND alias_id=? AND canonical_asset_id=? AND evidence=?").run(drama,op.kind,op.assetId,op.canonicalId,"rehearsal:"+expectHash).changes :
+                    const count=op.type!=="canonical" ? db.prepare("DELETE FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type=? AND alias_project_id=? AND alias_id=? AND canonical_asset_id=? AND evidence=?").run(drama,op.kind,op.type==="node-alias"?"node":"asset",op.type==="node-alias"?env.plan.project:"",op.assetId,op.canonicalId,"rehearsal:"+expectHash).changes :
                     db.prepare("DELETE FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND canonical_asset_id=? AND source_project_id=? AND source_node_id=? AND identity_revision=1 AND evidence=?").run(drama,op.kind,op.canonicalId,env.plan.project,op.nodeId,"rehearsal:"+expectHash).changes;
                     if(count!==1)throw Error("Inverse guard failed.");
                 }
@@ -119,7 +120,7 @@ export function executeCopy(action:"apply"|"rollback",dir:string,scope:string,en
                 return {status:"undone",hash:expectHash};
             }
             if(action==="rollback")throw Error("No applied batch to roll back.");
-            const now=makePlan(db,drama,conf.mediaRoot??undefined);
+            const now=makePlan(db,drama,conf.mediaRoot??undefined,env.plan.includeProjections);
             if(digest(now)!==expectHash)throw Error("Stale plan. Re-audit the copy.");
             if(now.issues.length || !now.actions.length)throw Error("There are scan issues or no eligible changes. Nothing applied.");
             const evidence="rehearsal:"+expectHash;
@@ -127,7 +128,7 @@ export function executeCopy(action:"apply"|"rollback",dir:string,scope:string,en
             const immutable=businessHash(db,true,evidence);
             for(const op of now.actions){
                 if(op.type==="canonical")db.prepare("INSERT INTO shared_asset_identities(source_drama_id,kind,canonical_asset_id,source_project_id,source_node_id,evidence) VALUES(?,?,?,?,?,?)").run(drama,op.kind,op.canonicalId,now.project,op.nodeId,"rehearsal:"+expectHash);
-                else db.prepare("INSERT INTO shared_asset_aliases(source_drama_id,kind,alias_type,alias_project_id,alias_id,canonical_asset_id,evidence) VALUES(?,?,'asset','',?,?,?)").run(drama,op.kind,op.assetId,op.canonicalId,"rehearsal:"+expectHash);
+                else db.prepare("INSERT INTO shared_asset_aliases(source_drama_id,kind,alias_type,alias_project_id,alias_id,canonical_asset_id,evidence) VALUES(?,?,?,?,?,?,?)").run(drama,op.kind,op.type==="node-alias"?"node":"asset",op.type==="node-alias"?now.project:"",op.assetId,op.canonicalId,"rehearsal:"+expectHash);
             }
             integrity(db);
             if(businessHash(db,true,evidence)!==immutable)throw Error("Unexpected changes outside allowed identity indexes.");
@@ -139,18 +140,18 @@ export function executeCopy(action:"apply"|"rollback",dir:string,scope:string,en
 }
 export function cli(argv:string[]) {
     const [cmd,...args]=argv;
-    const {values:v}=parseArgs({args,strict:true,options:{db:{type:"string"},scope:{type:"string"},"media-root":{type:"string"},workspace:{type:"string"},output:{type:"string"},plan:{type:"string"},"expect-hash":{type:"string"},backup:{type:"string"},format:{type:"string"}}});
+    const {values:v}=parseArgs({args,strict:true,options:{db:{type:"string"},scope:{type:"string"},"media-root":{type:"string"},"include-projections":{type:"boolean"},workspace:{type:"string"},output:{type:"string"},plan:{type:"string"},"expect-hash":{type:"string"},backup:{type:"string"},format:{type:"string"}}});
     if(v.format && v.format!=="json")throw Error("Supported format is json.");
     const req=(s:string|undefined,name:string)=>{if(!s)throw Error("Missing --"+name);return s;};
     if(cmd==="audit"||cmd==="plan"){
         const f=req(v.db,"db");let scopes=v.scope?[v.scope]:[];
         if(!scopes.length && cmd==="audit"){const db=ro(f);try {scopes=query(db,"SELECT folder_id FROM drama_projects WHERE shared_asset_canvas_id IS NOT NULL ORDER BY folder_id").map(r=>"drama:"+r.folder_id);}finally{db.close();}}
         else if(!scopes.length)throw Error("Plan one drama at a time with --scope.");
-        const results=scopes.map(s=>readPlan(f,s,v["media-root"]));
+        const results=scopes.map(s=>readPlan(f,s,v["media-root"],v["include-projections"]));
         const out=cmd==="plan"?results[0]:results;
         if(v.output)jsonFile(v.output,out);return v.output?{output:v.output}:out;
     }
-    if(cmd==="prepare")return prepareCopy(req(v.db,"db"),req(v.workspace,"workspace"),req(v.scope,"scope"),v["media-root"]);
+    if(cmd==="prepare")return prepareCopy(req(v.db,"db"),req(v.workspace,"workspace"),req(v.scope,"scope"),v["media-root"],v["include-projections"]);
     if(cmd==="apply"||cmd==="rollback"){
         if(v.db)throw Error("Apply/rollback cannot accept --db. Use a prepared rehearsal workspace.");
         return executeCopy(cmd,req(v.workspace,"workspace"),req(v.scope,"scope"),JSON.parse(fs.readFileSync(req(v.plan,"plan"),"utf8")),req(v["expect-hash"],"expect-hash"),req(v.backup,"backup"));

@@ -69,3 +69,14 @@ test("property: ordered groups only refer to copied members and preserve survivi
         assert.deepEqual(group.metadata?.groupSlots, ["outside", "group", ...slots]);
     }
 });
+
+test("historical shared addresses are not copied or resurrected from an old clipboard",()=>{
+    const history={...node("old",0),metadata:{sharedAssetHistoricalAlias:{sourceProjectId:"p",sourceNodeId:"source"}}};
+    const ordinary=node("ordinary",150);
+    const copied=copyCanvasSelection([history,ordinary],[],new Set(["old","ordinary"]),()=>false);
+    assert.deepEqual(copied.nodes.map(n=>n.id),["ordinary"]);
+    const oldPayload={nodes:[history,ordinary],connections:[]};
+    const pasted=pasteCanvasSelection(oldPayload,[],()=>false,()=>({x:0,y:0}));
+    assert.equal(pasted.nodes.length,1);
+    assert.equal(pasted.nodes[0].title,"ordinary Copy");
+});

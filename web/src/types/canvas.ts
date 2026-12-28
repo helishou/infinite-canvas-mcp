@@ -96,6 +96,8 @@ export type CanvasNodeModeResult = {
 
 export type CanvasNodeMetadata = {
     sharedAssetReference?: SharedAssetReference;
+    /** Server-projected historical node; it is not an independent editable asset. */
+    sharedAssetHistoricalAlias?: true | {sourceProjectId:string;sourceNodeId:string};
     sharedLibraryAssetId?: string;
     productionImageInput?: ProductionImageInput;
     /** Backend-maintained snapshot of the current incoming reference connections. */

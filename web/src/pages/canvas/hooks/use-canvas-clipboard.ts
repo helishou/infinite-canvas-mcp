@@ -94,7 +94,7 @@ export function useCanvasClipboard(
     const duplicateNode = useCallback((nodeId: string) => {
         const currentNodes = nodesRef.current;
         const source = currentNodes.find((node) => node.id === nodeId);
-        if (!source) return;
+        if (!source || source.metadata?.sharedAssetHistoricalAlias) return;
 
         const id = `${source.type}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const next: CanvasNodeData = {

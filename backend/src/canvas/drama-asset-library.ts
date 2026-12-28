@@ -1,4 +1,4 @@
-import { resolveExactSharedIdentity, hasOtherFormalSharedSource, identityAt, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity, searchSharedIdentityCandidates } from "../drama/shared-identity.js";
+import { resolveExactSharedIdentity, hasOtherFormalSharedSource, identityAt, sharedNodeAlias, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity, searchSharedIdentityCandidates } from "../drama/shared-identity.js";
 import crypto from "node:crypto";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { entityImageTarget } from "./image-result-slots.js";
@@ -58,6 +58,7 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
     const oldNodes = new Map(nodes(before || null).map(n => [n.id, n]));
     let addedOrUpdated = 0;
     let formalDirector: Record<string, any> | undefined;
+    const oldAliases=new Set(db.db.prepare("SELECT alias_id FROM shared_asset_aliases WHERE alias_type='node' AND alias_project_id=?").all(projectId).map(row=>String(row.alias_id)));
     for (const node of nodes(project)) {
         if (!sharedProductionNodeKinds.has(node.type) || node.metadata?.sharedAssetReference) continue;
         if (!isSharedKind(node.type) || node.metadata?.sharedAssetOrigin) continue;
@@ -65,6 +66,7 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
         // Unrelated edits never announce ownership for unclassified legacy nodes.
         if (old && old.title === node.title && sameAssetValue(old.metadata, m)) continue;
         const nodeAssets = existingByNode.get(node.id) || [];
+        if (oldAliases.has(node.id)) continue;
         const registry = identityAt(db, projectId, node.id);
         if (registry && (registry.kind !== node.type || registry.state !== "active")) continue;
         // Even a self-declared legacy directory pointer must not promote a projection.
@@ -146,7 +148,7 @@ export function backfillCanonicalSharedLibraryAssetIds(db: BackendDatabase): num
         for (const node of nodes(project)) {
             if (!sharedProductionNodeKinds.has(node.type)) continue;
             const metadata = (node.metadata || {}) as Record<string, unknown>;
-            if (metadata.sharedAssetReference || explicitIdentity(metadata)) continue;
+            if (metadata.sharedAssetReference || explicitIdentity(metadata) || sharedNodeAlias(db, drama.canvasId, node.id).length) continue;
             const nodeId = String(node.id);
             const canonicalId = sharedNodeAssetId(drama.folder_id, nodeId);
             const record = rawAsset(db, canonicalId);
@@ -167,16 +169,29 @@ export function backfillCanonicalSharedLibraryAssetIds(db: BackendDatabase): num
  * pointing at it. Keep the row referenced by the source node when projecting list views;
  * the other IDs remain readable for existing production references.
  */
-export function canonicalSharedAssetIds(db: BackendDatabase, entries: Array<{ id: string; metadata?: Record<string, unknown>; createdAt?: string }>) {
+export function canonicalSharedAssetIds(db: BackendDatabase, entries: Array<{ id: string; kind?: string; metadata?: Record<string, unknown>; createdAt?: string }>) {
     const groups = new Map<string, Array<{ id: string; metadata?: Record<string, unknown>; createdAt?: string }>>();
+    const visibleIds = new Set(entries.map(entry => entry.id));
+    const aliasNodes = new Map<string, Set<string>>();
     for (const entry of entries) {
         const source = entry.metadata?.sharedAssetSource as SharedAssetSource | undefined;
         if (!source?.dramaId || !source.sourceProjectId || !source.sourceNodeId) continue;
+        // A physical-node alias must agree with the directory identity too. Hide
+        // it only when the canonical entry is present in this filtered list.
+        const kind = entry.kind;
+        if (!aliasNodes.has(source.sourceProjectId)) aliasNodes.set(source.sourceProjectId,new Set(db.db.prepare(
+            "SELECT alias_id FROM shared_asset_aliases WHERE alias_type='node' AND alias_project_id=?").all(source.sourceProjectId).map(row=>String(row.alias_id))));
+        if (kind && isSharedKind(kind) && aliasNodes.get(source.sourceProjectId)!.has(source.sourceNodeId)) {
+            const r = resolveExactSharedIdentity(db, { consumerOwner: { kind: "canvas", id: source.sourceProjectId }, kind, ...source });
+            if (r.status === "resolved" && r.canonical.assetId !== entry.id && visibleIds.has(r.canonical.assetId)) {
+                visibleIds.delete(entry.id);
+                continue;
+            }
+        }
         const key = `${source.dramaId}\0${source.sourceProjectId}\0${source.sourceNodeId}`;
         groups.set(key, [...(groups.get(key) || []), entry]);
     }
 
-    const visibleIds = new Set(entries.map(entry => entry.id));
     const projectCache = new Map<string, CanvasProject | null>();
     for (const group of groups.values()) {
         if (group.length < 2) continue;
@@ -240,7 +255,12 @@ function sourceNodes(db: BackendDatabase, projectId: string, ids: string[]): Ass
 export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     const source = sourceOf(asset);
     if (!source) return asset;
-    const selected = sourceNodes(db, source.sourceProjectId, [source.sourceNodeId]);
+    // Same historical directory ID remains readable, but its displayed content
+    // must follow the verified source, never the stale physical projection.
+    const redirected = isSharedKind(asset.kind) && sharedNodeAlias(db, source.sourceProjectId, source.sourceNodeId).length > 0;
+    const target = redirected ? sharedReferenceAddress(db, asset.kind, source) : source.sourceNodeId;
+    if (!target) return missingSharedSourceAsset(asset, "source_node_missing");
+    const selected = sourceNodes(db, source.sourceProjectId, [target]);
     if (!selected) return missingSharedSourceAsset(asset, "source_project_missing");
     const node = selected[0];
     if (!node) return missingSharedSourceAsset(asset, "source_node_missing");
@@ -252,7 +272,7 @@ export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     else if (asset.kind === "text") data = { content: m.content || "" };
     else data = { ...(asset.kind === "image" ? { dataUrl: m.content || "" } : { url: m.content || "" }), storageKey: m.storageKey, width: m.naturalWidth, height: m.naturalHeight, bytes: m.bytes, mimeType: m.mimeType, durationMs: m.durationMs };
     const coverUrl = ["image", "character", "scene", "prop"].includes(asset.kind) ? String(m.content || "") : asset.coverUrl;
-    return { ...asset, title: node.title || "", data, coverUrl };
+    return { ...asset, title: node.title || "", data, coverUrl, ...(redirected ? { metadata: { ...asset.metadata, sharedAssetHistoricalAlias: true } } : {}) };
 }
 /** Resolve all four identity fields before reading or writing reference content.
  * Old ordinary-canvas imports can still be read, but a conflicting formal alias
@@ -288,9 +308,18 @@ export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject
         sources.set(projectId, new Map(selected.map(node => [node.id, node])));
     }
     const verified=new Map<string,string|null>();
+    const aliases = new Map(db.db.prepare(`SELECT a.alias_id,i.source_node_id,i.state
+        FROM shared_asset_aliases a JOIN shared_asset_identities i
+            ON a.source_drama_id=i.source_drama_id AND a.kind=i.kind AND a.canonical_asset_id=i.canonical_asset_id
+        WHERE a.alias_type='node' AND a.alias_project_id=?`).all(project.id).map(row=>[String(row.alias_id),row]));
     return { ...project, nodes: nodes(project).map(node => {
         const ref = node.metadata?.sharedAssetReference as SharedAssetReference | undefined;
         if (!ref) {
+            // Preserve historical content and geometry. Existing consumer refs
+            // follow the canonical source through the exact registry.
+            const alias=aliases.get(node.id);
+            if (alias) return {...node,metadata:{...node.metadata,sharedAssetHistoricalAlias:alias.state==="active"
+                ? {sourceProjectId:project.id,sourceNodeId:String(alias.source_node_id)} : true}};
             const field = entityImageField(node.type);
             const m = node.metadata;
             // Keep empty, uninitialized cards unchanged. Only project stored media.
@@ -309,7 +338,14 @@ export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject
         return source ? resolveSharedAssetNode(node, effectiveSourceNode(source, node.type)) : { ...node, metadata: { ...node.metadata, sharedAssetMissing: true } };
     }) };
 }
-export function stripProjectAssets(project: CanvasProject): CanvasProject { return { ...project, nodes: nodes(project).map(stripSharedAssetContent) }; }
+export function stripProjectAssets(project: CanvasProject): CanvasProject {
+    return {...project,nodes:nodes(project).map(node=>{
+        const stripped=stripSharedAssetContent(node);
+        if (!stripped.metadata?.sharedAssetHistoricalAlias) return stripped;
+        const metadata={...stripped.metadata}; delete metadata.sharedAssetHistoricalAlias;
+        return {...stripped,metadata};
+    })};
+}
 /** Verify both source coordinates and identity. Alias recognition is read-only. */
 export function sharedProjectionMatches(db: BackendDatabase, source: SharedAssetSource, candidate: unknown, kind: string): boolean {
     const ref = candidate as Partial<SharedAssetSource> | undefined;
@@ -433,8 +469,22 @@ function hasCurrentAssetIdReference(db: BackendDatabase, assetId: string): boole
     return false;
 }
 export function validateAssetOperation(db: BackendDatabase, projectId: string, project: CanvasProject, operation: CanvasOperation, context?: CanvasCommandContext) {
+    const node = nodes(project).find(n => n.id === (operation.id || operation.nodeId));
+    const touches = operation.type === "delete_node" && Array.isArray(operation.ids)
+        ? operation.ids.map(String) : [String(operation.id || operation.nodeId || (operation.target as {nodeId?:string}|undefined)?.nodeId || "")];
+    for (const id of touches.filter(Boolean)) {
+        if (!sharedNodeAlias(db, projectId, id).length) continue;
+        // Keep the historical physical node available for frozen receipts. Geometry
+        // may still move, but identity, content, images and generation are not editable.
+        const patch = operation.patch as Record<string, unknown> | undefined;
+        const geometryOnly = operation.type === "update_node" && !operation.metadata && !operation.metadataDelete
+            && patch && Object.keys(patch).every(k => ["position", "width", "height", "zIndex", "selected"].includes(k));
+        if (!geometryOnly && operation.type!=="select_nodes") throw collaborationError("SHARED_SOURCE_CONFLICT", "历史共享节点已建立来源映射，请在权威源节点编辑");
+    }
+    if (operation.type==="add_node" && operation.metadata && typeof operation.metadata==="object") {
+        delete (operation.metadata as Record<string,unknown>).sharedAssetHistoricalAlias;
+    }
     if (context?.runtimeWrite) return;
-    const node = nodes(project).find(n => n.id === operation.id);
     if (operation.type === "delete_node") {
         const targets = new Set(Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")]);
         for (const target of nodes(project).filter(item => targets.has(item.id) && sharedProductionNodeKinds.has(item.type))) {
@@ -453,7 +503,7 @@ export function validateAssetOperation(db: BackendDatabase, projectId: string, p
     }
     const metadata = operation.metadata as Record<string, any> | undefined;
     if (db.db.prepare("SELECT 1 FROM drama_projects WHERE shared_asset_canvas_id=?").get(projectId)) {
-        const protectedKeys=["directorNodeRole","directorSourceAssetId","sharedLibraryAssetId","productionAssetId","productionAssetKind","sharedAssetSource","sharedAssetOrigin"];
+        const protectedKeys=["directorNodeRole","directorSourceAssetId","sharedLibraryAssetId","productionAssetId","productionAssetKind","sharedAssetSource","sharedAssetOrigin","sharedAssetHistoricalAlias"];
         const patched=(operation.patch as {metadata?:Record<string,unknown>}|undefined)?.metadata;
         for(const k of protectedKeys) if ((operation.metadataDelete as string[]||[]).includes(k) ||
             [metadata,patched].some(fields=>fields && Object.hasOwn(fields,k) && !sameAssetValue(fields[k],node?.metadata?.[k]))) throw new Error("共享资产身份由 Backend 维护");
@@ -853,6 +903,8 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
         }
     }
     let source = sourceOf(existing);
+    if (source && sharedNodeAlias(db, source.sourceProjectId, source.sourceNodeId).length)
+        throw collaborationError("SHARED_SOURCE_CONFLICT", "历史共享节点已建立来源映射，请在权威素材编辑");
     // A canvas publishes content only; concurrent directory edits belong to the library UI.
     if (existing && command.canvasSource) asset = { ...asset, tags: existing.tags, folderId: existing.folderId, note: existing.note, source: existing.source,
         metadata: { ...asset.metadata, ...existing.metadata, lastUpdatedFrom: command.canvasSource } };
@@ -987,6 +1039,8 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
 export function deleteDramaAsset(db: BackendDatabase, id: string): number {
     const source = sourceOf(rawAsset(db, id));
     if (!source) return db.deleteAssetRecord(id);
+    if (sharedNodeAlias(db, source.sourceProjectId, source.sourceNodeId).length)
+        throw collaborationError("ASSET_IN_USE", "历史共享节点和目录保留用于追溯，不能从素材库删除");
     const siblings=db.listSharedAssetRecordsForProject(source.sourceProjectId).filter(a=>a.id!==id && sourceOf(a)?.sourceNodeId===source.sourceNodeId);
     if (siblings.length) {
         const canonical=identityAt(db,source.sourceProjectId,source.sourceNodeId);

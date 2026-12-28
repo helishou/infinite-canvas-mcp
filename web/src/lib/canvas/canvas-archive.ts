@@ -4,8 +4,8 @@ import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { normalizeViewportTransform } from "./canvas-viewport";
 
-const identityFields = ["sharedAssetReference", "sharedAssetOrigin", "sharedPromotionOrigin", "sharedLibraryAssetId", "sharedAssetMissing", "sharedAssetMissingReason", "productionEntity", "productionAssetId", "characterAssetId", "sceneAssetId", "assetId"] as const;
-const sourceFields = ["sharedAssetReference", "sharedAssetOrigin", "sharedPromotionOrigin", "sharedLibraryAssetId"] as const;
+const identityFields = ["sharedAssetReference", "sharedAssetOrigin", "sharedPromotionOrigin", "sharedLibraryAssetId", "sharedAssetMissing", "sharedAssetMissingReason", "sharedAssetHistoricalAlias", "productionEntity", "productionAssetId", "characterAssetId", "sceneAssetId", "assetId"] as const;
+const sourceFields = ["sharedAssetReference", "sharedAssetOrigin", "sharedPromotionOrigin", "sharedLibraryAssetId", "sharedAssetHistoricalAlias"] as const;
 const provenanceKey = "sharedAssetArchiveOrigin";
 
 /** A ZIP opened as a new canvas is an independent snapshot, not a new live consumer. */

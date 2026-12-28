@@ -13,7 +13,7 @@ import { Suspense, startTransition, useCallback, useEffect, useLayoutEffect, use
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { Navigate, useLocation, useParams } from "react-router-dom";
 import { ExternalLink, Group, History, MessageSquare, Pencil, Video } from "lucide-react";
-import { isProtectedSceneBoundH3Node } from "@/lib/canvas/scene-node-deletion";
+import { isProtectedCanvasNode } from "@/lib/canvas/scene-node-deletion";
 import { productionImageInput } from "@basketikun/canvas-agent/reference-contract";
 import { useTranslation } from "react-i18next";
 import { defaultConfig, selectableModelsByCapability, useConfigStore, useEffectiveConfig, VIDEO_CONCAT_MODEL } from "@/stores/use-config-store";
@@ -1182,7 +1182,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         () => nodes.reduce((count, node) => (selectedNodeIds.has(node.id) && node.type !== CanvasNodeType.Group ? count + 1 : count), 0),
         [nodes, selectedNodeIds],
     );
-    const hasDeletableSelectedNode = nodes.some(node => selectedNodeIds.has(node.id) && !isProtectedSceneBoundH3Node(node, connections));
+    const hasDeletableSelectedNode = nodes.some(node => selectedNodeIds.has(node.id) && !isProtectedCanvasNode(node, connections));
     const previewNode = previewNodeId ? nodeById.get(previewNodeId) || null : null;
     const previewImage = previewImageId ? previewNode?.metadata?.images?.find((image) => image.id === previewImageId) : undefined;
     const previewStorageKey = previewImage?.storageKey || previewNode?.metadata?.storageKey;
@@ -1581,7 +1581,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
     const deleteNodes = useCallback(
         (ids: Set<string>) => {
             if (!ids.size) return;
-            const protectedIds = new Set(nodesRef.current.filter((node) => ids.has(node.id) && isProtectedSceneBoundH3Node(node, connectionsRef.current)).map((node) => node.id));
+            const protectedIds = new Set(nodesRef.current.filter((node) => ids.has(node.id) && isProtectedCanvasNode(node, connectionsRef.current)).map((node) => node.id));
             const allIds = new Set([...ids].filter((id) => !protectedIds.has(id)));
             if (!allIds.size) return;
             setNodes((prev) => {
@@ -2724,7 +2724,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 } else if (event.key === "Delete" && selectedNodeIdsRef.current.size) {
                     event.preventDefault();
                     const selected = selectedNodeIdsRef.current;
-                    const deletableIds = new Set(nodesRef.current.filter((node) => selected.has(node.id) && !isProtectedSceneBoundH3Node(node, connectionsRef.current)).map((node) => node.id));
+                    const deletableIds = new Set(nodesRef.current.filter((node) => selected.has(node.id) && !isProtectedCanvasNode(node, connectionsRef.current)).map((node) => node.id));
                     if (deletableIds.size) {
                         deleteNodes(deletableIds);
                         setSelectedNodeIds(new Set([...selected].filter((id) => !deletableIds.has(id))));
@@ -4632,7 +4632,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
 
                 <CanvasNodeHoverToolbar
                     savingAsset={Boolean(toolbarNode && savingAssetNodes.has(`${projectId}:${toolbarNode.id}`))}
-                    canDeleteNode={!isProtectedSceneBoundH3Node(toolbarNode, connections)}
+                    canDeleteNode={!isProtectedCanvasNode(toolbarNode, connections)}
                     node={selectedNodeIds.size > 1 || isNodeDragging || isNodeResizing || nodeImageSettingsOpen || Boolean(referencePickerNodeId) || expandedBatchNodeIds.has(toolbarNode?.id || "") ? null : toolbarNode}
                     viewport={viewport}
                     extraTools={[...productionMoreActions, ...(pluginToolbarItems || [])]}
@@ -4727,7 +4727,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 {contextMenu ? (
                     <CanvasNodeContextMenu
                         menu={contextMenu}
-                        canDelete={contextMenu.type === "connection" || !isProtectedSceneBoundH3Node(contextMenuNode, connections)}
+                        canDelete={contextMenu.type === "connection" || !isProtectedCanvasNode(contextMenuNode, connections)}
                         canCaptureVideoFrame={contextMenuNode?.type === CanvasNodeType.Video && Boolean(contextMenuNode.metadata?.content)}
                         canGroup={contextMenu.type === "node" && selectedNodeIds.has(contextMenu.nodeId) && groupableSelectedCount > 1}
                         canCopyContent={Boolean(contextMenuImage || contextMenuText)}

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { productionCanvasContext } from "./production-canvas.js";
-import { resolveExactSharedIdentity, identityAt, isSharedKind, registerSharedIdentity } from "./shared-identity.js";
+import { resolveExactSharedIdentity, identityAt, sharedNodeAlias, isSharedKind, registerSharedIdentity } from "./shared-identity.js";
 
 export type ApprovedSharedAsset = { id: string; dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string; sourceVersion: number;
     storageKey: string; sha256: string; evidence: string; reviewStatus: "unreviewed" | "approved"; snapshot: Record<string, any>; createdAt: string };
@@ -33,9 +33,10 @@ export function sharedAssetVersionsForAsset(db: BackendDatabase, dramaId: string
         .filter(r=>r.status==="resolved");
     if (resolved.length===1) {
         const c=resolved[0].canonical;
+        const nodeIds=[c.sourceNodeId,...db.db.prepare("SELECT alias_id FROM shared_asset_aliases WHERE source_drama_id=? AND alias_type='node' AND alias_project_id=? AND canonical_asset_id=?").all(dramaId,c.sourceProjectId,c.assetId).map(r=>String(r.alias_id))];
         return (db.db.prepare(`SELECT * FROM drama_asset_versions WHERE drama_id=? AND
-            (asset_id=? OR (source_project_id=? AND source_node_id=?)) ORDER BY rowid DESC`)
-            .all(dramaId,assetId,c.sourceProjectId,c.sourceNodeId) as Record<string,any>[]).map(fromRow);
+            (asset_id=? OR (source_project_id=? AND source_node_id IN (SELECT value FROM json_each(?)))) ORDER BY rowid DESC`)
+            .all(dramaId,assetId,c.sourceProjectId,JSON.stringify(nodeIds)) as Record<string,any>[]).map(fromRow);
     }
     return (db.db.prepare("SELECT * FROM drama_asset_versions WHERE drama_id=? AND asset_id=? ORDER BY rowid DESC").all(dramaId, assetId) as Record<string, any>[]).map(fromRow);
 }
@@ -168,7 +169,14 @@ export function validateSharedAssetSourceIdentity(db: BackendDatabase, projectId
         || canonical.dramaId !== source.dramaId || canonical.role !== "shared-assets") {
         throw new Error(`共享素材「${name}」的分集或来源画布不属于当前剧目`);
     }
-    const sourceNode = (db.getCanvasProject(source.sourceProjectId)?.nodes as Record<string, any>[] || []).find(item => item.id === source.sourceNodeId);
+    const redirects=sharedNodeAlias(db,source.sourceProjectId,source.sourceNodeId);
+    let address=source.sourceNodeId;
+    if (redirects.length) {
+        const exact=redirects.map(r=>resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:projectId},kind:r.kind,...source})).filter(r=>r.status==="resolved");
+        if(exact.length!==1) throw new Error(`共享素材「${name}」历史来源无法验证`);
+        address=exact[0].canonical.sourceNodeId;
+    }
+    const sourceNode = (db.getCanvasProject(source.sourceProjectId)?.nodes as Record<string, any>[] || []).find(item => item.id === address);
     if (!sourceNode) throw new Error(`共享素材「${name}」的当前共享来源节点不存在`);
     const type = String(sourceNode.type || ""), md = (sourceNode.metadata || {}) as Record<string, unknown>;
     // 共享画布上部分角色图是「生成配置」节点（type=config），但 productionAssetId + 归档 storageKey

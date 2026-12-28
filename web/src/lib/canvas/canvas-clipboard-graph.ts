@@ -9,15 +9,16 @@ export function copyCanvasSelection(
     canReference: (node: CanvasNodeData) => boolean,
 ): CanvasClipboard {
     const byId = new Map(nodes.map(node => [node.id, node]));
+    const copyable=new Set(nodes.filter(node=>selected.has(node.id)&&!node.metadata?.sharedAssetHistoricalAlias).map(node=>node.id));
     return {
-        nodes: nodes.filter(node => selected.has(node.id)).map(node => ({
+        nodes: nodes.filter(node => copyable.has(node.id)).map(node => ({
             ...node,
             position: { ...node.position },
             metadata: node.metadata ? structuredClone(node.metadata) : undefined,
         })),
         connections: connections.filter(edge => {
-            if (!selected.has(edge.toNodeId)) return false;
-            if (selected.has(edge.fromNodeId)) return true;
+            if (!copyable.has(edge.toNodeId)) return false;
+            if (copyable.has(edge.fromNodeId)) return true;
             const input = byId.get(edge.fromNodeId);
             return input && canReference(input);
         }).map(edge => ({ ...edge })),
@@ -31,6 +32,7 @@ export function pasteCanvasSelection(
     canReference: (node: CanvasNodeData) => boolean,
     place: (size: { width: number; height: number }) => Position,
 ): CanvasClipboard {
+    clipboard={...clipboard,nodes:clipboard.nodes.filter(node=>!node.metadata?.sharedAssetHistoricalAlias)};
     if (!clipboard.nodes.length) return { nodes: [], connections: [] };
     const bounds = nodeBounds(clipboard.nodes);
     const placement = place({ width: bounds.right - bounds.left, height: bounds.bottom - bounds.top });
