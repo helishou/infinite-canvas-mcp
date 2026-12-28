@@ -75,9 +75,9 @@ function CustomFieldInput({ field, label, value, onChange }: { field: WorkflowFi
                 <label className="block">
                     {caption}
                     <Select
-                        value={current || undefined}
+                        value={current === "" && options.includes("") ? "" : current || undefined}
                         onChange={(next) => onChange(next)}
-                        options={options.map((option) => ({ value: option, label: option }))}
+                        options={options.map((option) => ({ value: option, label: option === "" ? (field.input === "preview" ? "沿用工作流默认" : "默认") : option }))}
                         className="w-full"
                         popupStyle={{ zIndex: 1300 }}
                     />

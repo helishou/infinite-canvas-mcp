@@ -14,7 +14,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase, CanvasProject } from "../db.js";
-import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal, type RenderClipInput } from "./final-compose-guards.js";
+import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal, verifyFinalArchive, assertFinalArchiveIdentity, type RenderClipInput } from "./final-compose-guards.js";
 import type { RuntimeTask, TaskStore } from "../engine-contract/contracts.js";
 
 export type FinalResource = { storageKey?: string; key?: string; at?: string; stale?: boolean; durationSec?: number; clipManifest?: ReturnType<typeof finalClipManifest> };
@@ -385,6 +385,7 @@ export class FinalComposer {
             // Ordinary sequence tasks now return an actual audio/video proof too.
             // Existing receipts without proof remain usable as legacy, not verified.
             const proof = finalTechnicalProof(task, db.getMediaFile(storageKey));
+            const archiveIdentity = await verifyFinalArchive(db, storageKey);
             const at = this.now();
             const operationId = `final-recompose-${episodeId}-${commandFingerprint([task.id, production.revision, final?.at, final?.storageKey, at]).slice(0, 24)}`;
             const liveRevision = service.get(episodeId).revision;
@@ -403,6 +404,7 @@ export class FinalComposer {
                 }
                 if (commandFingerprint(finalTechnicalProof(this.deps.tasks.get(task.id), db.getMediaFile(storageKey)) ?? null) !== commandFingerprint(proof ?? null))
                     throw new FinalInputsChanged();
+                assertFinalArchiveIdentity(db, storageKey, archiveIdentity);
                 writeArchivedFinal(db, episodeId, storageKey, task.id);
             });
             this.deps.events?.publish({

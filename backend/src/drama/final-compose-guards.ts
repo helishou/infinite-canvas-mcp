@@ -1,4 +1,6 @@
-import { statSync } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../db.js";
 import type { RuntimeTask } from "../engine-contract/contracts.js";
@@ -29,6 +31,30 @@ export function finalTechnicalProof(task: RuntimeTask | null | undefined, archiv
         || proof.durationMs !== archive.durationMs || !proof.sha256 || proof.sha256 !== archive.sha256
         || proof.width !== archive.width || proof.height !== archive.height) throw new Error("成片实测音画记录与归档不一致，已保留当前版本");
     return {...proof,durationMs:proof.durationMs};
+}
+
+/** Verify actual final bytes before a promotion; retain a cheap file/DB identity
+ * witness for the transactional recheck. Legacy hashless archives keep their
+ * previous size-only semantics and are never assigned fabricated proof. */
+export function finalArchiveIdentity(db: Pick<BackendDatabase, "getMediaFile">, key: string) {
+    const archive = db.getMediaFile(key);
+    const file = archive && statSync(archive.filePath, { throwIfNoEntry: false });
+    if (!file?.isFile() || !archive?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== archive.bytes)
+        throw new Error("成片未完整归档，已保留当前版本");
+    return { archive, file: [file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs] };
+}
+export async function verifyFinalArchive(db: Pick<BackendDatabase, "getMediaFile">, key: string) {
+    const identity = finalArchiveIdentity(db, key);
+    if (identity.archive.sha256) {
+        const hash = createHash("sha256");
+        for await (const chunk of createReadStream(identity.archive.filePath)) hash.update(chunk);
+        if (hash.digest("hex") !== identity.archive.sha256) throw new Error("成片归档内容已变化，已保留当前版本");
+    }
+    assertFinalArchiveIdentity(db, key, identity);
+    return identity;
+}
+export function assertFinalArchiveIdentity(db: Pick<BackendDatabase, "getMediaFile">, key: string, identity: ReturnType<typeof finalArchiveIdentity>) {
+    if (!isDeepStrictEqual(finalArchiveIdentity(db, key), identity)) throw new Error("成片归档在核验后变化，已保留当前版本");
 }
 
 export function sequenceConcatMatches(task: RuntimeTask | null | undefined, storageKey: string, clips: readonly RenderClipInput[]) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clipAuditScript, compareClipDialogue, finalDialoguePlan } from "./clip-dialogue-audit.js";
+import { clipAuditScript, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "./clip-dialogue-audit.js";
 import type { ClipTranscript } from "../runtime/subtitle-transcribe.js";
 
 const at = (shotId: string, localFrame: number) => ({ shotId, localFrame });
@@ -25,7 +25,7 @@ test("uses Clip-relative frames, canonical lines once across cuts, exact full au
     assert.equal(l.status, "matched");
     assert.equal(l.lines[0].expectedStart, null);
     assert.deepEqual(clipAuditScript({ ...old, fps_num: 0 }, "ab"), undefined);
-    assert.equal(compareClipDialogue([]).status, "no_dialogue");
+    assert.equal(compareClipDialogue([]).status, "inconclusive", "a silent plan alone is not output evidence");
 });
 
 test("recognised prefix ending at the media boundary, unmatched line and late onset have distinct evidence", () => {
@@ -114,7 +114,7 @@ test("reliable unaligned text prompts review without turning a matched line into
     const cross = [...planned, { ...planned[0], id: "cross", crossBoundary: true }];
     assert.deepEqual(compareClipDialogue(cross, tr(w("先别走", 0.1, 0.8), w("去哪里", 2.5, 3.1))).unmatchedSpeech, [],
         "the extra-looking text may be continuation from another Clip");
-    assert.equal(compareClipDialogue([], tr(w("去哪里", 2.5, 3.1))).status, "no_dialogue");
+    assert.equal(compareClipDialogue([], tr(w("去哪里", 2.5, 3.1))).status, "review");
 });
 
  test("final dialogue offsets follow assembled Clip lengths, without stretching the authored dialogue", () => {
@@ -125,4 +125,37 @@ test("reliable unaligned text prompts review without turning a matched line into
     assert.deepEqual(plan.plan.map(l=>[l.id,l.expectedStart,l.expectedEnd]), [["a1",0,1],["cross",3,6],["c1",6,7]]);
     assert.equal(finalDialoguePlan(source,[{targetId:"c",duration:5},{targetId:"ab",duration:4}]),undefined);
     assert.equal(finalDialoguePlan(source,[{targetId:"ab",duration:0},{targetId:"c",duration:4}]),undefined);
+});
+
+test("planned silent Clips require actual audio evidence, and flag confident unexpected speech", () => {
+    const unexpected = compareClipDialogue([], tr(w("重复台词", 1.2, 2.2)));
+    assert.equal(unexpected.status, "review");
+    assert.deepEqual(unexpected.unmatchedSpeech, [{ start: 1.2, end: 2.2, text: "重复台词" }]);
+    assert.equal(compareClipDialogue([], tr()).status, "no_dialogue");
+    assert.equal(compareClipDialogue([], tr(w("不清楚", 0.5, 1.1, 0.2))).status, "inconclusive");
+    assert.equal(compareClipDialogue([], { ...tr(), text: "只有粗略文本" }).status, "inconclusive");
+    assert.equal(compareClipDialogue([], { ...tr(), durationSeconds: 0 }).status, "inconclusive");
+});
+test("a confirmed video-only archive cannot satisfy a required spoken line", () => {
+    const silent: ClipTranscript = { ...tr(), audioTrack: "absent", noSpeechProbability: 1 };
+    const report = compareClipDialogue(script(u("1", "出发")), silent);
+    assert.equal(report.status, "review");
+    assert.equal(report.lines[0].status, "suspected_omission");
+    assert.match(report.lines[0].message, /没有音频流/);
+    const plannedSilent = compareClipDialogue([], silent);
+    assert.equal(plannedSilent.status, "no_dialogue");
+    assert.match(plannedSilent.note, /没有音频流/);
+    const cross = src(u("cross", "别把我留下", at("b", 43), at("c", 12)));
+    assert.equal(compareClipDialogue(clipAuditScript(cross, "ab")!, silent).status, "inconclusive");
+});
+
+test("final review gives exact implicated Clip targets instead of retrying the whole episode", () => {
+    const source=src(u("first","第一条",at("a",0),at("a",25)),u("second","第二条",at("c",0),at("c",25)));
+    const timing=finalDialoguePlan(source,[{targetId:"ab",duration:4},{targetId:"c",duration:4}])!;
+    const transcript={...tr(w("第一条",0.1,0.8),w("第二条",4.1,4.7),w("重复台词",6.2,7.1)),durationSeconds:8};
+    const matched=compareClipDialogue(timing.plan,transcript);
+    assert.equal(matched.status,"review");
+    assert.deepEqual(finalDialogueRepairTargets(timing,matched),["c"]);
+    const missing=compareClipDialogue(timing.plan,{...tr(w("第一条",0.1,0.8)),durationSeconds:8});
+    assert.deepEqual(finalDialogueRepairTargets(timing,missing),["c"]);
 });

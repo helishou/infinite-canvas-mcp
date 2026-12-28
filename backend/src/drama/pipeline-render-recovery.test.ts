@@ -205,6 +205,46 @@ for (const change of ["改稿", "重分组", "另选成片", "换片", "未归�
     });
 }
 
+test("recovery rejects a same-size substituted final and retries only the original receipt after restoration", async t => {
+    const f = await fixture(t);
+    await f.runtime().execute();
+    const key = "final.mp4", original = f.db.getMediaFile(key)!;
+    const bytes = readFileSync(original.filePath);
+    f.db.upsertMediaFile({...original, sha256: createHash("sha256").update(bytes).digest("hex")});
+    const changed = Buffer.from(bytes); changed[0] ^= 1;
+    writeFileSync(original.filePath, changed);
+    const current = f.store.job(f.job.id)!;
+    await assert.rejects(renderCommit(f.db, f.production, f.store)(current), /成片归档内容已变化/);
+    assert.equal(f.final(), undefined);
+    assert.equal(f.takes().length, 0);
+    writeFileSync(original.filePath, bytes);
+    await renderCommit(f.db, f.production, f.store)(current);
+    assert.equal(f.final()?.storageKey, key);
+    assert.equal(f.takes().length, 1);
+    assert.equal(f.submitted.length, 1);
+    writeFileSync(original.filePath, changed);
+    await assert.rejects(renderCommit(f.db, f.production, f.store)(current), /成片归档内容已变化/);
+    assert.equal(f.takes().length, 1);
+});
+
+test("archive swap between render verification and transaction blocks adoption", async t => {
+    const f = await fixture(t);
+    await f.runtime().execute();
+    const original = f.db.getMediaFile("final.mp4")!;
+    const bytes = readFileSync(original.filePath);
+    f.db.upsertMediaFile({...original, sha256: createHash("sha256").update(bytes).digest("hex")});
+    const edit = f.production.edit.bind(f.production);
+    f.production.edit = (...args) => {
+        const changed = Buffer.from(bytes); changed[0] ^= 1;
+        writeFileSync(original.filePath, changed);
+        return edit(...args);
+    };
+    await assert.rejects(renderCommit(f.db, f.production, f.store)(f.store.job(f.job.id)!), /成片归档在核验后变化/);
+    assert.equal(f.final(), undefined);
+    assert.equal(f.takes().length, 0);
+    assert.equal(f.submitted.length, 1);
+});
+
 test("补写与换任务交错：事务回滚，迟到回执不得结束新领取", async t => {
     const f = await fixture(t);
     await f.runtime().execute();

@@ -295,3 +295,18 @@ test("结构化引用改造不破坏 dialogues 回归：台词照旧进 op.shots
     assert.deepEqual(op.shots[0].dialogues, [{ speaker: "陈九", text: "这雨怕是要下一夜。" }]);
     assert.deepEqual(op.shots[0].characters, ["CHAR-CHEN"]);
 });
+
+test("long dialogue fitting preserves the full original action anchor once", () => {
+    const dialogue = "老师提醒大家把这几段连起来读一遍，看看这几个字放在一起是什么意思。".repeat(3);
+    const sourceQuote = `老赵抬起头，老师说道：“${dialogue}”`;
+    const sourceAnchor = { unit: "utf16" as const, start: 8, end: 8 + sourceQuote.length, sourceDigest: "a".repeat(64) };
+    const beat = { title: "讲课", visual: "老师面向学生", speaker: "老师", dialogue, seconds: 3, sourceQuote, sourceAnchor };
+    const plan = planChapterStoryboard({ ...base, segmentMode: "auto", scenes: [{ ...base.scenes[0], beats: [beat] }] });
+    assert.ok(plan.shots.length > 1);
+    assert.equal(plan.shots[0].sourceQuote, sourceQuote);
+    assert.deepEqual(plan.shots[0].sourceAnchor, sourceAnchor);
+    assert.ok(plan.shots.slice(1).every(shot => !shot.sourceQuote && !shot.sourceAnchor));
+    const ops = toSceneStoryboardOps(plan, new Map([["env-temple", "scene-1"]]));
+    assert.equal(ops[0].shots[0].sourceQuote, sourceQuote);
+    assert.deepEqual(ops[0].shots[0].sourceAnchor, sourceAnchor);
+});

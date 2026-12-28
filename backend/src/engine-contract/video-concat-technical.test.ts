@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync,readFileSync,rmSync } from "node:fs";
+import { mkdtempSync,readFileSync,rmSync,writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -90,4 +90,107 @@ test("sequence assembly preserves source video/audio start offsets on a common c
     const before=rgbAt(2.65), after=rgbAt(3.05);
     assert.ok(before[2]>150 && before[1]<100,"late video transition must not be advanced");
     assert.ok(after[1]>150 && after[2]<100,"transition must remain at its source-clock position");
+});
+
+test("assembly refuses same-size changed archives before ffmpeg, for ordinary and frozen delivery", {timeout:30000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"concat-digest-"));
+    const db=new BackendDatabase(":memory:");
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    const stores=createStores(db), engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    const file=join(dir,"original.mp4");
+    const generated=spawnSync(mediaToolPath("ffmpeg"),["-v","error","-y","-f","lavfi","-i","color=c=red:s=64x48:r=30:d=1",
+        "-c:v","libx264","-threads","1",file]);
+    assert.equal(generated.status,0,String(generated.stderr));
+    const bytes=readFileSync(file);
+    const media=stores.media.store(bytes,{name:"source.mp4",mimeType:"video/mp4",width:64,height:48,durationMs:1000});
+    const changed=Buffer.from(bytes);changed[changed.length-1]^=1;
+    writeFileSync(media.filePath,changed);
+    for(const frozen of [false,true]){
+        const id=frozen?"digest-frozen":"digest-ordinary";
+        await engine.run([media.storageKey],"","auto",id,undefined,"sequence",[1],frozen?{nativeFrames:[{width:64,height:48}]}:undefined);
+        const deadline=Date.now()+10000;
+        while(["queued","running"].includes(stores.tasks.get(id)!.status)&&Date.now()<deadline) await new Promise(r=>setTimeout(r,20));
+        const result=stores.tasks.get(id)!;
+        assert.equal(result.status,"failed");
+        assert.match(result.error||"",/归档内容已变化/);
+        assert.equal(result.result?.media,undefined);
+    }
+    writeFileSync(media.filePath,bytes);
+    await engine.run([media.storageKey],"","auto","digest-restored",undefined,"sequence",[1]);
+    const deadline=Date.now()+10000;
+    while(["queued","running"].includes(stores.tasks.get("digest-restored")!.status)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));
+    assert.equal(stores.tasks.get("digest-restored")!.status,"succeeded",stores.tasks.get("digest-restored")!.error||"");
+});
+
+test("ordinary measured concat recovers the exact archived output after process loss, without re-encoding", {timeout:30000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"ordinary-concat-restart-"));
+    const dbPath=join(dir,"runtime.sqlite");
+    let db=new BackendDatabase(dbPath);
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    let stores=createStores(db);
+    const source=join(dir,"clip.mp4");
+    const generated=spawnSync(mediaToolPath("ffmpeg"),["-v","error","-y","-f","lavfi","-i","color=c=blue:s=64x48:r=30:d=1","-c:v","libx264","-threads","1",source]);
+    assert.equal(generated.status,0,String(generated.stderr));
+    const media=stores.media.store(readFileSync(source),{name:"clip.mp4",mimeType:"video/mp4",width:64,height:48,durationMs:1000});
+    const taskId="ordinary-crash-window";
+    let engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    await engine.run([media.storageKey],"","auto",taskId,undefined,"sequence",[1]);
+    const awaitTerminal=async()=>{const deadline=Date.now()+12000;while(["queued","running"].includes(stores.tasks.get(taskId)!.status)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,20));return stores.tasks.get(taskId)!;};
+    const finished=await awaitTerminal();assert.equal(finished.status,"succeeded",finished.error||"");
+    const key=(finished.result!.media as {storageKey:string}).storageKey;
+    assert.match(key,/^video:verified-final-/);
+    const prior=db.getMediaFile(key)!;
+    // Recreate the persisted crash window: media and proof committed, no terminal task receipt.
+    db.updateTask(taskId,{status:"running",result:null});
+    db.close(); db=new BackendDatabase(dbPath);stores=createStores(db);
+    // Source is no longer accessible, and FFmpeg executable is intentionally absent.
+    // A new encoding would fail; only the exact durable archive can finish the job.
+    rmSync(media.filePath);
+    engine=new VideoConcatBackend(stores.tasks,join(dir,"missing-ffmpeg"),undefined,stores.media);
+    assert.equal(await engine.recoverArchived(taskId),true);
+    const recovered=await awaitTerminal();assert.equal(recovered.status,"succeeded",recovered.error||"");
+    assert.equal((recovered.result!.media as {storageKey:string}).storageKey,key);
+    assert.deepEqual(db.getMediaFile(key),prior);
+    assert.deepEqual(finalTechnicalProof(recovered,prior),finalTechnicalProof(finished,prior));
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+});
+
+
+test("archive-only startup recovery does not rerun unarchived or cancelled concat", async t => {
+    const db=new BackendDatabase(":memory:");t.after(()=>db.close());
+    const stores=createStores(db), engine=new VideoConcatBackend(stores.tasks,"missing-ffmpeg",undefined,stores.media);
+    db.createTask("incomplete-concat","video-concat",{videos:["video:x"],durations:[1]},{layout:"sequence",verifiedArchive:{sha256:"a".repeat(64)}});
+    assert.equal(await engine.recoverArchived("incomplete-concat"),false);
+    assert.equal(db.getTask("incomplete-concat")?.status,"queued");
+    db.updateTask("incomplete-concat",{status:"cancelled"});
+    assert.equal(await engine.recoverArchived("incomplete-concat"),false);
+    assert.equal(db.getTask("incomplete-concat")?.status,"cancelled");
+});
+
+test("64 source clips with mixed audio assemble through the file-backed timeline", {timeout:120000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"concat-long64-"));
+    const db=new BackendDatabase(":memory:");
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    const stores=createStores(db),engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    const keys=[];
+    for (let i=0;i<2;i++) {
+        const file=join(dir,`source-${i}.mp4`);
+        const args=["-v","error","-y","-f","lavfi","-i",`color=c=${i?"blue":"red"}:s=64x48:r=30`,
+            ...(i?["-f","lavfi","-i","sine=frequency=1000:sample_rate=48000"]:[]),"-t","0.2","-c:v","libx264","-threads","1",...(i?["-c:a","aac"]:[]),file];
+        const generated=spawnSync(mediaToolPath("ffmpeg"),args);
+        assert.equal(generated.status,0,String(generated.stderr));
+        keys.push(stores.media.store(readFileSync(file),{name:`source-${i}.mp4`,mimeType:"video/mp4",width:64,height:48,durationMs:200}).storageKey);
+    }
+    const order=Array.from({length:64},(_,i)=>keys[i%4===0?0:1]);
+    const started=await engine.run(order,"","auto","long64",undefined,"sequence",order.map(()=>0.2));
+    const deadline=Date.now()+100000;
+    while(["queued","running"].includes(stores.tasks.get(started.id)!.status)&&Date.now()<deadline) await new Promise(r=>setTimeout(r,50));
+    const task=stores.tasks.get(started.id)!;
+    assert.equal(task.status,"succeeded",task.error||"");
+    const media=db.getMediaFile(String((task.result!.media as {storageKey:string}).storageKey))!;
+    const proof=finalTechnicalProof(task,media)!;
+    assert.ok(Math.abs(proof.durationMs-12800)<36);
+    assert.deepEqual((proof.sourceMedia as any[]).map(p=>p.hasAudio),order.map(key=>key===keys[1]));
+    assert.equal(proof.hasAudio,true);
+    assert.equal((await engine.run(order,"","auto","long64",undefined,"sequence",order.map(()=>0.2))).status,"succeeded");
 });

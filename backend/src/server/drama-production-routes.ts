@@ -172,35 +172,23 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             // 下游 segment-state 同时读 bindingsBySegment（references 真值源）；与 clipStates.referenceBindings 同源同值。
             const bindingsBySegment: Record<string, SegmentStateBinding[]> = {};
             // 共享画布 canonical 图优先于画布段里可能过期的 storageKey；提交路径同样以它为真值。
-            const storageOverride = new Map<string, string>();
+            const storageOverride = entityStorageMap(project.nodes, source);
             const sharedKeys = new Map<string, string>();
+            // The source reader (not a mixed list of episode/canonical
+            // nodes) proves all four identity fields and live media.
+            const sharedPlans = Array.isArray(source.asset_plan) ? source.asset_plan.filter((plan: Record<string, any>) => plan.sharedSource) : [];
+            for (const plan of sharedPlans) {
+                const id = String(plan.id || plan.asset_id || "");
+                if (id) { sharedKeys.set(id, ""); storageOverride.set(id, ""); }
+            }
             try {
-                const nodes = [...(Array.isArray(project.nodes) ? project.nodes : [])] as Array<Record<string, any>>;
-                const dramaId = String(episode?.dramaId || "");
-                const sharedCanvasId = dramaId ? backend.listCanvasFolders(dramaId)[0]?.sharedAssetCanvasId : undefined;
-                if (sharedCanvasId && sharedCanvasId !== canvasId) {
-                    const sharedNodes = backend.getCanvasProject(sharedCanvasId)?.nodes;
-                    if (Array.isArray(sharedNodes)) {
-                        // 用本剧目已登记的来源身份限定已有 Clip 的刷新；本集素材和共享素材同名不代表同源。
-                        const sharedById = new Map(sharedNodes.map(node => [node.id, node]));
-                        for (const plan of Array.isArray(source.asset_plan) ? source.asset_plan : []) {
-                            const ref = plan?.sharedSource;
-                            if (ref?.sourceProjectId !== sharedCanvasId || ref.dramaId !== dramaId) continue;
-                            const assetId = String(plan.id || plan.asset_id || "");
-                            const node = sharedById.get(ref.sourceNodeId);
-                            if (!node) continue;
-                            const key = entityStorageMap([node], { asset_plan: [plan] }).get(assetId);
-                            if (key) sharedKeys.set(assetId, key);
-                        }
-                        nodes.push(...sharedNodes as Array<Record<string, any>>);
-                    }
+                if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId, source)) {
+                    if (!sharedKeys.has(row.assetId)) continue;
+                    const key = row.status === "resolved" ? row.storageKey : "";
+                    storageOverride.set(row.assetId, key);
+                    sharedKeys.set(row.assetId, key);
                 }
-                for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
-                if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) {
-                    storageOverride.set(row.assetId, row.storageKey);
-                    sharedKeys.set(row.assetId, row.storageKey);
-                }
-            } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
+            } catch { /* Missing proof is an explicit empty source, never a projection fallback. */ }
             const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
             const targets = queue?.targets ?? segmentExecutionTargets(project.nodes, owner, {
                 targetIds: Array.isArray(source.segments) ? new Set(sourceById.keys()) : undefined,
@@ -423,22 +411,15 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             .all(episodeId) as Array<{ segment_id: string; prompt_status: string; task_id: string | null; prompt_revision: number }>;
         const states = new Map(stateRows.map(row => [row.segment_id, row]));
         const inputs = new Map<string, PromptInput>();
-        const episode = db.getDramaEpisode(episodeId);
-        const sharedId = episode?.dramaId && db.listCanvasFolders(episode.dramaId)[0]?.sharedAssetCanvasId;
-        const shared = sharedId ? db.getCanvasProject(sharedId) : null;
-        const sharedNodes = new Map((Array.isArray(shared?.nodes) ? shared.nodes as Record<string, any>[] : []).map(node => [node.id, node]));
         const storage = new Map<string, unknown>();
         for (const plan of Array.isArray(source.asset_plan) ? source.asset_plan : []) {
-            const ref = plan?.sharedSource;
-            if (!ref || !sharedId || ref.sourceProjectId !== sharedId || ref.dramaId !== episode?.dramaId) continue;
-            const node = sharedNodes.get(ref.sourceNodeId);
-            const assetId = String(plan.id || plan.asset_id || "");
-            if (node && assetId) {
-                const key = entityStorageMap([node], { asset_plan: [plan] }).get(assetId);
-                if (key) storage.set(assetId, key);
-            }
+            if (plan.sharedSource) storage.set(String(plan.id || plan.asset_id || ""), "");
         }
-        if (typeof service.sharedReferenceMedia === "function") for (const row of service.sharedReferenceMedia(episodeId)) storage.set(row.assetId, row.storageKey);
+        try {
+            if (typeof service.sharedReferenceMedia === "function")
+                for (const row of service.sharedReferenceMedia(episodeId, source))
+                    if (storage.has(row.assetId)) storage.set(row.assetId, row.status === "resolved" ? row.storageKey : "");
+        } catch { /* An unverifiable source remains empty. */ }
         const videoEdges = dependencies(episodeId, project);
         for (let index = 0; index < rows.length; index++) {
             const row = rows[index];
@@ -462,7 +443,15 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             const promptStatus = !state && clip?.prompt && sourceHash && clip.promptSourceHash && clip.promptSourceHash !== sourceHash
                 ? "stale" : state?.prompt_status;
             const overflow = compiled?.issues.find(issue => issue.severity === "error" && issue.code === "image_limit");
-            const inputIssue = target ? segmentVideoPreflight(clip) || (overflow ? { code: "REFERENCE_BINDINGS_OVER_LIMIT", message: overflow.message } : null) : null;
+            const missingReferences = compiled?.issues.find(issue => issue.severity === "error" &&
+                ["reference_media_missing", "source_result_unavailable"].includes(issue.code));
+            const missingShared = compiled?.references.find(ref => ref.mediaType === "image" &&
+                ref.mediaBinding !== "fixed_archive" && !ref.pictureBindingId && !ref.outfitId &&
+                ref.resultSelectionPolicy?.mode !== "selected_result" &&
+                storage.has(String(ref.assetId || "")) && !storage.get(String(ref.assetId || "")));
+            const inputIssue = target ? segmentVideoPreflight(clip) || (missingReferences || missingShared ? {
+                code: "REFERENCE_BINDINGS_MISSING", message: missingReferences?.message || `参考“${missingShared?.label}”的共享源图片不可用`,
+            } : overflow ? { code: "REFERENCE_BINDINGS_OVER_LIMIT", message: overflow.message } : null) : null;
             const key = inputs.has(id) ? `duplicate-target:${index}:${id}` : id;
             if (key !== id) inputs.set(id, { projectId, issue: null, activeWriter: false });
             inputs.set(key, { projectId, nodeId: target?.nodeId, clipId: target?.segmentId,

@@ -1550,3 +1550,40 @@ test("held verification attempt does not submit, retains selected archive, and r
         assert.equal(f.store.jobPayload(row).videoSubmission, undefined);
     } finally { f.close(); }
 });
+
+test("latent group freeze rechecks sibling ownership in the same SQLite transaction after asynchronous planning", async () => {
+    const f = fixture();
+    const peer = new PipelineStore(path.join(f.dir,"runtime.sqlite"));
+    const key = seedSegmentVideoJob(f.store,{status:"queued"});
+    const tail = targetKey("seg-b");
+    f.store.enqueue({id:tail, dramaId:"d1", episodeId:"ep1", kind:"segment_video", stage:"segment_video", dedupeKey:tail,
+        payload:{episodeId:"ep1", segmentId:"seg-b", canvasSegmentId:"canvas-seg-b"}});
+    const canvas = { id:"canvas-1", nodes:[{ id:"node-1", metadata:{segments:[
+        {id:"canvas-seg-a", prompt:"test", motionContextEnabled:true, selectedVideoModelEnabled:false, selectedVideoModel:"fixture::legacy", productionClipProjection:{targetId:"seg-a"}},
+        {id:"canvas-seg-b", prompt:"test", selectedVideoModelEnabled:false, selectedVideoModel:"fixture::legacy", productionClipProjection:{targetId:"seg-b"}},
+    ]}}]};
+    let submitted = 0;
+    const original = f.store.commitCurrentJob.bind(f.store);
+    let competed = false;
+    f.store.commitCurrentJob = (observed, apply) => {
+        if (!competed && observed.id === key) {
+            competed = true;
+            assert.ok(peer.claimById(tail), "tail independently claimed after head's initial planning");
+            peer.markRunning(tail,"already-submitted-tail");
+        }
+        return original(observed,apply);
+    };
+    (f.pipeline as any).request = async (method:string,url:string) => {
+        if (url === "/drama/episodes/ep1" && method === "GET") return {canvas};
+        if (url === "/canvas/generation" && method === "POST") { submitted++; assert.fail("duplicate group submitted"); }
+        return {ok:true};
+    };
+    try {
+        const job = f.store.claimById(key)!;
+        await assert.rejects((f.pipeline as any).runSegmentVideo("ep1",job),/连续组成员已有独立作业或原生成凭证/);
+        assert.equal(submitted,0);
+        assert.equal(f.store.jobPayload(f.store.job(key)!).videoSubmission,undefined,"group freeze rolled back");
+        assert.equal(peer.job(tail)?.task_id,"already-submitted-tail","tail receipt preserved");
+        assert.equal(peer.job(tail)?.status,"running");
+    } finally { peer.close(); f.close(); }
+});

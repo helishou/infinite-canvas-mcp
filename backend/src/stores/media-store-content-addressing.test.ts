@@ -103,3 +103,40 @@ test("已存在的 .bin 内容不被同内容的 .png 入库复用", async (t) =
     assert.notEqual(fixed.filePath, legacy.filePath);
     assert.ok(fixed.filePath.endsWith(".png"));
 });
+
+test("same-size corrupted dedup destination is never reused by buffered or streamed re-archive", async t => {
+    const {db,media}=await fixture(t);
+    for (const streaming of [false,true]) {
+        const original=Buffer.from(streaming?"stream-good":"buffer-good");
+        const first=media.store(original,{name:"test.png",mimeType:"image/png"});
+        const changed=Buffer.from(original);changed[0]^=1;
+        await fs.writeFile(first.filePath,changed);
+        const restored=streaming?await media.storeStream(Readable.from([original]),{name:"test.png",mimeType:"image/png"}):media.store(original,{name:"test.png",mimeType:"image/png"});
+        assert.notEqual(restored.filePath,first.filePath);
+        assert.deepEqual(await media.read(restored.storageKey),original);
+        assert.deepEqual(await media.read(first.storageKey),changed);
+        assert.equal(db.getMediaFile(first.storageKey)?.filePath,first.filePath);
+    }
+});
+
+test("only internal assembled MP4 streams can exceed the ordinary cap; archive verifies expected digest", async t => {
+    const {db,media}=await fixture(t);
+    const size=201, chunk=Buffer.alloc(1024*1024,17);
+    const source=()=>Readable.from((function*(){for(let i=0;i<size;i++)yield chunk;})());
+    const key="video:assembled-large";
+    await assert.rejects(media.storeStream(source(),{name:"clip.mp4",mimeType:"video/mp4",storageKey:key,category:"output"}),/200 MB/);
+    assert.equal(db.getMediaFile(key),null);
+    await assert.rejects(media.storeStream(Readable.from([chunk]),{name:"clip.mp4",mimeType:"video/mp4",category:"input",localAssembledVideo:true}),/仅本地合成/);
+    const digest=crypto.createHash("sha256");for(let i=0;i<size;i++)digest.update(chunk);
+    const expectedSha256=digest.digest("hex");
+    const opts={name:"episode.mp4",mimeType:"video/mp4",storageKey:key,category:"output" as const,localAssembledVideo:true,width:16,height:16,durationMs:1000};
+    const saved=await media.storeStream(source(),{...opts,expectedSha256});
+    assert.equal(saved.bytes,size*chunk.length);
+    assert.equal(saved.sha256,expectedSha256);
+    assert.equal((await fs.stat(saved.filePath)).size,saved.bytes);
+    await assert.rejects(media.storeStream(Readable.from([chunk]),{...opts,expectedSha256}),/归档前发生变化/);
+    assert.equal(db.getMediaFile(key)?.sha256,expectedSha256);
+    assert.equal((await fs.stat(saved.filePath)).size,saved.bytes);
+    assert.equal((await fs.readdir(path.dirname(saved.filePath))).filter(f=>f.startsWith(".incoming-")).length,0);
+    media.delete(key);
+});

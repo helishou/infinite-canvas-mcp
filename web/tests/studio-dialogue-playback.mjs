@@ -26,16 +26,35 @@ try {
     const page = await browser.newPage();
     await page.addInitScript(() => { window.__RUNTIME_CONFIG__ = { BACKEND_URL: location.origin }; });
     const methods = [], errors = [];
+    let corruptFixture = false;
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
         if (url.pathname.endsWith("/dialogue-audit")) {
             methods.push(request.method());
+            if (request.postDataJSON()?.entries && corruptFixture && request.postDataJSON().entries.length === 2) return route.fulfill({json:{ok:true,state:"unavailable",sourceHash:"draft-A",total:3,completed:0,segments:[
+                {targetId:"clip-1",storageKey:"video:selected",plan:[],reason:"archive_changed"},
+                {targetId:"clip-2",storageKey:"video:second",plan:[],reason:""},
+                {targetId:"clip-3",storageKey:"",plan:[],reason:"missing_selection"}
+            ]}});
+            if (request.postDataJSON()?.entries && corruptFixture) {
+                assert.deepEqual(request.postDataJSON().entries,[{targetId:"clip-2",storageKey:"video:second",generationLogId:""}]);
+                return route.fulfill({json:{ok:true,state:"ready",sourceHash:"draft-A",total:3,completed:1,segments:[
+                    {targetId:"clip-1",storageKey:"video:selected",plan:[],reason:"not_requested"},
+                    {targetId:"clip-2",storageKey:"video:second",plan:[],report:{status:"matched",lines:[],note:""}},
+                    {targetId:"clip-3",storageKey:"",plan:[],reason:"missing_selection"}
+                ]}});
+            }
+            if (request.postDataJSON()?.entries) return route.fulfill({json:{ok:true,state:"ready",sourceHash:"draft-A",total:3,completed:1,segments:[
+                {targetId:"clip-1",storageKey:"video:selected",plan:[],reason:"no_dialogue"},
+                {targetId:"clip-2",storageKey:"video:second",plan:[],report:{status:"review",lines:[],note:"疑似漏台词"}},
+                {targetId:"clip-3",storageKey:"",plan:[],reason:"missing_selection"},
+            ]}});
             return route.fulfill({ json: { ok: true, state: "unavailable", storageKey: "video:selected",
                 sourceHash: "draft-A", message: "未找到本地 Whisper 模型，未启动转录",
                 plan: [{ id: "later", text: "等到第二镜再走", expectedStart: null, expectedEnd: null, shotStart: 2, shotEnd: 3 }] } });
         }
-        if (decodeURIComponent(url.pathname).endsWith("/media/video:selected")) {
+        if (/\/media\/video:(selected|second)$/.test(decodeURIComponent(url.pathname))) {
             const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers().range || "");
             if (!range) return route.fulfill({ contentType: "video/webm", body: media });
             const start = +range[1], end = Math.min(range[2] ? +range[2] : media.length - 1, media.length - 1);
@@ -65,8 +84,27 @@ try {
         return el?.paused && Math.abs(el.currentTime - 3.25) < 0.1;
     }, null, { timeout: 7_000 });
     assert.deepEqual(methods, ["POST"], "playback must not queue more jobs or even poll when unavailable");
+    await page.goto(origin + "/tests/studio-dialogue-playback.html?episode=1");
+    await page.getByRole("button", { name: "自动对白核对", exact:true }).click();
+    const batch = page.getByRole("dialog");
+    await batch.getByText(/未核实 1 · 相符 0 · 疑点 1 · 无对白 1/).waitFor();
+    await batch.getByLabel("仅看疑点和未核实").check();
+    assert.equal(await batch.getByText(/无正式对白/).count(),0);
+    const problem = batch.locator("li").filter({hasText:"第 2 段"});
+    await problem.getByRole("button",{name:"定位本段",exact:true}).click();
+    assert.equal(await page.locator("body").getAttribute("data-located-segment"),"clip-2");
+    await batch.waitFor({state:"hidden"});
+    assert.deepEqual(methods,["POST","POST"],"local locating must not queue generation or another audit");
+    corruptFixture=true;
+    await page.getByRole("button",{name:"自动对白核对",exact:true}).click();
+    await batch.getByText(/归档字节已变化，旧核对失效/).waitFor();
+    assert.equal(await batch.locator("video").count(),1);
+    assert.match(await batch.locator("video").getAttribute("src"),/video%3Asecond|video:second/);
+    await batch.getByRole("button",{name:"仅核对其余 1 段",exact:true}).click();
+    await batch.getByText(/相符 1/).waitFor();
+    assert.deepEqual(methods,["POST","POST","POST","POST"],"only explicit subset starts another audit");
     assert.deepEqual(errors, []);
-    console.log("dialogue playback: offline plan, non-zero shot seek and bounded stop passed in Chromium");
+    console.log("dialogue playback: non-zero seek, bounded stop, exact local repair navigation and no additional submission passed in Chromium");
 } finally {
     await browser?.close();
     await server.close();

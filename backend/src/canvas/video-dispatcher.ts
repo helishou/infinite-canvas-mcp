@@ -1255,7 +1255,7 @@ export function selectedWorkflowFieldValues(configured: Record<string, unknown>,
 }
 
 
-function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknown>, seconds: number) {
+export function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknown>, seconds: number) {
     const durationId = engineVideoFieldIds(info, "duration")[0];
     const durationField = info.fields.find(field => field.id === durationId);
     if (durationField && ((durationField.max !== undefined && seconds > durationField.max)
@@ -1274,7 +1274,7 @@ function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknow
 /** Workflow fields are applied after OpenAI size by the engine. Resolve
  * geometry once so an H3 tier cannot be overwritten by stale field values.
  * Ordinary video generation keeps its explicitly configured field precedence. */
-function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean, registered?: string[]) {
+export function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean, registered?: string[]) {
     const fieldIds = (role: string) => engineVideoFieldIds(info, role);
     const widths = fieldIds("width"), heights = fieldIds("height");
     const tier = isH3 ? input.params?.[H3_WORKFLOW_RESOLUTION_TIER] : undefined;
@@ -1348,7 +1348,7 @@ function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelI
     return { size, dimensions, firstPassEstimate: undefined };
 }
 
-function workflowValues(input: CanvasVideoGenerationInput, workflow: string) {
+export function workflowValues(input: CanvasVideoGenerationInput, workflow: string) {
     const values = { ...(input.params || {}) };
     const configured = recordOf(values.selectedVideoModelFieldValues);
     Object.assign(values, selectedWorkflowFieldValues(configured, input.model, workflow));

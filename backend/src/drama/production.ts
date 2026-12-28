@@ -1734,10 +1734,10 @@ export class EpisodeProductionService {
 
     /** Exact identity and current canonical media, including verified historical aliases.
      * Empty storageKey is authoritative; never substitute projection/cache media. */
-    sharedReferenceMedia(episodeId: string) {
+    sharedReferenceMedia(episodeId: string, snapshotSource?: Record<string, unknown>) {
         const episode = this.db.getDramaEpisode(episodeId);
         if (!episode) throw Object.assign(new Error("分集不存在"), { code: "EPISODE_NOT_FOUND" });
-        const source = this.get(episodeId, true, false).draft.director?.source || {};
+        const source = snapshotSource ?? this.get(episodeId, true, false).draft.director?.source ?? {};
         const nodes = new Map<string, Map<string, Record<string, any>>>();
         return clipRows((source as any).asset_plan).filter(plan => plan.sharedSource).map(plan => {
             const assetId = String(plan.id || plan.asset_id || "");
@@ -1746,7 +1746,22 @@ export class EpisodeProductionService {
             const {sourceProjectId, sourceNodeId} = proof.canonical;
             if (!nodes.has(sourceProjectId)) nodes.set(sourceProjectId, new Map(clipRows(this.db.getCanvasProject(sourceProjectId)?.nodes).map(node=>[String(node.id),node])));
             const node = nodes.get(sourceProjectId)?.get(sourceNodeId);
-            return {assetId, storageKey:node ? imageStorageKey(node.metadata || {}) : "", status:node?"resolved":"missing"};
+            if (!node) return {assetId, storageKey:"", status:"missing"};
+            // Readiness is polled often; verify archived file metadata/existence here,
+            // while generation/adoption still validates the content digest.
+            const storageKey = imageStorageKey(node.metadata || {}, plan.kind);
+            if (storageKey) {
+                const media = this.db.getMediaFile(storageKey);
+                try {
+                    const stat = media && fs.statSync(media.filePath);
+                    if (!media?.mimeType?.startsWith("image/") || !stat || !stat.isFile() || stat.size <= 0
+                        || (media.bytes != null && stat.size !== media.bytes))
+                        return {assetId, storageKey:"", status:"media_unverified"};
+                } catch {
+                    return {assetId, storageKey:"", status:"media_unverified"};
+                }
+            }
+            return {assetId, storageKey, status:"resolved"};
         });
     }
 

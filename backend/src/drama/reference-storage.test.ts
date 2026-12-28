@@ -56,3 +56,26 @@ test("sharedSource 稳定来源身份对齐共享节点真图，节点缺 produc
     assert.equal(map.get("SHARED_shared-canvas_library-AST-CHAR-LUCHEN"), "image:luchen-true");
     assert.equal(map.size, 2, "未登记的共享节点不得被猜测进资产映射");
 });
+
+test("explicit shared source empty or missing never uses a stale projection/card", () => {
+    const ref = { dramaId: "drama", assetId: "canonical", sourceProjectId: "shared", sourceNodeId: "source" };
+    const source = { asset_plan: [{ id: "asset", kind: "scene", entity_id: "scene", sharedSource: ref }] };
+    const old = { id: "old", type: "scene", metadata: { productionEntity: { entityId: "scene" }, sceneImage: { storageKey: "image:stale" } } };
+    const projection = { ...old, id: "projection", metadata: { ...old.metadata, sharedAssetReference: { ...ref, writeThrough: true } } };
+    const canonical = { id: "source", type: "scene", metadata: { sceneImage: {}, storageKey: "image:old-cover" } };
+    assert.equal(entityStorageMap([old, projection, canonical], source).get("asset"), "");
+    assert.equal(entityStorageMap([old], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...projection, metadata: { ...projection.metadata, sharedAssetMissing: true } }], source).get("asset"), "");
+    assert.equal(entityStorageMap([projection], source).get("asset"), "image:stale", "a resolved live exact projection is a read-only view");
+    assert.equal(entityStorageMap([{ ...projection, metadata: { ...projection.metadata, sharedAssetReference: { ...ref, assetId: "different", writeThrough: true } } }], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...canonical, type: "character" }], source).get("asset"), "");
+});
+
+test("empty local selected image and duplicate entities block stale cache and wrong type", () => {
+    const source = { asset_plan: [{ id: "asset", kind: "character", entity_id: "hero" }] };
+    const node = { id: "a", type: "character", metadata: { productionEntity: { entityId: "hero" },
+        characterImages: [{ storageKey: "image:old" }, {}], characterPrimaryIndex: 1, storageKey: "image:old" } };
+    assert.equal(entityStorageMap([node], source).get("asset"), "");
+    assert.equal(entityStorageMap([node, { ...node, id: "b" }], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...node, type: "scene" }], source).has("asset"), false);
+});

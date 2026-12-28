@@ -1,25 +1,54 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import path from "node:path";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { readOrderedNodes } from "../stores/canvas-project-storage.js";
 import type { Request, Response, Router } from "express";
 import type { EpisodeProductionService } from "../drama/production.js";
 import { segmentExecutionTargets } from "../drama/segment-execution.js";
-import { clipAuditScript, compareClipDialogue, finalDialoguePlan } from "../drama/clip-dialogue-audit.js";
+import { clipAuditScript, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "../drama/clip-dialogue-audit.js";
+import { automaticDialogueAuditEnabled, canStartAutomaticDialogueAudit } from "../drama/pipeline/auto-dialogue-audit.js";
+import type { JobRow, PipelineRow } from "../drama/pipeline-store.js";
 import { archivedDurationSeconds, clipDurationMatches, sequenceConcatMatches } from "../drama/final-compose-guards.js";
 import { sourceClipTiming } from "../drama/clip-timing.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { audioTranscribeCapability } from "../runtime/audio-transcribe.js";
 import { resolveWhisperRuntime, type ClipTranscript, type SubtitleTranscribeBackend } from "../runtime/subtitle-transcribe.js";
 
-const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+type ArchiveProof = { filePath: string; sha256?: string | null; bytes: number };
+const archiveIdentity = (media?: ArchiveProof | null) => media ? [media.filePath,media.bytes,media.sha256].join("\0") : "";
+const archiveStamp = (media: ArchiveProof) => {
+    try {
+        const stat = statSync(media.filePath);
+        return stat.isFile() ? [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(":") : "";
+    } catch { return ""; }
+};
+/** Never infer byte identity from storageKey, size or timestamps. Hash only explicit
+ * starts and completed evidence reads, not frequent progress polls. */
+async function archiveMatches(media: ArchiveProof): Promise<boolean> {
+    try {
+        const before = statSync(media.filePath);
+        if (!before.isFile() || before.size !== media.bytes || !/^[a-f0-9]{64}$/.test(media.sha256 || "")) return false;
+        const hash = createHash("sha256");
+        for await (const bytes of createReadStream(media.filePath)) hash.update(bytes);
+        const after = statSync(media.filePath);
+        return before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs
+            && before.ino === after.ino && hash.digest("hex") === media.sha256;
+    } catch { return false; }
+}
+const sameStoredDraft = (a: unknown, b: unknown) => a === b || (a instanceof Uint8Array && b instanceof Uint8Array && Buffer.from(a).equals(Buffer.from(b)));
+const archiveChanged = "成片归档字节与登记摘要不一致，无法使用旧转录证据，请核对归档";
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value) ?? "").digest("hex").slice(0, 32);
+function deterministicAutomaticAuditId(renderTaskId: string, prefix: string) {
+    const hex = digest([renderTaskId,prefix]);
+    return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
 
 /** Explicit review of the adopted take. GET is always read-only; only POST can start local ASR.
  * No path to the movie generator, subtitle edits, external inference or model downloads. */
 export function registerClipDialogueAuditRoutes(router: Router, service: EpisodeProductionService,
     transcriber: Pick<SubtitleTranscribeBackend, "start" | "isExecuting">, capability = audioTranscribeCapability) {
-    const run = (req: Request, res: Response) => {
+    const run = async (req: Request, res: Response) => {
         const episodeId = String(req.params.episodeId), targetId = String(req.params.targetId);
         const start = req.method === "POST", input = start ? req.body : req.query;
         const key = input?.storageKey;
@@ -40,33 +69,53 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const director = row ? decodeStoredJson<Record<string,any>>(row.draft_json).director : undefined;
             const script = director?.source ? clipAuditScript(director.source, targetId) : undefined;
             const context = { sourceHash: director?.sourceHash, revision: row?.revision, storageKey: key, generationLogId, plan: script };
-            const unavailable = (message: string) => res.json({ ok: true, state: "unavailable", message, ...context });
+            const unavailable = (message: string, reason?: "archive_changed" | "archive_missing") => res.json({ ok: true, state: "unavailable", message, ...context, ...(reason ? {reason} : {}) });
             if (!script) return unavailable("无可核对的正式镜头分组或时长");
             const media = db.getMediaFile(key);
-            if (!media || !media.mimeType?.startsWith("video/") || !media.sha256) return unavailable("成片未归档为可识别的视频，无法核对");
+            if (!media || !media.mimeType?.startsWith("video/") || !media.sha256) return unavailable("成片未归档为可识别的视频，无法核对", "archive_missing");
             const file = statSync(media.filePath, { throwIfNoEntry: false });
-            if (!file?.isFile() || !file.size) return unavailable("成片文件已不在归档位置，无法回听核对");
-            const ready = (transcript?: ClipTranscript) => {
+            if (!file?.isFile() || !file.size) return unavailable("成片文件已不在归档位置，无法回听核对", "archive_missing");
+            if (file.size !== media.bytes) return unavailable(archiveChanged, "archive_changed");
+            const stillCurrent = () => {
+                const now = db.getDramaEpisode(episodeId);
+                if (now?.canvasId !== episode.canvasId) return false;
+                const current = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId},{targetIds:new Set([targetId])}).get(targetId);
+                const saved = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+                return current?.clip.resultStorageKey === key && String(selectedH3Take(current.clip)?.generationLogId || current.clip.generationLogId || "") === generationLogId
+                    && saved?.revision === row?.revision && sameStoredDraft(saved?.draft_json, row?.draft_json) && archiveIdentity(db.getMediaFile(key)) === archiveIdentity(media);
+            };
+            const ready = async (transcript?: ClipTranscript) => {
+                if (transcript && !await archiveMatches(media)) return unavailable(archiveChanged, "archive_changed");
+                if (!stillCurrent()) return stale();
                 const report = compareClipDialogue(script, transcript);
-                if (target.clip.inputOutdated === true) report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
+                if (target.clip.inputOutdated === true) {
+                    report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
+                    if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+                }
                 return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", ...context, report });
             };
-            if (!script.length || script.every(line => line.crossBoundary)) return ready();
-            // Previous results used track-relative audio, which could lose the opening delay.
-            const scope = "clip-audit-v2-" + digest([episodeId, targetId, key, media.sha256]) + "-";
+            if (script.length && script.every(line => line.crossBoundary)) return await ready();
+            // Old receipts did not bind the exact bytes consumed by the ASR worker.
+            const scope = "clip-audit-v3-" + digest([episodeId, targetId, key, media.sha256]) + "-";
             let task;
             if (start) {
                 const runtime = resolveWhisperRuntime();
                 const prefix = scope + digest(runtime) + "-";
-                const prior = db.db.prepare("SELECT id FROM tasks WHERE kind='subtitle-transcribe' AND id GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1")
+                const prior = () => db.db.prepare("SELECT id FROM tasks WHERE kind='subtitle-transcribe' AND id GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1")
                     .get(prefix + "*") as { id: string } | undefined;
-                task = prior ? db.getTask(prior.id) : null;
+                task = (latest => latest ? db.getTask(latest.id) : null)(prior());
                 if (task?.status !== "succeeded" && !(task && transcriber.isExecuting(task.id))) {
-                    const local = capability(runtime);
-                    if (!local.available || !local.modelPath) return unavailable(local.reason || "未找到本地 Whisper 模型，未启动转录");
-                    const taskId = task && ["queued", "running"].includes(task.status) ? task.id : prefix + randomUUID();
-                    // Whisper accepts an absolute checkpoint as --model; this branch cannot fall back to downloading a model by name.
-                    task = transcriber.start({ ...runtime, storageKeys: [key], model: path.resolve(local.modelPath) }, taskId);
+                    if (!await archiveMatches(media)) return unavailable(archiveChanged, "archive_changed");
+                    if (!stillCurrent()) return stale();
+                    const latest = prior();
+                    task = latest ? db.getTask(latest.id) : null;
+                    if (task?.status !== "succeeded" && !(task && transcriber.isExecuting(task.id))) {
+                        const local = capability(runtime);
+                        if (!local.available || !local.modelPath) return unavailable(local.reason || "未找到本地 Whisper 模型，未启动转录");
+                        const taskId = task && ["queued", "running"].includes(task.status) ? task.id : prefix + randomUUID();
+                        // Whisper accepts an absolute checkpoint as --model; this branch cannot fall back to downloading a model by name.
+                        task = transcriber.start({ ...runtime, storageKeys: [key], expectedMediaSha256: { [key]: media.sha256 }, model: path.resolve(local.modelPath) }, taskId);
+                    }
                 }
             } else {
                 const id = String(input.taskId);
@@ -74,11 +123,11 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 task = db.getTask(id);
             }
             if (!task || task.kind !== "subtitle-transcribe" || !Array.isArray(task.input.storageKeys)
-                || task.input.storageKeys.length !== 1 || task.input.storageKeys[0] !== key) return stale();
+                || task.input.storageKeys.length !== 1 || task.input.storageKeys[0] !== key || (task.input.expectedMediaSha256 as Record<string,string> | undefined)?.[key] !== media.sha256) return stale();
             if (task.status === "succeeded") {
                 const transcripts = task.result?.transcripts;
                 const transcript: ClipTranscript | undefined = Array.isArray(transcripts) ? transcripts.find(t => t?.storageKey === key) : undefined;
-                return transcript && Array.isArray(transcript.words) ? ready(transcript) : unavailable("转录任务未返回本段词级证据");
+                return transcript && transcript.mediaSha256 === media.sha256 && Array.isArray(transcript.words) && Number.isFinite(transcript.durationSeconds) && transcript.durationSeconds > 0 ? await ready(transcript) : unavailable("转录任务未返回本段词级证据");
             }
             if (task.status === "queued" || task.status === "running") {
                 if (!transcriber.isExecuting(task.id)) return unavailable("本地转录已中断，请点击核对以恢复同一任务");
@@ -89,7 +138,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             return res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "无法核对成片对白" });
         }
     };
-    const episodeRoute = (req: Request, res: Response) => {
+    const episodeRoute = async (req: Request, res: Response) => {
         const episodeId = String(req.params.episodeId);
         const start = req.method === "POST", input = start ? req.body : req.query;
         try {
@@ -103,6 +152,18 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const source = director?.source;
             const formal: Array<{ id: string; shot_ids: string[] }> = Array.isArray(source?.segments) ? source.segments : [];
             const finalMode = req.path.endsWith("/final-dialogue-audit");
+            const automatic = start && finalMode ? input?.automaticRender : undefined;
+            const allowedAutomatic = () => {
+                if (!automatic) return true;
+                if (!automaticDialogueAuditEnabled() || typeof automatic.jobId !== "string" || !Number.isInteger(automatic.pipelineRevision)) return false;
+                const job = db.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE id=? AND episode_id=?").get(automatic.jobId,episodeId) as JobRow | undefined;
+                const pipeline = job && db.db.prepare("SELECT * FROM drama_pipelines WHERE drama_id=?").get(job.drama_id) as PipelineRow | undefined;
+                const archived = db.db.prepare("SELECT archived_at FROM episode_productions WHERE episode_id=?").get(episodeId)?.archived_at;
+                if (!job || !pipeline || pipeline.revision !== automatic.pipelineRevision || !canStartAutomaticDialogueAudit(pipeline,Boolean(archived),job,automatic)) return false;
+                let payload: Record<string,unknown>;
+                try { payload = JSON.parse(job.payload_json); } catch { return false; }
+                return payload.autoDialogueAuditRevision === pipeline.revision;
+            };
             const stale = () => res.status(409).json({ ok: false, error: "核对任务与当前范围或成片版本不一致，请重新核对" });
             const taskId = !start && typeof input?.taskId === "string" ? input.taskId : "";
             const pollTask = taskId ? db.getTask(taskId) : null;
@@ -137,8 +198,8 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 const plan = clipAuditScript(source, g.id);
                 const media = archive(live.storageKey);
                 const reason = !live.storageKey ? "missing_selection" : !media ? "archive_missing"
-                    : !selected.has(g.id) ? "not_requested" : !plan ? "no_plan" : !plan.length ? "no_dialogue"
-                    : plan.every(line => line.crossBoundary) ? "cross_boundary" : "";
+                    : !selected.has(g.id) ? "not_requested" : !plan ? "no_plan"
+                    : plan.length && plan.every(line => line.crossBoundary) ? "cross_boundary" : "";
                 return { ...live, segmentNumber: i + 1, plan: plan ?? [], reason, sha256: media?.sha256 || undefined,
                     outdated: allTargets.get(g.id)?.clip.inputOutdated === true };
             });
@@ -152,6 +213,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 if (!final?.storageKey || (episode.finalResource && episode.finalResource !== final.storageKey) || episode.finalStale || final.stale || final.clipManifest?.version !== 1 || !Array.isArray(manifest)
                     || !formal.length || manifest.length !== formal.length) return invalidFinal("当前整集成片没有可验证的分段合成清单");
                 if (input?.storageKey && input.storageKey !== final.storageKey) return stale();
+                if (automatic && (!allowedAutomatic() || automatic.storageKey !== final.storageKey || automatic.renderTaskId !== final.taskId)) return stale();
                 if (manifest.some((clip: { targetId: string; nodeId: string; segmentId: string; storageKey: string; generationLogId: string; duration: number }, i: number) => {
                     const live = allTargets.get(formal[i].id);
                     const timing = sourceClipTiming(source, { id: formal[i].id, shotIds: formal[i].shot_ids });
@@ -167,7 +229,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 finalTiming = finalDialoguePlan(source, manifest);
                 if (!finalTiming) return invalidFinal("无法建立整集正式对白时间窗");
                 entries = [{ targetId: "__final__", storageKey: final.storageKey, generationLogId: final.taskId || "",
-                    segmentNumber: 1, plan:finalTiming.plan, reason: finalTiming.plan.length ? "" : "no_dialogue", sha256: media.sha256 || undefined }];
+                    segmentNumber: 1, plan:finalTiming.plan, reason: "", sha256: media.sha256 || undefined }];
             }
             const eligible = entries.filter(entry => !entry.reason);
             const plannedSegments = entries.map(({ sha256, outdated, ...entry }) => entry);
@@ -177,15 +239,47 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 ...counts(0), progress, segments: plannedSegments,
             });
             if (taskId && pollTask?.params?.dialogueAuditMode !== context.mode) return stale();
-            if (!eligible.length) return taskId ? stale() : unavailable("没有可核对的已归档成片与正式台词");
-            const scope = (finalMode ? "clip-audit-final-v1-" : "clip-audit-episode-v2-") + digest([episodeId, frozen,
+            if (!eligible.length) return taskId ? stale() : unavailable("没有可核对的已归档成片与正式镜头分组");
+            const scope = (finalMode ? "clip-audit-final-v2-" : "clip-audit-episode-v3-") + digest([episodeId, frozen,
                 entries.map(entry => [entry.targetId, entry.storageKey, entry.generationLogId, entry.sha256, entry.reason])]) + "-";
             const keys = [...new Set(eligible.map(entry => entry.storageKey))];
-            const ready = (transcripts: ClipTranscript[]) => {
+            const expectedMediaSha256 = Object.fromEntries(keys.map(key => [key, eligible.find(e => e.storageKey === key)!.sha256!]));
+            const stillCurrent = () => {
+                const now = db.getDramaEpisode(episodeId);
+                const latest = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+                if (now?.canvasId !== episode.canvasId || now?.finalResource !== episode.finalResource || now?.finalStale !== episode.finalStale
+                    || latest?.revision !== row?.revision || !sameStoredDraft(latest?.draft_json, row?.draft_json)) return false;
+                const live = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId});
+                return frozen.every(item => {
+                    const clip = live.get(item.targetId)?.clip;
+                    return String(clip?.resultStorageKey || "") === item.storageKey && String(clip ? selectedH3Take(clip)?.generationLogId || clip.generationLogId || "" : "") === item.generationLogId;
+                }) && keys.every(key => db.getMediaFile(key)?.sha256 === expectedMediaSha256[key]);
+            };
+            const verifyArchives = async () => {
+                const invalid = new Set<string>();
+                const verified = new Map<string,{identity:string;stamp:string}>();
+                // Sequential streaming keeps memory and disk contention bounded for large episodes.
+                for (const key of keys) {
+                    const media = archive(key);
+                    if (!media || media.sha256 !== expectedMediaSha256[key]) { invalid.add(key); continue; }
+                    const stamp = archiveStamp(media);
+                    if (!stamp || !await archiveMatches(media) || archiveStamp(media) !== stamp) invalid.add(key);
+                    else verified.set(key,{identity:archiveIdentity(media),stamp});
+                }
+                for (const [key,proof] of verified) {
+                    const media = archive(key);
+                    if (!media || archiveIdentity(media) !== proof.identity || archiveStamp(media) !== proof.stamp) invalid.add(key);
+                }
+                return invalid;
+            };
+            const ready = async (transcripts: ClipTranscript[], completedTaskId?: string) => {
+                const invalid = await verifyArchives();
+                if (!stillCurrent()) return stale();
                 let completed = 0;
                 const segments = plannedSegments.map(entry => {
                     if (entry.reason) return entry;
-                    const transcript = transcripts.find(item => item?.storageKey === entry.storageKey && Array.isArray(item.words)
+                    if (invalid.has(entry.storageKey)) return { ...entry, reason: "archive_changed" };
+                    const transcript = transcripts.find(item => item?.storageKey === entry.storageKey && item.mediaSha256 === expectedMediaSha256[entry.storageKey] && Array.isArray(item.words)
                         && Number.isFinite(item.durationSeconds) && item.durationSeconds > 0);
                     if (!transcript) return { ...entry, reason: "missing_transcript" };
                     completed++;
@@ -195,36 +289,60 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                         const mediaDuration = archive(entry.storageKey)?.durationMs;
                         const durationWarning = !mediaDuration || Math.abs(transcript.durationSeconds * 1000 - mediaDuration) > 250
                             || Math.abs(transcript.durationSeconds - plannedDuration) > 0.25;
-                        report.note = `整集实际归档 MP4 原声；转录时长 ${transcript.durationSeconds.toFixed(3)} 秒，归档记录 ${mediaDuration == null ? "未知" : (mediaDuration / 1000).toFixed(3) + " 秒"}，计划 ${plannedDuration.toFixed(3)} 秒。听到时间为成片秒数，正式时间窗以各段合成清单时长为偏移，保留段内原镜头时间，不证明实际剪接点。`;
+                        report.note = report.note + ` 整集实际归档 MP4 原声；转录时长 ${transcript.durationSeconds.toFixed(3)} 秒，归档记录 ${mediaDuration == null ? "未知" : (mediaDuration / 1000).toFixed(3) + " 秒"}，计划 ${plannedDuration.toFixed(3)} 秒。听到时间为成片秒数，正式时间窗以各段合成清单时长为偏移，保留段内原镜头时间，不证明实际剪接点。`;
                         if (finalTiming!.discrepancies.length) {
                             report.note += ` ${finalTiming!.discrepancies.length} 段合成时长与分镜计划不一致，后续段时间窗已按合成清单偏移，段内时序需复核。`;
                         }
                         if (durationWarning || finalTiming!.discrepancies.length) {
                             if (durationWarning) report.note += " 实际时长与记录或计划不符，时间窗比对仅供复听，不能证明成片时序正确。";
                             // Preserve actual ASR cues but avoid reporting a timing pass when the clocks cannot be reconciled.
-                            if (report.status === "matched") report.status = "review";
+                            if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
                         }
                     }
-                    else if (entries.find(item => item.targetId === entry.targetId)?.outdated) report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
-                    return { ...entry, report };
+                    else if (entries.find(item => item.targetId === entry.targetId)?.outdated) {
+                        report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
+                        if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+                    }
+                    return { ...entry, report, ...(finalMode && report.status === "review" || finalMode && report.status === "inconclusive"
+                        ? { affectedTargetIds: finalDialogueRepairTargets(finalTiming!,report) } : {}) };
                 });
-                return res.json({ ok: true, state: "ready", message: finalMode ? "已核对整集 MP4 原声" : "已返回分段核对结果", ...context,
-                    ...counts(completed), progress: 1, segments });
+                return res.json({ ok: true, state: "ready", message: invalid.size ? archiveChanged : finalMode ? "已核对整集 MP4 原声" : "已返回分段核对结果", ...context,
+                    ...counts(completed), progress: 1, segments, ...(completedTaskId ? { taskId: completedTaskId } : {}) });
             };
             const runtime = resolveWhisperRuntime();
             const prefix = scope + digest(runtime) + "-";
-            const prior = db.db.prepare("SELECT id FROM tasks WHERE kind='subtitle-transcribe' AND id GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1")
+            const prior = () => db.db.prepare("SELECT id FROM tasks WHERE kind='subtitle-transcribe' AND id GLOB ? ORDER BY created_at DESC,rowid DESC LIMIT 1")
                 .get(prefix + "*") as { id: string } | undefined;
-            let task = prior ? db.getTask(prior.id) : null;
+            let task = (latest => latest ? db.getTask(latest.id) : null)(prior());
             if (start) {
-                if (task?.status !== "succeeded" && !(task && transcriber.isExecuting(task.id))) {
-                    const local = capability(runtime);
-                    if (!local.available || !local.modelPath) return unavailable(local.reason || "未找到本地 Whisper 模型，未启动转录");
-                    const taskId = task && ["queued", "running"].includes(task.status) ? task.id : prefix + randomUUID();
-                    // One local Whisper process transcribes all archived takes of this episode.
-                    task = transcriber.start({ ...runtime, storageKeys: keys,
-                        model: path.resolve(local.modelPath) }, taskId);
-                    task = db.updateTask(task.id, { params: { dialogueAuditSelection: frozen, dialogueAuditMode: context.mode } });
+                if (automatic && !allowedAutomatic()) return stale();
+                if ((!automatic || !task) && task?.status !== "succeeded" && !(task && transcriber.isExecuting(task.id))) {
+                    const invalid = await verifyArchives();
+                    if (!stillCurrent() || !allowedAutomatic()) return stale();
+                    if (invalid.size) return res.json({ok:true,state:"unavailable",message:archiveChanged,...context,...counts(0),progress:0,segments:plannedSegments.map(entry=>invalid.has(entry.storageKey)?{...entry,reason:"archive_changed"}:entry)});
+                    // Serialize only the final synchronous automatic admission with
+                    // the SQLite writer. Two Backend instances must not start the
+                    // same idempotent ASR task in separate worker maps.
+                    if (automatic) db.db.exec("BEGIN IMMEDIATE");
+                    let failed = false;
+                    try {
+                        const latest = prior();
+                        task = latest ? db.getTask(latest.id) : null;
+                        if ((!automatic || !task) && task?.status !== "succeeded" && !(task && transcriber.isExecuting(task.id))) {
+                            const local = capability(runtime);
+                            if (!local.available || !local.modelPath) return unavailable(local.reason || "未找到本地 Whisper 模型，未启动转录");
+                            const taskId = task && ["queued", "running"].includes(task.status) ? task.id : prefix + (automatic ? deterministicAutomaticAuditId(automatic.renderTaskId, prefix) : randomUUID());
+                            // No new automatic launch once a durable receipt exists, even after
+                            // transport loss. Recheck actual authority under the same writer lock.
+                            if (!stillCurrent() || !allowedAutomatic()) return stale();
+                            // One local Whisper process transcribes all archived takes of this episode.
+                            task = transcriber.start({ ...runtime, storageKeys: keys, expectedMediaSha256,
+                                model: path.resolve(local.modelPath) }, taskId);
+                            task = db.updateTask(task.id, { params: { dialogueAuditSelection: frozen, dialogueAuditMode: context.mode,
+                                ...(automatic ? { automaticRenderTaskId: automatic.renderTaskId } : {}) } });
+                        }
+                    } catch (error) { failed = true; throw error; }
+                    finally { if (automatic) db.db.exec(failed ? "ROLLBACK" : "COMMIT"); }
                 }
             } else {
                 const id = String(input?.taskId || "");
@@ -234,11 +352,14 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                     task = db.getTask(id);
                 }
             }
-            if (!task || task.kind !== "subtitle-transcribe") return unavailable("点击核对以启动本地转录");
-            if (!Array.isArray(task.input.storageKeys) || JSON.stringify(task.input.storageKeys) !== JSON.stringify(keys)) return stale();
+            if (!task || task.kind !== "subtitle-transcribe") {
+                const response = {ok:true,state:"unavailable",message:"点击核对以启动本地转录",...context,...counts(0),progress:0,segments:plannedSegments,canStart:true};
+                return res.json(response);
+            }
+            if (!Array.isArray(task.input.storageKeys) || JSON.stringify(task.input.storageKeys) !== JSON.stringify(keys) || JSON.stringify(task.input.expectedMediaSha256) !== JSON.stringify(expectedMediaSha256)) return stale();
             if (task.status === "succeeded") {
                 const transcripts = Array.isArray(task.result?.transcripts) ? task.result.transcripts as ClipTranscript[] : [];
-                return ready(transcripts);
+                return await ready(transcripts,task.id);
             }
             if (task.status === "queued" || task.status === "running") {
                 if (!transcriber.isExecuting(task.id)) return unavailable("本地转录已中断，请点击核对以恢复同一任务", task.id, task.progress);

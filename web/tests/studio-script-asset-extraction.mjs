@@ -26,6 +26,7 @@ let fixture, backendBase, sqliteChoice, sqliteReads = 0;
 async function startFixture() {
     const child = fork(path.join(import.meta.dirname,"studio-source-sqlite-fixture.ts"),[sqliteDir],{
         cwd:path.resolve(import.meta.dirname,"../../backend"),
+        env:{...process.env,INFINITE_CANVAS_DATA_DIR:sqliteDir,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},
         execArgv:["--import",new URL("../../backend/node_modules/tsx/dist/loader.mjs",import.meta.url).href],
     });
     fixture=child;
@@ -237,6 +238,9 @@ try {
     await assets.click();
     await settings.click();
     await assets.click();
+    // React Router commits navigation asynchronously. Keep the delayed episode response
+    // blocked until this last navigation actually commits, then verify it survives release.
+    await page.waitForURL(url => url.searchParams.get("studioTab") === "assets", {timeout:10000});
     assert.equal(new URL(page.url()).searchParams.get("studioTab"),"assets");
     releaseEpisodes(); episodeGate = undefined;
     await page.waitForFunction(() => new URL(location.href).searchParams.get("episodeId") === "ep2");
@@ -245,6 +249,7 @@ try {
     await page.waitForFunction(() => document.querySelector('[aria-label="提取设定的剧集"]')?.value === "ep2");
     assert.equal(await episode.inputValue(),"ep2");
     await settings.click();
+    await page.waitForURL(url => url.searchParams.get("studioTab") === "settings");
     await page.goBack();
     await page.waitForFunction(() => new URL(location.href).searchParams.get("studioTab") === "assets");
     assert.equal(new URL(page.url()).searchParams.get("episodeId"),"ep2");
@@ -254,8 +259,13 @@ try {
     await studio.click();
     const secondEpisode = page.locator("#studio-episodes").getByRole("button", {name:/第二集/});
     const firstEpisode = page.locator("#studio-episodes").getByRole("button", {name:/第一集/});
-    await firstEpisode.click(); await secondEpisode.click();
-    await page.waitForFunction(() => new URL(location.href).searchParams.get("episodeId") === "ep2");
+    await firstEpisode.click();
+    // The test starts on ep2; observe ep1 first so a wait for ep2 cannot pass
+    // against the old route before either click has committed.
+    await page.waitForURL(url => url.searchParams.get("episodeId") === "ep1");
+    await secondEpisode.click();
+    await page.waitForURL(url => url.searchParams.get("episodeId") === "ep2");
+    await page.waitForFunction(() => document.querySelector("#studio-episodes [aria-current=true]")?.textContent?.includes("第二集"));
     // Episode navigation from the Studio keyboard shortcut is an actual user action;
     // switching tabs immediately afterwards must not change its target.
     await page.keyboard.press("[");

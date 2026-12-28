@@ -2,6 +2,7 @@ import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js"
 import { retryVersion, type PipelineRow, type JobRow, type PoolOccupant } from "../pipeline-store.js";
 import { jobObservationWait, jobRetryBlockReason, retryTarget, isWorkflowVerificationFailure } from "./execution.js";
 import { archivedVideoFailure, readVideoSubmission } from "./video-submission.js";
+import { currentSegmentJobs, segmentJobIdentity, segmentRetryConflict } from "./segment-job-identity.js";
 import { segmentStopVersion } from "./segment-stop.js";
 import type { ReviewProjection } from "./episode-readiness.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
@@ -159,7 +160,7 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
         }
         if (job.status !== "failed") continue;
         // Verification remains visible in the queue, not a red duplicate failure.
-        if (isWorkflowVerificationFailure(job)) continue;
+        if (isWorkflowVerificationFailure(job) || failures.get(job.id)?.historicalSegmentJob) continue;
         // 影策 inbox 分类：cast_failed / segment_failed / episode_error，前端不再靠 platform+segment_id 猜。
         const payload = queue.payload(job);
         const no = Number(payload.episodeNumber || 0);
@@ -210,7 +211,7 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
     }
     // 成片就绪但仍有失败项：影策 media_ready 提醒用户成片可预览/需返修。
     if (jobs.some(job => job.stage === "render" && job.status === "succeeded")) {
-        const unresolved = jobs.filter(job => job.status === "failed" && !isWorkflowVerificationFailure(job)).length;
+        const unresolved = jobs.filter(job => job.status === "failed" && !isWorkflowVerificationFailure(job) && !failures.get(job.id)?.historicalSegmentJob).length;
         if (unresolved) items.push({
             id: "media_ready", kind: "media_ready", severity: "warn", title: "成片已合成，但仍有未完成项",
             detail: `还有 ${unresolved} 个失败作业，建议核查后再交付`,
@@ -262,14 +263,17 @@ export function projectQueueStatus(input: StatusInput) {
     const eligible = new Set<string>();
     const byId = new Map(queue.jobs.map(job => [job.id, job]));
     const failures = new Map<string, Record<string, unknown>>();
+    const current = currentSegmentJobs(queue.jobs, job => queue.payload(job));
     for (const job of queue.jobs) {
         if (job.status !== "failed") continue;
         const target = retryTarget(job, id => byId.get(id));
-        const retryBlockReason = jobRetryBlockReason(job)
+        const identity = segmentJobIdentity(job, queue.payload(job));
+        const historicalSegmentJob = Boolean(identity && current.get(identity)?.id !== job.id);
+        const retryBlockReason = segmentRetryConflict(job, queue.jobs, row => queue.payload(row), current) || jobRetryBlockReason(job)
             || (!target ? "找不到同集参考图作业" : target.status === "queued" || target.status === "running" ? "同集参考图已在排队或运行" : null);
         const retryExhausted = (target ?? job).attempt >= MAX_ATTEMPTS_HARD;
         failures.set(job.id, {
-            retryVersion: retryVersion(job, target), retryExhausted, retryBlockReason,
+            retryVersion: retryVersion(job, target), retryExhausted, retryBlockReason, historicalSegmentJob,
             ...(target && target !== job ? { retryTargetId: target.id } : {}),
         });
         if (target && !archivedVideoFailure(job.error) && !job.error?.startsWith("EPISODE_RUN_INVALIDATED:") && !retryBlockReason && !retryExhausted && queue.payload(target).runnerCorrection !== MISSING_RUNNER_NODE
@@ -328,7 +332,12 @@ export function projectQueueStatus(input: StatusInput) {
                 && (!payload.videoSubmission || submission && submission.command.projectId === binding.projectId
                     && submission.command.nodeId === binding.nodeId && submission.command.segmentId === binding.clipId
                     && (!job.task_id || submission.command.idempotencyKey === job.task_id));
-            segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId,
+            const identity = segmentJobIdentity(job, payload);
+            const historical = Boolean(identity && current.get(identity)?.id !== job.id);
+            // The current row keeps the established UI key. History has its
+            // own stable row key and cannot overwrite current retry/actions.
+            const id = `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}${historical ? ":history:" + job.id : ""}`;
+            segmentJobs.push({ jobId: job.id, id, stage: kind, kind, ...common, segmentId, historicalSegmentJob: historical,
                 ...(exact && binding ? { canvasProjectId: binding.projectId, canvasNodeId: binding.nodeId, canvasSegmentId: binding.clipId,
                     ...(submission?.groupMembers ? { sharedVideoParent: true } : {}) } : {}),
                 stopVersion: segmentStopVersion(job, payload) });

@@ -12,6 +12,7 @@
  *
  * 纯函数：不 import DB / fs / service，媒体就绪状态由调用方（路由层）注入，便于单测穷举分支。
  */
+import { noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import type { DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
 
 export const PRERUN_PROMPT_MAX_CHARS = 16000;
@@ -37,6 +38,7 @@ export type PrerunReference = {
     mediaType?: string;
     enabled?: boolean;
     role?: string;
+    usage?: "first_frame" | "last_frame";
     /** 调用方注入的媒体就绪状态；缺省视为未提供（error）。 */
     media?: PrerunMediaState;
 };
@@ -50,6 +52,8 @@ export type PrerunEngineCheck = {
     model: string;
     status: "verified_model" | "missing" | "unverified" | "incompatible";
     resolvedModel?: string;
+    /** Transient descriptor lookup failure; no provider submission was attempted. */
+    retryable?: boolean;
     workflowRevision?: string;
     /** A model descriptor does not attest the installed node set of the eventual execution worker. */
     runner: "not_verified";
@@ -67,6 +71,12 @@ export type PrerunSegment = {
     resolutionIntent?: { tier: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier; aspectRatio: unknown };
     /** Concrete size supplied by an explicit episode/batch request, not a default estimate. */
     resolutionRequest?: { width: number; height: number };
+    /** Exact h3VideoSettings projection used by dispatch, never serialized in the report. */
+    submissionParams?: Record<string, unknown>;
+    sourceClipTiming?: boolean;
+    /** null means the configured model declares no limit (no invented cap). */
+    promptMaxChars?: number | null;
+    videoContinuation?: boolean;
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
     taskMode?: string;
@@ -159,7 +169,7 @@ const isImage = (reference: PrerunReference) => !reference.mediaType || String(r
 /** 与 web 端 pictureReferenceUsage 同一口径：<Picture\s*(\d+)\s*>，忽略大小写。 */
 export function pictureOrdinals(prompt: string): number[] {
     const used = new Set<number>();
-    for (const match of String(prompt ?? "").matchAll(/<Picture\s*(\d+)\s*>/gi)) used.add(Number(match[1]));
+    for (const match of noDialogue(String(prompt ?? "")).matchAll(/<Picture\s*(\d+)\s*>/gi)) used.add(Number(match[1]));
     return [...used].sort((a, b) => a - b);
 }
 
@@ -244,7 +254,8 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
 
         // 3. 提示词长度（影策阈值 16000 字符，按 Unicode 码点计）。
         if (!prompt.trim()) fail("提示词为空");
-        if (Array.from(prompt).length > limit) fail(`提示词超过 ${limit} 字符`);
+        const modelLimit = input.maxPromptChars !== undefined ? limit : segment.promptMaxChars === null ? undefined : segment.promptMaxChars ?? limit;
+        if (modelLimit !== undefined && Array.from(prompt).length > modelLimit) fail(`提示词超过 ${modelLimit} 字符`);
 
         // 4. 无参考图判定（影策 video/image 两种 mode）。
         if (mode === "video" && imageReferenceCount === 0 && segment.taskMode !== "t2v") {

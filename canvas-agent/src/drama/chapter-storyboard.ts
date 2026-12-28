@@ -30,6 +30,10 @@ import {
     type DurationOptions,
 } from "./pacing.js";
 
+/** Derived evidence from the exact authoritative joined episode source, not a
+ * second source document or semantic acceptance. Model replies cannot supply it. */
+export type ChapterSourceAnchor = { unit: "utf16"; start: number; end: number; sourceDigest: string };
+
 export type ChapterBeat = {
     /** 镜头标题，进 Shot.title。 */
     title: string;
@@ -78,6 +82,7 @@ export type ChapterBeat = {
      * 本镜对应的原文小句（影策 sourceQuote）：回指原稿，便于核对与追责。
      */
     sourceQuote?: string;
+    sourceAnchor?: ChapterSourceAnchor;
 };
 
 export type ChapterScenePlan = {
@@ -177,6 +182,7 @@ export type PlannedShot = {
     videoPrompt?: string;
     /** 本镜对应原文小句（影策 sourceQuote），供核对。 */
     sourceQuote?: string;
+    sourceAnchor?: ChapterSourceAnchor;
 };
 
 /** H3 的执行模式枚举；`h3` 不是合法值，必须落到这五个之一。 */
@@ -525,6 +531,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 ...(String(beat.imagePrompt || "").trim() ? { imagePrompt: String(beat.imagePrompt).trim() } : {}),
                 ...(String(beat.videoPrompt || "").trim() ? { videoPrompt: String(beat.videoPrompt).trim() } : {}),
                 ...(String(beat.sourceQuote || "").trim() ? { sourceQuote: String(beat.sourceQuote).trim() } : {}),
+                ...(beat.sourceAnchor ? { sourceAnchor: beat.sourceAnchor } : {}),
             };
             const speaker = String(beat.speaker || "").trim();
             const text = String(beat.dialogue || "").trim();
@@ -686,8 +693,15 @@ function splitSpokenBeat(beat: ChapterBeat, rule: DialogueRule, diagnostics: str
             }
         }
         const dialogue = chars.slice(start, cut).join("").trim();
-        if (dialogue) pieces.push({ ...beat, dialogue, sourceQuote: dialogue,
-            ...(start ? { title: `${beat.title}（续）`, videoPrompt: "承接前镜落幅和说话状态，延续原动作，不重复起手或已说台词。" } : {}) });
+        if (dialogue) {
+            // A fitted split cannot replace an original action+speech anchor by
+            // the dialogue text. Carry the full anchored evidence once and
+            // avoid repeating the entire original passage in every Clip prompt.
+            const { sourceAnchor, sourceQuote, ...rest } = beat;
+            const derived = sourceAnchor ? (start ? {} : { sourceQuote, sourceAnchor }) : { sourceQuote: dialogue };
+            pieces.push({ ...rest, dialogue, ...derived,
+                ...(start ? { title: `${beat.title}（续）`, videoPrompt: "承接前镜落幅和说话状态，延续原动作，不重复起手或已说台词。" } : {}) });
+        }
         start = cut;
     }
     diagnostics.push(`镜头「${beat.title}」对白超过 H3 单段上限 15s，已按原文拆成 ${pieces.length} 镜`);
@@ -851,6 +865,7 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                 ...(shot.imagePrompt ? { imagePrompt: shot.imagePrompt } : {}),
                 ...(shot.videoPrompt ? { videoPrompt: shot.videoPrompt } : {}),
                 ...(shot.sourceQuote ? { sourceQuote: shot.sourceQuote } : {}),
+                ...(shot.sourceAnchor ? { sourceAnchor: shot.sourceAnchor } : {}),
             })),
             segments: plan.segments
                 .filter(segment => segment.shot_ids.some(id => shotIds.has(id)))

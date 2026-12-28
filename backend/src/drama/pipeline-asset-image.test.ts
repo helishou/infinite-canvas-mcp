@@ -13,7 +13,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BackendDatabase, type Asset } from "../db.js";
-import { adoptSharedAssetImage, bindPipelineAssetImage, findPipelineAssetEntityNode, generatedMediaStorageKey, sharedSourceOfAsset, syncGeneratedProductionAssetImage } from "./pipeline-asset-image.js";
+import { adoptSharedAssetImage, bindPipelineAssetImage, findPipelineAssetEntityNode, generatedMediaStorageKey, sharedSourceOfAsset, syncGeneratedProductionAssetImage, restoreAssetsFromCanvas } from "./pipeline-asset-image.js";
+import { EpisodeProductionService } from "./production.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { commandFingerprint } from "../canvas/collaboration.js";
 
@@ -459,4 +460,55 @@ test("shared adoption deduplicates equivalent verified source IDs and original v
         assert.equal(adoptSharedAssetImage(db,input).canvasRevision,first.canvasRevision);
         assert.equal(db.db.prepare("SELECT count(*) AS n FROM drama_asset_versions").get()?.n,1);
     } finally {db.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test("shared-reference reader verifies archived image and never resurrects a stale consumer in restore", () => {
+    const { db, dir, shared, episodeId } = adoptFixture();
+    try {
+        const service = new EpisodeProductionService(db, undefined, dir);
+        const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?");
+        const read = () => JSON.parse((row.get(episodeId) as any).draft_json);
+        const source = read().director.source;
+        const proof = () => service.sharedReferenceMedia(episodeId, source);
+        assert.deepEqual(proof(), [{assetId:"asset",storageKey:"image:old",status:"resolved"}]);
+        const media = db.getMediaFile("image:old")!;
+        fs.unlinkSync(media.filePath);
+        assert.deepEqual(proof(), [{assetId:"asset",storageKey:"",status:"media_unverified"}]);
+        const before = shared.project.id;
+        const revision = db.getCanvasProjectRevision(before);
+        // Even if the consumer's prior cached image exists, it cannot promote
+        // that cached image into the authoritative shared canvas on recovery.
+        const draft = read();
+        draft.director.assets.asset.storageKey = "image:new";
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(draft),episodeId);
+        assert.deepEqual(restoreAssetsFromCanvas(db, episodeId), { restored:0,skipped:1 });
+        assert.equal(db.getCanvasProjectRevision(before), revision);
+        assert.deepEqual(proof(), [{assetId:"asset",storageKey:"",status:"media_unverified"}]);
+        assert.equal(read().director.assets.asset.storageKey, "image:new");
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("restore validates current local node rather than an existing but outdated cache", () => {
+    const { db, dir, episodeId, canvasId } = episodeEntityFixture();
+    try {
+        registerAdoptImage(db, dir, "image:stale-cache", Buffer.from("old archived media"));
+        const read = () => JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as any).draft_json);
+        const draft = read();
+        draft.director.assets["asset-scene"].storageKey = "image:stale-cache";
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(draft),episodeId);
+        assert.deepEqual(restoreAssetsFromCanvas(db, episodeId), { restored:1,skipped:0 });
+        assert.equal(read().director.assets["asset-scene"].storageKey,"image:scene-new");
+        assert.deepEqual(restoreAssetsFromCanvas(db, episodeId), { restored:0,skipped:1 });
+        const approved = read();
+        approved.director.assets["asset-scene"].status = "approved";
+        approved.director.assets["asset-scene"].inputOutdated = true;
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(approved),episodeId);
+        assert.deepEqual(restoreAssetsFromCanvas(db, episodeId), { restored:0,skipped:1 });
+        assert.equal(read().director.assets["asset-scene"].status, "approved");
+        assert.equal(read().director.assets["asset-scene"].inputOutdated, true);
+        fs.unlinkSync(db.getMediaFile("image:scene-new")!.filePath);
+        const revision = db.getCanvasProjectRevision(canvasId);
+        assert.deepEqual(restoreAssetsFromCanvas(db, episodeId), { restored:0,skipped:1 });
+        assert.equal(db.getCanvasProjectRevision(canvasId),revision);
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

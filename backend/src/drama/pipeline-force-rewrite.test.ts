@@ -520,3 +520,32 @@ test("one picture dynamic zero-capacity stops before writer; fixed multi zero do
         assert.equal(fixed.state.generationCalls,1);
     } finally{await fixed.close();}
 });
+
+test("formal environment and prop images remain exact in prompt writer and canvas writeback", async () => {
+    const f = await fixture(undefined, "fixture", director => {
+        const scene = { id: "SCENE", kind: "scene", entityRef: { kind: "scene", id: "ENV_NIGHT" }, pictureBindings: [
+            { id: "scene-detail", assetId: "ASSET_SCENE", sourceNode: { nodeId: "scene-node" }, provides: ["environment"],
+              selection: { mode: "selected_result", resultId: "image:scene-shot-specific" } },
+        ] };
+        const prop = { id: "PROP", kind: "prop", entityRef: { kind: "asset", id: "ASSET_PROP" }, pictureBindings: [
+            { id: "prop-detail", assetId: "ASSET_PROP", sourceNode: { nodeId: "prop-node" }, provides: ["prop"],
+              selection: { mode: "selected_result", resultId: "image:prop-shot-specific" } },
+        ] };
+        director.source.subject_registry = [scene, prop];
+        director.source.shots[0].subject_usages = [
+            { subjectId: "SCENE", presentation: "state_context", referencePurpose: ["environment"], pictureBindingIds: ["scene-detail"] },
+            { subjectId: "PROP", presentation: "visible", referencePurpose: ["prop"], pictureBindingIds: ["prop-detail"] },
+        ];
+    });
+    try {
+        const result = await (f.p as any).runPrompts(EP, DRAMA, { forceRewrite: true });
+        assert.equal(result.written, 1);
+        assert.equal(f.state.generationCalls, 1);
+        const refs = f.state.ops[0].patch.referenceBindings as any[];
+        assert.deepEqual(refs.map(row => [row.role, row.storageKey, row.pictureBindingId]), [
+            ["scene", "image:scene-shot-specific", "scene-detail"],
+            ["character_identity", "image:char-jia", undefined],
+            ["prop", "image:prop-shot-specific", "prop-detail"],
+        ]);
+    } finally { await f.close(); }
+});

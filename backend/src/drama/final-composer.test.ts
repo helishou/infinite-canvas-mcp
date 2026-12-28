@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
+import { statSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
@@ -321,4 +324,21 @@ test("an empty formal sequence does not fall back to older canvas videos", async
     assert.deepEqual(await new FinalComposer(f.deps).recomposeIfStale("ep", { force: true }),
         { status: "skipped", episodeId: "ep", reason: "no-videos" });
     assert.deepEqual(f.state.runCalls, []);
+});
+
+
+test("automatic composition rejects a same-size substituted final before recording it", async t => {
+    const f = fixture(t, { groups: [{ id:"seg1",nodeId:"h3",segmentId:"seg1" }], sources: [{ id:"seg1" }] });
+    const dir=mkdtempSync(join(tmpdir(),"auto-final-digest-"));
+    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    const file=join(dir,"final.mp4"), bytes=Buffer.from("original");
+    const sha256=createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(file,"replaced"); // exact same byte count, different content
+    const get=f.deps.db.getMediaFile.bind(f.deps.db);
+    f.deps.db.getMediaFile=key=>key==="video:new-final"?{...get(key)!,filePath:file,bytes:bytes.length,sha256}:get(key);
+    const result=await new FinalComposer(f.deps).recomposeIfStale("ep",{force:true});
+    assert.equal(result.status,"failed");
+    assert.match(result.status==="failed"?result.error:"",/成片归档内容已变化/);
+    assert.equal(f.state.final?.storageKey,"video:old-final");
+    assert.equal(f.state.edits.length,0);
 });

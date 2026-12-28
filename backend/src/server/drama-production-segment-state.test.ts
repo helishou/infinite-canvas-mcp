@@ -225,9 +225,20 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
     db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: now });
     db.createCanvasProject({ id: "canvas", nodes: [], connections: [] });
     const shared = ensureProductionCanvas(db, "shared-assets", "drama").project;
+    const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-shared-image-"));
+    t.after(() => fs.rmSync(archiveDir, { recursive: true, force: true }));
+    const imageFile = path.join(archiveDir, "shared.png");
+    const bytes = Buffer.from("archived test image");
+    fs.writeFileSync(imageFile, bytes);
+    db.upsertMediaFile({storageKey: "image:shared-canonical", filePath: imageFile, mimeType:"image/png",
+        bytes: bytes.length, width:8, height:8, durationMs:null, createdAt:now});
     db.applyCanvasProjectOperations(shared.id, undefined, [{ type: "add_node", id: "shared-char", nodeType: "character", title: "崇良",
         position: { x: 0, y: 0 }, metadata: { productionAssetId: "AC-CHAR", storageKey: "image:shared-canonical" } }], { runtimeWrite: true });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas", createdAt: now, updatedAt: now });
+    // The synchronizer creates a registered canonical ID; a productionAssetId
+    // label alone does not prove identity. Keep the episode's different local ID.
+    const canonical = db.listSharedAssetRecordsForProject(shared.id).find(row => row.metadata?.sharedAssetSource?.sourceNodeId === "shared-char")!;
+    assert.ok(canonical);
     const draft = { ...emptyEpisodeProduction(), director: {
         schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
         sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
@@ -238,7 +249,7 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
         } }],
         shots: [{ id: "s1", characters: [{ id: "char-a" }], scene_id: "" }],
         asset_plan: [{ id: "AC-CHAR", entity_id: "char-a", kind: "character", asset_name: "崇良",
-            sharedSource: { dramaId: "drama", assetId: "AC-CHAR", sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
+            sharedSource: { dramaId: "drama", assetId: canonical.id, sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
         assets: { "AC-CHAR": { version: "v1", status: "generated", storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
     db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,updated_at) VALUES (?,?,?,NULL,?)")
         .run("ep", 1, JSON.stringify(draft), now);
@@ -287,8 +298,22 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
     const unrelated = service.getForRead("ep");
     (unrelated.draft.director!.source.asset_plan as any[])[0].sharedSource.sourceNodeId = "different-node";
     const unmatched = readSegmentStateRuntime(service, "ep", unrelated, { project });
-    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, "image:stale-cache", "来源身份不符时不能按素材 ID 猜图");
+    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, undefined, "来源身份不符时不能猜图或复活缓存");
+    assert.deepEqual(unmatched?.bindingsBySegment?.SEG?.slice(1).map(row => row.storageKey),
+        ["image:outfit", "image:manual", "image:pinned"], "错误共享身份不覆盖独立选择");
+    const unregistered = service.getForRead("ep");
+    (unregistered.draft.director!.source.asset_plan as any[])[0].sharedSource.assetId = "AC-CHAR";
+    const noProof = readSegmentStateRuntime(service, "ep", unregistered, { project });
+    assert.equal(noProof?.bindingsBySegment?.SEG?.[0].storageKey, undefined, "未登记的 productionAssetId 不是共享身份凭证");
     assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before, "只读展示不能重写源稿、画布和历史");
+    // Missing archive must block the automatic shared slot despite an old
+    // valid-looking storageKey, while explicit independent snapshots survive.
+    fs.unlinkSync(imageFile);
+    const vanished = readSegmentStateRuntime(service, "ep", service.getForRead("ep"), { project });
+    assert.equal(vanished?.bindingsBySegment?.SEG?.[0].storageKey, undefined);
+    assert.deepEqual(vanished?.bindingsBySegment?.SEG?.slice(1).map(row => row.storageKey),
+        ["image:outfit", "image:manual", "image:pinned"]);
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before);
 });
 
 test("空 Clip 的拆镜占位也要遵守本段删图、手选和禁用，不复活已删的参考图", t => {

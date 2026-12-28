@@ -16,39 +16,37 @@ const rows = (value: unknown): Rec[] => Array.isArray(value)
     : [];
 const text = (value: unknown): string => String(value ?? "").trim();
 
-export function imageStorageKey(md: Rec): string {
-    const pick = (field: unknown): string => {
-        const image = Array.isArray(field)
-            ? field[Number(md.characterPrimaryIndex || 0)] || field[0]
-            : field;
-        return String((image as Rec | undefined)?.storageKey || "");
-    };
-    return pick(md.characterImages) || pick(md.sceneImage) || pick(md.propImage) || text(md.storageKey);
+/** A typed selected image owns the cover; an empty or pending selection must
+ * not resurrect an old top-level storageKey. Legacy untyped covers remain readable. */
+export function imageStorageKey(md: Rec, kind?: string): string {
+    if (md.sharedAssetMissing === true) return "";
+    const field = kind === "character" ? "characterImages" : kind === "scene" ? "sceneImage" : kind === "prop" ? "propImage"
+        : ["characterImages", "sceneImage", "propImage"].find(key => Object.hasOwn(md, key));
+    if (field && Object.hasOwn(md, field)) {
+        const value = md[field];
+        if (field === "characterImages") {
+            const images = rows(value);
+            const index = Number(md.characterPrimaryIndex);
+            const primary = Number.isFinite(index) ? Math.max(0, Math.min(Math.trunc(index), images.length - 1)) : 0;
+            return text(images[primary]?.storageKey);
+        }
+        return text(value?.storageKey);
+    }
+    return text(md.storageKey);
 }
 
+const exactSource = (a: Rec | undefined, b: Rec) => !!a &&
+    ["dramaId", "assetId", "sourceProjectId", "sourceNodeId"].every(field => text(a[field]) && a[field] === b[field]);
+
 /**
- * 从画布节点与制作稿 asset_plan 派生 assetId → storageKey。
- * nodes 可以来自剧目共享资产画布或分集画布；两者都用同一函数，保证 UI 与提交同源。
- * asset_plan.sharedSource 以稳定 sourceProjectId/sourceNodeId 对齐共享画布源节点，
- * 不要求共享节点额外带 productionAssetId（实测老共享库角色节点缺该字段但有真实主图）。
+ * The map distinguishes absent legacy identity from an explicitly missing image.
+ * A known empty canonical source or ambiguous identity must override stale caches.
+ * A consumer projection can be read only when it carries the exact shared source
+ * and the DB has resolved that live write-through reference; it is never a source
+ * for restoring/replacing canonical content.
  */
 export function entityStorageMap(nodes: unknown, source: Rec): Map<string, string> {
-    const byEntity = new Map<string, string>();
-    const byAssetNode = new Map<string, string>();
-    const byNodeId = new Map<string, string>();
-    for (const node of rows(nodes)) {
-        const md = (node.metadata || {}) as Rec;
-        const key = imageStorageKey(md);
-        if (!key) continue;
-        const entityId = text(md.productionEntity?.entityId);
-        const assetId = text(md.productionAssetId);
-        // 共享画布的 canonical 节点用 productionAssetId 指向资产库 ID；分集实体节点用 productionEntity.entityId。
-        // 两者可能同时存在且图不同（实测崇良：entity 节点是旧图、canonical 节点是新图），
-        // 必须以资产库身份为准，否则"采用共享源图"后段上仍是旧图。
-        if (entityId) byEntity.set(entityId, key);
-        if (assetId) byAssetNode.set(assetId, key);
-        if (text(node.id)) byNodeId.set(text(node.id), key);
-    }
+    const all = rows(nodes);
     const map = new Map<string, string>();
     for (const row of rows(source?.asset_plan)) {
         const assetId = text(row.id || row.asset_id);
@@ -56,11 +54,34 @@ export function entityStorageMap(nodes: unknown, source: Rec): Map<string, strin
         const kind = text(row.kind || row.asset_kind).toLowerCase();
         const entityId = text(row.entity_id || row.entityId)
             || (kind === "prop" || /^asset-prop-/.test(assetId) ? assetId : "");
-        const sharedNodeId = text((row as Rec).sharedSource?.sourceNodeId);
-        // 稳定来源身份是共享节点真图的权威桥接，优先于实体缓存与 assetId 猜测。
-        const key = (sharedNodeId ? byNodeId.get(sharedNodeId) : "")
-            || byAssetNode.get(assetId) || (entityId ? byEntity.get(entityId) : "") || byEntity.get(assetId);
-        if (key) map.set(assetId, key);
+        const compatible = (node: Rec) => {
+            const type = text(node.type || node.metadata?.productionEntity?.kind);
+            return !type || !kind || type === kind;
+        };
+        const select = (matches: Rec[]) => matches.length === 1 ? imageStorageKey(matches[0].metadata || {}, kind) : "";
+        const ref = row.sharedSource;
+        if (ref) {
+            // A canonical node, even an empty one, outranks all projections.
+            // Duplicate IDs or incompatible types cannot establish identity.
+            const direct = all.filter(node => text(node.id) === text(ref.sourceNodeId));
+            const projection = all.filter(node => compatible(node) &&
+                node.metadata?.sharedAssetReference?.writeThrough === true &&
+                exactSource(node.metadata.sharedAssetReference, ref) &&
+                node.metadata.sharedAssetMissing !== true);
+            const key = direct.length
+                ? direct.length === 1 && compatible(direct[0]) ? select(direct) : ""
+                : select(projection);
+            map.set(assetId, key);
+            continue;
+        }
+        // Retain old asset-node precedence for legacy drafts, without silently
+        // choosing a duplicate or a differently typed node. A current empty
+        // node must not let the previous image in director.assets reappear.
+        const local = all.filter(node => compatible(node) && !node.metadata?.sharedAssetReference);
+        const byAsset = local.filter(node => text(node.metadata?.productionAssetId) === assetId);
+        const byEntity = local.filter(node => text(node.metadata?.productionEntity?.entityId) === (entityId || assetId));
+        const matches = byAsset.length ? byAsset : byEntity;
+        if (matches.length) map.set(assetId, select(matches));
     }
     return map;
 }

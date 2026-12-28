@@ -96,7 +96,11 @@ test("H3 parent run holds gateway batch flag for the whole loop and releases aft
     const releaseIndex = order.findIndex(item => item.startsWith("release:"));
 
     assert.ok(firstHoldIndex !== -1, `应向解析出的 selectedVideoModel 对应网关登记持有，实际顺序：${order.join(",")}`);
-    assert.equal(holdBodies[0].id, parent.id);
+    // Execution-specific lease IDs are intentionally distinct from the
+    // durable parent ID so a previous finally/resume cannot release the new hold.
+    assert.match(String(holdBodies[0].id), /^h3-[0-9a-f-]{36}$/);
+    assert.notEqual(holdBodies[0].id,parent.id);
+    assert.equal(order[releaseIndex],`release:${holdBodies[0].id}`);
     assert.ok(firstHoldIndex < firstDoneIndex, "首次持有登记必须先于第一个子任务完成");
     assert.ok(releaseIndex > lastDoneIndex, "释放持有必须发生在全部子任务结束之后");
 });

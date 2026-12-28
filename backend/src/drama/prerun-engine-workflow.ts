@@ -1,7 +1,9 @@
 import { CanvasEngineClient, EngineRequestError, type EngineModelInfo } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
 import { builtinWorkflowName, decodeChannelModel, resolveConfiguredModelIdentity, modelIdentityError, findChannelModel, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "../canvas/model-workflow.js";
-import { telaRequestSettings } from "../canvas/tela-video-input.js";
+import { projectTelaPictures, telaRequestSettings } from "../canvas/tela-video-input.js";
+import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
+import { applySourceSeconds, engineVideoOutput, workflowValues, type CanvasVideoGenerationInput } from "../canvas/video-dispatcher.js";
 import type { PrerunSegment, PrerunEngineCheck } from "./video-prerun.js";
 import { nativeH3RequestTier, resolveEngineTierSize } from "../canvas/engine-video-resolution.js";
 import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
@@ -51,6 +53,11 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             return;
         }
         const referenceCount = counts.images + counts.videos + counts.audios;
+        // A configured but explicitly unsupported reference route cannot be saved by an engine transport.
+        const binding = resolveWorkflowBindingForModel(aiConfig, model, referenceCount);
+        if (!binding.ok && binding.reason === "unsupported") {
+            probe.status = "incompatible"; fail(workflowResolutionMessage(binding)); return;
+        }
         const key = JSON.stringify([target.channelId, target.baseUrl, target.model, referenceCount]);
         let lookup = lookups.get(key);
         if (!lookup) {
@@ -70,7 +77,10 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             const status = error instanceof EngineRequestError ? error.status : 0;
             if (status === 404) { probe.status = "missing"; fail("目标执行引擎找不到所选模型或其工作流（HTTP 404）"); }
             else if (status === 401 || status === 403) fail(`目标执行引擎拒绝读取模型工作流（HTTP ${status}），请检查渠道权限`);
-            else fail(`未能核验目标执行引擎的模型工作流${status ? `（HTTP ${status}）` : ""}，请检查引擎连接`);
+            else {
+                if (!status || status === 429 || status >= 500) probe.retryable = true;
+                fail(`未能核验目标执行引擎的模型工作流${status ? `（HTTP ${status}）` : ""}，请检查引擎连接`);
+            }
             return;
         }
         if (info.dynamicRouting) {
@@ -112,14 +122,36 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
                 previous,
             };
         }
-        if (info.driver === "tela") {
-            // Native inputs are ordered media, not ComfyUI field IDs. This read does
-            // not verify the upstream Tela worker or its loaded checkpoint.
-            const requested = segment.videoGeometry?.requested;
-            if (requested?.width && requested.height) {
-                try { telaRequestSettings({ seconds: requested.seconds }, `${requested.width}x${requested.height}`); }
-                catch (error) { probe.status = "incompatible"; fail((error as Error).message); }
+        const rawDuration = segment.videoGeometry?.requested.seconds ?? segment.duration;
+        const duration = Number.isFinite(rawDuration) && Number(rawDuration) > 0 ? String(rawDuration) : undefined;
+        const params = segment.submissionParams ?? {};
+        const input: CanvasVideoGenerationInput = { model, prompt: segment.prompt, seconds: duration, params,
+            ...(typeof params.size === "string" ? { size: params.size } : {}),
+            sourceClipTiming: segment.sourceClipTiming,
+        };
+        // Exactly the same flattened model-owned fields, duration mapping and geometry logic
+        // as dispatch. No raw prompt or parameter values enter the returned engine receipt.
+        const values = workflowValues(input, target.model);
+        try {
+            if (segment.sourceClipTiming) applySourceSeconds(info, values, Number(duration));
+            const output = segment.submissionParams
+                    ? engineVideoOutput(input, info, values, true, videoCapabilitiesOf(aiConfig, model).videoResolutions)
+                    : { size: segment.videoGeometry?.requested.width && segment.videoGeometry.requested.height
+                        ? `${segment.videoGeometry.requested.width}x${segment.videoGeometry.requested.height}` : undefined };
+            if (info.driver === "tela") {
+                const images = segment.references.filter(ref => ref.enabled !== false && (ref.mediaType || "image").toLowerCase() === "image");
+                // Runtime tail adds exactly one ordinary motion reference, not a pinned first/last frame.
+                for (let i = 0; i < (segment.runtimeImageCount || 0); i++) images.push({ label: "尾帧", storageKey: "" });
+                projectTelaPictures(images, segment.prompt, String(values.taskMode ?? values.mode ?? segment.taskMode ?? ""), mapH3PromptOutsideDialogue);
+                telaRequestSettings(values, output.size, segment.sourceClipTiming ? duration : undefined);
+                if (segment.videoContinuation || values.latent_save === true || values.latent_prev_task || values.prev_video) {
+                    throw new Error("Tela H3 不支持 ComfyUI 视频/latent 续接");
+                }
+                return;
             }
+        } catch (error) {
+            probe.status = "incompatible";
+            fail((error as Error).message);
             return;
         }
         const used = new Set<string>();

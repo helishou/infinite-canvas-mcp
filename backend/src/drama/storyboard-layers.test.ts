@@ -382,3 +382,65 @@ test("a padded first batch without later source evidence never suppresses the re
         assert.notEqual(store.runtimeSetting<any>("storyboard.layers.receipt.ep-padded").fullEpisodeReply, true);
     } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("episode-owned source batching repairs only the omitted batch, and resumes verified receipts", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-source-receipt-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    let store = new PipelineStore(file);
+    try {
+        const first = "老张逐页翻开书本，老张检查每个页码。".repeat(24);
+        const tail = "老张收起书本。老赵数着条款里的比例，也眉开眼笑。";
+        const originalSource = first + tail;
+        const testInput: LayeredInput = { chapterTitle: "第 1 集", chapterBody: "只有老张的动作。",
+            originalSource, characterRefs: [{ id: "A", name: "老张" }, { id: "B", name: "老赵" }], environments: [{ id: ENV, name: "山神庙" }] };
+        const batches = buildStoryboardBatches(testInput);
+        assert.ok(batches.length > 1);
+        assert.ok(batches.at(-1)!.bodyText.includes("老赵"));
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        const phases: Array<{ phase: string; index: number }> = [];
+        let currentIndex = 0;
+        let allowRepair = false;
+        const reply = (quote: string, ids: string[]) => JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [
+            { title: "本镜反应", action: quote, sourceQuote: quote, character_ids: ids, offscreen_character_ids: [], prop_ids: [], seconds: 4 },
+        ] }] });
+        const args = {
+            input: testInput, dramaId: "d", episodeId: "ep-source", allowExpand: false, modelKey: "mock",
+            generateStoryboard: async (prompt: string, phase: string) => {
+                if (phase === "storyboard") {
+                    const match = /本批原文·位置 (\d+)–(\d+)/.exec(prompt);
+                    currentIndex = batches.findIndex(batch => batch.originalSpan?.start === Number(match?.[1]));
+                    assert.ok(currentIndex >= 0);
+                }
+                phases.push({ phase, index: currentIndex });
+                const batch = batches[currentIndex];
+                if (currentIndex !== batches.length - 1) return reply(batch.bodyText.trim(), ["A"]);
+                if (phase === "repair" && allowRepair) {
+                    assert.match(prompt, /只补本批已定位的漏项/);
+                    assert.match(prompt, /老赵数着条款里的比例/);
+                    return reply(batch.bodyText.trim(), ["A", "B"]);
+                }
+                return reply(batch.bodyText.split("老赵")[0].trim(), ["A"]);
+            },
+        };
+        await assert.rejects(() => pipeline.runLayeredStoryboard(args), /STORYBOARD_DEMAND_INVALID.*STORYBOARD_SOURCE_COVERAGE.*老赵/);
+        assert.deepEqual(phases.map(row => row.phase), [...batches.map(() => "storyboard"), "repair"]);
+        assert.equal(store.runtimeSetting<any>("storyboard.layers.receipt.ep-source").replies.length, batches.length - 1);
+        store.close();
+        store = new PipelineStore(file);
+        pipeline.store = store;
+        allowRepair = true;
+        phases.length = 0;
+        const result = await pipeline.runLayeredStoryboard(args);
+        assert.deepEqual(phases, [{ phase: "storyboard", index: batches.length - 1 }, { phase: "repair", index: batches.length - 1 }]);
+        assert.deepEqual(result.scenes.at(-1).beats.at(-1).characterIds, ["A", "B"]);
+        assert.equal(result.sourceDiagnostics.length, 0);
+        phases.length = 0;
+        await pipeline.runLayeredStoryboard(args);
+        assert.equal(phases.length, 0);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

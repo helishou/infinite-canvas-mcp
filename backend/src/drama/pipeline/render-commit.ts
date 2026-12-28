@@ -8,7 +8,7 @@ import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../../db.js";
 import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
-import { finalClipManifest, finalTechnicalProof, sequenceConcatMatches } from "../final-compose-guards.js";
+import { assertFinalArchiveIdentity, finalClipManifest, finalTechnicalProof, sequenceConcatMatches, verifyFinalArchive } from "../final-compose-guards.js";
 import { resolveCurrentFinalSelection, resolveSelectedFinalSelection, type SelectedRenderClip } from "../final-composer.js";
 import { productionSubtitleTracks } from "../jianying-export.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
@@ -179,13 +179,8 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
             }
             return episode.canvas_id;
         };
-        const verifyArchive = () => {
-            const archived = db.getMediaFile(storageKey);
-            const file = archived && statSync(archived.filePath, { throwIfNoEntry: false });
-            if (!file?.isFile() || !archived?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== archived.bytes) {
-                throw new Error("成片未完整归档，无法写回");
-            }
-        };
+        const archiveIdentity = await verifyFinalArchive(db, storageKey);
+        const verifyArchive = () => assertFinalArchiveIdentity(db, storageKey, archiveIdentity);
         // Old receipts can finish bookkeeping for an already committed final.
         // Never retrofit a snapshot for a task that has not been adopted.
         if (committed) {

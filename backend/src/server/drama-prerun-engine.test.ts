@@ -106,3 +106,84 @@ test("preflight rejects an ambiguous or deleted configured model without any eng
     assert.match(segments[0].compilationIssues[0], /多个配置/);
     assert.match(segments[1].compilationIssues[0], /未在原渠道登记/);
 });
+
+test("automatic preflight resolves inherited model and exact Tela field values, skips old receipts, and never starts generation", async t => {
+    const { assertScheduledVideoPrerun, collectVideoPrerunReport } = await import("./drama-prerun-routes.js");
+    const { classifyFailure, RejectedVideoSubmission } = await import("../drama/pipeline/execution.js");
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const calls: string[] = [];
+    let response = 200;
+    const fake = express();
+    fake.use((req, res) => {
+        calls.push(req.method + " " + req.originalUrl);
+        assert.equal(req.method, "GET");
+        assert.equal(req.path, "/v1/models/tela-h3");
+        res.status(response).json(response === 200 ? {
+            id: "tela-h3", capability: "video", driver: "tela",
+            media_inputs: { images: [], videos: [], audios: [] },
+        } : {});
+    });
+    const engine = fake.listen(0, "127.0.0.1"); await once(engine, "listening");
+    t.after(() => engine.close());
+    db.setSetting("ai.config", { videoModel: "tela::video", channels: [
+        { id: "tela", kind: "api", baseUrl: `http://127.0.0.1:${(engine.address() as any).port}`, models: [
+            { name: "video", capability: "video", engineModel: "tela-h3" },
+        ] },
+    ] });
+    db.upsertCanvasFolder({ id: "D", isDrama: true, createdAt: new Date().toISOString(), name: "test" });
+    const clip = { id: "a", taskMode: "t2v", selectedVideoModel: "stale-channel::removed",
+        h3ParameterPolicy: "defaults", selectedVideoModelEnabled: true, prompt: "test", duration: 5,
+        h3ParameterOverrides: ["selectedVideoModelFieldValues"],
+        selectedVideoModelFieldValues: { "tela::video::tela-h3": { fps: 25, preview: "auto" } },
+    };
+    db.createCanvasProject({ id: "C", title: "test", connections: [], nodes: [{
+        id: "N", type: "minimax-h3:video", title: "test", metadata: { segments: [clip] },
+        width: 300, height: 200, position: { x: 0, y: 0 },
+    }] });
+    db.upsertDramaEpisode({ id: "E", dramaId: "D", episodeNumber: 1, title: "test", synopsis: "", canvasId: "C" });
+    const service = new EpisodeProductionService(db);
+    const report = await collectVideoPrerunReport(service, "E", { includeAll: true });
+    assert.equal(report.items[0].engineCheck?.model, "tela::video");
+    assert.equal(report.items[0].status, "error");
+    assert.ok(report.items[0].issues?.some(issue => /帧率/.test(issue)));
+    let checked = 0;
+    const command = { mode: "video" as const, operation: "h3-run" as const, projectId: "C", nodeId: "N", segmentIds: ["a"],
+        idempotencyKey: "old-receipt", forceRegenerate: true };
+    const verify = () => { checked++; };
+    await assertScheduledVideoPrerun(service, command, { hasReceipt: () => true, verify });
+    assert.equal(calls.length, 1, "an existing frozen intent should not touch the provider");
+    await assert.rejects(assertScheduledVideoPrerun(service, command, { hasReceipt: () => false, verify }), (error: Error) => {
+        assert.ok(error instanceof RejectedVideoSubmission);
+        assert.match(error.message, /^SEGMENT_VIDEO_PREFLIGHT_REJECTED:.*帧率/);
+        assert.equal(classifyFailure(error.message, 1).action, "failed");
+        assert.ok(!("delay" in classifyFailure(error.message, 1)));
+        return true;
+    });
+    db.applyCanvasProjectOperations("C", undefined, [{ type: "update_h3_segment", nodeId: "N", segmentId: "a",
+        patch: { selectedVideoModelFieldValues: { "tela::video::tela-h3": { fps: 24, preview: "auto" } } } }], {runtimeWrite:true});
+    response = 503;
+    await assert.rejects(assertScheduledVideoPrerun(service, command, { hasReceipt: () => false, verify }), (error: Error) => {
+        assert.ok(error instanceof RejectedVideoSubmission);
+        assert.match(error.message, /^SEGMENT_VIDEO_PREFLIGHT_UNAVAILABLE:/);
+        assert.equal(classifyFailure(error.message, 1).action, "dependency");
+        return true;
+    });
+    response = 200;
+    const verifyPreflight = await assertScheduledVideoPrerun(service, command, { hasReceipt: () => false, verify });
+    assert.ok(verifyPreflight);
+    verifyPreflight();
+    db.applyCanvasProjectOperations("C", undefined, [{ type: "update_h3_segment", nodeId: "N", segmentId: "a",
+        patch: { selectedVideoModelFieldValues: { "tela::video::tela-h3": { fps: 30, preview: "auto" } } } }], {runtimeWrite:true});
+    assert.throws(verifyPreflight, /SEGMENT_REVIEW_CHANGED/, "changed model fields must invalidate preflight before admission");
+    db.applyCanvasProjectOperations("C", undefined, [{ type: "update_h3_segment", nodeId: "N", segmentId: "a",
+        patch: { selectedVideoModelFieldValues: { "tela::video::tela-h3": { fps: 24, preview: "auto" } } } }], {runtimeWrite:true});
+    let count = 0;
+    await assert.rejects(assertScheduledVideoPrerun(service, command, {
+        hasReceipt: () => false,
+        verify: () => { if (++count === 2) throw new Error("SEGMENT_REVIEW_CHANGED: source changed while checking"); },
+    }), /SEGMENT_REVIEW_CHANGED/);
+    assert.equal(count, 2, "review must be checked again after asynchronous model evidence");
+    assert.equal(db.db.prepare("SELECT COUNT(*) n FROM tasks").get()?.n, 0);
+    assert.equal(db.db.prepare("SELECT COUNT(*) n FROM generation_logs").get()?.n, 0);
+});

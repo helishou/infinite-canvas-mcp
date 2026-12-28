@@ -1,5 +1,6 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
-import { readVideoSubmission } from "./video-submission.js";
+import { compareSegmentJobs, readVideoSubmission } from "./video-submission.js";
+import { segmentClaimConflict } from "./segment-job-identity.js";
 import { isWorkflowVerificationFailure } from "./execution.js";
 import { STAGE_REQUIRES } from "./stages.js";
 import { projectEpisodeReadiness, matchesReviewSegment, type EpisodeReadiness, type ReviewReceipt } from "./episode-readiness.js";
@@ -60,6 +61,7 @@ type Progress = {
     stages: Set<string>;
     writers: Map<string, JobRow>;
     videoJobsById: Map<string, JobRow>;
+    segmentJobs: JobRow[];
     pendingVideos: number;
     pendingImages: JobRow[];
     lateAssets: string[];
@@ -107,21 +109,21 @@ export class QueueIndex {
             const state: Progress = this.episodes.get(id) ?? {
                 stages: new Set<string>(),
                 writers: new Map<string, JobRow>(), videoJobsById: new Map<string, JobRow>(),
-                pendingVideos: 0, pendingImages: [], lateAssets: [],
+                pendingVideos: 0, pendingImages: [], lateAssets: [], segmentJobs: [],
             };
             this.episodes.set(id, state);
             if (job.kind === "script" && (job.status === "awaiting_review" ||
                 (payload.manualRescriptId && ["queued", "running", "failed"].includes(job.status)))) state.pendingScript = job;
             const segmentId = String(payload.segmentId || "");
+            if (job.kind === "segment_prompt" || job.kind === "segment_video") state.segmentJobs.push(job);
             if (job.stage === "segment_prompt" && segmentId && !payload.directWrite) {
                 const previous = state.writers.get(segmentId);
-                const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : 0;
-                if (!previous || (rank(job) - rank(previous) || job.updated_at.localeCompare(previous.updated_at) || job.id.localeCompare(previous.id)) > 0)
+                if (!previous || compareSegmentJobs(job, previous) > 0)
                     state.writers.set(segmentId, job);
             }
             if (job.stage === "segment_video" && segmentId) {
                 const prior = state.videoJobsById.get(segmentId);
-                if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
+                if (!prior || compareSegmentJobs(job, prior) > 0) state.videoJobsById.set(segmentId, job);
             }
             if (job.status === "succeeded" && !(job.stage === "segment_video" && segmentId)) {
                 state.stages.add(job.stage);
@@ -189,6 +191,8 @@ export class QueueIndex {
     dependency(job: JobRow): string | undefined { return this.dependencyBlock(job)?.waitReason; }
 
     dependencyBlock(job: JobRow): DependencyBlock | undefined {
+        const ownerConflict = segmentClaimConflict(job, this.progress(String(job.episode_id || ""))?.segmentJobs || [], row => this.payload(row));
+        if (ownerConflict) return block("verification", ownerConflict);
         if (this.frozenVideoReplay(job) || (job.kind === "render" && this.payload(job).renderSubmissionPending === true)) return;
         const pending = this.progress(episodeOf(job, this.payload(job)))?.pendingScript;
         if (job.kind !== "script" && pending) return block("upstream", pending.status === "awaiting_review"

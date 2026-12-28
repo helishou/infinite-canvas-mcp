@@ -459,6 +459,9 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
                 patch.audio_bindings = parsed.data;
             }
             const previousDuration = Number(resolvedTarget.duration_frames);
+            // A user-adjusted quote is no longer proven to match the original
+            // episode range. A model must not edit the derived anchor directly.
+            if (entity === "shot" && Object.hasOwn(patch, "sourceQuote") && patch.sourceQuote !== resolvedTarget.sourceQuote) delete resolvedTarget.sourceAnchor;
             Object.assign(resolvedTarget, patch);
             // 资产卡的图片路由/配方/模式/生成状态一律由卡片自身推导：旧卡缺少这些字段时，
             // 编译器只会抛 "IM2 alias routing missing"，所以任何一次写入都顺手补齐。
