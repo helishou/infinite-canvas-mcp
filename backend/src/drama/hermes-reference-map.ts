@@ -51,7 +51,10 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
     }));
     const ambiguous = new Map<Map<string, string>, Set<string>>();
     const put = (map: Map<string, string>, name: unknown, id: unknown) => {
-        const n = text(name), raw = text(id), key = linkedEntity.get(raw) || raw;
+        const n = text(name), raw = text(id);
+        // Character/scene references use entity IDs; the canonical prop
+        // contract (ChapterBeat.propIds -> shotInputs.assetIds) uses asset IDs.
+        const key = map === props ? raw : linkedEntity.get(raw) || raw;
         if (!key) return;
         // Stable IDs remain valid even if their names are absent or ambiguous.
         map.set(key, key);
@@ -78,7 +81,13 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
         const name = row.asset_name ?? row.name ?? row.character_name;
         if (kind === "character") put(characters, name, id);
         else if (kind === "scene") put(scenes, name, id);
-        else if (kind === "prop" || kind === "asset") put(props, name, id);
+        else if (kind === "prop" || kind === "asset") {
+            put(props, name, id);
+            const entity = text(row.entity_id) || linkedEntity.get(id);
+            // Permit a proven legacy entity ID as an alias, but do not
+            // conflate distinct prop assets sharing an entity or label.
+            if (entity && entity !== id) put(props, entity, id);
+        }
     }
     // Script occurrence names are a last-resort locator; they must never
     // disambiguate or override a registered scene asset.
