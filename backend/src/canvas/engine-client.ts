@@ -435,8 +435,20 @@ export class CanvasEngineClient {
     }
 
     /** 失败/取消后按 clientId 接回引擎里仍在执行的同一次 prompt（不重新提交）。 */
-    async reclaimTask(taskId: string): Promise<{ status?: string; promptId?: string; error?: string }> {
-        return await this.request<{ status?: string; promptId?: string; error?: string }>(`/api/tasks/${encodeURIComponent(taskId)}/reclaim`, { method: "POST" });
+    async reclaimTask(taskId: string): Promise<{ status: "running" | "noop"; promptId?: string; remoteTaskId?: string }> {
+        const body = await this.request<unknown>(`/api/tasks/${encodeURIComponent(taskId)}/reclaim`, { method: "POST", redirect: "error" });
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new EngineRequestError("无效的原任务回捞回执", 502, taskId);
+        const envelope = body as { id?: unknown; reclaim?: unknown; status?: unknown; error?: unknown };
+        if (envelope.id !== undefined && envelope.id !== taskId) throw new EngineRequestError("回捞回执与原任务不符", 502, taskId);
+        // The task summary can retain its previous archive error during recovery.
+        // Only the nested action describes whether reclaim itself was accepted.
+        const action = Object.hasOwn(envelope, "reclaim") ? envelope.reclaim : envelope;
+        if (!action || typeof action !== "object" || Array.isArray(action)) throw new EngineRequestError("无效的原任务回捞操作回执", 502, taskId);
+        const outcome = action as { status?: unknown; promptId?: unknown; remoteTaskId?: unknown; error?: unknown };
+        if (outcome.error) throw new EngineRequestError(`执行引擎回捞失败：${engineErrorText(outcome.error)}`, 502, taskId);
+        if (outcome.status !== "running" && outcome.status !== "noop") throw new EngineRequestError("引擎未确认原任务回捞操作", 502, taskId);
+        return { status: outcome.status, ...(typeof outcome.promptId === "string" ? { promptId: outcome.promptId } : {}),
+            ...(typeof outcome.remoteTaskId === "string" ? { remoteTaskId: outcome.remoteTaskId } : {}) };
     }
 
     /**

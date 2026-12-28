@@ -266,7 +266,7 @@ test("gateway confirmed archive-pending receipt parks the Clip and never authori
     stores.tasks.addEvent("await-archive","engine_submitted",{model,baseUrl:base,channelId:"test",engineTaskId:"remote"});
     let state="generation_archive_pending", posts=0;
     t.mock.method(globalThis,"fetch",async (url:string,init?:RequestInit)=>{
-        if(init?.method==="POST"){posts++;assert.equal(url,base+"/api/tasks/remote/reclaim");state="success";return Response.json({reclaim:{status:"running"}});}
+        if(init?.method==="POST"){posts++;assert.equal(url,base+"/api/tasks/remote/reclaim");state="success";return Response.json({id:"remote",status:"failed",error:"原视频已完成，正在取回成片",reclaim:{status:"running",remoteTaskId:"tela-original"}});}
         if(url===base+"/v1/videos/remote")return Response.json(state==="success"?{id:"remote",status:"completed",media:[{url:base+"/media.mp4",mime_type:"video/mp4"}]}:{id:"remote",status:"failed",error:{code:state}});
         assert.equal(url,base+"/media.mp4");return new Response(mp4,{headers:{"content-type":"video/mp4"}});
     });
@@ -282,4 +282,88 @@ test("gateway confirmed archive-pending receipt parks the Clip and never authori
     await dispatcher.reclaim(old.id);
     await until(()=>stores.tasks.get(old.id)?.status==="succeeded");
     assert.equal(posts,1,"only explicit original archive reclaim");
+});
+
+test("real HTTP archive recovery separates historical failure from action receipt and preserves success through active recovery", async t => {
+    const db = new BackendDatabase(":memory:"), stores = createStores(db);
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let base = "", state = "pending", posts = 0, downloads = 0;
+    const calls: string[] = [];
+    const gate = createServer((req, res) => {
+        const path = req.url!;
+        calls.push(req.method + " " + path);
+        const json = (value: unknown, status = 200) => { res.writeHead(status, {"content-type":"application/json"}); res.end(JSON.stringify(value)); };
+        if (req.method === "POST" && path === "/api/tasks/remote/reclaim") {
+            posts++;
+            if (state === "foreign") return json({ id: "other", status: "running", reclaim: { status: "running" }});
+            if (state === "action-error") return json({ id: "remote", status: "failed", reclaim: { status: "noop", error: "archive rejected" }});
+            state = "recovering";
+            return json({ id: "remote", status: "failed", error: "old archive failure", reclaim: { status: "running", remoteTaskId: "original-tela" }});
+        }
+        if (path === "/v1/videos/remote") {
+            if (state === "recovering") return json({id:"remote",status:"in_progress"});
+            if (state === "success") return json({id:"remote",status:"completed",media:[{url:base+"/media.mp4",mime_type:"video/mp4"}]});
+            return json({id:"remote",status:"failed",error:{code:"generation_archive_pending"}});
+        }
+        if (path === "/media.mp4") { downloads++; res.writeHead(200,{"content-type":"video/mp4"});return res.end(mp4); }
+        return json({error:"unexpected route"},404);
+    });
+    gate.listen(0,"127.0.0.1"); await once(gate,"listening");
+    base="http://127.0.0.1:"+(gate.address() as {port:number}).port;
+    t.after(async()=>{gate.closeAllConnections();await new Promise<void>(r=>gate.close(()=>r()));db.close();});
+    const model="test::custom/video.json";
+    stores.settings.set("ai.config",{channels:[{id:"test",kind:"api",baseUrl:base}]});
+    stores.tasks.create("old","canvas-video",{model},{});
+    stores.tasks.update("old",{status:"failed",result:{engineSubmissionPending:true}});
+    stores.tasks.addEvent("old","engine_submitted",{model,baseUrl:base,channelId:"test",engineTaskId:"remote"});
+    // A previously confirmed success did not include a downloadable URL.
+    stores.tasks.addEvent("old","engine_terminal_observed",{engineTaskId:"remote",status:"succeeded"});
+    await dispatcher.restoreParked(stores.tasks.get("old")!,true);
+    assert.ok(stores.tasks.events("old").some(e=>e.type==="engine_archive_pending"));
+    assert.equal(posts,0);
+    state="foreign";
+    await assert.rejects(dispatcher.reclaim("old"),/回捞回执与原任务不符/);
+    state="action-error";
+    await assert.rejects(dispatcher.reclaim("old"),/archive rejected/);
+    assert.equal(stores.tasks.events("old").some(e=>e.type==="engine_reclaim"),false);
+    state="pending";
+    await dispatcher.reclaim("old");
+    const receipt=stores.tasks.events("old").findLast(e=>e.type==="engine_reclaim");
+    assert.equal(receipt?.payload.status,"running");
+    assert.equal(receipt?.payload.remoteTaskId,"original-tela");
+    for(let i=0;i<5;i++)await dispatcher.restoreParked(stores.tasks.get("old")!,true);
+    assert.equal(stores.tasks.get("old")?.result?.submissionReviewAttempts,undefined);
+    assert.equal(stores.tasks.get("old")?.result?.submissionReviewDisposition,undefined);
+    assert.throws(()=>dispatcher.retry(stores.tasks.get("old")!),/不会重新提交/);
+    state="success";
+    await dispatcher.restoreParked(stores.tasks.get("old")!,true);
+    await until(()=>stores.tasks.get("old")?.status==="succeeded");
+    assert.equal(posts,3);
+    assert.equal(downloads,1);
+    assert.ok(calls.filter(c=>c.startsWith("POST ")).every(c=>c==="POST /api/tasks/remote/reclaim"));
+});
+
+test("cancellation during archive status lookup cannot resurrect the cancelled task", async t => {
+    const db=new BackendDatabase(":memory:");t.after(()=>db.close());
+    const stores=createStores(db),dispatcher=new CanvasVideoDispatcher(stores,{} as never,{} as never);
+    const base="https://gateway.invalid",model="test::custom/video.json";
+    stores.settings.set("ai.config",{channels:[{id:"test",kind:"api",baseUrl:base}]});
+    stores.tasks.create("old","canvas-video",{model},{});
+    stores.tasks.update("old",{status:"running",error:"waiting",result:{engineSubmissionPending:true}});
+    stores.tasks.addEvent("old","engine_submitted",{model,baseUrl:base,channelId:"test",engineTaskId:"remote"});
+    let release!:()=>void;
+    let started!:()=>void;
+    const startedPromise=new Promise<void>(r=>started=r), hold=new Promise<void>(r=>release=r);
+    t.mock.method(globalThis,"fetch",async (url:string)=>{
+        assert.equal(url,base+"/v1/videos/remote");
+        started();await hold;
+        return Response.json({id:"remote",status:"failed",error:{code:"generation_archive_pending"}});
+    });
+    const work=dispatcher.restoreParked(stores.tasks.get("old")!,true);
+    await startedPromise;
+    stores.tasks.update("old",{status:"cancelled"});
+    release();
+    await work;
+    assert.equal(stores.tasks.get("old")?.status,"cancelled");
+    assert.equal(stores.tasks.events("old").some(e=>e.type==="engine_archive_pending"),false);
 });

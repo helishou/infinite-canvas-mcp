@@ -387,13 +387,16 @@ export class CanvasVideoDispatcher {
         const id = task.id;
         const events = this.stores.tasks.events(id);
         const provenSuccess = successfulEngineVideoObservation(events);
+        const pendingArchive = pendingEngineArchiveObservation(events);
         const submission = this.recoveryTarget(task, events);
         let target: EngineChannelTarget, engineTaskId: string;
         if (submission && !submission.incomplete) {
             ({ target, engineTaskId } = submission);
-            if (useLegacyReclaim && !provenSuccess) {
+            const retainedMedia = provenSuccess?.payload.media;
+            const hasSavedMedia = Array.isArray(retainedMedia) && new CanvasEngineClient(target.baseUrl, target.token)
+                .recoverableVideoMedia(retainedMedia as EngineVideoObservation["media"]).length > 0;
+            if (useLegacyReclaim && !hasSavedMedia && (!provenSuccess || pendingArchive)) {
                 const outcome = await new CanvasEngineClient(target.baseUrl, target.token).reclaimTask(engineTaskId);
-                if (outcome.error) throw new Error(`执行引擎回捞失败：${outcome.error}`);
                 this.stores.tasks.addEvent(id, "engine_reclaim", { engineTaskId, ...outcome });
             }
         } else {
@@ -422,11 +425,22 @@ export class CanvasVideoDispatcher {
             const media=new CanvasEngineClient(target.baseUrl,target.token).recoverableVideoMedia(retainedMedia as EngineVideoObservation["media"]);
             if(media.length)terminal={ status: "succeeded", media };
         }
-        if (!terminal && (requireTaskId || provenSuccess)) {
+        if (!terminal && (requireTaskId || provenSuccess || pendingArchive)) {
             const probe = new CanvasEngineClient(target.baseUrl, target.token, 5_000);
             try {
                 const observation = await probe.waitVideo(engineTaskId, { requireTaskId: true, maxTransient: 0, singleObservation: true });
-                if ((provenSuccess || pendingEngineArchiveObservation(events)?.payload.engineTaskId===engineTaskId) && observation.status !== "succeeded" && observation.errorCode !== ENGINE_ARCHIVE_PENDING) throw new EngineVideoStatusUnverified("原引擎曾确认视频完成，当前回执与原成功证据冲突，保留原任务等待产物恢复", id);
+                if ((provenSuccess || pendingArchive?.payload.engineTaskId === engineTaskId) && observation.status !== "succeeded" && observation.errorCode !== ENGINE_ARCHIVE_PENDING) {
+                    // The gateway can expose a live archive worker as running.
+                    // Preserve completion evidence and let the next sweep observe it.
+                    if (["queued", "pending", "running", "in_progress"].includes(observation.status)) {
+                        const current = this.stores.tasks.get(id)!;
+                        if (current.status === "running" || current.status === "queued") {
+                            this.park(current, "原引擎已确认生成完成，正在恢复归档");
+                        }
+                        return this.stores.tasks.get(id)!;
+                    }
+                    throw new EngineVideoStatusUnverified("原引擎曾确认视频完成，当前回执与原成功证据冲突，保留原任务等待产物恢复", id);
+                }
                 if (["succeeded", "failed", "cancelled"].includes(observation.status)) terminal = observation;
             } catch (error) {
                 if (!(error instanceof EngineRequestError)) throw error;
@@ -434,6 +448,8 @@ export class CanvasVideoDispatcher {
             }
         }
         const latest = this.stores.tasks.get(id)!;
+        // Cancellation wins before any archive-pending branch changes the state.
+        if (latest.status === "cancelled" && task.status !== "cancelled") return latest;
         if(terminal?.errorCode===ENGINE_ARCHIVE_PENDING && !stoppedOnly) {
             if(!pendingEngineArchiveObservation(events)) this.stores.tasks.addEvent(id,"engine_archive_pending",{engineTaskId});
             this.park(latest,"原引擎已确认生成完成，等待归档恢复");
@@ -452,8 +468,6 @@ export class CanvasVideoDispatcher {
             return this.stores.tasks.update(id, { result: { ...latest.result, engineSubmissionPending: undefined,
                 submissionReviewDisposition: "released_cancelled", originalEngineStatus: terminal.status } });
         }
-        // A new local cancel while the receipt lookup was in flight must win.
-        if (latest.status === "cancelled" && task.status !== "cancelled") return latest;
         const log = this.stores.logs.list({ runtimeTaskId: id, limit: 1 })[0];
         const current = this.stores.tasks.update(id, { status: "running", progress: Math.max(latest.progress, 0.05), error: null,
             result: { ...latest.result, submissionReviewAttempts: archivedVideoReceipt(task) ? latest.result?.submissionReviewAttempts : undefined, ...(task.status === "cancelled" ? { recoveredCancelledVideo: true } : {}) } });
