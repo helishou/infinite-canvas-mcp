@@ -65,11 +65,12 @@ type Fixture = {
     close: () => Promise<void>;
 };
 
-async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; repairableStoryboard?: boolean; missingDemand?: boolean; holdProposal?: Promise<void>; proposalEntered?: () => void; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any; ownedSource?: string; sourceScopedReply?: string }): Promise<Fixture> {
+async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; repairableStoryboard?: boolean; missingDemand?: boolean; holdProposal?: Promise<void>; proposalEntered?: () => void; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any; ownedSource?: string; sourceScopedReply?: string; auditReply?: string }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-rescript-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
     raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
     raw.close();
     const store = new PipelineStore(file);
 
@@ -211,7 +212,8 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                 return send({ ok: true, taskId: `task-storyboard-${state.generationPrompts.length}`, task: { model: "actual-split-model" } });
             }
             if (req.method === "GET" && url.startsWith("/tasks/task-storyboard-")) {
-                const content = options?.sourceScopedReply || (options?.badStoryboard
+                const promptIndex = Number(url.split("-").at(-1)) - 1;
+                const content = (state.generationPrompts[promptIndex]?.includes("【独立原文语义核对】") ? options?.auditReply : undefined) || options?.sourceScopedReply || (options?.badStoryboard
                     ? "场1｜外景｜夜｜没有 JSON 回包，只有分场正文段落。"
                     : options?.repairableStoryboard && url === "/tasks/task-storyboard-1"
                         ? NEW_DEMAND.replace('"demand":', 'demand:')
@@ -847,5 +849,30 @@ test("actual script pipeline persists original offsets, silent actor and explici
         assert.equal(new Set(anchors.map((anchor:any) => anchor.sourceDigest)).size, 1);
         assert.deepEqual(shots.map((shot: any) => original.slice(shot.sourceAnchor.start, shot.sourceAnchor.end)), shots.map((shot: any) => shot.sourceQuote));
         assert.equal(shots.map((shot: any) => shot.sourceQuote).join(""), original);
+    } finally { await f.close(); }
+});
+
+test("opt-in independent semantic audit writes silent action and reference to actual formal storyboard without whole episode rerun", async () => {
+    const original = "刀客推门而入。少年抬起头。";
+    const sourceScopedReply = JSON.stringify({ scenes: [{ sceneName:"山神庙", beats: [
+        { title:"推门", action:"刀客推开门", sourceQuote:"刀客推门而入。", character_ids:["CHAR-DAOKE"], offscreen_character_ids:[], prop_ids:[], seconds:4 },
+        { title:"反应", action:"刀客凝视前方", sourceQuote:"少年抬起头。", character_ids:["CHAR-DAOKE"], offscreen_character_ids:[], prop_ids:[], seconds:4 },
+    ] }] });
+    const auditReply = JSON.stringify({ shots: [{ index:0, status:"covered" }, {
+        index:1, status:"omission", evidence:"少年抬起头", missingAction:"少年默默抬起头", visible:["CHAR-SHAONIAN"], offscreen:[], props:[],
+    }] });
+    const f = await fixture({ ownedSource: original, sourceScopedReply, auditReply });
+    try {
+        f.store.saveRuntimeSetting("storyboard.layers.semanticAudit.enabled", true);
+        const result = await (f.p as any).runScript(EP, DRAMA, {});
+        const shots = f.state.production.draft.director.source.shots;
+        assert.equal(shots.length, 2);
+        assert.equal(result.sourceCoverage.semanticAudit.status, "repair_applied_unverified");
+        assert.equal(result.sourceCoverage.semanticAudit.repairedBatches, 1);
+        assert.deepEqual(shots[1].characters, ["CHAR-DAOKE", "CHAR-SHAONIAN"]);
+        assert.match(shots[1].action, /少年默默抬起头/);
+        assert.equal(shots[1].sourceQuote, "少年抬起头。");
+        assert.equal(f.state.generationPrompts.length, 2);
+        assert.match(f.state.generationPrompts[1], /独立原文语义核对/);
     } finally { await f.close(); }
 });

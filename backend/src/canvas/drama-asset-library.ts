@@ -1,4 +1,4 @@
-import { resolveExactSharedIdentity, identityAt, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity, searchSharedIdentityCandidates } from "../drama/shared-identity.js";
+import { resolveExactSharedIdentity, hasOtherFormalSharedSource, identityAt, sourceContentRevision, isSharedKind, registerPrimaryEntity, registerSharedIdentity, searchSharedIdentityCandidates } from "../drama/shared-identity.js";
 import crypto from "node:crypto";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { entityImageTarget } from "./image-result-slots.js";
@@ -57,6 +57,7 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
     const now = String(project.updatedAt || new Date().toISOString());
     const oldNodes = new Map(nodes(before || null).map(n => [n.id, n]));
     let addedOrUpdated = 0;
+    let formalDirector: Record<string, any> | undefined;
     for (const node of nodes(project)) {
         if (!sharedProductionNodeKinds.has(node.type) || node.metadata?.sharedAssetReference) continue;
         if (!isSharedKind(node.type) || node.metadata?.sharedAssetOrigin) continue;
@@ -66,6 +67,15 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
         const nodeAssets = existingByNode.get(node.id) || [];
         const registry = identityAt(db, projectId, node.id);
         if (registry && (registry.kind !== node.type || registry.state !== "active")) continue;
+        // Even a self-declared legacy directory pointer must not promote a projection.
+        if (!registry && m.directorNodeRole === "projection") continue;
+        if (!registry && m.productionEntity) {
+            if (!formalDirector) {
+                const draft = db.db.prepare("SELECT draft_json FROM canvas_productions WHERE project_id=?").get(projectId);
+                formalDirector = draft ? decodeStoredJson<Record<string, any>>(draft.draft_json)?.director || {} : {};
+            }
+            if (hasOtherFormalSharedSource(formalDirector!, node, drama.folder_id, projectId, node.type)) continue;
+        }
         const preferred = nodeAssets.find(a => a.id === m.sharedLibraryAssetId);
         const explicit = m.productionEntity as {ownerKind?:string;ownerId?:string;kind?:string;entityId?:string}|undefined;
         const formal = explicit?.ownerKind === "canvas" && explicit.ownerId === projectId && explicit.kind === node.type && Boolean(explicit.entityId);
@@ -244,6 +254,23 @@ export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     const coverUrl = ["image", "character", "scene", "prop"].includes(asset.kind) ? String(m.content || "") : asset.coverUrl;
     return { ...asset, title: node.title || "", data, coverUrl };
 }
+/** Resolve all four identity fields before reading or writing reference content.
+ * Old ordinary-canvas imports can still be read, but a conflicting formal alias
+ * must never fall back to its former physical node. */
+function sharedReferenceAddress(db: BackendDatabase, kind: string, ref: SharedAssetSource): string | null {
+    if (!isSharedKind(kind)) return ref.sourceNodeId;
+    const entry=identityAt(db,ref.sourceProjectId,ref.sourceNodeId);
+    if(entry?.state==="active" && entry.kind===kind && entry.source_drama_id===ref.dramaId && entry.canonical_asset_id===ref.assetId)
+        return ref.sourceNodeId;
+    const exact=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:ref.sourceProjectId},kind,
+        dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
+    if(exact.status==="resolved")return exact.canonical.sourceNodeId;
+    const old=exact.status==="forbidden" && !entry ? db.getAssetRecord(ref.assetId) : null;
+    const prior=sourceOf(old);
+    const legacy=prior && old?.kind===kind && old.dramaId===ref.dramaId &&
+         prior.dramaId===ref.dramaId && prior.assetId===ref.assetId && prior.sourceProjectId===ref.sourceProjectId && prior.sourceNodeId===ref.sourceNodeId;
+    return legacy ? ref.sourceNodeId : null;
+}
 export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject): CanvasProject {
     // Batch references by source canvas, then project each consumer with its own
     // edits and type. No full source canvas or per-reference linear search.
@@ -275,23 +302,7 @@ export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject
         let source = sources.get(ref.sourceProjectId)?.get(ref.sourceNodeId);
         if(isSharedKind(node.type)) {
             const key=JSON.stringify([node.type,ref.dramaId,ref.assetId,ref.sourceProjectId,ref.sourceNodeId]);
-            if(!verified.has(key)) {
-                const entry=identityAt(db,ref.sourceProjectId,ref.sourceNodeId);
-                if(entry?.state==="active" && entry.kind===node.type && entry.source_drama_id===ref.dramaId && entry.canonical_asset_id===ref.assetId)
-                    verified.set(key,ref.sourceNodeId);
-                else {
-                    const exact=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:ref.sourceProjectId},kind:node.type,
-                        dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
-                    // Old imports may point at an ordinary canvas rather than the drama's registered
-                    // shared canvas. Their persisted, exact directory tuple is readable, but cannot
-                    // authorize a new identity, rebind, or update to that source.
-                    const old=exact.status==="forbidden" && !entry ? db.getAssetRecord(ref.assetId) : null;
-                    const prior=sourceOf(old);
-                    const legacy=prior && old?.kind===node.type && old.dramaId===ref.dramaId &&
-                        prior.dramaId===ref.dramaId && prior.assetId===ref.assetId && prior.sourceProjectId===ref.sourceProjectId && prior.sourceNodeId===ref.sourceNodeId;
-                    verified.set(key,exact.status==="resolved"?exact.canonical.sourceNodeId:legacy?ref.sourceNodeId:null);
-                }
-            }
+            if(!verified.has(key)) verified.set(key,sharedReferenceAddress(db,node.type,ref));
             const target=verified.get(key);
             source=target ? (target===ref.sourceNodeId ? source : sourceNodes(db,ref.sourceProjectId,[target])?.[0]) : undefined;
         }
@@ -476,9 +487,11 @@ export function normalizeAssetInsertion(db: BackendDatabase, operation: CanvasOp
     const metadata = operation.metadata as Record<string, any> | undefined;
     const ref = metadata?.sharedAssetReference as SharedAssetReference | undefined;
     if (!ref) return;
-    const source = sourceNodes(db, ref.sourceProjectId, [ref.sourceNodeId])?.[0];
-    if (!source) throw new Error("共享资产源不存在");
-    const type = rawAsset(db, ref.assetId)?.kind || source.type;
+    const kind = String(operation.nodeType || rawAsset(db, ref.assetId)?.kind || "");
+    const target = sharedReferenceAddress(db, kind, ref);
+    const source = target ? sourceNodes(db, ref.sourceProjectId, [target])?.[0] : undefined;
+    if (!source) throw new Error("共享资产源不存在或身份不一致");
+    const type = kind || source.type;
     const effective = resolveSharedAssetNode({ id: String(operation.id || ""), type, title: operation.title as string, metadata }, effectiveSourceNode(source, type));
     operation.title = effective.title;
     operation.metadata = { ...effective.metadata, ...(type === "character" ? { characterAssetId: ref.assetId } : {}), ...(type === "scene" ? { sceneAssetId: ref.assetId } : {}) };
@@ -491,8 +504,9 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
     const node = nodes(project).find(n => n.id === (isText ? textTarget?.nodeId : operation.id));
     const ref = node?.metadata?.sharedAssetReference as SharedAssetReference | undefined;
     if (!node || !ref) return [];
-    const rawSource = sourceNodes(db, ref.sourceProjectId, [ref.sourceNodeId])?.[0];
-    if (!rawSource) throw new Error("共享资产源不存在，保留本地编辑后重试");
+    const target = sharedReferenceAddress(db, node.type, ref);
+    const rawSource = target ? sourceNodes(db, ref.sourceProjectId, [target])?.[0] : undefined;
+    if (!rawSource) throw new Error("共享资产源不存在或身份不一致，保留本地编辑后重试");
     const source = effectiveSourceNode(rawSource, node.type);
     const edits = { ...ref.edits };
     const touched = new Set([...(isText ? ["metadata.content"] : []), ...(Object.keys(operation.patch || {}).includes("title") ? ["title"] : []), ...Object.keys(operation.metadata || {}).map(k => `metadata.${k}`), ...(operation.metadataDelete as string[] || []).map(k => `metadata.${k}`)]);

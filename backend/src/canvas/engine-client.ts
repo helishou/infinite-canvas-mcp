@@ -129,6 +129,7 @@ function engineJobId(value: unknown): string | undefined {
 }
 
 export const TELA_OBSERVATION_ARCHIVED = "tela_observation_archived";
+export const ENGINE_ARCHIVE_PENDING = "generation_archive_pending";
 
 export class EngineRequestError extends Error {
     constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId), readonly code?: string) {
@@ -333,7 +334,7 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE | typeof TELA_OBSERVATION_ARCHIVED }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number; signal?: AbortSignal; requireTaskId?: boolean; singleObservation?: boolean } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE | typeof TELA_OBSERVATION_ARCHIVED | typeof ENGINE_ARCHIVE_PENDING }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
@@ -368,7 +369,7 @@ export class CanvasEngineClient {
             if (["succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
                 const normalized = status === "completed" ? "succeeded" : status === "canceled" ? "cancelled" : status;
                 const code = status === "failed" && body.error && typeof body.error === "object" && "code" in body.error ? body.error.code : undefined;
-                const errorCode = code === MISSING_RUNNER_NODE || code === TELA_OBSERVATION_ARCHIVED ? code : undefined;
+                const errorCode = code === MISSING_RUNNER_NODE || code === TELA_OBSERVATION_ARCHIVED || code === ENGINE_ARCHIVE_PENDING ? code : undefined;
                 if (errorCode && body.id !== taskId) throw new EngineRequestError("引擎错误回执未标明原视频任务", 502, taskId);
                 return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error), ...(errorCode ? { errorCode } : {}) };
             }
@@ -507,6 +508,17 @@ export class CanvasEngineClient {
             contentType: response.headers.get("content-type") ?? "application/json",
             body: Buffer.from(await response.arrayBuffer()),
         };
+    }
+
+    /** Persist only stable gateway-local output addresses, never signed or foreign URLs.
+     * Unsupported descriptors can be recovered by re-querying the original receipt. */
+    recoverableVideoMedia(items: EngineMedia[]): EngineMedia[] {
+        let origin: string;
+        try { origin = new URL(this.baseUrl).origin; } catch { return []; }
+        if (!items.length || !items.every(item => {
+            try { const u = new URL(item.url); return u.origin === origin && !u.username && !u.password && !u.hash && !u.search; } catch { return false; }
+        })) return [];
+        return items.map(({url,storage_key,mime_type,filename})=>({url,...(storage_key?{storage_key}:{}),...(mime_type?{mime_type}:{}),...(filename?{filename}:{})}));
     }
 
     /** 带鉴权地下载引擎产物（`/media/` 同样受 Bearer 保护）。 */

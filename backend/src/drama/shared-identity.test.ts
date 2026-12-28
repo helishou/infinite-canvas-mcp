@@ -132,3 +132,33 @@ test("canvas editor reads active draft defaults from packed SQLite storage",()=>
   assert.ok(Object.hasOwn(db.canvasEditorDefaults(p.id).canvasImageModels as Record<string,unknown>,"node-hero"));
  }finally{db.close();}
 });
+
+test("legacy self-pointing projection with formal source elsewhere stays unresolved on read and edit",()=>{
+ const db=new BackendDatabase(":memory:");try{
+  folder(db);
+  const canonical=sourceOf(db.upsertAsset(asset("canonical")))!;
+  const p=canonical.sourceProjectId;
+  const owner={kind:"canvas" as const,id:p};
+  const formal={ownerKind:"canvas",ownerId:p,kind:"character",entityId:"E"};
+  db.applyCanvasProjectOperations(p,undefined,[{type:"add_node",id:"legacy-projection",nodeType:"character",title:"凤凌霄",
+   metadata:{productionEntity:formal,directorNodeRole:"projection",characterName:"凤凌霄"}}],{runtimeWrite:true});
+  // Simulate a pre-v55 self-pointer, not a new writer's registration.
+  const node=db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id=?").get(p,"legacy-projection");
+  const raw=JSON.parse(String(node!.node_json));raw.metadata.sharedLibraryAssetId="legacy";
+  delete raw.metadata.directorNodeRole; // legacy nodes did not yet have a role flag
+  db.db.prepare("UPDATE canvas_nodes SET node_json=? WHERE project_id=? AND node_id=?").run(JSON.stringify(raw),p,"legacy-projection");
+  const declared={dramaId:"drama",assetId:"legacy",sourceProjectId:p,sourceNodeId:"legacy-projection"};
+  db.upsertAssetRecord({...asset("legacy"),data:{},metadata:{sharedAssetSource:declared}});
+  const director={assets:{plan:{nodeId:"legacy-projection"}},source:{asset_plan:[{id:"plan",kind:"character",entity_id:"E",sharedSource:canonical}]}};
+  db.db.prepare("INSERT INTO canvas_productions(project_id,revision,draft_json,published_version,updated_at) VALUES(?,1,?,0,'now')").run(p,encodeStoredJson({director}));
+  const exact=resolveExactSharedIdentity(db,{consumerOwner:owner,kind:"character",...declared});
+  assert.equal(exact.status,"ambiguous");
+  const countBefore=count(db,"shared_asset_identities");
+  db.applyCanvasProjectOperations(p,undefined,[{type:"update_node",id:"legacy-projection",metadata:{characterDescription:"legacy edit"}}],{runtimeWrite:true});
+  assert.equal(count(db,"shared_asset_identities"),countBefore);
+  assert.throws(()=>db.upsertAsset({...asset("legacy"),data:{description:"should not become authority"}},{operationId:"legacy-write"}),/旧制作投影/);
+  assert.equal(count(db,"shared_asset_identities"),countBefore);
+  assert.equal(resolveExactSharedIdentity(db,{consumerOwner:owner,kind:"character",...canonical}).status,"resolved");
+  assert.equal(db.getAssetRecord("legacy")?.metadata.sharedAssetSource.sourceNodeId,"legacy-projection");
+ }finally{db.close();}
+});

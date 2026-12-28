@@ -30,7 +30,9 @@ export function finalTechnicalProof(task: RuntimeTask | null | undefined, archiv
     if (!archive || proof.hasAudio !== true || typeof proof.durationMs !== "number" || !Number.isFinite(proof.durationMs) || proof.durationMs<=0
         || proof.durationMs !== archive.durationMs || !proof.sha256 || proof.sha256 !== archive.sha256
         || proof.width !== archive.width || proof.height !== archive.height) throw new Error("成片实测音画记录与归档不一致，已保留当前版本");
-    return {...proof,durationMs:proof.durationMs};
+    return {...proof,durationMs:proof.durationMs,
+        ...(typeof proof.videoDurationMs === "number" ? {videoDurationMs:proof.videoDurationMs}: {}),
+        ...(typeof proof.audioDurationMs === "number" ? {audioDurationMs:proof.audioDurationMs}: {})};
 }
 
 /** Verify actual final bytes before a promotion; retain a cheap file/DB identity

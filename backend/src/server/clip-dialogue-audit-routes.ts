@@ -4,12 +4,13 @@ import path from "node:path";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { readOrderedNodes } from "../stores/canvas-project-storage.js";
 import type { Request, Response, Router } from "express";
+import type { BackendDatabase } from "../db.js";
 import type { EpisodeProductionService } from "../drama/production.js";
 import { segmentExecutionTargets } from "../drama/segment-execution.js";
 import { clipAuditScript, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "../drama/clip-dialogue-audit.js";
 import { automaticDialogueAuditEnabled, canStartAutomaticDialogueAudit } from "../drama/pipeline/auto-dialogue-audit.js";
 import type { JobRow, PipelineRow } from "../drama/pipeline-store.js";
-import { archivedDurationSeconds, clipDurationMatches, sequenceConcatMatches } from "../drama/final-compose-guards.js";
+import { archivedDurationSeconds, clipDurationMatches, finalTechnicalProof, sequenceConcatMatches } from "../drama/final-compose-guards.js";
 import { sourceClipTiming } from "../drama/clip-timing.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { audioTranscribeCapability } from "../runtime/audio-transcribe.js";
@@ -44,6 +45,62 @@ function deterministicAutomaticAuditId(renderTaskId: string, prefix: string) {
     return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
 
+/** Only a concrete observed anomaly supports a paid, user-confirmed repair.
+ * Stale input, incomplete ASR or uncertain silence remain review-only. */
+function hasDialogueRepairEvidence(report: ReturnType<typeof compareClipDialogue>) {
+    return report.status === "review" && (report.unmatchedSpeech.length > 0
+        || report.lines.some(line => ["suspected_omission","suspected_truncation","timing_mismatch"].includes(line.status)
+            || line.reviewCues.length > 0));
+}
+
+type RepairEvidence = { taskId: string; evidenceToken: string };
+/** Recompute the exact evidence rather than trusting a user-supplied ASR verdict.
+ * The final synchronous guard also fences draft/selected take/archive changes
+ * during the scheduler's asynchronous model and input preflight. */
+export async function prepareDialogueRepair(db: BackendDatabase, dramaId: string, episodeId: string, targetId: string, evidence: RepairEvidence) {
+    const stale = () => new Error("DIALOGUE_REPAIR_STALE: 核对证据、采用成片或正式分镜已变化，请重新核对");
+    const read = () => {
+        const episode = db.getDramaEpisode(episodeId);
+        const row = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
+        if (!episode?.canvasId || episode.dramaId !== dramaId || !row || row.archived_at) throw stale();
+        const director = decodeStoredJson<Record<string,any>>(row.draft_json).director;
+        const target = segmentExecutionTargets(readOrderedNodes(db.db,episode.canvasId),{kind:"episode",id:episodeId},{targetIds:new Set([targetId])}).get(targetId);
+        const key = String(target?.clip.resultStorageKey || "");
+        const logId = String(target ? selectedH3Take(target.clip)?.generationLogId || target.clip.generationLogId || "" : "");
+        const media = db.getMediaFile(key);
+        const task = db.getTask(evidence.taskId);
+        const selected = task?.params?.dialogueAuditSelection;
+        const plan = director?.source && clipAuditScript(director.source,targetId);
+        if (!target || !plan || !media?.sha256 || !media.mimeType.startsWith("video/") || target.clip.inputOutdated === true || !task
+            || task.kind !== "subtitle-transcribe" || task.status !== "succeeded" || task.params.dialogueAuditMode !== "segments"
+            || !task.id.startsWith("clip-audit-episode-v3-") || !Array.isArray(selected)
+            || selected.filter(item=>item.targetId===targetId).length!==1
+            || !selected.some(item=>item.targetId===targetId && item.storageKey===key && item.generationLogId===logId)
+            || !Array.isArray(task.input.storageKeys) || !task.input.storageKeys.includes(key)
+            || (task.input.expectedMediaSha256 as Record<string,string> | undefined)?.[key]!==media.sha256) throw stale();
+        const transcript: ClipTranscript | undefined = Array.isArray(task.result?.transcripts)
+            ? task.result.transcripts.find(item=>item?.storageKey===key && item.mediaSha256===media.sha256 && Array.isArray(item.words)
+                && Number.isFinite(item.durationSeconds) && item.durationSeconds>0) : undefined;
+        if (!transcript || !hasDialogueRepairEvidence(compareClipDialogue(plan,transcript))) throw stale();
+        const token = dialogueRepairToken(episodeId,targetId,target.nodeId,target.segmentId,row.revision,logId,key,media.sha256,plan,target.clip,task.id,transcript);
+        const stamp = archiveStamp(media);
+        if (token!==evidence.evidenceToken || !stamp) throw stale();
+        return {media, stamp, draft:row.draft_json};
+    };
+    const initial=read();
+    const pipelineBefore=db.db.prepare("SELECT revision,status FROM drama_pipelines WHERE drama_id=?").get(dramaId);
+    if (!await archiveMatches(initial.media)) throw stale();
+    const guard=()=>{
+        const live=read();
+        const pipelineNow=db.db.prepare("SELECT revision,status FROM drama_pipelines WHERE drama_id=?").get(dramaId);
+        if (pipelineNow?.status==="paused" && (pipelineBefore?.status!=="paused" || pipelineBefore.revision!==pipelineNow.revision)) throw stale();
+        if (!sameStoredDraft(initial.draft,live.draft) || archiveIdentity(initial.media)!==archiveIdentity(live.media) || initial.stamp!==live.stamp) throw stale();
+    };
+    guard();
+    return guard;
+}
+function dialogueRepairToken(...fields: unknown[]) { return createHash("sha256").update(JSON.stringify(fields)).digest("hex"); }
+
 /** Explicit review of the adopted take. GET is always read-only; only POST can start local ASR.
  * No path to the movie generator, subtitle edits, external inference or model downloads. */
 export function registerClipDialogueAuditRoutes(router: Router, service: EpisodeProductionService,
@@ -65,7 +122,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const generationLogId = String(selectedH3Take(target.clip)?.generationLogId || target.clip.generationLogId || "");
             if (input.generationLogId !== undefined && input.generationLogId !== generationLogId) return stale();
             // Stored source only, without building a production projection or materialising a draft on a poll.
-            const row = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+            const row = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
             const director = row ? decodeStoredJson<Record<string,any>>(row.draft_json).director : undefined;
             const script = director?.source ? clipAuditScript(director.source, targetId) : undefined;
             const context = { sourceHash: director?.sourceHash, revision: row?.revision, storageKey: key, generationLogId, plan: script };
@@ -80,7 +137,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 const now = db.getDramaEpisode(episodeId);
                 if (now?.canvasId !== episode.canvasId) return false;
                 const current = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId},{targetIds:new Set([targetId])}).get(targetId);
-                const saved = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+                const saved = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
                 return current?.clip.resultStorageKey === key && String(selectedH3Take(current.clip)?.generationLogId || current.clip.generationLogId || "") === generationLogId
                     && saved?.revision === row?.revision && sameStoredDraft(saved?.draft_json, row?.draft_json) && archiveIdentity(db.getMediaFile(key)) === archiveIdentity(media);
             };
@@ -147,7 +204,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             if (!episode) return res.status(404).json({ ok: false, error: "未找到分集" });
             const nodes = episode.canvasId ? readOrderedNodes(db.db, episode.canvasId) : undefined;
             const allTargets = segmentExecutionTargets(nodes, { kind: "episode", id: episodeId });
-            const row = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+            const row = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
             const director = row ? decodeStoredJson<Record<string,any>>(row.draft_json).director : undefined;
             const source = director?.source;
             const formal: Array<{ id: string; shot_ids: string[] }> = Array.isArray(source?.segments) ? source.segments : [];
@@ -206,6 +263,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const final = director?.workflow?.finalResource;
             let finalTiming: ReturnType<typeof finalDialoguePlan>;
             const context = { sourceHash: director?.sourceHash, revision: row?.revision, mode: finalMode ? "final" : "segments" };
+            let technical: {state:"recorded"|"legacy"|"inconsistent"|"verified"; width?: number; height?: number; durationMs?: number; hasAudio?: boolean} | undefined;
             const invalidFinal = (message: string) => res.json({ ok: true, state: "unavailable", message, ...context,
                 total: 0, completed: 0, eligible: 0, progress: 0, segments: [] });
             if (finalMode) {
@@ -226,6 +284,14 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                     : manifest.length !== 1 || final.storageKey !== manifest[0].storageKey) return invalidFinal("无法验证整集成片合成回执");
                 const media = archive(final.storageKey);
                 if (!media) return invalidFinal("整集成片文件无法核验");
+                try {
+                    const proof=finalTechnicalProof(final.taskId ? db.getTask(final.taskId) : null,media);
+                    technical=proof && Number(media.width)>0 && Number(media.height)>0
+                        && Number(proof.videoDurationMs)>0 && Number(proof.audioDurationMs)>0
+                        && Math.abs(Number(proof.videoDurationMs)-proof.durationMs)<=40 && Math.abs(Number(proof.audioDurationMs)-proof.durationMs)<=40
+                        ? {state:"recorded",width:media.width ?? undefined,height:media.height ?? undefined,durationMs:proof.durationMs,hasAudio:true}
+                        : proof ? {state:"inconsistent"} : {state:"legacy"};
+                } catch { technical={state:"inconsistent"}; }
                 finalTiming = finalDialoguePlan(source, manifest);
                 if (!finalTiming) return invalidFinal("无法建立整集正式对白时间窗");
                 entries = [{ targetId: "__final__", storageKey: final.storageKey, generationLogId: final.taskId || "",
@@ -236,7 +302,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const counts = (completed: number) => ({ total: entries.length, eligible: eligible.length, completed, unverified: entries.length - completed });
             const unavailable = (message: string, taskId?: string, progress = 0) => res.json({
                 ok: true, state: "unavailable", message, ...context, ...(taskId ? { taskId } : {}),
-                ...counts(0), progress, segments: plannedSegments,
+                ...counts(0), progress, segments: plannedSegments, technical,
             });
             if (taskId && pollTask?.params?.dialogueAuditMode !== context.mode) return stale();
             if (!eligible.length) return taskId ? stale() : unavailable("没有可核对的已归档成片与正式镜头分组");
@@ -246,9 +312,9 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             const expectedMediaSha256 = Object.fromEntries(keys.map(key => [key, eligible.find(e => e.storageKey === key)!.sha256!]));
             const stillCurrent = () => {
                 const now = db.getDramaEpisode(episodeId);
-                const latest = db.db.prepare("SELECT revision,draft_json FROM episode_productions WHERE episode_id=?").get(episodeId);
+                const latest = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
                 if (now?.canvasId !== episode.canvasId || now?.finalResource !== episode.finalResource || now?.finalStale !== episode.finalStale
-                    || latest?.revision !== row?.revision || !sameStoredDraft(latest?.draft_json, row?.draft_json)) return false;
+                    || latest?.revision !== row?.revision || latest?.archived_at !== row?.archived_at || !sameStoredDraft(latest?.draft_json, row?.draft_json)) return false;
                 const live = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId});
                 return frozen.every(item => {
                     const clip = live.get(item.targetId)?.clip;
@@ -272,6 +338,13 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 }
                 return invalid;
             };
+            // Technical acceptance is independent of ASR: opening the final
+            // review can validate the already measured MP4 even without Whisper.
+            if (finalMode && !start && !taskId && technical?.state==="recorded") {
+                const invalid=await verifyArchives();
+                if (!stillCurrent()) return stale();
+                technical={...technical,state:invalid.size?"inconsistent":"verified"};
+            }
             const ready = async (transcripts: ClipTranscript[], completedTaskId?: string) => {
                 const invalid = await verifyArchives();
                 if (!stillCurrent()) return stale();
@@ -303,11 +376,15 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                         report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
                         if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
                     }
-                    return { ...entry, report, ...(finalMode && report.status === "review" || finalMode && report.status === "inconclusive"
+                    const current = allTargets.get(entry.targetId);
+                    const repairEvidence = !finalMode && completedTaskId && current && !entries.find(item=>item.targetId===entry.targetId)?.outdated
+                        && !row?.archived_at && hasDialogueRepairEvidence(report)
+                        ? {taskId:completedTaskId,evidenceToken:dialogueRepairToken(episodeId,entry.targetId,current.nodeId,current.segmentId,row?.revision,entry.generationLogId,entry.storageKey,transcript.mediaSha256,entry.plan,current.clip,completedTaskId,transcript)} : undefined;
+                    return { ...entry, report, repairEvidence, ...(finalMode && report.status === "review" || finalMode && report.status === "inconclusive"
                         ? { affectedTargetIds: finalDialogueRepairTargets(finalTiming!,report) } : {}) };
                 });
                 return res.json({ ok: true, state: "ready", message: invalid.size ? archiveChanged : finalMode ? "已核对整集 MP4 原声" : "已返回分段核对结果", ...context,
-                    ...counts(completed), progress: 1, segments, ...(completedTaskId ? { taskId: completedTaskId } : {}) });
+                    ...counts(completed), progress: 1, segments, technical: technical && ["recorded","verified"].includes(technical.state) ? {...technical,state:invalid.size?"inconsistent":"verified"} : technical, ...(completedTaskId ? { taskId: completedTaskId } : {}) });
             };
             const runtime = resolveWhisperRuntime();
             const prefix = scope + digest(runtime) + "-";
@@ -353,7 +430,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 }
             }
             if (!task || task.kind !== "subtitle-transcribe") {
-                const response = {ok:true,state:"unavailable",message:"点击核对以启动本地转录",...context,...counts(0),progress:0,segments:plannedSegments,canStart:true};
+                const response = {ok:true,state:"unavailable",message:"点击核对以启动本地转录",...context,...counts(0),progress:0,segments:plannedSegments,technical,canStart:true};
                 return res.json(response);
             }
             if (!Array.isArray(task.input.storageKeys) || JSON.stringify(task.input.storageKeys) !== JSON.stringify(keys) || JSON.stringify(task.input.expectedMediaSha256) !== JSON.stringify(expectedMediaSha256)) return stale();
@@ -365,7 +442,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 if (!transcriber.isExecuting(task.id)) return unavailable("本地转录已中断，请点击核对以恢复同一任务", task.id, task.progress);
                 return res.status(202).json({ ok: true, state: "pending", message: finalMode ? "正在转录整集 MP4 原声" : "正在转录采用的分段成片原声", taskId: task.id,
                     ...context, ...counts(0),
-                    progress: task.progress || 0, segments: plannedSegments });
+                    progress: task.progress || 0, segments: plannedSegments, technical });
             }
             return unavailable(task.error || "本地转录已停止，未得到核对结果", task.id, 1);
         } catch (error) {

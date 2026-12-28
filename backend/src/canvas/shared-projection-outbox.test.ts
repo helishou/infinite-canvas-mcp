@@ -221,3 +221,22 @@ test("durable gallery update never rewrites a formal selected_result or its link
     assert.equal(clip.resultStorageKey,"video:old");
     assert.deepEqual(f.keys(),["replacement"],"ordinary generator reference is still live");
 });
+
+test("verified historical node alias edits the canonical source and never its former node; contradictory IDs reject",t=>{
+    const f=fixture(t,["a","b"]), db=f.db, source=f.source;
+    db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','node',?,?,?,'fixture')").run(source.sourceProjectId,"old-node",source.assetId);
+    db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','asset','','old-asset',?,'fixture')").run(source.assetId);
+    const old={...source,assetId:"old-asset",sourceNodeId:"old-node",writeThrough:true};
+    const setRef=(id:string,ref:unknown)=>{
+        const r=db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id='ref'").get(id)!;
+        const n=JSON.parse(String(r.node_json));n.metadata.sharedAssetReference=ref;
+        db.db.prepare("UPDATE canvas_nodes SET node_json=? WHERE project_id=? AND node_id='ref'").run(JSON.stringify(n),id);
+    };
+    setRef("a",old);
+    db.applyCanvasProjectOperations("a",undefined,[{type:"update_node",id:"ref",metadata:{characterDescription:"edited alias"}}]);
+    assert.equal(db.getAsset("role")!.data.description,"edited alias");
+    assert.equal((db.getCanvasProject("a")!.nodes as any[]).find(n=>n.id==="ref").metadata.characterDescription,"edited alias");
+    setRef("b",{...old,assetId:"other-unknown"});
+    assert.throws(()=>db.applyCanvasProjectOperations("b",undefined,[{type:"update_node",id:"ref",metadata:{characterDescription:"wrong edit"}}]),/身份不一致/);
+    assert.equal(db.getAsset("role")!.data.description,"edited alias");
+});

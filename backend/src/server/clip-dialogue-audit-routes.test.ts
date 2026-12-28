@@ -12,6 +12,8 @@ import { PipelineStore } from "../drama/pipeline-store.js";
 import { createStores } from "../stores/index.js";
 import { resolveWhisperRuntime } from "../runtime/subtitle-transcribe.js";
 import { compressStoredJsonText } from "../json-storage.js";
+import { registerDramaPipelineRoutes } from "./drama-pipeline-routes.js";
+import type { DramaPipeline } from "../drama/pipeline.js";
 import { registerClipDialogueAuditRoutes } from "./clip-dialogue-audit-routes.js";
 
 const fixtureSha = createHash("sha256").update("fixture").digest("hex");
@@ -172,9 +174,16 @@ test("episode dialogue audit starts one batch transcription for all archived tak
         },
     }, () => ({ ok: true, engine: "local-whisper", available: true, model: "fixture", pythonPath: "", ffmpeg: "", fp16: false,
         maxBytes: 0, maxSeconds: 0, modelPath: path.join(dir, "fixture.pt") }));
+    const repairs: string[][] = [];
+    let onPreflight: (()=>void) | undefined;
+    registerDramaPipelineRoutes(app,{async generateSegments(dramaId:string,episodeId:string,ids:string[],delivery:unknown,guard?:()=>void) {
+        assert.equal(dramaId,"drama"); assert.equal(episodeId,"ep"); assert.equal(delivery,undefined);
+        onPreflight?.(); guard?.(); repairs.push(ids); return {requested:ids.length,created:1,reused:0};
+    }} as unknown as DramaPipeline,db);
     const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
     t.after(async () => { await new Promise<void>(r => server.close(() => r())); db.close(); rmSync(dir, { force: true, recursive: true }); });
-    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/ep/dialogue-audit`;
+    const root = `http://127.0.0.1:${(server.address() as {port:number}).port}`;
+    const base = root + "/drama/episodes/ep/dialogue-audit";
     const post = (body: unknown = {}) => fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const get = (taskId: string) => fetch(base + "?" + new URLSearchParams({ taskId }));
     writeFileSync(path.join(dir, "mock-0.mp4"), "replace");
@@ -201,6 +210,37 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.equal(done.segments.length, 2);
     assert.equal(done.segments[0].report.status, "matched");
     assert.equal(done.segments[1].report.status, "inconclusive", "no-speech clips stay inconclusive instead of accusing an omission");
+    assert.equal(done.segments[0].repairEvidence,undefined);
+    assert.equal(done.segments[1].repairEvidence,undefined,"inconclusive alone cannot authorize paid generation");
+    stores.tasks.update(pending.taskId,{result:{transcripts:[
+        {storageKey:keys[0],mediaSha256:fixtureSha,durationSeconds:2,words:[{word:"出发",start:0.1,end:1,probability:0.99}],noSpeechProbability:0.02},
+        {storageKey:keys[1],mediaSha256:fixtureSha,durationSeconds:2,words:[{word:"完全错词",start:0.1,end:1,probability:0.99}],noSpeechProbability:0.02}
+    ]}});
+    const issue=await (await get(pending.taskId)).json();
+    const evidence=issue.segments[1].repairEvidence;
+    assert.ok(evidence,JSON.stringify(issue));
+    const repair=(segmentIds:string[]=["clip-2"],dialogueRepair=evidence,dramaId="drama")=>fetch(root+"/drama/"+dramaId+"/pipeline/segments/generate",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({episodeId:"ep",segmentIds,dialogueRepair})});
+    assert.equal((await repair(["clip-1","clip-2"])).status,400);
+    assert.equal((await repair(["clip-1"])).status,400);
+    assert.equal((await repair(["clip-2"],evidence,"foreign")).status,400);
+    const originalDraft=db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep'").get()!.draft_json;
+    onPreflight=()=>{db.db.prepare("UPDATE episode_productions SET revision=revision+1 WHERE episode_id='ep'").run()};
+    assert.equal((await repair()).status,400);
+    assert.equal(repairs.length,0);
+    db.db.prepare("UPDATE episode_productions SET revision=0 WHERE episode_id='ep'").run();
+    onPreflight=undefined;
+    writeFileSync(path.join(dir,"mock-1.mp4"),"replace");
+    assert.equal((await repair()).status,400);
+    writeFileSync(path.join(dir,"mock-1.mp4"),"fixture");
+    assert.equal((await repair()).status,200);
+    assert.deepEqual(repairs,[["clip-2"]],"only the selected formal Clip is submitted");
+    assert.equal(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep'").get()!.draft_json,originalDraft);
+    assert.equal(invocations,1,"repair does not re-run ASR");
+    stores.tasks.update(pending.taskId,{result:{transcripts:[
+        {storageKey:keys[0],mediaSha256:fixtureSha,durationSeconds:2,words:[{word:"出发",start:0.1,end:1,probability:0.99}],noSpeechProbability:0.02},
+        {storageKey:keys[1],mediaSha256:fixtureSha,durationSeconds:2,words:[],noSpeechProbability:0.9}
+    ]}});
+
     writeFileSync(path.join(dir,"mock-0.mp4"),"replace");
     const corrupt = await (await get(pending.taskId)).json();
     assert.equal(corrupt.segments[0].reason, "archive_changed");
@@ -226,7 +266,7 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     // Separate final MP4 receipt; timestamps of the second line must be on its final-video clock.
     const finalKey = "video:final", finalFile = path.join(dir, "final.mp4");
     writeFileSync(finalFile, "fixture");
-    db.upsertMediaFile({ storageKey: finalKey, filePath: finalFile, mimeType: "video/mp4", bytes: 7, width: null, height: null,
+    db.upsertMediaFile({ storageKey: finalKey, filePath: finalFile, mimeType: "video/mp4", bytes: 7, width: 640, height: 480,
         durationMs: 4000, createdAt: now, sha256: fixtureSha });
     stores.tasks.create("concat-final", "video-concat", { videos: keys, durations: [2, 2] }, { layout: "sequence" });
     stores.tasks.update("concat-final", { status: "succeeded", result: { media: { storageKey: finalKey } } });
@@ -237,6 +277,11 @@ test("episode dialogue audit starts one batch transcription for all archived tak
         .run(JSON.stringify({ director: { sourceHash: "draft-A", source, workflow: { finalResource } } }));
     db.setEpisodeFinalResource("ep", { storageKey: finalKey, stale: false });
     const finalBase = base.replace("/dialogue-audit", "/final-dialogue-audit");
+    stores.tasks.update("concat-final",{result:{media:{storageKey:finalKey},technicalVerification:{hasAudio:true,durationMs:4000,sha256:fixtureSha,width:640,height:480,videoDurationMs:4000,audioDurationMs:4000}}});
+    const technicalOnly=await (await fetch(finalBase+"?storageKey="+encodeURIComponent(finalKey))).json();
+    assert.equal(technicalOnly.technical.state,"verified");
+    assert.equal(technicalOnly.canStart,true,"technical proof does not require ASR");
+    stores.tasks.update("concat-final",{result:{media:{storageKey:finalKey}}});
     const finalPending = await (await fetch(finalBase, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ storageKey: finalKey }) })).json();
     assert.equal(finalPending.state, "pending", JSON.stringify(finalPending));
     assert.deepEqual(submittedKeys, [finalKey]);
@@ -244,6 +289,14 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     stores.tasks.update(finalPending.taskId, { status: "succeeded", result: { transcripts: [{ storageKey: finalKey, mediaSha256: fixtureSha, durationSeconds: 4,
         words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }, { word: "等等", start: 2.1, end: 3, probability: 0.99 }], noSpeechProbability: 0.02 }] } });
     const finalReport = await (await fetch(finalBase + "?taskId=" + finalPending.taskId)).json();
+    assert.equal(finalReport.technical.state,"legacy");
+    stores.tasks.update("concat-final",{result:{media:{storageKey:finalKey},technicalVerification:{hasAudio:true,durationMs:4000,sha256:fixtureSha,width:640,height:480,videoDurationMs:4000,audioDurationMs:4000}}});
+    const measured=await (await fetch(finalBase+"?taskId="+finalPending.taskId)).json();
+    assert.equal(measured.technical.state,"verified");
+    assert.equal(measured.segments[0].repairEvidence,undefined,"final-only evidence cannot authorize rerender");
+    stores.tasks.update("concat-final",{result:{media:{storageKey:finalKey},technicalVerification:{hasAudio:true,durationMs:4000,sha256:"changed",width:640,height:480,videoDurationMs:4000,audioDurationMs:4000}}});
+    assert.equal((await (await fetch(finalBase+"?taskId="+finalPending.taskId)).json()).technical.state,"inconsistent");
+    stores.tasks.update("concat-final",{result:{media:{storageKey:finalKey}}});
     assert.equal(finalReport.segments[0].report.lines[1].heardStart, 2.1);
     assert.equal(finalReport.segments[0].report.lines[1].expectedStart, 2);
     writeFileSync(finalFile, "replace");

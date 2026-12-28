@@ -1,3 +1,4 @@
+import { prepareDialogueRepair } from "./clip-dialogue-audit-routes.js";
 import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
 /**
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
@@ -185,7 +186,11 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "请指定分集，并提供段列表或完整的整集生成参数" });
         try {
             if ("delivery" in parsed.data) return void res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery) });
-            res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, parsed.data.segmentIds) });
+            const dramaId=String(req.params.dramaId);
+            const evidence=parsed.data.dialogueRepair;
+            if (evidence && (!db || parsed.data.segmentIds.length!==1)) throw new Error("对白返修仅允许一个明确且可验证的片段");
+            const guard=evidence && db ? await prepareDialogueRepair(db,dramaId,parsed.data.episodeId,parsed.data.segmentIds[0],evidence) : undefined;
+            res.json({ ok: true, ...await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard) });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 

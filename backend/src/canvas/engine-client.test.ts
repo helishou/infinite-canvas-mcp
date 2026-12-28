@@ -140,3 +140,12 @@ test("视频轮询遇断线/503 时继续查原任务，不因瞬时错误终止
         await new Promise<void>((resolve) => server.close(() => resolve()));
     }
 });
+
+test("durable video descriptors exclude signed or foreign locations and extra fields",()=>{
+    const client=new CanvasEngineClient("https://gateway.invalid/v1","fixture");
+    const good={url:"https://gateway.invalid/media/video%3Aone",mime_type:"video/mp4"};
+    assert.deepEqual(client.recoverableVideoMedia([{...good,temporary:"not a persisted field"} as any]),[good]);
+    for(const url of ["https://other.invalid/media/id","https://gateway.invalid/media/id?signature=fixture","https://user:pass@gateway.invalid/media/id"]) {
+        assert.deepEqual(client.recoverableVideoMedia([good,{url}]),[]);
+    }
+});

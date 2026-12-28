@@ -33,6 +33,12 @@ export function registerSharedIdentity(db:BackendDatabase,kind:SharedKind,source
  if(!s || s.dramaId!==source.dramaId || s.projectId!==source.sourceProjectId)conflict("共享来源不属于该剧目");
  const existing=identityAt(db,source.sourceProjectId,source.sourceNodeId);
  if(existing){if(existing.state!=="active"||existing.kind!==kind||existing.source_drama_id!==s.dramaId||existing.canonical_asset_id!==source.assetId)conflict("共享来源节点已有不同归属");return;}
+ // Library saves and media review are also identity writers; an old projection
+ // must not become an independent authority through either of these entrances.
+ const raw=readOrderedNodes(db.db,source.sourceProjectId,[source.sourceNodeId])[0] as Record<string,any>|undefined;
+ if(raw && (raw.metadata?.directorNodeRole==="projection" || (raw.metadata?.productionEntity &&
+    hasOtherFormalSharedSource(sourceDirector(db,s.projectId),raw,s.dramaId,s.projectId,kind))))
+  conflict("旧制作投影不拥有独立共享来源，请先核对其正式资产身份");
  const held=db.db.prepare("SELECT 1 FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND canonical_asset_id=?").get(s.dramaId,kind,source.assetId);
  if(held)conflict("共享资产已有另一来源或已退役");
  db.db.prepare("INSERT INTO shared_asset_identities(source_drama_id,kind,canonical_asset_id,source_project_id,source_node_id,evidence) VALUES(?,?,?,?,?,?)").run(s.dramaId,kind,source.assetId,s.projectId,source.sourceNodeId,evidence);
@@ -51,7 +57,20 @@ export function sourceContentRevision(node:Record<string,any>) {
 }
 function sourceDirector(db:BackendDatabase,id:string) {
  const row=db.db.prepare("SELECT draft_json FROM canvas_productions WHERE project_id=?").get(id);
- return row ? obj(decodeStoredJson<Record<string,any>>(row.draft_json).director) : {};
+ return row ? obj(obj(decodeStoredJson<Record<string,any>>(row.draft_json)).director) : {};
+}
+/** A legacy projection can carry its own sharedLibraryAssetId. That self-pointer
+ * is not authority when the actual formal binding explicitly identifies another source.
+ * No name, prefix or media similarity participates in this test. */
+export function hasOtherFormalSharedSource(director: Record<string,any>, node: Record<string,any>, dramaId: string, projectId: string, kind:SharedKind) {
+ const entity=obj(node.metadata?.productionEntity), plans=director.source?.asset_plan;
+ if(entity.ownerKind!=="canvas"||entity.ownerId!==projectId||entity.kind!==kind||!str(entity.entityId)||!Array.isArray(plans))return false;
+ return plans.some((p:any)=>{
+  const id=str(p?.asset_id||p?.id), ref=obj(p?.sharedSource);
+  return p?.kind===kind && str(p.entity_id||p.id||p.asset_id)===entity.entityId && id &&
+   director.assets?.[id]?.nodeId===node.id && ref.dramaId===dramaId && ref.sourceProjectId===projectId &&
+   !!str(ref.assetId) && !!str(ref.sourceNodeId) && ref.sourceNodeId!==node.id;
+ });
 }
 function directorySource(a:Asset){return obj(a.metadata?.sharedAssetSource);}
 function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
@@ -70,7 +89,7 @@ function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
   const m=obj(n.metadata),row=registry.get(n.id),all=byNode.get(n.id)||[];
   if(m.sharedAssetReference||m.sharedAssetOrigin||row?.state==="retired")continue;
   const config=n.type==="config"&&str(m.productionAssetId)&&str(m.storageKey).startsWith("image:");
-  if(config && !configPlan) {
+  if((config || m.productionEntity) && !configPlan) {
    configPlan=sourceDirector(db,s.projectId);
   }
   const authoredConfig=config && configPlan?.assets?.[m.productionAssetId]?.nodeId===n.id &&
@@ -81,7 +100,7 @@ function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
   const verifiedVersion=m.productionAssetId && all.some(a=>a.metadata?.versionId && a.metadata?.assetId===m.productionAssetId);
   const preferred=proof.find(a=>a.id===m.sharedLibraryAssetId);
   const chosen=row?.canonical_asset_id||preferred?.id||(proof.length===1?proof[0].id:authoredConfig?str(m.productionAssetId):"");
-  const ambiguous=!chosen||(!row && m.directorNodeRole==="projection")||(!row && m.productionEntity && !preferred && !verifiedVersion && !proof.some(a=>a.id===m.productionAssetId || a.metadata?.assetId===m.productionAssetId));
+  const ambiguous=!chosen||(!row && (m.directorNodeRole==="projection" || (configPlan && hasOtherFormalSharedSource(configPlan,n,s.dramaId,s.projectId,kind))))||(!row && m.productionEntity && !preferred && !verifiedVersion && !proof.some(a=>a.id===m.productionAssetId || a.metadata?.assetId===m.productionAssetId));
   for(const assetId of (chosen?[chosen]:proof.length?proof.map(a=>a.id):[""])){
    out.push({dramaId:s.dramaId,assetId,sourceProjectId:s.projectId,sourceNodeId:n.id,kind,name:str(m[kind+"Name"])||str(n.title),aliases:Array.isArray(m[kind+"Aliases"])?m[kind+"Aliases"].filter((x:any)=>typeof x==="string"):[],description:str(m[kind+"Description"])||str(proof.find(a=>a.id===assetId)?.data?.description),identityRevision:row?.identity_revision||0,sourceRevision:row?.source_revision||sourceContentRevision(n),sourceRole:ambiguous?"unresolved":"canonical",
     ...(str(m.storageKey)?{storageKey:str(m.storageKey)}:{})});

@@ -103,6 +103,7 @@ export const deliverySchema = z.object({
 export const segmentSelectionSchema = z.object({
     episodeId: z.string().min(1),
     segmentIds: z.array(z.string().min(1)).min(1),
+    dialogueRepair: z.object({taskId:z.string().min(1),evidenceToken:z.string().regex(/^[a-f0-9]{64}$/)}).strict().optional(),
 }).strict();
 export const episodeDeliverySchema = z.object({ episodeId: z.string().min(1), delivery: deliverySchema }).strict();
 export const generateSegmentsSchema = z.union([segmentSelectionSchema, episodeDeliverySchema]);

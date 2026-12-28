@@ -184,3 +184,102 @@ test("a missing or foreign child releases only its parked parent and never issue
     assert.equal(http, 0); assert.deepEqual(db.getTask("foreign"), foreign);
     assert.deepEqual(db.getTask("parent-missing")?.result?.submissionReviewArchivedClip, { nodeId: "n", segmentId: "s" });
 });
+
+test("successful upstream media receipt survives import failure and later engine archival across SQLite restart", async t => {
+    const data = mkdtempSync(join(tmpdir(), "h3-import-restart-"));
+    const path = join(data, "tasks.sqlite");
+    let db = new BackendDatabase(path), stores = createStores(db);
+    let downloads = 0, posts = 0, polls = 0, archived = false, base = "";
+    const gate = createServer((req, res) => {
+        const json = (body: unknown, status = 200) => { res.writeHead(status, {"content-type":"application/json"}); res.end(JSON.stringify(body)); };
+        if (req.method === "POST") { posts++; return json({error:"unexpected submission"},500); }
+        if (req.url === "/v1/videos/original") {
+            polls++;
+            return archived ? json({id:"original",status:"failed",error:{code:"tela_observation_archived"}})
+                : json({id:"original",status:"completed",media:[{url:base+"/media.mp4",mime_type:"video/mp4"}]});
+        }
+        if (req.url === "/media.mp4") {
+            downloads++;
+            if (downloads === 1) return json({error:"temporary storage outage"},503);
+            res.writeHead(200,{"content-type":"video/mp4"}); return res.end(mp4);
+        }
+        return json({error:"unexpected"},404);
+    });
+    gate.listen(0,"127.0.0.1"); await once(gate,"listening");
+    base = "http://127.0.0.1:"+(gate.address() as {port:number}).port;
+    t.after(async () => { gate.closeAllConnections(); await new Promise<void>(r=>gate.close(()=>r())); db.close(); rmSync(data,{recursive:true,force:true}); });
+    const model = "test::custom/video.json";
+    stores.settings.set("ai.config",{channels:[{id:"test",kind:"api",baseUrl:base}]});
+    stores.tasks.create("original-local","canvas-video",{model,prompt:"test"},{});
+    stores.tasks.update("original-local",{status:"running"});
+    stores.tasks.addEvent("original-local","engine_submitted",{model,baseUrl:base,channelId:"test",engineTaskId:"original"});
+    let dispatcher = new CanvasVideoDispatcher(stores,{} as never,{} as never);
+    dispatcher.resume(stores.tasks.get("original-local")!);
+    await until(()=>stores.tasks.get("original-local")?.status==="failed");
+    const old = stores.tasks.get("original-local")!;
+    assert.match(old.error||"",/原引擎视频已完成/);
+    assert.ok(videoSubmissionNeedsReconciliation(old,stores.tasks.events(old.id)));
+    assert.throws(()=>dispatcher.retry(old), /原执行引擎/);
+    assert.equal(downloads,1);
+    const terminal = stores.tasks.events(old.id).findLast(e=>e.type==="engine_terminal_observed");
+    assert.deepEqual(terminal?.payload.media,[{url:base+"/media.mp4",mime_type:"video/mp4"}]);
+    await pause(20); // allow observer-finally cleanup before closing SQLite
+    db.close(); db = new BackendDatabase(path); stores = createStores(db);
+    dispatcher = new CanvasVideoDispatcher(stores,{} as never,{} as never);
+    archived = true;
+    await dispatcher.restoreParked(stores.tasks.get(old.id)!,true);
+    await until(()=>stores.tasks.get(old.id)?.status==="succeeded");
+    assert.equal(posts,0);
+    assert.equal(polls,1,"persisted success descriptor avoids expired observer");
+    assert.equal(downloads,2);
+    const media = stores.tasks.get(old.id)?.result?.media as Array<{storageKey:string}>;
+    assert.ok(stores.media.meta(media[0].storageKey));
+});
+
+test("legacy matching success without a saved artifact URL is never demoted by later gateway archival or a restart gap", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(()=>db.close());
+    const stores=createStores(db), dispatcher=new CanvasVideoDispatcher(stores,{} as never,{} as never);
+    const model="test::custom/video.json", base="https://original.invalid";
+    stores.settings.set("ai.config",{channels:[{id:"test",kind:"api",baseUrl:base}]});
+    stores.tasks.create("old","canvas-video",{model},{});
+    stores.tasks.update("old",{status:"failed"});
+    stores.tasks.addEvent("old","engine_submitted",{model,baseUrl:base,engineTaskId:"original"});
+    stores.tasks.addEvent("old","engine_terminal_observed",{engineTaskId:"original",status:"succeeded"});
+    t.mock.method(globalThis,"fetch",async (url:string,init?:RequestInit)=>{
+        assert.equal(url,base+"/v1/videos/original"); assert.equal(init?.method||"GET","GET");
+        return Response.json({id:"original",status:"failed",error:{code:"tela_observation_archived"}});
+    });
+    for(let i=0;i<5;i++) await dispatcher.restoreParked(stores.tasks.get("old")!,true);
+    assert.ok(videoSubmissionNeedsReconciliation(stores.tasks.get("old")!,stores.tasks.events("old")));
+    assert.equal(stores.tasks.get("old")?.result?.submissionReviewDisposition,undefined);
+    assert.equal(stores.tasks.get("old")?.result?.submissionReviewAttempts,undefined);
+    assert.throws(()=>dispatcher.retry(stores.tasks.get("old")!),/不会重新提交/);
+});
+
+test("gateway confirmed archive-pending receipt parks the Clip and never authorizes another generation", async t=>{
+    const db=new BackendDatabase(":memory:");t.after(()=>db.close());
+    const stores=createStores(db), dispatcher=new CanvasVideoDispatcher(stores,{} as never,{} as never);
+    const base="https://gateway.invalid", model="test::custom/video.json";
+    stores.settings.set("ai.config",{channels:[{id:"test",kind:"api",baseUrl:base}]});
+    stores.tasks.create("await-archive","canvas-video",{model,prompt:"fixture"},{});
+    stores.tasks.update("await-archive",{status:"running"});
+    stores.tasks.addEvent("await-archive","engine_submitted",{model,baseUrl:base,channelId:"test",engineTaskId:"remote"});
+    let state="generation_archive_pending", posts=0;
+    t.mock.method(globalThis,"fetch",async (url:string,init?:RequestInit)=>{
+        if(init?.method==="POST"){posts++;assert.equal(url,base+"/api/tasks/remote/reclaim");state="success";return Response.json({reclaim:{status:"running"}});}
+        if(url===base+"/v1/videos/remote")return Response.json(state==="success"?{id:"remote",status:"completed",media:[{url:base+"/media.mp4",mime_type:"video/mp4"}]}:{id:"remote",status:"failed",error:{code:state}});
+        assert.equal(url,base+"/media.mp4");return new Response(mp4,{headers:{"content-type":"video/mp4"}});
+    });
+    dispatcher.resume(stores.tasks.get("await-archive")!);
+    await until(()=>stores.tasks.get("await-archive")?.status==="failed");
+    let old=stores.tasks.get("await-archive")!;
+    assert.ok(videoSubmissionNeedsReconciliation(old,stores.tasks.events(old.id)));
+    assert.throws(()=>dispatcher.retry(old),/不会重新提交/);
+    state="tela_observation_archived";
+    for(let i=0;i<5;i++)await dispatcher.restoreParked(stores.tasks.get(old.id)!,true);
+    assert.equal(stores.tasks.get(old.id)?.result?.submissionReviewDisposition,undefined);
+    assert.equal(posts,0);
+    await dispatcher.reclaim(old.id);
+    await until(()=>stores.tasks.get(old.id)?.status==="succeeded");
+    assert.equal(posts,1,"only explicit original archive reclaim");
+});

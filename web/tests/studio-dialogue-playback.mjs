@@ -45,8 +45,8 @@ try {
                     {targetId:"clip-3",storageKey:"",plan:[],reason:"missing_selection"}
                 ]}});
             }
-            if (request.postDataJSON()?.entries) return route.fulfill({json:{ok:true,state:"ready",sourceHash:"draft-A",total:3,completed:1,segments:[
-                {targetId:"clip-1",storageKey:"video:selected",plan:[],reason:"no_dialogue"},
+            if (request.postDataJSON()?.entries) return route.fulfill({json:{ok:true,state:"ready",sourceHash:"draft-A",total:3,completed:2,segments:[
+                {targetId:"clip-1",storageKey:"video:selected",plan:[],report:{status:"no_dialogue",lines:[],note:""}},
                 {targetId:"clip-2",storageKey:"video:second",plan:[],report:{status:"review",lines:[],note:"疑似漏台词"}},
                 {targetId:"clip-3",storageKey:"",plan:[],reason:"missing_selection"},
             ]}});

@@ -444,3 +444,57 @@ test("episode-owned source batching repairs only the omitted batch, and resumes 
         assert.equal(phases.length, 0);
     } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("opt-in semantic audit uses existing decision receipts and local shot patch; default disabled", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-semantic-"));
+    const file = path.join(dir, "test.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    let store = new PipelineStore(file);
+    try {
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        const testInput: LayeredInput = { chapterTitle: "第 1 集", chapterBody: "摘要",
+            originalSource: "老张逐页翻开书本。老赵数着条款里的比例，也眉开眼笑。",
+            characterRefs: [{ id: "A", name: "老张" }, { id: "B", name: "老赵" }], environments: [{ id: ENV, name: "会议室" }] };
+        const calls: string[] = [];
+        store.saveRuntimeSetting("storyboard.layers.expand.inline", true);
+        const args = { input: testInput, dramaId: "d", episodeId: "ep-semantic", allowExpand: true,
+            generateStoryboard: async (prompt: string) => {
+                if (prompt.includes("【独立原文语义核对】")) {
+                    calls.push("audit");
+                    return JSON.stringify({ shots: [{ index: 0, status: "covered" }, { index: 1, status: "omission",
+                        evidence: "老赵数着条款里的比例，也眉开眼笑", missingAction: "老赵数着条款里的比例，眉开眼笑", visible: ["B"], offscreen: [], props: [] }] });
+                }
+                if (prompt.includes("分镜画面执行师")) {
+                    const patched = prompt.includes("老赵数着条款里的比例");
+                    calls.push(patched ? "expand-patched" : "expand");
+                    return JSON.stringify({ beats: (patched ? [1] : [0, 1]).map(index => ({
+                        index, imagePrompt: patched ? "老赵的起幅" : `旧起幅${index}`, videoPrompt: "动作时序",
+                    })) });
+                }
+                calls.push("decision");
+                return JSON.stringify({ scenes: [{ sceneName: "会议室", beats: [
+                    { title: "翻书", action: "老张翻书", sourceQuote: "老张逐页翻开书本。", character_ids: ["A"], offscreen_character_ids: [], prop_ids: [], seconds: 4 },
+                    { title: "反应", action: "老张坐在桌旁", sourceQuote: "老赵数着条款里的比例，也眉开眼笑。", character_ids: ["A"], offscreen_character_ids: [], prop_ids: [], seconds: 5 },
+                ] }] });
+            } };
+        const original = await pipeline.runLayeredStoryboard(args);
+        assert.deepEqual(calls, ["decision", "expand"]);
+        assert.equal(original.semanticAudit.status, "not_requested");
+        assert.equal(original.sourceDiagnostics.length, 1);
+        store.saveRuntimeSetting("storyboard.layers.semanticAudit.enabled", true);
+        const audited = await pipeline.runLayeredStoryboard(args);
+        assert.deepEqual(calls, ["decision", "expand", "audit", "expand-patched"]);
+        assert.equal(audited.semanticAudit.status, "repair_applied_unverified");
+        assert.deepEqual(audited.scenes[0].beats[0], original.scenes[0].beats[0]);
+        assert.deepEqual(audited.scenes[0].beats[1].characterIds, ["A", "B"]);
+        assert.equal(audited.scenes[0].beats[1].imagePrompt, "老赵的起幅");
+        assert.equal(audited.sourceDiagnostics.length, 0);
+        store.close(); store = new PipelineStore(file); pipeline.store = store;
+        assert.deepEqual(await pipeline.runLayeredStoryboard(args), audited);
+        assert.deepEqual(calls, ["decision", "expand", "audit", "expand-patched"]);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Modal } from "antd";
+import { App, Button, Modal } from "antd";
 import { AudioLines } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { backendMediaUrl, request } from "@/services/backend-api";
@@ -66,12 +66,12 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 
 export type StudioAuditClip = { targetId: string; storageKey: string; generationLogId?: string; label: string };
 
-export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips, finalKey, onLocateSegment, formalTargetIds }: {
+export function StudioDialogueAudit({ episodeId, clip, pausePreview, sourceHash, revision, clips, finalKey, onLocateSegment, formalTargetIds, dramaId, onRepairQueued }: {
     episodeId: string; clip?: Clip; pausePreview?: () => void; sourceHash?: string; revision?: number;
-    clips?: StudioAuditClip[]; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[];
+    clips?: StudioAuditClip[]; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[]; dramaId?: string | null; onRepairQueued?: () => void;
 }) {
     if (clips !== undefined) return <StudioEpisodeDialogueAudit episodeId={episodeId} clips={clips} finalKey={finalKey}
-        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} onLocateSegment={onLocateSegment} formalTargetIds={formalTargetIds} />;
+        pausePreview={pausePreview} sourceHash={sourceHash} revision={revision} onLocateSegment={onLocateSegment} formalTargetIds={formalTargetIds} dramaId={dramaId} onRepairQueued={onRepairQueued} />;
     return <StudioSingleDialogueAudit {...{ episodeId, clip, pausePreview, sourceHash, revision }} />;
 }
 
@@ -139,7 +139,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
             const accept = (result: AuditResponse) => {
                 if (run.signal.aborted) return false;
                 if (result.storageKey !== clip.storageKey || (result.generationLogId || "") !== (clip.generationLogId || "")
-                    || (sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision)) {
+                    || ((sourceHash != null && result.sourceHash !== sourceHash) || (revision != null && result.revision !== revision))) {
                     setPlan(undefined);
                     setReport(undefined);
                     setStatus("");
@@ -320,7 +320,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
 
 export type EpisodeSegmentAudit = {
     targetId: string; storageKey: string; generationLogId?: string;
-    plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string; affectedTargetIds?: string[];
+    plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string; affectedTargetIds?: string[]; repairEvidence?: {taskId:string;evidenceToken:string};
 };
 type EpisodeAuditResponse = {
     canStart?: boolean;
@@ -334,6 +334,7 @@ type EpisodeAuditResponse = {
     sourceHash?: string;
     revision?: number;
     segments: EpisodeSegmentAudit[];
+    technical?: {state:"recorded"|"legacy"|"inconsistent"|"verified";width?:number;height?:number;durationMs?:number;hasAudio?:boolean};
 };
 
 /** Distinguish actual dialogue issues from unverified or intentionally silent rows. */
@@ -351,10 +352,13 @@ export function dialogueAuditRepairTarget(segment: EpisodeSegmentAudit, formalTa
 }
 
 /** One batch transcription for the whole episode; results are grouped by take with jump-to-listen cues. */
-export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision, finalKey, onLocateSegment, formalTargetIds }: {
-    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[];
+export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sourceHash, revision, finalKey, onLocateSegment, formalTargetIds, dramaId, onRepairQueued }: {
+    episodeId: string; clips: StudioAuditClip[]; pausePreview?: () => void; sourceHash?: string; revision?: number; finalKey?: string; onLocateSegment?: (targetId: string) => void; formalTargetIds?: readonly string[]; dramaId?: string | null; onRepairQueued?: () => void;
 }) {
     const { t } = useTranslation();
+    const { modal, message: toast } = App.useApp();
+    const [technical,setTechnical]=useState<EpisodeAuditResponse["technical"]>();
+    const repairing = useRef(new Set<string>());
     const runRef = useRef<AbortController | null>(null);
     const video = useRef<HTMLVideoElement>(null);
     const playback = useRef<{ range: TimeWindow; frame?: number } | null>(null);
@@ -362,8 +366,9 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     const [opened, setOpened] = useState(false);
     const [mode, setMode] = useState<"segments" | "final">("segments");
     const [openedKey, setOpenedKey] = useState<string | null>(null);
-    const scopeKey = (m: "segments" | "final") => JSON.stringify([episodeId, sourceHash || revision, clips.map(c => [c.targetId, c.storageKey, c.generationLogId || ""]), m, m === "final" ? finalKey : null]);
+    const scopeKey = (m: "segments" | "final") => JSON.stringify([episodeId, sourceHash, revision, clips.map(c => [c.targetId, c.storageKey, c.generationLogId || ""]), m, m === "final" ? finalKey : null]);
     const changed = opened && openedKey !== scopeKey(mode);
+    const liveScope = useRef(""); liveScope.current = scopeKey(mode);
     useEffect(() => {
         if (!changed) return;
         runRef.current?.abort();
@@ -374,6 +379,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         setActiveKey("");
         setState(undefined);
         setSegments([]);
+        setTechnical(undefined);
         setMessage("");
         setError(t("dialogueAudit.receiptMismatch"));
     }, [changed]);
@@ -460,6 +466,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         setMessage("");
         setSegments([]);
         setState(undefined);
+        setTechnical(undefined);
         setOnlyIssues(false);
     }
 
@@ -468,6 +475,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         pausePreview?.();
         setOpened(true);
         setMode(nextMode);
+        setTechnical(undefined);
         setOpenedKey(scopeKey(nextMode));
         setSegments([]);
         video.current?.pause();
@@ -484,7 +492,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         try {
             const accept = (result: EpisodeAuditResponse) => {
                 if (run.signal.aborted) return false;
-                if ((sourceHash ? result.sourceHash !== sourceHash : revision != null && result.revision !== revision)
+                if (((sourceHash != null && result.sourceHash !== sourceHash) || (revision != null && result.revision !== revision))
                     || (nextMode === "final" ? result.segments.some(seg => seg.storageKey !== finalKey)
                         : result.segments.some(seg => seg.report && !selectedClips.some(clip => clip.targetId === seg.targetId && clip.storageKey === seg.storageKey && (clip.generationLogId || "") === (seg.generationLogId || ""))))) {
                     setSegments([]);
@@ -500,6 +508,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 setCompleted(result.completed ?? 0);
                 setProgress(result.progress ?? 0);
                 setSegments(result.segments || []);
+                setTechnical(result.technical);
                 const invalidKeys = new Set(result.segments.filter(seg => ["archive_missing", "archive_changed"].includes(seg.reason || "")).map(seg => seg.storageKey));
                 if (activeKey && invalidKeys.has(activeKey)) {
                     video.current?.pause();
@@ -542,6 +551,30 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         }
     }
 
+    function confirmRepair(segment: EpisodeSegmentAudit) {
+        const evidence=segment.repairEvidence;
+        if (!dramaId || changed || state!=="ready" || mode!=="segments" || !evidence || repairing.current.has(segment.targetId)) return;
+        const target=segment.targetId;
+        if (!dialogueAuditRepairTarget(segment,formalTargetIds ?? clips.map(item=>item.targetId),mode)) return;
+        repairing.current.add(target);
+        const authorizedScope=liveScope.current;
+        modal.confirm({
+            title: "仅重新生成这一段？",
+            content: `已定位 ${labelOf(target)} 的对白疑点。请先复听；重新生成按当前已保存的提示词与参考图执行，可能产生新费用。原选定成片仍保留，其他段不重跑，整剧人工暂停不解除。`,
+            okText: "确认返修本段", cancelText: "取消",
+            onCancel:()=>{repairing.current.delete(target);},
+            onOk: async()=>{
+                try {
+                    if (liveScope.current!==authorizedScope) throw new Error("核对范围已经变化，请重新核对");
+                    await request("POST",`/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`,{episodeId,segmentIds:[target],dialogueRepair:evidence});
+                    toast.success("本段返修请求已提交，可在队列查看");
+                    close(); onRepairQueued?.(); onLocateSegment?.(target);
+                } catch(err) {toast.error(err instanceof Error ? err.message : "本段返修未提交");}
+                finally {repairing.current.delete(target);}
+            },
+        });
+    }
+
     const labelOf = (targetId: string) => clips.find(item => item.targetId === targetId)?.label || "剧情段";
     const matchedCount = segments.filter(item => dialogueAuditRowState(item) === "matched").length;
     const issueCount = segments.filter(item => dialogueAuditRowState(item) === "review").length;
@@ -565,6 +598,11 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 data-studio-final-dialogue-audit>核对整集 MP4 原声</button>
             <Modal open={opened} onCancel={close} title={`${t("dialogueAudit.title")} · ${mode === "final" ? "整集 MP4" : "分段"}`} footer={null} width={760} destroyOnHidden>
                 <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{mode === "final" ? "独立核对实际合成 MP4 原声；正式时窗按合成清单偏移，段内镜头时长仍来自分镜计划，不代表剪接点已核验。" : "仅核对采用的分段视频，不代表整集合成 MP4 已核对。"} {t("dialogueAudit.scope")}</p>
+                {mode==="final" && technical && !changed ? <p className="mb-2 rounded border border-border p-2 text-xs" data-final-technical-proof>
+                    {technical.state==="verified" ? `音画技术核验：归档摘要与实测记录一致 · ${technical.width}×${technical.height} · ${((technical.durationMs||0)/1000).toFixed(2)} 秒 · 有音轨`
+                        : technical.state==="recorded" ? "已有音画实测记录，待本次归档摘要核对"
+                        : technical.state==="legacy" ? "历史成片缺少音画实测回执，技术验收未核实" : "音画实测回执与归档不一致，技术验收未通过"}。此结果不证明画面内容、口型、说话人或对白语义正确。
+                </p> : null}
                 {changed ? <Button size="small" disabled={mode === "final" ? !finalKey : !clips.length} onClick={() => void start(mode)}>{t("dialogueAudit.recheckCurrent")}</Button> : null}
                 {error ? <p role="alert" className="mb-2 text-sm text-destructive">{error}</p> : null}
                 {message ? <p role="status" className="mb-2 text-sm text-muted-foreground">{message}</p> : null}
@@ -614,6 +652,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                                         <span className="text-xs font-semibold">{mode === "final" ? "整集成片" : segment.segmentNumber ? `第 ${segment.segmentNumber} 段` : labelOf(segment.targetId)}{segment.reason ? ` · ${reasons[segment.reason] || segment.reason}` : ""}{report ? ` · ${t(reportLabels[report.status])}` : ""}</span>
                                         <div className="flex min-w-0 items-center gap-2">
                                             {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
+                                            {!changed && state==="ready" && repairTarget && segment.repairEvidence && dramaId ? <Button size="small" danger onClick={()=>confirmRepair(segment)}>返修本段…</Button> : null}
                                             {!changed && state !== "pending" && repairTarget && onLocateSegment ? <Button size="small" className="shrink-0" onClick={() => { close(); onLocateSegment(repairTarget); }}>定位本段</Button> : null}
                                             {!changed && state !== "pending" && mode === "final" && onLocateSegment
                                                 ? (segment.affectedTargetIds || []).filter(id => (formalTargetIds ?? clips.map(clip=>clip.targetId)).filter(target=>target===id).length === 1).map(id =>

@@ -1587,3 +1587,22 @@ test("latent group freeze rechecks sibling ownership in the same SQLite transact
         assert.equal(peer.job(tail)?.status,"running");
     } finally { peer.close(); f.close(); }
 });
+
+
+test("dialogue repair guard runs before any job mutation and a confirmed isolated repair retains manual pause", async()=>{
+    const f=fixture(true);
+    stubProduction(f.pipeline,segments);
+    f.store.upsert({dramaId:"d1",status:"running",reviewMode:"auto"});
+    await f.pipeline.pause("d1","manual");
+    try {
+        await assert.rejects(f.pipeline.generateSegments("d1","ep1",["seg-b"],undefined,()=>{throw new Error("stale evidence")}),/stale evidence/);
+        assert.deepEqual(f.store.listJobs("d1"),[]);
+        assert.equal(f.store.get("d1")?.status,"paused");
+        let checked=0;
+        const result=await f.pipeline.generateSegments("d1","ep1",["seg-b"],undefined,()=>{checked++});
+        assert.equal(result.created,1);
+        assert.equal(checked,1);
+        assert.equal(f.store.get("d1")?.status,"paused");
+        assert.deepEqual(f.store.listJobs("d1").map(job=>f.store.jobPayload(job).segmentId),["seg-b"]);
+    } finally {f.close();}
+});

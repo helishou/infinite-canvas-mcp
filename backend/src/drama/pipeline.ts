@@ -49,6 +49,7 @@ import {
     type DecisionReply, type ExpansionItem, type ExpansionTarget, type LayeredInput, type ShotAnchor,
 } from "./storyboard-layers.js";
 import { episodeOwnsSource, sourceMentionDiagnostics, type SourceCoverageDiagnostic } from "./storyboard-source-coverage.js";
+import { auditStoryboardBatch, summarizeSemanticAudits, type SemanticAuditReceipt, type SemanticAuditSummary } from "./storyboard-semantic-audit.js";
 import {
     buildSharedAssetExtractPrompt,
     parseSharedAssetExtract,
@@ -1878,7 +1879,7 @@ export class DramaPipeline {
         }
     }
 
-    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest): Promise<Record<string, unknown>> {
+    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void): Promise<Record<string, unknown>> {
         const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate])).digest("hex");
         const replay = delivery && this.store.episodeReceipt(delivery.operationId, hash);
         if (replay) return replay;
@@ -2055,6 +2056,7 @@ export class DramaPipeline {
             return result;
         }
         // A manual segment is an admission for this target only; do not resume the drama.
+        validateStandalone?.();
         this.requestDramaWork(dramaId);
 
         let created = 0, reused = 0, manualSkippedRunning = 0;
@@ -3340,6 +3342,7 @@ export class DramaPipeline {
         const layeredEnabled = this.layeredSetting<boolean>("enabled", true);
         let layeredReceiptKey = "";
         let sourceCoverageDiagnostics: SourceCoverageDiagnostic[] = [];
+        let semanticAudit: SemanticAuditSummary | undefined;
         let draft: { demand: string; scenes: ChapterScenePlan[] };
         if (!authored && layeredEnabled) {
             const layeredInput: LayeredInput = {
@@ -3372,6 +3375,7 @@ export class DramaPipeline {
             draft = { demand: layered.demand, scenes: layered.scenes };
             layeredReceiptKey = layered.receiptKey;
             sourceCoverageDiagnostics = layered.sourceDiagnostics || [];
+            semanticAudit = layered.semanticAudit;
         } else {
             const storyboardText = authored ? JSON.stringify(authored.board) : await generateStoryboard(originalPrompt, "storyboard");
             try {
@@ -3658,7 +3662,7 @@ export class DramaPipeline {
         if (layeredReceiptKey) this.store.clearRuntimeSetting(layeredReceiptKey);
         return { shots: plan.shots.length, segments: plan.segments.length, diagnostics: plan.diagnostics.slice(0, 20), dialogueCheck,
             sourceCoverage: sourceAnchored
-                ? { status: "text_anchored", unclassifiedReferences: sourceCoverageDiagnostics.slice(0, 50), totalUnclassifiedReferences: sourceCoverageDiagnostics.length, semanticVerified: false }
+                ? { status: "text_anchored", unclassifiedReferences: sourceCoverageDiagnostics.slice(0, 50), totalUnclassifiedReferences: sourceCoverageDiagnostics.length, semanticVerified: false, semanticAudit }
                 : { status: "not_verified", semanticVerified: false } };
     }
 
@@ -5674,7 +5678,7 @@ export class DramaPipeline {
         allowExpand: boolean;
         primaryModel?: string;
         modelKey?: string;
-    }): Promise<{ demand: string; scenes: ChapterScenePlan[]; receiptKey: string; sourceDiagnostics?: SourceCoverageDiagnostic[] }> {
+    }): Promise<{ demand: string; scenes: ChapterScenePlan[]; receiptKey: string; sourceDiagnostics?: SourceCoverageDiagnostic[]; semanticAudit?: SemanticAuditSummary }> {
         const { input, dramaId, episodeId, generateStoryboard } = args;
         const batches = buildStoryboardBatches(input);
         if (!batches.length) throw new Error("STORYBOARD_DEMAND_INVALID: 本集正文为空，无法拆镜");
@@ -5686,10 +5690,10 @@ export class DramaPipeline {
             fallbacks: this.layeredSetting<string[]>("modelFallback", []),
         })).digest("hex").slice(0, 32);
         const receiptKey = `storyboard.layers.receipt.${episodeId}`;
-        type Receipt = { digest: string; replies: DecisionReply[]; expansions: ExpansionItem[]; fullEpisodeReply?: boolean };
+        type Receipt = { digest: string; replies: DecisionReply[]; expansions: ExpansionItem[]; fullEpisodeReply?: boolean; semanticAudits?: Record<number, SemanticAuditReceipt>; expansionSourceHashes?: string[] };
         const prior = this.store.runtimeSetting<Receipt>(receiptKey);
         const receipt: Receipt = prior?.digest === digest
-            ? { digest, replies: [...prior.replies], expansions: [...(prior.expansions || [])], fullEpisodeReply: prior.fullEpisodeReply }
+            ? { digest, replies: [...prior.replies], expansions: [...(prior.expansions || [])], fullEpisodeReply: prior.fullEpisodeReply, semanticAudits: { ...(prior.semanticAudits || {}) }, expansionSourceHashes: prior.expansionSourceHashes }
             : { digest, replies: [], expansions: [] };
         const fallbacks = this.layeredSetting<string[]>("modelFallback", [])
             .filter((model): model is string => typeof model === "string" && Boolean(model.trim()));
@@ -5784,9 +5788,38 @@ export class DramaPipeline {
                 throw new Error(`STORYBOARD_DEMAND_INVALID: 第 ${batch.index + 1}/${batches.length} 批拆镜回包不合格，已保留旧分镜与已完成批次回执：${lastError}。可稍后重试该集，已完成批次不会重跑`);
             }
         }
-        const merged = mergeDecisionReplies(receipt.replies.filter(Boolean), batches.slice(0, receipt.replies.length), input);
+        // Independent semantic audit is opt-in. Retain the initial paid
+        // decisions and only patch proven omissions; a restart resumes exact
+        // audit receipts without spending again.
+        const semanticEnabled = Boolean(input.originalSource && this.layeredSetting<boolean>("semanticAudit.enabled", process.env.STORYBOARD_SEMANTIC_AUDIT === "1") === true);
+        const audited: SemanticAuditReceipt[] = [];
+        const effectiveReplies = [...receipt.replies];
+        if (semanticEnabled) {
+            receipt.semanticAudits ||= {};
+            const auditModel = this.layeredSetting<string>("semanticAudit.model", "").trim() || primaryModel;
+            for (const batch of batches) {
+                const reply = receipt.replies[batch.index];
+                if (!batch.originalSpan || !reply) continue;
+                const prior = receipt.semanticAudits[batch.index];
+                const audit = await auditStoryboardBatch({
+                    input, batch, reply, prior, modelKey: JSON.stringify([args.modelKey, auditModel]),
+                    generate: prompt => generateStoryboard(prompt, "storyboard", auditModel || undefined, timeoutMs),
+                    isStale: error => error instanceof StaleClaimError,
+                    save: result => {
+                        receipt.semanticAudits![batch.index] = result;
+                        this.store.saveRuntimeSetting(receiptKey, receipt);
+                    },
+                });
+                if (audit.repairedRaw) effectiveReplies[batch.index] = { ...reply, raw: audit.repairedRaw };
+                audited.push(audit);
+                if (audit.status === "review_required") this.store.log(dramaId,
+                    `第 ${batch.index + 1} 批语义核对待复核：${audit.detail || audit.verdict?.review.map(item => item.reason).join(" / ") || "审查未完成"}`, "warn", episodeId, null);
+            }
+        }
+        const semanticAudit = summarizeSemanticAudits(audited, semanticEnabled);
+        const merged = mergeDecisionReplies(effectiveReplies.filter(Boolean), batches.slice(0, effectiveReplies.length), input);
         const sourceDiagnostics = batches.flatMap(batch => {
-            const reply = receipt.replies[batch.index];
+            const reply = effectiveReplies[batch.index];
             if (!batch.originalSpan || !reply) return [];
             const parsed = mergeDecisionReplies([reply], [batch], input);
             return sourceMentionDiagnostics(batch.originalSpan, parsed.scenes, batch.index, input);
@@ -5796,6 +5829,17 @@ export class DramaPipeline {
             this.store.log(dramaId, "分层拆镜合并后不足两场，请核对本集分场正文或剧本场次设置", "warn", episodeId, null);
         }
         if (args.allowExpand && this.layeredSetting<boolean>("expand.inline", false)) {
+            // Audit changes do not invalidate unrelated paid expansions. An
+            // older receipt without hashes is anchored to the original L1 decisions.
+            if (input.originalSource) {
+                const hashes = (sourceScenes: ChapterScenePlan[]) => sourceScenes.flatMap(scene => scene.beats.map(beat =>
+                    createHash("sha256").update(JSON.stringify([scene.environmentId, beat])).digest("hex")));
+                const nextHashes = hashes(scenes);
+                const oldHashes = receipt.expansionSourceHashes || hashes(mergeDecisionReplies(receipt.replies.filter(Boolean), batches, input).scenes);
+                receipt.expansions = receipt.expansions.filter(item => oldHashes[item.index] === nextHashes[item.index]);
+                receipt.expansionSourceHashes = nextHashes;
+                this.store.saveRuntimeSetting(receiptKey, receipt);
+            }
             const targets: ExpansionTarget[] = flattenShots(scenes);
             const expansionBatches = buildExpansionBatches(targets);
             for (const group of expansionBatches) {
@@ -5843,7 +5887,7 @@ export class DramaPipeline {
             }
             scenes = applyExpansion(scenes, receipt.expansions);
         }
-        return { demand: merged.demand, scenes, receiptKey, ...(input.originalSource ? { sourceDiagnostics } : {}) };
+        return { demand: merged.demand, scenes, receiptKey, ...(input.originalSource ? { sourceDiagnostics, semanticAudit } : {}) };
     }
 
     /**

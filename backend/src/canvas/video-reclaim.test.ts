@@ -328,3 +328,16 @@ test("an orphan H3 parent restarts original receipt observation without executin
     assert.equal(stores.tasks.get(parent.id)?.status, "failed");
     assert.equal(stores.tasks.get(parent.id)?.error, "mock terminal result");
 });
+
+test("same gateway URL cannot authorize recovery under a replacement channel", async t => {
+    const { db, stores, dispatcher, makeTask } = fixture();
+    t.after(() => db.close());
+    const requests = mockEngine(t);
+    // Unqualified legacy model resolves to a replacement channel at the same
+    // URL, but its task namespace / credentials are not authorized by receipt.
+    stores.settings.set("ai.config", { channels: [{ id:"ch1", kind:"api", baseUrl }] });
+    makeTask("wrong-namespace", "failed", { model, baseUrl, channelId:"original-channel", engineTaskId:"remote" });
+    await assert.rejects(dispatcher.reclaim("wrong-namespace"), /原引擎渠道已不在设置里/);
+    assert.deepEqual(requests, []);
+    assert.equal(stores.tasks.get("wrong-namespace")?.status,"failed");
+});
