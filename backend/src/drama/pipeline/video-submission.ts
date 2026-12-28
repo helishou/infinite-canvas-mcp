@@ -27,10 +27,16 @@ export type VideoSubmission = {
 };
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
 
+/** Retiring a duplicate queue row must not make its late cancellation
+ * timestamp the current target in fanout, status or retry. */
+export function isSupersededQueueRow(job: Pick<JobRow, "status" | "attempts_json">) {
+    return job.status === "canceled" && job.attempts_json.includes("SUPERSEDED_SEGMENT_QUEUE:");
+}
+
 /** An active owner cannot be displaced by a later terminal event. Tie-break
  * deterministically like the scheduler's existing per-target lookup. */
 export function compareSegmentJobs(a: JobRow, b: JobRow) {
-    const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : 0;
+    const rank = (row: JobRow) => row.status === "running" ? 2 : row.status === "queued" ? 1 : isSupersededQueueRow(row) ? -1 : 0;
     // created_at is reset on every legitimate retry. A terminal callback
     // can update an older row after its successor was admitted; its later
     // updated_at must not make that old attempt a fresh retry target.

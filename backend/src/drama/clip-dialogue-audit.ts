@@ -56,6 +56,7 @@ export function finalDialoguePlan(source: Row, manifest: readonly { targetId: st
     const offsets = new Map<string, number>();
     const discrepancies: {targetId:string; planned:number; assembled:number}[] = [];
     const shotIds: string[] = [];
+    const windows: {targetId:string; start:number; end:number; shotIds:string[]}[] = [];
     for (const [i, clip] of manifest.entries()) {
         const group = groups[i];
         if (group.id !== clip.targetId || !Array.isArray(group.shot_ids) || !Number.isFinite(clip.duration) || clip.duration <= 0) return;
@@ -66,6 +67,7 @@ export function finalDialoguePlan(source: Row, manifest: readonly { targetId: st
             offsets.set(shot.id, actual - planned);
             shotIds.push(shot.id);
         }
+        windows.push({targetId:clip.targetId,start:actual,end:actual+clip.duration,shotIds:[...group.shot_ids]});
         if (Math.abs(timing.duration - clip.duration) > 0.05)
             discrepancies.push({targetId:clip.targetId, planned:timing.duration, assembled:clip.duration});
         planned += timing.duration;
@@ -82,7 +84,7 @@ export function finalDialoguePlan(source: Row, manifest: readonly { targetId: st
         return {...line, expectedStart:shift(line.expectedStart,startOffset), expectedEnd:shift(line.expectedEnd,endOffset),
             shotStart:shift(line.shotStart,startOffset)!, shotEnd:shift(line.shotEnd,startOffset)!};
     });
-    return {plan, discrepancies, duration:actual};
+    return {plan, discrepancies, duration:actual, windows};
 }
 
 const tokens = (text: string) => text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{M}\p{N}])+/gu) ?? [];
@@ -178,6 +180,11 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
     }
     for (const [i, s] of script.entries()) {
         const l = lines[i], m = assigned.get(i);
+        if (transcript?.audioTrack === "absent" && duration > 0) {
+            if (!s.crossBoundary) { l.status = "suspected_omission"; l.message = "归档视频没有音频流，无法包含计划台词"; }
+            else l.message = "归档视频没有音频流，但台词跨 Clip，需核对邻段";
+            continue;
+        }
         if (s.crossBoundary) { l.message = "台词跨 Clip，不能仅凭本段判定完整性"; continue; }
         if (uncertain || !tokens(s.text).length) { l.message = "无足够可靠的词级时间戳，需人工回听"; continue; }
         const from = s.expectedStart ?? s.shotStart, to = s.expectedEnd ?? s.shotEnd;
@@ -207,9 +214,43 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
         l.status = "matched"; l.message = "转录匹配整句";
     }
     // An unmatched word could be part of an unresolved or cross-Clip line. Do not speculate in that case.
-    const unmatchedSpeech = script.length && !uncertain && lines.every(l => l.status === "matched" || l.status === "timing_mismatch")
+    const unmatchedSpeech = !uncertain && lines.every(l => l.status === "matched" || l.status === "timing_mismatch")
         ? unmatchedSpeechCues(axis, claims) : [];
-    const status = !lines.length ? "no_dialogue" : unmatchedSpeech.length || lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
+    // A silent plan is never evidence of a silent output. A confident unexpected utterance
+    // is a review cue, not a proof of a generated extra line. Only a valid recognition
+    // result with no word/text evidence, or a confirmed absent audio stream, can clear it.
+    const validNoSpeech = Boolean(transcript && Number.isFinite(duration) && duration > 0
+        && (transcript.audioTrack === "absent" || (words.length === 0 && !transcript.text?.trim()
+            && Number.isFinite(transcript.noSpeechProbability))));
+    const silenceNote = !lines.length
+        ? transcript?.audioTrack === "absent" ? "本段无计划台词，且归档视频经探测没有音频流。"
+            : unmatchedSpeech.length ? "本段没有计划台词，但转录发现未安排的人声候选，请按时间回听。"
+            : validNoSpeech ? "本段没有计划台词，ASR 未识别到人声；不等同于确认原声完全静音。"
+            : "本段没有计划台词，但缺少足够的原声识别证据，需回听核对。"
+        : "";
+    const status = unmatchedSpeech.length || lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
+        : !lines.length ? validNoSpeech ? "no_dialogue" : "inconclusive"
         : lines.some(l => l.status === "inconclusive") ? "inconclusive" : "matched";
-    return { status, lines, note, unmatchedSpeech };
+    return { status, lines, note: silenceNote ? silenceNote + note : note, unmatchedSpeech };
+}
+
+/** Localise only explicit ASR issues or measured assembly discrepancies to the
+ * final manifest. Use actual assembly windows for heard times and exact formal
+ * shot ownership for expected lines; an issue spanning two clips implicates both. */
+export function finalDialogueRepairTargets(timing: NonNullable<ReturnType<typeof finalDialoguePlan>>, report: ReturnType<typeof compareClipDialogue>): string[] {
+    const ids = new Set(timing.discrepancies.map(item=>item.targetId));
+    const range = (start: number | null, end: number | null) => {
+        if (start === null || end === null || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+        for (const window of timing.windows) if (window.start < end && window.end > start) ids.add(window.targetId);
+    };
+    for (const line of report.lines) {
+        if (line.status === "matched" && !line.reviewCues.length) continue;
+        const owner = timing.windows.find(window => window.shotIds.includes(line.shotId));
+        if (owner) ids.add(owner.targetId);
+        range(line.expectedStart ?? line.shotStart, line.expectedEnd ?? line.shotEnd);
+        range(line.heardStart, line.heardEnd);
+        for (const cue of line.reviewCues) range(cue.start,cue.end);
+    }
+    for (const cue of report.unmatchedSpeech) range(cue.start,cue.end);
+    return timing.windows.filter(window=>ids.has(window.targetId)).map(window=>window.targetId);
 }

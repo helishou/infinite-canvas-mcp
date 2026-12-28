@@ -6279,6 +6279,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                         ? t("studioLayout.finalMixedToCompose", { count: readiness.blockers.length })
                                         : t("studioLayout.finalWaitingToCompose")}
                         </div>
+                        {hasArchivedFinal && !finalStale && <p data-studio-final-acceptance className="mt-1 text-muted-foreground">{t("studioLayout.finalAcceptanceNote")}</p>}
                         {finalStale ? (
                             <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300" role="status" data-studio-final-stale>
                                 {rendering ? "正在重新合成成片…" : t("studioLayout.finalReviewByClip")}

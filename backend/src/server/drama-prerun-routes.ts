@@ -7,6 +7,7 @@ import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../c
  */
 import fs from "node:fs";
 import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
+import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { h3VideoSettings } from "../canvas/h3-video-request.js";
 import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, isDramaVideoResolutionTier, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
@@ -17,8 +18,9 @@ import { storyboardTargetKey } from "../drama/storyboard-track.js";
 import { createStores } from "../stores/index.js";
 import { type Request, type Response, type Router } from "express";
 import { z } from "zod";
-import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
+import { canvasGenerationCommandSchema, type CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
+import { RejectedVideoSubmission } from "../drama/pipeline/execution.js";
 import type { EpisodeProductionService } from "../drama/production.js";
 import {
     planVideoPrerun,
@@ -35,7 +37,7 @@ const explicitTargetsSchema = z.array(z.object({
 }).strict()).min(1).max(200);
 type PrerunTarget = z.infer<typeof explicitTargetsSchema>[number];
 const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true }).strict();
-type PrerunOptions = { model?: string; includeAll?: boolean; targets?: PrerunTarget[]; execution?: z.infer<typeof batchExecutionSchema> };
+type PrerunOptions = { model?: string; includeAll?: boolean; executionOnly?: boolean; targets?: PrerunTarget[]; execution?: z.infer<typeof batchExecutionSchema> };
 
 const clipKey = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
 
@@ -207,13 +209,16 @@ async function buildVideoPrerunReport(
                     mediaType: text(binding.mediaType || binding.type || "image"),
                     enabled: binding.enabled !== false,
                     role: text(binding.role),
+                    ...(binding.usage === "first_frame" || binding.usage === "last_frame" ? { usage: binding.usage } : {}),
                     media: mediaState(storageKey, assetStatus, resolveMedia),
                 });
             }
             let resolutionIntent: PrerunSegment["resolutionIntent"];
             let resolutionRequest: PrerunSegment["resolutionRequest"];
+            let submissionParams: PrerunSegment["submissionParams"];
             try {
                 const settings = h3VideoSettings(raw as H3Segment, metadata, params, taskMode ?? "ref2va");
+                submissionParams = { ...settings.params };
                 const tier = settings.params[H3_WORKFLOW_RESOLUTION_TIER];
                 if (isDramaVideoResolutionTier(tier)) resolutionIntent = { tier, aspectRatio: settings.params[H3_WORKFLOW_RESOLUTION_RATIO] };
                 else resolutionRequest = parseVideoPixelSize(settings.params.size) ?? undefined;
@@ -225,11 +230,14 @@ async function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent, resolutionRequest,
+                compilationIssues, inputWarnings, dialogueWarnings: dialogue, taskMode, runtimeImageCount, resolutionIntent, resolutionRequest, submissionParams,
+                sourceClipTiming: Boolean(targetId), promptMaxChars: videoCapabilitiesOf(aiConfig, text(params.selectedVideoModel)).promptMaxChars ?? null, videoContinuation: raw.videoContinuation === true || previous?.videoContinuation === true,
                 title: text(raw.title || node.title),
                 prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),
-                model: text(options.execution ? params.selectedVideoModel : raw.selectedVideoModel || raw.modelName || raw.model || options.model || params.selectedVideoModel) || undefined,
+                // Even a read-only report must honor the current Clip defaults policy and exact channel,
+                // not legacy cached modelName/model or a raw disabled Clip preference.
+                model: text(params.selectedVideoModel) || undefined,
                 aspectRatio: text(options.execution ? params.aspectRatio : raw.aspectRatio) || undefined,
                 references,
             });
@@ -300,7 +308,7 @@ async function buildVideoPrerunReport(
     await checkPrerunEngineWorkflows(checkedWorkflows, aiConfig);
     const report = planVideoPrerun({
         episodeId,
-        segments,
+        segments: options.executionOnly && toExecute ? checkedWorkflows : segments,
         mode: "video",
         model: options.model || undefined,
         // 本地没有计价/准入试算实现；显式标注跳过，绝不伪造报价或创建任务。
@@ -314,6 +322,55 @@ async function buildVideoPrerunReport(
     }
     if (skipped > 0) report.notes.push(`${skipped} 段已有成功结果，按 skipCompleted 口径跳过体检`);
     return report.ok && execution ? { ...report, planHash: execution.planHash } : report;
+}
+
+/** Fresh scheduler intents use the same read-only projection as Studio. An exact
+ * existing task or tombstone must go to the original start/replay path without
+ * consulting today's mutable draft or model, never to a new preflight. */
+export async function assertScheduledVideoPrerun(
+    service: EpisodeProductionService, command: CanvasGenerationCommand,
+    ports: { hasReceipt: (id: string) => boolean; verify: () => void },
+) {
+    ports.verify();
+    const key = command.idempotencyKey || command.clientTaskId;
+    if (key && ports.hasReceipt(key)) return;
+    const owner = command.projectId && service.storageDatabase().getDramaEpisodeByCanvasId(command.projectId);
+    const clipIds = command.segmentIds?.length ? command.segmentIds : command.segmentId ? [command.segmentId] : [];
+    if (!owner || !command.nodeId || !clipIds.length)
+        throw new RejectedVideoSubmission("SEGMENT_VIDEO_PREFLIGHT_REJECTED: 缺少本集的明确画布 Clip");
+    const scope = {
+        projectId: command.projectId!, nodeIds: [command.nodeId], segmentIds: clipIds, requireMatchingOutput: true,
+        skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params,
+    };
+    const stores = createStores(service.storageDatabase());
+    const configBefore = JSON.stringify(stores.settings.get("ai.config"));
+    const report = await collectVideoPrerunReport(service, owner.id, {
+        targets: clipIds.map(segmentId => ({ nodeId: command.nodeId!, segmentId })),
+        execution: { skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params },
+        executionOnly: true,
+    });
+    // Receipt or review state may change while the descriptor GET is in flight.
+    if (key && ports.hasReceipt(key)) return;
+    ports.verify();
+    if (report.ok) {
+        // The review hash covers editorial content, not every model field or
+        // engine/channel configuration. Recheck the exact preview fingerprint
+        // immediately before local admission; no extra provider GET or model call.
+        return () => {
+            ports.verify();
+            if (JSON.stringify(stores.settings.get("ai.config")) !== configBefore
+                || !report.planHash || new H3RunPlanner(stores).preview(scope).planHash !== report.planHash) {
+                throw new RejectedVideoSubmission("SEGMENT_REVIEW_CHANGED: 体检期间实际生成参数或执行渠道已变化，请重新体检");
+            }
+        };
+    }
+    const failures = report.items.filter(item => item.status === "error");
+    const transient = failures.every(item => item.engineCheck?.retryable === true);
+    const prefix = transient ? "SEGMENT_VIDEO_PREFLIGHT_UNAVAILABLE" : "SEGMENT_VIDEO_PREFLIGHT_REJECTED";
+    const details = failures.map(item => `第 ${item.index + 1} 段（${item.segmentId}）：${item.issues?.join("；") || "输入无法核验"}`).join("；");
+    // No canvas/engine task was created. Retire the unsubmitted command so a
+    // later legitimate repair can form a fresh immutable intent.
+    throw new RejectedVideoSubmission(`${prefix}: ${details}`);
 }
 
 function handlePrerunError(res: Response, error: unknown) {

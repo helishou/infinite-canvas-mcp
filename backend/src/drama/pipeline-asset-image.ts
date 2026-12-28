@@ -1,3 +1,4 @@
+import { imageStorageKey } from "./reference-storage.js";
 import { readLocalImageTarget, type LocalImageTarget } from "./local-image-intent.js";
 import { resolveExactSharedIdentity, isSharedKind } from "./shared-identity.js";
 /**
@@ -470,7 +471,7 @@ export function generatedMediaStorageKey(task: Record<string, any> | null | unde
 export function restoreAssetsFromCanvas(db: BackendDatabase, episodeId: string): { restored: number; skipped: number } {
     const episode = db.getDramaEpisode(episodeId);
     const canvasId = text(episode?.canvasId);
-    if (!canvasId) return { restored: 0, skipped: 0 };
+    if (!episode || !canvasId) return { restored: 0, skipped: 0 };
     const canvas = db.getCanvasProject(canvasId);
     const nodes = (canvas?.nodes as Row[] | undefined) || [];
     const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json: unknown } | undefined;
@@ -482,26 +483,40 @@ export function restoreAssetsFromCanvas(db: BackendDatabase, episodeId: string):
     for (const plan of plans) {
         const assetId = String(plan.asset_id || plan.id || "").trim();
         if (!assetId) continue;
-        const currentKey = String(assets[assetId]?.storageKey || "").trim();
-        if (currentKey && db.getMediaFile(currentKey)) { skipped += 1; continue; } // 已存在且媒体有效
-        const kind = String(plan.kind || "").trim();
-        if (!["character", "scene", "prop"].includes(kind)) continue;
+        // A shared consumer is a read-only projection of the canonical source,
+        // not permission to re-adopt an archived cache. Source propagation has
+        // its own durable outbox; this legacy recovery route never writes it.
+        if (plan.sharedSource || rows(draft.director?.source?.asset_cards)
+            .some(card => text(card.id || card.asset_id) === assetId && card.sharedSource)) { skipped += 1; continue; }
+        const kind = String(plan.kind || plan.asset_kind || "").trim();
+        if (!isSharedKind(kind)) { skipped += 1; continue; }
         const node = findPipelineAssetEntityNode(nodes, {
-            kind, name: String(plan.asset_name || plan.name || "").trim(), entityId: String(plan.entity_id || "").trim(),
+            kind, name: String(plan.asset_name || plan.name || "").trim(),
+            entityId: text(plan.entity_id || plan.entityId || (kind === "prop" ? assetId : "")),
         });
         if (!node) { skipped += 1; continue; }
         const full = nodes.find(n => String(n.id) === node.id);
-        const meta = full?.metadata || {};
-        let image: Row | undefined;
-        if (kind === "character") {
-            const imgs = Array.isArray(meta.characterImages) ? meta.characterImages as Row[] : [];
-            image = imgs[Number(meta.characterPrimaryIndex || 0)] || imgs[0];
-        } else if (kind === "scene") image = meta.sceneImage as Row | undefined;
-        else image = meta.propImage as Row | undefined;
-        const storageKey = String(image?.storageKey || "").trim();
-        if (!storageKey || !db.getMediaFile(storageKey)) { skipped += 1; continue; }
+        const meta = record(full?.metadata);
+        const owner = record(meta.productionEntity);
+        if (owner.ownerKind !== "episode" || owner.ownerId !== episodeId ||
+            meta.sharedAssetReference || meta.sharedAssetOrigin || meta.sharedAssetMissing) { skipped += 1; continue; }
+        const image = kind === "character" ? rows(meta.characterImages)[Number(meta.characterPrimaryIndex || 0)] : record(meta[kind + "Image"]);
+        const storageKey = imageStorageKey(meta, kind);
+        if (!storageKey) { skipped += 1; continue; }
         try {
-            bindPipelineAssetImage(db, { episodeId, assetId, nodeId: node.id, storageKey, taskId: String(image?.generationTaskId || "") || undefined, source: "canvas" });
+            const verified = readArchivedImage(db, storageKey, "PIPELINE_ASSET_IMAGE");
+            // Do not mistake a different or deleted media cache for a ready image.
+            const current = assets[assetId];
+            if (current?.storageKey === storageKey && current.sha256 === verified.sha256 && current.nodeId === node.id
+                && (current.status === "generated" || current.status === "approved" || current.inputOutdated === true)) { skipped += 1; continue; }
+            // This only repairs the asset's *existing* selection. Preserve all
+            // gallery entries, pinned reference IDs, and current canvas image.
+            const target: LocalImageTarget = { dramaId: text(episode.dramaId), episodeId, assetId, projectId: canvasId, nodeId: node.id, kind };
+            const before = readLocalImageTarget(db, target);
+            if (before.storageKey !== storageKey) { skipped += 1; continue; }
+            bindPipelineAssetImage(db, { episodeId, assetId, nodeId: node.id, storageKey,
+                taskId: text(image?.generationTaskId) || undefined, imageId: text(image?.id) || undefined, source: "canvas",
+                expectedLocalImage: { target, fingerprint: before.fingerprint } });
             restored += 1;
         } catch { skipped += 1; }
     }

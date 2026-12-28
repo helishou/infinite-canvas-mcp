@@ -65,7 +65,7 @@ type Fixture = {
     close: () => Promise<void>;
 };
 
-async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; repairableStoryboard?: boolean; missingDemand?: boolean; holdProposal?: Promise<void>; proposalEntered?: () => void; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any }): Promise<Fixture> {
+async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; repairableStoryboard?: boolean; missingDemand?: boolean; holdProposal?: Promise<void>; proposalEntered?: () => void; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any; ownedSource?: string; sourceScopedReply?: string }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-rescript-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -138,7 +138,7 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                     return send({ ok: false, error: "BACKEND_RELOADING" }, 503);
                 }
                 if (options?.emptyChapters) return send({ ok: true, chapters: [] });
-                return send({ ok: true, chapters: [{ id: "chapter", body: "刀客推门而入。少年抬起头。雨停月出。" }] });
+                return send({ ok: true, chapters: [{ id: options?.ownedSource ? `episode-source:${EP}` : "chapter", body: options?.ownedSource || "刀客推门而入。少年抬起头。雨停月出。" }] });
             }
             if (req.method === "GET" && url === `/drama/${DRAMA}/planning`) {
                 // 老剧目整份原文：绝不能成为拆镜输入，否则每集都拿全书、镜头跨集重复。
@@ -211,11 +211,11 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                 return send({ ok: true, taskId: `task-storyboard-${state.generationPrompts.length}`, task: { model: "actual-split-model" } });
             }
             if (req.method === "GET" && url.startsWith("/tasks/task-storyboard-")) {
-                const content = options?.badStoryboard
+                const content = options?.sourceScopedReply || (options?.badStoryboard
                     ? "场1｜外景｜夜｜没有 JSON 回包，只有分场正文段落。"
                     : options?.repairableStoryboard && url === "/tasks/task-storyboard-1"
                         ? NEW_DEMAND.replace('"demand":', 'demand:')
-                        : options?.missingDemand ? NEW_DEMAND.replace('"demand":', '"unused_demand":') : NEW_DEMAND;
+                        : options?.missingDemand ? NEW_DEMAND.replace('"demand":', '"unused_demand":') : NEW_DEMAND);
                 return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content }] } } });
             }
             return send({ ok: false, error: `unexpected ${req.method} ${url}` }, 404);
@@ -822,5 +822,30 @@ test("fresh modern automatic script registers model-identified shared assets bef
         assert.match(modelPrompt,/刀客/); assert.match(modelPrompt,/长刀/);
         assert.ok(first.filter(op=>op.registryKind==="character").every(op=>modelPrompt.includes(op.registryEntity.id)));
         assert.ok(first.filter(op=>op.assetPlan.kind==="prop").every(op=>modelPrompt.includes(op.assetPlan.id)));
+    } finally { await f.close(); }
+});
+
+test("actual script pipeline persists original offsets, silent actor and explicit reference into formal Shot", async () => {
+    const original = "刀客推门而入。少年抬起头。雨停月出。";
+    const sourceScopedReply = JSON.stringify({ scenes: [{ sceneName:"山神庙", beats: [
+        { title:"推门", action:"刀客推开门", sourceQuote:"刀客推门而入。", character_ids:["CHAR-DAOKE"], offscreen_character_ids:[], prop_ids:[], seconds:4 },
+        { title:"抬头", action:"少年默默抬头", sourceQuote:"少年抬起头。", character_ids:["CHAR-SHAONIAN"], offscreen_character_ids:[], prop_ids:[], seconds:4 },
+        { title:"月出", action:"雨停月出", sourceQuote:"雨停月出。", character_ids:[], offscreen_character_ids:[], prop_ids:[], seconds:4 },
+    ] }] });
+    const f = await fixture({ ownedSource: original, sourceScopedReply });
+    try {
+        const result = await (f.p as any).runScript(EP, DRAMA, {});
+        const shots = f.state.production.draft.director.source.shots;
+        assert.equal(shots.length, 3);
+        assert.equal(result.sourceCoverage.status, "text_anchored");
+        assert.equal(result.sourceCoverage.semanticVerified, false);
+        assert.equal(result.sourceCoverage.totalUnclassifiedReferences, 0);
+        assert.match(f.state.generationPrompts[0], /本批原文·位置/);
+        assert.deepEqual(shots[1].characters, ["CHAR-SHAONIAN"]);
+        const anchors = shots.map((shot: any) => shot.sourceAnchor);
+        assert.ok(anchors.every((anchor: any) => anchor.unit === "utf16" && /^[\da-f]{64}$/.test(anchor.sourceDigest)));
+        assert.equal(new Set(anchors.map((anchor:any) => anchor.sourceDigest)).size, 1);
+        assert.deepEqual(shots.map((shot: any) => original.slice(shot.sourceAnchor.start, shot.sourceAnchor.end)), shots.map((shot: any) => shot.sourceQuote));
+        assert.equal(shots.map((shot: any) => shot.sourceQuote).join(""), original);
     } finally { await f.close(); }
 });

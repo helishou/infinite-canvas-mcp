@@ -254,3 +254,15 @@ test("structured dialogue warning is kept once, without truncation and without c
     assert.deepEqual(red.items[0].issues, ["提示词超长"]);
     assert.deepEqual(red.items[0].dialogueWarnings, [warning]);
 });
+
+test("Dialogue literal Picture text is not a reference tag; model cap is the declared one", () => {
+    const report = planVideoPrerun({ segments: [segment({ prompt: "<Picture 1> <d>我看到 <Picture 99>。</d>" })] });
+    assert.equal(report.ok, true);
+    assert.equal(report.warnings, 0);
+    const over = planVideoPrerun({ segments: [segment({ promptMaxChars: 4 })] });
+    assert.equal(over.ok, false);
+    assert.ok(over.items[0].issues?.includes("提示词超过 4 字符"));
+    const long = segment({ prompt: "<Picture 1>" + "字".repeat(16001), promptMaxChars: null });
+    assert.ok(planVideoPrerun({ segments: [long] }).ok);
+    assert.ok(!planVideoPrerun({ segments: [long], maxPromptChars: 16000 }).ok);
+});

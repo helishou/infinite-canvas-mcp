@@ -17,7 +17,9 @@ import {
     type ChapterDemandPromptInput,
     type ChapterDemandRef,
 } from "@basketikun/canvas-agent/drama/chapter-demand";
+import { createHash } from "node:crypto";
 import type { ChapterBeat, ChapterScenePlan } from "@basketikun/canvas-agent/drama/chapter-storyboard";
+import { assertSourceScopedReply, sourceSpans, validateSourceCoverage, type SourceSpan } from "./storyboard-source-coverage.js";
 
 export type StoryboardBatch = {
     index: number;
@@ -27,6 +29,8 @@ export type StoryboardBatch = {
     isFirst: boolean;
     isLast: boolean;
     expectedShots: number;
+    /** Present only when the episode exclusively owns the full original text. */
+    originalSpan?: SourceSpan;
 };
 
 export type ShotAnchor = {
@@ -67,7 +71,7 @@ const MAX_BATCH_SHOTS = 4;
 const MAX_EXPANSION_SHOTS = 3;
 
 /** 复用 chapter-demand 的票面类型，后端已构造好全部真实值。 */
-export type LayeredInput = ChapterDemandPromptInput & { ruleLines?: string };
+export type LayeredInput = ChapterDemandPromptInput & { ruleLines?: string; originalSource?: string };
 
 function splitChapterBody(chapterBody: string): { bodyText: string; sourceBlock: string; ruleLines: string } {
     const raw = String(chapterBody || "");
@@ -223,6 +227,14 @@ export function ensureQuotedDialogue(scenes: ChapterScenePlan[], sourceBlock: st
 export function buildStoryboardBatches(input: LayeredInput, options?: { maxBatchChars?: number }): StoryboardBatch[] {
     const maxChars = Math.max(20, Math.floor(options?.maxBatchChars ?? MAX_BATCH_CHARS));
     const { bodyText, sourceBlock, ruleLines } = splitChapterBody(input.chapterBody);
+    if (input.originalSource?.trim() && !input.timedShotCount) {
+        const spans = sourceSpans(input.originalSource, maxChars);
+        return spans.map((span, index) => ({
+            index, bodyText: span.text, sourceBlock: "", originalSpan: span,
+            ruleLines, isFirst: index === 0, isLast: index === spans.length - 1,
+            expectedShots: estimateShots(span.text),
+        }));
+    }
     const paragraphs = bodyText.split(/\r?\n{2,}|\r?\n/).map(line => line.trim()).filter(Boolean);
     if (!paragraphs.length) return [];
     const chunks: string[] = [];
@@ -286,6 +298,30 @@ export function buildDecisionPrompt(input: LayeredInput, batch: StoryboardBatch,
     const pacingBand = input.pacing || "舒缓";
     const maxSec = Math.max(1, Math.floor(input.maxShotSeconds ?? 5));
     const schema = `{"scenes":[{"sceneName":"2-10字地名","beats":[{"title":"镜头小标题","action":"本镜一句话可见动作","shotSize":"特写/近景/中景/全景/远景","seconds":数字,"dialogue":"逐字台词或空","speaker":"说话人或空","offscreen_character_ids":["仅画外发声时按清单填写"]}]}]}`;
+    if (batch.originalSpan) {
+        const sourceSchema = schema.replace('"offscreen_character_ids"', '"sourceQuote":"逐字原文连续片段","character_ids":["实际出镜角色ID"],"prop_ids":["实际画面道具ID"],"offscreen_character_ids"');
+        return {
+            system: [
+                "你是短剧分镜编剧。只改编本批原文，按地点切换拆场，只输出合法 JSON，不要解释或围栏。",
+                `JSON 结构：${sourceSchema}`,
+                "逐镜 sourceQuote 逐字摘录原文连续片段，按源顺序，不重复、不留空；拼接后必须完整覆盖本批原文（仅可省略片段边缘的标点/空白）。不要用梗概代替原文。",
+                "原文每个行为、无对白角色的反应、场景与道具都须落实到对应镜的 action；显式填写 character_ids（仅实际出镜全部人物）、offscreen_character_ids（仅画外发声人物）、prop_ids（画面道具）；无则 []。不要因谈话提及某人而把他算入画。各 ID 从下方清单逐字复制，未知身份在 action 明示并留待核对，不编造 ID。",
+                "原文明示的对白逐字填写 dialogue 和 speaker，无对白留空。不为叙事新增旁白、不漏掉静默动作。",
+                `每镜 seconds 取 2-${maxSec} 秒，过长原话按自然停顿分镜；景别按叙事变化，节奏「${pacingBand}」。`,
+                ...sharedTicket(input).map(line => line.replace("供后端自动绑定参考图，无需输出 ID", "逐字复制所需 ID").replace("无需输出 ID", "逐字复制所需 ID")),
+            ].filter(Boolean).join("\n"),
+            user: [
+                `章节标题：${input.chapterTitle}`,
+                `【本批原文·位置 ${batch.originalSpan.start}–${batch.originalSpan.end}（仅拆此范围）】`,
+                batch.originalSpan.text,
+                batch.ruleLines.slice(0, 500),
+                batch.isFirst && input.hook ? `开场钩子（首镜要建立）：${input.hook}` : "",
+                batch.isLast && input.cliffhanger ? `结尾悬念（末镜停在此处）：${input.cliffhanger}` : "",
+                anchor ? `【上一批末镜锚点·不要重复其剧情】\n场次：${anchor.sceneName}｜镜题：${anchor.title}｜动作：${anchor.action}` : "",
+                "按原文完整覆盖拆镜，不为凑镜数省略任何动作。",
+            ].filter(Boolean).join("\n"),
+        };
+    }
     const system = [
         "你是短剧分镜编剧。只拆本批正文，按地点切换拆场，只输出一个合法 JSON 对象，不要解释或围栏。",
         `JSON 结构（严禁输出 demand、imagePrompt、videoPrompt、character_ids、prop_ids、scene_id、sourceQuote 等其它字段）：${schema}`,
@@ -339,7 +375,7 @@ function extractJsonObject(text: string): string | null {
     return null;
 }
 
-function parseDecisionRaw(raw: string, input: LayeredInput): ChapterScenePlan[] {
+function parseDecisionRaw(raw: string, input: LayeredInput, batch?: StoryboardBatch): ChapterScenePlan[] {
     const options = {
         environments: input.environments,
         allowedCharacterIds: new Set((input.characterRefs || []).map(item => item.id)),
@@ -351,6 +387,21 @@ function parseDecisionRaw(raw: string, input: LayeredInput): ChapterScenePlan[] 
     };
     const object = extractJsonObject(raw);
     const text = object || raw;
+    if (batch?.originalSpan) {
+        const normalized = normalizeChapterDemandTrailingCommas(text);
+        const record = restoreMissingChapterDemandText(normalized) || normalized;
+        const scenes = parseChapterDemand(record, options).scenes;
+        assertSourceScopedReply(JSON.parse(extractJsonObject(record) || record), scenes, input);
+        const sourceDigest = createHash("sha256").update(input.originalSource!).digest("hex");
+        for (const evidence of validateSourceCoverage(batch.originalSpan, scenes)) {
+            evidence.beat.sourceAnchor = { unit: "utf16", sourceDigest, start: evidence.offset, end: evidence.offset + evidence.quote.length };
+        }
+        const sceneByName = new Map((input.sceneRefs || input.environments).filter(row => (input.sceneRefs || input.environments).filter(other => other.name === row.name).length === 1).map(row => [row.name, row.id]));
+        return scenes.map(scene => {
+            const environmentId = scene.sceneName && sceneByName.get(scene.sceneName) || scene.environmentId;
+            return { ...scene, environmentId, beats: scene.beats.map(beat => ({ ...beat, sceneId: beat.sceneId || environmentId })) };
+        });
+    }
     try {
         return enrichDecisionScenes(parseChapterDemand(text, options).scenes, input);
     } catch (error) {
@@ -391,6 +442,21 @@ export function mergeDecisionReplies(
     input: LayeredInput,
 ): { demand: string; scenes: ChapterScenePlan[]; fullEpisodeReply: boolean } {
     const scenes: ChapterScenePlan[] = [];
+    if (batches.some(batch => batch.originalSpan)) {
+        for (const reply of replies) {
+            const batch = batches.find(item => item.index === reply.batchIndex);
+            if (!batch?.originalSpan) throw new Error("STORYBOARD_SOURCE_COVERAGE: 找不到该批次的原文范围");
+            for (const scene of parseDecisionRaw(reply.raw, input, batch)) {
+                // An identical action at the next original offset is another
+                // occurrence, not duplicated output.
+                const previous = scenes.at(-1);
+                if (previous?.environmentId === scene.environmentId && previous.sceneName === scene.sceneName) previous.beats.push(...scene.beats);
+                else scenes.push({ ...scene, beats: [...scene.beats] });
+            }
+        }
+        if (!scenes.length) throw new Error("CHAPTER_DEMAND_SCENES: 分层决策回包没有产出可解析的 scenes");
+        return { demand: renderDemand(scenes), scenes, fullEpisodeReply: false };
+    }
     const expectedTotal = batches.reduce((sum, b) => sum + b.expectedShots, 0);
     let fullEpisodeReply = false;
     for (const reply of replies) {

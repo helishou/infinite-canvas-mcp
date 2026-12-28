@@ -40,13 +40,15 @@ test("local repair locates only the exact current formal segment, never a final 
     const row = {targetId:"s2",storageKey:"video:take",plan:[]};
     const report=(status:"matched"|"review"|"inconclusive"|"no_dialogue")=>({status,lines:[],note:""});
     const targets=["s1","s2","s3"];
-    assert.equal(dialogueAuditRowState({...row,reason:"no_dialogue"}),"no_dialogue");
+    assert.equal(dialogueAuditRowState({...row,reason:"no_dialogue"}),"unverified", "legacy skip is not evidence that audio was checked");
+    assert.equal(dialogueAuditRowState({...row,report:report("no_dialogue")}),"no_dialogue");
     assert.equal(dialogueAuditRowState({...row,reason:"archive_missing"}),"unverified");
     assert.equal(dialogueAuditRowState({...row,report:report("matched")}),"matched");
     assert.equal(dialogueAuditRowState({...row,report:report("inconclusive")}),"review");
     assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},targets,"segments"),"s2");
     assert.equal(dialogueAuditRepairTarget({...row,reason:"missing_selection",storageKey:""},targets,"segments"),"s2");
-    assert.equal(dialogueAuditRepairTarget({...row,reason:"no_dialogue"},targets,"segments"),undefined);
+    assert.equal(dialogueAuditRepairTarget({...row,reason:"no_dialogue"},targets,"segments"),"s2");
+    assert.equal(dialogueAuditRepairTarget({...row,report:report("no_dialogue")},targets,"segments"),undefined);
     assert.equal(dialogueAuditRepairTarget({...row,report:report("matched")},targets,"segments"),undefined);
     assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},["s1"],"segments"),undefined);
     assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},["s2","s2"],"segments"),undefined);

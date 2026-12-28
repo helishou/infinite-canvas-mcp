@@ -69,7 +69,7 @@ import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model
 import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
 import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
 import { registerDramaProductionRoutes, studioSegmentQueueReader } from "./server/drama-production-routes.js";
-import { registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
+import { assertScheduledVideoPrerun, registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
 import { registerClipDialogueAuditRoutes } from "./server/clip-dialogue-audit-routes.js";
 import { registerDramaVideoReprocessRoutes } from "./server/drama-video-reprocess-routes.js";
 import { registerDramaPlanningRoutes, registerDramaPlanningStateRoutes, registerDramaScriptRoutes, registerDramaStageRoutes, registerDramaTopicProposalRoute, registerDramaEpisodeGroupingRoutes } from "./server/drama-planning-routes.js";
@@ -683,10 +683,12 @@ async function startBackendHttpServer() {
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),
-    startReviewedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets, verify) => {
-      verify();
-      return canvasGeneration.start(canvasGenerationCommandSchema.parse(command),
-        { expectedWorkflowRevisions, workflowProductionTargets, verifyReview: verify });
+    startReviewedSegmentVideo: async (command, expectedWorkflowRevisions, workflowProductionTargets, verify) => {
+      const parsed = canvasGenerationCommandSchema.parse(command);
+      const verifyPreflight = await assertScheduledVideoPrerun(episodeProduction, parsed, { verify,
+        hasReceipt: id => Boolean(runtime.stores.tasks.get(id) || runtime.stores.tasks.getTombstone(id)) });
+      return canvasGeneration.start(parsed,
+        { expectedWorkflowRevisions, workflowProductionTargets, verifyReview: verifyPreflight || verify });
     },
     startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
       canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),

@@ -794,3 +794,33 @@ test("角色组槽位归一：同 owner 后缀差异合并，跨主体/跨 entit
     const diffEntity = run(independent("old-x", mediaA, "picture:SUB-G:proj:entity-X"), diffEntityGroup);
     assert.equal(diffEntity.length, 2, `不同 entityNodeId 共用媒体不得合并: ${diffEntity.map((r: any) => r.id).join(",")}`);
 });
+
+test("missing canonical shared source cannot be silently compiled from stale catalog or cached clip", () => {
+    for (const [type, field, value] of [
+        ["character", "characterImages", []], ["scene", "sceneImage", {}], ["prop", "propImage", {}],
+    ] as const) {
+        const binding = { id: "b", assetId: "asset", label: type, role: type === "character" ? "character_identity" : type,
+            tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: "image:old", sourceNodeId: "node" };
+        const metadata = { sharedAssetReference: { dramaId: "d", assetId: "shared", sourceProjectId: "p", sourceNodeId: "canonical", writeThrough: true },
+            [field]: value, storageKey: "image:stale-node" };
+        const project = { nodes: [{ id: "node", type, metadata }],
+            referenceCatalog: [{ ...binding, id: "asset", storageKey: "image:stale-catalog" }] };
+        const clip = { prompt: "<Picture 1>", taskMode: "ref2va", referenceBindings: [binding] };
+        const result = compileReferenceSubmission(project, clip);
+        assert.equal(result.references.length, 0, type);
+        assert.throws(() => assertReferenceCompilation(result), /共享资产当前没有可用的归档图片/);
+        const missing = compileReferenceSubmission({ ...project, nodes: [{ id: "node", type, metadata: {
+            ...metadata, sharedAssetMissing: true,
+        } }] }, clip);
+        assert.equal(missing.references.length, 0);
+        // Explicit historical input is immutable, even if the canonical cover is deleted.
+        const fixed = compileReferenceSubmission(project, { ...clip, referenceBindings: [{ ...binding, mediaBinding: "fixed_archive" }] });
+        assert.equal(fixed.references[0].storageKey, "image:old");
+        const pin = compileReferenceSubmission(project, { ...clip, referenceBindings: [{ ...binding,
+            pictureBindingId: "picture:subject:project:node:look:image%3Apin", storageKey: "image:pin" }] });
+        assert.equal(pin.references[0].storageKey, "image:pin");
+        const current = type === "character" ? [{ storageKey: "image:new" }] : { storageKey: "image:new" };
+        const live = compileReferenceSubmission({ ...project, nodes: [{ id: "node", type, metadata: { ...metadata, [field]: current } }] }, clip);
+        assert.equal(live.references[0].storageKey, "image:new");
+    }
+});

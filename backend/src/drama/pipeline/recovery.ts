@@ -21,7 +21,7 @@ type Recovery =
 
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
-        | "requeue" | "markPaused" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
+        | "requeue" | "markPaused" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord" | "retireSupersededSegmentJobs"
         | "settlePendingDirectPrompt" | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "settleAbsentStandaloneVideo" | "holdMissingTaskReceipt" | "holdUnverifiedVideoReceipt" | "settleDirectPromptFailure" | "finishManualRescriptFailure" | "job">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
@@ -122,6 +122,7 @@ function matchesEpisode(job: JobRow, payload: Payload) {
 /** 仅对仍归本剧目且有可验证段清单的分集作废孤儿；不让无法读取制作稿的情况变成空清单。 */
 export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
     const { store } = ports;
+    store.retireSupersededSegmentJobs(dramaId);
     const candidates = new Map<string, Array<{ job: JobRow; segmentId: string; taskId: string }>>();
     for (const job of store.listJobs(dramaId, ["queued"])) {
         if (job.kind !== "segment_prompt" && job.kind !== "segment_video") continue;

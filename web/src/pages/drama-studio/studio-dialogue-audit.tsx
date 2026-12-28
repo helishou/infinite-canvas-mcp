@@ -320,9 +320,10 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
 
 export type EpisodeSegmentAudit = {
     targetId: string; storageKey: string; generationLogId?: string;
-    plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string;
+    plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string; affectedTargetIds?: string[];
 };
 type EpisodeAuditResponse = {
+    canStart?: boolean;
     ok: true;
     state: "pending" | "ready" | "unavailable";
     message: string;
@@ -337,8 +338,8 @@ type EpisodeAuditResponse = {
 
 /** Distinguish actual dialogue issues from unverified or intentionally silent rows. */
 export function dialogueAuditRowState(segment: EpisodeSegmentAudit) {
-    if (segment.reason === "no_dialogue" || segment.report?.status === "no_dialogue") return "no_dialogue";
     if (segment.reason || !segment.report) return "unverified";
+    if (segment.report.status === "no_dialogue") return "no_dialogue";
     return segment.report.status === "matched" ? "matched" : "review";
 }
 
@@ -512,7 +513,14 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 return true;
             };
             const entries = selectedClips.map(clip => ({ targetId: clip.targetId, storageKey: clip.storageKey, generationLogId: clip.generationLogId || "" }));
-            let result = await request<EpisodeAuditResponse>("POST", path, nextMode === "final" ? { storageKey: finalKey } : { entries }, { signal: run.signal });
+            // A completed or in-flight auto audit is already a durable receipt.
+            // Opening the final review reads that receipt before offering a manual start.
+            let result = nextMode === "final"
+                ? await request<EpisodeAuditResponse>("GET", `${path}?${new URLSearchParams({ storageKey: finalKey || "" })}`, undefined, { signal: run.signal })
+                : await request<EpisodeAuditResponse>("POST", path, { entries }, { signal: run.signal });
+            if (nextMode === "final" && result.canStart) {
+                result = await request<EpisodeAuditResponse>("POST", path, { storageKey: finalKey }, { signal: run.signal });
+            }
             if (!accept(result)) return;
             const deadline = Date.now() + 10 * 60_000;
             let interval = 1200;
@@ -607,6 +615,9 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                                         <div className="flex min-w-0 items-center gap-2">
                                             {report?.note ? <span className="truncate text-[10px] text-muted-foreground" title={report.note}>{report.note}</span> : null}
                                             {!changed && state !== "pending" && repairTarget && onLocateSegment ? <Button size="small" className="shrink-0" onClick={() => { close(); onLocateSegment(repairTarget); }}>定位本段</Button> : null}
+                                            {!changed && state !== "pending" && mode === "final" && onLocateSegment
+                                                ? (segment.affectedTargetIds || []).filter(id => (formalTargetIds ?? clips.map(clip=>clip.targetId)).filter(target=>target===id).length === 1).map(id =>
+                                                    <Button key={id} size="small" className="shrink-0" onClick={() => {close();onLocateSegment(id);}}>定位{labelOf(id)}</Button>) : null}
                                         </div>
                                     </div>
                                     {report?.unmatchedSpeech?.map((cue, cueIndex) => (

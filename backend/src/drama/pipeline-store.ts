@@ -12,10 +12,10 @@ import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
 import { VIDEO_RECEIPT_ARCHIVED } from "../canvas/video-submission-recovery.js";
 import { dispatchScope } from "./pipeline/dispatch-scope.js";
-import { readVideoSubmission } from "./pipeline/video-submission.js";
+import { readVideoSubmission, type VideoSubmission } from "./pipeline/video-submission.js";
 import type { ReviewReceipt } from "./pipeline/episode-readiness.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
-import { segmentRetryConflict } from "./pipeline/segment-job-identity.js";
+import { segmentClaimConflict, segmentRetryConflict, supersedingSegmentAdmission, videoGroupFreezeConflict } from "./pipeline/segment-job-identity.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
 function parseStoredJson(value: unknown, fallback: unknown): unknown {
@@ -324,6 +324,21 @@ export class PipelineStore {
      */
     claimById(id: string, observed?: JobRow, accountLimit?: number, pipelineRevision?: number): JobRow | undefined {
         if (observed && (observed.id !== id || observed.status !== "queued")) return;
+        // The competing row may be inserted or claimed through another SQLite
+        // connection after the scheduler's snapshot. Hold the writer lock from
+        // the exact stable-target owner read through the existing claim UPDATE.
+        if (!this.db.isTransaction) return this.transactionally(() => this.claimById(id, observed, accountLimit, pipelineRevision));
+        const candidate = this.job(id);
+        const peers = candidate?.status === "queued" && ["segment_prompt", "segment_video"].includes(candidate.kind) && candidate.episode_id
+            ? this.listEpisodeSegmentJobs(candidate.drama_id, candidate.episode_id) : [];
+        const readPayload = (row: JobRow) => this.jobPayload(row);
+        if (candidate?.status === "queued" && segmentClaimConflict(candidate, peers, readPayload)) return;
+        // The deterministic equal-timestamp winner must retire its untouched
+        // peers while they are both queued. Once it runs, the tie no longer
+        // proves admission order; delaying retirement would allow the loser
+        // to run after the winner finishes.
+        const tiedLosers = candidate ? peers.filter(row => row.created_at === candidate.created_at
+            && supersedingSegmentAdmission(row, peers, readPayload)?.id === candidate.id) : [];
         const now = new Date().toISOString();
         const guard = observed ? " AND " + snapshotWhere : "";
         const args = observed ? snapshotValues(observed) : [];
@@ -331,9 +346,11 @@ export class PipelineStore {
         const admissionGuard = pipelineRevision === undefined ? "" : ` AND EXISTS (SELECT 1 FROM drama_pipelines p WHERE p.drama_id=drama_pipeline_jobs.drama_id AND p.revision=? AND (p.status='running' OR (p.status='paused' AND json_extract(drama_pipeline_jobs.payload_json,'$.manualPauseRevision')=p.revision)))`;
         // UPDATE owns the SQLite write lock before evaluating occupancy. Different
         // schedulers (even on different dramas) cannot claim the same last slot.
-        return this.db.prepare(`UPDATE drama_pipeline_jobs
+        const claimed = this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
             WHERE id=? AND status='queued'${guard}${capacityGuard}${manualClaimGuard}${admissionGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit]), ...(pipelineRevision === undefined ? [] : [pipelineRevision])) as JobRow | undefined;
+        if (claimed) for (const row of tiedLosers) this.retireSupersededSegmentJob(row, claimed);
+        return claimed;
     }
 
     isCurrentJob(observed: JobRow): boolean {
@@ -519,6 +536,40 @@ export class PipelineStore {
             AND status IN ('queued','running','succeeded','failed')
             AND CAST(json_extract(payload_json, '$.segmentId') AS TEXT)=? LIMIT 1`)
             .get(dramaId, episodeId, kind, excludeId, afterUpdatedAt, segmentId));
+    }
+
+    /** Must run inside the same transaction as videoSubmission persistence. */
+    segmentVideoGroupConflict(job: JobRow, submission: VideoSubmission): string | undefined {
+        if (!submission.groupMembers || !job.episode_id) return;
+        if (!this.db.isTransaction) throw new Error("连续组凭证核对必须位于作业提交事务中");
+        return videoGroupFreezeConflict(job, submission, this.listEpisodeSegmentJobs(job.drama_id,job.episode_id), row => this.jobPayload(row));
+    }
+
+    /** Reconcile duplicate automatic queue rows without touching original
+     * paid/unknown receipts or a manual admission's authorization. The proof
+     * and cancellation share one writer transaction; no provider call occurs. */
+    retireSupersededSegmentJobs(dramaId: string): number {
+        return this.transactionally(() => {
+            const rows = this.listJobs(dramaId);
+            const payloads = new Map(rows.map(row => [row.id, this.jobPayload(row)]));
+            const read = (row: JobRow) => payloads.get(row.id) || {};
+            let count = 0;
+            for (const row of rows) {
+                const peer = supersedingSegmentAdmission(row, rows, read);
+                if (peer && this.retireSupersededSegmentJob(row, peer)) count++;
+            }
+            return count;
+        });
+    }
+
+    private retireSupersededSegmentJob(row: JobRow, peer: JobRow): boolean {
+        if (!this.cancelQueuedById(row.id)) return false;
+        row.status = "canceled";
+        const reason = "SUPERSEDED_SEGMENT_QUEUE: 同一正式段已有后续作业登记，旧排队作业作废，本轮不重新提交";
+        this.appendAttemptRecord(row.id, { at: new Date().toISOString(), attempt: row.attempt, supersededBy: peer.id, error: reason });
+        row.attempts_json = this.job(row.id)!.attempts_json;
+        this.log(row.drama_id, reason, "info", row.episode_id, row.id);
+        return true;
     }
 
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */

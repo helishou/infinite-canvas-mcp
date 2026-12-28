@@ -166,3 +166,31 @@ test("archive-only startup recovery does not rerun unarchived or cancelled conca
     assert.equal(await engine.recoverArchived("incomplete-concat"),false);
     assert.equal(db.getTask("incomplete-concat")?.status,"cancelled");
 });
+
+test("64 source clips with mixed audio assemble through the file-backed timeline", {timeout:120000}, async t => {
+    const dir=mkdtempSync(join(tmpdir(),"concat-long64-"));
+    const db=new BackendDatabase(":memory:");
+    t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+    const stores=createStores(db),engine=new VideoConcatBackend(stores.tasks,mediaToolPath("ffmpeg"),undefined,stores.media);
+    const keys=[];
+    for (let i=0;i<2;i++) {
+        const file=join(dir,`source-${i}.mp4`);
+        const args=["-v","error","-y","-f","lavfi","-i",`color=c=${i?"blue":"red"}:s=64x48:r=30`,
+            ...(i?["-f","lavfi","-i","sine=frequency=1000:sample_rate=48000"]:[]),"-t","0.2","-c:v","libx264","-threads","1",...(i?["-c:a","aac"]:[]),file];
+        const generated=spawnSync(mediaToolPath("ffmpeg"),args);
+        assert.equal(generated.status,0,String(generated.stderr));
+        keys.push(stores.media.store(readFileSync(file),{name:`source-${i}.mp4`,mimeType:"video/mp4",width:64,height:48,durationMs:200}).storageKey);
+    }
+    const order=Array.from({length:64},(_,i)=>keys[i%4===0?0:1]);
+    const started=await engine.run(order,"","auto","long64",undefined,"sequence",order.map(()=>0.2));
+    const deadline=Date.now()+100000;
+    while(["queued","running"].includes(stores.tasks.get(started.id)!.status)&&Date.now()<deadline) await new Promise(r=>setTimeout(r,50));
+    const task=stores.tasks.get(started.id)!;
+    assert.equal(task.status,"succeeded",task.error||"");
+    const media=db.getMediaFile(String((task.result!.media as {storageKey:string}).storageKey))!;
+    const proof=finalTechnicalProof(task,media)!;
+    assert.ok(Math.abs(proof.durationMs-12800)<36);
+    assert.deepEqual((proof.sourceMedia as any[]).map(p=>p.hasAudio),order.map(key=>key===keys[1]));
+    assert.equal(proof.hasAudio,true);
+    assert.equal((await engine.run(order,"","auto","long64",undefined,"sequence",order.map(()=>0.2))).status,"succeeded");
+});

@@ -1,3 +1,4 @@
+import { normalizeEntityPrimaryMedia } from "./shared-asset-reference.js";
 import { savedReferencePromptIssues } from "./reference-prompt-edit.js";
 export { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, referencePromptEditPatch, referencePromptCorrectionPatch, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline } from "./reference-prompt-edit.js";
 export { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
@@ -377,7 +378,10 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         }
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
-        const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
+        // A known empty shared image rules out the previous cached picture
+        // as the live image; do not put its old bytes in the executable plan.
+        if (sourceMedia.sharedSourceUnavailable) return [];
+        const { selectionError: _selectionError, sharedSourceUnavailable: _sharedSourceUnavailable, ...resolvedSourceMedia } = sourceMedia;
         // Check explicit looks before asset defaults. Only a derived character-group
         // row is authoritative for a group; saved binding fields remain display snapshots.
         const resolved = resolveBindingMedia(binding, resolvedSourceMedia, asset);
@@ -814,6 +818,21 @@ function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBindi
     const node = nodes.find((item) => String(item.id || "") === binding.sourceNodeId);
     if (!node) return {};
     const metadata = recordOf(node.metadata);
+    const pictureId = String(binding.pictureBindingId || "");
+    const explicitImage = binding.resultSelectionPolicy?.mode === "selected_result" || binding.groupId && binding.outfitId ||
+        pictureId.startsWith("picture:") && (pictureId.includes(":look:") || pictureId.includes(":outfit:"));
+    if ((metadata.sharedAssetReference || metadata.sharedAssetMissing) && !explicitImage &&
+        ["character", "scene", "prop"].includes(String(node.type)) &&
+        (binding.mediaType || inferReferenceMediaType(binding)) === "image") {
+        // DB-projected shared metadata is already the current canonical view.
+        // The entity primary resolver preserves explicit empty image fields;
+        // generic covers and the reference catalog cannot restore old content.
+        const current = metadata.sharedAssetMissing ? {} : normalizeEntityPrimaryMedia(String(node.type), metadata);
+        const storageKey = String(current.storageKey || "").trim();
+        if (!storageKey) return { sharedSourceUnavailable: true,
+            selectionError: "共享资产当前没有可用的归档图片，请补齐共享源参考图。" };
+        return { storageKey, ...(current.mimeType ? { mimeType: String(current.mimeType) } : {}) };
+    }
     let media = metadata;
     if (node.type === "scene") media = recordOf(metadata.sceneImage);
     else if (node.type === "config" && metadata.smart === true && (metadata.generationMode || "image") === "image") {

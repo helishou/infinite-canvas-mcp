@@ -171,3 +171,36 @@ test("dialogue audits verify the exact bytes before any FFmpeg or Whisper work",
         assert.throws(()=>backend.start({storageKeys:[media.storageKey],expectedMediaSha256:{}}, "malformed"), /缺少有效归档摘要/);
     } finally { db.close(); }
 });
+
+
+test("real video-only archives produce explicit missing-audio evidence without launching Whisper", { timeout: 60000 }, async () => {
+    const { db, stores, backend } = fixture();
+    const directory = await mkdtemp(path.join(testRoot, "video-only-audit-"));
+    try {
+        const video = path.join(directory, "silent.mp4");
+        await promisify(execFile)(process.env.FFMPEG_PATH || "ffmpeg", ["-v","error","-f","lavfi","-i","color=s=32x32:r=8:d=1","-c:v","libx264","-an",video]);
+        const stored = stores.media.store(await readFile(video), {name:"silent.mp4",mimeType:"video/mp4"});
+        const sha = createHash("sha256").update(await readFile(video)).digest("hex");
+        const task = backend.start({storageKeys:[stored.storageKey], expectedMediaSha256:{[stored.storageKey]:sha}, pythonPath:"/never/launch/whisper"}, "video-only");
+        const result = await settle(stores, task.id);
+        assert.equal(result.status,"succeeded");
+        const transcripts = result.result?.transcripts as Array<{storageKey:string; mediaSha256:string; durationSeconds:number; audioTrack:string; words:unknown[]}>;
+        assert.equal(transcripts[0].storageKey,stored.storageKey);
+        assert.equal(transcripts[0].mediaSha256,sha);
+        assert.equal(transcripts[0].audioTrack,"absent");
+        assert.equal(transcripts[0].durationSeconds,1);
+        assert.deepEqual(transcripts[0].words,[]);
+    } finally {
+        db.close();
+        await rm(directory, {recursive:true,force:true});
+    }
+});
+
+test("explicit CPU automatic review cannot use GPU or half precision", () => {
+    const runtime = resolveWhisperRuntime({device:"cpu", fp16:true});
+    assert.equal(runtime.fp16,false);
+    assert.equal(runtime.device,"cpu");
+    const args=buildWhisperBatchArgs(runtime,"whisper_batch.py",["a.wav"],"tmp");
+    assert.equal(args[args.indexOf("--device")+1],"cpu");
+    assert.equal(args[args.indexOf("--fp16")+1],"False");
+});

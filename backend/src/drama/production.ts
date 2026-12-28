@@ -1732,7 +1732,22 @@ export class EpisodeProductionService {
             const {sourceProjectId, sourceNodeId} = proof.canonical;
             if (!nodes.has(sourceProjectId)) nodes.set(sourceProjectId, new Map(clipRows(this.db.getCanvasProject(sourceProjectId)?.nodes).map(node=>[String(node.id),node])));
             const node = nodes.get(sourceProjectId)?.get(sourceNodeId);
-            return {assetId, storageKey:node ? imageStorageKey(node.metadata || {}) : "", status:node?"resolved":"missing"};
+            if (!node) return {assetId, storageKey:"", status:"missing"};
+            // Readiness is polled often; verify archived file metadata/existence here,
+            // while generation/adoption still validates the content digest.
+            const storageKey = imageStorageKey(node.metadata || {}, plan.kind);
+            if (storageKey) {
+                const media = this.db.getMediaFile(storageKey);
+                try {
+                    const stat = media && fs.statSync(media.filePath);
+                    if (!media?.mimeType?.startsWith("image/") || !stat || !stat.isFile() || stat.size <= 0
+                        || (media.bytes != null && stat.size !== media.bytes))
+                        return {assetId, storageKey:"", status:"media_unverified"};
+                } catch {
+                    return {assetId, storageKey:"", status:"media_unverified"};
+                }
+            }
+            return {assetId, storageKey, status:"resolved"};
         });
     }
 

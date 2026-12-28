@@ -24,6 +24,8 @@ export type ClipTranscript = {
     mediaSha256?: string;
     /** Real media duration, independent of the authored Shot window. */
     durationSeconds: number;
+    /** A successful ffprobe stream query proved that the video has no audio stream. */
+    audioTrack?: "absent";
     text: string;
     language: string;
     noSpeechProbability: number;
@@ -47,6 +49,7 @@ export type SubtitleTranscribeInput = {
     pythonPath?: string;
     modelDir?: string;
     fp16?: boolean;
+    device?: "cpu";
 };
 
 export type WhisperRuntime = {
@@ -55,6 +58,7 @@ export type WhisperRuntime = {
     language: string;
     fp16: boolean;
     modelDir?: string;
+    device?: "cpu";
 };
 
 const MAX_CLIPS = 64;
@@ -93,11 +97,13 @@ function firstDirectory(candidates: readonly string[]): string | undefined {
 export function resolveWhisperRuntime(overrides: Partial<SubtitleTranscribeInput> = {}): WhisperRuntime {
     const pythonPath = (overrides.pythonPath || "").trim() || firstExisting(COMMON_PYTHON_CANDIDATES) || (process.platform === "win32" ? "python.exe" : "python3");
     const modelDir = (overrides.modelDir || "").trim() || firstDirectory(COMMON_MODEL_DIR_CANDIDATES);
+    const cpu = overrides.device === "cpu" || process.env.WHISPER_DEVICE?.trim().toLowerCase() === "cpu";
     return {
         pythonPath,
         model: (overrides.model || process.env.WHISPER_MODEL || "base").trim() || "base",
         language: (overrides.language || process.env.WHISPER_LANGUAGE || "Chinese").trim() || "Chinese",
-        fp16: typeof overrides.fp16 === "boolean" ? overrides.fp16 : String(process.env.WHISPER_FP16 || "True").toLowerCase() !== "false",
+        fp16: !cpu && (typeof overrides.fp16 === "boolean" ? overrides.fp16 : String(process.env.WHISPER_FP16 || "True").toLowerCase() !== "false"),
+        ...(cpu ? { device: "cpu" as const } : {}),
         ...(modelDir ? { modelDir } : {}),
     };
 }
@@ -190,6 +196,7 @@ export function buildWhisperBatchArgs(runtime: WhisperRuntime, scriptPath: strin
         "--model", runtime.model,
         "--language", runtime.language,
         "--fp16", runtime.fp16 ? "True" : "False",
+        ...(runtime.device === "cpu" ? ["--device", "cpu"] : []),
         "--out-dir", outDir,
         ...wavPaths];
 }
@@ -248,7 +255,7 @@ export class SubtitleTranscribeBackend {
             if (typeof sha !== "string" || !/^[a-f0-9]{64}$/.test(sha)) throw new Error("字幕核对缺少有效归档摘要");
             return [key, sha];
         }));
-        const normalized = { storageKeys, ...(expectedMediaSha256 ? { expectedMediaSha256 } : {}), model: runtime.model, language: runtime.language, ...(runtime.modelDir ? { modelDir: runtime.modelDir } : {}), pythonPath: runtime.pythonPath, fp16: runtime.fp16 };
+        const normalized = { storageKeys, ...(expectedMediaSha256 ? { expectedMediaSha256 } : {}), model: runtime.model, language: runtime.language, ...(runtime.modelDir ? { modelDir: runtime.modelDir } : {}), pythonPath: runtime.pythonPath, fp16: runtime.fp16, ...(runtime.device ? { device: runtime.device } : {}) };
         const existing = this.tasks.get(clientTaskId);
         if (existing) {
             if (existing.kind !== "subtitle-transcribe" || JSON.stringify(existing.input) !== JSON.stringify(normalized)) throw new Error("字幕校准任务 ID 已用于不同输入");
@@ -292,7 +299,7 @@ export class SubtitleTranscribeBackend {
         this.update(task.id, { status: "running", progress: 0.02 });
         try {
             const total = input.storageKeys.length;
-            const prepared: Array<{ storageKey: string; wavPath: string; durationSeconds: number; warnings: string[]; mediaSha256?: string }> = [];
+            const prepared: Array<{ storageKey: string; wavPath: string; durationSeconds: number; warnings: string[]; mediaSha256?: string; audioTrack?: "absent" }> = [];
             for (const [index, storageKey] of input.storageKeys.entries()) {
                 this.assertActive(task.id);
                 const meta = this.media?.meta(storageKey);
@@ -315,29 +322,41 @@ export class SubtitleTranscribeBackend {
                     warnings.push("ffprobe 未能读取视频时长，回退到 WAV 字节长度估算");
                 }
                 if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) durationSeconds = 0;
-                await extractClipTranscriptionAudio(videoPath, wavPath, child => this.processes.set(task.id, child));
+                // A video-only Clip must not abort all other Clips in the batch. Only a
+                // successful stream query may prove audio absence; extraction/probe failures
+                // otherwise remain errors, never silence evidence.
+                let audioTrack: "absent" | undefined;
+                try {
+                    const probe = await runProcess(ffprobe, ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", videoPath],
+                        child => this.processes.set(task.id, child));
+                    if (!probe.stdout.trim() && durationSeconds > 0) audioTrack = "absent";
+                } catch { /* Attempt extraction normally if the stream query cannot establish absence. */ }
+                this.assertActive(task.id);
+                if (!audioTrack) await extractClipTranscriptionAudio(videoPath, wavPath, child => this.processes.set(task.id, child));
+                else warnings.push("归档视频没有音频流，未启动该段 Whisper 转录");
                 this.assertActive(task.id);
                 if (!durationSeconds) {
                     const wavStat = await stat(wavPath);
                     durationSeconds = Math.max(0, (wavStat.size - 44) / WAV_BYTES_PER_SECOND);
                 }
-                prepared.push({ storageKey, wavPath, durationSeconds, warnings, mediaSha256 });
+                prepared.push({ storageKey, wavPath, durationSeconds, warnings, mediaSha256, ...(audioTrack ? { audioTrack } : {}) });
                 this.update(task.id, { progress: 0.02 + 0.30 * ((index + 1) / total) });
             }
-            if (prepared.length) {
+            const audible = prepared.filter(item => item.audioTrack !== "absent");
+            if (audible.length) {
                 const scriptPath = resolveWhisperBatchScript();
-                const args = buildWhisperBatchArgs(runtime, scriptPath, prepared.map(item => item.wavPath), directory);
+                const args = buildWhisperBatchArgs(runtime, scriptPath, audible.map(item => item.wavPath), directory);
                 try {
                     await runWhisperBatch(runtime, args,
                         child => this.processes.set(task.id, child),
                         (index, words) => {
                             if (!["queued", "running"].includes(this.tasks.get(task.id)?.status || "")) return;
-                            this.update(task.id, { progress: 0.32 + 0.66 * ((index + 1) / prepared.length) });
+                            this.update(task.id, { progress: 0.32 + 0.66 * ((index + 1) / audible.length) });
                             this.tasks.addEvent(task.id, "progress", {
-                                completed: index + 1, total: prepared.length, storageKey: prepared[index]?.storageKey, words,
+                                completed: prepared.length - audible.length + index + 1, total: prepared.length, storageKey: audible[index]?.storageKey, words,
                             });
                         },
-                        Math.max(180_000, Math.min(30 * 60_000, prepared.length * 120_000)));
+                        Math.max(180_000, Math.min(30 * 60_000, audible.length * 120_000)));
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     if (/ENOENT|不是内部或外部命令|No module named whisper/i.test(message)) {
@@ -347,9 +366,15 @@ export class SubtitleTranscribeBackend {
                 }
             }
             const transcripts: ClipTranscript[] = [];
-            for (const [index, item] of prepared.entries()) {
+            let audioIndex = 0;
+            for (const item of prepared) {
                 this.assertActive(task.id);
-                const jsonPath = path.join(directory, `clip-${index}.json`);
+                if (item.audioTrack === "absent") {
+                    transcripts.push({ storageKey: item.storageKey, ...(item.mediaSha256 ? { mediaSha256: item.mediaSha256 } : {}),
+                        durationSeconds: item.durationSeconds, audioTrack: "absent", words: [], text: "", language: "", noSpeechProbability: 1, warnings: item.warnings });
+                    continue;
+                }
+                const jsonPath = path.join(directory, `clip-${audioIndex++}.json`);
                 let parsed: ReturnType<typeof parseWhisperJson>;
                 try {
                     parsed = parseWhisperJson(JSON.parse(await readFile(jsonPath, "utf8")));

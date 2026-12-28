@@ -116,6 +116,19 @@ test("ShotEditor 标注字段 action/imagePrompt/transition 可经 patch_directo
     assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { inventedShotField: "x" }), /不允许直接修改字段/);
 });
 
+test("manual quote edit invalidates a derived source anchor without rewriting unrelated metadata", () => {
+    const director = productionOperationContract("set_director_production").operations[0].example.director as DirectorProduction;
+    const anchor = { unit: "utf16", start: 0, end: 6, sourceDigest: "a".repeat(64) };
+    const shot = { id: "SHOT1", sourceQuote: "甲走出房门。", sourceAnchor: anchor, camera: { framing: "MS" } };
+    director.source.shots = [shot];
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { action: "甲走出房门。" });
+    assert.deepEqual(shot.sourceAnchor, anchor);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { sourceAnchor: anchor }), /不允许直接修改字段/);
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { sourceQuote: "甲已经走出房门。" });
+    assert.equal(shot.sourceAnchor, undefined);
+    assert.equal(shot.sourceQuote, "甲已经走出房门。");
+});
+
 test("asset canvas scope is a formal, validated source field that invalidates old compile receipts", () => {
     const director = productionOperationContract("set_director_production").operations[0].example.director as DirectorProduction;
     director.source.asset_plan = [{ asset_id: "ROLE", canvas_scope: "episode" }];

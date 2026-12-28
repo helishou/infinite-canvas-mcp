@@ -17,12 +17,13 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--language", default="Chinese")
     parser.add_argument("--fp16", default="True")
+    parser.add_argument("--device", choices=["cpu"], default=None)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("wavs", nargs="+")
     args = parser.parse_args()
 
     try:
-        model = whisper.load_model(args.model)
+        model = whisper.load_model(args.model, **({"device": args.device} if args.device else {}))
     except Exception as exc:  # noqa: BLE001 - surface actionable runtime failure to the backend task
         print(f"whisper.load_model failed: {exc}", file=sys.stderr, flush=True)
         return 1

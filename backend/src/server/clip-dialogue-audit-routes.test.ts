@@ -8,6 +8,7 @@ import path from "node:path";
 import express from "express";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
+import { PipelineStore } from "../drama/pipeline-store.js";
 import { createStores } from "../stores/index.js";
 import { resolveWhisperRuntime } from "../runtime/subtitle-transcribe.js";
 import { compressStoredJsonText } from "../json-storage.js";
@@ -121,6 +122,17 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     assert.equal((await get(next.taskId, "")).status, 409, "same media key cannot make the previous take current");
     assert.equal((await (await get(next.taskId, "new-take-same-media")).json()).generationLogId, "new-take-same-media");
     assert.equal(count(), 3, "the same audio bytes still reuse the existing transcript");
+    // The same reviewed audio must be reconsidered against an edited silent plan;
+    // absence of planned dialogue can no longer bypass the transcript.
+    db.db.prepare("UPDATE episode_productions SET revision=revision+1, draft_json=? WHERE episode_id='ep'")
+        .run(JSON.stringify({ director: { sourceHash:"draft-silent", source: {...source, utterances: []} } }));
+    const unexpected = await (await post(mediaKey)).json();
+    assert.equal(unexpected.state, "ready");
+    assert.equal(unexpected.report.status, "review");
+    assert.equal(unexpected.report.lines.length, 0);
+    assert.deepEqual(unexpected.report.unmatchedSpeech, [{start:0.1,end:1,text:"出发"}]);
+    assert.equal(invocations, beforeReopen);
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(draft);
     db.db.prepare("UPDATE canvas_nodes SET node_json=json_set(node_json,'$.metadata.segments[0].resultStorageKey','video:replacement') WHERE node_id='h3'").run();
     assert.equal((await get(next.taskId)).status, 409, "a late result must never appear against another selected take");
     assert.equal(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep'").get()?.draft_json, draft);
@@ -278,6 +290,65 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     const durationMismatch = await (await fetch(finalBase + "?taskId=" + singlePending.taskId)).json();
     assert.equal(durationMismatch.segments[0].report.status, "review", "actual duration mismatch cannot be a timing pass");
     assert.match(durationMismatch.segments[0].report.note, /实际时长与记录或计划不符/);
+    // A plan without lines must still have a current actual transcription when
+    // checking either an entire episode or its final MP4.
+    const silentSource = { ...source, utterances: [] };
+    db.db.prepare("UPDATE episode_productions SET revision=revision+1,draft_json=? WHERE episode_id='ep'")
+        .run(JSON.stringify({director:{sourceHash:"draft-silent",source:silentSource,workflow:{finalResource}}}));
+    const silentBatch = await (await post()).json();
+    assert.equal(silentBatch.state,"ready",JSON.stringify(silentBatch));
+    assert.equal(silentBatch.eligible,2);
+    assert.equal(silentBatch.completed,2);
+    assert.equal(silentBatch.segments[0].report.status,"review");
+    assert.equal(silentBatch.segments[1].report.status,"no_dialogue");
+    const silentFinal = await (await fetch(finalBase,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({storageKey:finalKey})})).json();
+    assert.equal(silentFinal.state,"ready",JSON.stringify(silentFinal));
+    assert.equal(silentFinal.segments[0].report.status,"review");
+    assert.ok(silentFinal.segments[0].report.unmatchedSpeech.length > 0);
+    // Automatic review requires the originating successful render, its exact
+    // selected MP4 and the same running pipeline revision. Do not turn a
+    // previously failed ASR receipt into an automatic retry.
+    const prevAuto = process.env.WHISPER_AUTO_AUDIT, prevDevice = process.env.WHISPER_DEVICE;
+    t.after(() => {
+        if (prevAuto === undefined) delete process.env.WHISPER_AUTO_AUDIT; else process.env.WHISPER_AUTO_AUDIT=prevAuto;
+        if (prevDevice === undefined) delete process.env.WHISPER_DEVICE; else process.env.WHISPER_DEVICE=prevDevice;
+    });
+    process.env.WHISPER_AUTO_AUDIT="1"; process.env.WHISPER_DEVICE="cpu";
+    const pipeline = new PipelineStore(path.join(dir,"test.db"));
+    t.after(()=>pipeline.close());
+    pipeline.upsert({dramaId:"drama",status:"running"});
+    const revision=pipeline.get("drama")!.revision;
+    pipeline.enqueue({id:"render-auto",dramaId:"drama",episodeId:"ep",kind:"render",stage:"render",dedupeKey:"render-auto",payload:{autoDialogueAuditRevision:revision}});
+    pipeline.claimById("render-auto");
+    pipeline.markRunning("render-auto","concat-final");
+    pipeline.succeed("render-auto",{taskId:"concat-final",storageKey:finalKey,videos:2});
+    const autoBody={ storageKey:finalKey,automaticRender:{jobId:"render-auto",renderTaskId:"concat-final",storageKey:finalKey,pipelineRevision:revision}};
+    const autoPost = (body: unknown=autoBody) => fetch(finalBase,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    const beforeAuto=invocations;
+    delete process.env.WHISPER_AUTO_AUDIT;
+    assert.equal((await autoPost()).status,409);
+    process.env.WHISPER_AUTO_AUDIT="1";
+    assert.equal((await autoPost({...autoBody,automaticRender:{...autoBody.automaticRender,renderTaskId:"wrong"}})).status,409);
+    assert.equal(invocations,beforeAuto);
+    const [auto, duplicateAuto] = await Promise.all([autoPost().then(r=>r.json()),autoPost().then(r=>r.json())]);
+    assert.equal(auto.state,"pending",JSON.stringify(auto));
+    assert.equal(auto.taskId,duplicateAuto.taskId);
+    assert.equal(invocations,beforeAuto+1);
+    assert.equal(stores.tasks.get(auto.taskId)?.input.device,"cpu");
+    const read = await (await fetch(finalBase+"?storageKey="+encodeURIComponent(finalKey))).json();
+    assert.equal(read.taskId,auto.taskId);
+    assert.equal(read.state,"pending");
+    assert.equal(invocations,beforeAuto+1);
+    stores.tasks.update(auto.taskId,{status:"failed",error:"fixture local ASR failure"});
+    workerId="";
+    const retry = await (await autoPost()).json();
+    assert.equal(retry.state,"unavailable");
+    assert.equal(retry.taskId,auto.taskId);
+    assert.equal(invocations,beforeAuto+1);
+    pipeline.setStatus("drama","paused","manual");
+    assert.equal((await autoPost()).status,409);
+    assert.equal(invocations,beforeAuto+1);
+    assert.equal(pipeline.job("render-auto")?.status,"succeeded");
 
 
 });

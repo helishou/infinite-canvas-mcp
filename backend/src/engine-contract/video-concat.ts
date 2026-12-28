@@ -3,7 +3,7 @@
  * 这类能力属于画布自身（视频拼接、直连渠道上游 API、模型 id 解析），
  * 放在画布内可以不再依赖引擎包；引擎侧改动时需手工同步。
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -132,10 +132,25 @@ export function buildTrimmedConcatArgs(input: {
     return args;
 }
 
+/** Conservative Windows CreateProcessW UTF-16 bound; account for quotes and
+ * worst-case escape expansion without relying on cmd.exe or shell quoting. */
+export function windowsCommandBound(executable: string, args: string[]) {
+    return [executable, ...args].reduce((count, arg) => count + 3 + arg.length + (arg.match(/[\\"]/g)?.length ?? 0), 1);
+}
+
+/** Keep the exact generated graph and all numbered inputs; only change transport. */
+export async function fileBackedConcatArgs(args: string[], graphFile: string, flag: "-/filter_complex" | "-filter_complex_script") {
+    const index = args.indexOf("-filter_complex");
+    if (index < 0 || !args[index+1]) throw new Error("缺少视频合成滤镜");
+    await writeFile(graphFile, args[index+1], {encoding:"utf8", flag:"wx", mode:0o600});
+    return [...args.slice(0,index),flag,graphFile,...args.slice(index+2)];
+}
+
 /** Backend 的 FFmpeg 视频拼接与裁剪服务；任务状态统一写入 TaskStore。 */
 export class VideoConcatBackend {
     private readonly processes = new Map<string, ChildProcess>();
     private readonly executing = new Set<string>();
+    private filterFileFlag?: Promise<"-/filter_complex" | "-filter_complex_script">;
     constructor(private readonly tasks: TaskStore, private readonly ffmpeg = mediaToolPath("ffmpeg"), private readonly events?: EngineEventBus, private readonly media?: MediaStore) {}
     /** 拼接布局：sequence = 首尾相接；adaptive 根据首路视频方向选用横向或纵向并排。 */
     private static layout(value: unknown): "sequence" | "hstack" | "vstack" | "adaptive" { return value === "hstack" || value === "vstack" || value === "adaptive" ? value : "sequence"; }
@@ -325,7 +340,7 @@ export class VideoConcatBackend {
             else {
                 const durations = Array.isArray(task.input.durations) ? task.input.durations.map((value) => Number(value) || 0) : [];
                 if (durations.length === inputs.length && durations.some((value) => value > 0)) {
-                    const sources = await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations, verification);
+                    const sources = await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations, inputDirectory, verification);
                     if (sources.spec) proof = verifySequenceOutput(await this.probe(output),sources.probes,durations,sources.spec);
                 } else {
                     const concatList = path.join(os.tmpdir(), `video-concat-${crypto.randomUUID()}.txt`);
@@ -388,7 +403,7 @@ export class VideoConcatBackend {
         return this.spawnFfmpeg(taskId, args);
     }
     /** 顺序拼接 + 按段声明时长裁齐（见 buildTrimmedConcatArgs 的契约说明）。 */
-    private async runSequenceTrimmedFfmpeg(taskId: string, inputs: string[], output: string, longEdge: number, durations: number[], verification?: VerifiedSequence) {
+    private async runSequenceTrimmedFfmpeg(taskId: string, inputs: string[], output: string, longEdge: number, durations: number[], inputDirectory: string, verification?: VerifiedSequence) {
         const probes = await Promise.all(inputs.map((file) => this.probe(file)));
         if (verification) for (const [i,p] of probes.entries()) {
             const expected = verification.nativeFrames[i];
@@ -407,7 +422,13 @@ export class VideoConcatBackend {
             frame:{width:even(longEdge>0 ? (first.width>=first.height ? longEdge : longEdge*first.width/first.height) : first.width),
                 height:even(longEdge>0 ? (first.width>=first.height ? longEdge*first.height/first.width : longEdge) : first.height)},
         } : undefined);
-        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output, verification:spec, cropNativePadding:Boolean(verification) }));
+        const inline = buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output, verification:spec, cropNativePadding:Boolean(verification) });
+        // The private input snapshot directory is already protected and removed by execute().
+        // Long episodes otherwise exceed CreateProcessW before FFmpeg starts.
+        const flag = await this.concatFilterFileFlag();
+        const args = await fileBackedConcatArgs(inline, path.join(inputDirectory,"timeline-filter.txt"), flag);
+        this.assertActive(taskId);
+        await this.spawnFfmpeg(taskId, args);
         return {probes,spec};
     }
     /**
@@ -483,7 +504,20 @@ export class VideoConcatBackend {
             });
         });
     }
+    private concatFilterFileFlag() {
+        return this.filterFileFlag ??= new Promise<"-/filter_complex" | "-filter_complex_script">((resolve, reject) => {
+            // Inspect the installed executable's own option help, not a hard-coded version.
+            execFile(this.ffmpeg, ["-hide_banner","-h","full"], {maxBuffer: 8*1024*1024, timeout:15000}, (error, stdout, stderr) => {
+                if (error) { this.filterFileFlag = undefined; reject(error); return; }
+                const help = stdout + stderr;
+                resolve(help.includes("-/filter_complex") || !help.includes("-filter_complex_script") ? "-/filter_complex" : "-filter_complex_script");
+            });
+        });
+    }
     private spawnFfmpeg(taskId: string, args: string[]) {
+        if (process.platform === "win32" && windowsCommandBound(this.ffmpeg,args) > 32767)
+            return Promise.reject(new Error("视频合成输入路径过长，超过 Windows 进程参数限制；未启动 FFmpeg"));
+
         return new Promise<void>((resolve, reject) => {
             const child = spawn(this.ffmpeg, args, { stdio: ["ignore", "ignore", "pipe"] });
             this.processes.set(taskId, child);
