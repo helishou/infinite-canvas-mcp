@@ -840,6 +840,20 @@ export class EpisodeProductionService {
                 // 共享定妆图的原始任务在首个出图分集。沿来源画布、角色 ID、原始任务和图片字节核对，
                 // 不把消费分集当成出图分集，也不接受仅凭同名角色或同一 storageKey 的跨集引用。
                 const sharedResult = (() => {
+                    // 共享画布智能出图的任务归属 config 节点，角色卡是已归档结果的使用者。
+                    if (sharedSource && task?.projectId && task.projectId === sharedSource.sourceProjectId
+                        && node.type === "character" && binding.selection?.mode === "node_selection"
+                        && metadata.storageKey === storageKey) {
+                        const context = productionCanvasContext(this.db, productionCanvasId);
+                        if (context.sharedAssetCanvasId !== task.projectId || context.dramaId !== sharedSource.dramaId) return false;
+                        const nodes = clipRows(this.db.getCanvasProject(task.projectId)?.nodes);
+                        const actor = nodes.find(item => item.type === "character" && item.id === sharedSource.sourceNodeId);
+                        return actor?.metadata?.storageKey === storageKey
+                            && clipRows(actor.metadata.characterImages).some(image => image.storageKey === storageKey
+                                && image.generationTaskId === generationTaskId && (!image.sha256 || image.sha256 === digest))
+                            && nodes.some(item => item.type === "config" && item.id === task.nodeId
+                                && item.metadata?.generationTaskId === generationTaskId && item.metadata.storageKey === storageKey);
+                    }
                     if (!task?.projectId || task.projectId === projectId || node.type !== "character"
                         || (!sharedSource && metadata.productionAssetId !== assetId) || metadata.storageKey !== storageKey
                         || slot.sha256 !== digest || binding.selection?.mode !== "node_selection") return false;

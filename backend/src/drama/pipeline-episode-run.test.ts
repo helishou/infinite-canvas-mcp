@@ -966,6 +966,7 @@ test("62-member isolated scope with 46 successes, archived failed attempts and l
         const jobs=videoJobs(f.store);const renderId=`${DRAMA}:${EPISODE}:render`;
         for(const [i,row] of jobs.entries()){
             if(i<46)f.store.succeed(row.id,{storageKey:"video:s"+i});
+            else if(i<55)f.store.fail(row.id,"VIDEO_WORKFLOW_UNVERIFIED: prior take, no submission");
             else if(i<61)f.store.fail(row.id,i%2===0?"ENGINE_VIDEO_RECEIPT_ARCHIVED: local attempt closed":"definitive task failure");
             else f.store.fail(row.id,"ENGINE_VIDEO_STATUS_UNVERIFIED: still unknown");
         }

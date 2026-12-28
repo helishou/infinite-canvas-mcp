@@ -101,6 +101,37 @@ test("角色主图可以追溯到同画布流水线结果节点，错误的任�
     assert.throws(() => service.resolveSubjectPictureInputs("ep", director), /成功任务和归档结果/);
 });
 
+test("共享画布智能出图登记到角色卡后可跨节点使用，拒绝错配任务和归档", t => {
+    const storageKey = "image:look-a", bytes = Buffer.from("shared smart portrait");
+    const image = { storageKey, generationTaskId: "smart-portrait" };
+    let db!: BackendDatabase, library = "";
+    const service = fixture(t, false, (database, dir) => {
+        db = database;
+        const filePath = path.join(dir, "portrait.png");
+        fs.writeFileSync(filePath, bytes);
+        db.upsertMediaFile({ storageKey, filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: null, createdAt: new Date().toISOString() });
+        library = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
+        db.applyCanvasProjectOperations(library, undefined, [
+            { type: "add_node", nodeType: "config", id: "smart", metadata: image },
+            { type: "add_node", nodeType: "character", id: "shared", metadata: {
+                storageKey, characterImages: [image], characterPrimaryIndex: 0, sharedLibraryAssetId: "A1" } },
+        ], { runtimeWrite: true });
+        db.createTask(image.generationTaskId, "canvas-image", { projectId: library, nodeId: "smart" }, {});
+        db.updateTask(image.generationTaskId, { status: "succeeded", result: { media: [{ storageKey }] } });
+    });
+    service.get("ep");
+    const director = directorV2(), src = director.source as Record<string, any>;
+    src.asset_plan[0].sharedSource = { dramaId: "drama", sourceProjectId: library, sourceNodeId: "shared", assetId: "A1" };
+    src.subject_registry[0].pictureBindings[0].sourceNode = { projectId: library, nodeId: "shared" };
+    const resolve = () => service.resolveSubjectPictureInputs("ep", director).assets.A1;
+    assert.equal(resolve().sha256, createHash("sha256").update(bytes).digest("hex"));
+    db.updateTask(image.generationTaskId, { result: { media: [{ storageKey: "image:other" }] } });
+    assert.throws(resolve, /成功任务和归档结果/);
+    db.updateTask(image.generationTaskId, { result: { media: [{ storageKey }] } });
+    db.applyCanvasProjectOperations(library, undefined, [{ type: "update_node", id: "smart", metadata: { generationTaskId: "other" } }], { runtimeWrite: true });
+    assert.throws(resolve, /成功任务和归档结果/);
+});
+
 test("跨集角色图沿共享源反查原始任务，不接受别的角色借用同一图片", t => {
     const storageKey = "image:look-a", bytes = Buffer.from("shared portrait");
     const image = { storageKey, generationTaskId: "portrait", sha256: createHash("sha256").update(bytes).digest("hex") };

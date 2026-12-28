@@ -136,17 +136,23 @@ export function enrichDecisionScenes(scenes: ChapterScenePlan[], input: Pick<Lay
     };
     const charByName = uniqueNames(input.characterRefs || []);
     const propByName = uniqueNames(input.propRefs || []);
-    const sceneByName = uniqueNames(input.sceneRefs || input.environments || []);
+    const sceneByName = uniqueNames(input.sceneRefs?.length ? input.sceneRefs : input.environments || []);
     return scenes.map(scene => ({
         ...scene,
         beats: scene.beats.map(beat => {
             // 台词提及、标题和画外音不等于同框。动作与画面两栏都可能单独列出旁听者。
-            const text = [beat.action, beat.visual, beat.imagePrompt].join(" ").replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, "");
+            const text = [beat.action, beat.visual, beat.imagePrompt].map(field =>
+                (field || "").replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu, "")).join("\n");
+            const clauses = text.split(/[，。；！？\n]/u);
             const charIds = new Set(beat.characterIds || []);
             for (const [name, id] of charByName) {
                 if (beat.offscreenCharacterIds?.includes(id)) continue;
-                const visible = text.split(/[，。；！？\n]/u).some(part => part.includes(name)
-                    && !/画外音|画外声|未出镜|不在场|提到|谈起|说起|没有出场/.test(part));
+                const visible = clauses.some(part => {
+                    const at = part.indexOf(name);
+                    if (at < 0 || /画外音|画外声|广播声|未出镜|不在场|提到|谈起|说起|没有出场/.test(part)) return false;
+                    // “远处是某人去年建的房子”仅描述物件归属，另有出镜动作时仍按动作补齐。
+                    return !/^(?:去年|前年|当年|曾经|以前|过去)[^，。；！？]*的.+/u.test(part.slice(at + name.length));
+                });
                 if (visible || (beat.speaker === name && !/画外音|画外声|广播声|未出镜/.test(text))) charIds.add(id);
             }
             const propIds = new Set(beat.propIds || []);

@@ -38,6 +38,16 @@ test("补齐同框旁听者及场景，台词提到的人和道具不自动入�
     assert.deepEqual(scene.beats[0].propIds, ["map"]);
     assert.equal(scene.beats[0].sceneId, "room");
 });
+test("广播声与旁听者分栏时保留无对白动作，不把大棚主人和播音者挂进画面", () => {
+    const [scene] = enrichDecisionScenes([{ sceneKey: "notice", sceneName: "公告栏", environmentId: "notice",
+        beats: [{ title: "公示", action: "支书画外音", visual: "老赵默数分红比例",
+            imagePrompt: "远景是老张去年先试种的那座小草莓大棚", speaker: "支书", dialogue: "请看公告。", seconds: 6 }] }],
+        { characterRefs: ["支书", "老赵", "老张"].map(name => ({ id: name, name })),
+          sceneRefs: [], environments: [{ id: "notice", name: "公告栏" }] });
+    assert.deepEqual(scene.beats[0].characterIds, ["老赵"]);
+    assert.equal(scene.beats[0].sceneId, "notice");
+});
+
 const input: LayeredInput = {
     chapterTitle: "第 5 集 · 山神庙",
     chapterBody: "第一段：刀客推门而入，少年抬起头。\n第二段：雨停月出，两人对视。\n\n【小说原文·台词必须逐字从这里提取到 beat 的 dialogue/speaker，不得改写或遗漏引号内的对白】\n刀客说：「你终于来了。」少年答：「我等了三年。」",

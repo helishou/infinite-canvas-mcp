@@ -2312,12 +2312,18 @@ export class DramaPipeline {
                     const found = (data.renderTargets as string[]).map(id => current.get(id));
                     if (!found.length || found.some(row => !row || runOperation(this.store.jobPayload(row)) !== operation)) return;
                     const members = found as JobRow[];
+                    // 已有确定失败或已归档的尝试时，本轮合成无法完成。旧选片的只读核验
+                    // 不代表有生成在途，不能连带占住其它集。仍保留未知受理回执保护。
+                    const terminalFailure = members.some(row => row.status === "failed"
+                        && (archivedVideoFailure(row.error) || !jobRetryBlockReason(row)));
+                    const historicalOnly = (row: JobRow) => terminalFailure && isWorkflowVerificationFailure(row)
+                        && !hasSubmission(row, this.store.jobPayload(row));
                     if (members.some(row => !["succeeded", "failed", "queued"].includes(row.status)
                         || row.status === "queued" && hasSubmission(row, this.store.jobPayload(row))
                         // Archived is a terminal local attempt, not evidence that
                         // the engine generated nothing. Never re-submit it, but
                         // it cannot keep the temporary episode scope alive.
-                        || (jobRetryBlockReason(row) && !archivedVideoFailure(row.error)))) return;
+                        || (jobRetryBlockReason(row) && !archivedVideoFailure(row.error) && !historicalOnly(row)))) return;
                     const failures = members.filter(row => row.status === "failed");
                     if (!failures.length) return;
                     const pending = members.filter(row => row.status === "queued");

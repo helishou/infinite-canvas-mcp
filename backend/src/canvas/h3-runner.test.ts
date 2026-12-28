@@ -1172,6 +1172,9 @@ test("正文不变式允许引用编号映射与显式合图说明，拒绝任�
     assert.equal(normalizePromptInvariant("subject_definitions:/n<subject 1> is Mu Li in <Picture 4>."),
         normalizePromptInvariant("subject_definitions:/n<Subject 1> is Mu Li in <Picture 1>."));
     assert.doesNotThrow(() => assertPromptBodyInvariant(saved, saved.replace("<Picture 2>", "<Picture 5>")));
+    assert.doesNotThrow(() => assertPromptBodyInvariant("<Subject 1>和<Subject 2>对坐", "<Subject 1> 和<Subject 2> 对坐"));
+    assert.throws(() => assertPromptBodyInvariant("<Subject 1>对坐", "<Subject 1> 站起"), /PROMPT_BODY_MUTATED/);
+    assert.throws(() => assertPromptBodyInvariant("<d><Subject 1>对坐</d>", "<d><Subject 1> 对坐</d>"), /PROMPT_BODY_MUTATED/);
     assert.doesNotThrow(() => assertPromptBodyInvariant(saved, saved + "A single submitted image is a composite storyboard sheet.", "A single submitted image is a composite storyboard sheet."));
     assert.throws(() => assertPromptBodyInvariant(saved, saved + "wears the outfit from <Picture 3>."), /PROMPT_BODY_MUTATED/);
     assert.throws(() => assertPromptBodyInvariant(saved, saved.replace("walks", "runs")), /PROMPT_BODY_MUTATED/);

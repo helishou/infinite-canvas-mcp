@@ -1,4 +1,4 @@
-import { compileReferenceSubmission, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, mapH3PromptOutsideDialogue, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { remapCompositePrompt, storyboardCompositeDirective, storyboardCompositePlan } from "./storyboard-composite.js";
 import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 
@@ -91,7 +91,10 @@ const PROMPT_TAG = /<\s*(subject|picture|video|audio)\s+(\d+)\s*>/giu;
 
 /** 把标签大小写/空格与引用编号归一，只比较正文文字与引用结构；编号映射、重复场景槽位折叠均属合法。 */
 export function normalizePromptInvariant(prompt: string) {
-    return String(prompt || "").replace(PROMPT_TAG, (_marker, kind: string) => `<${kind[0].toUpperCase()}${kind.slice(1).toLowerCase()} @>`);
+    // 与 compileReferenceSubmission 一致，只归一对白外的 Subject 标签边界。
+    return mapH3PromptOutsideDialogue(String(prompt || ""), part => part
+        .replace(PROMPT_TAG, (_marker, kind: string) => `<${kind[0].toUpperCase()}${kind.slice(1).toLowerCase()} @>`)
+        .replace(/(<Subject @>)(?=[\p{L}\p{N}(])/gu, "$1 "));
 }
 
 /** 保存正文即最终正文：除引用编号映射、旧编译器说明清理和显式合图槽位说明外，任何文字改写直接拒绝。 */
