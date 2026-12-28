@@ -144,6 +144,9 @@ test("跨集角色图沿共享源反查原始任务，不接受别的角色借�
         const library = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
         const ref = { dramaId: "drama", sourceProjectId: library, sourceNodeId: "shared", assetId: "A1" };
         const meta = { productionAssetId: "A1", storageKey, characterImages: [image], characterPrimaryIndex: 0 };
+        db.upsertAssetRecord({ id: "A1", kind: "character", title: "人物", coverUrl: "", tags: [], folderId: null,
+            dramaId: "drama", source: "production-shared", note: null, data: {}, metadata: { sharedAssetSource: ref },
+            createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
         db.applyCanvasProjectOperations(library, undefined, [{ type: "add_node", nodeType: "character", id: "shared",
             metadata: { ...meta, sharedLibraryAssetId: "A1" } }], { runtimeWrite: true });
         db.createCanvasProject({ id: "origin", nodes: [], connections: [] });
@@ -163,6 +166,7 @@ test("跨集角色图沿共享源反查原始任务，不接受别的角色借�
     // 消费分集已登记新目录 ID，原始出图分集保留历史 ID，但共享节点本身没有换。
     const sourceProjectId = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
     const sharedSource = { dramaId: "drama", sourceProjectId, sourceNodeId: "shared", assetId: "catalog-v2" };
+    db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','asset','','catalog-v2','A1','fixture verified historical catalog')").run();
     const migrated = directorV2();
     const src = migrated.source as Record<string, any>;
     Object.assign(src.asset_plan[0], { id: sharedSource.assetId, sharedSource });

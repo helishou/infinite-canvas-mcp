@@ -71,6 +71,7 @@ export async function checkStudioFinal(page, origin, theme) {
             auditRequests.push(request.method());
             return route.fulfill({ json: {
                 ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, total: 3, completed: 1, eligible: 1, segments: [{ targetId: "A", storageKey: key, plan: [], message: "已按当前制作稿核对",
+                repairEvidence: {taskId: "audit-fixture", evidenceToken: "revision-" + revision},
                 report: { status: "review", note: "", lines: [{ id: "u1", text: source.utterances[0].text, status: "matched",
                     expectedStart: 0, expectedEnd: 3.5, heardStart: 0, heardEnd: 3.5, heardText: "", message: "",
                     reviewCues: [{ kind: "intra_line_gap", start: 0.8, end: 3.0 }] }] } }],
@@ -363,6 +364,8 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.deepEqual(auditRequests, []);
     await audit.click();
     await dialog.getByText(oldLine, { exact: true }).waitFor();
+    const localRepair = dialog.getByRole("button", { name: "返修本段…" });
+    await localRepair.waitFor();
     await dialog.getByText(/0\.80.*3\.00.*句内识别词间隔较长/).waitFor();
     const auditVideo = dialog.locator("video");
     // The closed cut-point modal keeps its video mounted; only poll the visible dialogue player.
@@ -374,7 +377,8 @@ export async function checkStudioFinal(page, origin, theme) {
     }, { once: true }));
     await dialog.getByRole("button", { name: "复听此处" }).click();
     await dialog.locator("video[data-audit-seek]").waitFor({ timeout: 10_000 });
-    assert.ok(Math.abs(await auditVideo.evaluate(v => Number(v.dataset.auditSeek)) - 0.55) < 0.12, "review the gap with pre-roll, not the beginning of its line");
+    const actualSeek = await auditVideo.evaluate(v => Number(v.dataset.auditSeek));
+    assert.ok(Math.abs(actualSeek - 0.55) < 0.12, `review the gap with pre-roll, not the beginning of its line (observed ${actualSeek})`);
     // A workflow-only revision must preserve a valid report, with zero audit reads or writes.
     const previousStatus = await panel.locator("[data-studio-final-status]").textContent();
     revision++;
@@ -382,6 +386,8 @@ export async function checkStudioFinal(page, origin, theme) {
     await notifyClipChange();
     await page.waitForFunction(previous => document.querySelector("[data-studio-final-status]")?.textContent !== previous, previousStatus, { timeout: 10_000 });
     await dialog.getByText(oldLine, { exact: true }).waitFor();
+    await localRepair.waitFor({state:"hidden"});
+    await dialog.getByRole("button", { name: "核对当前版本" }).waitFor();
     assert.deepEqual(auditRequests, ["POST"]);
     // Editing the actual source instantly hides the old text, but rechecking is explicit.
     sourceHash = "draft-B"; revision++;

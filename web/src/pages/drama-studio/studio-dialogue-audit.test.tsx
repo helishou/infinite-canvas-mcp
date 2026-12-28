@@ -54,3 +54,12 @@ test("local repair locates only the exact current formal segment, never a final 
     assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},["s2","s2"],"segments"),undefined);
     assert.equal(dialogueAuditRepairTarget({...row,report:report("review")},targets,"final"),undefined);
 });
+
+test("dialogue review remains bound to the source hash, with revision fallback for old drafts", async () => {
+    const { dialogueSourceMatches } = await import("./studio-dialogue-audit");
+    assert.equal(dialogueSourceMatches("draft-A", 2, { sourceHash: "draft-A", revision: 1 }), true);
+    assert.equal(dialogueSourceMatches("draft-A", 2, { sourceHash: "draft-B", revision: 2 }), false);
+    assert.equal(dialogueSourceMatches("draft-A", 2, { revision: 2 }), false);
+    assert.equal(dialogueSourceMatches(undefined, 2, { revision: 1 }), false);
+    assert.equal(dialogueSourceMatches(undefined, 2, { revision: 2 }), true);
+});
