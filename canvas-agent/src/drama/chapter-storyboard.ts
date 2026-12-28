@@ -369,44 +369,40 @@ export function planStoryboardWriteOps(input: {
             plan = planChapterStoryboard(planningInput);
     }
     const environmentId = String(input.scene.environmentId || "").trim();
-    // 分段对齐：pacing 会把 5s hint 拉长到 7s 左右，贪心装箱就会切出比目标更多的段。
-    // 有目标段数时先按「每段均分镜数」收窄单镜时长，再重新装箱，让段数正好等于目标。
+    // A requested number of Clips is a partition constraint, not permission
+    // to speed up dialogue, truncate actions, or change authored frame timing.
     const target = input.clipIds?.length ?? input.clipCount;
-    if (target && plan.shots.length >= target) {
-        const maxFrames = Math.min(15*fps, Math.round((planningInput.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps));
-        const per = Math.ceil(plan.shots.length / target);
-        const each = Math.floor(maxFrames / per);
-        if (each >= Math.round(0.5 * fps)) {
-            let changed = false;
-            for (const shot of plan.shots) {
-                if (shot.duration_frames > each) {
-                    shot.duration_frames = each;
-                    shot.duration_seconds = Number((each / fps).toFixed(3));
-                    changed = true;
-                }
-            }
-            if (changed) {
-                // 按目标段数等分镜数（前 remainder 段各多一镜），比贪心更不容易多切一段。
-                const base = Math.floor(plan.shots.length / target);
-                const remainder = plan.shots.length % target;
-                const groups: PlannedShot[][] = [];
-                let cursor = 0;
-                for (let index = 0; index < target; index += 1) {
-                    const size = base + (index < remainder ? 1 : 0);
-                    groups.push(plan.shots.slice(cursor, cursor + size));
-                    cursor += size;
-                }
-                if (groups.every(group => group.length > 0)) {
-                    const mode = plan.segments[0]?.mode ?? "Ref2VA";
-                    plan.segments = groups.map((group, index) => ({
-                        id: plan.segments[index]?.id ?? stableId("clip", input.chapterId, environmentId, group.map(shot => shot.id).join(",")),
-                        shot_ids: group.map(shot => shot.id),
-                        mode,
-                    }));
-                    plan.diagnostics.push(`已按 ${target} 段目标把单镜时长收窄到 ${(each / fps).toFixed(1)}s 并等分装箱`);
+    if (target && plan.segments.length !== target) {
+        const shots = plan.shots;
+        const maxFrames = 15 * fps, minFrames = 4 * fps;
+        const preferredFrames = Math.min(maxFrames, storyboardClipFrames(planningInput.clipSeconds, fps));
+        // Dynamic programming over contiguous Shot ranges, retaining all frames.
+        // Prefer lengths close to the target; ties preserve the earliest cut.
+        const dp = Array.from({length:target+1},()=>new Map<number,{cost:number; cuts:number[]}>());
+        dp[0].set(0,{cost:0,cuts:[]});
+        for(let count=1;count<=target;count++) {
+            for(const [start,prior] of dp[count-1]) {
+                let frames=0;
+                for(let end=start+1;end<=shots.length;end++) {
+                    frames+=shots[end-1].duration_frames;
+                    if(frames>maxFrames) break;
+                    if(frames<minFrames) continue;
+                    const cost=prior.cost+(frames-preferredFrames)**2;
+                    const best=dp[count].get(end);
+                    if(!best||cost<best.cost) dp[count].set(end,{cost,cuts:[...prior.cuts,end]});
                 }
             }
         }
+        const exact=dp[target].get(shots.length);
+        if(!exact) throw new Error(`STORYBOARD_WRITE_CLIP_IDS_MISMATCH: ${target} 段无法在不压缩镜头与对白的情况下满足 4–15 秒；当前自然分段 ${plan.segments.length} 段，请调整 Clip 分组或重建场次`);
+        const mode=plan.segments[0]?.mode ?? "Ref2VA";
+        let begin=0;
+        plan.segments=exact.cuts.map(end=>{
+            const shot_ids=shots.slice(begin,end).map(shot=>shot.id);
+            begin=end;
+            return {id:stableId("clip",input.chapterId,environmentId,shot_ids.join(",")),shot_ids,mode};
+        });
+        plan.diagnostics.push(`保持原镜头时长和对白，按 ${target} 段目标重新分组`);
     }
     const planned = toSceneStoryboardOps(plan, new Map([[environmentId, input.sceneId || environmentId]]));
     const ops = input.opType === "rebuild_director_scene_storyboard"

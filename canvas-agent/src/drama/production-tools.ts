@@ -56,7 +56,7 @@ const storyboardWrite = z.object({
     dialogueMode: z.enum(["dense", "standard", "sparse", "custom"]).optional().describe("对白密度档；影响台词撑长镜头的拟合。省略按 standard"),
     clipSeconds: z.number().positive().max(15).optional(),
     clipIds: z.array(z.string().min(1)).optional().describe("已有场次原有的 Clip ID 顺序；重建该场时必须与现有集合一致（后端 SCENE_STORYBOARD_SEGMENTS）"),
-    clipCount: z.number().int().positive().max(30).optional().describe("目标 Clip 段数；省略时取 clipIds 长度。工具会反解 clipSeconds，让分段数刚好等于它，调用方不必自己凑"),
+    clipCount: z.number().int().positive().max(30).optional().describe("目标 Clip 段数；省略时取 clipIds 长度。仅调整分组，不压缩镜头或台词；无法安全分组时明确拒绝"),
     mode: z.enum(["replace", "rebuild"]).default("replace").describe("replace=只换镜并保留该场原 Clip 集合；rebuild=整场重建（可改分段数，代价是该场原镜头与 Clip 记录被替换）"),
     dryRun: z.boolean().default(false),
 }).strict();
@@ -73,6 +73,7 @@ function planStoryboardWrite(input: StoryboardWriteInput) {
         sceneId: input.scene.sourceSceneId,
         opType: input.mode === "rebuild" ? "rebuild_director_scene_storyboard" : "replace_director_scene_storyboard",
         clipIds: input.clipIds,
+        clipCount: input.clipCount,
         fitClipCount: input.clipCount ?? input.clipIds?.length,
     });
 }
