@@ -15,7 +15,7 @@ import {
     confirmationOf, extractParams, H3_DEFAULT_SELECTED_VIDEO_MODEL, normalizeTaskMode, recordOf,
     type H3Plan, type H3Ref, type H3RunInput, type H3Segment,
 } from "./h3-run-input.js";
-import { continuationFields, h3VideoSettings, projectH3Pictures, selectH3References, videoModelReferences } from "./h3-video-request.js";
+import { continuationFields, h3VideoSettings, projectH3Pictures, projectH3AuxiliaryReferences, selectH3References, videoModelReferences } from "./h3-video-request.js";
 import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { workflowPinFor } from "./workflow-revision-pin.js";
@@ -31,7 +31,7 @@ type RunHooks = {
 
 /** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
 export function projectH3Submission(
-    { project, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean; legacySceneIdentity?: boolean },
+    { project, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyAuxiliaryReferences }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean; legacySceneIdentity?: boolean; legacyAuxiliaryReferences?: boolean },
     params: Record<string, unknown>, aiConfigForAudioLimit: unknown, previous?: H3Segment,
 ) {
     if (project.h3BoundaryIndex && recordOf(segment.productionClipProjection).targetId &&
@@ -66,7 +66,12 @@ export function projectH3Submission(
     if (useTailFrame && pictures.images.length >= 9) {
         throw new Error("追加尾帧参考后图片超过 MiniMax H3 的 9 张上限，请减少下一段的其他图片参考");
     }
-    const selected = { ...modelSelection, imageRefs: pictures.images };
+    const auxiliary = projectH3AuxiliaryReferences(refs, modelSelection, pictures.prompt);
+    if (legacyAuxiliaryReferences && auxiliary.prompt !== pictures.prompt) {
+        throw Object.assign(new Error("旧排队任务的音视频编号与实际提交槽位不一致，请重新预检后生成此 Clip"),
+            { code: "H3_AUXILIARY_REFERENCE_CONFLICT" });
+    }
+    const selected = { ...modelSelection, imageRefs: pictures.images, audioRefs: auxiliary.audioRefs, videoRefs: auxiliary.videoRefs };
     const imageSlots = new Map(selected.imageRefs.map((ref, index) => [ref.id, index + 1]));
     const subjectMap = compilation.subjectMap.flatMap(row => {
         const actualPictures = row.pictures.flatMap(slot => {
@@ -78,13 +83,13 @@ export function projectH3Submission(
     });
     // 保存正文即最终正文：尾帧首状态、视觉风格与场景色卡已在撰写期写入，
     // 运行时只做引用编号映射与显式合图槽位说明，其余文字改写一律拒绝。
-    assertPromptBodyInvariant(String(segment.prompt || ""), pictures.prompt,
+    assertPromptBodyInvariant(String(segment.prompt || ""), auxiliary.prompt,
         composite ? storyboardCompositeDirective(composite) : undefined);
     // 尾帧参考在运行时才追成最后一个图片槽位；保存正文里没有写它的承接文字时，按实际槽位补尾帧三件套。
     // 撰写期已经写好（无 <Picture N> 的承接段，或已补过的三件套）则原样保留，不重复。
     const promptFor = (segmentIndex?: number, tailImageOrdinal?: number) => {
-        if (tailImageOrdinal === undefined || previous?.tailFrameContinuation !== true) return pictures.prompt;
-        return withTailFramePrompt(pictures.prompt, `Clip ${segmentIndex ?? ""}`, tailImageOrdinal);
+        if (tailImageOrdinal === undefined || previous?.tailFrameContinuation !== true) return auxiliary.prompt;
+        return withTailFramePrompt(auxiliary.prompt, `Clip ${segmentIndex ?? ""}`, tailImageOrdinal);
     };
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.

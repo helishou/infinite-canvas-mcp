@@ -141,6 +141,7 @@ export class H3RunPlanner {
             // silently collapse additional Picture slots after the user previews a Clip.
             // Even a sheet without scene candidates uses the new authored-order mapping.
             plan.sceneIdentityVersion = 2;
+            plan.auxiliaryReferenceVersion = 1;
             if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];
@@ -187,7 +188,7 @@ export class H3RunPlanner {
                 const detail = error as { code?: string; issues?: Array<{ code: string; message: string }> };
                 const identity = detail.issues?.filter(row => [REFERENCE_PROMPT_IDENTITY_ISSUE, "prompt_subject_reference_conflict", "shot_outfit_directive_conflict", "shot_outfit_prompt_stale"].includes(row.code)) || [];
                 if (identity.length) identity.forEach(row => issue(row.code, row.message));
-                else issue(detail.code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message);
+                else issue(detail.code && ['H3_PICTURE_LIMIT_CONFLICT', 'H3_AUDIO_REFERENCE_CONFLICT', 'H3_VIDEO_REFERENCE_CONFLICT'].includes(detail.code) ? detail.code : 'REFERENCE_INVALID', (error as Error).message);
             }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;

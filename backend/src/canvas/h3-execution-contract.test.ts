@@ -1,5 +1,5 @@
 import { normalizeInput } from "./h3-run-input.js";
-import { h3VideoSettings } from "./h3-video-request.js";
+import { h3VideoSettings, projectH3AuxiliaryReferences, selectH3References } from "./h3-video-request.js";
 import { referencePromptEditPatch, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { projectH3Submission } from "./h3-child-submission.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
@@ -457,6 +457,54 @@ test("batch preflight counts unique Clips, distinguishes mixed results and does 
     const frozen = new H3RunPlanner(stores).prepare(normalizeInput({ ...input, expectedPlanHash: mixed.planHash }), () => {}).runPlan;
     assert.deepEqual(frozen.plans.map(plan => plan.segmentId), ['b']);
     assert.equal(stores.tasks.list().length, 0);
+});
+
+test("H3 audio cap never silently drops a cited sample or sends a stale Audio ordinal", t => {
+    const refs = ["a", "b"].map(id => ({ id, assetId: id, label: "<Audio " + (id === "a" ? 1 : 2) + ">",
+        mediaType: "audio", role: "audio_reference", storageKey: "audio:" + id, enabled: true }));
+    const config = { videoModel: "engine::speech", channels: [{ id: "engine", models: [{ name: "speech", capability: "video", maxAudios: 1 }] }] };
+    const saved = { id: "a", taskMode: "ref2va", prompt: "Use <Audio 2> for speech.", referenceBindings: refs };
+    const { stores, runner } = fixture(t, saved);
+    stores.settings.set("ai.config", config);
+    const request = { projectId: "p", nodeId: "n", segmentId: "a" };
+    assert.ok(runner.preview(request).diagnostics.some(issue => issue.code === "H3_AUDIO_REFERENCE_CONFLICT"));
+    assert.throws(() => runner.start(request), /Audio 2/);
+    assert.equal(stores.tasks.list().length, 0);
+    const project = stores.projects.get("p")!;
+    const params = { taskMode: "ref2va", selectedVideoModel: "engine::speech" };
+    const good = { ...saved, prompt: "Use <Audio 1>. <d>Say <Audio 2></d>" };
+    const projected = projectH3Submission({ project, segment: good, defaults: {}, sceneDigest: () => undefined }, params, config);
+    assert.deepEqual(projected.selected.audioRefs.map(ref => [ref.id, ref.token]), [["a", "<Audio 1>"]]);
+    assert.equal(projected.promptFor(0), good.prompt);
+});
+
+test("voice policy reorders surviving Audio citations by binding, not by shared archive; unsupported video citations block", () => {
+    const one = { id: "voice1", groupId: "g1", type: "audio", token: "<Audio 1>", label: "<Audio 1> A", storageKey: "audio:shared" };
+    const two = { id: "voice2", groupId: "g2", type: "audio", token: "<Audio 2>", label: "<Audio 2> B", storageKey: "audio:shared" };
+    const video = { id: "clip", type: "video", token: "<Video 1>", label: "<Video 1>", storageKey: "video:clip" };
+    const all = [one, two, video];
+    const selection = selectH3References({ audioReferenceMode: "auto", autoVoiceGroupIds: ["g2"] }, all, "ref2va", "engine::x", {});
+    const text = "B uses <Audio 2> over <Video 1>. <d>Literal <Audio 2> and <Video 1></d>";
+    const result = projectH3AuxiliaryReferences(all, selection, text);
+    assert.deepEqual(result.audioRefs.map(ref => [ref.id, ref.token, ref.label]), [["voice2", "<Audio 1>", "<Audio 1> B"]]);
+    assert.equal(result.prompt, "B uses <Audio 1> over <Video 1>. <d>Literal <Audio 2> and <Video 1></d>");
+    assert.throws(() => projectH3AuxiliaryReferences(all, selection, "A uses <Audio 1>"), /Audio 1/);
+    const noVideo = selectH3References({}, all, "i2v", "engine::x", {});
+    assert.throws(() => projectH3AuxiliaryReferences(all, noVideo, "Use <Video 1>"), /Video 1/);
+});
+
+test("a legacy queued projection refuses to change an accepted auxiliary ordinal", () => {
+    const refs = ["a", "b"].map((id, i) => ({ id, assetId: id, label: `<Audio ${i + 1}>`, role: "audio_reference",
+        mediaType: "audio", storageKey: `audio:${id}`, enabled: true,
+    }));
+    // Non-group audio cap still blocks cited missing samples in old queues.
+    const segment = { taskMode: "ref2va", prompt: "Use <Audio 2>.", referenceBindings: refs };
+    const config = { channels: [{ id: "engine", models: [{ name: "speech", capability: "video", maxAudios: 1 }] }] };
+    assert.throws(() => projectH3Submission({ project: {}, segment, defaults: {}, sceneDigest: () => undefined, legacyAuxiliaryReferences: true },
+        { taskMode: "ref2va", selectedVideoModel: "engine::speech" }, config), /Audio 2/);
+    const valid = projectH3Submission({ project: {}, segment: { ...segment, prompt: "Use <Audio 1>." }, defaults: {}, sceneDigest: () => undefined, legacyAuxiliaryReferences: true },
+        { taskMode: "ref2va", selectedVideoModel: "engine::speech" }, config);
+    assert.equal(valid.promptFor(0), "Use <Audio 1>.");
 });
 
 test("unresolved saved citation blocks preview, fresh/frozen run and child submit before creating tasks", t => {

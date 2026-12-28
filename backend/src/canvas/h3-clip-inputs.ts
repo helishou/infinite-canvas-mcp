@@ -55,7 +55,8 @@ export class H3ClipInputs {
         // consulted scene digests. Keep their frozen Picture numbering on resume.
         const legacyCompositeSlots = !!input.runPlan && segment.storyboardCompositeEnabled === true && !plan.sceneDigestKeys;
         const legacySceneIdentity = !!input.runPlan && plan.sceneIdentityVersion !== 2;
-        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity };
+        const legacyAuxiliaryReferences = !!input.runPlan && plan.auxiliaryReferenceVersion !== 1;
+        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyAuxiliaryReferences };
     }
 
     /** A persisted fingerprint applies only to the still-selected, complete archived output. */

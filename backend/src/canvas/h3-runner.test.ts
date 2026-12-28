@@ -317,6 +317,34 @@ for (const [plannedLimit, dispatchLimit, shouldStop] of [[2, 1, true], [1, 2, tr
     });
 }
 
+test("audio citations and actual dispatcher receipt remain aligned with the filtered list", async t => {
+    const refs = ["a", "b"].map((id, index) => ({
+        id, assetId: id, label: `<Audio ${index + 1}>`, mediaType: "audio", role: "audio_reference",
+        storageKey: `audio:${id}`, enabled: true,
+    }));
+    const f = skipFixture(t, [
+        { id: "good", mode: "ref2va", prompt: "Use <Audio 1>. <d>Literal <Audio 2></d>", referenceBindings: refs },
+        { id: "bad", mode: "ref2va", prompt: "Use <Audio 2>.", referenceBindings: refs },
+    ]);
+    for (const ref of refs) f.stores.media.store(Buffer.from(ref.id), {
+        storageKey: ref.storageKey, mimeType: "audio/wav", category: "input", name: ref.id + ".wav",
+    });
+    f.stores.settings.set("ai.config", { videoModel: "engine::speech",
+        channels: [{ id: "engine", models: [{ name: "speech", capability: "video", maxAudios: 1 }] }] });
+    const input = { projectId: "p", nodeId: "n", segmentIds: ["good", "bad"] };
+    const preview = f.runner.preview(input);
+    assert.deepEqual(preview.readyTargets.map(row => row.segmentId), ["good"]);
+    assert.ok(preview.diagnostics.some(row => row.segmentId === "bad" && row.code === "H3_AUDIO_REFERENCE_CONFLICT"));
+    const parent = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "audio-citations");
+    await f.settle(parent.id);
+    assert.deepEqual(f.submitted, ["good"]);
+    const [child] = f.stores.tasks.list({ kind: "canvas-video" });
+    assert.deepEqual((child.input.audioReferences as Array<{ id: string }>).map(ref => ref.id), ["a"]);
+    assert.equal(child.input.prompt, "Use <Audio 1>. <d>Literal <Audio 2></d>");
+    const [log] = f.stores.logs.list({ projectId: "p" });
+    assert.deepEqual((log.references as Array<{ id: string; token: string }>).map(ref => [ref.id, ref.token]), [["a", "<Audio 1>"]]);
+});
+
 test("audio-cap drift blocks only unsubmitted work in a running H3 chain", async t => {
     const { f, setLimit } = queuedAudioFixture(t, ["head", "tail"]);
     setLimit(2);

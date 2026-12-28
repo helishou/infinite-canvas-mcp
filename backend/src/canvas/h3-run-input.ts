@@ -35,6 +35,8 @@ export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 export type H3Plan = {
     /** New plans keep distinct formal/pinned scene slots; old queued plans retain legacy ordinals. */
     sceneIdentityVersion?: 2;
+    /** New plans accept typed reference remapping before submission. */
+    auxiliaryReferenceVersion?: 1;
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
     /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */

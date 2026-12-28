@@ -109,6 +109,44 @@ export function projectH3Pictures(imageRefs: H3Ref[], prompt: string, taskMode: 
         name: ref.name?.replace(/<Picture\s+\d+>/giu, `<Picture ${index + 1}>`) })), prompt: mapped };
 }
 
+/** Rebase typed references after model/voice policy filtering, using stable
+ * binding IDs rather than media keys (one sample may serve distinct slots).
+ * An omitted, uncited sample can still be skipped; an explicit citation cannot
+ * be silently redirected to a different speaker or an absent video. */
+export function projectH3AuxiliaryReferences(original: H3Ref[], selected: ReturnType<typeof selectH3References>, prompt: string) {
+    const remap = (kind: "Audio" | "Video", retained: H3Ref[], current: string) => {
+        const type = kind.toLowerCase();
+        const before = original.filter(ref => ref.type === type);
+        const idOf = (ref: H3Ref) => String(ref.id || ref.bindingId || "");
+        const positions = new Map<string, number>();
+        for (const [index, ref] of retained.entries()) {
+            const id = idOf(ref);
+            positions.set(id, positions.has(id) ? 0 : index + 1);
+        }
+        const removed = new Set<number>();
+        const text = mapH3PromptOutsideDialogue(current, part => part.replace(
+            new RegExp(`<${kind}\\s+(\\d+)>`, "giu"), (tag, value: string) => {
+                const ordinal = Number(value), source = before[ordinal - 1];
+                const next = source && positions.get(idOf(source));
+                if (!next) { removed.add(ordinal); return tag; }
+                return next === ordinal ? tag : `<${kind} ${next}>`;
+            }));
+        if (removed.size) {
+            const labels = [...removed].map(n => `<${kind} ${n}>（${before[n - 1]?.label || "无有效引用"}）`);
+            throw Object.assign(new Error(`当前模型或参考策略不会提交正文引用的 ${labels.join("、")}；请调整模型、引用或提示词后重新体检。`),
+                { code: `H3_${kind.toUpperCase()}_REFERENCE_CONFLICT` });
+        }
+        return { prompt: text, refs: retained.map<H3Ref>((ref, index) => {
+            const token = `<${kind} ${index + 1}>`;
+            const tag = new RegExp(`<${kind}\\s+\\d+>`, "giu");
+            return { ...ref, ordinal: index + 1, token, label: ref.label?.replace(tag, token), name: ref.name?.replace(tag, token) };
+        }) };
+    };
+    const audio = remap("Audio", selected.audioRefs, prompt);
+    const video = remap("Video", selected.videoRefs, audio.prompt);
+    return { prompt: video.prompt, audioRefs: audio.refs, videoRefs: video.refs };
+}
+
 export function continuationFields(
     plan: H3Plan, params: Record<string, unknown>, latentSave: boolean,
     previous: H3Segment | undefined, previousSnapshot: H3Segment | undefined, previousChildId: unknown,
