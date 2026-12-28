@@ -12,7 +12,7 @@ import { canonicalProduction, productionEntities, isSubjectPromptAssembly, type 
 
 import { directorHash, projectDirector } from "../director.js";
 import { resolveCanvasImageReferenceNode } from "../../canvas/image-references.js";
-import { sharedAssetNodeMatchesSource } from "../shared-assets.js";
+import { sharedAssetNodeMatchesVerifiedSource } from "../shared-assets.js";
 import { productionLayoutStableId } from "../production-layout-geometry.js";
 import { sharedSubjectOutfitPictureBindings, sharedSubjectPictureBinding } from "../shared-subject-picture.js";
 import { type EditContext, type Op, record, refreshSource } from "./contract.js";
@@ -323,7 +323,7 @@ export function upsertSubject(
             const assetId = String(binding.assetId || ""), sourcePlan = clipRows(draft.director.source.asset_plan).find(item => String(item.id || item.asset_id || "") === assetId);
             if (!sourcePlan?.sharedSource || binding.sourceNode?.projectId !== episodeCanvasId) continue;
             const sourceNode = projectNodes.find(node => String(node.id || "") === String(binding.sourceNode?.nodeId || ""));
-            if (!sourceNode || !sharedAssetNodeMatchesSource(sourceNode, sourcePlan.sharedSource)) continue;
+            if (!sourceNode || !sharedAssetNodeMatchesVerifiedSource(ctx.db, episodeCanvasId, String(sourcePlan.kind || ""), sourceNode, sourcePlan.sharedSource)) continue;
             const previousAsset = draft.director.assets[assetId];
             if (!previousAsset) continue;
             const singleSourceAsset = { ...previousAsset } as DirectorProduction["assets"][string] & { sharedSource?: unknown };

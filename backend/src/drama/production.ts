@@ -92,7 +92,7 @@ import type { BackendDatabase } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasCommit } from "../canvas/collaboration.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
-import { requireNewSharedAssetSource, listApprovedSharedAssets, registerSharedAssetVersion, resolveSharedIdentity, sharedAssetHistory, sharedAssetNodeMatchesSource, validateSharedAssetSourceIdentity, type ApprovedSharedAsset, type SharedAssetIdentity, type SharedIdentityResolution, type SharedIdentitySource } from "./shared-assets.js";
+import { requireNewSharedAssetSource, listApprovedSharedAssets, registerSharedAssetVersion, resolveSharedIdentity, sharedAssetHistory, sharedAssetNodeMatchesSource, sharedAssetNodeMatchesVerifiedSource, validateSharedAssetSourceIdentity, type ApprovedSharedAsset, type SharedAssetIdentity, type SharedIdentityResolution, type SharedIdentitySource } from "./shared-assets.js";
 import { ensureProductionCanvas, productionCanvasContext } from "./production-canvas.js";
 import { explicitShotCueCount } from "./script-demand-import.js";
 import { scriptNodeOperations } from "./script-nodes.js";
@@ -750,17 +750,7 @@ export class EpisodeProductionService {
                     // Current bytes now resolve through the canonical node, or
                     // stay on the explicitly pinned historical result.
                 } else if (projectId === productionCanvasId) {
-                    const localRefs=[node?.metadata?.sharedAssetReference,node?.metadata?.sharedAssetOrigin].filter(Boolean);
-                    const verifiedLocal=planSharedSource && isSharedKind(String(plan?.kind||"")) && localRefs.length>0
-                        && localRefs.every(ref=>{
-                            if(!ref.sourceProjectId || !ref.sourceNodeId || !sharedNodeAlias(this.db,ref.sourceProjectId,ref.sourceNodeId).length)return false;
-                            const kind=String(plan!.kind) as "character"|"scene"|"prop";
-                            const a=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,
-                                dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
-                            const b=resolveExactSharedIdentity(this.db,{consumerOwner:{kind:"canvas",id:productionCanvasId},kind,...expectedSharedSource});
-                            return a.status==="resolved"&&b.status==="resolved"&&a.canonical.assetId===b.canonical.assetId;
-                        });
-                    if (!verifiedLocal && !sharedAssetNodeMatchesSource(node, expectedSharedSource as any)) {
+                    if (!sharedAssetNodeMatchesVerifiedSource(this.db, productionCanvasId, String(plan?.kind || ""), node, expectedSharedSource)) {
                         sharedBindingError("projection_validation", "binding_projection_identity_mismatch", "图片绑定指向的本地节点没有声明当前共享来源身份");
                     }
                 } else if (projectId !== expectedSharedSource.sourceProjectId || nodeId !== expectedSharedSource.sourceNodeId) {
@@ -910,9 +900,9 @@ export class EpisodeProductionService {
                         sourceNodeId: String(canonical.id), assetId };
                     const origin = this.db.getCanvasProject(task.projectId);
                     const nodes = (origin?.nodes || []) as Record<string, any>[];
-                    const historicalId = canonical.metadata.sharedLibraryAssetId;
-                    return nodes.some(item => item.type === "character" && (sharedAssetNodeMatchesSource(item, identity)
-                        || (sharedSource && historicalId && sharedAssetNodeMatchesSource(item, { ...identity, assetId: historicalId }))))
+                    return nodes.some(item => item.type === "character" && (sharedSource
+                        ? sharedAssetNodeMatchesVerifiedSource(this.db, productionCanvasId, "character", item, sharedSource)
+                        : sharedAssetNodeMatchesSource(item, identity)))
                         && nodes.some(item => item.type === "image" && item.id === task.nodeId
                             && item.metadata?.generationTaskId === generationTaskId && item.metadata.storageKey === storageKey);
                 })();

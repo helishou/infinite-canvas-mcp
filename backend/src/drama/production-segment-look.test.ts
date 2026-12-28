@@ -173,6 +173,16 @@ test("跨集角色图沿共享源反查原始任务，不接受别的角色借�
     Object.assign(src.subject_registry[0].pictureBindings[0], { assetId: sharedSource.assetId,
         sourceNode: { projectId: sourceProjectId, nodeId: sharedSource.sourceNodeId } });
     assert.equal(service.resolveSubjectPictureInputs("ep", migrated).assets[sharedSource.assetId].storageKey, storageKey);
+    // 本集投影和原始出图分集仍携带已验证的 canonical ID。
+    // 仅目录 ID 更名，不应导致同一实体的图片被拒绝，也不能接受任意伪造目录 ID。
+    db.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "add_node", id: "alias-consumer", nodeType: "character",
+        metadata: { sharedAssetReference: { ...sharedSource, assetId: "A1" } } }], { runtimeWrite: true });
+    src.subject_registry[0].pictureBindings[0].sourceNode = { projectId: "CANVAS_EP", nodeId: "alias-consumer" };
+    assert.equal(service.resolveSubjectPictureInputs("ep", migrated).assets[sharedSource.assetId].storageKey, storageKey);
+    src.asset_plan[0].sharedSource = { ...sharedSource, assetId: "unverified-directory" };
+    assert.throws(() => service.resolveSubjectPictureInputs("ep", migrated), /共享来源身份|历史来源无法验证/);
+    src.subject_registry[0].pictureBindings[0].sourceNode = { projectId: sourceProjectId, nodeId: sharedSource.sourceNodeId };
+    assert.throws(() => service.resolveSubjectPictureInputs("ep", migrated), /成功任务和归档结果|历史来源无法验证/);
     src.asset_plan[0].sharedSource = { ...sharedSource, sourceNodeId: "missing" };
     assert.throws(() => service.resolveSubjectPictureInputs("ep", migrated), /共享来源节点|不存在/);
 });

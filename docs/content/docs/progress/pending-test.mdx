@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Verify that aliases for the same physical shared source preserve episode bindings and original image-task provenance; conflicting, unknown or cross-source pointers remain rejected. Existing drafts are not rewritten.
+
 - Review adopted video dialogue, change only the workflow revision, and verify the report remains visible without another transcription request. A repair token from the old revision is no longer actionable until rechecked. A change of actual source or adopted footage invalidates the report.
 
 - Reclaim an original video whose gateway task summary still reports an earlier archive error. A valid action receipt must be recognized, archive recovery in progress must preserve completion evidence, and cancellation during status lookup must stay cancelled. Confirm no new generation request and reject a mismatched task ID.

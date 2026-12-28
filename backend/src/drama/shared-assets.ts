@@ -118,6 +118,31 @@ export function sharedAssetNodeMatchesSource(node: Record<string, any> | null | 
         && reference.sourceNodeId === source.sourceNodeId);
 }
 
+/** A historical directory ID or node may differ from the formal plan, but
+ * every pointer must resolve to the same exact canonical identity. Preserve
+ * strict legacy equality without inventing identity from names or media. */
+export function sharedAssetNodeMatchesVerifiedSource(db: BackendDatabase, projectId: string,
+    kind: string, node: Record<string, any> | null | undefined, source: SharedAssetIdentity) {
+    if (sharedAssetNodeMatchesSource(node, source)) return true;
+    if (!node || !isSharedKind(kind)) return false;
+    const metadata = record(node.metadata);
+    const refs = [metadata.sharedAssetReference, metadata.sharedAssetOrigin]
+        .filter(value => value !== undefined && value !== null);
+    if (!refs.length) return false;
+    const resolve = (value: Record<string, any>) => {
+        if (!["dramaId", "assetId", "sourceProjectId", "sourceNodeId"].every(key => typeof value[key] === "string" && value[key])) return undefined;
+        const result = resolveExactSharedIdentity(db, { consumerOwner: { kind: "canvas", id: projectId }, kind,
+            dramaId: value.dramaId, assetId: value.assetId, sourceProjectId: value.sourceProjectId, sourceNodeId: value.sourceNodeId });
+        return result.status === "resolved" ? result.canonical : undefined;
+    };
+    const expected = resolve(source);
+    return Boolean(expected && refs.every(value => {
+        const actual = resolve(record(value));
+        return actual && actual.dramaId === expected.dramaId && actual.assetId === expected.assetId
+            && actual.sourceProjectId === expected.sourceProjectId && actual.sourceNodeId === expected.sourceNodeId;
+    }));
+}
+
 export type SharedIdentityResolution = { productionAssetId: string; canonicalName: string; aliases: string[] };
 export type SharedIdentitySource = { dramaId?: string; assetId?: string; sourceProjectId?: string; sourceNodeId?: string };
 export type SharedIdentityResolver = (kind: "character" | "scene" | "prop", name: string, aliases: string[], source?: SharedIdentitySource) => SharedIdentityResolution | undefined;
