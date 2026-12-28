@@ -157,6 +157,40 @@ test("legacy bindings only match by source node plus media identity when unique"
     assert.equal(remapPromptPicturesByBinding("<Picture 1>", legacy, [{ ...current[0], sourceNodeId: "other" }]), undefined);
 });
 
+test("Picture remap prefers stable slots over duplicate physical media and preserves literal dialogue", () => {
+    const row = { sourceNodeId: "CHAR", storageKey: "image:shared", mediaType: "image", enabled: true, usage: "reference" };
+    const first = { ...row, id: "first", subjectId: "wearer-a", pictureBindingId: "look-a", role: "identity" };
+    const second = { ...row, id: "second", subjectId: "wearer-b", pictureBindingId: "look-b", role: "identity" };
+    const prompt = 'A <Picture 1>, B <Picture 2>. <d>展示 <Picture 1> 和 <Picture 99></d>';
+    assert.equal(remapPromptPicturesByBinding(prompt, [first, second], [second, first]),
+        'A <Picture 2>, B <Picture 1>. <d>展示 <Picture 1> 和 <Picture 99></d>');
+    assert.equal(remapPromptPicturesByBinding("A <Picture 1>", [first], [
+        { ...row, id: "legacy-alias" }, first,
+    ]), "A <Picture 2>", "an exact row wins over a weaker same-source alias");
+    assert.equal(remapPromptPicturesByBinding("A <Picture 1>", [first], [
+        { ...row, id: "legacy-alias" }, { ...first, id: "new-slot" },
+        { ...first, id: "different-slot", pictureBindingId: "another-look" },
+    ]), "A <Picture 2>", "a formal picture wins over a weaker same-source alias");
+    assert.equal(remapPromptPicturesByBinding("A <Picture 1>", [first], [
+        first, { ...first },
+    ]), undefined, "a duplicated exact slot is not a uniquely proven ordinal");
+    assert.equal(remapPromptPicturesByBinding("A <Picture 1>", [first], [
+        { ...first, subjectId: "wearer-b" }, { ...first, id: "alias" },
+    ]), undefined, "a conflicting exact row must not fall back to a duplicate physical-media row");
+    assert.equal(remapPromptPicturesByBinding("A <Picture 1>", [first], [
+        { ...first, id: "different-slot", pictureBindingId: "another-look" },
+    ]), undefined, "a distinct formal picture cannot inherit the citation from identical bytes");
+});
+
+test("Picture remap never treats an independent anchor as an ordinary reference", () => {
+    const ordinary = { id: "ordinary", sourceNodeId: "scene", storageKey: "image:room", role: "scene", usage: "reference" };
+    const anchor = { ...ordinary, id: "anchor", usage: "first_frame" };
+    assert.equal(remapPromptPicturesByBinding("Room <Picture 1>", [ordinary], [anchor, ordinary]), "Room <Picture 2>");
+    assert.equal(remapPromptPicturesByBinding("Room <Picture 1>", [ordinary], [anchor]), undefined);
+    const legacy = { sourceNodeId: "scene", storageKey: "image:room", role: "environment" };
+    assert.equal(remapPromptPicturesByBinding("Room <Picture 1>", [legacy], [anchor, ordinary]), "Room <Picture 2>");
+});
+
 test("formal Subject picture selection disables every unselected derived character outfit", () => {
     const groups = {
         red: { id: "red", characterNodeId: "red-node", subjectId: "SUB-RED", outfitEnabled: true, outfits: [
@@ -493,6 +527,39 @@ test("source projection replaces one outfit slot and keeps the effective Picture
     assert.deepEqual(compileReferenceSubmission(canvas, disabled).references.map(ref => ref.storageKey), ["image:old", "image:room"],
         "an explicit disable still wins over selecting the replacement outfit");
     assert.deepEqual(existing, snapshot, "projection is not allowed to mutate the prior Clip or its source catalog");
+});
+
+test("reapplying a compiled Clip preserves distinct same-file roles and their authored Picture order", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.shots = [{ id: "SH-A", title: "A" }];
+    data.director.source.segments[0].mode = "Ref2VA";
+    const group = data.clipGroups[0];
+    const prompt = "subject_definitions:\n<Subject 1> Room in <Picture 1>.\nsummary:\nUse <Picture 3> for staging. <Picture 2> shows the prop.";
+    const hash = createHash("sha256").update(prompt).digest("hex");
+    data.director.sourceHash = "a".repeat(64);
+    data.director.engine = { compilerHash: "" };
+    data.director.boundaries = [];
+    data.director.artifacts = [{ id: "compiled-same-file", kind: "h3", targetId: group.id, status: "ready",
+        sha256: hash, sourceHash: data.director.sourceHash, prompt,
+        receipt: { sourceHash: data.director.sourceHash, promptHash: hash },
+        references: [
+            { bindingId: "room", label: "<Picture 1>", nodeId: "shared", role: "scene", storageKey: "image:same" },
+            { bindingId: "prop", label: "<Picture 2>", nodeId: "prop", role: "prop", storageKey: "image:prop" },
+            { bindingId: "blocking", label: "<Picture 3>", nodeId: "shared", role: "blocking", storageKey: "image:same" },
+        ],
+    }];
+    const canvas = project(h3Node("H3-A", "SC-A", []));
+    const created = productionClipProjection(canvas, data, group, "clip-a", undefined, true);
+    assert.equal(created.result.status, "ready", JSON.stringify(created.result));
+    const original = created.segment!;
+    assert.deepEqual(compileReferenceSubmission(canvas, original).references.map(ref => ref.id), ["room", "prop", "blocking"]);
+    const updated = productionClipProjection(canvas, data, group, "clip-a", original, true);
+    assert.equal(updated.result.status, "ready", JSON.stringify(updated.result));
+    assert.deepEqual(compileReferenceSubmission(canvas, updated.segment!).references.map(ref => [ref.id, ref.ordinal]), [
+        ["room", 1], ["prop", 2], ["blocking", 3],
+    ]);
+    assert.equal(updated.segment!.prompt, original.prompt);
+    assert.deepEqual(refsForSubmission(updated.segment! as any).map(ref => ref.storageKey), ["image:same", "image:prop", "image:same"]);
 });
 
 test("applying a compiled look uses the explicit media for both the prompt and the character group", () => {
