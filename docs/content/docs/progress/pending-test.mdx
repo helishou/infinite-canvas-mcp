@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Replace a referenced image, audio, video, or a non-first storyboard panel while retaining its archive key. The selected output no longer matches the changed inputs; identical bytes and changes to unused audio retain reuse. An accepted task retains its original receipt; historical reuse requires archive evidence.
+
 - Verify completed Clip reuse tracks actual audio selection. A capability change that drops a sample invalidates automatic reuse; an irrelevant increase preserves reuse. A capability change after dispatch does not rewrite the accepted receipt.
 
 - Verify audio/video model filtering keeps prompt citations and the submitted reference list aligned. An uncited extra voice can be skipped; a cited removed sample blocks only its Clip, and literal dialogue stays unchanged.

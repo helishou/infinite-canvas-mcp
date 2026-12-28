@@ -38,6 +38,9 @@ export type H3Plan = {
     /** New plans accept typed reference remapping before submission. */
     auxiliaryReferenceVersion?: 1;
     audioCacheVersion?: 1;
+    /** Exact indexed content of the effective archived reference slots. */
+    referenceArchiveVersion?: 1;
+    referenceArchiveHash?: string;
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
     /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */

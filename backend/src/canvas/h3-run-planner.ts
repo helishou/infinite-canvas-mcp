@@ -8,6 +8,7 @@ import type { CanvasProject, RuntimeTask } from "../db.js";
 import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
 import { VIDEO_SUBMISSION_UNVERIFIED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
+import { h3ReferenceArchiveIdentity, h3ReferenceArchiveKeys } from "./h3-reference-identity.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
 import { h3VideoSettings } from "./h3-video-request.js";
@@ -143,6 +144,7 @@ export class H3RunPlanner {
             plan.sceneIdentityVersion = 2;
             plan.auxiliaryReferenceVersion = 1;
             plan.audioCacheVersion = 1;
+            plan.referenceArchiveVersion = 1;
             if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];
@@ -182,6 +184,7 @@ export class H3RunPlanner {
                 projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
                     this.stores.settings.get("ai.config"), previous);
                 plan.audioSelectionHash = projection.audioSelectionHash;
+                plan.referenceArchiveHash = h3ReferenceArchiveIdentity(h3ReferenceArchiveKeys(projection), digestFor);
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
                 for (const { storageKey } of [...projection.editableReferences, ...projection.selected.audioRefs]) if (storageKey) digestFor(storageKey);
             }
@@ -210,7 +213,7 @@ export class H3RunPlanner {
                 ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
                     result: previous.resultStorageKey || previous.result, sourceInputOutdated: previous.inputOutdated === true, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }
                 : undefined;
-            return { segment, clip, continuation, submissionRefs };
+            return { segment, clip, continuation, submissionRefs, referenceArchiveHash: plan.referenceArchiveHash };
         });
         // The duplicate-charge guard belongs to each planned engine POST. Reused
         // outputs need no POST; dependent cuts inherit the cause through the same
@@ -225,9 +228,9 @@ export class H3RunPlanner {
             selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIds: normalized.segmentIds,
                 segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId, runFromCurrent: normalized.runFromCurrent,
                 skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
-            clips: inspected.map(({ clip, segment, continuation, submissionRefs }) => {
+            clips: inspected.map(({ clip, segment, continuation, submissionRefs, referenceArchiveHash }) => {
                 return { nodeId: clip.nodeId, segmentId: clip.segmentId, targetId: recordOf(segment.productionClipProjection).targetId,
-                    promptHash: clip.promptHash, continuation,
+                    promptHash: clip.promptHash, continuation, referenceArchiveHash,
                     params: Object.fromEntries(Object.entries(clip.effectiveRuntime).filter(([key]) => (H3_PARAM_KEYS as readonly string[]).includes(key) || key === "resolution")),
                     storyboard: segment.storyboardShots || [], composite: segment.storyboardCompositeEnabled === true,
                     references: clip.referenceMap.map((reference, index) => {
@@ -508,7 +511,7 @@ export class H3RunPlanner {
                         if (confirmation && confirmation.storageKey === String(segment.resultStorageKey || "")) {
                             try {
                                 const current = snapshot.cacheState(input, { nodeId: id, segmentId, segmentIndex } as H3Plan, {}, new Map());
-                                if (current.fingerprint === confirmation.fingerprint) reviewReason = undefined;
+                                if (current.referenceArchivesMatch && current.fingerprint === confirmation.fingerprint) reviewReason = undefined;
                             } catch { /* keep unverified */ }
                         }
                     }
@@ -534,7 +537,7 @@ export class H3RunPlanner {
         try {
             const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
             const current = snapshot.cacheState({ projectId: project.id, requireMatchingOutput: true }, { nodeId, segmentId, segmentIndex } as H3Plan, {}, new Map());
-            return { storageKey, fingerprint: current.fingerprint };
+            return current.referenceArchivesMatch ? { storageKey, fingerprint: current.fingerprint } : null;
         } catch { return null; }
     }
 
@@ -935,7 +938,8 @@ export class H3RunPlanner {
         const stored = typeof segment.cacheFingerprint === "string" ? segment.cacheFingerprint.trim() : "";
         if (!plan.segmentId || !stored) return !requireProof;
         try {
-            return clips.selectedOutputMatches(segment, clips.cacheState(input, plan, input.params || {}, new Map()).matchingOutputFingerprint, requireProof);
+            const cache = clips.cacheState(input, plan, input.params || {}, new Map());
+            return cache.referenceArchivesMatch && clips.selectedOutputMatches(segment, cache.matchingOutputFingerprint, requireProof);
         } catch {
             return !requireProof;
         }

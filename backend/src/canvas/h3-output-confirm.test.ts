@@ -85,3 +85,23 @@ test("confirmation refuses stale revisions", (t) => {
     }), (error: unknown) => error instanceof SelectedOutputConfirmError && error.code === "REVISION_CONFLICT");
     assert.equal(planner.selectedOutputStates(db.getCanvasProject("p")!).find(row => row.segmentId === "seg-1")?.state, "unverified");
 });
+
+
+test("manual review cannot be carried forward when an archived reference's bytes change under the same key", t => {
+    const { db, stores, planner } = fixture(t);
+    const key = "image:review";
+    const save = (content: string) => stores.media.store(Buffer.from(content), { storageKey: key, name: "review.png", mimeType: "image/png", category: "input" });
+    save("original");
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "seg-1", patch: {
+        taskMode: "ref2va", mode: "ref2va", prompt: "A person walks using <Picture 1>.",
+        referenceBindings: [{ id: "reference", assetId: "reference", enabled: true, storageKey: key, role: "other", label: "reference", mediaType: "image" }],
+    } }], { runtimeWrite: true });
+    const state = () => planner.selectedOutputStates(db.getCanvasProject("p")!)[0].state;
+    assert.equal(state(), "unverified");
+    assert.equal(confirmSelectedH3Output(db, stores, "p", { nodeId: "h3", segmentId: "seg-1", storageKey: "video:take-1" }).confirmed, true);
+    assert.equal(state(), "current");
+    save("changed");
+    assert.equal(state(), "unverified");
+    save("original");
+    assert.equal(state(), "current");
+});

@@ -5,6 +5,9 @@ import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import { h3ClipCacheFingerprint, h3ClipCacheFingerprintV1, h3ConfirmationFingerprintParams, h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { h3AudioModel, h3AudioSelectionHash, selectH3References } from "./h3-video-request.js";
+import { archivedMediaDigest } from "./archived-media-digest.js";
+import { h3ReferenceArchiveIdentity, h3ReferenceArchiveKeys, h3ReferenceArchivesProven } from "./h3-reference-identity.js";
+import { projectH3Submission } from "./h3-child-submission.js";
 import { compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
 import {
     extractParams, h3Defaults, H3_OUTGOING_CONTEXT_KEYS, mediaStorageKey, normalizeTaskMode, recordOf, withPlannedSeed,
@@ -89,7 +92,8 @@ export class H3ClipInputs {
     ) {
         override = withPlannedSeed(input, plan, override);
         const projectId = input.projectId;
-        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity } = this.read(input, plan);
+        const clip = this.read(input, plan);
+        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity } = clip;
         const params = extractParams(segment, override, metadata, defaults);
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
@@ -109,6 +113,32 @@ export class H3ClipInputs {
         const acceptedAudioHash = legacyAudioCache ? undefined : frozenAudioHash ?? currentAudioHash;
         const audioChangedAfterAcceptance = !!frozenAudioHash && currentAudioHash !== frozenAudioHash;
         const { previous, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
+        // Use the same selected slots as actual dispatch, including voice overrides
+        // and composite source panels. Keep the accepted hash for a running task.
+        let projection: ReturnType<typeof projectH3Submission> | undefined;
+        let projectionInvalid = false;
+        try {
+            if (compilation.references.length) projection = projectH3Submission(clip, params, aiConfig, previous);
+        } catch {
+            // A capability can change after the provider has accepted a request.
+            // Settlement still owns its original receipt; reuse never ignores an
+            // invalid current projection (the normal preflight reports the cause).
+            projectionInvalid = true;
+        }
+        const archiveKeys = projection ? h3ReferenceArchiveKeys(projection) : [];
+        const digestCache = new Map<string, string | null>();
+        const currentDigest = (key: string) => {
+            if (!digestCache.has(key)) digestCache.set(key, archivedMediaDigest(this.stores.media?.meta(key)));
+            return digestCache.get(key);
+        };
+        const currentArchiveHash = h3ReferenceArchiveIdentity(archiveKeys, currentDigest);
+        const legacyArchiveCache = !!input.runPlan && plan.referenceArchiveVersion !== 1;
+        const acceptedArchiveHash = input.runPlan ? (legacyArchiveCache ? undefined : plan.referenceArchiveHash) : currentArchiveHash;
+        const legacyFrozenArchives = input.runPlan?.referenceDigests;
+        const referenceArchivesMatch = !projectionInvalid && archiveKeys.every(key => Boolean(currentDigest(key)))
+            && (!input.runPlan || (legacyArchiveCache
+                ? h3ReferenceArchivesProven(archiveKeys, currentDigest, legacyFrozenArchives)
+                : acceptedArchiveHash === currentArchiveHash));
         let previousFingerprint = previous ? fingerprints.get(`${sourceNodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
         let unresolvedSource = false;
         if (previous?.tailFrameContinuation === true || previous?.videoContinuation === true) {
@@ -139,8 +169,8 @@ export class H3ClipInputs {
         const requestParams = h3ConfirmationFingerprintParams(segment, params);
         const contentParams = Object.fromEntries(Object.entries(requestParams).filter(([key]) => !CANVAS_CONTROL_PARAMS.has(key)));
         const fingerprintInput = { segment: segmentFingerprintInput, params: contentParams, compiledPrompt: scenePrompt, previousFingerprint };
-        const digest = (params: Record<string, unknown>, segment: Record<string, unknown> = segmentFingerprintInput, omitAudioSelection = false) => h3ClipCacheFingerprint({ ...fingerprintInput, params, segment,
-            audioSelectionHash: omitAudioSelection ? undefined : acceptedAudioHash, styleTemplates: defaults.styleTemplates, references: referenceFingerprintInputs(compilation.references) });
+        const digest = (params: Record<string, unknown>, segment: Record<string, unknown> = segmentFingerprintInput, omitAudioSelection = false, omitArchiveHash = false) => h3ClipCacheFingerprint({ ...fingerprintInput, params, segment,
+            audioSelectionHash: omitAudioSelection ? undefined : acceptedAudioHash, referenceArchiveHash: omitArchiveHash ? undefined : acceptedArchiveHash, styleTemplates: defaults.styleTemplates, references: referenceFingerprintInputs(compilation.references) });
         const fingerprint = digest(contentParams);
         // A confirmation replay still owns the exact first pass created with
         // the historical frozen request, even before its output becomes active.
@@ -173,25 +203,41 @@ export class H3ClipInputs {
                     if (historical.segment[key] === undefined) delete oldOffRepresentation[key];
                     else oldOffRepresentation[key] = false;
                 }
+                const historicalArchivesProven = h3ReferenceArchivesProven(archiveKeys, currentDigest, historical.referenceDigests);
                 const past = [
                     completedDigest(digest(contentParams, oldOffRepresentation)),
                     completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation)),
                 ];
-                // Older hashes omitted audio selection. Only the exact producing
-                // task's accepted audio hash can bridge that old fingerprint.
+                if (currentArchiveHash && historicalArchivesProven) {
+                    past.push(completedDigest(digest(contentParams, oldOffRepresentation, false, true)),
+                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, false, true)));
+                }
+                // Older hashes omitted audio selection and/or archive contents.
+                // Only the exact producing receipt's frozen evidence bridges them.
                 if (currentAudioHash && historical.audioSelectionHash === currentAudioHash) {
                     past.push(completedDigest(digest(contentParams, oldOffRepresentation, true)),
                         completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true)));
+                    if (currentArchiveHash && historicalArchivesProven) past.push(
+                        completedDigest(digest(contentParams, oldOffRepresentation, true, true)),
+                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true, true)));
                 }
                 if (past.includes(String(segment.cacheFingerprint))) matchingOutputFingerprint = String(segment.cacheFingerprint);
-                else if (currentAudioHash && !historical.audioSelectionHash) {
-                    // A pre-audio-evidence receipt can match the former raw-list
-                    // fingerprint yet cannot prove which voice samples were sent.
-                    const oldDigests = [
-                        completedDigest(digest(contentParams, oldOffRepresentation, true)),
-                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true)),
-                    ];
-                    if (oldDigests.includes(String(segment.cacheFingerprint))) unprovenArchiveMismatch = true;
+                else {
+                    // Distinguish missing evidence from a proven media change.
+                    // A missing digest should prompt verification, not buy a new video.
+                    const unknownArchives = archiveKeys.some(key => !historical.referenceDigests?.[key] || !currentDigest(key));
+                    const knownArchiveChange = archiveKeys.some(key => {
+                        const now = currentDigest(key), then = historical.referenceDigests?.[key];
+                        return now && then && now !== then;
+                    });
+                    if ((unknownArchives || (currentAudioHash && !historical.audioSelectionHash)) && !knownArchiveChange) {
+                        const oldDigests = [contentParams, { ...contentParams, ...historical.controls }].flatMap(values => [
+                            completedDigest(digest(values, oldOffRepresentation, false, true)),
+                            completedDigest(digest(values, oldOffRepresentation, true, true)),
+                            completedDigest(digest(values, oldOffRepresentation, true)),
+                        ]);
+                        if (oldDigests.includes(String(segment.cacheFingerprint))) unprovenArchiveMismatch = true;
+                    }
                 }
             } else {
                 // An opaque old hash without its exact producing receipt might
@@ -199,13 +245,14 @@ export class H3ClipInputs {
                 unprovenArchiveMismatch = true;
             }
         }
-        const output = !confirming && !unresolvedSource && !audioChangedAfterAcceptance && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
+        if (!referenceArchivesMatch && !projectionInvalid && archiveKeys.some(key => !currentDigest(key))) unprovenArchiveMismatch = true;
+        const output = !confirming && !unresolvedSource && !audioChangedAfterAcceptance && referenceArchivesMatch && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
             url: String(segment.result),
             ...(segment.resultStorageKey ? { storageKey: String(segment.resultStorageKey) } : {}),
             mimeType: "video/mp4",
             cacheFingerprint: matchingOutputFingerprint,
         } : null;
-        return { fingerprint, outputFingerprint, matchingOutputFingerprint, unprovenArchiveMismatch, historicalFirstPassFingerprint, legacyFingerprint, loggedLegacyFingerprint, output, segment, params };
+        return { fingerprint, outputFingerprint, matchingOutputFingerprint, unprovenArchiveMismatch, referenceArchivesMatch, historicalFirstPassFingerprint, legacyFingerprint, loggedLegacyFingerprint, output, segment, params };
     }
 
     /** Only the exact selected historical take can supply observer bookkeeping.
@@ -231,7 +278,7 @@ export class H3ClipInputs {
             const params = historicalInput.params || {};
             const controls = Object.fromEntries(Object.entries(params).filter(([key]) => CANVAS_CONTROL_PARAMS.has(key)));
             const effectiveParams = extractParams(frozen.segment, params, frozen.metadata, frozen.defaults);
-            return { controls, segment: frozen.segment, effectiveParams, audioSelectionHash: exactPlan.audioSelectionHash };
+            return { controls, segment: frozen.segment, effectiveParams, audioSelectionHash: exactPlan.audioSelectionHash, referenceDigests: historicalInput.runPlan?.referenceDigests };
         } catch { return; }
     }
 

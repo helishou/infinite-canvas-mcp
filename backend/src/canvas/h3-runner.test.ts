@@ -367,6 +367,163 @@ test("completed H3 audio inputs cannot be reused after an effective voice-cap ch
     assert.equal(f.runner.preview(input).batch.readyCount, 0);
 });
 
+test("completed H3 take is not reused when the stable reference key receives different bytes", async t => {
+    const { f, refs, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    const first = f.runner.start(input, "reference-bytes-first");
+    assert.equal((await f.settle(first.id)).status, "succeeded");
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    const oldHash = f.segment("clip").cacheFingerprint;
+    const oldKey = f.segment("clip").resultStorageKey;
+    f.stores.media.store(Buffer.from("new-content"), { storageKey: refs[0].storageKey, mimeType: "audio/wav", category: "input", name: "replacement.wav" });
+    assert.equal(f.runner.preview(input).batch.readyCount, 1, "same key does not certify changed media bytes");
+    assert.equal(f.segment("clip").resultStorageKey, oldKey);
+    assert.equal(f.segment("clip").cacheFingerprint, oldHash);
+    const second = f.runner.start(input, "reference-bytes-second");
+    assert.equal((await f.settle(second.id)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["clip", "clip"]);
+    assert.notEqual(f.segment("clip").cacheFingerprint, oldHash);
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+});
+
+for (const mediaType of ["image", "video"] as const) {
+    test(`completed H3 ${mediaType} reference content changes invalidate only its own take`, async t => {
+        const storageKey = mediaType + ":asset";
+        const mimeType = mediaType === "image" ? "image/png" : "video/mp4";
+        const name = mediaType === "image" ? "asset.png" : "asset.mp4";
+        const ref = { id: "asset", assetId: "asset", mediaType, role: "other", storageKey, enabled: true };
+        const f = skipFixture(t, [{ id: "target", mode: "ref2va", prompt: "Use reference.", referenceBindings: [ref] },
+            { id: "independent", mode: "t2v", prompt: "Independent." }]);
+        const store = (bytes: string) => f.stores.media.store(Buffer.from(bytes), { storageKey, mimeType, name, category: "input" });
+        store("original");
+        const input = { projectId: "p", nodeId: "n", segmentIds: ["target", "independent"], skipCompleted: true, requireMatchingOutput: true };
+        const first = f.runner.start(input, "archive-first");
+        assert.equal((await f.settle(first.id)).status, "succeeded");
+        assert.equal(f.runner.preview(input).batch.readyCount, 0);
+        store("original");
+        assert.equal(f.runner.preview(input).batch.readyCount, 0, "same bytes preserve reuse");
+        store("modified");
+        const preview = f.runner.preview(input);
+        assert.deepEqual(preview.readyTargets.map(row => row.segmentId), ["target"]);
+        assert.deepEqual(preview.reusedTargets.map(row => row.segmentId), ["independent"]);
+        const second = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "archive-second");
+        assert.equal((await f.settle(second.id)).status, "succeeded");
+        assert.deepEqual(f.submitted, ["target", "independent", "target"]);
+        assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    });
+}
+test("an omitted audio's replacement does not invalidate a completed take", async t => {
+    const { f, refs, setLimit } = queuedAudioFixture(t);
+    setLimit(1);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    const first = f.runner.start(input, "archive-dropped-first");
+    assert.equal((await f.settle(first.id)).status, "succeeded");
+    f.stores.media.store(Buffer.from("new-omitted"), { storageKey: refs[1].storageKey,
+        mimeType: "audio/wav", category: "input", name: "replacement.wav" });
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    assert.deepEqual(f.submitted, ["clip"]);
+});
+test("an accepted storyboard sheet records every panel archive and detects changes to a nonrepresentative panel", async t => {
+    const { default: sharp } = await import("sharp");
+    const refs = ["panel-a","panel-b"].map(id => ({ id, assetId: id, mediaType: "image", role: "storyboard", label: id,
+        storageKey: "image:" + id, enabled: true }));
+    const f = skipFixture(t, [{ id: "sheet", mode: "ref2va", prompt: "[Shot 1] <Picture 1>\n[Shot 2] <Picture 2>",
+        storyboardCompositeEnabled: true, referenceBindings: refs }]);
+    const store = async (key: string, color: string) => f.stores.media.store(await sharp({
+        create: { width: 32, height: 32, channels: 3, background: color },
+    }).png().toBuffer(), { storageKey: key, mimeType: "image/png", category: "input", name: "panel.png" });
+    await store(refs[0].storageKey, "#ff0000");
+    await store(refs[1].storageKey, "#0000ff");
+    const input = { projectId: "p", nodeId: "n", segmentId: "sheet", skipCompleted: true, requireMatchingOutput: true };
+    const first = f.runner.start(input, "sheet-archive-first");
+    const done = await f.settle(first.id);
+    assert.equal(done.status, "succeeded", done.error || "");
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    await store(refs[1].storageKey, "#008800");
+    const changed = f.runner.preview(input);
+    assert.equal(changed.batch.readyCount, 1);
+    const thirdColor = await store(refs[1].storageKey, "#880088");
+    assert.ok(thirdColor.sha256);
+    assert.notEqual(f.runner.preview(input).planHash, changed.planHash, "preview includes all source-panel contents");
+    assert.throws(() => f.runner.start({ ...input, expectedPlanHash: changed.planHash }, "stale-sheet"), /预检已过期/);
+    assert.deepEqual(f.submitted, ["sheet"]);
+    const second = f.runner.start(input, "sheet-archive-second");
+    assert.equal((await f.settle(second.id)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["sheet", "sheet"]);
+});
+
+test("queued reference replacement does not repaint the accepted fingerprint of an already submitted child", async t => {
+    const { f, refs, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    const off = f.events.subscribe(event => {
+        if (event.type === "generation-log.created") f.stores.media.store(Buffer.from("new-voice"), {
+            storageKey: refs[0].storageKey, mimeType: "audio/wav", category: "input", name: "replacement.wav",
+        });
+    });
+    t.after(off);
+    const first = f.runner.start(input, "archive-race");
+    assert.equal((await f.settle(first.id)).status, "succeeded");
+    assert.equal(f.runner.preview(input).batch.readyCount, 1);
+    assert.deepEqual(f.submitted, ["clip"]);
+});
+
+test("reference changes during an accepted chain prevent submission of its remaining dependent work", async t => {
+    const { f, refs, setLimit } = queuedAudioFixture(t, ["first", "second"]);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentIds: ["first", "second"] };
+    const preview = f.runner.preview(input);
+    const off = f.events.subscribe(event => {
+        if (event.type === "generation-log.created") f.stores.media.store(Buffer.from("changed-for-next"), {
+            storageKey: refs[0].storageKey, mimeType: "audio/wav", category: "input", name: "replacement.wav",
+        });
+    });
+    t.after(off);
+    const parent = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "archive-chain");
+    const done = await f.settle(parent.id);
+    assert.equal(done.status, "failed", done.error || "");
+    assert.match(done.error || "", /参考文件在提交前已变化/);
+    assert.deepEqual(f.submitted, ["first"]);
+    assert.ok(f.segment("first").resultStorageKey);
+    assert.equal(f.segment("second").status, "error");
+});
+
+test("legacy archive fingerprints reuse unchanged assets only with exact historical content evidence", async t => {
+    const { f, refs, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    const task = f.runner.start(input, "legacy-archive-cache");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded");
+    const frozen = done.input as unknown as import("./h3-run-input.js").H3RunInput;
+    const plan = { ...frozen.runPlan!.plans[0], referenceArchiveVersion: undefined };
+    const planner = new H3RunPlanner(f.stores);
+    const old = planner.clips.cacheState(frozen, plan, frozen.params || {}, new Map()).outputFingerprint;
+    const completed = f.stores.tasks.events(done.id).find(event => event.type === "clip_completed")!;
+    assert.notEqual(old, completed.payload.fingerprint);
+    f.stores.tasks.addEvent(done.id, "clip_completed", { ...completed.payload, fingerprint: old });
+    f.stores.projects.applyOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n", segmentId: "clip", patch: { cacheFingerprint: old } }], { runtimeWrite: true });
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    f.stores.media.store(Buffer.from("replacement"), { storageKey: refs[0].storageKey,
+        mimeType: "audio/wav", category: "input", name: "replacement.wav" });
+    const changed = planner.clips.cacheState(input, plan, {}, new Map());
+    assert.equal(changed.output, null);
+    assert.equal(changed.unprovenArchiveMismatch, false, "historic receipt proves a real change, not missing evidence");
+    f.stores.media.store(Buffer.from(refs[0].id), { storageKey: refs[0].storageKey,
+        mimeType: "audio/wav", category: "input", name: "restored.wav" });
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    // Removing the exact producing receipt's digest proof must not certify an old take.
+    const parent = f.stores.tasks.get(done.id)!;
+    const withoutDigests = { ...frozen, runPlan: { ...frozen.runPlan!, referenceDigests: {} } };
+    // Store the legacy historical payload using the real task DB API.
+    f.db.db.prepare("UPDATE tasks SET input_json = ? WHERE id = ?").run(JSON.stringify(withoutDigests), parent.id);
+    const unknown = planner.clips.cacheState(input, plan, {}, new Map());
+    assert.equal(unknown.output, null);
+    assert.equal(unknown.unprovenArchiveMismatch, true);
+    assert.deepEqual(f.submitted, ["clip"]);
+});
+
 test("legacy audio fingerprints reuse only with exact accepted audio evidence", async t => {
     const { f, setLimit } = queuedAudioFixture(t);
     setLimit(2);
@@ -991,6 +1148,10 @@ test("automatic fanout compares the current prompt, compiled picture and effecti
     const matches = (overrides = params) => [...reusableScheduledVideos(f.stores, "p", candidates, overrides)];
     assert.deepEqual(matches(), ["A", "B"]);
     assert.deepEqual(matches({ resolution: "1080p" }), []);
+    f.stores.media.store(Buffer.from("changed-same-key"), { storageKey: "image:first", mimeType: "image/png", category: "input", name: "a.png" });
+    assert.deepEqual(matches(), ["B"], "the scheduler uses the same archive identity as manual reuse");
+    f.stores.media.store(Buffer.from("one"), { storageKey: "image:first", mimeType: "image/png", category: "input", name: "a.png" });
+    assert.deepEqual(matches(), ["A", "B"], "restoring the actual original content reuses the original take");
     const patch = (id: string, fields: Record<string, unknown>) => f.stores.projects.applyOperations("p", undefined, [
         { type: "update_h3_segment", nodeId: "n", segmentId: id, patch: fields },
     ], { runtimeWrite: true });
