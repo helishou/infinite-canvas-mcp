@@ -4136,3 +4136,20 @@ test("live formal picture on a verified historical source follows canonical byte
     assert.equal(f.db.getTask("anything"),null);
     assert.equal(ep,f.db.getDramaEpisode("ep")?.canvasId);
 });
+
+test("formal edit rejects direct Shot duration patch over 15 seconds without changing source or canvas", async t=>{
+    const f=fixture(t), projectId=ensureProductionCanvas(f.db,"episode","ep").project.id;
+    const d=director();d.artifacts=[];
+    await save(f.episode,"ep",d);
+    const before=f.episode.get("ep"), canvasBefore=f.db.getCanvasProject(projectId);
+    await assert.rejects(async()=>f.episode.edit("ep",{operationId:"overlong-shot",expectedRevision:before.revision,ops:[{
+        type:"patch_director_source",entity:"shot",id:"s1",patch:{duration_frames:23*24}
+    }]}),/23\.00 秒超过 15 秒/);
+    assert.equal(f.episode.get("ep").revision,before.revision);
+    assert.deepEqual(f.episode.get("ep").draft.director?.source,before.draft.director?.source);
+    assert.equal(f.db.getCanvasProject(projectId)?.revision,canvasBefore?.revision);
+    const result=await f.episode.edit("ep",{operationId:"exact-15",expectedRevision:before.revision,ops:[{
+        type:"patch_director_source",entity:"shot",id:"s1",patch:{duration_frames:360}
+    }]});
+    assert.equal(result.draft.clipGroups.find(x=>x.id==="seg1")?.shotIds[0],"s1");
+});

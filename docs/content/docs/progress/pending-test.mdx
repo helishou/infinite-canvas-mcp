@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- A 23-second production Clip (12 + 11) must be rejected atomically on scene replacement, rebuild and formal timing edits. Exactly 15 seconds is valid; legacy overlength Clips remain repairable.
+
 - For Hermes props, verify names, asset IDs and proven unique entity aliases map to the formal asset in storyboard usages, coverage and ordered segment references; ambiguous labels or shared entities must remain unresolved.
 
 - Verify mixed registered and pending Hermes cast/props, after registration and in the derived Picture order. Explicit edits supersede pending label traces; prior legacy labels must not override structured selections.

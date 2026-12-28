@@ -188,3 +188,15 @@ test("whole-episode rescript inherits reference only from a unique exact origina
     assert.deepEqual(source.segments[0].referenceOverrides.disabled, ["manual"]);
     assert.deepEqual(source.segments[0].referenceOverrides.additions, [addition]);
 });
+
+test("scene replacement and rebuild reject a 23-second Clip atomically; exact 15s passes", async () => {
+    const {rebuildDirectorSceneStoryboard}=await import("./scene-storyboard.js");
+    for(const write of [replaceDirectorSceneStoryboard,rebuildDirectorSceneStoryboard]){
+        const d=fixture(), before=structuredClone(d), op=replacement();
+        op.shots[0].duration_frames=12*24;op.shots[1].duration_frames=11*24;
+        assert.throws(()=>write(d,op),/23\.00 秒超过 15 秒/);
+        assert.deepEqual(d,before);
+        op.shots[1].duration_frames=3*24;
+        assert.doesNotThrow(()=>write(d,op));
+    }
+});

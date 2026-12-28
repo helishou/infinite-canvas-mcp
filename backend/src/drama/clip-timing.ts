@@ -38,3 +38,18 @@ export function timedStoryboardSlots(timing: NonNullable<ReturnType<typeof sourc
     const byId = new Map(rows(previous).map(slot => [String(slot.id), slot]));
     return timing.shots.map(({ id, duration }) => ({ ...byId.get(id), id, duration }));
 }
+
+/** Authoring invariant, distinct from execution readiness: no newly authored
+ * or retimed production Clip can exceed the engine's 15-second window.
+ * Legacy unchanged overlength Clips remain readable and repairable. */
+export function changedOverlongClips(before: Row | undefined, after: Row): Array<{id:string;seconds:number}> {
+    const previous = new Map(rows(before?.segments).map(group=>[String(group.id),sourceClipTiming(before!,{id:String(group.id),shotIds:group.shot_ids||[]})]));
+    return rows(after.segments).flatMap(group=>{
+        const id=String(group.id), timing=sourceClipTiming(after,{id,shotIds:group.shot_ids||[]});
+        if (!timing || timing.duration<=15) return [];
+        const old=previous.get(id);
+        if (old && old.duration===timing.duration && old.shots.length===timing.shots.length
+            && old.shots.every((shot,i)=>shot.id===timing.shots[i].id && shot.duration===timing.shots[i].duration)) return [];
+        return [{id,seconds:timing.duration}];
+    });
+}

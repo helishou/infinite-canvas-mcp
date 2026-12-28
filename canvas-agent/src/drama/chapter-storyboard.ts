@@ -373,7 +373,7 @@ export function planStoryboardWriteOps(input: {
     // 有目标段数时先按「每段均分镜数」收窄单镜时长，再重新装箱，让段数正好等于目标。
     const target = input.clipIds?.length ?? input.clipCount;
     if (target && plan.shots.length >= target) {
-        const maxFrames = Math.round((planningInput.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
+        const maxFrames = Math.min(15*fps, Math.round((planningInput.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps));
         const per = Math.ceil(plan.shots.length / target);
         const each = Math.floor(maxFrames / per);
         if (each >= Math.round(0.5 * fps)) {
@@ -444,6 +444,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
     const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
     const clipFrames = storyboardClipFrames(input.clipSeconds, fps);
     const minFrames = Math.max(1, Math.round(Math.max(0.1, input.minShotSeconds ?? DEFAULT_MIN_SHOT_SECONDS) * fps));
+    if (minFrames > 15 * fps) throw new Error("CLIP_DURATION_OUT_OF_RANGE: 单镜最小时长不能大于 15 秒");
     const timelineId = (input.timelineId || "main").trim() || "main";
     // 编译器只认 T2VA/I2VA/FL2VA/L2VA/Ref2VA；新版工作台段默认走 Ref2VA
     // （带角色/场景/道具参考，避免无脑 T2VA 让参考图永远不进片）。显式传入时仍可覆盖。
@@ -497,6 +498,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             // 16~23 秒的镜头，分段层的 maxClipFrames 只切多镜、切不开单镜自身超长，
             // 到编译器才被 4–15 秒校验拒收。这里在转帧处钳到 15 秒并留诊断，让问题前移到拆镜阶段。
             const h3MaxFrames = Math.round(15 * fps);
+            if (rawFrames > h3MaxFrames && beat.timedSource) throw new Error(`CLIP_DURATION_OUT_OF_RANGE: 锁定时码镜头「${beat.title}」${(rawFrames/fps).toFixed(2)} 秒超过 15 秒，请按原文拆镜，不压缩对白`);
             const cappedFrames = Math.min(h3MaxFrames, rawFrames);
             if (cappedFrames < rawFrames) {
                 diagnostics.push(`镜头「${String(beat.title || `镜头 ${beatIndex + 1}`)}」台词拟合时长 ${(rawFrames / fps).toFixed(1)}s 超过 H3 单段上限 15s，已压到 15s；建议在草案里把该镜台词拆成两镜`);
@@ -586,6 +588,11 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         segments.splice(0, segments.length, ...budgeted);
     }
 
+    const frameById = new Map(shots.map(shot=>[shot.id,shot.duration_frames]));
+    for(const segment of segments) {
+        const frames=segment.shot_ids.reduce((sum,id)=>sum+(frameById.get(id)??0),0);
+        if(frames>15*fps) throw new Error(`CLIP_DURATION_OUT_OF_RANGE: ${segment.id} ${(frames/fps).toFixed(2)} 秒超过 15 秒上限`);
+    }
     const totalFrames = shots.reduce((sum, shot) => sum + shot.duration_frames, 0);
     const totalSeconds = Number((totalFrames / fps).toFixed(3));
 

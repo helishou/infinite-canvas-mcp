@@ -1,3 +1,4 @@
+import { changedOverlongClips } from "./clip-timing.js";
 import { canonicalProduction, directorProductionSchema, isSubjectPromptAssembly, productionSceneEntries, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import crypto from "node:crypto";
@@ -230,6 +231,8 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
     const remainingSegments = oldSegments.filter(segment => !newSegmentIds.has(String(segment.id)));
     const nextSegmentArray = [...remainingSegments.slice(0, insertSegmentIndex), ...newSegments, ...remainingSegments.slice(insertSegmentIndex)];
 
+    const overlong = changedOverlongClips(director.source, {...source,shots:nextShotArray,segments:nextSegmentArray});
+    if (overlong.length) reject("CLIP_DURATION_OUT_OF_RANGE", overlong.map(({id,seconds})=>`Clip ${id} 时长 ${seconds.toFixed(2)} 秒超过 15 秒上限，请拆段`).join("；"));
     const removedIds = new Set([...ownedIds].filter(id => !newIds.has(id)));
     if (removedIds.size) removeShotContent(source, removedIds);
     source.shots = nextShotArray;

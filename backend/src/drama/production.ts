@@ -32,7 +32,7 @@ import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-a
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { formalClipScheduleIssue, resyncClipPromptSchedule } from "@basketikun/canvas-agent/drama/segment-writer";
-import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
+import { changedOverlongClips, matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { archiveClipShots, archiveFrozenClipTiming, archivedClipShotsAreComplete, restoreArchivedClipShots } from "./history-clip-inputs.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
@@ -4370,6 +4370,15 @@ export class EpisodeProductionService {
                 console.error("[edit-op-error] op=", operation?.type, "index=", index, "msg=", error instanceof Error ? error.message : String(error), "\nSTACK=", error instanceof Error ? (error.stack || "") : "");
                 throw new ProductionValidationError([{ code: "INVALID_OPERATION", ...this.editOperationFailure(operation, index, error), path: `request.ops.${index}`, targetId: "id" in operation ? String(operation.id) : undefined, severity: "error" }]);
             }
+        }
+        // Check the final candidate, allowing atomic repartition + timing edits.
+        // Old unrelated overlength segments remain editable without forcing migration.
+        if (draft.director && isSubjectPromptAssembly(draft.director.source)) {
+            const overlong = changedOverlongClips(record.draft.director?.source, draft.director.source);
+            if (overlong.length) throw new ProductionValidationError(overlong.map(({id,seconds})=>({
+                code:"CLIP_DURATION_OUT_OF_RANGE",path:"director.source.segments",targetId:id,severity:"error",
+                message:`Clip ${id} 时长 ${seconds.toFixed(2)} 秒超过 15 秒上限，请拆段；未写入任何修改`,
+            })));
         }
         flushDirectorProjection();
         // 成片逐镜修改意见（workflow.finalReviewNotes）是工单：本批 ops 成功对某镜写回正式

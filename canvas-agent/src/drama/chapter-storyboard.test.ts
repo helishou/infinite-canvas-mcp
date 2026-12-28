@@ -310,3 +310,10 @@ test("long dialogue fitting preserves the full original action anchor once", () 
     assert.equal(ops[0].shots[0].sourceQuote, sourceQuote);
     assert.deepEqual(ops[0].shots[0].sourceAnchor, sourceAnchor);
 });
+
+test("rejects 23s locked shot and impossible minimum rather than truncating authored timing", ()=>{
+    assert.throws(()=>planChapterStoryboard({...base,minShotSeconds:23}),/CLIP_DURATION_OUT_OF_RANGE/);
+    assert.throws(()=>planChapterStoryboard({...base,scenes:[{...base.scenes[0],beats:[{
+        title:"定时镜", visual:"保持动作", timedSource:{seconds:23,dialogues:[]},
+    }]}]}),/23\.00 秒超过 15 秒/);
+});
