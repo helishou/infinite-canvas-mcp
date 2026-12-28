@@ -149,6 +149,8 @@ async function fixture(options?: { emptyChapters?: boolean; failChapters?: boole
                 state.episodePatches.push(JSON.parse(body || "{}"));
                 return send({ ok: true, episode: { id: EP } });
             }
+            if (req.method === "GET" && url === `/drama/episodes/${EP}/production/shared-reference-media`) return send({ok:true,media:(state.production.draft.director.source.asset_plan || []).filter((plan:any)=>plan.sharedSource).map((plan:any)=>({assetId:plan.id,storageKey:"",status:"resolved"}))});
+            if (req.method === "GET" && url === "/canvas/projects/canvas-rescript") return send({ok:true,project:{id:"canvas-rescript",nodes:[]}});
             if (req.method === "GET" && url === `/drama/episodes/${EP}/production`) return send({ ok: true, production: state.production });
             if (req.method === "GET" && url.endsWith("/production") && options?.siblingProduction) {
                 return send({ ok: true, production: options.siblingProduction });

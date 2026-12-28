@@ -10,7 +10,7 @@ import { EpisodeProductionService } from "./production.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
 import { resolveExactSharedIdentity } from "./shared-identity.js";
-import { DramaPipeline } from "./pipeline.js";
+import { DramaPipeline, storyboardLookAssets, registerStoryboardSubjects } from "./pipeline.js";
 import { PipelineStore } from "./pipeline-store.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
@@ -106,6 +106,38 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     assert.deepEqual(media.media,[{assetId:"canonical-scene",storageKey:"",status:"resolved"}]);
     const lookup=await (pipeline as any).sharedAssetStorageMap("drama","ep3",episode.get("ep3").draft.director!.source);
     assert.equal(lookup.get("canonical-scene"),"");
+    // Redraft reads exact shared source via the real endpoint, not a cached
+    // local projection or name. A missing file must not resurrect cached media.
+    const ep3Source=episode.get("ep3").draft.director!.source;
+    const resolveLooks=()=>storyboardLookAssets(ep3Source,"ep3","",{"canonical-scene":{nodeId:"stale-projection",storageKey:"image:cached"}},
+        (method,url)=>(pipeline as any).request(method,url));
+    assert.deepEqual(await resolveLooks(),{});
+    const physical=linkedExact.assetPlan.sharedSource;
+    const key="image:shared-scene", filePath=path.join(dir,"scene-source.png"), bytes=Buffer.from("shared scene bytes");
+    fs.writeFileSync(filePath,bytes);
+    db.upsertMediaFile({storageKey:key,filePath,bytes:bytes.length,mimeType:"image/png",width:8,height:8,durationMs:null,createdAt:"now"});
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"update_node",id:physical.sourceNodeId,
+        metadata:{sceneImage:{storageKey:key},storageKey:key}}],{runtimeWrite:true});
+    const looks=await resolveLooks();
+    assert.deepEqual(looks,{"canonical-scene":{projectId:shared,nodeId:physical.sourceNodeId}});
+    const sceneId=(ep3Source.asset_plan as any[])[0].entity_id;
+    const ops=[{type:"replace_director_scene_storyboard",shots:[{id:"scene-shot",scene_id:sceneId}],shotInputs:{}}];
+    const subjects=registerStoryboardSubjects(ep3Source,ops,"ep3","",looks);
+    assert.deepEqual(subjects.find(subject=>subject.id===sceneId)?.pictureBindings[0]?.sourceNode,{projectId:shared,nodeId:physical.sourceNodeId});
+    assert.deepEqual((ops[0].shots[0] as any).subject_usages[0].referencePurpose,["environment"]);
+    const episodeCanvas=db.getDramaEpisode("ep3")!.canvasId!;
+    const projected=(db.getCanvasProject(episodeCanvas)!.nodes as any[]).find(n=>n.type==="scene" && n.metadata?.sharedAssetReference?.assetId===physical.assetId);
+    assert.ok(projected);
+    const localLooks=await storyboardLookAssets(ep3Source,"ep3",episodeCanvas,{}, async(method,url)=>{
+        if(url.startsWith("/canvas/projects/")) return {project:db.getCanvasProject(episodeCanvas)};
+        return (pipeline as any).request(method,url);
+    });
+    assert.deepEqual(localLooks,{"canonical-scene":{nodeId:projected.id}});
+    await assert.rejects(()=>storyboardLookAssets(ep3Source,"ep3","",{},async()=>{throw new Error("HTTP 503");}),/503/);
+
+    fs.unlinkSync(filePath);
+    assert.deepEqual(await resolveLooks(),{});
+
 
     const before=db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all();
     const auditResponse=await fetch(base+"/drama/projects/drama/production/asset-migration-audit");

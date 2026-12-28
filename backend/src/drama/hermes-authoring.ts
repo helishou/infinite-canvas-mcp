@@ -422,23 +422,18 @@ export class HermesAuthoring {
         // 影策资产关联：Hermes 写回也必须登记 subject_registry（带 pictureBindings）和每镜
         // subject_usages，否则镜头只有 characters ID、没有真正的资产绑定（截图里参考图全空）。
         // 复用 pipeline 的唯一真值构造函数，避免两套实现漂移。
-        let subjectRegistry: Record<string, any>[] | undefined;
-        try {
-            const pipeline = await import("./pipeline.js");
-            const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(input.episodeId)}`);
-            const canvasId = String(episodeRes?.episode?.canvasId || "");
-            // 不用 pipeline.provenLookAssets 的严格 provenance（要求 selectedResult.taskId + succeeded task）：
-            // 本地早期/手动生成的资产有真实归档 storageKey 和实体 nodeId，但未必带 taskId，
-            // 严格门禁会把它们全过滤掉、导致 pictureBindings 全空。这里有 nodeId+storageKey 即可绑定。
-            const rawAssets = (prod?.production?.draft?.director?.assets || {}) as Record<string, any>;
-            const lookAssets: Record<string, unknown> = {};
-            for (const [assetId, asset] of Object.entries(rawAssets)) {
-                if (asset && String(asset.nodeId || "").trim() && String(asset.storageKey || "").trim()) lookAssets[assetId] = asset;
-            }
-            subjectRegistry = pipeline.registerStoryboardSubjects(source, ops, input.episodeId!, canvasId, lookAssets);
-        } catch (error) {
-            console.warn(`[hermes-author] 登记主体绑定失败（不影响分镜落库）：${error instanceof Error ? error.message : String(error)}`);
+        const pipeline = await import("./pipeline.js");
+        const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(input.episodeId)}`);
+        const canvasId = String(episodeRes?.episode?.canvasId || episodeRes?.canvas?.id || "");
+        const rawAssets = (prod?.production?.draft?.director?.assets || {}) as Record<string, any>;
+        const localAssets: Record<string, unknown> = {};
+        for (const [assetId, asset] of Object.entries(rawAssets)) {
+            if (asset && String(asset.nodeId || "").trim() && String(asset.storageKey || "").trim()) localAssets[assetId] = asset;
         }
+        // Same shared-source verification as ordinary storyboard rewriting;
+        // never publish a replacement with silently dropped shared inputs.
+        const lookAssets = await pipeline.storyboardLookAssets(source, input.episodeId!, canvasId, localAssets, this.request);
+        const subjectRegistry = pipeline.registerStoryboardSubjects(source, ops, input.episodeId!, canvasId, lookAssets);
         // 与 pipeline.runScript 同款：重拆镜时先在同一批次清空本集 shots/segments/utterances，
         // 否则已有场次的「保留原 Clip ID 集合」契约会拒绝新 Clip 分组。
         // 场次结构必须一起替换：旧实现只清镜头、script_scenes 仍是一条章节场次，

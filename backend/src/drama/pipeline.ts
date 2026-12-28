@@ -862,6 +862,47 @@ export async function provenLookAssets(canvasId: string, assets: Record<string, 
     return out;
 }
 
+/** Shared inputs resolve through the production endpoint even before an
+ * episode projection exists. A stale director cache must never stand in for
+ * missing or unverified source media. Both storyboard writers use this path. */
+export async function storyboardLookAssets(source: Record<string, any>, episodeId: string, canvasId: string,
+    existing: Record<string, unknown>, request: (method: string, path: string) => Promise<any>) {
+    const plans = rowsOf(source.asset_plan);
+    const local = Object.fromEntries(Object.entries(existing).map(([id, value]) => [id, { nodeId: (value as any)?.nodeId }])) as Record<string, unknown>;
+    const shared = plans.filter(plan => plan.sharedSource);
+    const needLocal = plans.some(plan => !plan.sharedSource && !String((local[String(plan.id || plan.asset_id || "")] as any)?.nodeId || "").trim());
+    const entityNodes = canvasId && (shared.length || needLocal)
+        ? rowsOf((await request("GET", `/canvas/projects/${encodeURIComponent(canvasId)}`))?.project?.nodes) : [];
+    for (const plan of shared) delete local[String(plan.id || plan.asset_id || "")];
+    if (shared.length) {
+        const reply = await request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}/production/shared-reference-media`);
+        const proof = rowsOf(reply?.media);
+        for (const plan of shared) {
+            const assetId = String(plan.id || plan.asset_id || ""), identity = plan.sharedSource;
+            const rows = proof.filter(row => row.assetId === assetId && row.status === "resolved" && row.storageKey);
+            if (rows.length !== 1 || !identity?.sourceProjectId || !identity?.sourceNodeId) continue;
+            // Preserve an exact local projection when present; otherwise bind the
+            // formal shared source (including a verified historical address).
+            const projections = entityNodes.filter(node => node.type === plan.kind && !node.metadata?.sharedAssetMissing && sharedAssetNodeMatchesSource(node, identity));
+            local[assetId] = projections.length === 1 ? { nodeId: projections[0].id }
+                : { projectId: identity.sourceProjectId, nodeId: identity.sourceNodeId };
+        }
+    }
+    if (canvasId && needLocal) {
+        for (const plan of plans) {
+            const assetId = String(plan.id || plan.asset_id || "");
+            if (plan.sharedSource || !assetId || String((local[assetId] as any)?.nodeId || "").trim()) continue;
+            const node = findPipelineAssetEntityNode(entityNodes, {
+                kind: String(plan.kind || plan.asset_kind || ""),
+                name: String(plan.asset_name ?? plan.name ?? ""),
+                entityId: String(plan.entity_id || ""),
+            });
+            if (node) local[assetId] = { nodeId: node.id };
+        }
+    }
+    return local;
+}
+
 export function registerStoryboardSubjects(
     source: Record<string, any>,
     ops: Array<Record<string, unknown>>,
@@ -878,11 +919,12 @@ export function registerStoryboardSubjects(
     }
     const put = (id: string, kind: "character" | "scene" | "prop", refId: string, purpose: "identity" | "environment" | "prop", assetId: string) => {
         if (!id || subjects.has(id)) return;
-        const nodeId = String((directorAssets[assetId] as Record<string, unknown> | undefined)?.nodeId || "");
-        // 绑定指向本集实体节点，selection=node_selection 让编译按节点当前选中的造型图解析；
+        const look = directorAssets[assetId] as Record<string, unknown> | undefined;
+        const nodeId = String(look?.nodeId || ""), projectId = String(look?.projectId || canvasId);
+        // 绑定指向正式实体或核实的共享源，selection=node_selection 读取当前图片；
         // 按集核查因此显示本段请求真的带的那张造型图，而不是资产主图。
-        const bindings = nodeId && canvasId ? [{
-            id: `pb-${id}`, assetId, sourceNode: { projectId: canvasId, nodeId },
+        const bindings = nodeId && projectId ? [{
+            id: `pb-${id}`, assetId, sourceNode: { projectId, nodeId },
             selection: { mode: "node_selection" }, provides: [purpose], retain: [], exclude: [],
             applicableState: {}, defaultFor: [purpose],
         }] : [];
@@ -3580,29 +3622,9 @@ export class DramaPipeline {
             // 而 compile/apply 会把 draft.assets 清空，只认严格 provenance 会让 pictureBindings 全空，
             // 段 references 也就全空（实测 10 个 subject 0 绑定、14 个段 0 引用）。
             // 绑定只要求 nodeId，所以缺 nodeId 时按 asset_plan 去画布实体节点补齐。
-            const canvasId = String(episode?.canvasId || "");
-            const lookAssets = await provenLookAssets(canvasId, (production?.draft?.director?.assets || {}) as Record<string, unknown>, (method, path) => this.request(method, path));
-            if (canvasId) {
-                const entityNodes = ((await this.getCanvasProject(canvasId))?.nodes as Array<Record<string, any>> | undefined) || [];
-                for (const plan of rowsOf(source.asset_plan)) {
-                    const planId = String(plan.id || plan.asset_id || "");
-                    if (plan.sharedSource) {
-                        // 新复用的角色要等 sync 创建本集引用，不能拿本集唯一的其他角色充当投影。
-                        const projection = entityNodes.find(node => sharedAssetNodeMatchesSource(node, plan.sharedSource));
-                        if (projection) lookAssets[planId] = { nodeId: projection.id };
-                        else delete lookAssets[planId];
-                        continue;
-                    }
-                    const current = lookAssets[planId] as Record<string, unknown> | undefined;
-                    if (!planId || String(current?.nodeId || "").trim()) continue;
-                    const node = findPipelineAssetEntityNode(entityNodes, {
-                        kind: String(plan.kind || plan.asset_kind || ""),
-                        name: String(plan.asset_name ?? plan.name ?? ""),
-                        entityId: String(plan.entity_id || ""),
-                    });
-                    if (node) lookAssets[planId] = { ...(current || {}), nodeId: node.id };
-                }
-            }
+            const canvasId = String(episode?.canvasId || episodeRes?.canvas?.id || "");
+            const proven = await provenLookAssets(canvasId, (production?.draft?.director?.assets || {}) as Record<string, unknown>, (method, path) => this.request(method, path));
+            const lookAssets = await storyboardLookAssets(cleared.source, episodeId, canvasId, proven, (method, path) => this.request(method, path));
             cleared.source.subject_registry = registerStoryboardSubjects(cleared.source, ops, episodeId, canvasId, lookAssets);
             // The old graph still exists here; preserve reference intent only
             // where the candidate graph proves a matching Shot/source event.
