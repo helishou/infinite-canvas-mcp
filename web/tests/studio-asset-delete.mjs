@@ -22,6 +22,7 @@ try {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [], deletes = [];
+    let impactRequests = 0;
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => sessionStorage.setItem("backend-connection", JSON.stringify({ url: "http://127.0.0.1:17370", token: "studio-delete-fixture" })));
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
@@ -29,7 +30,11 @@ try {
         const req = route.request(), url = new URL(req.url());
         if (url.origin === origin && req.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         if (url.pathname.startsWith("/canvas/draft-sessions/")) return route.fulfill({ json: { ok: true, lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 } } });
-        if (url.pathname.endsWith("/ops") && req.method() === "POST") deletes.push({ path: url.pathname, body: req.postDataJSON() });
+        if (url.pathname.endsWith("/impact") && url.pathname.includes("/cast/")) {
+            impactRequests++;
+            return route.fulfill({status: 503, json: {ok: false, error: "fixture impact unavailable"}});
+        }
+        if (url.pathname.startsWith("/canvas/projects/") && url.pathname.endsWith("/ops") && req.method() === "POST") deletes.push({ path: url.pathname, body: req.postDataJSON() });
         const res = await fetch(backend + url.pathname + url.search, { method: req.method(), headers: { Authorization: "Bearer studio-delete-fixture", "content-type": "application/json" }, ...(req.postData() ? { body: req.postData() } : {}) });
         if (res.status === 404 && req.method() === "GET") return route.fulfill({ json: { ok: true, assets: [], tasks: [], projects: [], versions: [], logs: [] } });
         return route.fulfill({ status: res.status, contentType: res.headers.get("content-type") || "application/json", body: Buffer.from(await res.arrayBuffer()) });
@@ -63,9 +68,38 @@ try {
     };
     await selectTab("场景");
     await remove("共享场景", true); assert.equal(deletes.length, 0);
-    await remove("共享场景"); await remove("分集场景");
+    await cast.getByText("影响查询失败，点击重试").waitFor();
+    const beforeRetry = impactRequests;
+    await cast.getByText("影响查询失败，点击重试").click();
+    await page.waitForFunction(() => document.querySelector("[data-studio-cast-restyle]")?.textContent.includes("影响查询失败"));
+    assert.ok(impactRequests > beforeRetry);
+    // Archive is a real server-side lock. Explain it without automatically
+    // reopening the episode or disabling unrelated shared asset deletion.
+    const setArchived = async archived => {
+        const {production} = await get("/drama/episodes/ep1/production");
+        const res = await fetch(backend + "/drama/episodes/ep1/production/ops", {
+            method: "POST", headers: {"Authorization":"Bearer studio-delete-fixture","content-type":"application/json"},
+            body: JSON.stringify({operationId: "fixture-archive-" + archived, expectedRevision: production.revision, ops: [{type:"set_archived", archived}]}),
+        });
+        assert.equal(res.status, 200, await res.text());
+        await page.reload();
+        await page.getByRole("button", { name: "项目资产", exact: true }).click();
+        await page.getByRole("button",{name:"资产库",exact:true}).click();
+        await selectTab("场景");
+    };
+    await setArchived(true);
+    await card("分集场景").first().click();
+    await cast.locator("[data-studio-cast-delete-reason]").waitFor();
+    assert.equal(await cast.locator("[data-studio-cast-delete]").isDisabled(), true);
+    assert.match(await cast.locator("[data-studio-cast-delete-reason]").innerText(), /第 1 集已归档/);
+    await remove("共享场景");
+    await setArchived(false);
+    await remove("分集场景");
     await selectTab("道具");
-    await remove("共享道具"); await remove("分集道具");
+    await remove("共享道具");
+    await card("分集道具").first().click();
+    assert.equal(await cast.locator("[data-studio-cast-delete]").isEnabled(), true, "stale pending status cannot prevent backend-validated deletion");
+    await remove("分集道具");
     assert.equal(deletes.length, 4);
     assert.ok(deletes.every(x => x.body.strictRevision === true && x.body.operations.length === 1 && x.body.operations[0].type === "delete_node"));
     assert.deepEqual(deletes.map(x => x.path), ["/canvas/projects/"+shared+"/ops", "/canvas/projects/canvas1/ops", "/canvas/projects/"+shared+"/ops", "/canvas/projects/canvas1/ops"]);
@@ -77,7 +111,7 @@ try {
     await selectTab("场景"); assert.equal(await card("共享场景").count(), 0); assert.equal(await card("分集场景").count(), 0);
     await selectTab("道具"); assert.equal(await card("共享道具").count(), 0); assert.equal(await card("分集道具").count(), 0);
     assert.deepEqual(errors, []);
-    console.log("PASS Studio actual browser + real HTTP SQLite: cancel, four deletes by owner, reload, unrelated character retained");
+    console.log("PASS Studio actual browser + real HTTP SQLite: cancel, impact failure/retry, archived reason, stale pending deletion, four deletes by owner, reload");
 } finally {
     await browser?.close(); await server.close();
     if (child.connected) { const exited = once(child, "exit"); child.disconnect(); await exited; }

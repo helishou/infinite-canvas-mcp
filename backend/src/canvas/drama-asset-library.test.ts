@@ -712,3 +712,19 @@ test("ordinary writes are atomic and replay never moves an asset back into its f
         assert.equal(db.getAsset(ordinary.id),null);
     }finally{db.close();}
 });
+
+test("asset deletion checks the target's current task, not an unrelated task or stale card status", () => {
+    const {db} = fixture();
+    try {
+        for (const kind of ["scene", "prop"]) db.applyCanvasProjectOperations("a", undefined, [
+            {type:"add_node",id:"target-"+kind,nodeType:kind,title:kind,metadata:{status:"loading"}},
+        ]);
+        const task = db.createTask("active-asset", "canvas-image", {projectId:"a",nodeId:"target-scene"}, {});
+        assert.throws(()=>db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-scene"}]), /仍有生成任务/);
+        db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-prop"}]);
+        assert.equal((db.getCanvasProject("a")!.nodes as any[]).some(n=>n.id==="target-prop"),false);
+        db.updateTask(task.id,{status:"cancelled"});
+        db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-scene"}]);
+        assert.equal((db.getCanvasProject("a")!.nodes as any[]).some(n=>n.id==="target-scene"),false);
+    } finally {db.close();}
+});

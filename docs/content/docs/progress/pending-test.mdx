@@ -5,6 +5,10 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Studio asset deletion: stale pending status and impact query errors must not block unused assets. Archived episodes explain how to reopen; actual active tasks and references still protect assets.
+
+- Formal H3 dynamic routing must send only the frozen media list even with legacy model reference fields. Verify order, anchors and model parameters.
+
 - Fixed-count MCP storyboard authoring must preserve every Shot frame and dialogue. Repartition contiguous Shots if feasible; otherwise reject rather than shorten timing.
 
 - Legacy 23-second production Clips must fail prerun and dispatch even when model limits are unknown or greater than 15 seconds. Standalone canvas requests retain their own model limits.

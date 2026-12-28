@@ -1419,6 +1419,9 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         ended: "The original adaptation has ended. Check the current script.",
     },
     studioLayout: {
+        deleteCastArchived: "Episode {{episode}} is archived. Choose Unarchive in its episode menu before deleting this asset.",
+        deleteCastBusy: "This asset is being updated. Wait for the operation to finish.",
+        castImpactRetry: "Impact unavailable. Retry",
         deleteCastAction: "Delete asset",
         deleteCastTitle: "Delete “{{name}}”?",
         deleteCastShared: "the drama’s shared assets",

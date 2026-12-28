@@ -867,6 +867,8 @@ export class CanvasVideoDispatcher {
         }
         const dynamic = info.dynamicRouting === true;
         if (dynamic && pin) throw workflowRevisionChanged("动态模型必须根据真实素材分析，不能固定工作流版本");
+        const provisionalMediaFields = new Set([...info.mediaInputs.images, ...info.mediaInputs.videos, ...info.mediaInputs.audios,
+            ...info.fields.filter(field => ["image", "video", "audio"].includes(field.type)).map(field => field.id)]);
         if (dynamic) info = { ...info, fields: [], standardParams: undefined, videoSize: undefined, workflowRevision: undefined };
         const expected = pin?.revision ?? info.workflowRevision;
         if (expected !== undefined && info.workflowRevision !== expected) throw workflowRevisionChanged("工作流版本已变化或引擎不支持版本固定");
@@ -876,7 +878,17 @@ export class CanvasVideoDispatcher {
             const ownValues = recordOf(modelLevel[plan.input.model]);
             Object.assign(values, ownValues);
             // Candidate-specific field addresses are not safe until the engine chooses its workflow.
-            for (const key of Object.keys(values)) if (key.startsWith("f_") || key.includes("::")) delete values[key];
+            for (const key of Object.keys(values)) {
+                if (key.startsWith("f_") || key.includes("::")) { delete values[key]; continue; }
+                // A formal H3 Clip's frozen reference list is the sole media source.
+                // Legacy model field snapshots can also contain the same numbered
+                // media slots, which the dynamic gateway treats as additional inputs.
+                if (plan.input.sourceClipTiming && (provisionalMediaFields.has(key)
+                    || /^reference_(?:image|video|audio)(?:_\d+)?$/i.test(key)
+                    || /^(?:images?|videos?|audios|refs?|input_reference|audio_reference|first[_-]?frame|last[_-]?frame)$/i.test(key))) {
+                    delete values[key];
+                }
+            }
         }
         if (values.seconds === undefined && plan.input.seconds !== undefined) values.seconds = plan.input.seconds;
         for (const field of info.fields) {
