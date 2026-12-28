@@ -288,18 +288,18 @@ export class CanvasVideoDispatcher {
             || typeof request.canvasModel !== "string" || request.canvasModel !== task.input.model || typeof request.baseUrl !== "string" || typeof request.channelId !== "string") return null;
         const expected = typeof request.workflowRevision === "string" ? request.workflowRevision : undefined;
         const pin = (task.input as CanvasVideoGenerationInput).workflowRevisionPin;
-        if (pin && (pin.revision !== expected || pin.baseUrl !== request.baseUrl || pin.model !== request.canvasModel)) return null;
+        if (pin && (pin.revision !== expected || pin.baseUrl !== request.baseUrl || pin.model !== request.canvasModel || (pin.engineModel !== undefined && pin.engineModel !== request.model))) return null;
         const target = this.originalEngineTarget(request.canvasModel, request.baseUrl, request.channelId);
         const engine = new CanvasEngineClient(target.baseUrl, target.token, 5_000);
         const receipt = await engine.lookupVideoSubmission(request.requestId, request.model, expected).catch(() => null);
         if (!receipt) return null;
         const previous = events.findLast(event => event.type === "engine_submitted")?.payload.engineTaskId;
         if (typeof previous === "string" && previous.trim() && (receipt.outcome !== "accepted" || receipt.taskId !== previous)) return null;
-        return { receipt, target, requestId: request.requestId, expected };
+        return { receipt, target, requestId: request.requestId, expected, engineModel: request.model };
     }
 
-    private recordEngineAcceptance(id: string, target: EngineChannelTarget, model: string, created: { taskId: string; workflowRevision?: string }, expected?: string, extra = {}) {
-        this.stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target.baseUrl, channelId: target.channelId, model,
+    private recordEngineAcceptance(id: string, target: EngineChannelTarget, model: string, created: { taskId: string; workflowRevision?: string }, expected?: string, extra: { engineModel?: string; [key: string]: unknown } = {}) {
+        this.stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target.baseUrl, channelId: target.channelId, model, engineModel: target.model,
             ...(expected ? { expectedWorkflowRevision: expected } : {}),
             ...(created.workflowRevision ? { workflowRevision: created.workflowRevision } : {}), ...extra });
         if (expected && created.workflowRevision !== expected) {
@@ -415,7 +415,7 @@ export class CanvasVideoDispatcher {
             }
             target = exact.target;
             engineTaskId = exact.receipt.taskId;
-            this.recordEngineAcceptance(id, target, String(task.input.model), exact.receipt, exact.expected, { requestId: exact.requestId });
+            this.recordEngineAcceptance(id, target, String(task.input.model), exact.receipt, exact.expected, { requestId: exact.requestId, engineModel: exact.engineModel });
         }
         // The ID alone is not evidence that the remote job is active. Inspect it
         // once before reopening a parked task; reuse a terminal response for import.
@@ -601,7 +601,7 @@ export class CanvasVideoDispatcher {
                     write("not_submitted","原网关确认未提交，无需取消",{},true); return;
                 }
                 if (exact?.receipt.outcome !== "accepted") {miss("尚未找到原引擎回执，未向其他任务发送取消");return;}
-                this.recordEngineAcceptance(id,exact.target,String(task.input.model),exact.receipt,exact.expected,{requestId:exact.requestId});
+                this.recordEngineAcceptance(id,exact.target,String(task.input.model),exact.receipt,exact.expected,{requestId:exact.requestId,engineModel:exact.engineModel});
                 task = this.stores.tasks.get(id)!;
                 original = this.recoveryTarget(task);
             }

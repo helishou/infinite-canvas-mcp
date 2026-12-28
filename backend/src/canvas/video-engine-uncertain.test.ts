@@ -308,3 +308,44 @@ test("malformed HTTP success on video status cannot turn an accepted POST into a
     assert.throws(() => dispatcher.retry(held), /ENGINE_VIDEO_STATUS_UNVERIFIED/);
     assert.equal(calls.filter(call => call.startsWith("POST ")).length, 1);
 });
+
+
+test("recovery writes the original gateway model even if the canvas alias was remapped", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db); const alias = "ch::alias";
+    const configure = (engineModel: string) => stores.settings.set("ai.config", { channels: [{
+        id: "ch", kind: "api", baseUrl, models: [{ name: "alias", engineModel }]
+    }] });
+    configure("old-workflow");
+    const make = () => new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let requestId = "", posts = 0, lookups = 0;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url.includes("/v1/models/")) return Response.json({ id: "old-workflow" });
+        if (init?.method === "POST") {
+            posts++;
+            assert.equal(JSON.parse(String(init.body)).model, "old-workflow");
+            requestId = new Headers(init.headers).get("x-canvas-video-request-id")!;
+            return Response.json({ error: "uncertain" }, { status: 503 });
+        }
+        if (url.includes("/v1/video-submissions/")) {
+            if (++lookups === 1) return Response.json({ error: "offline" }, { status: 503 });
+            return Response.json({ object: "canvas.video_submission.v1", request_id: requestId,
+                outcome: "accepted", model: "old-workflow", task_id: "old-job" });
+        }
+        if (url.endsWith("/v1/videos/old-job")) return Response.json({ id: "old-job", status: "completed",
+            media: [{ url: baseUrl + "/media/old.mp4", mime_type: "video/mp4" }] });
+        assert.equal(url, baseUrl + "/media/old.mp4");
+        return new Response(mp4, { headers: { "content-type": "video/mp4" } });
+    });
+    const { taskId } = make().start({ model: alias, prompt: "source" });
+    for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(stores.tasks.get(taskId)?.status, "failed");
+    configure("new-workflow");
+    await make().reclaim(taskId);
+    for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status !== "succeeded"; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(stores.tasks.get(taskId)?.status, "succeeded");
+    const receipt = stores.tasks.events(taskId).find(e => e.type === "engine_submitted")?.payload;
+    assert.equal(receipt?.engineModel, "old-workflow");
+    assert.equal(receipt?.model, alias);
+    assert.equal(posts, 1);
+});

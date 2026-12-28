@@ -65,11 +65,12 @@ export function readWorkflowRevisionPins(value: unknown, selected: readonly stri
         throw new Error("工作流固定记录无效或未覆盖全部选中 Clip");
     }
     return Object.fromEntries(entries.map(([clipId, raw]) => {
-        const { model, baseUrl, revision } = record(raw);
+        const { model, baseUrl, engineModel, revision } = record(raw);
         if (!selected.includes(clipId) || typeof model !== "string" || !model.trim() || model !== model.trim()
             || typeof baseUrl !== "string" || !baseUrl || baseUrl !== normalizeWorkflowEngineUrl(baseUrl)
+            || (engineModel !== undefined && (typeof engineModel !== "string" || !engineModel || engineModel !== engineModel.trim()))
             || typeof revision !== "string" || !/^v1:[a-f0-9]{64}$/.test(revision)) throw new Error("工作流固定记录与原 Clip 范围不一致或无效");
-        return [clipId, { model, baseUrl, revision } satisfies WorkflowRevisionPin];
+        return [clipId, { model, baseUrl, ...(typeof engineModel === "string" ? { engineModel } : {}), revision } satisfies WorkflowRevisionPin];
     }));
 }
 

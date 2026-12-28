@@ -1236,7 +1236,7 @@ test("scheduler checks the selected take's exact engine receipt and reads a shar
     assert.equal(d.verifiedReceipts!.get("A")!.version,"fixed");
     assert.equal(exactDynamic.stillSelected(),false, "the accepted receipt changed since the earlier proof");
     current = two;
-    d = await check(); assert.deepEqual([...d.reusable], []); assert.deepEqual(d.rerunPins.get("A"), { a: { model, baseUrl, revision: two } });
+    d = await check(); assert.deepEqual([...d.reusable], []); assert.deepEqual(d.rerunPins.get("A"), { a: { model, baseUrl, engineModel: "film", revision: two } });
     assert.equal(d.verifiedReceipts!.size,0,"changed work cannot be settled by old footage");
     f.stores.tasks.addEvent(b.id, "engine_submitted", { engineTaskId: "x", baseUrl: baseUrl + "/another", model, workflowRevision: two });
     d = await check(); assert.deepEqual([...d.held], ["B"]); assert.equal(d.rerunPins.has("B"), false);
@@ -1247,6 +1247,48 @@ test("scheduler checks the selected take's exact engine receipt and reads a shar
     assert.deepEqual(f.submitted, ["a", "b"]);
 });
 
+test("an engine alias cannot reuse a historical take from a different mapped workflow", async t => {
+    const { verifyScheduledVideoReuse } = await import("../drama/pipeline/workflow-reuse.js");
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const model = "engine-local::alias", baseUrl = "http://127.0.0.1:9", rev = "v1:" + "a".repeat(64);
+    const f = skipFixture(t, [{ ...pendingClip("a"), selectedVideoModel: model,
+        productionClipProjection: { targetId: "A" } }]);
+    const configure = (engineModel: string) => f.stores.settings.set("ai.config", { videoModel: model, channels: [{
+        id: "engine-local", kind: "api", baseUrl, models: [{ name: "alias", engineModel }]
+    }] });
+    configure("old-workflow");
+    f.db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)").run("p",
+        JSON.stringify({ director: { source: { fps_num: 24, fps_den: 1, shots: [{ id: "sa", duration_frames: 120 }],
+            segments: [{ id: "A", shot_ids: ["sa"] }] } } }), new Date().toISOString());
+    const input = { projectId: "p", nodeId: "n", segmentId: "a" };
+    const task = f.runner.start(input, "alias-first");
+    assert.equal((await f.settle(task.id)).status, "succeeded");
+    const [child] = f.stores.tasks.list({ kind: "canvas-video" });
+    const acceptance = { engineTaskId: "job", requestId: "request", baseUrl, channelId: "engine-local", model, workflowRevision: rev };
+    f.stores.tasks.addEvent(child.id, "engine_video_request", { requestId: "request", baseUrl, channelId: "engine-local", canvasModel: model, model: "old-workflow", workflowRevision: rev });
+    f.stores.tasks.addEvent(child.id, "engine_submitted", acceptance);
+    let currentRevision = rev;
+    t.mock.method(CanvasEngineClient.prototype, "modelInfo", async (name: string) => ({ id: name, workflowRevision: currentRevision }));
+    const verify = () => verifyScheduledVideoReuse(f.stores, "p", [{ targetId: "A", nodeId: "n", clipId: "a" }], {});
+    const original = await verify();
+    assert.deepEqual([...original.reusable], ["A"]);
+    configure("new-workflow");
+    const remapped = await verify();
+    assert.equal(remapped.verifiedReceipts?.size, 0);
+    assert.deepEqual([...remapped.held], ["A"], "same revision does not prove a different mapped workflow");
+    assert.equal(remapped.rerunPins.size, 0);
+    configure("old-workflow");
+    f.stores.tasks.addEvent(child.id, "engine_submitted", { ...acceptance, engineModel: "new-workflow" });
+    assert.deepEqual([...(await verify()).held], ["A"], "contradictory model evidence stays held");
+    f.stores.tasks.addEvent(child.id, "engine_submitted", { ...acceptance, expectedWorkflowRevision: "v1:" + "f".repeat(64) });
+    assert.deepEqual([...(await verify()).held], ["A"], "contradictory revision evidence stays held");
+    f.stores.tasks.addEvent(child.id, "engine_submitted", { ...acceptance, requestId: "other-request" });
+    assert.deepEqual([...(await verify()).held], ["A"], "another request cannot establish the original mapping");
+    f.stores.tasks.addEvent(child.id, "engine_submitted", acceptance);
+    currentRevision = "v1:" + "b".repeat(64);
+    const changed = await verify();
+    assert.deepEqual(changed.rerunPins.get("A"), { a: { model, baseUrl, engineModel: "old-workflow", revision: currentRevision } });
+});
 test("revision change never partially pins a latent group or reuses an unverifiable tail consumer", async () => {
     const { propagateWorkflowChanges } = await import("../drama/pipeline/workflow-reuse.js");
     const pin = { model: "film", baseUrl: "http://127.0.0.1:9", revision: "v1:"+"a".repeat(64) };
