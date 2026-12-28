@@ -1,3 +1,4 @@
+import { FORMAL_CLIP_MAX_SECONDS } from "../drama/clip-timing.js";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { hasH3WorkflowOutputOverride } from "./h3-run-input.js";
@@ -155,6 +156,7 @@ export function h3VideoSettings(
         || (numberedDuration !== undefined && (!Number.isFinite(numberedDuration) || Math.abs(frozenSeconds - numberedDuration) > 1e-6)))) {
         throw new Error("CLIP_TIMING_MISMATCH: 本次运行快照的 Clip 时长与正式镜头时长不一致，请重新预检后提交");
     }
+    if (sourceBacked && frozenSeconds > FORMAL_CLIP_MAX_SECONDS) throw new Error(`CLIP_DURATION_UNSUPPORTED: 正式 Clip 时长 ${frozenSeconds} 秒超过 ${FORMAL_CLIP_MAX_SECONDS} 秒上限`);
     // Only standalone H3 can fall back to saved manual parameters or storyboard timing.
     const storyboardSeconds = Array.isArray(segment.storyboardShots)
         ? (segment.storyboardShots as Array<Record<string, unknown>>)

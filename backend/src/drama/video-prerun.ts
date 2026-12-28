@@ -1,3 +1,4 @@
+import { FORMAL_CLIP_MAX_SECONDS } from "./clip-timing.js";
 /**
  * 视频批量生成前的只读体检（纯算法层，忠实移植影策 cloudAgentHandleCanvasPreflight 的静态检查）。
  *
@@ -271,7 +272,11 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
 
         // 5. 时长/参数合理性：只警告，不伪造限制。
         const duration = Number(segment.duration || 0);
-        if (!Number.isFinite(duration) || duration <= 0) warn("时长未设置或无效，将使用默认值");
+        const formal = Boolean(segment.sourceClipTiming || segment.targetId);
+        if (!Number.isFinite(duration) || duration <= 0) {
+            if (formal) fail("正式 Clip 无有效镜头时长，请调整镜头分组");
+            else warn("时长未设置或无效，将使用默认值");
+        } else if (formal && duration > FORMAL_CLIP_MAX_SECONDS) fail(`正式 Clip 时长 ${duration} 秒超过 ${FORMAL_CLIP_MAX_SECONDS} 秒上限，请拆段`);
         else if (duration > PRERUN_MAX_DURATION_SECONDS) warn(`时长 ${duration} 秒超出常见范围（${PRERUN_MAX_DURATION_SECONDS} 秒），请确认`);
 
         const model = String(segment.model || input.model || "");

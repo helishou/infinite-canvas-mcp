@@ -1,3 +1,4 @@
+import { FORMAL_CLIP_MAX_SECONDS } from "../drama/clip-timing.js";
 import crypto from "node:crypto";
 import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { projectTelaPictures, telaRequestSettings } from "./tela-video-input.js";
@@ -1178,6 +1179,11 @@ export class CanvasVideoDispatcher {
     }
 
     private prepare(input: CanvasVideoGenerationInput): CanvasVideoGenerationInput {
+        if (input.sourceClipTiming) {
+            const seconds=Number(input.seconds);
+            if (!Number.isFinite(seconds)||seconds<=0||seconds>FORMAL_CLIP_MAX_SECONDS)
+                throw new Error(`CLIP_DURATION_UNSUPPORTED: 正式 Clip 需要有效时长且不得超过 ${FORMAL_CLIP_MAX_SECONDS} 秒（本次 ${input.seconds ?? "未设置"}）`);
+        }
         const keep = (reference: CanvasVideoReference) => {
             if (reference.sha256 && reference.dataUrl) throw new Error("正式参考不能由内联媒体覆盖");
             return reference.dataUrl ? this.storeInline(reference) : reference;

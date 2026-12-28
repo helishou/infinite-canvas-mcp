@@ -857,3 +857,15 @@ test("H3 materializes external references once; binding map and provider bytes r
         assert.equal(reads, 1);
     } finally { db.close(); await fake.close(); await new Promise<void>(resolve=>source.close(()=>resolve())); }
 });
+
+test("formal duration over 15 seconds is rejected before a task or engine request", async()=>{
+    const seen:Array<Record<string,unknown>>=[];
+    const fake=await startFakeEngine(seen),{db,stores,dispatcher}=makeDispatcher(fake.url);
+    try {
+        for(const seconds of ["23","15.001","0","NaN"]) {
+            assert.throws(()=>dispatcher.start({projectId:"p",nodeId:"n",model:"ch1::custom/pipe.json",prompt:"test",seconds,sourceClipTiming:true,clientTaskId:"invalid-"+seconds}),/CLIP_DURATION_UNSUPPORTED/);
+            assert.equal(stores.tasks.get("invalid-"+seconds),null);
+        }
+        assert.equal(seen.length,0);
+    } finally {db.close();await fake.close();}
+});
