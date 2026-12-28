@@ -140,6 +140,7 @@ export class H3RunPlanner {
             // A fallback hash from digestFor protects file integrity only. It must not
             // silently collapse additional Picture slots after the user previews a Clip.
             // Even a sheet without scene candidates uses the new authored-order mapping.
+            plan.sceneIdentityVersion = 2;
             if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];

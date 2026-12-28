@@ -31,7 +31,7 @@ type RunHooks = {
 
 /** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
 export function projectH3Submission(
-    { project, segment, defaults, sceneDigest, legacyCompositeSlots }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean },
+    { project, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean; legacySceneIdentity?: boolean },
     params: Record<string, unknown>, aiConfigForAudioLimit: unknown, previous?: H3Segment,
 ) {
     if (project.h3BoundaryIndex && recordOf(segment.productionClipProjection).targetId &&
@@ -46,7 +46,7 @@ export function projectH3Submission(
     const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
         || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
         || H3_DEFAULT_SELECTED_VIDEO_MODEL;
-    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots);
+    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
     assertReferenceCompilation(compilation);
     const submittedCompilationReferences = compilation.references;
     const scenePrompt = h3ScenePrompt(project, segment, compilation);

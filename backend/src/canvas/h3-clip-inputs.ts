@@ -54,7 +54,8 @@ export class H3ClipInputs {
         // Before sheet + scene composition, queued sheet-enabled Clips never
         // consulted scene digests. Keep their frozen Picture numbering on resume.
         const legacyCompositeSlots = !!input.runPlan && segment.storyboardCompositeEnabled === true && !plan.sceneDigestKeys;
-        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots };
+        const legacySceneIdentity = !!input.runPlan && plan.sceneIdentityVersion !== 2;
+        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity };
     }
 
     /** A persisted fingerprint applies only to the still-selected, complete archived output. */
@@ -86,12 +87,12 @@ export class H3ClipInputs {
     ) {
         override = withPlannedSeed(input, plan, override);
         const projectId = input.projectId;
-        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots } = this.read(input, plan);
+        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity } = this.read(input, plan);
         const params = extractParams(segment, override, metadata, defaults);
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
-        const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots);
+        const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const { previous, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
         let previousFingerprint = previous ? fingerprints.get(`${sourceNodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
