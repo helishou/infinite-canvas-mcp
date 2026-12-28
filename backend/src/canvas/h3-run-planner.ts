@@ -142,6 +142,7 @@ export class H3RunPlanner {
             // Even a sheet without scene candidates uses the new authored-order mapping.
             plan.sceneIdentityVersion = 2;
             plan.auxiliaryReferenceVersion = 1;
+            plan.audioCacheVersion = 1;
             if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];
@@ -182,7 +183,7 @@ export class H3RunPlanner {
                     this.stores.settings.get("ai.config"), previous);
                 plan.audioSelectionHash = projection.audioSelectionHash;
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
-                for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
+                for (const { storageKey } of [...projection.editableReferences, ...projection.selected.audioRefs]) if (storageKey) digestFor(storageKey);
             }
             catch (error) {
                 const detail = error as { code?: string; issues?: Array<{ code: string; message: string }> };

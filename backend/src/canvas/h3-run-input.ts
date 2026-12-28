@@ -37,6 +37,7 @@ export type H3Plan = {
     sceneIdentityVersion?: 2;
     /** New plans accept typed reference remapping before submission. */
     auxiliaryReferenceVersion?: 1;
+    audioCacheVersion?: 1;
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
     /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */

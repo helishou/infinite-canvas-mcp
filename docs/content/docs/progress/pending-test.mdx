@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Verify completed Clip reuse tracks actual audio selection. A capability change that drops a sample invalidates automatic reuse; an irrelevant increase preserves reuse. A capability change after dispatch does not rewrite the accepted receipt.
+
 - Verify audio/video model filtering keeps prompt citations and the submitted reference list aligned. An uncited extra voice can be skipped; a cited removed sample blocks only its Clip, and literal dialogue stays unchanged.
 
 - Verify scene submission retains different formal Picture slots and pinned archives even when the bytes match. Ordinary aliases may collapse; queued runs keep their accepted numbering and stale Studio grouping summaries are ignored.

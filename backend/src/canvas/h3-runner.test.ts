@@ -345,6 +345,69 @@ test("audio citations and actual dispatcher receipt remain aligned with the filt
     assert.deepEqual((log.references as Array<{ id: string; token: string }>).map(ref => [ref.id, ref.token]), [["a", "<Audio 1>"]]);
 });
 
+test("completed H3 audio inputs cannot be reused after an effective voice-cap change", async t => {
+    const { f, setLimit } = queuedAudioFixture(t);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    setLimit(2);
+    const first = f.runner.start(input, "voice-cache-first");
+    assert.equal((await f.settle(first.id)).status, "succeeded");
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+    const oldKey = f.segment("clip").resultStorageKey;
+    const oldHash = f.segment("clip").cacheFingerprint;
+    setLimit(3);
+    assert.equal(f.runner.preview(input).batch.readyCount, 0, "irrelevant capability increases preserve reuse");
+    setLimit(1);
+    assert.equal(f.runner.preview(input).batch.readyCount, 1, "changed effective audio list cannot reuse old result");
+    assert.equal(f.segment("clip").resultStorageKey, oldKey, "preview never clears the existing take");
+    assert.equal(f.segment("clip").cacheFingerprint, oldHash);
+    const second = f.runner.start(input, "voice-cache-second");
+    assert.equal((await f.settle(second.id)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["clip", "clip"]);
+    assert.notEqual(f.segment("clip").cacheFingerprint, oldHash);
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+});
+
+test("legacy audio fingerprints reuse only with exact accepted audio evidence", async t => {
+    const { f, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    const task = f.runner.start(input, "legacy-audio-cache");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded");
+    const frozen = done.input as unknown as import("./h3-run-input.js").H3RunInput;
+    const plan = { ...frozen.runPlan!.plans[0], audioCacheVersion: undefined };
+    const legacy = new H3RunPlanner(f.stores).clips.cacheState(frozen, plan, frozen.params || {}, new Map()).outputFingerprint;
+    const completed = f.stores.tasks.events(done.id).find(event => event.type === "clip_completed")!;
+    assert.notEqual(legacy, completed.payload.fingerprint);
+    f.stores.tasks.addEvent(done.id, "clip_completed", { ...completed.payload, fingerprint: legacy });
+    f.stores.projects.applyOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n", segmentId: "clip",
+        patch: { cacheFingerprint: legacy } }], { runtimeWrite: true });
+    assert.equal(f.runner.preview(input).batch.readyCount, 0, "original task proves the unchanged selected voice list");
+    setLimit(1);
+    assert.equal(f.runner.preview(input).batch.readyCount, 1, "old fingerprint cannot conceal a changed audio list");
+    assert.deepEqual(f.submitted, ["clip"]);
+});
+
+test("completed audio receipt keeps the accepted fingerprint even if capability changes after dispatch", async t => {
+    const { f, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip", skipCompleted: true, requireMatchingOutput: true };
+    // A generation-log event is emitted after the submission projection has
+    // already been materialized and before completion is observed.
+    const off = f.events.subscribe(event => {
+        if (event.type === "generation-log.created") setLimit(1);
+    });
+    t.after(off);
+    const task = f.runner.start(input, "accepted-audio");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded", done.error || "");
+    const [child] = f.stores.tasks.list({ kind: "canvas-video" });
+    assert.equal((child.input.audioReferences as unknown[]).length, 2);
+    assert.equal(f.runner.preview(input).batch.readyCount, 1);
+    setLimit(2);
+    assert.equal(f.runner.preview(input).batch.readyCount, 0);
+});
+
 test("audio-cap drift blocks only unsubmitted work in a running H3 chain", async t => {
     const { f, setLimit } = queuedAudioFixture(t, ["head", "tail"]);
     setLimit(2);

@@ -35,6 +35,8 @@ export function h3ClipCacheFingerprint(input: {
     compiledPrompt: string;
     previousFingerprint?: string;
     styleTemplates?: unknown;
+    /** Effective selected audio, separate from raw enabled references. */
+    audioSelectionHash?: string;
 }) {
     const { segment, params, references, compiledPrompt, previousFingerprint, styleTemplates } = input;
     const dependency = h3ClipDependsOnPrevious(segment, params) ? String(previousFingerprint || "missing") : "independent";
@@ -50,7 +52,7 @@ export function h3ClipCacheFingerprint(input: {
     const styleTemplate = styleTemplateText(styleTemplateId as string | null, styleTemplates) || undefined;
     // Older tail-frame runs replaced opening keyframes/storyboards. The appended
     // reference semantics and authoritative opening state require a new fingerprint.
-    return stableH3Fingerprint({ version: segment.previousTailFrameContinuation === true ? 5 : 2, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency, styleTemplate });
+    return stableH3Fingerprint({ version: segment.previousTailFrameContinuation === true ? 5 : 2, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency, styleTemplate, ...(input.audioSelectionHash ? { audioSelectionHash: input.audioSelectionHash } : {}) });
 }
 
 /** 仅用于恢复升级前已暂停的一采任务；新任务一律使用 v2 实际输入指纹。 */

@@ -6,7 +6,8 @@ import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, dramaVideoPi
 import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
 import { capAudioReferences, effectiveAudioLimit, resolveModelMaxAudios } from "./model-audio-capability.js";
 import { estimateH3Dimensions } from "./h3-params.js";
-import { recordOf, type H3Ref, type H3Plan, type H3Segment } from "./h3-run-input.js";
+import { H3_DEFAULT_SELECTED_VIDEO_MODEL, recordOf, type H3Ref, type H3Plan, type H3Segment } from "./h3-run-input.js";
+import { stableH3Fingerprint } from "./h3-cache.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 
 /** Choose references before any media is read. Only the caller persists voice diagnostics. */
@@ -58,6 +59,21 @@ export function selectH3References(segment: H3Segment, refs: H3Ref[], taskMode: 
         imageRefs, videoRefs, audioRefs, audioLimitNote,
         changedVoiceNotes: JSON.stringify(persistedVoiceNotes) !== JSON.stringify(previousVoiceNotes ?? []) ? persistedVoiceNotes : undefined,
     };
+}
+
+/** Keep the accepted voice selection and cache comparison on the same facts. */
+export function h3AudioModel(params: Record<string, unknown>, aiConfig: unknown) {
+    return String(params.selectedVideoModel || "").trim()
+        || String(recordOf(aiConfig).videoModel || "").trim()
+        || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+}
+
+export function h3AudioSelectionHash(model: string, audioRefs: H3Ref[], params: Record<string, unknown>) {
+    return stableH3Fingerprint({
+        model,
+        references: audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
+        driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
+    });
 }
 
 function limitH3Images<T extends H3Ref>(actualReferences: T[], referenceLimit: number) {

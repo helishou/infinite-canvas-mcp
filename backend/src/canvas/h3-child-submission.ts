@@ -12,10 +12,10 @@ import { assertPromptBodyInvariant, compileH3Submission, h3ScenePrompt, withTail
 import { storyboardCompositeDirective } from "./storyboard-composite.js";
 import type { H3ClipInputs } from "./h3-clip-inputs.js";
 import {
-    confirmationOf, extractParams, H3_DEFAULT_SELECTED_VIDEO_MODEL, normalizeTaskMode, recordOf,
+    confirmationOf, extractParams, normalizeTaskMode, recordOf,
     type H3Plan, type H3Ref, type H3RunInput, type H3Segment,
 } from "./h3-run-input.js";
-import { continuationFields, h3VideoSettings, projectH3Pictures, projectH3AuxiliaryReferences, selectH3References, videoModelReferences } from "./h3-video-request.js";
+import { continuationFields, h3VideoSettings, projectH3Pictures, projectH3AuxiliaryReferences, selectH3References, h3AudioModel, h3AudioSelectionHash, videoModelReferences } from "./h3-video-request.js";
 import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { workflowPinFor } from "./workflow-revision-pin.js";
@@ -43,9 +43,7 @@ export function projectH3Submission(
     // 影策 profile.MaxAudios 真值链：按本段实际选用的视频模型读 maxAudios，
     // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
     // 非 reference_to_video 模式上限 0。整个执行链不再写死 3/0。
-    const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
-        || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
-        || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+    const selectedVideoModelForLimit = h3AudioModel(params, aiConfigForAudioLimit);
     const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
     assertReferenceCompilation(compilation);
     const submittedCompilationReferences = compilation.references;
@@ -93,11 +91,7 @@ export function projectH3Submission(
     };
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.
-    const audioSelectionHash = stableH3Fingerprint({
-        model: selectedVideoModelForLimit,
-        references: selected.audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
-        driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
-    });
+    const audioSelectionHash = h3AudioSelectionHash(selectedVideoModelForLimit, selected.audioRefs, params);
     return { taskMode, compilation, composite, editableReferences, selected, subjectMap, promptFor, useTailFrame, audioSelectionHash };
 }
 

@@ -4,6 +4,7 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import { h3ClipCacheFingerprint, h3ClipCacheFingerprintV1, h3ConfirmationFingerprintParams, h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
+import { h3AudioModel, h3AudioSelectionHash, selectH3References } from "./h3-video-request.js";
 import { compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
 import {
     extractParams, h3Defaults, H3_OUTGOING_CONTEXT_KEYS, mediaStorageKey, normalizeTaskMode, recordOf, withPlannedSeed,
@@ -95,6 +96,18 @@ export class H3ClipInputs {
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
         const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
+        const aiConfig = this.stores.settings.get("ai.config");
+        const model = h3AudioModel(params, aiConfig);
+        const hasAudio = compilation.references.some(ref => ref.mediaType === "audio") || params.audioDrive === true;
+        const currentAudioHash = hasAudio ? h3AudioSelectionHash(model,
+            selectH3References(segment, compilation.references.map(ref => ({ ...ref, type: ref.mediaType, name: ref.label })),
+                taskMode, model, aiConfig).audioRefs, params) : undefined;
+        // In-flight settlement and confirmation use the accepted identity, not
+        // a capability that may change after the engine already received its job.
+        const legacyAudioCache = !!input.runPlan && plan.audioCacheVersion !== 1;
+        const frozenAudioHash = hasAudio && input.runPlan ? plan.audioSelectionHash : undefined;
+        const acceptedAudioHash = legacyAudioCache ? undefined : frozenAudioHash ?? currentAudioHash;
+        const audioChangedAfterAcceptance = !!frozenAudioHash && currentAudioHash !== frozenAudioHash;
         const { previous, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
         let previousFingerprint = previous ? fingerprints.get(`${sourceNodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
         let unresolvedSource = false;
@@ -126,8 +139,8 @@ export class H3ClipInputs {
         const requestParams = h3ConfirmationFingerprintParams(segment, params);
         const contentParams = Object.fromEntries(Object.entries(requestParams).filter(([key]) => !CANVAS_CONTROL_PARAMS.has(key)));
         const fingerprintInput = { segment: segmentFingerprintInput, params: contentParams, compiledPrompt: scenePrompt, previousFingerprint };
-        const digest = (params: Record<string, unknown>, segment: Record<string, unknown> = segmentFingerprintInput) => h3ClipCacheFingerprint({ ...fingerprintInput, params, segment,
-            styleTemplates: defaults.styleTemplates, references: referenceFingerprintInputs(compilation.references) });
+        const digest = (params: Record<string, unknown>, segment: Record<string, unknown> = segmentFingerprintInput, omitAudioSelection = false) => h3ClipCacheFingerprint({ ...fingerprintInput, params, segment,
+            audioSelectionHash: omitAudioSelection ? undefined : acceptedAudioHash, styleTemplates: defaults.styleTemplates, references: referenceFingerprintInputs(compilation.references) });
         const fingerprint = digest(contentParams);
         // A confirmation replay still owns the exact first pass created with
         // the historical frozen request, even before its output becomes active.
@@ -164,14 +177,29 @@ export class H3ClipInputs {
                     completedDigest(digest(contentParams, oldOffRepresentation)),
                     completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation)),
                 ];
+                // Older hashes omitted audio selection. Only the exact producing
+                // task's accepted audio hash can bridge that old fingerprint.
+                if (currentAudioHash && historical.audioSelectionHash === currentAudioHash) {
+                    past.push(completedDigest(digest(contentParams, oldOffRepresentation, true)),
+                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true)));
+                }
                 if (past.includes(String(segment.cacheFingerprint))) matchingOutputFingerprint = String(segment.cacheFingerprint);
+                else if (currentAudioHash && !historical.audioSelectionHash) {
+                    // A pre-audio-evidence receipt can match the former raw-list
+                    // fingerprint yet cannot prove which voice samples were sent.
+                    const oldDigests = [
+                        completedDigest(digest(contentParams, oldOffRepresentation, true)),
+                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true)),
+                    ];
+                    if (oldDigests.includes(String(segment.cacheFingerprint))) unprovenArchiveMismatch = true;
+                }
             } else {
                 // An opaque old hash without its exact producing receipt might
                 // include observer fields. Do not infer a paid semantic mismatch.
                 unprovenArchiveMismatch = true;
             }
         }
-        const output = !confirming && !unresolvedSource && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
+        const output = !confirming && !unresolvedSource && !audioChangedAfterAcceptance && segment.result && this.selectedOutputMatches(segment, matchingOutputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
             url: String(segment.result),
             ...(segment.resultStorageKey ? { storageKey: String(segment.resultStorageKey) } : {}),
             mimeType: "video/mp4",
@@ -203,7 +231,7 @@ export class H3ClipInputs {
             const params = historicalInput.params || {};
             const controls = Object.fromEntries(Object.entries(params).filter(([key]) => CANVAS_CONTROL_PARAMS.has(key)));
             const effectiveParams = extractParams(frozen.segment, params, frozen.metadata, frozen.defaults);
-            return { controls, segment: frozen.segment, effectiveParams };
+            return { controls, segment: frozen.segment, effectiveParams, audioSelectionHash: exactPlan.audioSelectionHash };
         } catch { return; }
     }
 
