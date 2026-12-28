@@ -19,6 +19,7 @@ import {
     confirmationOf, effectiveH3Runtime, extractParams, h3MotionContextEdge, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
     type H3DispatchOutcome, type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
+import { FORMAL_CLIP_MAX_SECONDS } from "../drama/clip-timing.js";
 import { archiveFrozenClipTiming } from "../drama/history-clip-inputs.js";
 import type { CanvasOperation } from "./project-ops.js";
 
@@ -123,10 +124,11 @@ export class H3RunPlanner {
             }
             if (recordOf(segment.productionClipProjection).targetId) {
                 if (!String(segment.prompt ?? "").trim()) issue("CLIP_PROMPT_MISSING", "正式 Clip 尚无已保存的提示词，请先完成撰写。");
-                const max = videoCapabilitiesOf(this.stores.settings.get("ai.config"), String(effective.params.selectedVideoModel || "")).maxVideoSeconds;
+                const modelMax = videoCapabilitiesOf(this.stores.settings.get("ai.config"), String(effective.params.selectedVideoModel || "")).maxVideoSeconds;
+                const max = Math.min(FORMAL_CLIP_MAX_SECONDS, modelMax ?? FORMAL_CLIP_MAX_SECONDS);
                 const seconds = Number(segment.duration);
                 if (missingTiming.includes(storyboardTargetKey(plan.nodeId, plan.segmentId)) || !(Number.isFinite(seconds) && seconds > 0)) issue("CLIP_TIMING_MISSING", "无法从正式镜头推导 Clip 时长，请核对镜头分组、帧数与帧率");
-                else if (max !== undefined && seconds > max) issue("CLIP_DURATION_UNSUPPORTED", `Clip 的镜头合计 ${seconds} 秒，超过所选模型的 ${max} 秒上限，请调整镜头分组或更换模型`);
+                else if (seconds > max) issue("CLIP_DURATION_UNSUPPORTED", `Clip 的镜头合计 ${seconds} 秒，超过本段允许的 ${max} 秒上限，请调整镜头分组`);
             }
             for (const message of effective.parameterIssues) issue('INVALID_H3_PARAMETERS', message);
             if (effective.params.selectedVideoModelEnabled === true && !String(effective.params.selectedVideoModel || "").trim()) issue("SELECTED_VIDEO_MODEL_REQUIRED", "已启用自选视频模型，请先选择一个已配置的视频模型");

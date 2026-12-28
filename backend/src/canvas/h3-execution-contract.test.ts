@@ -479,3 +479,18 @@ test("unresolved saved citation blocks preview, fresh/frozen run and child submi
         { taskMode: "ref2va" }, {}), (error: any) => error.issues?.some((issue: any) => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE));
     assert.equal(stores.tasks.list().length, 0);
 });
+
+test("legacy overlength formal Clip is blocked even with unknown or permissive model capabilities", t=>{
+    const {db,stores,runner}=fixture(t,{productionClipProjection:{targetId:"C5"},duration:5,selectedVideoModel:"engine-local::movie"});
+    const source={fps_num:24,fps_den:1,shots:[{id:"x",duration_frames:552}],segments:[{id:"C5",shot_ids:["x"]}]};
+    db.db.prepare("INSERT OR REPLACE INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)").run("p",JSON.stringify({director:{source}}),new Date().toISOString());
+    for(const maxVideoSeconds of [undefined,60]){
+        stores.settings.set("ai.config",{videoModel:"engine-local::movie",channels:[{id:"engine-local",models:[{name:"movie",capability:"video",maxVideoSeconds}]}]});
+        const result=runner.preview({projectId:"p",nodeId:"n",segmentId:"a"});
+        assert.equal(result.ready,false);
+        assert.ok(result.diagnostics.some(x=>x.code==="CLIP_DURATION_UNSUPPORTED"&&x.message.includes("15")));
+    }
+    assert.throws(()=>h3VideoSettings({id:"C5",productionClipProjection:{targetId:"C5"},duration:23} as never,{},{}, "t2v",23),/CLIP_DURATION_UNSUPPORTED/);
+    assert.equal(h3VideoSettings({id:"C5",productionClipProjection:{targetId:"C5"},duration:15} as never,{},{}, "t2v",15).seconds,"15");
+    assert.equal(h3VideoSettings({id:"standalone",duration:23} as never,{},{}, "t2v").seconds,"23");
+});

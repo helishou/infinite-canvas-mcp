@@ -266,3 +266,11 @@ test("Dialogue literal Picture text is not a reference tag; model cap is the dec
     assert.ok(planVideoPrerun({ segments: [long] }).ok);
     assert.ok(!planVideoPrerun({ segments: [long], maxPromptChars: 16000 }).ok);
 });
+
+test("formal Clip 23s is a hard preflight error, 15s is valid, standalone retains independent limits",()=>{
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:23})]}).ok,false);
+    assert.ok(planVideoPrerun({segments:[segment({targetId:"formal",duration:23})]}).items[0].issues?.some(x=>x.includes("15 秒")));
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:15})]}).ok,true);
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:0})]}).ok,false);
+    assert.equal(planVideoPrerun({segments:[segment({duration:23})]}).ok,true);
+});

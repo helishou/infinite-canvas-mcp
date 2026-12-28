@@ -1,6 +1,7 @@
 // A production Clip owns membership only. Sum integer Shot frames before converting
 // the total; frame grids used by individual encoders are a separate contract.
 type Row = Record<string, any>;
+export const FORMAL_CLIP_MAX_SECONDS = 15;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
 
 export function sourceClipTiming(source: Row, group: { id?: string; shotIds: readonly string[] }) {
@@ -46,7 +47,7 @@ export function changedOverlongClips(before: Row | undefined, after: Row): Array
     const previous = new Map(rows(before?.segments).map(group=>[String(group.id),sourceClipTiming(before!,{id:String(group.id),shotIds:group.shot_ids||[]})]));
     return rows(after.segments).flatMap(group=>{
         const id=String(group.id), timing=sourceClipTiming(after,{id,shotIds:group.shot_ids||[]});
-        if (!timing || timing.duration<=15) return [];
+        if (!timing || timing.duration<=FORMAL_CLIP_MAX_SECONDS) return [];
         const old=previous.get(id);
         if (old && old.duration===timing.duration && old.shots.length===timing.shots.length
             && old.shots.every((shot,i)=>shot.id===timing.shots[i].id && shot.duration===timing.shots[i].duration)) return [];
