@@ -434,3 +434,14 @@ test("角色造型（characterImages 的 selected_result）就是身份图：显
     assert.ok(blocked.identityBlocker?.includes("已选图片绑定"), JSON.stringify(blocked));
     assert.equal(blocked.identitySuggestion, "IDENTITY");
 });
+
+test("manual Shot cast patch retracts only unresolved Hermes character labels",()=>{
+    const director={source:{shots:[]},sourceHash:"0".repeat(64),executionAuthorized:false,artifacts:[],workflow:{}} as unknown as DirectorProduction;
+    const shot:Record<string,any>={id:"SHOT1",hermesReferenceTraceMode:"unresolved",hermesCharacterNames:["未登记"],hermesPropNames:["书"]};
+    director.source.shots=[shot];
+    applyDirectorSourcePatch(director,"shot","SHOT1",{action:"走入房间"});
+    assert.deepEqual(shot.hermesCharacterNames,["未登记"]);
+    applyDirectorSourcePatch(director,"shot","SHOT1",{characters:[]});
+    assert.equal(shot.hermesCharacterNames,undefined);
+    assert.deepEqual(shot.hermesPropNames,["书"]);
+});

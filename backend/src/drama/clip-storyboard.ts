@@ -42,14 +42,20 @@ export function normalizeClipStoryboardPatch(d: DirectorProduction, op: Record<s
     const patchById = new Map(rawShots.map(shot => [String(shot.id), shot]));
     const merged = current.map(shot => {
         const patch = patchById.get(String(shot.id));
-        if (!patch) return shot;
+        const inputPatch = op.shotInputs?.[String(shot.id)];
+        if (!patch && !inputPatch) return shot;
         const next: Record<string, any> = { ...shot };
         // 与 patch_director_source 一致：对象按嵌套字段合并，数组、null 与标量按提交值替换。
-        for (const [key, value] of Object.entries(patch)) {
+        for (const [key, value] of Object.entries(patch || {})) {
             const base = next[key];
             next[key] = value && typeof value === "object" && !Array.isArray(value) && base && typeof base === "object" && !Array.isArray(base)
                 ? { ...base, ...value as Record<string, unknown> }
                 : value;
+        }
+        if (next.hermesReferenceTraceMode === "unresolved") {
+            if (patch && (Object.hasOwn(patch, "characters") || Object.hasOwn(patch, "subject_usages"))) delete next.hermesCharacterNames;
+            if (inputPatch && Object.hasOwn(inputPatch, "assetIds")
+                && canonicalProduction(inputPatch.assetIds) !== canonicalProduction(d.shotInputs[String(shot.id)]?.assetIds)) delete next.hermesPropNames;
         }
         return next;
     });

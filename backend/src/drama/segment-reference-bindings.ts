@@ -364,9 +364,12 @@ export function deriveSegmentReferenceBindings(
             }
         }
         const namedCharacters = fallbackIds(shot.hermesCharacterNames, refIndex.characters);
-        const characterIds = structuredCharacters.length
-            ? structuredCharacters
-            : hasCharacterUsage ? [] : namedCharacters.length ? namedCharacters : byText(shot, refIndex.characters);
+        // Known structured IDs and exact late-resolved Hermes labels may
+        // coexist. Formal subject selections still own their image slots.
+        const lateTrace = shot.hermesReferenceTraceMode === "unresolved";
+        const characterIds = structuredCharacters.length || hasCharacterUsage
+            ? [...new Set([...structuredCharacters, ...(lateTrace ? namedCharacters : [])])]
+            : namedCharacters.length ? namedCharacters : byText(shot, refIndex.characters);
         for (const entityId of characterIds) {
             const character = resolve(entityId);
             if (character && !coveredCharacters.has(entityId) && !coveredCharacters.has(character.assetId)) byCategory.character.push(character);
@@ -375,14 +378,14 @@ export function deriveSegmentReferenceBindings(
         const input = recordOf(shotInputs[rawShotId]);
         const structuredProps = Array.isArray(input.assetIds) && input.assetIds.length
             ? input.assetIds.map((value: unknown) => textOf(value)) : [];
+        const namedProps = fallbackIds(shot.hermesPropNames, refIndex.props);
         const propAssetIds = structuredProps.length
-            ? structuredProps
-            : (fallbackIds(shot.hermesPropNames, refIndex.props).length
-                ? fallbackIds(shot.hermesPropNames, refIndex.props)
-                : byText(shot, refIndex.props));
+            ? [...new Set([...structuredProps, ...(lateTrace ? namedProps : [])])]
+            : namedProps.length ? namedProps : byText(shot, refIndex.props);
         for (const assetId of propAssetIds) {
             if (!assetId) continue;
-            const desc = propDesc(assetId, byAssetId);
+            const resolvedProp = resolve(assetId);
+            const desc = propDesc(assetId, byAssetId) || (resolvedProp?.kind === "prop" ? resolvedProp : undefined);
             if (desc && !coveredProps.has(desc.assetId) && !(formalScene && desc.kind === "scene") && !(desc.kind === "character" && (usagePictureAssets.has(desc.assetId)
                 || coveredCharacters.has(desc.assetId) || coveredCharacters.has(assetId)))) byCategory.prop.push(desc);
         }

@@ -72,8 +72,10 @@ export function assetCoverage(source: Row = {}, shotInputs: Row = {}): AssetDema
             .flatMap(r=>[nameOf(r),...refs(r.aliases),...refs(r.alias),...refs(r.identity?.aliasNames)]).map(normalize));
         for (const character of explicitVisible) if (!offscreen.has(character)) add("character", character, id, true);
         for (const character of offscreen) add("character", character, id, true, true);
-        if (!explicitVisible.size) for (const character of refs(shot.hermesCharacterNames)) {
-            if (!knownOffscreenNames.has(normalize(character))) add("character", character, id);
+        // A Hermes cast may be partially registered when the storyboard is
+        // written. Existing IDs must not hide names still awaiting registration.
+        if (!explicitVisible.size || shot.hermesReferenceTraceMode === "unresolved") for (const character of refs(shot.hermesCharacterNames)) {
+            if (!knownOffscreenNames.has(normalize(character)) && !offscreen.has(character)) add("character", character, id);
         }
         // Exact scene ownership wins over an ambiguous or stale display label.
         // A bad explicit override remains unresolved instead of being overwritten by a name.

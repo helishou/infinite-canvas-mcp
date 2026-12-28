@@ -81,3 +81,11 @@ test("registered voice-only plan remains voice-only; broken visible Subject is e
     assert.equal(report.find(d=>d.assetId==="room-asset")?.requiresImage,true);
     assert.equal(report.find(d=>d.name==="unknown")?.status,"unresolved");
 });
+
+test("Hermes partially registered cast still declares the late character demand", () => {
+    const source={character_registry:[{id:"a",name:"甲"}],asset_plan:[{id:"pa",kind:"character",entity_id:"a",asset_name:"甲"}],
+        asset_cards:[{id:"pa",asset_kind:"character"}],shots:[{id:"s",characters:["a"],hermesReferenceTraceMode:"unresolved",hermesCharacterNames:["乙"]}]};
+    const report=assetCoverage(source);
+    assert.equal(report.find(d=>d.name==="乙")?.status,"missing");
+    assert.deepEqual(report.find(d=>d.name==="甲")?.shotIds,["s"]);
+});

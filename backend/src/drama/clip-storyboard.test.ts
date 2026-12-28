@@ -338,3 +338,16 @@ test("an unchanged generated frame is not made manual by timing edits; explicitl
         keyframeBindings: [{ ...existing, assetId: manual, bindingId: "manual" }] });
     assert.equal(value.assets[manual].manualStoryboardSelection, true);
 });
+
+test("explicit cast edit supersedes the unresolved Hermes cast trace, unrelated edits retain it",()=>{
+    const value=director([{id:"C1",shot_ids:["S1","S2"],mode:"Ref2VA"}],2);
+    const source=value.source as Record<string,any>;
+    Object.assign(source.shots[0],{hermesReferenceTraceMode:"unresolved",hermesCharacterNames:["迟登记角色"],hermesPropNames:["书"]});
+    replaceDirectorClipStoryboard(value,{segmentId:"C1",patch:true,shots:[{id:"S1",visual:"新构图"}]});
+    assert.deepEqual((value.source as any).shots[0].hermesCharacterNames,["迟登记角色"]);
+    replaceDirectorClipStoryboard(value,{segmentId:"C1",patch:true,shots:[{id:"S1",characters:[]}]});
+    assert.equal((value.source as any).shots[0].hermesCharacterNames,undefined);
+    assert.deepEqual((value.source as any).shots[0].hermesPropNames,["书"]);
+    replaceDirectorClipStoryboard(value,{segmentId:"C1",patch:true,shots:[{id:"S1"}],shotInputs:{S1:{assetIds:["other"],keyframePolicy:"none"}}});
+    assert.equal((value.source as any).shots[0].hermesPropNames,undefined);
+});

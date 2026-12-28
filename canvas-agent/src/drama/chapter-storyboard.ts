@@ -56,6 +56,7 @@ export type ChapterBeat = {
     /** Voice-only characters explicitly not visible in this shot. */
     offscreenCharacterIds?: string[];
     /** Original Hermes reference labels travel with their own beat/shot, including fitted continuations. */
+    hermesReferenceTraceMode?: "unresolved";
     hermesCharacterNames?: string[];
     hermesPropNames?: string[];
     hermesSceneName?: string;
@@ -177,6 +178,7 @@ export type PlannedShot = {
     characters?: string[];
     offscreenCharacterIds?: string[];
     /** Original Hermes reference labels travel with their own beat/shot, including fitted continuations. */
+    hermesReferenceTraceMode?: "unresolved";
     hermesCharacterNames?: string[];
     hermesPropNames?: string[];
     hermesSceneName?: string;
@@ -534,6 +536,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 // 结构化引用透传：ID 已在 parseChapterDemand 按注册表/资产卡白名单过滤并保序去重。
                 characters: [...new Set(beat.characterIds ?? [])],
                 ...(beat.offscreenCharacterIds ? { offscreenCharacterIds: [...new Set(beat.offscreenCharacterIds)].filter(id => !beat.characterIds?.includes(id)) } : {}),
+                ...(beat.hermesReferenceTraceMode ? { hermesReferenceTraceMode: beat.hermesReferenceTraceMode } : {}),
                 ...(beat.hermesCharacterNames ? { hermesCharacterNames: [...beat.hermesCharacterNames] } : {}),
                 ...(beat.hermesPropNames ? { hermesPropNames: [...beat.hermesPropNames] } : {}),
                 ...(beat.hermesSceneName ? { hermesSceneName: beat.hermesSceneName } : {}),
@@ -870,6 +873,7 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                 // shot.characters 是 shot 级白名单字段（production-contract.ts）；非空才写。
                 ...(shot.characters?.length ? { characters: shot.characters } : {}),
                 ...(shot.offscreenCharacterIds ? { offscreen_character_ids: shot.offscreenCharacterIds } : {}),
+                ...(shot.hermesReferenceTraceMode ? { hermesReferenceTraceMode: shot.hermesReferenceTraceMode } : {}),
                 ...(shot.hermesCharacterNames ? { hermesCharacterNames: shot.hermesCharacterNames } : {}),
                 ...(shot.hermesPropNames ? { hermesPropNames: shot.hermesPropNames } : {}),
                 ...(shot.hermesSceneName ? { hermesSceneName: shot.hermesSceneName } : {}),

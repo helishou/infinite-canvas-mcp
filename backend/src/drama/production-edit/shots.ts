@@ -168,7 +168,7 @@ export function setShotUtterances(draft: EpisodeProductionData, op: Op<"set_dire
 }
 
 export function patchShotInputs(draft: EpisodeProductionData, op: Op<"patch_shot_inputs">) {
-    // 镜头输入定点补丁：只改 director.shotInputs，不触碰 source，不重算 sourceHash。
+    // Normally update only shotInputs; an explicit asset list also retracts unresolved legacy names.
     // 值为 null 删除该字段。用于场景重映射等无需走 Clip 分镜全量校验的输入调整。
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     const shotInputs = draft.director.shotInputs as Record<string, Record<string, unknown>>;
@@ -181,6 +181,13 @@ export function patchShotInputs(draft: EpisodeProductionData, op: Op<"patch_shot
         for (const [key, value] of Object.entries(fields)) {
             if (value === null) delete next[key];
             else next[key] = value;
+        }
+        if (Object.hasOwn(fields, "assetIds")) {
+            const shot = clipRows(draft.director.source.shots).find(row => String(row.id) === shotId);
+            if (shot?.hermesReferenceTraceMode === "unresolved" && shot.hermesPropNames) {
+                delete shot.hermesPropNames;
+                refreshSource(draft.director);
+            }
         }
         shotInputs[shotId] = next;
     }

@@ -99,6 +99,7 @@ test("explicit Hermes offscreen narration has no visual image, including voiceNa
     const idx = buildReferenceIndex(src);
     const voice=hermesShotToBeat({title:"听者",action:"甲抬头，乙的声音从门外传来",characterNames:["甲"],voiceNames:["乙"],dialogue:"乙：“请进。”",sceneName:"房间"},idx);
     assert.deepEqual(voice.characterIds,["a"]);
+    assert.equal(voice.hermesCharacterNames,undefined,"known cast IDs must not leave duplicate active fallback labels");
     assert.deepEqual(voice.offscreenCharacterIds,["b"]);
     const visible=hermesShotToBeat({title:"对话",action:"乙讲话",characterNames:["乙"],voiceNames:["乙"],dialogue:"请进。"},idx);
     assert.equal(visible.offscreenCharacterIds,undefined);

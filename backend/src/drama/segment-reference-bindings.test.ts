@@ -414,3 +414,20 @@ test("formal scene state-context defaults select environment and prop defaults s
         ["scene", "S", "image:sceneB"], ["prop", "P", "image:prop"],
     ]);
 });
+
+test("Hermes partial structured references retain exact late cast and prop bindings without duplicating formal slots", () => {
+    const {source,director}=fixture();
+    const expanded={...source, asset_plan:[...source.asset_plan,{id:"PROP_LATE",kind:"prop",entity_id:"PROP_ENTITY",asset_name:"竹篮"}],
+        subject_registry:[{id:"CHAR_1",kind:"character",entityRef:{kind:"character",id:"CHAR_1"},pictureBindings:[
+            {id:"p1",assetId:CHAR_1,sourceNode:{nodeId:"node1"},provides:["identity"],selection:{mode:"node_selection"}}]}]};
+    const shot={id:"s",scene_id:"ENV_A",characters:["CHAR_1"],hermesReferenceTraceMode:"unresolved",hermesCharacterNames:["崇良","蟒妻"],hermesPropNames:["油纸伞","竹篮"],
+        subject_usages:[{subjectId:"CHAR_1",presentation:"visible",pictureBindingIds:["p1"],referencePurpose:["identity"]}]};
+    const actual={...director,assets:{...director.assets,PROP_LATE:{storageKey:"image:basket"}},shotInputs:{s:{assetIds:[PROP]}}};
+    const result=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[shot]);
+    assert.deepEqual(result.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,CHAR_2,PROP,"PROP_LATE"]);
+    assert.deepEqual(result.referencesByShot.s,[1,2,3,4,5]);
+    const voice=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[{...shot,offscreen_character_ids:["CHAR_2"]}]);
+    assert.deepEqual(voice.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,PROP,"PROP_LATE"]);
+    const legacy=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[{...shot,hermesReferenceTraceMode:undefined}]);
+    assert.deepEqual(legacy.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,PROP],"old resolved labels cannot undo structured edits");
+});

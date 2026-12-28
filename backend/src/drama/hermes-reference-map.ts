@@ -114,14 +114,15 @@ function toIds(values: unknown, index: Map<string, string>): string[] {
  * 分镜 stage 早于 assets stage，写回那一刻索引可能为空；留痕让后续 prompts 阶段在资产齐全后
  * 用 parseHermesRefNames + buildReferenceIndex 兜底映射，避免引用被静默丢弃。
  */
-export function hermesRefNameTraces(shot: Record<string, unknown>): Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName"> {
-    const traces: Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName"> = {};
-    const characters = names(shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters);
-    const props = names(shot.propIds ?? shot.prop_ids ?? shot.propNames ?? shot.props);
+export function hermesRefNameTraces(shot: Record<string, unknown>, index: ReferenceIndex): Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName" | "hermesReferenceTraceMode"> {
+    const traces: Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName" | "hermesReferenceTraceMode"> = {};
+    const characters = names(shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters).filter(name => !index.characters.has(name));
+    const props = names(shot.propIds ?? shot.prop_ids ?? shot.propNames ?? shot.props).filter(name => !index.props.has(name));
     const scene = text(shot.sceneId ?? shot.scene_id ?? shot.sceneName ?? shot.scene_name);
     if (characters.length) traces.hermesCharacterNames = characters;
     if (props.length) traces.hermesPropNames = props;
     if (scene) traces.hermesSceneName = scene;
+    if (characters.length || props.length) traces.hermesReferenceTraceMode = "unresolved";
     return traces;
 }
 
@@ -173,7 +174,7 @@ export function hermesShotToBeat(shot: Record<string, unknown>, index: Reference
         ...(speaker ? { speaker } : {}),
         ...(characterIds.length ? { characterIds } : {}),
         ...(offscreenCharacterIds.length ? { offscreenCharacterIds } : {}),
-        ...hermesRefNameTraces(shot),
+        ...hermesRefNameTraces(shot, index),
         ...(propIds.length ? { propIds } : {}),
         ...(sceneId ? { sceneId } : {}),
         ...(text(shot.size) ? { shotSize: text(shot.size) } : {}),
