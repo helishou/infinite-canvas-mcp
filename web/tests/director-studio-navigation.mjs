@@ -50,7 +50,7 @@ function sourceFor(id) {
 }
 const capturedFollow = Promise.withResolvers(), delayedFollow = Promise.withResolvers();
 let storyReads = 0;
-let contextReads = 0, mismatchedContext = false;
+let contextReads = 0, mismatchedContext = false, failReadiness = false;
 let browser, page;
 try {
     await server.listen();
@@ -113,7 +113,10 @@ try {
                 await delayedFollow.promise;
             }
         }
-        if (pathname === "/drama/episodes/ep2/production/readiness") json.readiness = { presentation, targets: [], modules: {}, unresolved: [] };
+        if (pathname === "/drama/episodes/ep2/production/readiness") {
+            if (failReadiness) return route.fulfill({ status: 503, json: { code: "FIXTURE_OUTAGE", message: "readiness temporarily unavailable" } });
+            json.readiness = { presentation, targets: [], modules: {}, unresolved: [] };
+        }
         if (pathname.endsWith("/production")) json.production = { episodeId: pathname.split("/")[3], revision: 1, draft: {
             director: { workflow: {}, assets: {}, source: sourceFor(pathname.split("/")[3]) },
         } };
@@ -244,8 +247,17 @@ try {
     await resume.waitFor();
     await advance({ key: "continuity", workspace: "continuity", targetKind: "shot", targetId: "shot:02" });
     assert.equal(new URL(page.url()).searchParams.get("workspace"), "clips", "manual navigation must pause follow");
+    // Force a real failed readiness read while still manually paused. A later
+    // successful explicit resume must clear that read guard, never edit guards.
+    failReadiness = true;
+    const failedRead = page.waitForResponse(r => new URL(r.url()).pathname === "/drama/episodes/ep2/production/readiness" && r.status() === 503);
+    await page.evaluate(entityId => window.dispatchEvent(new CustomEvent("backend-event", { detail: { type: "drama-production.updated", entityId } })), episode.id);
+    await failedRead;
+    await page.waitForFunction(async () => Boolean((await import("/src/stores/use-production-follow-store.ts")).useProductionFollowStore.getState().guardReasons.backend));
+    failReadiness = false;
     await resume.click();
     await checkRoute();
+    await page.waitForFunction(async () => !(await import("/src/stores/use-production-follow-store.ts")).useProductionFollowStore.getState().guardReasons.backend);
     console.log("PASS Studio route follows workspace and target changes after manual pause and return");
     assert.equal(contextReads, 1, "follow changes reuse the verified episode owner");
 
