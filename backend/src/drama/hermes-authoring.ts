@@ -244,7 +244,7 @@ export class HermesAuthoring {
 【避免过度切碎】同一场景、同一机位下前后连贯的一串小动作（如「挑布→披上肩→指尖摩挲」「商客叹气→放碗」）合成一镜，按时间顺序写进同一个 action，不要每个小动作都切成独立的 4 秒镜；只有观看对象或机位真正变化才另起一镜。相邻镜头的视点/距离/景别/运动/停顿必须有叙事原因的变化，禁止同一种中景推进复制全段；默认中近景/近景/特写，用全景/大远景必须交代空间的具体理由。
 【时长分配·硬要求】每镜 durationSec 按剧情分量分配，不要全切 4 秒：过场/简单动作 3–5 秒，含对白或情绪的镜 5–9 秒，关键场面可到 10–15 秒；一集镜头时长相加要贴近该场大约秒数，不要明显更长或更短。
 【分场·硬要求】每个镜头必须写 sceneName（本镜所属场次名，如「北县街市」「七绝山道」「山涧巨石台」，2–10 字地名/空间名，不要带「场 1」「第 N 场」编号）。同一场次内连续推进的镜头 sceneName 必须逐字相同，换到另一个地点/空间才改；一集至少拆出 2 个以上场次（短集也至少分内外/日夜两场），严禁整集只写一个场次名。
-【每镜内容】title 用 2–8 字画面词不许写镜号；**不要写 beats 时间轴，也不要写 visual（画面描述）——影策分镜用「时长 + 动作 + 起幅 + 镜内时序」**：时长写 durationSec（秒，1–15），动作写 action，起幅静止构图写 framePrompt，镜内按时间顺序的动作与运镜写 videoPrompt（如「0-2 秒……，2-5 秒……」），四者分工不重复；对白逐字用中文引号「角色名：“原句”」，说话人放 voiceNames、出场放 characterNames、道具放 propNames、场景放 sceneName。
+【每镜内容】title 用 2–8 字画面词不许写镜号；**不要写 beats 时间轴，也不要写 visual（画面描述）——影策分镜用「时长 + 动作 + 起幅 + 镜内时序」**：时长写 durationSec（秒，1–15），动作写 action，起幅静止构图写 framePrompt，镜内按时间顺序的动作与运镜写 videoPrompt（如「0-2 秒……，2-5 秒……」），四者分工不重复；对白逐字用中文引号「角色名：“原句”」，说话人放 voiceNames、实际出镜人物放 characterNames（空镜必须写 []）、仅画外发声人物放 offscreen_character_ids（已登记角色 ID；无则 []）、道具放 propNames、场景放 sceneName。
 【环境与外貌·硬要求·防重复】影策靠结构分层避免每镜重复环境：sceneName 只写场景名（不写整段环境）；完整环境/空间布置只在**该场次首次出现的镜头 framePrompt** 写一次，同一场次后续镜头的 framePrompt 只写「本镜新增/变化的部分」（如「灯灭后的空位」「巨蟒盘踞的右侧近景」），**严禁每镜都把「夜色笼罩…两侧黑林…湿滑石阶…」这类整段环境复述一遍**。人物外貌/服装/发型用 characterNames/参考图锚定，action 与 framePrompt 里只用角色名指代，禁止每镜重复描写外貌；同一场景连续镜头缺少新环境信息时 framePrompt 可留空。
 【动作·硬要求】每镜 action 只写**本镜可见的身体动作因果链**（预备→发力/接触→收势，如「攥紧榜文、抬臂揭下、转身扛鞭迈步」），文戏写眼神/呼吸/肩颈/手部的细微动作，武戏写力量来源→轨迹→接触→受力→收势；**action 不得写场景环境、构图、景别、光线、人物外貌**（那是 framePrompt 的事），也不得每镜开头都复述同一句环境。禁止写「心中一凛」「下定决心」这类不可拍的心理判断，改成可见的肢体表现。
 【连续性】跨镜姿态/位置变化（起身、坐下、转身、行走、伸手接触）安排在明确的下一镜，前一镜写到可见尾态、下一镜从该姿态继续，不要从「躺着」直接切到「坐起后的结果」。`
@@ -347,7 +347,7 @@ export class HermesAuthoring {
         const environmentByRowId = new Map(sourceRows(source.scene_registry).map(row => [String(row.id || ""), row]));
         const environmentByName = new Map(sourceRows(source.scene_registry).map(row => [text(row.name ?? row.scene_name), row]));
         // 名字→ID 白名单索引：Hermes 给的是角色/道具/场景名，绑定链路只认已登记 ID。
-        const { buildReferenceIndex, hermesShotToBeat, hermesRefNameTraces } = await import("./hermes-reference-map.js");
+        const { buildReferenceIndex, hermesShotToBeat } = await import("./hermes-reference-map.js");
         const refIndex = buildReferenceIndex(source);
 
         // 分场：对齐影策 script-view.tsx:26-34 的 groupScenes —— 按每镜场景名「连续同名」切场。
@@ -389,14 +389,6 @@ export class HermesAuthoring {
             sceneRows.push({ id: envId, scene_name: group.name, ...(previousText ? { text: previousText } : {}) });
             sceneEnvById.set(envId, envId);
         }
-        // 名字留痕索引：分镜 stage 早于 assets stage，此刻名字可能映射不到 ID。
-        // 把 Hermes 原始名字按 title 记下，写回时挂到 shot；prompts 阶段资产齐全后兜底映射，
-        // 从根本上避免「引用随写回静默丢失、段绑定永远为空」。
-        const tracesByTitle = new Map<string, Record<string, unknown>>();
-        for (const group of sceneGroups) for (const shot of group.shots) {
-            const title = text(shot.title);
-            if (title) tracesByTitle.set(title, hermesRefNameTraces(shot));
-        }
         const storyboard = await import("@basketikun/canvas-agent/drama/chapter-storyboard");
         const plan = storyboard.planChapterStoryboard({
             chapterId: input.episodeId!,
@@ -410,15 +402,6 @@ export class HermesAuthoring {
         const environmentOfScene = new Map<string, string>();
         for (const [sid, envId] of sceneEnvById) environmentOfScene.set(envId, sid);
         const ops: Array<Record<string, unknown>> = storyboard.toSceneStoryboardOps(plan, environmentOfScene) as unknown as Array<Record<string, unknown>>;
-        // 把 Hermes 原始名字留痕挂到落库 shot：即使当下 ID 映射为空，名字也在；
-        // prompts 阶段 deriveSegmentReferenceBindings 会在资产齐全后按名字兜底解析。
-        for (const op of ops) {
-            if (op.type !== "replace_director_scene_storyboard" || !Array.isArray(op.shots)) continue;
-            for (const shot of op.shots as Array<Record<string, unknown>>) {
-                const traces = tracesByTitle.get(text(shot.title));
-                if (traces) Object.assign(shot, traces);
-            }
-        }
         // 影策资产关联：Hermes 写回也必须登记 subject_registry（带 pictureBindings）和每镜
         // subject_usages，否则镜头只有 characters ID、没有真正的资产绑定（截图里参考图全空）。
         // 复用 pipeline 的唯一真值构造函数，避免两套实现漂移。

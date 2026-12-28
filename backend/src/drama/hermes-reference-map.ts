@@ -92,7 +92,7 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
 }
 
 const names = (value: unknown): string[] =>
-    (Array.isArray(value) ? value : []).map(item => text(typeof item === "object" ? (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label : item)).filter(Boolean);
+    (Array.isArray(value) ? value : []).map(item => text(item && typeof item === "object" ? (item as Record<string, unknown>).id ?? (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label : item)).filter(Boolean);
 
 /** 名字数组按白名单转 ID（保序去重，非法名字丢弃）；已是 ID 的原样保留（仍须在白名单值里）。 */
 function toIds(values: unknown, index: Map<string, string>): string[] {
@@ -114,11 +114,11 @@ function toIds(values: unknown, index: Map<string, string>): string[] {
  * 分镜 stage 早于 assets stage，写回那一刻索引可能为空；留痕让后续 prompts 阶段在资产齐全后
  * 用 parseHermesRefNames + buildReferenceIndex 兜底映射，避免引用被静默丢弃。
  */
-export function hermesRefNameTraces(shot: Record<string, unknown>): Record<string, unknown> {
-    const traces: Record<string, unknown> = {};
-    const characters = names(shot.characterNames ?? shot.character_ids ?? shot.characters);
-    const props = names(shot.propNames ?? shot.prop_ids ?? shot.props);
-    const scene = text(shot.sceneName ?? shot.scene_name);
+export function hermesRefNameTraces(shot: Record<string, unknown>): Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName"> {
+    const traces: Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName"> = {};
+    const characters = names(shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters);
+    const props = names(shot.propIds ?? shot.prop_ids ?? shot.propNames ?? shot.props);
+    const scene = text(shot.sceneId ?? shot.scene_id ?? shot.sceneName ?? shot.scene_name);
     if (characters.length) traces.hermesCharacterNames = characters;
     if (props.length) traces.hermesPropNames = props;
     if (scene) traces.hermesSceneName = scene;
@@ -155,6 +155,13 @@ export function hermesShotToBeat(shot: Record<string, unknown>, index: Reference
     const stripQuotes = (value: string) => value.trim().replace(/^[「『\u201C\u201D\uFF02'"]+|[」』\u201C\u201D\uFF02'"]+$/g, "").trim();
     const speaker = text(shot.speaker) || (quoted ? quoted[1].trim() : voiceNames[0]) || "";
     const dialogue = quoted ? stripQuotes(quoted[2]) : rawDialogue;
+    const cast = shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters;
+    // voiceNames lists speakers, not necessarily visible performers. Only
+    // infer off-screen speech when the author explicitly supplied the cast.
+    const explicitOffscreen = toIds(shot.offscreenCharacterIds ?? shot.offscreen_character_ids, index.characters);
+    const castFullyResolved = Array.isArray(cast) && names(cast).every(name => index.characters.has(name));
+    const voiceOnly = castFullyResolved ? toIds([...voiceNames, ...(speaker ? [speaker] : [])], index.characters) : [];
+    const offscreenCharacterIds = [...new Set([...explicitOffscreen, ...voiceOnly])].filter(id => !characterIds.includes(id));
     const beat: ChapterBeat = {
         title: text(shot.title) || "镜头",
         visual: text(shot.visual || shot.framePrompt),
@@ -165,6 +172,8 @@ export function hermesShotToBeat(shot: Record<string, unknown>, index: Reference
         ...(dialogue ? { dialogue } : {}),
         ...(speaker ? { speaker } : {}),
         ...(characterIds.length ? { characterIds } : {}),
+        ...(offscreenCharacterIds.length ? { offscreenCharacterIds } : {}),
+        ...hermesRefNameTraces(shot),
         ...(propIds.length ? { propIds } : {}),
         ...(sceneId ? { sceneId } : {}),
         ...(text(shot.size) ? { shotSize: text(shot.size) } : {}),
