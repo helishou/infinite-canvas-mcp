@@ -4272,38 +4272,29 @@ function toolErrorResult(
   classified = classifyToolError(error, input, state, tool),
 ) {
   const { message, code, suggestedAction } = classified;
-  return {
-    isError: true,
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify(
-          {
-            ok: false,
-            traceId,
-            error: {
-              code, message, recoverable: classified.recoverable,
-              scope: classified.scope,
-              doNotRetry: classified.doNotRetry,
-              ...(classified.fix ? { fix: classified.fix } : {}),
-              ...(classified.retryPolicy ? { retryPolicy: classified.retryPolicy } : {}),
-              ...(classified.handlerInvoked !== undefined ? { handlerInvoked: classified.handlerInvoked } : {}),
-              ...(classified.issues.length ? { issues: classified.issues } : {}),
-              ...structuredErrorMetadata(error),
-            },
-            currentState: {
-              tool,
-              activeProjectId: state.activeProjectId,
-              requestedProjectId: input.projectId || null,
-              requestedTaskId: input.taskId || null,
-            },
-            errorContext: mcpToolErrorContext(error, input, state, tool).outputSummary,
-            suggestedAction,
-          },
-        ),
-      },
-    ],
+  const value = {
+    ok: false,
+    traceId,
+    error: {
+      code, message, recoverable: classified.recoverable,
+      scope: classified.scope,
+      doNotRetry: classified.doNotRetry,
+      ...(classified.fix ? { fix: classified.fix } : {}),
+      ...(classified.retryPolicy ? { retryPolicy: classified.retryPolicy } : {}),
+      ...(classified.handlerInvoked !== undefined ? { handlerInvoked: classified.handlerInvoked } : {}),
+      ...(classified.issues.length ? { issues: classified.issues } : {}),
+      ...structuredErrorMetadata(error),
+    },
+    currentState: {
+      tool,
+      activeProjectId: state.activeProjectId,
+      requestedProjectId: input.projectId || null,
+      requestedTaskId: input.taskId || null,
+    },
+    errorContext: mcpToolErrorContext(error, input, state, tool).outputSummary,
+    suggestedAction,
   };
+  return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(value) }], structuredContent: value };
 }
 
 function backendErrorInfo(error: unknown) {
@@ -4529,7 +4520,7 @@ function classifyToolError(
     ? `${productionDiagnostics.length > 1 ? `共 ${productionDiagnostics.length} 处问题；` : ""}${String(editFailure.message)}`
     : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
-  const domainCode = productionDiagnostics.length || ["READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED", "REVIEW_VERSION_REQUIRED", "REVIEW_CONTENT_NOT_READY", "REVIEW_CONTENT_CHANGED", "REVIEW_OPERATION_CONFLICT", "REVIEW_OWNER_MISMATCH", "EPISODE_DRAMA_MISMATCH", "SCRIPT_REVIEW_STALE", "SCRIPT_REVIEW_RECEIPT_INVALID", "SCRIPT_REVIEW_RESOLVED", "SCRIPT_REVIEW_NOT_FOUND", "SCRIPT_REVIEW_NOT_SAVED", "PIPELINE_RETRY_STALE", "PIPELINE_STOP_STALE", "TASK_BINDING_CHANGED", "TASK_CANCEL_NOT_APPLIED", "TASK_HISTORY_PRUNED", "H3_BATCH_SCOPE_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
+  const domainCode = productionDiagnostics.length || ["AMBIGUOUS_SEGMENT_ID", "READ_CURSOR_EXPIRED", "SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW", "ENGINE_VIDEO_STATUS_UNVERIFIED", "ENGINE_VIDEO_RECEIPT_ARCHIVED", "REVIEW_VERSION_REQUIRED", "REVIEW_CONTENT_NOT_READY", "REVIEW_CONTENT_CHANGED", "REVIEW_OPERATION_CONFLICT", "REVIEW_OWNER_MISMATCH", "EPISODE_DRAMA_MISMATCH", "SCRIPT_REVIEW_STALE", "SCRIPT_REVIEW_RECEIPT_INVALID", "SCRIPT_REVIEW_RESOLVED", "SCRIPT_REVIEW_NOT_FOUND", "SCRIPT_REVIEW_NOT_SAVED", "PIPELINE_RETRY_STALE", "PIPELINE_STOP_STALE", "TASK_BINDING_CHANGED", "TASK_CANCEL_NOT_APPLIED", "TASK_HISTORY_PRUNED", "H3_BATCH_SCOPE_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
   const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH", "SERVICE_UNAVAILABLE"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
@@ -4653,6 +4644,8 @@ function classifyToolError(
     ? { tool: "canvas_list_projects", input: {} }
     : missingProject
       ? { tool: "canvas_list_projects", input: {} }
+      : code === "AMBIGUOUS_SEGMENT_ID"
+        ? { action: "按 error.details 中的候选节点或物理 Clip ID 确认唯一落点，再读取；不要重试原歧义标识。" }
       : missingTask && projectId
         ? { tool: "canvas_task_status", input: { projectId } }
     : code === "SEGMENT_NOT_FOUND"
@@ -4687,7 +4680,7 @@ function classifyToolError(
           : authFailure
             ? { action: "检查 Backend 地址、Token 和权限后再重试" }
             : { action: "检查 errorContext 后修正输入或连接；不要重复提交完全相同的失败请求" };
-  const recoverable = domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" || (domainCode === "READ_CURSOR_EXPIRED" && productionNextActions.length > 0) || backendError.code === "SOURCE_FIELDS_UNSUPPORTED" || Boolean(compactOperation) || productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
+  const recoverable = domainCode === "AMBIGUOUS_SEGMENT_ID" || domainCode === "ENGINE_VIDEO_STATUS_UNVERIFIED" || (domainCode === "READ_CURSOR_EXPIRED" && productionNextActions.length > 0) || backendError.code === "SOURCE_FIELDS_UNSUPPORTED" || Boolean(compactOperation) || productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
   const issueSource = error && typeof error === "object" ? (error as Record<string, unknown>).issues || productionDiagnostics : undefined;
   const issues = Array.isArray(issueSource) ? issueSource.map((issue) => {
     const item = recordOf(issue);
@@ -4852,7 +4845,19 @@ function installMcpToolObservability(
             ...mcpToolResultContext(short.value, input, state, name),
           });
         }
-        return withTraceIdInToolResult(result, traceId);
+        const traced = withTraceIdInToolResult(result, traceId);
+        // Compact identity reads are suitable for programmatic clients. Keep
+        // legacy JSON text intact and expose the same object in MCP's standard
+        // structuredContent. Large creative payloads retain their text/chunk path.
+        const compactIdentityRead = (name === "production_get" && (!input.view || ["summary", "numbering"].includes(String(input.view))))
+          || (name === "h3_get_clip" && !input.fields && !input.segmentIds
+            && (!Array.isArray(input.include) || input.include.every(value => value === "runtime")));
+        const tracedValue = mcpToolResultValue(traced);
+        if (compactIdentityRead && tracedValue && typeof tracedValue === "object" && !Array.isArray(tracedValue)) {
+          const structured = { ...recordOf(traced), structuredContent: tracedValue };
+          if (MAX_TOOL_OUTPUT_BYTES <= 0 || measureToolResultSize(structured).bytes <= MAX_TOOL_OUTPUT_BYTES) return structured;
+        }
+        return traced;
       } catch (error) {
         const details = classifyToolError(error, input, state, name);
         const errorContext = mcpToolErrorContext(error, input, state, name);

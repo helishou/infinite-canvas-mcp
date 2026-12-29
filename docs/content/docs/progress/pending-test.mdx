@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- MCP production summary exposes the bound canvas ID and separate revision. H3 single-clip reads distinguish formal and physical IDs, recover a stale node within the same canvas, and return structured errors for invalid or ambiguous identities without writing or generating.
+
 - Explicit visual model observations compare verified reference images and decoded sample frames; deduplicate identical requests and reject late observations after a take or input changes. No automatic approval.
 
 - Compatibility episode context and MCP checkout share the scoped prompt baseline. New file-script checkouts need one write request; older workspaces and receipts remain supported.

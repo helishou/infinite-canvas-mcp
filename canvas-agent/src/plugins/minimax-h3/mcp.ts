@@ -647,12 +647,25 @@ async function readH3Clip(context: PluginMcpContext, input: Record<string, unkno
         ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, needsDependencies ? undefined : { savedOnly: true })
         : context.getCanvasProject(projectId);
     let nodeId = String(input.nodeId || "");
-    let project: Record<string, unknown> | null = projectSnapshot ?? (nodeId ? await scopedRead(nodeId) : null);
+    let project: Record<string, unknown> | null = projectSnapshot ?? null;
+    if (!project && nodeId) {
+        try { project = await scopedRead(nodeId); }
+        catch (error) {
+            // Only a proven stale node may fall back to locating its segment in
+            // this same project. Do not swallow network/auth/project failures.
+            if (!segmentId || (error as { code?: string })?.code !== "NODE_NOT_FOUND") throw error;
+        }
+    }
     // 反查定位：nodeId 省略、或片段不在所指节点时，按 segmentId（两套身份）搜索画布全部 H3 节点，
     // 定位后定向读取；返回的 nodeId 是片段实际所在节点。错误回执列出当前时间线供纠错。
     if (segmentId && !projectSnapshot && !h3NodeHasSegment((Array.isArray(project?.nodes) ? project.nodes : []).find((value) => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined, segmentId)) {
         const scanSource = project && !context.getCanvasH3Context ? project : await context.getCanvasProject(projectId);
-        const located = (Array.isArray(scanSource.nodes) ? scanSource.nodes : []).find((value) => isH3Node(value as AgentCanvasNode) && segmentsOf(value as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId))) as AgentCanvasNode | undefined;
+        if (!scanSource) throw Object.assign(new Error("画布不存在"), { code: "PROJECT_NOT_FOUND" });
+        const matches = (Array.isArray(scanSource.nodes) ? scanSource.nodes : []).filter((value) => isH3Node(value as AgentCanvasNode) && segmentsOf(value as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId))) as AgentCanvasNode[];
+        if (matches.length > 1) throw Object.assign(new Error("AMBIGUOUS_SEGMENT_ID: 多个 H3 节点含该段，须指定实际节点"), {
+            code: "AMBIGUOUS_SEGMENT_ID", details: { projectId, segmentId, nodeIds: matches.map(node => node.id) },
+        });
+        const located = matches[0];
         if (located) {
             nodeId = String(located.id || "");
             project = context.getCanvasH3Context ? await scopedRead(nodeId) : scanSource;
@@ -666,7 +679,11 @@ async function readH3Clip(context: PluginMcpContext, input: Record<string, unkno
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find(value => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
     if (!node) throw missing(`找不到画布节点:${nodeId}`);
     const projectReadMs = Date.now() - readStarted;
-    const segment = segmentsOf(node).find((item) => h3SegmentMatchesId(item, segmentId));
+    const matches = segmentsOf(node).filter((item) => h3SegmentMatchesId(item, segmentId));
+    if (matches.length > 1) throw Object.assign(new Error("AMBIGUOUS_SEGMENT_ID: 当前节点内该标识对应多个片段，请使用唯一物理 Clip ID"), {
+        code: "AMBIGUOUS_SEGMENT_ID", details: { projectId, nodeId, segmentId, clipIds: matches.map(item => item.id) },
+    });
+    const segment = matches[0];
     if (!segment) {
         const ids = segmentsOf(node).flatMap((item) => {
             const clipId = String(item.id || ""), targetId = h3TargetIdOf(item);
@@ -1528,6 +1545,8 @@ export const pluginMcp: PluginMcpModule = {
                         projectId,
                         nodeId,
                         segmentId,
+                        clipId: String(segment.id || ""),
+                        targetId: h3TargetIdOf(segment) || null,
                         revision,
                         status: String(segment.status || "idle"),
                         resultStorageKey: resultStorageKey || undefined,

@@ -49,6 +49,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
     validateProductionSourceFields(input);
     const fieldsReceipt = input.fields ? { sourceFields: input.fields, partialSource: true } : {};
     const header = { episodeId: production.episodeId, ...(production.sceneId ? { sceneId: production.sceneId } : {}), ...(production.projectId ? { projectId: production.projectId } : {}), revision: production.revision, publishedVersion: production.publishedVersion, updatedAt: production.updatedAt,
+        ...(Object.hasOwn(production, "canvasId") ? { canvasId: production.canvasId, canvasRevision: production.canvasRevision } : {}),
         ...(production.storageFormat === "v2-projection-migration-required" ? { storageFormat: production.storageFormat } : {}),
         ...(production.publishedFormatStatus ? { publishedFormatStatus: production.publishedFormatStatus } : {}) };
     const selected = production[input.snapshot];

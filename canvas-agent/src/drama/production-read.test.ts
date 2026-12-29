@@ -231,3 +231,22 @@ test("multi-section source reads collapse several sections into one round trip",
     assert.match(productionReadQuery({ view: "source", sourceSections: ["segments", "settings"] }), /sourceSections=segments%2Csettings/);
     assert.throws(() => productionReadQuery({ view: "source" }), /SOURCE_SECTION_REQUIRED/);
 });
+
+
+test("live compact production read distinguishes physical canvas identity and revision from source owner", () => {
+    const production = { ...record(), canvasId: "bound-canvas", canvasRevision: 2598 };
+    for (const view of ["summary", "numbering"] as const) {
+        const read: any = projectProductionRead(production, { view });
+        assert.equal(read.episodeId, "e");
+        assert.equal(read.canvasId, "bound-canvas");
+        assert.equal(read.canvasRevision, 2598);
+        assert.equal(read.revision, 3);
+        const refreshed: any = projectProductionRead({ ...production, canvasId: "new-canvas", canvasRevision: 0 }, { view, ifRevision: 3 });
+        assert.equal(refreshed.unchanged, true);
+        assert.equal(refreshed.canvasId, "new-canvas");
+        assert.equal(refreshed.canvasRevision, 0);
+    }
+    const unbound: any = projectProductionRead({ ...production, canvasId: null, canvasRevision: null }, { view: "summary" });
+    assert.equal(unbound.canvasId, null);
+    assert.equal(unbound.canvasRevision, null);
+});

@@ -143,7 +143,8 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
     } catch { return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "sourceNodeIds 和 assetIds 必须是字符串数组 JSON" }); }
     if (req.query.savedOnly !== undefined && req.query.savedOnly !== "true" && req.query.savedOnly !== "false") return void res.status(400).json({ ok: false, error: "savedOnly 必须为 true/false" });
     const project = db.getCanvasProjectH3Context(req.params.id, nodeId, typeof req.query.segmentId === "string" ? req.query.segmentId : undefined, { sourceNodeIds, assetIds, segmentIds, savedOnly: req.query.savedOnly === "true" });
-    if (!project || !Array.isArray(project.nodes) || !project.nodes.length) return void res.status(404).json({ ok: false, error: "H3 节点不存在" });
+    if (!project) return void res.status(404).json({ ok: false, code: "PROJECT_NOT_FOUND", error: "画布不存在" });
+    if (!Array.isArray(project.nodes) || !project.nodes.length) return void res.status(404).json({ ok: false, code: "NODE_NOT_FOUND", error: "H3 节点不存在" });
     // 分镜格是制作稿 shot.keyframes 的派生视图：读取时现算，画布上存的那份不作为权威。
     const derived = withDerivedStoryboardTracks(db, req.params.id, project);
     res.json({ ok: true, ...(derived.changed.length ? { derivedStoryboardSegments: derived.changed } : {}), project: derived.project });

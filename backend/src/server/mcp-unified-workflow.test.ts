@@ -64,6 +64,11 @@ test("unified MCP keeps same-ID owners isolated across sessions and completes ed
         };
         await call("canvas_set_active_project", { id: "unrelated" });
         const initial = await call("production_get", input);
+        assert.equal(initial.production.canvasId, kind === "episode" ? "episode-canvas" : "same");
+        assert.equal(initial.production.canvasRevision, db.getCanvasProjectRevision(initial.production.canvasId));
+        assert.equal(initial.production.revision, 0);
+        const numbering = await call("production_get", { ...input, view: "numbering" });
+        assert.equal(numbering.production.canvasId, initial.production.canvasId);
         const edit = { ...input, operationId: `original-${kind}`, expectedRevision: initial.production.revision, ops: [{ type: "upsert_scene", scene: { id: "scene", heading: "内景", location: "房间", timeOfDay: "夜", blocks: [{ id: "block", kind: "action", text: `${kind} 中文\n正文😀` }] } }] };
         const changed = await call("production_edit", edit);
         const { kind: _kind, id: _id, ...webBody } = edit;
@@ -138,4 +143,72 @@ test("unsupported production format returns the same upgrade hint over HTTP and 
     const unchanged = JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get("ep") as { draft_json: string }).draft_json);
     assert.equal(unchanged.director.source.prompt_assembly.version, 1);
     assert.equal(unchanged.director.source.ledger.contract_version, 1);
+});
+
+test("real HTTP MCP reads the authoritative episode canvas and exact Clip without guessing IDs or creating any task", async t => {
+    const previous = process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_TOKEN = "fixture";
+    const db = new BackendDatabase(":memory:");
+    db.upsertCanvasFolder({ id: "drama", name: "fixture", isDrama: true, createdAt: new Date().toISOString() });
+    const projectId = "production-episode-actual";
+    const nodeId = "production-h3-scene-opaque";
+    const fixtureNode = (id: string, physical: string, target: string) => ({
+        id, type: "minimax-h3:video", metadata: { segments: [{ id: physical, status: "success", duration: 5,
+            productionClipProjection: { targetId: target }, resultStorageKey: "video:sample" }] },
+    });
+    db.createCanvasProject({ id: projectId, title: "bound", revision: 9, connections: [], nodes: [
+        fixtureNode(nodeId, "physical-clip", "formal-target"), fixtureNode("other-node", "other-clip", "duplicate"),
+        fixtureNode("third-node", "third-clip", "duplicate"),
+    ] });
+    db.upsertDramaEpisode({ id: "episode-record", dramaId: "drama", episodeNumber: 1, title: "fixture", synopsis: "", canvasId: projectId });
+    db.upsertDramaEpisode({ id: "unbound", dramaId: "drama", episodeNumber: 2, title: "unbound", synopsis: "", canvasId: null });
+    db.replacePluginDeclarations([{ id: "minimax-h3", enabled: true, name: "MiniMax H3", version: "1.5.16", tools: [], updatedAt: new Date().toISOString() }]);
+    const config = { url: "http://127.0.0.1", token: "fixture", port: 0, origins: [] };
+    const { app } = startServer(db, config);
+    registerDramaProductionRoutes(app, new EpisodeProductionService(db));
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    config.url = "http://127.0.0.1:" + (server.address() as any).port;
+    const routes = registerBackendMcpHttpRoutes(app, config);
+    const client = new Client({ name: "clip-identity-real", version: "1" });
+    t.after(async () => {
+        await client.close(); await routes.closeAll(); server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve())); db.close();
+        if (previous === undefined) delete process.env.INFINITE_CANVAS_BACKEND_TOKEN; else process.env.INFINITE_CANVAS_BACKEND_TOKEN = previous;
+    });
+    await client.connect(new StreamableHTTPClientTransport(new URL(config.url + "/mcp")));
+    const call = async (name: string, args: Record<string, unknown>) => {
+        const result: any = await client.callTool({ name, arguments: args });
+        const value = JSON.parse(result.content[0].text);
+        assert.deepEqual(result.structuredContent, value);
+        return { result, value };
+    };
+    const initial = db.getCanvasProject(projectId);
+    const summary = await call("production_get", { kind: "episode", id: "episode-record" });
+    assert.equal(summary.value.production.canvasId, projectId);
+    assert.equal(summary.value.production.canvasRevision, initial!.revision);
+    const unbound = await call("production_get", { kind: "episode", id: "unbound" });
+    assert.equal(unbound.value.production.canvasId, null);
+    assert.equal(unbound.value.production.canvasRevision, null);
+    const read = (input: Record<string, unknown>) => call("h3_get_clip", { projectId, segmentId: "formal-target", ...input });
+    const correct = await read({});
+    assert.notEqual(correct.result.isError, true);
+    assert.equal(correct.value.projectId, projectId);
+    assert.equal(correct.value.nodeId, nodeId);
+    assert.equal(correct.value.segmentId, "formal-target");
+    assert.equal(correct.value.targetId, "formal-target");
+    assert.equal(correct.value.clipId, "physical-clip");
+    assert.equal(correct.value.segment.id, "physical-clip");
+    const relocated = await read({ nodeId: "stale-node" });
+    assert.equal(relocated.value.nodeId, nodeId);
+    const invalid = await read({ projectId: "opaque", nodeId });
+    assert.equal(invalid.result.isError, true);
+    assert.equal(invalid.value.error.code, "PROJECT_NOT_FOUND");
+    assert.equal(invalid.value.error.doNotRetry, true);
+    const ambiguous = await read({ segmentId: "duplicate" });
+    assert.equal(ambiguous.result.isError, true);
+    assert.equal(ambiguous.value.error.code, "AMBIGUOUS_SEGMENT_ID");
+    assert.deepEqual(ambiguous.value.error.details.nodeIds, ["other-node", "third-node"]);
+    assert.equal(ambiguous.value.error.doNotRetry, true);
+    assert.deepEqual(db.getCanvasProject(projectId), initial);
+    assert.equal(db.listTasks().length, 0);
 });

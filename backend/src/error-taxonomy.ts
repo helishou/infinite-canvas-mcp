@@ -66,6 +66,7 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   NODE_NOT_FOUND: "input",
   TASK_NOT_FOUND: "input",
   SEGMENT_NOT_FOUND: "input",
+  AMBIGUOUS_SEGMENT_ID: "input",
   EPISODE_NOT_FOUND: "input",
   SCENE_NOT_FOUND: "input",
   ARTIFACT_NOT_FOUND: "input",

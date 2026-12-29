@@ -9,7 +9,7 @@
 ## 二、标准执行批次
 
 1. 集中读取本轮实际需要的 schema；本轮已确认且未变化就复用。
-2. ID 未知先一次 h3_get_node；已知则直接定向读 Clip。
+2. 分集已知但画布 ID 未知，先 production_get 摘要取 canvasId；节点未知且段 ID 已知时 h3_get_clip 单段可自动定位，无法唯一匹配时按候选核对；禁止推断节点后缀。
 3. h3_get_clip 读取保存字段时用 fields，保存参数用 include:runtime；同节点多段使用 segmentIds 合批，共用一次快照。编译正文、引用或动态结果使用单个 segmentId 按需读取，避免同时取 semantic/compiled 两份正文。h3_get_clip_runtime(view:saved) 不预览，省略 view 的旧行为会预览实际输入。
    无法合批的独立 Clip 读取在同一轮并行调度；不能用 N 次并行调用冒充一次批量读取。
 4. 用读取结果离线准备所有 patch；完整 prompt 不用摘要或占位符代替。实时 schema 提供原生文件/句柄入口时，按 §九把完整数据留在文件，不让模型再次抄成内联参数。
@@ -26,7 +26,7 @@
 
 普通改字段不扫描源码，不重新定位同一个工作目录，不重复加载整套规范。
 禁止检查、反射或调用 `hermes_tools._call` 等私有入口来调画布，也不探测未公开的工具 RPC。`execute_code` 可离线处理文件和已取得结果，不是绕过 `tool_describe` / `tool_call` 的服务入口。
-只读查询失败先核对 schema、参数、精确目标，不能立即升级为代码修改。
+只读查询失败先核对 schema、参数、精确目标，不能立即升级为代码修改。 程序先判断 MCP isError 与结构化回执的 ok:false，再访问业务字段；优先 structuredContent（仅支持的紧凑读/错误回执），否则解析 content 中的 JSON 文本。缺失、非对象或无法解析的回执应作为诊断失败处理，不能按空数据继续。doNotRetry=true 先修正身份或参数，不能原样重试。内核重置后重新定向读 Backend 或从明确持久工作区恢复，不依赖临时快照、TMPDIR 或跨单元变量。
 已有明确目标不调用无过滤 canvas_export_snapshot 或素材全库列表。
 canvas_get_state 默认目录与 nodeIds 定向完整 metadata 不是同一种返回成本。
 有 spillover 时本地处理已保存结果，不重请求远端相同全量报告。

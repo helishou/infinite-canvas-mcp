@@ -876,13 +876,22 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 production = service.shotWorkbench(req.params.episodeId, query.targetIds[0], query.snapshot);
             } else production = service.getForRead(req.params.episodeId);
             const owner = base.startsWith("/canvas") ? { projectId: req.params.episodeId } : base.startsWith("/drama/scenes") ? { sceneId: req.params.episodeId } : {};
+            // The route owner and its physical canvas are different identities. Read only
+            // the authoritative association and lightweight canvas header, never infer
+            // a project from an H3 node ID or read the entire canvas for discovery.
+            const canvasIdentity = ["summary", "numbering"].includes(query.view) && !base.startsWith("/drama/scenes")
+                ? (() => {
+                    const db = service.storageDatabase();
+                    const canvasId = base.startsWith("/canvas") ? req.params.episodeId : db.getDramaEpisode(req.params.episodeId)?.canvasId ?? null;
+                    return { canvasId, canvasRevision: canvasId ? db.getCanvasProjectRevision(canvasId) : null };
+                })() : {};
             const director = production[query.snapshot]?.director;
             const staleReason = (artifact: any) => {
                 if (!director) return "receipt_missing";
                 const freshness = compilationArtifactFreshness(director, artifact);
                 return freshness.current ? "marked_stale" : freshness.staleReason;
             };
-            const selected = projectProductionRead(query.view === "full" ? production : { ...production, ...owner }, query,
+            const selected = projectProductionRead(query.view === "full" ? production : { ...production, ...owner, ...canvasIdentity }, query,
                 value => crypto.createHash("sha256").update(value).digest("hex"), undefined, staleReason);
             if (!query.fields) {
                 // 生成回执列表单条可达数百字节、整包实测可到 ~90 KB，且与「读某一段源稿/某个产物」无关。
