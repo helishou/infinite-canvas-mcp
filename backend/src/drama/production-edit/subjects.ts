@@ -641,11 +641,15 @@ export function bindAsset(
     const metadata = record(node.metadata);
     if (!["image", "character", "scene", "prop"].includes(String(node.type)) && !(node.type === "config" && metadata.generationMode === "image")) throw new Error("资产只能绑定图片、角色、场景或道具节点");
     const prior = draft.director.assets[op.assetId];
-    if (prior?.nodeId === op.nodeId) return;
     const entry = (Array.isArray(draft.director.source.asset_plan) ? draft.director.source.asset_plan : []).map(record).find(item => String(item.asset_id || item.id || "") === op.assetId);
     const storageKey = resolveCanvasImageReferenceNode(node)[0]?.storageKey;
 
-    const media = storageKey && ctx.db.getMediaFile(storageKey);
-    draft.director.assets[op.assetId] = { nodeId: op.nodeId, version: String(entry?.version || prior?.version || `v${ctx.sourceVersion + 1}`), status: media ? "generated" : "planned",
-        ...(media && fs.existsSync(media.filePath) ? { storageKey: storageKey!, sha256: ctx.mediaHash(media.filePath) } : {}) };
+    // 用显式三元而非 `storageKey && ...`：后者短路会把空串假值类型 "" 带进 media，使下方 media!.filePath 类型不合法。
+    const media = storageKey ? ctx.db.getMediaFile(storageKey) : null;
+    const synced = Boolean(media && storageKey && fs.existsSync(media.filePath));
+    const sha256 = synced ? ctx.mediaHash(media!.filePath) : "";
+    if (prior?.nodeId === op.nodeId && synced && prior.storageKey === storageKey && prior.sha256 === sha256) return;
+    // 已绑定但缺 storageKey/sha256 的条目按当前归档媒体自愈，避免共享资产投影后生产门禁误判「媒体未就绪」。
+    draft.director.assets[op.assetId] = { ...prior, nodeId: op.nodeId, version: String(entry?.version || prior?.version || `v${ctx.sourceVersion + 1}`), status: synced ? "generated" : "planned",
+        ...(synced ? { storageKey: storageKey!, sha256 } : {}) };
 }
