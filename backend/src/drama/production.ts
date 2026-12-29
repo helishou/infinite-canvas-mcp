@@ -3793,7 +3793,8 @@ export class EpisodeProductionService {
         const linked = this.linked(episodeId); if (linked) return linked.service.pauseBatch(linked.id, runId);
         const batch = this.getBatch(episodeId, runId);
         if (!batch) throw new Error(`找不到生产运行 ${runId}`);
-        if (["succeeded", "failed"].includes(batch.status)) throw new Error(`生产运行已结束：${batch.status}`);
+        if (["succeeded", "failed", "retired", "cancelled"].includes(batch.status)) throw new Error(`生产运行已结束：${batch.status}`);
+        if (batch.status === "paused" || batch.pauseRequested) return batch;
         const pending = batch.status === "pending";
         this.prepare("UPDATE episode_production_batches SET status=?, pause_requested=?, updated_at=? WHERE episode_id=? AND run_id=?")
             .run(pending ? "paused" : batch.status, pending ? 0 : 1, new Date().toISOString(), episodeId, runId);

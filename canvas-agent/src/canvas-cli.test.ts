@@ -10,6 +10,7 @@ test("watch uses matching events, reads persisted state, ignores unrelated runs"
         assert.equal(req.headers.authorization,"Bearer test");
         if(req.url==="/events"){
             res.writeHead(200,{"content-type":"text/event-stream"});res.flushHeaders();stream=res;
+            res.write('event: events.sync\ndata: {"cursor":"initial","reset":true}\n\n');
         }else{
             assert.equal(req.url,"/drama/episodes/ep/production/batches/r");reads++;
             res.setHeader("content-type","application/json");

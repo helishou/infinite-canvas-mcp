@@ -4240,6 +4240,10 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     assert.equal((await invoke(["diff",workspace])).changes.length,2);
     assert.equal((await invoke(["apply",workspace,"--edit-only"])).mediaAuthorized,false);
     const byCli=await snap();assert.match(byCli.clips[0].prompt,/CLI 第一段/);assert.match(byCli.clips[8].prompt,/CLI 第九段/);
+    const review=await invoke(["episode","review","--episode","ep","--target","seg9"]);
+    assert.equal(review.clips.length,1);assert.equal(review.clips[0].targetId,"seg9");assert.equal(review.semanticVerified,false);assert.equal(review.mediaSubmitted,false);
+    const originalSubmission=await invoke(["episode","submission","--episode","ep","--target","seg9"]);
+    assert.equal(originalSubmission.basis,"unavailable");
     assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
     console.log(JSON.stringify({checkoutCalls:1,applyCalls:1,clips:9,checkoutBytes:Buffer.byteLength(JSON.stringify(before)),receiptBytes:Buffer.byteLength(JSON.stringify(result))}));
 });
