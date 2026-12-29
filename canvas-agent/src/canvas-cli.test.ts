@@ -57,3 +57,75 @@ test("episode delivery watch ignores other run events and exits on persisted blo
     });
     assert.equal(outcome.progress?.render,"succeeded");assert.equal(reads,3);assert.equal(updates.length,3);
 });
+
+test("delivery watch reconnects after transport loss, checks the same persisted operation and never submits again", {timeout:10000}, async t=>{
+    let streams=0, reads=0, posts=0, render="running", firstStream:http.ServerResponse|undefined;
+    const cursors:string[]=[];
+    const server=http.createServer((req,res)=>{
+        if(req.method!=="GET"){posts++; res.writeHead(500).end();return;}
+        const url=new URL(req.url!,"http://localhost");
+        if(url.pathname==="/events"){
+            streams++; cursors.push(url.searchParams.get("cursor")||String(req.headers["last-event-id"]||""));
+            if(streams===2){res.writeHead(503).end();return;}
+            res.writeHead(200,{"content-type":"text/event-stream"});res.flushHeaders();
+            res.write(`id: fixture:${streams}\nevent: events.sync\ndata: {"cursor":"fixture:${streams}","reset":true}\n\n`);
+            if(streams===1)firstStream=res;
+            return;
+        }
+        reads++;res.setHeader("content-type","application/json");res.end(JSON.stringify({ok:true,progress:{operationId:"delivery1",render}}));
+    });
+    server.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const client=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"test");
+    const updates:any[]=[];
+    const result=await watchDelivery(client,{dramaId:"drama",episodeId:"ep",operationId:"delivery1"},v=>{updates.push(v);if(updates.length===1){render="succeeded";firstStream!.destroy();}});
+    assert.equal(result.progress?.render,"succeeded");assert.equal(streams,3);assert.equal(reads,2);assert.equal(posts,0);
+    assert.deepEqual(cursors,["","fixture:1","fixture:1"]);assert.equal(updates.length,2);
+});
+
+test("watch stops on replacement or auth failure instead of reconnecting to a different operation",{timeout:5000},async t=>{
+    let streams=0,reads=0,posts=0,operationId="original",firstStream:http.ServerResponse|undefined;
+    const server=http.createServer((req,res)=>{
+        if(req.method!=="GET"){posts++;res.writeHead(500).end();return;}
+        if(req.url?.startsWith("/events")){
+            streams++;res.writeHead(200,{"content-type":"text/event-stream"});res.flushHeaders();
+            res.write(`id: f:${streams}\nevent: events.sync\ndata: {"reset":true}\n\n`);
+            if(streams===1)firstStream=res;
+            return;
+        }
+        reads++;res.setHeader("content-type","application/json");res.end(JSON.stringify({ok:true,progress:{operationId,render:"queued"}}));
+    });
+    server.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const client=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"test");
+    await assert.rejects(watchDelivery(client,{dramaId:"drama",episodeId:"ep",operationId:"original"},()=>{operationId="replacement";firstStream!.destroy();}),/no longer the current episode run/);
+    assert.equal(streams,2);assert.equal(reads,2);assert.equal(posts,0);
+});
+
+test("watch rejects unauthorized SSE immediately with no status reads",{timeout:5000},async t=>{
+    let requests=0;const server=http.createServer((_req,res)=>{requests++;res.writeHead(401).end();});
+    server.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const client=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"bad-token");
+    await assert.rejects(watchRun(client,{kind:"episode",id:"ep",runId:"r"},()=>assert.fail("unauthorized snapshot")),(e:any)=>e.status===401);
+    assert.equal(requests,1);
+});
+
+test("selected run watch reconnects after clean EOF, does not re-read replayed notifications before sync", {timeout:5000},async t=>{
+    let streams=0,reads=0,posts=0,status="running",firstStream:http.ServerResponse|undefined;
+    const event=(seq:number)=>`id: f:${seq}\nevent: drama-production.updated\ndata: {"type":"drama-production.updated","entityId":"ep","payload":{"runId":"r"}}\n\n`;
+    const server=http.createServer((req,res)=>{
+        if(req.method!=="GET"){posts++;res.writeHead(500).end();return;}
+        if(req.url?.startsWith("/events")){
+            streams++;res.writeHead(200,{"content-type":"text/event-stream"});res.flushHeaders();
+            if(streams===2){assert.match(req.url,/cursor=f%3A1/);res.write(event(2));res.write(event(3));}
+            res.write(`id: f:${streams===1?1:3}\nevent: events.sync\ndata: {"reset":false}\n\n`);
+            if(streams===1)firstStream=res;
+            return;
+        }
+        reads++;res.setHeader("content-type","application/json");res.end(JSON.stringify({ok:true,run:{runId:"r",episodeId:"ep",status}}));
+    });
+    server.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const client=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"test");
+    const updates:any[]=[];
+    const result:any=await watchRun(client,{kind:"episode",id:"ep",runId:"r"},v=>{updates.push(v);if(updates.length===1){status="succeeded";firstStream!.end();}});
+    assert.equal(result.run.status,"succeeded");assert.equal(streams,2);assert.equal(reads,2);assert.equal(posts,0);
+});

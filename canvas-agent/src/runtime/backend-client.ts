@@ -696,6 +696,7 @@ export class BackendClient {
       response = await fetch(`${this.backendUrl}${path}`, {
         headers: { accept: "text/event-stream", authorization: `Bearer ${this.backendToken}` },
         signal,
+        redirect: "error",
       });
     } catch (error) {
       throw new BackendClientError(`Backend GET /events failed`, {

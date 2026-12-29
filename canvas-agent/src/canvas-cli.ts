@@ -128,7 +128,7 @@ export async function runCanvasCli(args:string[]) {
     }
     throw new Error(usage);
 }
-type WatchApi=Pick<BackendClient,"get"|"post"|"backendUrl"|"backendToken">;
+type WatchApi=Pick<BackendClient,"get"|"post"|"streamEvents">;
 type DeliveryWatch={dramaId:string;episodeId:string;operationId?:string};
 async function readDeliveryProgress(api:WatchApi,input:DeliveryWatch){
     const result=await api.get<{progress?:{operationId?:string;render?:string;paused?:boolean;waitingForReview?:number;firstFailure?:unknown}|null}>("/drama/"+encodeURIComponent(input.dramaId)+"/pipeline/status?view=episode_progress&episodeId="+encodeURIComponent(input.episodeId));
@@ -157,42 +157,49 @@ export async function watchRun(api:WatchApi, input:{kind:"episode";id:string;run
     return watchEvents(api,async()=>{
         const result:any=await executeProductionTool(api,"production_get_batch",input);
         if(!result.run)throw new Error("Run not found: "+input.runId);
+        if(result.run.runId!==input.runId || result.run.episodeId!==input.id)throw new Error("The requested run no longer matches the original episode and run ID");
         return {result,identity:result.run,stop:["succeeded","failed","retired","cancelled","paused","awaiting_review"].includes(result.run.status)};
     },event=>event.type==="drama-production.updated"&&event.entityId===input.id&&event.payload?.runId===input.runId,onUpdate);
 }
 /** One subscription, one initial snapshot, then refresh only for matching
  * events. Shared by selected batch and full episode delivery. */
 async function watchEvents<T>(api:WatchApi,read:()=>Promise<{result:T;identity:unknown;stop:boolean}>,matches:(event:any)=>boolean,onUpdate:(receipt:unknown)=>void){
-    const stream=await fetch(api.backendUrl+"/events",{headers:{authorization:"Bearer "+api.backendToken},redirect:"error"});
-    if(!stream.ok||!stream.body)throw new Error("Event stream unavailable; use the same run ID to reconnect");
-    const reader=stream.body.getReader(), decoder=new TextDecoder();
-    let last="",buffer="",firstSync=true;
+    let last="",cursor:string|undefined,failures=0;
     const reconcile=async()=>{
         const result=await read(),key=JSON.stringify(result.identity);
         if(key!==last){last=key;onUpdate(result.result);}
         return result;
     };
-    try {
-        const initial=await reconcile();
-        if(initial.stop)return initial.result;
-        while(true){
-            const {value,done}=await reader.read();
-            if(done)throw new Error("Event stream disconnected; reconnect with the same run ID");
-            buffer+=decoder.decode(value,{stream:true}).replace(/\r/g,"");
-            let end:number;
-            while((end=buffer.indexOf("\n\n"))>=0){
-                const event=buffer.slice(0,end);buffer=buffer.slice(end+2);
-                const data=event.split("\n").filter(line=>line.startsWith("data:")).map(line=>line.slice(5).trimStart()).join("\n");
-                if(!data)continue;
-                const eventName=event.split("\n").find(line=>line.startsWith("event:"))?.slice(6).trim();
-                if(eventName==="events.sync"&&firstSync){firstSync=false;continue;}
-                const value=JSON.parse(data);
-                if(matches(value)||eventName==="events.sync"){
-                    const verified=await reconcile();if(verified.stop)return verified.result;
+    // Only transport failures are retryable. A replaced operation, auth failure,
+    // or invalid receipt must be surfaced; watching never submits a task.
+    const transient=(error:unknown)=>error instanceof BackendClientError
+        ? error.kind==="network"||error.kind==="timeout"||[502,503,504].includes(error.status??0)
+        : error instanceof TypeError && /terminated|fetch failed|network/i.test(error.message);
+    while(true){
+        const controller=new AbortController();
+        let synced=false;
+        const stream=api.streamEvents(controller.signal,cursor);
+        try{
+            for await(const event of stream){
+                if(typeof event.id==="string"&&event.id)cursor=event.id;
+                // Replay precedes sync on reconnect. One fresh snapshot covers it,
+                // including events lost while the process or connection was down.
+                if(!synced&&event.type!=="events.sync")continue;
+                if(event.type==="events.sync"){
+                    synced=true;
+                    const current=await reconcile();if(current.stop)return current.result;
+                }else if(matches(event)){
+                    const current=await reconcile();if(current.stop)return current.result;
+                    failures=0;
                 }
             }
-        }
-    }finally{await reader.cancel().catch(()=>{});}
+        }catch(error){if(!transient(error))throw error;}
+        finally{controller.abort();await stream.return(undefined).catch(()=>{});}
+        // Bounded reconnects, not snapshot polling. Successful matching events
+        // reset the budget; immediate disconnect/reload loops cannot run forever.
+        if(++failures>5)throw new Error("Event stream disconnected; reconnect with the same run ID");
+        await new Promise(resolve=>setTimeout(resolve,Math.min(250*2**(failures-1),4000)));
+    }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
     runCanvasCli(process.argv.slice(2)).then(value=>console.log(JSON.stringify(value,null,2))).catch(error=>{
