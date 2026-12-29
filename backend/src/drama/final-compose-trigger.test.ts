@@ -16,6 +16,7 @@ function fixture() {
     pipeline: {
       get: () => ({ status: "running" }),
       episodeRenderPending: () => false,
+      failedRepairBatchMembers: () => [],
       listJobs: () => [],
       jobPayload: () => ({}),
       scopedRenders: () => [],

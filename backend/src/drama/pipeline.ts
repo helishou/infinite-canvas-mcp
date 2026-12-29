@@ -2097,7 +2097,7 @@ export class DramaPipeline {
                     if (this.store.job(id)?.status !== "queued") throw new Error("存在尚未恢复的段任务");
                     this.store.setJobRecovery(id, { episodeRun: plan, manualForceRegenerate: delivery.forceRegenerate,
                         canvasSegmentId: target.canvasSegmentId, segmentIndex: target.index, episodeNumber,
-                        expectedWorkflowRevisions: undefined, recoveryTaskId: undefined, retryAfter: undefined, standaloneRequestedAt: undefined, manualPauseRevision: undefined, standaloneReviewFingerprint: undefined, standaloneRepairFingerprint: undefined, standaloneRepairIntent: undefined });
+                        expectedWorkflowRevisions: undefined, recoveryTaskId: undefined, retryAfter: undefined, standaloneRequestedAt: undefined, manualPauseRevision: undefined, standaloneReviewFingerprint: undefined, standaloneRepairFingerprint: undefined, standaloneRepairIntent: undefined, standaloneRepairBatchId: undefined });
                 }
                 const live = this.store.get(dramaId);
                 if (live?.revision !== current?.revision) throw new Error("制作状态已变化，请重新提交");
@@ -2126,6 +2126,7 @@ export class DramaPipeline {
                 throw new Error("制作状态已变化，请重新提交");
             validateStandalone?.();
             let created = 0, reused = 0, manualSkippedRunning = 0;
+            const standaloneRepairBatchId = prepared.length > 1 ? randomUUID() : undefined;
             const currentJobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
             const manualPauseRevision = current?.status === "paused" ? current.revision : undefined;
             // Preflight all requested targets before changing any job. Re-read rows
@@ -2147,14 +2148,14 @@ export class DramaPipeline {
             for (const target of prepared) {
                 const cancelled = target.cancelled;
                 if (cancelled && currentJobs.get(target.segmentId)?.id === cancelled.row.id
-                    && this.store.commitCurrentJob(cancelled.row, () => {
+                    && this.store.isCurrentJob(cancelled.row) && this.store.commitCurrentJob(cancelled.row, () => {
                         this.store.appendAttemptRecord(cancelled.row.id, {
                             at: new Date().toISOString(), attempt: cancelled.row.attempt, taskId: cancelled.taskId,
                             status: "canceled", reason: "明确取消后手动重新生成",
                         });
                         this.store.setJobRecovery(cancelled.row.id, {
                             segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
-                            manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint: standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneRepairIntent: standaloneReceipt, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
+                            manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint: standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneRepairIntent: standaloneReceipt, standaloneRepairBatchId, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
                             episodeRun: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
                             awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
                         });
@@ -2172,7 +2173,7 @@ export class DramaPipeline {
                      && this.store.jobPayload(now).recoveryTaskId === cancelled.taskId) && now.status !== "queued" && now.status !== "running"
                     && (!before || before.status === "queued" || before.status === "running"
                         || before.id !== now.id || before.updated_at !== now.updated_at)) { reused++; continue; }
-                const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision, standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneReceipt);
+                const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision, standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneReceipt, standaloneRepairBatchId);
                 if (now && outcome !== "running") {
                     const accepted = this.store.job(now.id);
                     if (accepted?.status === "queued" && !this.store.jobPayload(accepted).retryAfter) this.retryAt.delete(now.id);
@@ -2189,11 +2190,11 @@ export class DramaPipeline {
         // Replaying after an HTTP disconnect or restart cannot create another take.
         return standaloneReceipt
             ? this.store.admitEpisode(standaloneReceipt.operationId, standaloneHash!, admitStandalone, "pipeline.segment-repair")
-            : admitStandalone();
+            : prepared.length > 1 ? this.store.reviewTransaction(admitStandalone) : admitStandalone();
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,
-        target: { index: number; segmentId: string; canvasSegmentId: string; standaloneReviewFingerprint?: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false, pins?: WorkflowRevisionPins, standaloneRequestedAt?: string, manualPauseRevision?: number, standaloneRepairFingerprint?: string, standaloneRepairIntent?: {basis:string;editOperationId?:string}) {
+        target: { index: number; segmentId: string; canvasSegmentId: string; standaloneReviewFingerprint?: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false, pins?: WorkflowRevisionPins, standaloneRequestedAt?: string, manualPauseRevision?: number, standaloneRepairFingerprint?: string, standaloneRepairIntent?: {basis:string;editOperationId?:string}, standaloneRepairBatchId?: string) {
         const { index, segmentId, canvasSegmentId } = target;
         const existing = jobs.get(segmentId);
         if (existing) {
@@ -2205,7 +2206,7 @@ export class DramaPipeline {
                 if (!existing.task_id && !prior.videoSubmission) this.store.commitCurrentJob(existing, () => {
                     this.store.setJobRecovery(existing.id, { ...patch, ...(canvasSegmentId ? { canvasSegmentId } : {}),
                         ...(manual ? { manualForceRegenerate: true, expectedWorkflowRevisions: undefined,
-                            episodeRun: undefined, retryAfter: undefined, lastDependencyWait: undefined, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent }
+                            episodeRun: undefined, retryAfter: undefined, lastDependencyWait: undefined, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, standaloneRepairBatchId }
                             : pins && !prior.manualForceRegenerate && !prior.expectedWorkflowRevisions ? { expectedWorkflowRevisions: pins } : {}) });
                     return true;
                 });
@@ -2217,7 +2218,7 @@ export class DramaPipeline {
             if (existing.status === "succeeded" && !manual && completedMatches) return "reused";
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
-                    ...patch, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, runnerCorrection: undefined,
+                    ...patch, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, standaloneRepairBatchId, runnerCorrection: undefined,
                     // A manual segment request is a fresh standalone take, not the old
                     // episode-run plan: keeping its frozen sourceHash/model makes the
                     // snapshot guard reject every retry after the production was edited.
@@ -2232,7 +2233,7 @@ export class DramaPipeline {
         const id = `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(segmentId)}`;
         const created = this.store.enqueue({ id, dramaId, episodeId, kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: id,
             label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频`,
-            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, ...(pins ? { expectedWorkflowRevisions: pins } : {}) } });
+            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, standaloneRepairBatchId, ...(pins ? { expectedWorkflowRevisions: pins } : {}) } });
         return created ? "created" : "reused";
     }
 
@@ -2897,7 +2898,7 @@ export class DramaPipeline {
         if (!sharedId) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法初始化共享资产画布");
         const coverage = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage?catalogOnly=true`);
         if (!Array.isArray(coverage?.coverage?.catalog)) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法读取权威共享目录");
-        const catalog = (coverage.coverage.catalog as SharedAssetExtractCandidate[]).map(c => ({
+        let catalog = (coverage.coverage.catalog as SharedAssetExtractCandidate[]).map(c => ({
             assetId:c.assetId,kind:c.kind,name:c.name,aliases:c.aliases,description:c.description,portraitAuthority:c.portraitAuthority,
             sourceRole:c.sourceRole,sourceProjectId:c.sourceProjectId,sourceNodeId:c.sourceNodeId,
             sourceRevision:c.sourceRevision,identityRevision:c.identityRevision,
@@ -2908,12 +2909,25 @@ export class DramaPipeline {
         const jobRow = jobId ? this.store.job(jobId) : undefined;
         const jobOptions = jobRow ? (this.store.jobPayload(jobRow)?.options as Record<string, unknown> | undefined) : undefined;
         const options = { ...this.optionsOf(dramaId), ...(jobOptions || {}) };
-        const hash = createHash("sha256").update(JSON.stringify([body, this.resolveTextModel?.(options.assetExtractModel || "") || options.assetExtractModel, options.textThinking?.extract])).digest("hex");
+        const model = this.resolveTextModel?.(options.assetExtractModel || "") || options.assetExtractModel;
+        const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+        const hash = digest([body, model, options.textThinking?.extract]);
+        const originalInput = buildSharedAssetExtractPrompt(input, []);
+        const inputHash = digest([dramaId, scanKey || "", originalInput.system, originalInput.user, rules, model, options.textThinking?.extract]);
         const previous = jobId ? this.store.job(jobId) : undefined;
-        const receipt = previous && this.store.jobPayload(previous).sharedAssetExtraction as { hash?: string; raw?: string } | undefined;
+        const receipt = previous && this.store.jobPayload(previous).sharedAssetExtraction as { hash?: string; inputHash?: string; raw?: string; catalog?: typeof catalog } | undefined;
         guard?.();
         let raw: string;
-        if (receipt?.hash === hash && typeof receipt.raw === "string") raw=receipt.raw;
+        if (receipt?.inputHash === inputHash && Array.isArray(receipt.catalog) && typeof receipt.raw === "string") {
+            raw=receipt.raw;
+            catalog=receipt.catalog;
+        } else if (receipt?.hash === hash && typeof receipt.raw === "string") raw=receipt.raw;
+        else if (!scanKey && receipt && !receipt.inputHash && typeof receipt.raw === "string") {
+            // The legacy record lacks the original catalogue, so a changed
+            // request hash cannot safely establish the same input. Keep the paid
+            // result for review; an explicitly new rescript has its own job scope.
+            throw new Error("ASSET_EXTRACT_RECEIPT_REVIEW_REQUIRED: 原资产提取回执缺少原始目录，当前请求已变化；保留原文本，未重复调用模型");
+        }
         else if (scanKey) {
             const intentKey=scanKey+".text-intent";
             const prior=this.store.runtimeSetting<{hash:string;taskId:string;catalog:SharedAssetExtractCandidate[]}>(intentKey);
@@ -2938,7 +2952,7 @@ export class DramaPipeline {
             model: options.assetExtractModel, reasoningEffort: options.textThinking?.extract,
         }, dramaId, jobId, guard);
         guard?.();
-        if (jobId) this.store.setJobRecovery(jobId, { sharedAssetExtraction: { hash, raw } });
+        if (jobId) this.store.setJobRecovery(jobId, { sharedAssetExtraction: { hash: receipt?.inputHash === inputHash ? receipt.hash : hash, inputHash, raw, catalog } });
         const decisions = jobRow ? this.store.jobPayload(jobRow)?.sharedAssetDecisions : undefined;
         const assets = parseSharedAssetExtract(raw, catalog, decisions as Parameters<typeof parseSharedAssetExtract>[2]);
         return { assets, catalog };

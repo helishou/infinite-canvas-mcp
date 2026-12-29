@@ -84,6 +84,90 @@ export function hasOtherFormalSharedSource(director: Record<string,any>, node: R
    !!str(ref.assetId) && !!str(ref.sourceNodeId) && ref.sourceNodeId!==node.id;
  });
 }
+/**
+ * A pre-registry generated entity placeholder can coexist with a real library
+ * source. Recognize it only during an explicit production write, with the
+ * same formal owner/entity/asset plan and zero independent content. The
+ * physical node and its old records remain intact for historical receipts.
+ * Anything carrying media, user metadata, a competing asset or a task is
+ * left unresolved for an explicit source decision.
+ */
+export function reconcileEmptySharedProjections(db:BackendDatabase,projectId:string,director:Record<string,any>) {
+ if(!db.db.isTransaction)throw new Error("共享来源核对必须随所属写事务提交");
+ const s=scope(db,{kind:"canvas",id:projectId});
+ if(!s||s.projectId!==projectId)return false;
+ const plans=director.source?.asset_plan;
+ if(!Array.isArray(plans))return false;
+ const raw=readOrderedNodes(db.db,projectId) as Record<string,any>[];
+ const byNode=new Map(raw.map(n=>[n.id,n]));
+ const directory=db.listSharedAssetRecordsForProject(projectId);
+ const edges=db.db.prepare("SELECT connection_json FROM canvas_connections WHERE project_id=?").all(projectId).map(r=>obj(decodeStoredJson(r.connection_json)));
+ let changed=false;
+ const empty=(v:any):boolean=>v===undefined||v===null||v===""||v===false||v===0||Array.isArray(v)&&!v.length||typeof v==="object"&&!Array.isArray(v)&&Object.values(v).every(empty);
+ for(const n of raw){
+  const kind=str(n.type),m=obj(n.metadata),binding=obj(m.productionEntity),assetId=str(m.productionAssetId);
+  if(!isSharedKind(kind)||!assetId||binding.ownerKind!=="canvas"||binding.ownerId!==projectId||binding.kind!==kind||!str(binding.entityId)
+      ||m.productionLayoutUnitId!==`entity:${kind}:${binding.entityId}`||m.directorNodeRole==="formal-source"||m.sharedAssetReference||m.sharedAssetOrigin
+      ||identityAt(db,projectId,n.id)||sharedNodeAlias(db,projectId,n.id).length)continue;
+  const generated="production-entity-"+createHash("sha256").update(["canvas",projectId,kind,binding.entityId].join("\0")).digest("hex").slice(0,24);
+  if(n.id!==generated)continue;
+  const sameEntity=plans.filter((p:any)=>p.kind===kind&&str(p.entity_id||p.id||p.asset_id)===binding.entityId);
+  if(sameEntity.length!==1||str(sameEntity[0].asset_id||sameEntity[0].id)!==assetId)continue;
+  const plan=sameEntity[0], proof=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:projectId},kind,assetId});
+  if(proof.status!=="resolved"||proof.canonical.assetId!==assetId||proof.canonical.sourceNodeId===n.id)continue;
+  const src=proof.canonical,target=byNode.get(src.sourceNodeId),tm=obj(target?.metadata),ref=obj(plan.sharedSource);
+  if(!target||target.type!==kind||tm.sharedLibraryAssetId!==assetId||tm.directorNodeRole==="projection"||tm.sharedAssetReference||tm.sharedAssetOrigin)continue;
+  const authority=directory.find(a=>a.id===assetId&&a.kind===kind&&a.dramaId===s.dramaId);
+  const address=authority&&directorySource(authority);
+  if(!address||address.assetId!==assetId||address.dramaId!==s.dramaId||address.sourceProjectId!==projectId||address.sourceNodeId!==target.id)continue;
+  if(plan.sharedSource&&(ref.dramaId!==s.dramaId||ref.assetId!==assetId||ref.sourceProjectId!==projectId||ref.sourceNodeId!==target.id))continue;
+  const targetBinding=obj(tm.productionEntity);
+  if(tm.productionEntity&&(targetBinding.ownerKind!=="canvas"||targetBinding.ownerId!==projectId||targetBinding.kind!==kind||targetBinding.entityId!==binding.entityId))continue;
+  const formal=director.assets?.[assetId];
+  if(formal?.nodeId && ![n.id,target.id].includes(formal.nodeId))continue;
+  const entityLink=db.db.prepare("SELECT canonical_asset_id FROM shared_asset_entity_links WHERE source_drama_id=? AND kind=? AND owner_kind='canvas' AND owner_id=? AND entity_id=? AND role='primary' AND slot=''").get(s.dramaId,kind,projectId,binding.entityId);
+  if(entityLink&&entityLink.canonical_asset_id!==assetId)continue;
+  if(db.db.prepare("SELECT 1 FROM tasks WHERE project_id=? AND node_id=? LIMIT 1").get(projectId,n.id)
+      ||db.db.prepare("SELECT 1 FROM generation_logs WHERE project_id=? AND node_id=? LIMIT 1").get(projectId,n.id)
+      ||db.db.prepare("SELECT 1 FROM drama_asset_versions WHERE source_project_id=? AND source_node_id=? LIMIT 1").get(projectId,n.id)
+      ||db.db.prepare("SELECT 1 FROM production_clip_source_dependencies WHERE source_project_id=? AND source_node_id=? LIMIT 1").get(projectId,n.id)
+      ||edges.some(e=>e.fromNodeId===n.id||e.toNodeId===n.id))continue;
+  // A generated caption can be absent, or identical to the authority.
+  // An independently edited caption, voice, look, prompt, result, or novel
+  // metadata field is not treated as an empty projection.
+  const layoutOnly=new Set(["productionEntity","productionAssetId","productionLayoutUnitId","productionLayoutBounds","directorNodeRole"]);
+  const semantic=new Set([kind+"Name",kind+"CanonicalName",kind+"Description",kind+"Aliases"]);
+  const legacyId="shared-"+createHash("sha256").update(s.dramaId+"\0"+n.id).digest("hex").slice(0,24);
+  if(n.title&&n.title!==target.title||Object.entries(m).some(([key,v])=>{
+   if(layoutOnly.has(key))return false;
+   if(key==="sharedLibraryAssetId")return !empty(v)&&v!==legacyId;
+   if(semantic.has(key))return !empty(v)&&JSON.stringify(v)!==JSON.stringify(tm[key]);
+   return !empty(v);
+  }))continue;
+  if(Object.entries(n).some(([key,v])=>!["id","type","title","metadata","position","width","height","selected","zIndex"].includes(key)&&!empty(v)))continue;
+  const records=directory.filter(a=>directorySource(a).sourceNodeId===n.id);
+  if(records.some(a=>a.id!==legacyId||a.kind!==kind||a.dramaId!==s.dramaId||a.source!=="production-shared"||!empty(a.coverUrl)||!empty(a.note)||!empty(a.tags)||!empty(a.folderId)||!empty(a.data)
+      ||Object.keys(obj(a.metadata)).some(k=>!["projectId","nodeId","sharedAssetSource"].includes(k))
+      ||directorySource(a).dramaId!==s.dramaId||directorySource(a).sourceProjectId!==projectId||![legacyId,assetId].includes(directorySource(a).assetId)))continue;
+  if(records.length>1||db.db.prepare("SELECT 1 FROM shared_asset_identities WHERE source_drama_id=? AND kind=? AND canonical_asset_id=? UNION ALL SELECT 1 FROM shared_asset_entity_links WHERE source_drama_id=? AND kind=? AND canonical_asset_id=? UNION ALL SELECT 1 FROM shared_asset_aliases WHERE source_drama_id=? AND kind=? AND alias_type='asset' AND alias_id=?").get(s.dramaId,kind,legacyId,s.dramaId,kind,legacyId,s.dramaId,kind,legacyId))continue;
+  // Do not redirect archived/selected media or a producer binding with a
+  // material result. The canonical source is separately proven by its tuple.
+  if(formal?.nodeId===n.id&&(formal.status!=="planned"||Object.entries(formal).some(([key,value])=>!["nodeId","version","status","assetId"].includes(key)&&!empty(value))))continue;
+  // A selected-result binding or a second active asset may preserve the node
+  // as an independent source despite its currently empty thumbnail.
+  if(Object.entries(obj(director.assets)).some(([id,value])=>id!==assetId&&obj(value).nodeId===n.id)
+      ||JSON.stringify(director.source?.subject_registry||[]).includes(JSON.stringify(n.id))
+      ||JSON.stringify(director.artifacts||[]).includes(JSON.stringify(n.id)))continue;
+  registerSharedIdentity(db,kind,src,"verified-library-source");
+  registerPrimaryEntity(db,kind,src,binding.entityId);
+  const insert=db.db.prepare("INSERT INTO shared_asset_aliases(source_drama_id,kind,alias_type,alias_project_id,alias_id,canonical_asset_id,evidence) VALUES(?,?,?,?,?,?,?)");
+  insert.run(s.dramaId,kind,"node",projectId,n.id,assetId,"empty-generated-formal-projection");
+  if(records.length)insert.run(s.dramaId,kind,"asset","",legacyId,assetId,"empty-generated-formal-projection");
+  if(formal?.nodeId===n.id)formal.nodeId=target.id;
+  changed=true;
+ }
+ return changed;
+}
 function directorySource(a:Asset){return obj(a.metadata?.sharedAssetSource);}
 function actualCandidates(db:BackendDatabase,s:Scope,kind:SharedKind) {
  const project=readProjectHeader(db.db,s.projectId);

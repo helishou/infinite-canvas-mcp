@@ -748,8 +748,10 @@ test("automatic final cannot bypass a failed frozen episode delivery or unrelate
     const { startFinalComposition } = await import("./final-compose-trigger.js");
     const events = new BackendEventBus();
     let calls = 0;
+    const previous = process.env.IC_FINAL_COMPOSE_COALESCE_MS;
+    process.env.IC_FINAL_COMPOSE_COALESCE_MS = "0"; // This gate test waits one event-loop turn, not the production debounce.
     const auto = startFinalComposition({db,pipeline:store,events,composer:{recomposeIfStale: async episodeId => {calls++;return {status:"skipped",episodeId,reason:"not-stale"};}},onError:(_episode,error)=>assert.fail(String(error))});
-    t.after(()=>auto.stop());
+    t.after(()=>{auto.stop(); if(previous===undefined) delete process.env.IC_FINAL_COMPOSE_COALESCE_MS; else process.env.IC_FINAL_COMPOSE_COALESCE_MS=previous;});
     store.setJobRecovery("render", {episodeRun:{operationId:"frozen"}});
     store.fail("render", "EPISODE_RUN_BLOCKED: test");
     const request = async () => {auto.request("e"); await new Promise(resolve=>setImmediate(resolve));};
@@ -763,4 +765,50 @@ test("automatic final cannot bypass a failed frozen episode delivery or unrelate
     await request(); assert.equal(calls,0);
     store.succeed("historical",{reconciledSelectedTake:true});
     await request(); assert.equal(calls,1);
+});
+
+test("known multi-Clip repairs wait for all required selected takes across event windows; manual HTTP composition remains available", async t => {
+    const f = await fixture(t);
+    const { db, store } = f;
+    const { BackendEventBus } = await import("../events.js");
+    const { startFinalComposition } = await import("./final-compose-trigger.js");
+    const { registerDramaFinalComposeRoutes } = await import("../server/drama-final-compose-routes.js");
+    const events = new BackendEventBus();
+    const calls: {episodeId:string; force?:boolean}[] = [];
+    const composer = { recomposeIfStale: async (episodeId:string, opts?:{force?:boolean}) => {
+        calls.push({episodeId, ...(opts ? {force:opts.force} : {})});
+        return {status:"skipped" as const, episodeId, reason:"not-stale" as const};
+    }};
+    const prev = process.env.IC_FINAL_COMPOSE_COALESCE_MS;
+    process.env.IC_FINAL_COMPOSE_COALESCE_MS = "10";
+    // Simulate one admitted cohort, with existing playable selected takes and no render owner.
+    store.cancelById("render");
+    for (const segmentId of ["seg-a", "seg-b"])
+        assert.ok(store.enqueue({id:"repair-"+segmentId,dramaId:"d",episodeId:"e",kind:"segment_video",
+            stage:"segment_video",dedupeKey:"repair-"+segmentId,payload:{segmentId,standaloneRepairBatchId:"same-admission"}}));
+    const auto = startFinalComposition({db,pipeline:store,events,composer,onError:(_episode,error) => assert.fail(String(error))});
+    t.after(() => { auto.stop(); if(prev===undefined) delete process.env.IC_FINAL_COMPOSE_COALESCE_MS; else process.env.IC_FINAL_COMPOSE_COALESCE_MS=prev; });
+    const settle = async () => {
+        events.publish({type:"production.segment-video.settled",entityId:"e",payload:{}});
+        await new Promise(resolve=>setTimeout(resolve,60));
+    };
+    store.succeed("repair-seg-a",{});
+    await settle(); assert.equal(calls.length,0,"the remaining segment is queued");
+    store.fail("repair-seg-b","temporary repair failure");
+    await settle(); assert.equal(calls.length,0,"the required failed member still has an old selected take");
+    const app=express(); app.use(express.json());
+    registerDramaFinalComposeRoutes(app,store,composer);
+    const server=app.listen(0,"127.0.0.1"); await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const base="http://127.0.0.1:"+(server.address() as {port:number}).port;
+    const immediate=await fetch(base+"/drama/episodes/e/final/recompose",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({force:true})});
+    assert.equal(immediate.status,200);
+    assert.deepEqual(calls,[{episodeId:"e",force:true}]);
+    assert.equal(store.job("repair-seg-b")?.status,"failed","manual composition does not silently change required repair status");
+    assert.equal(store.job("repair-seg-b")?.error,"temporary repair failure");
+    assert.equal(store.jobPayload(store.job("repair-seg-b")!).standaloneRepairBatchId,undefined,"explicit manual composition relinquishes the failed scope");
+    assert.ok(store.requeueForRetry("repair-seg-b"));
+    await settle(); assert.equal(calls.length,1);
+    store.succeed("repair-seg-b",{});
+    await settle(); assert.deepEqual(calls,[{episodeId:"e",force:true},{episodeId:"e"}]);
 });

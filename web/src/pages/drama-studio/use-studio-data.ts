@@ -1,7 +1,7 @@
 import { takePromptEvidence, type TakePromptEvidence } from "./studio-version-clip-videos";
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
-import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { authoritativeEpisodeOutputs } from "./studio-episode-scheduler";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
@@ -203,6 +203,8 @@ export type StudioClipMedia = {
     inputOutdated: boolean;
     /** 产生当前视频的 generation_log id（画布段 results[].generationLogId），用于回查产物时间。 */
     generationLogId?: string;
+    takeVersion?: number;
+    takeSha256?: string;
     /** 该日志的 finishedAt/startedAt；查不到日志时缺省，不猜时间。 */
     generatedAt?: string;
     /** 画布 H3 节点 metadata.errorDetails（节点级真实失败原因）。段卡片失败态据此显示原因，无则不编造。 */
@@ -777,6 +779,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
                 serverStatus: state?.videoStatus, serverWaitReason: state?.waitReason } : {}),
             inputOutdated: Boolean(s.inputOutdated),
             generationLogId: String(r.generationLogId || s.generationLogId || "") || undefined,
+            ...takeSelectionEvidence(chosen),
             errorDetails: effectiveError || undefined,
             prompt: canvasPrompt,
             promptCustom: typeof s.promptCustom === "boolean" ? s.promptCustom : undefined,

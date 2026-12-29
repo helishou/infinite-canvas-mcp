@@ -84,8 +84,8 @@ export function writeArchivedFinal(db: Pick<BackendDatabase, "db" | "getMediaFil
 
 /** Keep an ordered, versioned record of what was actually assembled, not what is currently selected. */
 export function finalClipManifest(clips: readonly (RenderClipInput & {
-    targetId: string; nodeId: string; segmentId: string; generationLogId: string;
+    targetId: string; nodeId: string; segmentId: string; generationLogId: string; takeVersion?: number; takeSha256?: string;
 })[]) {
-    return { version: 1 as const, clips: clips.map(({ targetId, nodeId, segmentId, storageKey, duration, generationLogId }) =>
-        ({ targetId, nodeId, segmentId, storageKey, duration, generationLogId })) };
+    return { version: 1 as const, clips: clips.map(({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, takeVersion, takeSha256 }) =>
+        ({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, ...(takeVersion && takeSha256 ? {takeVersion, takeSha256} : {}) })) };
 }

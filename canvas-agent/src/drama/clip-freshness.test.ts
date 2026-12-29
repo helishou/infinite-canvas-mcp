@@ -48,3 +48,16 @@ test("assembled cut has independent input freshness; exact old-input takes not n
     assert.equal(episodeFinalInputSummary(final,rows.map(row=>({...row,inputOutdated:false}))).outdated,0);
     assert.equal(episodeFinalInputSummary(final,rows.map(row=>({...row,generationLogId:undefined}))).assembly,"unverified");
 });
+
+
+test("mixed generation and postprocessed selections require the exact same take and digest", async () => {
+    const {episodeFinalInputSummary} = await import("./clip-freshness.js");
+    const rows = Array.from({length:9}, (_,i)=>({targetId:`target-${i}`,nodeId:"node",segmentId:`physical-${i}`,storageKey:`video:${i}`,duration:5,
+        ...(i<7 ? {generationLogId:`log-${i}`} : {takeVersion:5,takeSha256:"ab".repeat(32)}),inputOutdated:i<7}));
+    const final = {storageKey:"video:final",stale:false,clipManifest:{version:1,clips:rows}};
+    assert.equal(episodeFinalInputSummary(final,rows).assembly,"selection_matched");
+    assert.equal(episodeFinalInputSummary(final,rows).outdated,7);
+    assert.equal(episodeFinalInputSummary(final,[...rows.slice(0,8),{...rows[8],takeVersion:6}]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final,[...rows.slice(0,8),{...rows[8],takeSha256:"dc".repeat(32)}]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final,[...rows.slice(0,8),{...rows[8],takeSha256:undefined}]).assembly,"unverified");
+});

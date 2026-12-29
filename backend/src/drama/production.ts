@@ -1,5 +1,5 @@
 import { decodeStoredJson } from "../json-storage.js";
-import { resolveExactSharedIdentity, searchSharedIdentityCandidates, sharedNodeAlias, isSharedKind } from "./shared-identity.js";
+import { resolveExactSharedIdentity, searchSharedIdentityCandidates, sharedNodeAlias, isSharedKind, reconcileEmptySharedProjections } from "./shared-identity.js";
 import { assetCoverage } from "./asset-coverage.js";
 import { auditEpisodeAssetMigration } from "./episode-asset-migration-audit.js";
 import { imageStorageKey } from "./reference-storage.js";
@@ -4225,8 +4225,8 @@ export class EpisodeProductionService {
             productionRevision: record.revision,
             hasClipHistory: targetId => {
                 if (this.ownerKind === "episode" && this.db.db.prepare(
-                    "SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' LIMIT 1",
-                ).get(episodeId, targetId)) return true;
+                    "SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' UNION ALL SELECT 1 FROM clip_release_selections WHERE episode_id=? AND clip_id=? LIMIT 1",
+                ).get(episodeId, targetId, episodeId, targetId)) return true;
                 if (!record.publishedVersion) return false;
                 // A new Clip may be added after its neighbors were published. Verify
                 // all frozen releases; a removed Clip or missing history is not a first write.
@@ -5235,7 +5235,11 @@ export class EpisodeProductionService {
                 && (hasRepartition || productionEntities(next.draft.director.source, { kind: this.ownerKind, id: episodeId }).length)) {
                 canvasId = ensureProductionCanvas(this.db, "episode", episodeId, undefined, true).project.id;
             }
-            const canvas = canvasId && this.db.getCanvasProject(canvasId);
+            let canvas = canvasId && this.db.getCanvasProject(canvasId);
+            if (canvas && this.ownerKind === "canvas" && next.draft.director &&
+                reconcileEmptySharedProjections(this.db, canvas.id, next.draft.director)) {
+                canvas = this.db.getCanvasProject(canvas.id);
+            }
             if (hasRepartition && !canvas) throw new Error("重组 Clip 缺少制作画布，源稿未写入");
             if (canvas && next.draft.director && synchronizeDirectorModesFromH3(next.draft.director, canvas, { kind: this.ownerKind, id: episodeId })) projectDirector(next.draft);
             history.recordChanges(current.draft.director?.source, next.draft.director?.source, next.revision, operationId);

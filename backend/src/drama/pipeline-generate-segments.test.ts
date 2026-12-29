@@ -1684,3 +1684,26 @@ test("visual repair queued intent rejects changed contents or selected take befo
         }finally{f.close();}
     }
 });
+
+test("selected repair cohort is persisted atomically on its actual segment jobs, and individual retry retains its scope", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    seedPromptJobs(f.store, segments.length);
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const receipt = await f.pipeline.generateSegments("d1", "ep1", ["seg-a", "seg-b"]);
+        assert.equal(receipt.created, 2);
+        const rows = f.store.listEpisodeSegmentJobs("d1", "ep1").filter(row => row.kind === "segment_video");
+        const tags = rows.map(row => f.store.jobPayload(row).standaloneRepairBatchId);
+        assert.ok(typeof tags[0] === "string");
+        assert.equal(tags[0], tags[1]);
+        const secondConnection = new PipelineStore(path.join(f.dir, "runtime.sqlite"));
+        try {
+            const persisted = secondConnection.listEpisodeSegmentJobs("d1", "ep1").filter(row => row.kind === "segment_video");
+            assert.deepEqual(persisted.map(row => secondConnection.jobPayload(row).standaloneRepairBatchId), tags);
+            f.store.fail(rows[0].id, "repair rejected");
+            assert.ok(f.store.requeueForRetry(rows[0].id));
+            assert.equal(f.store.jobPayload(f.store.job(rows[0].id)!).standaloneRepairBatchId, tags[0]);
+        } finally { secondConnection.close(); }
+    } finally { f.close(); }
+});

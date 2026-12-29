@@ -40,7 +40,7 @@ export function clipPromptFreshness(director: DirectorProduction | undefined, in
  * the current selection needs recomposition. Unknown history is not an exact match. */
 export function episodeFinalInputSummary(finalValue: unknown, selected: readonly {
     targetId: string; nodeId?: string | null; segmentId?: string | null;
-    storageKey?: string | null; generationLogId?: unknown; inputOutdated?: boolean; duration?: number; actualDuration?: number;
+    storageKey?: string | null; generationLogId?: unknown; takeVersion?: number; takeSha256?: string; inputOutdated?: boolean; duration?: number; actualDuration?: number;
 }[]) {
     const final = identity(finalValue), manifest = identity(final.clipManifest);
     const archived = Array.isArray(manifest.clips) && manifest.version === 1 ? manifest.clips.map(identity) : null;
@@ -51,9 +51,12 @@ export function episodeFinalInputSummary(finalValue: unknown, selected: readonly
         && new Set(selected.map(row => row.targetId)).size === selected.length
         && selected.every((row, index) => {
             const receipt = archived[index];
-            return Boolean(row.targetId && row.nodeId && row.segmentId && row.storageKey && row.generationLogId)
+            const takeExact = !!row.takeVersion && !!row.takeSha256 && /^[a-f0-9]{64}$/i.test(row.takeSha256)
+                && !row.generationLogId && !receipt.generationLogId && row.takeVersion === receipt.takeVersion && row.takeSha256 === receipt.takeSha256;
+            const logExact = Boolean(row.generationLogId) && row.generationLogId === receipt.generationLogId;
+            return Boolean(row.targetId && row.nodeId && row.segmentId && row.storageKey) && (takeExact || logExact)
                 && row.targetId === receipt.targetId && row.nodeId === receipt.nodeId && row.segmentId === receipt.segmentId
-                && row.storageKey === receipt.storageKey && row.generationLogId === receipt.generationLogId
+                && row.storageKey === receipt.storageKey
                 && (receipt.duration === row.duration || (row.actualDuration !== undefined && receipt.duration === row.actualDuration));
         });
     return { total: selected.length, selected: selectedCount, outdated, hasFinal,

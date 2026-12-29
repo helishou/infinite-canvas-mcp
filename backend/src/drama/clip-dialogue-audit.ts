@@ -218,15 +218,30 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
     // own words must not be reported as extra, but clearly separate unexpected speech still
     // deserves a review cue: that is exactly where extra readings tend to hide.
     const noCrossBoundary = lines.every(l => !l.crossBoundary);
-    const unresolvedTokens = new Set(lines.filter(l => !["matched", "timing_mismatch"].includes(l.status))
-        .flatMap(l => tokens(l.text)));
-    const allMatched = lines.every(l => l.status === "matched" || l.status === "timing_mismatch");
+    const unresolved = lines.filter(l => !["matched", "timing_mismatch"].includes(l.status));
+    const allMatched = unresolved.length === 0;
+    // A partially recognised sentence may run outside its authored window. Reserve its
+    // observed phrase plus adjacent, text-overlapping words; do not suppress an unrelated
+    // utterance just because it contains a common Han character from that sentence.
+    const ambiguousClaims = new Set(claims);
+    for (const line of unresolved) {
+        const expected = new Set(tokens(line.text));
+        const from = Math.min(line.expectedStart ?? line.shotStart, line.heardStart ?? Infinity);
+        const to = Math.max(line.expectedEnd ?? line.shotEnd, line.heardEnd ?? -Infinity);
+        const overlapping = axis.map((word, index) => ({ word, index })).filter(({ word }) =>
+            expected.has(word.token) && word.end >= from - 0.5 && word.start <= to + 0.75);
+        for (const { index } of overlapping) ambiguousClaims.add(index);
+    }
     const unmatchedSpeech = !uncertain && noCrossBoundary
         ? allMatched ? unmatchedSpeechCues(axis, claims)
-            : lines.some(l => ["inconclusive", "suspected_omission", "suspected_truncation"].includes(l.status))
-                ? unmatchedSpeechCues(axis, claims, 0.45, 2).filter(cue =>
-                    !tokens(cue.text).some(token => unresolvedTokens.has(token))) : []
+            : unmatchedSpeechCues(axis, ambiguousClaims, 0.45, 2)
         : [];
+    // A complete text match does not clear substantial residual, low-confidence speech.
+    // Keep it review-only (inconclusive) without creating a paid repair evidence token.
+    // Words sharing one ASR time span with a matched token stay ambiguous.
+    const claimedOrdinals = new Set([...claims].map(index => axis[index].ordinal));
+    const unclaimedSpeech = axis.some(word => !claimedOrdinals.has(word.ordinal) && word.end - word.start >= 0.3 && word.confidence >= 0.35);
+    const uncertainResidual = allMatched && !unmatchedSpeech.length && unclaimedSpeech;
     // A silent plan is never evidence of a silent output. A confident unexpected utterance
     // is a review cue, not a proof of a generated extra line. Only a valid recognition
     // result with no word/text evidence, or a confirmed absent audio stream, can clear it.
@@ -241,8 +256,9 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
         : "";
     const status = unmatchedSpeech.length || lines.some(l => l.reviewCues.length || !["matched", "inconclusive"].includes(l.status)) ? "review"
         : !lines.length ? validNoSpeech ? "no_dialogue" : "inconclusive"
-        : lines.some(l => l.status === "inconclusive") ? "inconclusive" : "matched";
-    return { status, lines, note: silenceNote ? silenceNote + note : note, unmatchedSpeech };
+        : lines.some(l => l.status === "inconclusive") || uncertainResidual ? "inconclusive" : "matched";
+    const residualNote = uncertainResidual && lines.length ? "另有置信度不足的未对齐转录内容，请回听原声。" : "";
+    return { status, lines, note: silenceNote + residualNote + note, unmatchedSpeech };
 }
 
 /** Localise only explicit ASR issues or measured assembly discrepancies to the

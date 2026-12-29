@@ -5869,7 +5869,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const finalInputSummary = useMemo(() => episodeFinalInputSummary(finalResource, slots.map((clip, index) => ({
         targetId: str(segments[index]?.id), nodeId: clip?.nodeId, segmentId: clip?.id,
         storageKey: clip?.selectedStorageKey === clip?.storageKey ? clip?.storageKey : undefined,
-        generationLogId: clip?.generationLogId, inputOutdated: clip?.inputOutdated, duration: clip?.duration, actualDuration: clip?.videoDurationSec,
+        generationLogId: clip?.generationLogId, takeVersion: clip?.takeVersion, takeSha256: clip?.takeSha256, inputOutdated: clip?.inputOutdated, duration: clip?.duration, actualDuration: clip?.videoDurationSec,
     }))), [finalResource, slots, segments]);
     const finalUsesOldInput = !finalStale && finalInputSummary.assembly === "selection_matched" && finalInputSummary.outdated > 0;
     // Keep the saved full cut playable after its inputs go stale. Segment review is a separate,

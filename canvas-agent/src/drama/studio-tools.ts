@@ -9,7 +9,7 @@ const assetId = z.string().trim().min(1).describe("资产 ID，来自资产库�
 const lookId = z.string().trim().min(1).optional().describe("造型 ID；与 outfitId / pictureBindingId 对齐，省略时按造型别名解析");
 
 export const studioToolSchemas = {
-    drama_pipeline_status: z.object({ dramaId, view: z.literal("episode_progress").optional().describe("与 episodeId 一起读取本集视频进度：按当前正式段汇总完成/生成中/等待/失败/过期计数、合成状态和首个失败；有整集登记批次时带 operationId，不返回日志"), episodeId: z.string().trim().min(1).optional().describe("只返回该集作业、段明细和段摘要；流水线总体计数仍为整部剧目"), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional(),
+    drama_pipeline_status: z.object({ dramaId, view: z.enum(["episode_progress","episode_cost"]).optional().describe("与 episodeId 一起使用。episode_cost 读取已保留任务的成本、Token、耗时和交付回执（缺失计量为未知）；episode_progress 按当前正式段汇总进度、合成状态和首个失败。"), episodeId: z.string().trim().min(1).optional().describe("只返回该集作业、段明细和段摘要；流水线总体计数仍为整部剧目"), pageSize: z.number().int().min(1).max(100).default(20), cursor: z.string().optional(),
         // 段级明细（每集每段的提示词/视频记录）默认只给数量与状态分布；需要逐段时显式打开。
         segmentJobs: z.boolean().default(false).describe("是否返回段级明细（每集每段的提示词/视频记录）。默认 false 只回 segmentJobsSummary 的数量与状态分布；需要逐段核对时显式传 true，返回体会明显变大") }).strict(),
     drama_pipeline_control: z.object({ dramaId, control: pipelineControlSchema }).strict(),
@@ -41,7 +41,7 @@ export function studioToolRequest(name: StudioToolName, raw: unknown) {
     const base = `/drama/${encodeURIComponent(String(input.dramaId))}`;
     switch (name) {
         case "drama_pipeline_status": {
-            if (input.view === "episode_progress" && (!input.episodeId || input.cursor || input.segmentJobs)) throw new Error("整集进度需要 episodeId，不能同时分页或展开段明细");
+            if (input.view && (!input.episodeId || input.cursor || input.segmentJobs)) throw new Error("整集进度或成本需要 episodeId，不能同时分页或展开段明细");
             return { method: "GET" as const, path: pipelineStatusPath(input.dramaId, { segmentJobs: input.segmentJobs, episodeId: input.episodeId, view: input.view }) };
         }
         case "drama_pipeline_control":
@@ -94,6 +94,7 @@ export function projectLegacyHistory(input: Record<string, any>, history: unknow
 /** 流水线作业分页：摘要仍是整部剧目，jobs 可按集筛选续读。 */
 export function projectStudioStatus(input: Record<string, any>, response: any) {
     const envelope = response && typeof response === "object" ? response as Record<string, any> : {};
+    if (input.view === "episode_cost") return { ok: envelope.ok === true, cost: envelope.cost ?? null };
     if (input.view === "episode_progress") return { ok: envelope.ok === true, progress: envelope.progress ?? null };
     const all = Array.isArray(envelope.jobs) ? envelope.jobs : [];
     const jobs = input.episodeId ? all.filter(job => String(job?.episodeId || "") === input.episodeId) : all;

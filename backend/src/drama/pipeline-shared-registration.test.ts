@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { entityNodeId } from "./entity-nodes.js";
 import { once } from "node:events";
 import express from "express";
 import { BackendDatabase } from "../db.js";
@@ -106,9 +108,24 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     };
     const input={chapterTitle:"第三集",synopsis:"诊疗室里进行检查"};
     const extracted=await (pipeline as any).sharedExtraction("drama",input,jobId);
+    // A partial registration can expand the catalogue before the second attempt.
+    // Its successful model receipt must survive that change.
+    const partialSource=db.upsertAsset({id:"partial-new-prop",kind:"prop",dramaId:"drama",title:"部分已登记道具",data:{},metadata:{},coverUrl:"",tags:[],folderId:null,note:null,source:"studio",createdAt:"now",updatedAt:"now"});
     const recovered=await (pipeline as any).sharedExtraction("drama",input,jobId);
     assert.deepEqual(recovered.assets,extracted.assets); assert.equal(textCalls,1);
+    assert.deepEqual(recovered.catalog,JSON.parse(JSON.stringify(extracted.catalog)));
+    assert.ok(!recovered.catalog.some((c:any)=>c.assetId===partialSource.id));
     assert.equal(store.jobPayload(store.job(jobId)!).sharedAssetExtraction instanceof Object,true);
+    // A historical receipt without its original catalogue cannot prove a
+    // changed request. Keep its paid text and report the blocker, never silently
+    // issue another generation.
+    const stableReceipt=store.jobPayload(store.job(jobId)!).sharedAssetExtraction as any;
+    const legacyReceipt={hash:stableReceipt.hash,raw:stableReceipt.raw};
+    store.setJobRecovery(jobId,{sharedAssetExtraction:legacyReceipt});
+    await assert.rejects(()=>(pipeline as any).sharedExtraction("drama",input,jobId),/ASSET_EXTRACT_RECEIPT_REVIEW_REQUIRED/);
+    assert.equal(textCalls,1);
+    assert.deepEqual(store.jobPayload(store.job(jobId)!).sharedAssetExtraction,legacyReceipt);
+    store.setJobRecovery(jobId,{sharedAssetExtraction:stableReceipt});
     const reused = {kind:"scene",name:"诊疗室",appearance:"错误的模型描述不应修改共享源",sharedAssetId:"canonical-scene",identityEvidence:"同一卫生室"};
     const semanticOp= (pipeline as any).sharedExtractionOp("drama","ep3",reused,catalog);
     const linkedExact=await (pipeline as any).registerNewSharedAsset("drama","ep3",semanticOp);
@@ -166,11 +183,11 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
 
     const response=await fetch(base+"/drama/projects/drama/production/asset-coverage");
     assert.equal(response.status,200); const value=await response.json() as any;
-    assert.equal(value.coverage.catalog.length,4);
+    assert.equal(value.coverage.catalog.length,5);
     assert.equal(value.coverage.episodes.length,3);
     for(const [i,e] of value.coverage.episodes.entries()) assert.deepEqual(e.counts,i<2?{character:1,scene:1+i,prop:1,registered:3+i,shared:3+i,unresolved:0}:{character:0,scene:1,prop:0,registered:1,shared:1,unresolved:0});
     assert.deepEqual(db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all(),before);
-    assert.equal((db.getCanvasProject(shared)!.nodes as any[]).filter(n=>["character","scene","prop"].includes(n.type)&&!n.metadata?.sharedAssetHistoricalAlias).length,4);
+    assert.equal((db.getCanvasProject(shared)!.nodes as any[]).filter(n=>["character","scene","prop"].includes(n.type)&&!n.metadata?.sharedAssetHistoricalAlias).length,5);
     const voiceOnly={source:{character_registry:[{id:"voice",name:"广播员"}],
         shots:[{id:"shot",offscreen_character_ids:["voice"],dialogues:[{speaker:"广播员",text:"请注意"}]}]}};
     const originalGet=(pipeline as any).getProduction;
@@ -198,6 +215,51 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     assert.equal((canvas.get(shared).draft.director!.source.asset_plan as any[]).find(p=>p.id==="legacy-formal-scene").entity_id,"LEGACY_SCENE");
     assert.equal(canvas.layoutPlan(shared)!.units.find(u=>u.id==="entity:scene:LEGACY_SCENE")!.members[0].nodeId,oldSource.sourceNodeId);
     await post("/drama/episodes/ep3/production/ops",{operationId:"legacy-source-adopt",expectedRevision:episode.get("ep3").revision,ops:[legacyLinked]});
+
+    // Same stable asset + generated formal placeholder, mimicking a legacy
+    // library source and its empty production projection (F12).
+    const generated=entityNodeId({kind:"canvas",id:shared},"character",currentHero.entity_id);
+    const derivedId="shared-"+createHash("sha256").update("drama\0"+generated).digest("hex").slice(0,24);
+    const binding={ownerKind:"canvas",ownerId:shared,kind:"character",entityId:currentHero.entity_id};
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"add_node",id:generated,nodeType:"character",title:"医生",
+        metadata:{productionEntity:binding,productionAssetId:"canonical-character",productionLayoutUnitId:"entity:character:"+currentHero.entity_id,directorNodeRole:"projection"}}],{runtimeWrite:true});
+    db.upsertAssetRecord({id:derivedId,kind:"character",title:"医生",coverUrl:"",tags:[],folderId:null,note:null,dramaId:"drama",source:"production-shared",data:{},
+        metadata:{projectId:shared,nodeId:generated,sharedAssetSource:{dramaId:"drama",sourceProjectId:shared,sourceNodeId:generated,assetId:derivedId}},createdAt:"now",updatedAt:"now"});
+    // An independent edit on exactly the same deterministic address is not
+    // an empty placeholder and must not be collapsed.
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"update_node",id:generated,metadata:{characterDescription:"用户独立修改的造型"}}],{runtimeWrite:true});
+    const editedBefore=canvas.get(shared);
+    const editedRaw=db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id=?").get(shared,generated);
+    const editedResponse=await fetch(base+"/canvas/projects/"+shared+"/production/ops",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({expectedRevision:editedBefore.revision,operationId:"f12-edited-conflict",ops:[{type:"patch_director_source",entity:"environment",id:"LEGACY_SCENE",patch:{description:"测试失败回滚"}}]})});
+    assert.equal(editedResponse.status,400);
+    assert.equal((await editedResponse.json() as any).code,"SHARED_SOURCE_CONFLICT");
+    assert.deepEqual(db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id=?").get(shared,generated),editedRaw);
+    assert.equal(canvas.get(shared).revision,editedBefore.revision);
+    assert.ok(!db.db.prepare("SELECT 1 FROM shared_asset_aliases WHERE alias_id=?").get(generated));
+    // Restore that fixture to its unedited empty state; the actual user node
+    // would require explicit owner review before any such edit.
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"update_node",id:generated,metadata:{characterDescription:""}}],{runtimeWrite:true});
+    const rawProjection=db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id=?").get(shared,generated);
+    const beforeAlias=db.getCanvasProject(shared);
+    assert.ok(!(beforeAlias!.nodes as any[]).find(n=>n.id===generated).metadata.sharedAssetHistoricalAlias);
+    const writeBefore=canvas.get(shared);
+    await post("/canvas/projects/"+shared+"/production/ops",{expectedRevision:writeBefore.revision,operationId:"f12-reconcile-empty",
+        ops:[{type:"patch_director_source",entity:"environment",id:"LEGACY_SCENE",patch:{description:"更新无关场景"}}]});
+    assert.equal(canvas.layoutPlan(shared)!.units.find(u=>u.id==="entity:character:"+currentHero.entity_id)!.members[0].nodeId,authority.sourceNodeId);
+    assert.deepEqual(db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id=?").get(shared,generated),rawProjection);
+    const repaired=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:shared},kind:"character",sourceProjectId:shared,sourceNodeId:generated,assetId:derivedId});
+    assert.equal(repaired.status,"resolved");
+    if(repaired.status==="resolved"){assert.deepEqual(repaired.canonical,authority);assert.equal(repaired.matchedBy,"verified-alias");}
+    const aliasesAfter=db.db.prepare("SELECT * FROM shared_asset_aliases WHERE alias_id IN (?,?) ORDER BY alias_type").all(generated,derivedId);
+    const replay=await post("/canvas/projects/"+shared+"/production/ops",{expectedRevision:writeBefore.revision,operationId:"f12-reconcile-empty",
+        ops:[{type:"patch_director_source",entity:"environment",id:"LEGACY_SCENE",patch:{description:"更新无关场景"}}]});
+    assert.ok(replay.production.replayed ?? replay.replayed);
+    assert.deepEqual(db.db.prepare("SELECT * FROM shared_asset_aliases WHERE alias_id IN (?,?) ORDER BY alias_type").all(generated,derivedId),aliasesAfter);
+    const edits=canvas.get(shared);
+    await post("/canvas/projects/"+shared+"/production/ops",{expectedRevision:edits.revision,operationId:"f12-reconcile-next",
+        ops:[{type:"patch_director_source",entity:"environment",id:"LEGACY_SCENE",patch:{description:"再次更新无关场景"}}]});
+    assert.deepEqual(db.db.prepare("SELECT * FROM shared_asset_aliases WHERE alias_id IN (?,?) ORDER BY alias_type").all(generated,derivedId),aliasesAfter);
 
     // A different unverified physical node claiming the same entity is a real
     // conflict. The layout must not guess by name, prefix or matching entity ID.

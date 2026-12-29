@@ -46,6 +46,7 @@ function selectedTakeIdentity(segment: H3Segment): string {
         generationLogId: take?.generationLogId ?? segment.generationLogId ?? null,
         taskId: take?.taskId ?? null,
         historySelectionId: segment.historySelectionId ?? null,
+        ...(take?.source === "take" ? { takeVersion: take.adoptedVersion, takeSha256: take.sha256 } : {}),
     });
 }
 

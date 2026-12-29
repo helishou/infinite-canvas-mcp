@@ -898,11 +898,30 @@ CREATE TABLE IF NOT EXISTS clip_video_versions (
     adopted INTEGER NOT NULL DEFAULT 0,
     sha256 TEXT NOT NULL DEFAULT '',
     source_task_id TEXT NOT NULL DEFAULT '',
+    provenance_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (episode_id, version, clip_id)
 );
 CREATE INDEX IF NOT EXISTS idx_clip_video_versions_episode_clip ON clip_video_versions(episode_id, clip_id, version);
+-- Immutable release selections have their own namespace; legacy take/release rows stay intact.
+CREATE TABLE IF NOT EXISTS clip_release_selections (
+    episode_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    clip_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    storage_key TEXT NOT NULL,
+    duration_ms INTEGER,
+    source TEXT,
+    generation_log_id TEXT,
+    status TEXT,
+    take_version INTEGER,
+    take_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (episode_id, version, clip_id)
+);
+
 `;
 
 /**

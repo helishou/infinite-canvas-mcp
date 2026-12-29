@@ -49,7 +49,13 @@ export function startFinalComposition({db, pipeline, composer, events, onError}:
             if (scopes.some(row => ["queued", "running"].includes(row.status)) && !scopes.some(row => row.episode_id === episodeId)) return;
 
             if (db.db.prepare("SELECT 1 FROM tasks WHERE project_id=? AND kind IN ('canvas-h3-run','canvas-video') AND status IN ('queued','running','awaiting_confirmation') LIMIT 1").get(episode.canvasId)) return;
-            if (pipeline.listEpisodeSegmentJobs(episode.dramaId, episodeId).some(job => job.kind === "segment_video" && (["queued","running"].includes(job.status) || isWorkflowVerificationFailure(job)))) return;
+            const jobs = pipeline.listEpisodeSegmentJobs(episode.dramaId, episodeId);
+            if (jobs.some(job => job.kind === "segment_video" && (["queued","running"].includes(job.status) || isWorkflowVerificationFailure(job)))) return;
+            // Required members of an admitted multi-segment repair may fail while
+            // their old selected archives remain playable. Do not publish that
+            // intermediate mix on a completion event; retry/explicit cancellation
+            // resolves the batch. Ignore historical rows superseded by newer owners.
+            if (pipeline.failedRepairBatchMembers(episodeId).length) return;
             const result = await composer.recomposeIfStale(episodeId);
             if (result.status === "failed") onError(episodeId, result.error);
         } catch (error) { onError(episodeId, error); }

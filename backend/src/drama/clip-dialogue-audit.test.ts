@@ -177,3 +177,20 @@ test("final review gives exact implicated Clip targets instead of retrying the w
     const missing=compareClipDialogue(timing.plan,{...tr(w("第一条",0.1,0.8)),durationSeconds:8});
     assert.deepEqual(finalDialogueRepairTargets(timing,missing),["c"]);
 });
+
+test("unresolved line masks its possible continuation, not a distant unexpected phrase sharing a character", () => {
+    const planned = script(u("1", "也配来讨火"));
+    const report = compareClipDialogue(planned, { ...tr(w("也配来", 0.1, 0.9), w("逃", 0.9, 1.15), w("火", 1.15, 1.4),
+        w("动作", 3, 3.4), w("火光", 3.4, 3.9)), durationSeconds: 4 });
+    assert.equal(report.lines[0].status, "inconclusive");
+    assert.deepEqual(report.unmatchedSpeech, [{ start: 3, end: 3.9, text: "动作 火光" }]);
+    assert.equal(report.status, "review");
+});
+
+test("a whole planned line plus substantial weak unmatched speech is inconclusive, not a repair accusation", () => {
+    const report = compareClipDialogue(script(u("1", "先别走")), tr(w("先别走", 0.1, 0.8), w("不清楚", 2.5, 3.1, 0.5)));
+    assert.equal(report.lines[0].status, "matched");
+    assert.deepEqual(report.unmatchedSpeech, []);
+    assert.equal(report.status, "inconclusive");
+    assert.match(report.note, /置信度不足/);
+});

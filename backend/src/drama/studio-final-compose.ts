@@ -2,7 +2,7 @@ import { closeSync, createReadStream, fstatSync, openSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import { probeMedia } from "../engine-contract/media-tools.js";
@@ -36,6 +36,7 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
     const targets = segmentExecutionTargets(project.nodes, { kind: "episode", id: episodeId });
     const groups = new Map(current.draft.clipGroups.map(group => [group.id, group]));
     const seen = new Set<string>();
+    const selectedClips: Array<ComposeInput["clips"][number] & ReturnType<typeof takeSelectionEvidence>> = [];
     for (const [i, expected] of input.clips.entries()) {
         const live = targets.get(expected.targetId), group = groups.get(expected.targetId);
         if (seen.has(expected.targetId) || segments[i]?.id !== expected.targetId || !live) changed();
@@ -46,6 +47,11 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
             || (group?.nodeId && group.segmentId && (group.nodeId !== live.nodeId || group.segmentId !== live.segmentId))
             || live.clip.resultStorageKey !== expected.storageKey || !clipDurationMatches(expected.duration, plannedDuration, actualDuration)
             || (selectedH3Take(live.clip)?.generationLogId || live.clip.generationLogId || "") !== expected.generationLogId) changed();
+        const evidence = takeSelectionEvidence(selectedH3Take(live.clip));
+        if (evidence.takeSha256 && (db.getMediaFile(expected.storageKey)?.sha256 !== evidence.takeSha256
+            || !db.db.prepare("SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' AND source='take' AND version=? AND storage_key=? AND (sha256='' OR sha256=?)")
+                .get(episodeId,expected.targetId,evidence.takeVersion ?? 0,expected.storageKey,evidence.takeSha256))) changed();
+        selectedClips.push({...expected, ...evidence});
         seen.add(expected.targetId);
         // An old take without a retained log is valid if selected by this Clip.
         // A retained receipt explicitly belonging to a different owner is not valid.
@@ -56,6 +62,7 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
     if (input.clips.length === 1) {
         if (input.taskId || input.storageKey !== input.clips[0].storageKey) changed();
     } else if (!input.taskId || !sequenceConcatMatches(db.getTask(input.taskId), input.storageKey, input.clips)) changed();
+    return selectedClips;
 }
 
 function unreadable(storageKey: string): never {
@@ -101,7 +108,7 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
     const operationId = "studio-final:" + input.operationId;
     const intent = commandFingerprint(input);
     if (service.operationReceipt(episodeId, operationId, intent)) return { storageKey: input.storageKey };
-    validateManualSelection(db, episodeId, service.get(episodeId), input);
+    const originalSelection = validateManualSelection(db, episodeId, service.get(episodeId), input);
     const archives = new Map<string, ReturnType<typeof archiveIdentity>>();
     const keys = [...new Set([...input.clips.map(clip => clip.storageKey), input.storageKey])];
     // No long-lived SQLite transaction or provider calls while inspecting files.
@@ -110,14 +117,15 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
     }
     if (service.operationReceipt(episodeId, operationId, intent)) return { storageKey: input.storageKey };
     const current = service.get(episodeId);
-    validateManualSelection(db, episodeId, current, input);
+    const selectedClips = validateManualSelection(db, episodeId, current, input);
+    if (!isDeepStrictEqual(originalSelection, selectedClips)) changed();
     const proof = input.taskId ? finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)) : undefined;
-    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(input.clips), ...(input.taskId ? { taskId: input.taskId } : {}), ...(proof ? {technicalVerification:proof,durationSec:proof.durationMs/1000} : {}) };
+    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(selectedClips), ...(input.taskId ? { taskId: input.taskId } : {}), ...(proof ? {technicalVerification:proof,durationSec:proof.durationMs/1000} : {}) };
     await service.edit(episodeId, {
         operationId, orchestrationIntentHash: intent, expectedRevision: current.revision,
         ops: [{ type: "set_director_workflow", patch: { finalResource } }],
     }, undefined, false, (_next, previous) => {
-        validateManualSelection(db, episodeId, previous, input);
+        if (!isDeepStrictEqual(validateManualSelection(db, episodeId, previous, input), selectedClips)) changed();
         for (const [key, receipt] of archives) if (!isDeepStrictEqual(archiveIdentity(db, key), receipt)) changed();
         if (input.taskId && !isDeepStrictEqual(finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)),proof)) changed();
         writeArchivedFinal(db, episodeId, input.storageKey, input.taskId);

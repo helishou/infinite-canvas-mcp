@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readEpisodeProductionCost } from "../drama/episode-production-cost.js";
 import {directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
 import {prepareDirectorVisualRepair,prepareEditedVisualRepair} from "../drama/director-prompt-audit.js";
 import type {EpisodeProductionService} from "../drama/production.js";
@@ -43,6 +44,7 @@ const takeInputSchema = z.object({
     kind: z.enum(["video", "final", "cast"]), storageKey: z.string().min(1),
     taskId: z.string().optional(), sha256: z.string().optional(), title: z.string().optional(), segmentId: z.string().optional(),
     durationMs: z.number().int().nonnegative().nullable().optional(),
+    lineage: z.object({kind:z.enum(["audio_repair","manual_edit"]),sourceStorageKey:z.string().min(1),sourceSha256:z.string().regex(/^[a-f0-9]{64}$/i),operationId:z.string().min(1)}).strict().optional(),
 }).strict();
 const takeAdoptSchema = z.object({
     episodeId: z.string().min(1), ownerId: z.string().min(1),
@@ -105,6 +107,11 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
+            if (req.query.view === "episode_cost") {
+                if (!db || typeof req.query.episodeId !== "string" || !req.query.episodeId.trim())
+                    return void res.status(400).json({ ok:false,error:"需要明确的 episodeId 与数据库" });
+                return void res.json({ok:true,cost:readEpisodeProductionCost(db,dramaId,req.query.episodeId)});
+            }
             if (req.query.view === "episode_progress" && typeof req.query.episodeId === "string") {
                 return void res.json({ ok: true, progress: await pipeline.episodeProgress(dramaId, String(req.query.episodeId)) });
             }

@@ -12,9 +12,11 @@ import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
 import { VIDEO_RECEIPT_ARCHIVED } from "../canvas/video-submission-recovery.js";
 import { dispatchScope } from "./pipeline/dispatch-scope.js";
-import { readVideoSubmission, type VideoSubmission } from "./pipeline/video-submission.js";
+import { readVideoSubmission, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
 import type { ReviewReceipt } from "./pipeline/episode-readiness.js";
 import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
+import { readOrderedNodes } from "../stores/canvas-project-storage.js";
+import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { segmentClaimConflict, segmentRetryConflict, supersedingSegmentAdmission, videoGroupFreezeConflict } from "./pipeline/segment-job-identity.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
@@ -390,6 +392,30 @@ export class PipelineStore {
             .get(episodeId, dramaId) as { episode_number: number; canvas_id: string } | undefined;
     }
 
+    /** Only current, formally attached members of an explicitly admitted repair cohort
+     * block automatic composition on failure. Historical or superseded jobs do not. */
+    failedRepairBatchMembers(episodeId: string): JobRow[] {
+        const episode = this.db.prepare("SELECT drama_id,canvas_id FROM drama_episodes WHERE id=?").get(episodeId) as {drama_id:string;canvas_id:string} | undefined;
+        if (!episode?.canvas_id) return [];
+        const current = [...videoJobsByTarget(this.listEpisodeSegmentJobs(episode.drama_id, episodeId), row => this.jobPayload(row)).values()];
+        const failed = current.filter(row => row.status === "failed" && typeof this.jobPayload(row).standaloneRepairBatchId === "string");
+        if (!failed.length) return [];
+        const targets = segmentExecutionTargets(readOrderedNodes(this.db, episode.canvas_id), {kind:"episode",id:episodeId});
+        return failed.filter(row => targets.has(String(this.jobPayload(row).segmentId)));
+    }
+
+    /** A successful explicit manual composition accepts the currently selected mix.
+     * Relinquish only still-current failed members present in its pre-compose snapshot,
+     * never their failure records, attempts, or any new/concurrent repair admission. */
+    releaseComposedRepairBatchMembers(episodeId: string, observed: readonly JobRow[]) {
+        if (!observed.length) return;
+        this.transactionally(() => {
+            const current = new Set(this.failedRepairBatchMembers(episodeId).map(row => row.id));
+            for (const row of observed) if (current.has(row.id) && this.isCurrentJob(row))
+                this.setJobRecovery(row.id, {standaloneRepairBatchId:undefined});
+        });
+    }
+
     episodeRenderPending(episodeId: string) {
         return !!this.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND stage='render' AND status IN ('queued','running')").get(episodeId);
     }
@@ -487,7 +513,9 @@ export class PipelineStore {
             const recoveryFingerprint = createHash("sha256")
                 .update(JSON.stringify({ stage: row.stage, kind: row.kind, payload }))
                 .digest("hex");
-            encoded = JSON.stringify({ ...payload, recoveryTaskId: taskId, recoveryStage: row.stage, recoveryFingerprint });
+            const priorIds = Array.isArray(payload.costTaskIds) ? payload.costTaskIds.filter((id: unknown): id is string => typeof id === "string" && !!id) : [];
+            encoded = JSON.stringify({ ...payload, costTaskIds: [...new Set([...priorIds, ...(row.task_id ? [row.task_id] : []), taskId])],
+                recoveryTaskId: taskId, recoveryStage: row.stage, recoveryFingerprint });
         }
         this.db.prepare(`UPDATE drama_pipeline_jobs SET task_id=?, payload_json=?, updated_at=?
             WHERE id=? AND status='running' AND ${snapshotWhere}`)

@@ -1,6 +1,7 @@
 import { isOwnedH3ExecutionNode, segmentExecutionIndex } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { statSync } from "node:fs";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 成片自动重合成（影策 finalStale 真链路）。
  *
@@ -109,7 +110,7 @@ function currentVideo(segment: RenderRecord | undefined): string {
     return String(history.findLast((result) => Boolean(result?.storageKey))?.storageKey ?? "");
 }
 
-export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean; plannedDuration?: number };
+export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean; takeVersion?: number; takeSha256?: string; plannedDuration?: number };
 
 /** duration 只用于成片时间轴。保留计划值供写回时检测并发改镜，不改动分镜或视频生成参数。 */
 function useSelectedMediaDuration(clip: SelectedRenderClip, durationMs: number | null | undefined) {
@@ -131,6 +132,7 @@ function selectedRenderClips(canvas: RenderRecord | null | undefined, manifest?:
         const take = selectedH3Take(segment);
         return [{ targetId, nodeId, segmentId: String(segment.id ?? ""), storageKey, duration: Math.max(0, Number(segment.duration) || 0),
             generationLogId: String(take?.generationLogId || segment.generationLogId || ""), sourceTaskId: String(take?.taskId || ""),
+            ...takeSelectionEvidence(take),
             selected: storageKey === segment.resultStorageKey && Boolean(take?.generationLogId) }];
     });
 }
@@ -194,7 +196,7 @@ export function resolveCurrentFinalSelection(episodeId: string, production: Pick
  * fingerprint. All formal Clips must be present in order; never use results[]
  * history as a substitute for a missing selection. */
 export function resolveSelectedFinalSelection(episodeId: string, production: Pick<RenderProduction, "draft" | "published">,
-    project: CanvasProject | null, db: Pick<DbLike, "getGenerationLog"> & Pick<BackendDatabase, "getMediaFile">):
+    project: CanvasProject | null, db: Pick<DbLike, "getGenerationLog"> & Pick<BackendDatabase, "getMediaFile" | "db">):
     { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified" } {
     const manifest = automaticRenderManifest(production);
     if (!project) return { clips: [], reason: "no-videos" };
@@ -236,7 +238,10 @@ export function resolveSelectedFinalSelection(episodeId: string, production: Pic
             useSelectedMediaDuration(clip, media?.durationMs);
             try {
                 const file = media && statSync(media.filePath, { throwIfNoEntry: false });
-                return !media?.mimeType.startsWith("video/") || !file?.isFile() || file.size <= 0 || file.size !== media.bytes;
+                return !media?.mimeType.startsWith("video/") || !file?.isFile() || file.size <= 0 || file.size !== media.bytes
+                    || (clip.takeSha256 !== undefined && (selectedVideoArchiveDigest(media) !== clip.takeSha256
+                        || !db.db.prepare("SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' AND source='take' AND version=? AND storage_key=? AND (sha256='' OR sha256=?)")
+                            .get(episodeId,clip.targetId,clip.takeVersion ?? 0,clip.storageKey,clip.takeSha256)));
             } catch { return true; }
         })) return { clips: [], reason: "clips-unverified" };
     return { clips };

@@ -40,11 +40,20 @@ export function selectedH3Take(clip: Record<string, unknown> | undefined): Recor
     const rows = Array.isArray(clip.results) ? clip.results as Record<string, unknown>[] : [];
     const matches = rows.filter(row => row?.storageKey === key && (!logId || row.generationLogId === logId));
     const origin = clip.archivedResultOrigin as Record<string, unknown> | undefined;
+    if (origin?.storageKey === key && !logId && origin.source === "take" && takeSelectionEvidence(origin).takeVersion !== undefined
+        && !matches.some(row => row.generationLogId)) return { ...matches[0], ...origin };
     if (origin?.storageKey === key && origin.generationLogId && (!logId || logId === origin.generationLogId)
         && !matches.some(row => row.generationLogId && row.generationLogId !== origin.generationLogId)) {
         return { ...matches[0], ...origin };
     }
     return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Non-generation provenance is deliberately distinct from model-input freshness. */
+export function takeSelectionEvidence(origin: Record<string, unknown> | undefined): {takeVersion?: number; takeSha256?: string} {
+    return origin?.source === "take" && typeof origin.adoptedVersion === "number" && Number.isInteger(origin.adoptedVersion)
+        && origin.adoptedVersion > 0 && typeof origin.sha256 === "string" && /^[a-f0-9]{64}$/i.test(origin.sha256)
+        ? { takeVersion: origin.adoptedVersion, takeSha256: origin.sha256 } : {};
 }
 
 /** Unmarked old anchors were sampled at a guessed near-end timestamp. Keep their media

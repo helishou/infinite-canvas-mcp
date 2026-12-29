@@ -146,7 +146,7 @@ export function pipelineRoute(action: PipelineAction, dramaId?: string): string 
 export const PIPELINE_STATUS_SUFFIX = "/pipeline/status";
 export const PIPELINE_REWRITE_SCRIPT_PATH = "/drama/pipeline/script/rewrite";
 export const PIPELINE_REWRITE_PROMPTS_PATH = "/drama/pipeline/prompts/rewrite";
-export function pipelineStatusPath(dramaId: string, query?: { segmentJobs?: boolean; episodeId?: string; view?: "episode_progress"; history?: boolean }) {
+export function pipelineStatusPath(dramaId: string, query?: { segmentJobs?: boolean; episodeId?: string; view?: "episode_progress" | "episode_cost"; history?: boolean }) {
     const params = new URLSearchParams();
     if (query?.segmentJobs !== undefined) params.set("segmentJobs", query.segmentJobs ? "1" : "0");
     if (query?.episodeId) params.set("episodeId", query.episodeId);

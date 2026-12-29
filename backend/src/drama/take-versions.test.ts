@@ -67,7 +67,7 @@ for (const oldSchema of [false, true]) {
     });
 }
 
-test("takes are not publish snapshots, and a physical key collision preserves the existing row", () => {
+test("takes and release selections use independent namespaces and preserve existing rows", () => {
     const f = fixture();
     try {
         const { db } = f;
@@ -78,19 +78,19 @@ test("takes are not publish snapshots, and a physical key collision preserves th
         recordTake(db, { episodeId: "ep", ownerId: "final", kind: "final", storageKey: "video:episode", taskId: "final" });
         assert.equal(adoptTake(db, "ep", "clip", "video", 1), true);
         const take = listTakes(db, "ep", "clip", "video");
-        assert.equal(recordClipVideoVersions(db, "ep", 1, [release, { ...release, clipId: "other" }]), 1);
+        assert.equal(recordClipVideoVersions(db, "ep", 1, [release, { ...release, clipId: "other" }]), 2);
         assert.deepEqual(listTakes(db, "ep", "clip", "video"), take);
         assert.equal(recordClipVideoVersions(db, "ep", 2, [release]), 1);
         assert.equal(recordClipVideoVersions(db, "ep", 2, [{ ...release, storageKey: "video:later-change" }]), 0);
-        assert.deepEqual([...countClipVideoVersions(db, "ep")], [[1, 1], [2, 1]]);
+        assert.deepEqual([...countClipVideoVersions(db, "ep")], [[1, 2], [2, 1]]);
         const history = readClipVideoVersions(db, "ep", [1, 2]);
-        assert.deepEqual(history.get(1)?.map(row => row.clipId), ["other"]);
+        assert.deepEqual(history.get(1)?.map(row => row.clipId), ["clip", "other"]);
         assert.deepEqual(history.get(2), [release]);
         assert.equal(adoptTake(db, "ep", "clip", "video", 2), false);
         assert.deepEqual(listTakes(db, "ep", "clip", "video"), take);
         assert.deepEqual(recordTake(db, { episodeId: "ep", ownerId: "clip", kind: "video", storageKey: "video:next" }),
-            { version: 3, inserted: true });
-        assert.equal(adoptTake(db, "ep", "clip", "video", 3), true);
+            { version: 2, inserted: true });
+        assert.equal(adoptTake(db, "ep", "clip", "video", 2), true);
         assert.deepEqual(readClipVideoVersions(db, "ep", [2]).get(2), [release]);
     } finally { f.close(); }
 });
@@ -150,5 +150,66 @@ test("采纳局部修正 take 会同步画布正式选片，而不是只改 adop
         const repeat = adoptTakeAsCanvasSelection(db, { episodeId: "ep", ownerId: "clip-1", kind: "video", version: take.version });
         assert.equal(repeat.changed, false, "同一版本重复采纳不重复写画布");
         assert.equal(applied.length, 1);
+        fs.writeFileSync(filePath, Buffer.alloc(bytes.length, 0));
+        assert.throws(()=>adoptTakeAsCanvasSelection(db,{episodeId:"ep",ownerId:"clip-1",kind:"video",version:take.version}),/摘要/);
+        assert.equal(applied.length,1,"同长度替换不能被当前选片身份掩盖");
     } finally { f.close(); }
+});
+
+test("legacy mixed publication recovers frozen nine-slot manifest without rewriting historical takes", () => {
+    const f=fixture();
+    try {
+        const {db}=f;
+        db.db.exec("PRAGMA foreign_keys=OFF");
+        const groups=Array.from({length:9},(_,i)=>({id:`clip-${i}`,title:`Clip ${i}`}));
+        const clips=groups.map(({id},i)=>({targetId:id,nodeId:"node",segmentId:`physical-${i}`,storageKey:`video:${i}`,duration:5,generationLogId:i<7?`log-${i}`:""}));
+        const time="2026-12-29T00:00:00.000Z";
+        const snapshot={director:{source:{segments:groups},workflow:{finalResource:{storageKey:"video:final",stale:false,clipManifest:{version:1,clips}}}}};
+        db.db.prepare("INSERT INTO episode_production_versions(episode_id,version,stage,snapshot_json,impact_json,created_at) VALUES(?,?,?,?,?,?)").run("ep",5,"director",JSON.stringify(snapshot),"{}",time);
+        const legacy=db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,duration_ms,source,generation_log_id,status,created_at,updated_at,sha256,source_task_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        for (const [i,clip] of clips.entries()) {
+            legacy.run("ep",5,clip.targetId,clip.segmentId,groups[i].title,clip.storageKey,5000,i<7?"generation":"take",clip.generationLogId||null,"success",time,time,i<7?"":"ab".repeat(32),i<7?"":`repair-${i}`);
+            db.db.prepare("INSERT INTO media_files(storage_key,file_path,mime_type,file_size,duration_ms,sha256,created_at) VALUES(?,?,?,?,?,?,?)").run(clip.storageKey,`/not-present/${i}`,"video/mp4",10,5000,"ab".repeat(32),time);
+        }
+        const before=db.db.prepare("SELECT * FROM clip_video_versions ORDER BY clip_id").all();
+        const restored=readClipVideoVersions(db,"ep",[5]).get(5)!;
+        assert.equal(restored.length,9);
+        assert.deepEqual(restored.map(r=>r.storageKey),clips.map(c=>c.storageKey));
+        assert.equal(restored[8].source,"assembly_manifest");
+        assert.equal(restored[8].generationLogId,null);
+        assert.equal(restored[8].takeVersion,5);
+        assert.equal(countClipVideoVersions(db,"ep").get(5),9);
+        assert.deepEqual(db.db.prepare("SELECT * FROM clip_video_versions ORDER BY clip_id").all(),before);
+        // Existing capture disagreement means the old manifest may describe a prior cut.
+        snapshot.director.workflow.finalResource.clipManifest.clips[0].storageKey="video:unexpected";
+        db.db.prepare("UPDATE episode_production_versions SET snapshot_json=? WHERE episode_id='ep' AND version=5").run(JSON.stringify(snapshot));
+        assert.equal(readClipVideoVersions(db,"ep",[5]).get(5)?.length,7);
+    } finally { f.close(); }
+});
+
+test("repair lineage requires exact same-owner source archive and output bytes; legacy remains unknown",()=>{
+    const f=fixture();
+    try {
+        const {db}=f;
+        const media=(key:string,content:string)=>{
+            const filePath=path.join(f.dir,key.replace(":","-"));
+            const bytes=Buffer.from(content);
+            fs.writeFileSync(filePath,bytes);
+            const sha256=createHash("sha256").update(bytes).digest("hex");
+            db.upsertMediaFile({storageKey:key,filePath,mimeType:"video/mp4",bytes:bytes.length,width:1,height:1,durationMs:1000,createdAt:new Date().toISOString(),sha256});
+            return {filePath,sha256};
+        };
+        const source=media("video:parent","video-source"), repair=media("video:repair","repair-audio");
+        recordTake(db,{episodeId:"ep",ownerId:"clip",kind:"video",storageKey:"video:parent",sha256:source.sha256});
+        const lineage={kind:"audio_repair" as const,sourceStorageKey:"video:parent",sourceSha256:source.sha256,operationId:"local-mute-1"};
+        const input={episodeId:"ep",ownerId:"clip",kind:"video" as const,storageKey:"video:repair",sha256:repair.sha256,lineage};
+        assert.throws(()=>recordTake(db,{...input,ownerId:"foreign"}),/不属于本段/);
+        const row=recordTake(db,input);
+        assert.deepEqual(recordTake(db,input),{version:row.version,inserted:false});
+        assert.deepEqual(JSON.parse(String(listTakes(db,"ep","clip","video")[0].provenance_json)),lineage);
+        assert.equal(listTakes(db,"ep","clip","video")[1].provenance_json,null);
+        assert.throws(()=>recordTake(db,{...input,storageKey:"video:parent"}),/已变更/);
+        fs.writeFileSync(repair.filePath,Buffer.from("broken-audio"));
+        assert.throws(()=>recordTake(db,{...input,lineage:{...lineage,operationId:"new"}}),/摘要无效/);
+    } finally {f.close();}
 });

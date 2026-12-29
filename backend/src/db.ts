@@ -294,6 +294,7 @@ export class BackendDatabase {
             ["adopted", "INTEGER NOT NULL DEFAULT 0"],
             ["sha256", "TEXT NOT NULL DEFAULT ''"],
             ["source_task_id", "TEXT NOT NULL DEFAULT ''"],
+            ["provenance_json", "TEXT"],
         ] as Array<[string, string]>) {
             if (!columns.some((column) => column.name === name)) {
                 this.db.exec(`ALTER TABLE clip_video_versions ADD COLUMN ${name} ${ddl}`);
