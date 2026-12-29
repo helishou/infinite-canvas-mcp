@@ -1,3 +1,4 @@
+import {directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
 import { workAssetImportPath, type ImportWorkAsset, type ImportWorkAssetsInput, type ImportWorkReplacement, type ImportWorkCandidate, type ImportWorkAssetsResult } from "@basketikun/canvas-agent/drama/work-asset-import-api";
 import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
@@ -786,16 +787,16 @@ export type DirectorPromptReport = {
 };
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",
-        `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
+        directorReviewPath(episodeId,"director-prompt-audit")+(targetId ? "?targetId="+encodeURIComponent(targetId) : ""), undefined, { signal });
 }
 export function repairDirectorVisualSegment(dramaId:string,episodeId:string,targetId:string,basis:string) {
-    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",`/drama/${encodeURIComponent(dramaId)}/pipeline/segments/visual-repair`,{episodeId,targetId,basis});
+    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",directorVisualRepairPath(dramaId),directorVisualRepairInput.parse({episodeId,targetId,basis}));
 }
 export function inspectDirectorVideo(episodeId:string,input:{targetId:string;basis:string;model:string}) {
-    return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-inspection`,input);
+    return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-inspection"),directorVisualInspectionInput.parse(input));
 }
 export function saveDirectorVisualReview(episodeId:string,input:{targetId:string;basis:string;decision:DirectorVisualDecision;note:string;operationId:string}) {
-    return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-review`,input);
+    return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-review"),directorVisualReviewInput.parse(input));
 }
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
 export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean};

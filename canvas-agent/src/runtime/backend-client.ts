@@ -154,6 +154,7 @@ export class BackendClient {
   private timeoutFor(method: string, path: string): number {
     if (method === "GET") return 15_000;
     if (/\/final\/recompose$/.test(path)) return 330_000;
+    if (/\/director-visual-inspection$/.test(path)) return 180_000;
     if (/\/production\/ops|\/compile|apply-compilation|scene-work/.test(path)) return 90_000;
     return 30_000;
   }

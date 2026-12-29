@@ -7,6 +7,7 @@ import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archi
 import { stableH3Fingerprint } from "../canvas/h3-cache.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { z } from "zod";
+import {directorVisualReviewInput} from "@basketikun/canvas-agent/drama/director-review-api";
 import { visualInspectionReceipt } from "./director-visual-inspection-contract.js";
 import { createStores } from "../stores/index.js";
 import { FORMAL_CLIP_MAX_SECONDS, sourceClipTiming } from "./clip-timing.js";
@@ -20,12 +21,7 @@ const visualReceiptSchema=z.object({
     note:z.string().trim().min(1).max(2000),reviewedAt:z.string(),operationId:z.string().min(1),
     source:z.literal("human_sample_review"),
 }).strict();
-export const directorVisualReviewInput=z.object({
-    targetId:z.string().trim().min(1).max(256),
-    basis:z.string().regex(/^[a-f0-9]{64}$/),
-    decision:visualReceiptSchema.shape.decision,note:visualReceiptSchema.shape.note,
-    operationId:z.string().trim().min(1).max(128)
-}).strict();
+export {directorVisualReviewInput};
 type VisualReceipt=z.infer<typeof visualReceiptSchema>;
 const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
 

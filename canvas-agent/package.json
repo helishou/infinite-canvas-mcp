@@ -74,6 +74,7 @@
         "./server/mcp-arg-integrity": "./dist/server/mcp-arg-integrity.js",
         "./drama/stage-contract": "./dist/drama/stage-contract.js",
         "./drama/asset-spec": "./dist/drama/asset-spec.js",
+        "./drama/director-review-api": "./dist/drama/director-review-api.js",
     "./drama/video-resolution": "./dist/drama/video-resolution.js",
         "./canvas/turnaround-layout": {
             "types": "./dist/canvas/turnaround-layout.d.ts",

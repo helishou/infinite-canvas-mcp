@@ -1,7 +1,6 @@
 import {z} from "zod";
-export const directorVisualInspectionInput=z.object({
-    targetId:z.string().trim().min(1).max(256),basis:z.string().regex(/^[a-f0-9]{64}$/),model:z.string().trim().min(1).max(1024),
-}).strict();
+import {directorVisualInspectionInput} from "@basketikun/canvas-agent/drama/director-review-api";
+export {directorVisualInspectionInput};
 export const directorVisualObservationSchema=z.object({
     verdict:z.enum(["consistent_in_samples","possible_mismatch","uncertain"]),
     observations:z.array(z.object({sampleIndex:z.number().int().nonnegative(),referenceIndex:z.number().int().positive().nullable(),

@@ -4,11 +4,12 @@ import { executeProductionTool } from "./drama/production-tools.js";
 import { inspectEpisode,checkoutEpisode,checkoutProject,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairPath } from "./drama/director-review-api.js";
 import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -69,9 +70,24 @@ export async function runCanvasCli(args:string[]) {
         }
         if(position[1]==="inspect"){allowed(["--episode"],2);return inspectEpisode(api,owner());}
         if(position[1]==="checkout"){allowed(["--episode","--dir"],2);return checkoutEpisode(api,owner(),flag("--dir"));}
+        if(position[1]==="inspect-visual"){
+            allowed(["--episode","--target","--basis","--model"],2);
+            const input=directorVisualInspectionInput.parse({targetId:flag("--target"),basis:flag("--basis"),model:flag("--model")});
+            return api.post(directorReviewPath(owner().id,"director-visual-inspection"),input);
+        }
+        if(position[1]==="record-review"){
+            allowed(["--episode","--target","--basis","--decision","--note","--operation-id"],2);
+            const input=directorVisualReviewInput.parse({targetId:flag("--target"),basis:flag("--basis"),decision:flag("--decision"),note:flag("--note"),operationId:flag("--operation-id")});
+            return api.post(directorReviewPath(owner().id,"director-visual-review"),input);
+        }
+        if(position[1]==="repair"){
+            allowed(["--drama","--episode","--target","--basis"],2);
+            const input=directorVisualRepairInput.parse({episodeId:owner().id,targetId:flag("--target"),basis:flag("--basis")});
+            return api.post(directorVisualRepairPath(flag("--drama")),input);
+        }
         if(position[1]==="review"){
             allowed(["--episode","--target"],2);
-            return api.get("/drama/episodes/"+encodeURIComponent(owner().id)+"/production/director-prompt-audit"+(flags["--target"]?"?targetId="+encodeURIComponent(flag("--target")):""));
+            return api.get(directorReviewPath(owner().id,"director-prompt-audit")+(flags["--target"]?"?targetId="+encodeURIComponent(flag("--target")):""));
         }
         if(position[1]==="submission"){
             allowed(["--episode","--target"],2);

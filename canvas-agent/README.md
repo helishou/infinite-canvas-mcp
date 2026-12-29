@@ -81,6 +81,14 @@ canvas media fetch --storage-key <key> --sha256 <sha256> --out ./portrait.png
 
 The workspace is a checkout of the authoritative SQLite data, not another data store. Edit `clips/*/prompt.md`; other context files are read-only in this first release. Checkout never overwrites existing files. Apply is an atomic edit-only operation, not generation; pending requests retain the original operation ID and exact payload on connection loss, and a successful local receipt prevents accidental duplicate applies. After success, use a new directory for another checkout. A rejected concurrent change must be reviewed against a fresh checkout.
 
+The same visual review workflow is available headlessly. Start from the exact current basis returned by `canvas episode review`. Model inspection can consume model tokens, record-review records an explicit assessed observation, and repair is an explicit request for one new segment run.
+
+```sh
+canvas episode inspect-visual --episode <id> --target <segment-id> --basis <hash> --model <vision-model>
+canvas episode record-review --episode <id> --target <segment-id> --basis <hash> --decision needs_repair --note "Observed mismatch" --operation-id <stable-id>
+canvas episode repair --drama <id> --episode <id> --target <segment-id> --basis <hash>
+```
+
 Explicitly authorized whole-episode delivery uses the existing Studio/MCP scheduler, including reuse, review and automatic composition. Supply and retain the same UUID for retries and status checks; it does not regenerate already matching media.
 
 ```sh

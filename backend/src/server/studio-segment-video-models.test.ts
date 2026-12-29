@@ -726,6 +726,12 @@ test("explicit visual review binds current references, exact selected take and o
     assert.equal((await queue()).status,409);assert.equal(queued,0,"unreviewed observations are not authorization");
 
     const written=await post(input);assert.equal(written.status,200,await written.clone().text());
+    const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");const {fileURLToPath}=await import("node:url");
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const apiUrl=new URL(production).origin;
+    const cliArgs=["episode","record-review","--episode","ep","--target","bound","--basis",before.reviewBasis,"--decision","needs_repair","--note","Observed costume mismatch","--operation-id","review1"];
+    const cliResult=JSON.parse((await promisify(execFile)(process.execPath,[cli,...cliArgs],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:apiUrl,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}})).stdout);
+    assert.equal(cliResult.replayed,true);
     assert.equal((await read()).visualReview,"needs_repair");
     assert.equal((await queue()).status,200);assert.equal(queued,1);
     const originalPrompt=before.promptSha256;const currentPrompt=(await read()).promptSha256;

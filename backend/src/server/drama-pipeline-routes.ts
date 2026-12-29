@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import {directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
 import {prepareDirectorVisualRepair} from "../drama/director-prompt-audit.js";
 import type {EpisodeProductionService} from "../drama/production.js";
 import { prepareDialogueRepair } from "./clip-dialogue-audit-routes.js";
@@ -199,10 +200,10 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
 
     // Explicit visual repair reuses the same scheduler; no duplicate
     // generation contract or independent runtime is introduced.
-    router.post("/drama/:dramaId/pipeline/segments/visual-repair",async(req,res)=>{
+    router.post(directorVisualRepairPath(),async(req,res)=>{
         try{
             if(!production||!db)throw new Error("视觉返修入口尚未就绪");
-            const input=z.object({episodeId:z.string().min(1),targetId:z.string().min(1),basis:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body);
+            const input=directorVisualRepairInput.parse(req.body);
             const dramaId=String(req.params.dramaId);
             const guard=prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
             const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis])).digest("hex");
