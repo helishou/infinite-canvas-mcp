@@ -99,3 +99,23 @@ test("review playback and range reads bind to the displayed archived video diges
     db.close();
   }
 });
+
+test("installed workspace media CLI retrieves exact archived bytes from the real Backend and rejects stale input",async t=>{
+    const db=new BackendDatabase(":memory:"),{media}=createStores(db);
+    const data=Buffer.from("fixed reference version");
+    const stored=media.store(data,{name:"portrait.png",mimeType:"image/png",category:"input"});
+    const app=startServer(db,{url:"http://127.0.0.1",token:"test-secret",port:0,origins:[]}).app;
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");const path=await import("node:path");const os=await import("node:os");
+    const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"canvas-media-http-")));
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));db.close();fs.rmSync(dir,{recursive:true,force:true});});
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const output=path.join(dir,"portrait.png");
+    const invoke=(file:string)=>promisify(execFile)(process.execPath,[cli,"media","fetch","--storage-key",stored.storageKey,"--sha256",stored.sha256!,"--out",file],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:"http://127.0.0.1:"+(server.address() as AddressInfo).port,INFINITE_CANVAS_BACKEND_TOKEN:"test-secret"}});
+    const result=JSON.parse((await invoke(output)).stdout);assert.equal(result.sha256,stored.sha256);
+    assert.deepEqual(fs.readFileSync(output),data);
+    fs.writeFileSync(stored.filePath,"tampered reference file");
+    const stale=path.join(dir,"stale.png");
+    await assert.rejects(()=>invoke(stale),/HTTP 409/);assert.equal(fs.existsSync(stale),false);
+});

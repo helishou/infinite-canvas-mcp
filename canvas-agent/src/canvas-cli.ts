@@ -4,10 +4,11 @@ import { executeProductionTool } from "./drama/production-tools.js";
 import { inspectEpisode,checkoutEpisode,checkoutProject,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -26,6 +27,7 @@ export async function runCanvasCli(args:string[]) {
     const allowed=(keys:string[],length:number)=>{if(position.length!==length||Object.keys(flags).some(key=>!keys.includes(key)))throw new Error(usage);};
     const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
     const owner=()=>({kind:"episode" as const,id:flag("--episode")});
+    if(position[0]==="media"&&position[1]==="fetch"){allowed(["--storage-key","--sha256","--out"],2);return fetchWorkspaceMedia(api,flag("--storage-key"),flag("--sha256"),flag("--out"));}
     if(position[0]==="diff"){allowed([],2);return diffEpisode(position[1]);}
     if(position[0]==="apply"){allowed(["--edit-only"],2);if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");return applyEpisode(api,position[1]);}
     if(position[0]==="project"&&position[1]==="checkout"){
