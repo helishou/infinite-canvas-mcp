@@ -267,6 +267,9 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
     const parent = runner.start({ projectId: input.canvasId, nodeId: input.nodeId, segmentId: input.segmentId });
     for (let i = 0; i < 200 && stores.tasks.get(parent.id)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(sent.length, 1, stores.tasks.get(parent.id)?.error || "");
+    const planned=(preview as any).submissionPreview;
+    assert.equal(planned.basis,"planned");assert.equal(planned.workflow,null);assert.equal(planned.model,sent[0].model);assert.equal(planned.duration,Number(sent[0].seconds));
+    assert.deepEqual(planned.referenceInputs.filter((ref:any)=>ref.mediaType==="image").map((ref:any)=>ref.storageKey),sent[0].references?.map(ref=>ref.storageKey));
     assert.equal(preview.compiledPrompt, sent[0].prompt);
     assert.deepEqual(preview.images.map(image => image.storageKey), sent[0].references?.map(ref => ref.storageKey));
 }
@@ -664,5 +667,32 @@ test("director evidence samples actual archived selected take without proposing 
     assert.equal(take.submitted.model,"real-test");
     assert.equal(take.generationLogId,log.id);
     assert.equal(report.mediaSubmitted,false);
+    assert.equal(stores.tasks.list().length,0);
+});
+
+
+test("selected submission receipt uses the exact archived take and never the newer or foreign log",async t=>{
+    const {db,production,stores}=await fixture(t,true);
+    const media=stores.media.store(Buffer.from("selected media"),{name:"selected.mp4",mimeType:"video/mp4",category:"output",durationMs:5000});
+    const ref=stores.media.store(Buffer.from("reference"),{name:"image.png",mimeType:"image/png",category:"input"});
+    const references=[{id:"r",storageKey:ref.storageKey,sha256:ref.sha256,role:"scene",mediaType:"image",label:"Scene"}];
+    const base={projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success" as const,platform:"h3",model:"original",workflow:"workflow",
+        prompt:"Original compiled",runtimeTaskId:"original-task",outputs:[{storageKey:media.storageKey}],references,inputCounts:{image:1},params:{submission:{authoredPrompt:"Original authored",compiledPrompt:"Original compiled",actualReferences:references},
+            executionRoute:{engine:"Tela",workflowName:"real-workflow",token:"secret-token"},generationSettings:{width:864,height:480,token:"secret-token"},providerSubmission:{prompt:"Provider prompt"}},startedAt:new Date().toISOString(),durationMs:1};
+    const original=db.createGenerationLog(base);
+    const newer=db.createGenerationLog({...base,model:"newer",prompt:"Wrong prompt",runtimeTaskId:"newer-task",params:{}});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch:{
+        resultStorageKey:media.storageKey,result:"/media/"+media.storageKey,generationLogId:original.id,
+        results:[{storageKey:media.storageKey,generationLogId:original.id,taskId:"original-task"},{storageKey:media.storageKey,generationLogId:newer.id,taskId:"newer-task"}]
+    }}],{runtimeWrite:true});
+    const url=production+"/segment-submission-receipt?targetId=bound";
+    const saved=await(await fetch(url)).json() as any;
+    assert.equal(saved.basis,"recorded_submission");assert.equal(saved.taskId,"original-task");
+    assert.equal(saved.compiledPrompt,"Original compiled");assert.equal(saved.providerPrompt,"Provider prompt");
+    assert.equal(saved.referenceInputs[0].storageKey,ref.storageKey);assert.equal(saved.referenceInputs[0].sha256,ref.sha256);
+    assert.equal(saved.route.engine,"Tela");assert.ok(!JSON.stringify(saved).includes("secret-token"));
+    const foreign=db.createGenerationLog({...base,nodeId:"foreign"});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch:{generationLogId:foreign.id,results:[{storageKey:media.storageKey,generationLogId:foreign.id}]}}],{runtimeWrite:true});
+    assert.equal((await(await fetch(url)).json() as any).basis,"unavailable");
     assert.equal(stores.tasks.list().length,0);
 });

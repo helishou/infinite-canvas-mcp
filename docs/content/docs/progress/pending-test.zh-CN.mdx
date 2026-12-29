@@ -5,6 +5,8 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 # 待测试
 
+- 制作台查看提交内容：预计提交与当前选片原始回执分离，按实际图序展示归档、模型、参数和正文；未记录的引擎路径不猜测。
+
 - Canvas CLI 分集文件工作区：检验 checkout/diff/apply、只写提示词、断线原回执恢复、只读上下文保护和后台运行事件订阅。
 
 - 用 MCP production_get(view=checkout) 一次读取分集原文、资产、镜头及当前段正文、图序和选片；以各段 promptBasis 在 production_edit 一批保存，editOnly:true 不重开已完成制作。冲突段保留原稿，整批失败无写入；大回包支持原范围分块。

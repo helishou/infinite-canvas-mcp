@@ -44,7 +44,7 @@ import { directorHash, publicProductionRecord } from "../drama/director.js";
 import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/production";
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
-import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
+import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { auditDirectorPrompts } from "../drama/director-prompt-audit.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
@@ -608,6 +608,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 const targetIds = req.query.targetId === undefined ? undefined : [z.string().trim().min(1).max(256).parse(req.query.targetId)];
                 res.json({ ok: true, ...auditDirectorPrompts(service, req.params.episodeId, targetIds) });
             } catch (error) { handle(res, error); }
+        });
+        router.get<Record<string,string>>(`${base}/segment-submission-receipt`,(req,res)=>{
+            try {const targetId=z.string().trim().min(1).max(256).parse(req.query.targetId);res.json({ok:true,...selectedStudioSubmission(service,req.params.episodeId,targetId)});}
+            catch(error){handle(res,error);}
         });
         router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
             try {

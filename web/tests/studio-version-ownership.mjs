@@ -5,9 +5,10 @@ const source = {
     segments: [{ id: "A1", shot_ids: ["S1"], title: "片段甲" }, { id: "A2", shot_ids: ["S2"], title: "片段乙" }, { id: "A3", shot_ids: ["S3"], title: "片段丙" }],
 };
 const currentKey = id => "video:" + id;
+const activeHistory = process.argv.includes("--active-history");
 const nodes = ["A1", "A2"].map(id => ({
-    id: "node-" + id, type: "minimax-h3:video", metadata: { ...(id === "A2" ? { status: "loading", runtimeTaskId: "in-flight-parent" } : {}), segments: [{
-        id: "same-local-id", status: id === "A2" ? "loading" : "success", ...(id === "A2" ? { parentTaskId: "in-flight-parent", runtimeTaskId: "in-flight-child" } : {}), duration: 2, prompt: "镜头准备好",
+    id: "node-" + id, type: "minimax-h3:video", metadata: { ...(id === "A2" && activeHistory ? { status: "loading", runtimeTaskId: "in-flight-parent" } : {}), segments: [{
+        id: "same-local-id", status: id === "A2" && activeHistory ? "loading" : "success", ...(id === "A2" && activeHistory ? { parentTaskId: "in-flight-parent", runtimeTaskId: "in-flight-child" } : {}), duration: 2, prompt: "镜头准备好",
         productionClipProjection: { targetId: id }, resultStorageKey: currentKey(id),
         results: [{ storageKey: currentKey(id) }, ...(id === "A1" ? [{ storageKey: "video:kept-no-log" }] : [])],
     }] },
@@ -19,7 +20,7 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [], previews = [], restores = [];
+    const reads = [], previews = [], restores = [], receiptReads = [];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
@@ -72,10 +73,18 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         }
         if (url.pathname === "/drama/episodes/ep0/production/segment-submission-preview") {
             previews.push(route.request().postDataJSON());
-            if (previews.length > 1) return route.fulfill({ status: 400, json: { ok: false, error: "画布已变化" } });
-            return route.fulfill({ json: { ok: true, mediaSubmitted: false, compiledPrompt, images: [
+            if (previews.length === 2) return route.fulfill({ status: 400, json: { ok: false, error: "画布已变化" } });
+            return route.fulfill({ json: { ok: true, mediaSubmitted: false, compiledPrompt, authoredPrompt:route.request().postDataJSON().prompt,
+                submissionPreview:{basis:"planned",model:"MODEL-A2",workflow:null,engine:null,routeTarget:"local",duration:2,width:864,height:480,taskMode:"ref2va",
+                    requiresMaterialization:false,referenceInputs:[{ordinal:1,label:"river",storageKey:"image:river",mediaType:"image",role:"scene",materialized:true,sha256:"a".repeat(64)},{ordinal:2,label:"bell",storageKey:"image:bell",mediaType:"image",role:"prop",materialized:true,sha256:"b".repeat(64)}]},
+                images: [
                 { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
             ] } });
+        }
+        if (url.pathname === "/drama/episodes/ep0/production/segment-submission-receipt") {
+            assert.equal(url.searchParams.get("targetId"),"A2");
+            receiptReads.push(url.pathname);
+            return route.fulfill({json:{ok:true,basis:"recorded_submission",targetId:"A2",generationLogId:"log-A2",taskId:"task-A2",model:"ORIGINAL MODEL",compiledPrompt:"Stored original compiled",referenceInputs:[]}});
         }
         if (url.pathname === "/drama/episodes/ep0/production/ops" && route.request().method() === "POST") {
             restores.push(route.request().postDataJSON());
@@ -146,9 +155,20 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.getByText("复制提交全文失败：画布已变化").waitFor();
     assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
     assert.equal(previews.length, 2);
-    await editor.fill(stored);
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 1);
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 1);
+    await page.locator("[data-studio-seg-submission-detail]").click();
+    const submission=page.locator("[data-studio-submission-detail]");
+    await submission.getByText("下次提交 · 预览",{exact:true}).waitFor();
+    await submission.getByText("Stored original compiled",{exact:true}).waitFor();
+    assert.equal(await submission.getByText("预计提交正文",{exact:true}).count(),1);
+    assert.equal(await submission.getByText("864 × 480",{exact:false}).count(),1);
+    assert.equal(await submission.locator("[data-studio-submission-references]").first().locator("img").count(),2);
+    await submission.locator("xpath=ancestor::*[@role='dialog']").locator(".ant-modal-close").click();
+    assert.equal(restores.length,0,"submission preview does not save dirty editor");
+    await editor.fill(stored);
+    assert.equal(previews.length,3,"one preview request for the detail");
+    assert.equal(receiptReads.length,1,"one exact selected-take receipt request");
     assert.equal(reads.filter(path => path === "/canvas/projects/canvas0").length, 0);
     assert.deepEqual(reads.filter(path => path.includes("mediaDuration=true")).map(path => new URL(path, origin).searchParams.get("nodeId")), ["node-A1", "node-A2"]);
     await later.getByRole("button", { name: "设为当前", exact: true }).click();

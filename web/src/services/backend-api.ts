@@ -786,10 +786,17 @@ export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, s
         `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
 }
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
+export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean};
+export type StudioSubmissionPreview = {ok:boolean;mediaSubmitted:false;images:StudioSubmissionImage[];compiledPrompt:string;authoredPrompt:string;warnings?:DialogueAwareWarning[];tailFrameConstraint?:"soft_reference"|"none";
+    submissionPreview:{basis:"planned";model:string;workflow:null;engine:null;routeTarget:string;taskMode:string;duration:number;width:number|null;height:number|null;resolution:string|null;requiresMaterialization:boolean;referenceInputs:StudioSubmissionReference[]}};
+export type StudioSubmissionReceipt = {basis:"unavailable"|"recorded_submission"|"historical_log";reason?:string;targetId:string;storageKey?:string;generationLogId?:string;taskId?:string|null;authoredPrompt?:string|null;compiledPrompt?:string|null;providerPrompt?:string|null;model?:string|null;workflow?:string|null;route?:Record<string,string>;parameters?:Record<string,unknown>;referenceInputs?:StudioSubmissionReference[];providerRouteRecorded?:boolean};
+export function fetchStudioSubmissionReceipt(episodeId:string,targetId:string,signal:AbortSignal) {
+    return request<{ok:true}&StudioSubmissionReceipt>("GET",`${productionPath(episodeId)}/segment-submission-receipt?targetId=${encodeURIComponent(targetId)}`,undefined,{signal});
+}
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
 }, signal: AbortSignal) {
-    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string; warnings?: DialogueAwareWarning[]; tailFrameConstraint?: "soft_reference" | "none" }>(
+    return request<StudioSubmissionPreview>(
         "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
 }
 type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier;
