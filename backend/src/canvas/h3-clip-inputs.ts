@@ -58,9 +58,10 @@ export class H3ClipInputs {
         // Before sheet + scene composition, queued sheet-enabled Clips never
         // consulted scene digests. Keep their frozen Picture numbering on resume.
         const legacyCompositeSlots = !!input.runPlan && segment.storyboardCompositeEnabled === true && !plan.sceneDigestKeys;
-        const legacySceneIdentity = !!input.runPlan && plan.sceneIdentityVersion !== 2;
+        const legacySceneIdentity = !!input.runPlan && plan.sceneIdentityVersion !== 2 && plan.sceneIdentityVersion !== 3;
+        const legacyMirroredSlots = !!input.runPlan && plan.sceneIdentityVersion !== 3;
         const legacyAuxiliaryReferences = !!input.runPlan && plan.auxiliaryReferenceVersion !== 1;
-        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyAuxiliaryReferences };
+        return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyMirroredSlots, legacyAuxiliaryReferences };
     }
 
     /** A persisted fingerprint applies only to the still-selected, complete archived output. */
@@ -93,12 +94,12 @@ export class H3ClipInputs {
         override = withPlannedSeed(input, plan, override);
         const projectId = input.projectId;
         const clip = this.read(input, plan);
-        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity } = clip;
+        const { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyMirroredSlots } = clip;
         const params = extractParams(segment, override, metadata, defaults);
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
-        const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
+        const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyMirroredSlots);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const aiConfig = this.stores.settings.get("ai.config");
         const model = h3AudioModel(params, aiConfig);

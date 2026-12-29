@@ -154,7 +154,7 @@ export class H3RunPlanner {
             // A fallback hash from digestFor protects file integrity only. It must not
             // silently collapse additional Picture slots after the user previews a Clip.
             // Even a sheet without scene candidates uses the new authored-order mapping.
-            plan.sceneIdentityVersion = 2;
+            plan.sceneIdentityVersion = 3;
             plan.auxiliaryReferenceVersion = 1;
             plan.audioCacheVersion = 1;
             plan.referenceArchiveVersion = 1;

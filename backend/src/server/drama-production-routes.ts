@@ -28,7 +28,7 @@ import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
-import { compileReferenceSubmission, inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, inferReferenceRole, inferReferenceMediaType, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import { segmentVideoPreflight, type PromptInput, type PromptInputs } from "../drama/pipeline/prompt-input.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
 import { reviewSegmentFingerprint, sampleReviewFingerprint } from "../drama/pipeline/episode-readiness.js";
@@ -234,7 +234,8 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true
-                        || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceRole(binding) === "scene").length > 1)) {
+                        || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceRole(binding) === "scene").length > 1
+                        || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceMediaType(binding) === "image").length >= 4)) {
                     try {
                         const { compilation, composite, editableReferences } = compileH3Submission(project, segment, "ref2va", sceneDigest);
                         if (compilation.sceneReferenceAliases || composite) {

@@ -36,7 +36,7 @@ export function studioClipReferences(project: Row, segment: Row) {
         }
         // The backend can coalesce distinct archived keys with equal digests. While that
         // read is pending, locally coalesce only exact keys using the same compiler.
-        const sceneKeys = compiled.references.filter(ref => ref.mediaType === "image" && ref.role === "scene" && ref.usage === "reference")
+        const sceneKeys = compiled.references.filter(ref => ref.mediaType === "image" && ref.usage === "reference")
             .map(ref => ref.storageKey).filter(Boolean);
         const local = new Set(sceneKeys).size < sceneKeys.length
             ? compileReferenceSubmission(project, current, { collapseSceneSlots: true })

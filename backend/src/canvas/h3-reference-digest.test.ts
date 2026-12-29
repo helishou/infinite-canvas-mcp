@@ -111,7 +111,7 @@ test("new frozen plans preserve intentional same-file scene Pictures; old queued
     const preview = planner.preview(input);
     assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), ["east", "west"]);
     const { runPlan } = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {});
-    assert.equal(runPlan.plans[0].sceneIdentityVersion, 2);
+    assert.equal(runPlan.plans[0].sceneIdentityVersion, 3);
     for (const [plan, expected] of [[runPlan.plans[0], ["east", "west"]], [
         { ...runPlan.plans[0], sceneIdentityVersion: undefined }, ["east"],
     ]] as const) {
@@ -191,4 +191,31 @@ test("selected video review validates actual bytes even with a retained catalog 
     fs.writeFileSync(filePath,Buffer.from("video B"));
     assert.equal(selectedVideoArchiveDigest({filePath,sha256}),null);
     assert.equal(archivedMediaDigest({filePath,sha256}),sha256,"planning uses its frozen catalog, not review trust");
+});
+
+test("new runs coalesce a full scene/cast mirror, while an accepted v2 plan retains its original character slots", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const first = ["room", "actor", "dragon"].map((id, index) => ({
+        id, assetId: id, subjectId: id, label: id, storageKey: "image:" + id,
+        mediaType: "image", role: index ? "character_identity" : "scene", enabled: true, usage: "reference",
+    }));
+    const referenceBindings = [...first, ...first.map(row => ({ ...row, id: row.id + "-copy" }))];
+    const segment = { id: "s", taskMode: "ref2va", prompt: "Use <Picture 4> <Picture 5> <Picture 6>.",
+        referenceBindings, referenceOrder: referenceBindings.map(row => row.id) };
+    stores.projects.create({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [segment] } }], connections: [] });
+    const input = { projectId: "p", nodeId: "n", segmentId: "s" };
+    const planner = new H3RunPlanner(stores);
+    const preview = planner.preview(input);
+    assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), ["room", "actor", "dragon"]);
+    const { runPlan } = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {});
+    const current = projectH3Submission(planner.clips.read({ ...input, runPlan }, runPlan.plans[0]), { taskMode: "ref2va" }, {});
+    assert.deepEqual(current.selected.imageRefs.map(ref => ref.id), ["room", "actor", "dragon"]);
+    assert.equal(current.promptFor(0), "Use <Picture 1> <Picture 2> <Picture 3>.");
+    assert.equal(current.editableReferences.length, 6);
+    const historical = projectH3Submission(planner.clips.read({ ...input, runPlan },
+        { ...runPlan.plans[0], sceneIdentityVersion: 2 }), { taskMode: "ref2va" }, {});
+    assert.deepEqual(historical.selected.imageRefs.map(ref => ref.id), ["room", "actor", "dragon", "actor-copy", "dragon-copy"]);
+    assert.equal(historical.promptFor(0), "Use <Picture 1> <Picture 4> <Picture 5>.");
 });

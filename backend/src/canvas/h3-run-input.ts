@@ -34,7 +34,7 @@ export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 
 export type H3Plan = {
     /** New plans keep distinct formal/pinned scene slots; old queued plans retain legacy ordinals. */
-    sceneIdentityVersion?: 2;
+    sceneIdentityVersion?: 2 | 3;
     /** New plans accept typed reference remapping before submission. */
     auxiliaryReferenceVersion?: 1;
     audioCacheVersion?: 1;

@@ -3,7 +3,7 @@ import { remapCompositePrompt, storyboardCompositeDirective, storyboardComposite
 import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 
 export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string,
-    sceneDigest?: (key: string) => string | undefined, legacyCompositeSlots = false, legacySceneIdentity = false) {
+    sceneDigest?: (key: string) => string | undefined, legacyCompositeSlots = false, legacySceneIdentity = false, legacyMirroredSlots = false) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
     // Validate the saved authoring-space witness once, before a legacy collage is
     // removed or a sheet/scene projection renumbers Pictures. Never apply those old
@@ -21,7 +21,7 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     const source = { ...cleaned, taskMode };
     // Remap the sheet from the full authored Picture space first. Only the final
     // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
-    const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest, legacySceneIdentity };
+    const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest, legacySceneIdentity, collapseMirroredSlots: !legacyMirroredSlots };
     const couldCompose = source.storyboardCompositeEnabled === true && String(taskMode || cleaned.mode || "ref2va").toLowerCase() === "ref2va";
     const authored = compileReferenceSubmission(project, source, couldCompose ? {} : sceneOptions);
     const composite = couldCompose ? storyboardCompositePlan(source, authored.authoredReferencePrompt === undefined ? undefined

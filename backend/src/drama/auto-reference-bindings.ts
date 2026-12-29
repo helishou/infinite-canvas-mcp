@@ -53,12 +53,18 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (selectionOf(candidate) !== selectionOf(known)) return false;
         if (roleOf(candidate) && roleOf(known) && roleOf(candidate) !== roleOf(known)) return false;
         // Explicit picture purposes remain separate; a missing legacy purpose can
-        // be enriched only with the exact node + media witness below.
+        // be enriched only with the exact asset or node + media witness below.
         const purposes = (row: Record<string, any>) => Array.isArray(row.picturePurpose) ? [...new Set(row.picturePurpose)].sort().join("|") : "";
         if (purposes(candidate) && purposes(known) && purposes(candidate) !== purposes(known)) return false;
-        if (identity && !knownIdentity) return Boolean(candidate.storageKey && candidate.sourceNodeId
-            && candidate.storageKey === known.storageKey && candidate.sourceNodeId === known.sourceNodeId);
-        if (!identity && knownIdentity) return false;
+        // Legacy projected rows can lack Subject/source-node fields altogether.
+        // The exact same formal asset + archived image is a witness for an
+        // otherwise compatible ordinary slot, not just a same-name/media guess.
+        if (identity !== knownIdentity && (!identity || !knownIdentity)) {
+            const exactMedia = Boolean(candidate.storageKey && candidate.storageKey === known.storageKey);
+            const exactAsset = Boolean(candidate.assetId && candidate.assetId === known.assetId);
+            const exactNode = Boolean(candidate.sourceNodeId && candidate.sourceNodeId === known.sourceNodeId);
+            if (!exactMedia || !(exactAsset || exactNode)) return false;
+        }
         return true;
     };
     for (const candidate of rows(incoming)) {
@@ -85,7 +91,7 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (!current) {
             // An old asset-only row cannot disambiguate several existing uses.
             // Do not invent a new anonymous slot at each automatic refresh.
-            if (!id && !identity && (direct.length > 1 || aliases.length > 1)) continue;
+            if (!identity && (direct.length > 1 || aliases.length > 1) && (!id || [...direct, ...aliases].some(row => pictureIdentity(row)))) continue;
             merged.push({ ...candidate });
             continue;
         }
@@ -93,6 +99,7 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (identity && !pictureIdentity(current)) {
             current.subjectId = candidate.subjectId;
             current.pictureBindingId = candidate.pictureBindingId;
+            if (!current.sourceNodeId && candidate.sourceNodeId) current.sourceNodeId = candidate.sourceNodeId;
         }
         // Exact formal identity can fill a missing purpose without changing
         // any explicitly authored purpose, image, or slot order.

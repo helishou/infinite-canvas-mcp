@@ -129,3 +129,23 @@ test("exact scene aliases use submission ordinals even while the server plan is 
     assert.deepEqual(composite.submittedThumbnails.map(t => t.bindingId), ["river", "copy", "layout"],
         "a local projection cannot guess the server's composed-sheet ordinals");
 });
+
+test("a repeated three-picture scene/cast list has three card thumbnails and three submitted slots", () => {
+    const first = [scene,
+        { ...scene, id: "actor", assetId: "actor", subjectId: "actor", role: "character_identity", storageKey: "image:actor" },
+        { ...scene, id: "dragon", assetId: "dragon", subjectId: "dragon", role: "character_turnaround", storageKey: "image:dragon" }];
+    const referenceBindings = [...first, ...first.map(row => ({ ...row, id: row.id + "-copy" }))];
+    const segment = { ...base, h3CharacterGroups: {}, referenceBindings,
+        referenceOrder: referenceBindings.map(row => row.id), prompt: "Use <Picture 4> <Picture 5> <Picture 6>." };
+    const card = project(segment);
+    assert.equal(card.thumbnails.length, 6, "authored historical numbering remains inspectable");
+    assert.deepEqual(card.cardThumbnails.map(t => [t.storageKey, t.aliasOrdinals]), [
+        ["image:river", [4]], ["image:actor", [5]], ["image:dragon", [6]],
+    ]);
+    assert.deepEqual(card.submittedThumbnails.map(t => [t.storageKey, t.ordinal]), [
+        ["image:river", 1], ["image:actor", 2], ["image:dragon", 3],
+    ]);
+    const compiled = compileReferenceSubmission({}, segment, { collapseSceneSlots: true });
+    assert.deepEqual(card.submittedThumbnails.map(t => t.storageKey), compiled.references.map(t => t.storageKey));
+    assert.equal(compiled.compiledPrompt, "Use <Picture 1> <Picture 2> <Picture 3>.");
+});

@@ -32,7 +32,7 @@ type RunHooks = {
 
 /** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
 export function projectH3Submission(
-    { project, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyAuxiliaryReferences }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean; legacySceneIdentity?: boolean; legacyAuxiliaryReferences?: boolean },
+    { project, segment, defaults, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyMirroredSlots, legacyAuxiliaryReferences }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean; legacySceneIdentity?: boolean; legacyMirroredSlots?: boolean; legacyAuxiliaryReferences?: boolean },
     params: Record<string, unknown>, aiConfigForAudioLimit: unknown, previous?: H3Segment,
 ) {
     if (project.h3BoundaryIndex && recordOf(segment.productionClipProjection).targetId &&
@@ -45,7 +45,7 @@ export function projectH3Submission(
     // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
     // 非 reference_to_video 模式上限 0。整个执行链不再写死 3/0。
     const selectedVideoModelForLimit = h3AudioModel(params, aiConfigForAudioLimit);
-    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity);
+    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots, legacySceneIdentity, legacyMirroredSlots);
     assertReferenceCompilation(compilation);
     const submittedCompilationReferences = compilation.references;
     const scenePrompt = h3ScenePrompt(project, segment, compilation);

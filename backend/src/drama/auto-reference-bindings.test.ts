@@ -146,3 +146,15 @@ test("matching formal slot fills missing purpose without replacing manual media 
     assert.equal(referenceBindingsChanged(existing, next), true);
     assert.deepEqual(mergeAutoReferenceBindings(next, incoming), next);
 });
+
+test("formal refresh enriches a complete legacy scene and cast list instead of appending it", () => {
+    const legacy = ["room", "actor", "dragon"].map((name, index) => binding("old-" + name, "image:" + name,
+        { assetId: name, role: index === 0 ? "scene" : "character_identity" }));
+    const incoming = legacy.map(row => ({ ...row, id: "formal-" + row.assetId, subjectId: row.assetId,
+        pictureBindingId: "picture-" + row.assetId, sourceNodeId: "node-" + row.assetId }));
+    const merged = mergeAutoReferenceBindings(legacy, incoming);
+    assert.deepEqual(merged.map(row => row.id), legacy.map(row => row.id));
+    assert.deepEqual(merged.map(row => row.pictureBindingId), incoming.map(row => row.pictureBindingId));
+    assert.deepEqual(mergeAutoReferenceBindings(merged, legacy), merged);
+    assert.deepEqual(mergeAutoReferenceBindings(merged, incoming), merged);
+});

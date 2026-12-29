@@ -873,3 +873,33 @@ test("formal binding purpose and subject names outrank donor catalog data and or
     ]);
     assert.deepEqual(result.issues.filter(issue => issue.severity === "error"), []);
 });
+
+test("a complete ordinary scene and cast mirror submits once with unchanged authored bindings and dialogue", () => {
+    const ref = (id: string, key: string, role: string, subjectId: string) => ({
+        id, assetId: id, label: id, mediaType: "image", enabled: true, usage: "reference",
+        storageKey: "image:" + key, role, subjectId,
+    });
+    const first = [ref("room", "room", "scene", "room-owner"), ref("actor", "actor", "character_identity", "actor-owner"),
+        ref("dragon", "dragon", "character_turnaround", "dragon-owner")];
+    const copies = first.map(row => ({ ...row, id: row.id + "-copy", assetId: row.assetId + "-copy" }));
+    const referenceBindings = [...first, ...copies];
+    const prompt = "Use <Picture 1>, <Picture 4>, <Picture 5>, <Picture 6>. Dialogue: <d><Picture 5></d>";
+    const clip = { taskMode: "ref2va", prompt, referenceBindings, referenceOrder: referenceBindings.map(row => row.id) };
+    const result = compileReferenceSubmission({}, clip, { collapseSceneSlots: true, collapseMirroredSlots: true });
+    assert.deepEqual(result.references.map(row => row.id), ["room", "actor", "dragon"]);
+    assert.deepEqual({ ...result.sceneReferenceAliases }, { "room-copy": "room", "actor-copy": "actor", "dragon-copy": "dragon" });
+    assert.equal(result.compiledPrompt, "Use <Picture 1>, <Picture 1>, <Picture 2>, <Picture 3>. Dialogue: <d><Picture 5></d>");
+    assert.equal(result.bindings.length, 6);
+    assert.equal(result.semanticPrompt, prompt);
+    const legacy = first.map(row => ({ ...row, subjectId: undefined, pictureBindingId: undefined }));
+    const formal = first.map(row => ({ ...row, id: row.id + "-formal", pictureBindingId: row.id + "-picture" }));
+    const ordered = compileReferenceSubmission({}, { ...clip, referenceBindings: [...legacy, ...formal],
+        referenceOrder: [...legacy, ...formal].map(row => row.id) }, { collapseSceneSlots: true, collapseMirroredSlots: true });
+    assert.equal(ordered.references.length, 3);
+    for (const override of [{ subjectId: "other-owner" }, { pictureBindingId: "other-look" }, { role: "blocking" },
+        { usage: "first_frame" }, { mediaBinding: "fixed_archive" }, { resultSelectionPolicy: { mode: "selected_result", resultId: "r" } }]) {
+        const changed = { ...clip, referenceBindings: referenceBindings.map(row => row.id === "actor-copy" ? { ...row, ...override } : row) };
+        const separate = compileReferenceSubmission({}, changed, { collapseSceneSlots: true, collapseMirroredSlots: true });
+        assert.ok(separate.references.some(row => row.id === "actor-copy"), JSON.stringify(override));
+    }
+});
