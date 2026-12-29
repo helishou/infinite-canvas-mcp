@@ -5,6 +5,14 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Video review rejects same-key, same-length archive replacement even if the catalog hash is unchanged; review posters and range reads are bound to verified bytes.
+
+- CLI project overview, selected final result and existing-media composition; reject an already queued composition and reuse the current final.
+
+- CLI episode/target director diagnostics and exact selected-take receipts; pause/resume an existing batch, repeated pause preserves state, retired batch cannot be paused again.
+
+- Studio submission detail: compare planned input with the exact selected take receipt; distinguish authored/compiled/provider prompt, ordered media and unresolved execution route.
+
 - Build and run the Canvas CLI checkout/diff/apply workflow on a temporary episode. Verify prompt-only edits, durable lost-response retry, immutable context and event-driven run watch.
 
 - Verify production_get(view=checkout) and a single atomic production_edit using per-Clip promptBasis and editOnly:true; a conflict rolls back all changes without reopening completed production.

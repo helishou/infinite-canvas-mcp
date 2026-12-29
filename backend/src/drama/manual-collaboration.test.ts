@@ -288,14 +288,27 @@ test('queued H3 resume and duplicate reuse the snapshot; explicit video retry ke
     f.stores.settings.set('ai.config', { videoModel: 'fixture::first' });
     const batch = await f.service.startBatch('ep', f.request);
     const beforeControl=f.events.replay().cursor;
-    f.service.pauseBatch('ep', batch.runId);
+    const express=(await import("express")).default;
+    const {registerDramaProductionRoutes}=await import("../server/drama-production-routes.js");
+    const {once}=await import("node:events");
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");
+    const app=express();app.use(express.json());registerDramaProductionRoutes(app,f.service);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async(action:string,runId=batch.runId)=>JSON.parse((await promisify(execFile)(process.execPath,[cli,"run",action,"--episode","ep","--run-id",runId],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:"http://127.0.0.1:"+(server.address() as any).port,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}})).stdout);
+    assert.equal((await invoke("pause")).run.status,"paused");
+    assert.equal((await invoke("pause")).run.pauseRequested,false);
+    assert.equal((await invoke("status")).run.runId,batch.runId);
     assert.ok(f.events.replay(beforeControl).events.some(event=>event.type==='drama-production.updated'&&event.entityId==='ep'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='paused'));
     f.stores.settings.set('ai.config', { videoModel: 'fixture::second' });
     const duplicate = await f.service.startBatch('ep', f.request);
     assert.equal(duplicate.status, 'paused');
     assert.deepEqual(duplicate.executionSnapshot, batch.executionSnapshot);
     const beforeResume=f.events.replay().cursor;
-    f.service.resumeBatch('ep', batch.runId);
+    assert.equal((await invoke("resume")).run.status,"pending");
     assert.ok(f.events.replay(beforeResume).events.some(event=>event.type==='drama-production.updated'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='pending'));
     await f.runner.runBatch('ep', batch.runId);
     await f.runner.runBatch('ep', batch.runId);
@@ -314,6 +327,7 @@ test('queued H3 resume and duplicate reuse the snapshot; explicit video retry ke
     const next = await f.service.startBatch('ep', { ...f.request, runId: 'fresh', idempotencyKey: 'fresh', expectedRevision: f.service.get('ep').revision });
     await f.runner.runBatch('ep', next.runId);
     assert.equal(f.service.getBatch('ep', next.runId)!.status, 'succeeded');
+
     assert.deepEqual(f.dispatched.map(item => item.model), ['fixture::first', 'fixture::second']);
     assert.notEqual(f.dispatched[1].clientTaskId, original.id);
     assert.notEqual(next.executionSnapshot!.targets[0].inputHash, batch.executionSnapshot!.targets[0].inputHash);
@@ -611,4 +625,17 @@ test('production preflight distinguishes partial and blocked without running wri
     assert.equal(bind.mock.callCount(), 0);
     assert.equal(push.mock.callCount(), 0);
     assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("retired production batch cannot be paused or resumed", async t=>{
+    const f=queuedH3Fixture(t);
+    f.stores.settings.set('ai.config',{videoModel:'fixture::first'});
+    const batch=await f.service.startBatch('ep',f.request);
+    assert.equal(batch.status,'pending');
+    f.service.pauseBatch('ep',batch.runId);
+    f.service.retireBatch('ep',batch.runId,'fixture retirement');
+    assert.throws(()=>f.service.pauseBatch('ep',batch.runId),/生产运行已结束/);
+    assert.throws(()=>f.service.resumeBatch('ep',batch.runId),/不能继续/);
+    assert.equal(f.service.getBatch('ep',batch.runId)?.status,'retired');
+    assert.equal(f.dispatched.length,0);
 });

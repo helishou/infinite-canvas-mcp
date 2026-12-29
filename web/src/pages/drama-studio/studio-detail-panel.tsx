@@ -35,7 +35,8 @@ import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
-import { previewStudioSubmission, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage } from "@/services/backend-api";
+import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
+import { StudioSubmissionDetail } from "./studio-submission-detail";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -2790,6 +2791,31 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     }, [panelSnapshot.target, promptBaseline, editPrompt, savingPrompt]);
     // A late preview must not overwrite a newer raw copy, draft or another Clip's clipboard.
     const pendingCopy = useRef<AbortController | null>(null);
+    const [submissionDetailOpen,setSubmissionDetailOpen]=useState(false);
+    const [submissionDetail,setSubmissionDetail]=useState<{preview:StudioSubmissionPreview|null;receipt:StudioSubmissionReceipt|null;error:string;loading:boolean}>({preview:null,receipt:null,error:"",loading:false});
+    const submissionDetailAbort=useRef<AbortController|null>(null);
+    const submissionDetailFocusGuard=useRef(false);
+    useLayoutEffect(()=>{
+        submissionDetailAbort.current?.abort();
+        setSubmissionDetailOpen(false);
+        submissionDetailFocusGuard.current=false;
+        return ()=>submissionDetailAbort.current?.abort();
+    },[ep.id,editingSegmentId,panelSnapshot.target?.revision,editPrompt]);
+    const openSubmissionDetail=async()=>{
+        const target=panelSnapshot.target;
+        if(!editingSegmentId||!target?.seg)return message.error(panelSnapshot.error||"本段画布尚未就绪");
+        submissionDetailAbort.current?.abort();
+        const abort=new AbortController();submissionDetailAbort.current=abort;
+        submissionDetailFocusGuard.current=true;
+        setSubmissionDetailOpen(true);setSubmissionDetail({preview:null,receipt:null,error:"",loading:true});
+        const result=await Promise.allSettled([
+            previewStudioSubmission(ep.id,{canvasId:target.canvasId,targetId:editingSegmentId,nodeId:target.nodeId,segmentId:target.canvasSegmentId,expectedCanvasRevision:target.revision,prompt:editPrompt},abort.signal),
+            fetchStudioSubmissionReceipt(ep.id,editingSegmentId,abort.signal)
+        ]);
+        if(abort.signal.aborted)return;
+        const errors=result.flatMap(item=>item.status==="rejected"?[item.reason instanceof Error?item.reason.message:String(item.reason)]:[]);
+        setSubmissionDetail({preview:result[0].status==="fulfilled"?result[0].value:null,receipt:result[1].status==="fulfilled"?result[1].value:null,error:errors.join("；"),loading:false});
+    };
     useLayoutEffect(() => () => pendingCopy.current?.abort(), [
         ep.id, ep.canvasId, editingSegmentId, panelSnapshot.target?.nodeId, panelSnapshot.target?.canvasSegmentId,
         panelSnapshot.target?.revision, editPrompt,
@@ -5379,6 +5405,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                         ) : null}
                                         <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(false)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-seg-copy-prompt>复制提示词</button>
                                         <button type="button" disabled={!editPrompt.trim()} title="按当前编辑内容预览提交正文和参考图编号" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(true)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-copy-submission>复制提交全文</button>
+                                        <button type="button" onMouseDown={e=>e.preventDefault()} onClick={()=>void openSubmissionDetail()} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-xs text-muted-foreground" data-studio-seg-submission-detail>查看提交内容</button>
                                         {onRestoreSegmentPrompt && <button type="button" disabled={savingPrompt || promptDirty} onClick={() => { void onRestoreSegmentPrompt(c.id).then(() => onChanged?.()).catch(error => message.error(studioEditFailure(error))); }} className="inline-flex h-7 items-center rounded-lg border border-border px-2 text-xs disabled:opacity-50" data-studio-seg-restore>恢复模型版本</button>}
                                         {/* 影策弹窗工具栏右侧主按钮「重新生成视频」：本地出片在画布，点了定位到本段画布 H3 节点。 */}
                                         <button type="button" disabled={!c.prompt || promptRefInvalid} onClick={() => { setSelected(new Set([c.id])); onOpenCanvas(c.id); }}
@@ -5398,7 +5425,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
                                 <div onBlur={event => {
                                     // Reference gestures save only their own operation. Keep a dirty prompt draft untouched.
-                                    if (!event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission], [data-studio-segment-reference-policy], [data-studio-seg-manage-refs], [data-studio-seg-upload-refs], [data-studio-ref-manage-modal]")) autosavePrompt();
+                                    if (!submissionDetailFocusGuard.current && !event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission], [data-studio-seg-submission-detail], [data-studio-submission-detail], [data-studio-segment-reference-policy], [data-studio-seg-manage-refs], [data-studio-seg-upload-refs], [data-studio-ref-manage-modal]")) autosavePrompt();
                                 }} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void handleSavePrompt(); } }} data-studio-prompt-editor-wrap>
                                 <RichPromptEditor
                                     value={editPrompt}
@@ -5598,6 +5625,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                     );
                 })() : null}
             </Modal>
+            <StudioSubmissionDetail open={submissionDetailOpen} onClose={()=>{submissionDetailAbort.current?.abort();setSubmissionDetailOpen(false);submissionDetailFocusGuard.current=false;}} {...submissionDetail} onCopy={()=>void copySegmentPrompt(true)} />
             {/* 参考图管理统一入口：本项目资产 / 本集分集图 / 上传，三者都写入画布 H3 段真实 referenceBindings */}
             <Modal
                 open={refManageOpen}

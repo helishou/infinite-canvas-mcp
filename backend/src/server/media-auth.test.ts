@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -76,6 +77,14 @@ test("review playback and range reads bind to the displayed archived video diges
     assert.equal(first.status, 206);
     assert.equal(first.headers.get("cache-control"), "no-store");
     assert.equal(await first.text(), "old");
+    // Tamper the archived bytes without changing the catalog or byte length.
+    // A previously displayed review URL must not serve these different bytes.
+    const file=media.meta(key)!.filePath;
+    assert.equal(Buffer.byteLength("badvideo!"),Buffer.byteLength("old video"));
+    fs.writeFileSync(file,"badvideo!");
+    const replaced=await fetch(reviewed,{headers:{range:"bytes=0-2"}});
+    assert.equal(replaced.status,409);assert.equal(await replaced.text(),"");
+
     const b = save("new video");
     const stale = await fetch(reviewed, { headers: { range: "bytes=0-2" } });
     assert.equal(stale.status, 409);

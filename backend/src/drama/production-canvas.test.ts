@@ -4248,10 +4248,20 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     await runner.prepareTargets("ep",f.episode.get("ep").revision,Array.from({length:9},(_,i)=>"segment:seg"+(i+1)),"prepare-nine");
     const app=express();app.use(express.json());
     const requests:string[]=[];let reopened=0;
-    app.use((req,_res,next)=>{if(req.path.startsWith("/drama/episodes/"))requests.push(req.method+" "+req.path);next();});
+    let responseBytes=0;
+    app.use((req,res,next)=>{
+        if(req.path.startsWith("/drama/episodes/")){
+            requests.push(req.method+" "+req.path);
+            const json=res.json.bind(res);
+            res.json=(value:unknown)=>{responseBytes+=Buffer.byteLength(JSON.stringify(value));return json(value);};
+        }
+        next();
+    });
     app.get("/plugins/mcp",(_req,res)=>res.json({ok:true,plugins:[]}));
     app.post("/mcp/observability/events",(_req,res)=>res.json({ok:true}));
     registerDramaProductionRoutes(app,f.episode,runner,undefined,f.events,undefined,()=>{reopened++;});
+    const {registerDramaManagementHttpRoutes}=await import("../server/drama-management-http-routes.js");
+    registerDramaManagementHttpRoutes(app,{db:f.db,stores:f.stores,events:f.events,renameEpisodeTitle:undefined});
     const server=app.listen(0,"127.0.0.1");await once(server,"listening");
     const url="http://127.0.0.1:"+(server.address() as any).port;
     const routes=registerBackendMcpHttpRoutes(app,{url,token:"fixture",port:0,origins:[]});
@@ -4314,6 +4324,9 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");
     const {fileURLToPath}=await import("node:url");const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
     const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,...args],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},maxBuffer:4*1024*1024})).stdout);
+    const project=await invoke(["project","inspect","--drama","drama"]);
+    assert.equal(project.project.drama.name,"Drama");assert.equal(project.production.total,2);
+    assert.equal(project.assetCoverage.coverage.dramaId,"drama");
     const workspace=path.join(f.directory,"cli-workspace");
     assert.equal((await invoke(["episode","checkout","--episode","ep","--dir",workspace])).editableClips,9);
     fs.writeFileSync(path.join(workspace,"clips/001/prompt.md"),directPromptForMerge("CLI 第一段"));
@@ -4321,6 +4334,68 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     assert.equal((await invoke(["diff",workspace])).changes.length,2);
     assert.equal((await invoke(["apply",workspace,"--edit-only"])).mediaAuthorized,false);
     const byCli=await snap();assert.match(byCli.clips[0].prompt,/CLI 第一段/);assert.match(byCli.clips[8].prompt,/CLI 第九段/);
+    const review=await invoke(["episode","review","--episode","ep","--target","seg9"]);
+    assert.equal(review.clips.length,1);assert.equal(review.clips[0].targetId,"seg9");assert.equal(review.semanticVerified,false);assert.equal(review.mediaSubmitted,false);
+    const originalSubmission=await invoke(["episode","submission","--episode","ep","--target","seg9"]);
+    assert.equal(originalSubmission.basis,"unavailable");
     assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
     console.log(JSON.stringify({checkoutCalls:1,applyCalls:1,clips:9,checkoutBytes:Buffer.byteLength(JSON.stringify(before)),receiptBytes:Buffer.byteLength(JSON.stringify(result))}));
+    // Opt-in A/B/C/D benchmark on the exact same fixture; no provider calls.
+    // Keep the default CI path small and do not assert noisy wall-clock targets.
+    if(process.env.CANVAS_EPISODE_BENCHMARK==="1"){
+        const results:Record<string,unknown>[]=[];
+        const base=url+"/drama/episodes/ep/production";
+        const payload=(i:number,group:string)=>directPromptForMerge("基准 "+group+" "+String(i).padStart(2,"0"));
+        const measure=async(group:string,work:()=>Promise<number>)=>{
+            requests.length=0;responseBytes=0;const started=performance.now();
+            const toolOutputBytes=await work();
+            results.push({group,backendCalls:requests.length,backendResponseBytes:responseBytes,toolOutputBytes,elapsedMs:Math.round(performance.now()-started)});
+            assert.equal(requests.length,group==="A"||group==="B"?18:2);
+        };
+        const readSingle=(i:number)=>({targetId:"seg"+i,view:"clip_workbench" as const,includeContext:true,includeRuntime:true});
+        const operation=(w:any,i:number,group:string)=>{
+            const wb=w.workbench??JSON.parse(w.chunk.text);
+            const input=wb.runtime.canvasInputs.find((row:any)=>row.targetId==="seg"+i);
+            assert.equal(wb.runtime.canvasAssociation.status,"resolved");
+            assert.ok(input?.nodeId&&input?.segmentId);
+            return {operationId:"benchmark-"+group+"-"+i,expectedRevision:w.revision,editOnly:true,ops:[{
+                type:"set_director_clip_prompt",nodeId:input.nodeId,segmentId:input.segmentId,canvasRevision:input.canvasRevision,
+                prompt:payload(i,group),confirmed:true,allowDirectClipEdit:true,reason:"Benchmark explicit edit only"}]};
+        };
+        await measure("A",async()=>{
+            let bytes=0;
+            for(let i=1;i<=9;i++){
+                const read=await call("production_get_workbench",readSingle(i));bytes+=Buffer.byteLength(JSON.stringify(read));
+                const receipt=await call("production_edit",operation(read.production,i,"A"));bytes+=Buffer.byteLength(JSON.stringify(receipt));
+            }
+            return bytes;
+        });
+        await measure("B",async()=>{
+            let bytes=0;
+            for(let i=1;i<=9;i++){
+                const read=await(await fetch(base+"?view=clip_workbench&targetIds=seg"+i+"&includeContext=true&includeRuntime=true&chunkBytes=32768")).json() as any;
+                bytes+=Buffer.byteLength(JSON.stringify(read));
+                const receipt=await post(operation(read.production,i,"B"));assert.equal(receipt.status,200);
+                bytes+=Buffer.byteLength(await receipt.text());
+            }
+            return bytes;
+        });
+        await measure("C",async()=>{
+            const snap=await call("production_get",{view:"checkout"});
+            const p=snap.production;
+            const receipt=await call("production_edit",{operationId:"benchmark-C",expectedRevision:p.revision,editOnly:true,ops:p.clips.map((clip:any,i:number)=>({
+                ...body.ops[i],expectedPromptBasis:clip.promptBasis,prompt:payload(i+1,"C")}))});
+            return Buffer.byteLength(JSON.stringify(snap))+Buffer.byteLength(JSON.stringify(receipt));
+        });
+        await measure("D",async()=>{
+            const dir=path.join(f.directory,"benchmark-workspace");
+            const checked=await invoke(["episode","checkout","--episode","ep","--dir",dir]);
+            for(let i=1;i<=9;i++)fs.writeFileSync(path.join(dir,"clips",String(i).padStart(3,"0"),"prompt.md"),payload(i,"D"));
+            const applied=await invoke(["apply",dir,"--edit-only"]);
+            return Buffer.byteLength(JSON.stringify(checked))+Buffer.byteLength(JSON.stringify(applied));
+        });
+        console.log("EPISODE_BENCHMARK "+JSON.stringify(results));
+        assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
+    }
+
 });
