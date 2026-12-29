@@ -4252,6 +4252,17 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 <button type="button" className="ml-auto underline" onClick={() => { setDirectorAuditOpen(false); const index = cards.findIndex(card => card.id === clip.targetId); if (index >= 0) guardPromptDiscard(() => openPromptSegment(index)); }}>查看本段</button>
                             </div>
                             <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义／画面未审核</p>
+                            {clip.selectedVideo?.sha256 && clip.selectedVideo.sampleTimesMs.length > 0 && <details className="mt-2 rounded border border-border p-2">
+                                <summary className="cursor-pointer text-xs">查看实际归档视频抽样 · {clip.selectedVideo.sampleTimesMs.length} 帧</summary>
+                                <p className="mt-1 text-[11px] text-muted-foreground">按本段正式镜头中点及媒体首尾附近取样；时间为请求位置，不能代替逐帧审核。{clip.selectedVideo.submitted?.model ? ` · ${clip.selectedVideo.submitted.model}` : ""}</p>
+                                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                                    {clip.selectedVideo.sampleTimesMs.map(ms => <figure key={ms}>
+                                        <img loading="lazy" className="aspect-video w-full rounded bg-black object-contain" alt={`请求时间 ${(ms / 1000).toFixed(2)} 秒预览`}
+                                            src={backendVideoPosterUrl(clip.selectedVideo!.storageKey, ms / 1000) + `&reviewSha256=${clip.selectedVideo!.sha256}`} />
+                                        <figcaption className="text-[10px] text-muted-foreground">{(ms / 1000).toFixed(2)}s</figcaption>
+                                    </figure>)}
+                                </div>
+                            </details>}
                             {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
                         </div>)}
                     </div>}

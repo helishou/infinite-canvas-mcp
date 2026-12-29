@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import { createHash } from "node:crypto";
 import { compileReferenceSubmission, noDialogue } from "@basketikun/canvas-agent/reference-contract";
@@ -78,12 +79,35 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
             if (target && project) for (const warning of writerQualityWarnings(prompt,references.length)) add("PROMPT_DIRECTOR_QUALITY","warning",warning);
         }
         const selectionKey = target?.clip.resultStorageKey ? String(target.clip.resultStorageKey) : "";
+        const media = selectionKey ? stores.media.meta(selectionKey) : null;
+        const take = target ? selectedH3Take(target.clip) : undefined;
+        const candidateLog = typeof take?.generationLogId === "string" ? stores.logs.get(take.generationLogId) : null;
+        const log = candidateLog && target && candidateLog.status === "success" && candidateLog.projectId === canvasId
+            && candidateLog.nodeId === target.nodeId && candidateLog.segmentId === target.segmentId
+            && candidateLog.outputs.some(output => output.storageKey === selectionKey) ? candidateLog : null;
+        // Frame samples are requested positions, not proof that every frame or
+        // the planned cut survived generation. Never invent a media duration.
+        const actualMs = media?.mimeType.startsWith("video/") && Number(media.durationMs)>0 ? Number(media.durationMs) : null;
+        const sampleTimes = new Set<number>();
+        if (actualMs !== null) {
+            sampleTimes.add(0);
+            let elapsed=0;
+            for (const shot of timing?.shots || []) {
+                const midpoint=Math.round((elapsed+shot.duration/2)*1000);
+                if (midpoint>=0 && midpoint<actualMs) sampleTimes.add(midpoint);
+                elapsed += shot.duration;
+            }
+            sampleTimes.add(Math.max(0,Math.floor(actualMs)-100));
+        }
         const inputFingerprint = target ? stableH3Fingerprint({targetId,shots:timing?.shots.map(s=>({id:s.id,source:s.sourceShot})),prompt,references}) : null;
         return [{targetId,clipNumber:numbering.get(targetId)??index+1,nodeId:target?.nodeId||null,segmentId:target?.segmentId||null,
             duration:timing?.duration??null,shotIds:timing?.shots.map(shot=>shot.id)??[],promptSha256:prompt ? createHash("sha256").update(prompt).digest("hex"):null,
             inputFingerprint, references, issues, technicalStatus:issues.some(issue=>issue.severity==="error")?"blocked":issues.length?"needs_review":"no_static_findings",
             semanticReview:"not_reviewed" as const,visualReview:"not_reviewed" as const,
-            selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:selectedVideoArchiveDigest(stores.media.meta(selectionKey)),state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown"}:null}];
+            selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:selectedVideoArchiveDigest(media),state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
+                durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,
+                submitted:log?{model:log.model??null,workflow:log.workflow??null,taskId:log.runtimeTaskId??null,
+                    promptSha256:log.prompt?createHash("sha256").update(log.prompt).digest("hex"):null}:null}:null}];
     });
     clips.sort((a,b)=>a.clipNumber-b.clipNumber);
     return {episodeId,productionRevision:production.revision,canvasRevision:project?.revision??null,sourceHash:director.sourceHash,

@@ -646,3 +646,23 @@ test("director prompt audit reads exact current episode targets, reports unknown
     assert.deepEqual(db.getCanvasProject("canvas"),before);
     assert.equal(service.getForRead("ep").revision,revision);
 });
+
+test("director evidence samples actual archived selected take without proposing or creating a generation", async t => {
+    const { db, production, stores } = await fixture(t,true,{},[],true);
+    const media = stores.media.store(Buffer.from("archived test video"),{name:"selected.mp4",mimeType:"video/mp4",category:"output",durationMs:4200});
+    const now=new Date().toISOString();
+    const log=db.createGenerationLog({projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success",platform:"h3",model:"real-test",workflow:"test-route",
+        prompt:"submitted",runtimeTaskId:"old-task",outputs:[{storageKey:media.storageKey}],references:[],inputCounts:{},params:{},startedAt:now,durationMs:1});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch:{
+        resultStorageKey:media.storageKey,result:"/media/"+media.storageKey,status:"success",generationLogId:log.id,results:[{storageKey:media.storageKey,generationLogId:log.id,taskId:"old-task"}],
+    }}],{runtimeWrite:true});
+    const report=await(await fetch(production+"/director-prompt-audit?targetId=bound")).json() as any;
+    const take=report.clips[0].selectedVideo;
+    assert.equal(take.sha256,media.sha256);
+    assert.equal(take.durationMs,4200);
+    assert.deepEqual(take.sampleTimesMs,[0,1250,3750,4100]);
+    assert.equal(take.submitted.model,"real-test");
+    assert.equal(take.generationLogId,log.id);
+    assert.equal(report.mediaSubmitted,false);
+    assert.equal(stores.tasks.list().length,0);
+});

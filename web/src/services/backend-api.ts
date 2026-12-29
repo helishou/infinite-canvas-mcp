@@ -779,7 +779,7 @@ export type DirectorPromptReport = {
         semanticReview: "not_reviewed"; visualReview: "not_reviewed";
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
-        selectedVideo: { storageKey: string; state: string; sha256: string | null } | null }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
 };
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",
