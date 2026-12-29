@@ -38,6 +38,7 @@ import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
 import { StudioVisualReview } from "./studio-visual-review";
+import { StudioTakeComparison } from "./studio-take-comparison";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -2754,6 +2755,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const [versionRead, setVersionRead] = useState<{ owner: string; rows: StudioSegmentVersion[]; error?: string }>();
     const [versionReload, setVersionReload] = useState(0);
     const [previewVersion, setPreviewVersion] = useState<StudioSegmentVersion | null>(null);
+    const [compareTake, setCompareTake] = useState(false);
+    const [previewTakeOwner, setPreviewTakeOwner] = useState<string | null>(null);
+    const takePreviewFocusGuard = useRef(false);
     /** 预览来源是改编前遗留 Clip 时，弹窗标题不能冒充「第 N 段」。 */
     const [previewLegacy, setPreviewLegacy] = useState(false);
     const [versionsExpanded, setVersionsExpanded] = useState(false);
@@ -2913,9 +2917,21 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         }
     };
     const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
-    const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
+    const takeOwner = JSON.stringify([backendUrl, ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id]);
+    const versionOwner = JSON.stringify([takeOwner, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
     const activeVersionRead = versionRead?.owner === versionOwner ? versionRead : undefined;
     const segmentVersions = listPlayableSegmentVersions(activeVersionRead?.rows ?? []);
+    const activeTakes = segmentVersions.filter(row => row.current);
+    const currentTake = activeTakes.length === 1 ? activeTakes[0] : undefined;
+    const activePreviewVersion = previewTakeOwner === takeOwner || previewLegacy ? previewVersion : null;
+    const previewedTake = !previewLegacy && activePreviewVersion ? segmentVersions.find(row => row.id === activePreviewVersion.id && row.storageKey === activePreviewVersion.storageKey) : undefined;
+    useEffect(() => {
+        if (previewVersion && !previewLegacy && previewTakeOwner !== takeOwner) {
+            setPreviewVersion(null); setCompareTake(false); takePreviewFocusGuard.current = false;
+        }
+    }, [previewVersion, previewLegacy, previewTakeOwner, takeOwner]);
+    const canCompareTake = Boolean(previewedTake && currentTake && previewedTake.id !== currentTake.id);
+    const comparingTake = canCompareTake && compareTake ? previewedTake : undefined;
     const versionsError = activeVersionRead?.error ?? "";
     const versionsLoading = Boolean(editingSegmentId && !activeVersionRead);
     useEffect(() => {
@@ -3355,7 +3371,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         if (switching) {
             setRefEditIssue(""); setReplacement(null); setRefManageOpen(false);
             // 切段同帧清掉上一段的异步读数（effect 在提交后才跑），否则首帧旧列表配新段标题闪一次。
-            setVersionRead(undefined); setPreviewVersion(null);
+            setVersionRead(undefined); setPreviewVersion(null); setCompareTake(false); takePreviewFocusGuard.current = false;
             setSegmentVoices([]); setVoiceTruth(null); setVoicesError("");
             setRefTruth(null); setRefError(""); setRefLoading(true);
         }
@@ -5428,7 +5444,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
                                 <div onBlur={event => {
                                     // Reference gestures save only their own operation. Keep a dirty prompt draft untouched.
-                                    if (!submissionDetailFocusGuard.current && !event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission], [data-studio-seg-submission-detail], [data-studio-submission-detail], [data-studio-segment-reference-policy], [data-studio-seg-manage-refs], [data-studio-seg-upload-refs], [data-studio-ref-manage-modal]")) autosavePrompt();
+                                    if (!submissionDetailFocusGuard.current && !takePreviewFocusGuard.current && !event.relatedTarget?.closest("[data-studio-version-preview], [data-studio-version-preview-modal], [data-studio-seg-copy-prompt], [data-studio-seg-copy-submission], [data-studio-seg-submission-detail], [data-studio-submission-detail], [data-studio-segment-reference-policy], [data-studio-seg-manage-refs], [data-studio-seg-upload-refs], [data-studio-ref-manage-modal]")) autosavePrompt();
                                 }} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void handleSavePrompt(); } }} data-studio-prompt-editor-wrap>
                                 <RichPromptEditor
                                     value={editPrompt}
@@ -5554,7 +5570,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                 {(versionsExpanded ? segmentVersions : segmentVersions.slice(0, SEGMENT_VERSION_LIMIT)).map((v) => {
                                                     // 影策 take-list.tsx:83-84、114：预览态徽标只标真正被预览的那条。
                                                     // 本地真值=previewVersion（独立预览弹窗正展示的版本），不切换当前版本，徽标如实表示「此版本正在预览」，不伪造行内切换。
-                                                    const previewing = previewVersion?.id === v.id;
+                                                    const previewing = activePreviewVersion?.id === v.id;
                                                     // 只在画布 Clip results[] 里留存的版本没有生成日志，如实标「画布留存」。
                                                     const metaNote = [v.canvasKept ? "画布留存" : "", v.current ? "当前" : "", v.previewOnlyReason].filter(Boolean).join(" · ");
                                                     return (
@@ -5593,7 +5609,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                             <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400" data-studio-version-preview-badge>预览中</span>
                                                         ) : null}
                                                         {v.url ? (
-                                                            <button type="button" aria-pressed={previewing} aria-label={`预览 V${v.version ?? ""}，不切换当前版本`} onClick={() => { setPreviewLegacy(false); setPreviewVersion(v); }} className="flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted" data-studio-version-preview>
+                                                            <button type="button" aria-pressed={previewing} aria-label={`预览 V${v.version ?? ""}，不切换当前版本`} onMouseDown={e => e.preventDefault()} onClick={() => { takePreviewFocusGuard.current = true; setPreviewLegacy(false); setCompareTake(false); setPreviewTakeOwner(takeOwner); setPreviewVersion(v); }} className="flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted" data-studio-version-preview>
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
@@ -5729,20 +5745,24 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
             </Modal>
             {/* 段视频版本独立预览弹窗（真实 backendMediaUrl 视频流，不造假缩略图） */}
             <Modal
-                open={Boolean(previewVersion)}
+                open={Boolean(activePreviewVersion)}
+                afterOpenChange={open => { if (!open) takePreviewFocusGuard.current = false; }}
                 destroyOnHidden
                 onCancel={() => setPreviewVersion(null)}
                 footer={<button type="button" onClick={() => setPreviewVersion(null)} className="h-8 rounded-md bg-primary px-3 text-xs text-primary-foreground">关闭</button>}
-                title={previewLegacy ? `改编前 Clip · ${previewVersion?.version ? `V${previewVersion.version}` : "历史版本"} 预览` : previewVersion?.version ? `第 ${editIdx !== null ? editIdx + 1 : ""} 段 · V${previewVersion.version} 预览` : "视频版本预览"}
-                width={800}
+                title={previewLegacy ? `改编前 Clip · ${activePreviewVersion?.version ? `V${activePreviewVersion.version}` : "历史版本"} 预览` : activePreviewVersion?.version ? `第 ${editIdx !== null ? editIdx + 1 : ""} 段 · V${activePreviewVersion.version} 预览` : "视频版本预览"}
+                width={comparingTake && currentTake && comparingTake.id !== currentTake.id ? 1040 : 800}
                 centered
                 data-studio-version-preview-modal
             >
-                {previewVersion?.url ? (
-                    <video key={previewVersion.url} src={previewVersion.url} controls playsInline preload="metadata" className="w-full rounded-lg bg-black" />
+                {canCompareTake && <button type="button" aria-pressed={Boolean(comparingTake)} onClick={() => setCompareTake(v => !v)} className="mb-3 rounded-md border border-border px-3 py-1.5 text-xs font-medium hover:bg-muted" data-studio-take-compare-toggle>{comparingTake ? "单独预览历史版" : "与当前选片对照"}</button>}
+                {comparingTake && currentTake && comparingTake.id !== currentTake.id ? (
+                    <StudioTakeComparison key={JSON.stringify([versionOwner,currentTake.id,comparingTake.id])} selected={currentTake} historical={comparingTake} inputOutdated={Boolean(editingCard?.videoInputOutdated)} />
+                ) : activePreviewVersion?.url ? (
+                    <video key={activePreviewVersion.url} src={activePreviewVersion.url} controls playsInline preload="metadata" className="w-full rounded-lg bg-black" />
                 ) : null}
-                {previewVersion ? (
-                    <p className="mt-2 text-[11px] text-muted-foreground" title={previewVersion.taskMode ? `生成模式：${previewVersion.taskMode}` : undefined}>{prettyModelName(previewVersion.model) || "未知模型"} · {previewVersion.startedAt ? new Date(previewVersion.startedAt).toLocaleString("zh-CN", { hour12: false }) : ""}</p>
+                {activePreviewVersion && !comparingTake ? (
+                    <p className="mt-2 text-[11px] text-muted-foreground" title={activePreviewVersion.taskMode ? `生成模式：${activePreviewVersion.taskMode}` : undefined}>{prettyModelName(activePreviewVersion.model) || "未知模型"} · {activePreviewVersion.startedAt ? new Date(activePreviewVersion.startedAt).toLocaleString("zh-CN", { hour12: false }) : ""}</p>
                 ) : null}
             </Modal>
             {/* 参考卡「查看大图」：点右上角放大镜打开，原图按视口缩放，不跳转、不改数据。 */}

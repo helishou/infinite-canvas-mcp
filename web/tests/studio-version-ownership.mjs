@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 
 const source = {
     shots: [{ id: "S1", duration_frames: 48, visual: "镜头一" }, { id: "S2", duration_frames: 48, visual: "镜头二" }, { id: "S3", duration_frames: 48, visual: "镜头三" }],
@@ -20,6 +21,8 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
+    const mediaFixture = color => execFileSync("ffmpeg", ["-v","error","-f","lavfi","-i",`color=c=${color}:s=160x90:r=4:d=2`,"-threads","1","-c:v","libvpx","-f","webm","pipe:1"]);
+    const videoCurrent=mediaFixture("darkcyan"), videoOther=mediaFixture("darkorange");
     const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[], repairEdits=[], repairQueues=[];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
@@ -37,6 +40,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     ];
     const secondClip = nodes[1].metadata.segments[0];
     secondClip.prompt = stored;
+    secondClip.inputOutdated = true;
     secondClip.generationLogId = "log-A2";
     secondClip.results = [
         { storageKey: currentKey("A2"), generationLogId: "log-A2-later" },
@@ -51,9 +55,10 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => window.copied.push(text) } });
     });
     const logs = [
-        { ...log("A2", "2026-01-04T10:00:00Z"), id: "log-A2-later" },
-        log("A2", "2026-01-03T10:00:00Z"),
-        { ...log("A2", "2026-01-01T10:00:00Z"), id: "log-detached", runtimeTaskId: undefined },
+        { ...log("A2", "2026-01-04T10:00:00Z"), id: "log-A2-later", params: { submission: { authoredPrompt: "Later archived authored", compiledPrompt: "Compiled unchanged" } } },
+        { ...log("A2", "2026-01-03T10:00:00Z"), params: { submission: { authoredPrompt: "Current archived authored", compiledPrompt: "Compiled unchanged" }, providerSubmission: {prompt: "Wire current"} } },
+        { ...log("A2", "2026-01-01T10:00:00Z"), id: "log-detached", runtimeTaskId: undefined,
+            outputs: [{ mimeType: "video/mp4", storageKey: "video:historical-distinct", durationMs: 5200 }] },
         { ...log("A2", "2026-01-05T10:00:00Z"), id: "log-failed", status: "failed" },
         log("A1", "2026-01-02T10:00:00Z"),
     ];
@@ -128,7 +133,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
             const filter = url.searchParams.get("nodeId");
             return route.fulfill({ json: { ok: true, logs: filter ? logs.filter(row => row.nodeId === filter) : logs } });
         }
-        if (url.pathname.startsWith("/media/")) return route.fulfill({ status: 404 });
+        if (url.pathname.startsWith("/media/")) {
+            const key=decodeURIComponent(url.pathname.slice("/media/".length));
+            if(key==="video:A2" || key==="video:historical-distinct") return route.fulfill({contentType:"video/webm",body:key==="video:A2"?videoCurrent:videoOther});
+            return route.fulfill({ status: 404 });
+        }
         return route.fallback();
     });
     await page.goto(origin + "/tests/studio-version-ownership.html?dramaId=demo&episodeId=ep0&theme=" + theme, { waitUntil: "commit" });
@@ -210,8 +219,47 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const later = page.locator('[data-studio-version="log-A2-later"]');
     await later.getByRole("button", { name: "设为当前" }).waitFor();
     assert.equal(await later.getByText("当前", { exact: true }).count(), 0);
+    const readsBeforeComparison = reads.slice();
     const editor = page.locator("[data-studio-seg-prompt-input]");
     await editor.fill(draft);
+    await later.locator("[data-studio-version-preview]").click();
+    const toggle = page.locator("[data-studio-take-compare-toggle]");
+    await toggle.click();
+    const comparison = page.locator("[data-studio-take-comparison]");
+    await comparison.getByText("两份回执指向同一归档视频", {exact:true}).waitFor();
+    await comparison.getByText("当时编辑正文：不同", {exact:true}).waitFor();
+    await comparison.getByText("当时编译正文：相同", {exact:true}).waitFor();
+    await comparison.getByText("记录的引擎正文：未记录，无法核对", {exact:true}).waitFor();
+    await comparison.getByText("当前选片仍来自旧输入，现行制作稿已修改。", {exact:true}).waitFor();
+    assert.equal(await comparison.locator("video").count(),1,"same file should only load one player");
+    for (const details of await comparison.locator("summary").all()) await details.click();
+    await comparison.getByText("Current archived authored", {exact:true}).waitFor();
+    await comparison.getByText("Later archived authored", {exact:true}).waitFor();
+    await toggle.click();
+    assert.equal(await comparison.count(),0);
+    await page.getByRole("dialog").last().getByRole("button",{name:"关闭",exact:true}).click();
+    await page.locator("[data-studio-version-preview-modal]").waitFor({state:"hidden"});
+    assert.equal(restores.length,0,"comparison cannot select or save");
+    assert.equal(receiptReads.length,0,"reuse existing history receipts without additional reads");
+    await second.getByText("当前",{exact:true}).waitFor();
+    await detached.locator("[data-studio-version-preview]").click();
+    await page.locator("[data-studio-take-compare-toggle]").click();
+    await comparison.getByText("两份回执指向不同归档视频", {exact:true}).waitFor();
+    assert.equal(await comparison.locator("video").count(),2,"different archive keys get separate players");
+    await comparison.locator("video").evaluateAll(async videos => {
+        for(const video of videos) {
+            if(video.readyState===0) await new Promise((resolve,reject)=>{video.addEventListener("loadedmetadata",resolve,{once:true});video.addEventListener("error",reject,{once:true});});
+            if(!Number.isFinite(video.duration) && video.duration!==Infinity) throw Error("fixture media did not decode");
+        }
+    });
+    assert.match(await comparison.locator("video").nth(0).getAttribute("src"),/A2/);
+    assert.match(await comparison.locator("video").nth(1).getAttribute("src"),/historical-distinct/);
+    await comparison.getByText("5.2 秒",{exact:true}).waitFor();
+    await page.getByRole("dialog").last().getByRole("button",{name:"关闭",exact:true}).click();
+    await page.locator("[data-studio-version-preview-modal]").waitFor({state:"hidden"});
+    assert.equal(restores.length,0);
+    assert.deepEqual(reads,readsBeforeComparison,"comparison reuses the open history and does not refetch episode or history");
+    assert.ok(await editor.evaluate(el => (el.value || el.textContent)?.includes("Draft")), "compare preserves unsaved prompt");
     const copySubmission = page.locator("[data-studio-seg-copy-submission]");
     await copySubmission.click();
     await page.waitForFunction(() => window.copied.length === 1);

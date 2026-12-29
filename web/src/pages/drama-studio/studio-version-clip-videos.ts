@@ -52,3 +52,30 @@ export function buildClipVideoRows(
 export function listPlayableSegmentVersions<T extends { storageKey: string; url: string; version: number | null; canvasKept?: boolean }>(rows: readonly T[]): T[] {
     return rows.filter((row) => Boolean(row.storageKey && row.url && (row.version !== null || row.canvasKept)));
 }
+
+export type TakePromptEvidence = { authoredPrompt?: string; compiledPrompt?: string; providerPrompt?: string };
+
+/** Exact saved input; absence is not a match, and a storageKey is not a take ID. */
+export function takePromptEvidence(log: { prompt?: string; params?: Record<string, unknown> }): TakePromptEvidence {
+    const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+    const params = object(log.params);
+    const submission = object(params.submission);
+    const provider = object(params.providerSubmission);
+    const text = (value: unknown) => typeof value === "string" && value.trim() ? value : undefined;
+    return {
+        authoredPrompt: text(submission?.authoredPrompt),
+        compiledPrompt: text(submission?.compiledPrompt),
+        providerPrompt: text(provider?.prompt),
+    };
+}
+
+export function compareTakeEvidence(a: { storageKey: string; evidence?: TakePromptEvidence }, b: { storageKey: string; evidence?: TakePromptEvidence }) {
+    const compare = (left?: string, right?: string): "same" | "different" | "unavailable" =>
+        left === undefined || right === undefined ? "unavailable" : left === right ? "same" : "different";
+    return {
+        sameStorage: Boolean(a.storageKey && a.storageKey === b.storageKey),
+        authoredPrompt: compare(a.evidence?.authoredPrompt, b.evidence?.authoredPrompt),
+        compiledPrompt: compare(a.evidence?.compiledPrompt, b.evidence?.compiledPrompt),
+        providerPrompt: compare(a.evidence?.providerPrompt, b.evidence?.providerPrompt),
+    };
+}

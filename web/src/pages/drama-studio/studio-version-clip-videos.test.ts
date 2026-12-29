@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildClipVideoRows, formatClipDuration, listPlayableSegmentVersions, type ClipVideoRow } from "./studio-version-clip-videos";
+import { compareTakeEvidence, takePromptEvidence, buildClipVideoRows, formatClipDuration, listPlayableSegmentVersions, type ClipVideoRow } from "./studio-version-clip-videos";
 import type { ClipVideoTruth, CompareClipVideoDiff } from "@/services/backend-api";
 
 const clip = (clipId: string, storageKey: string, durationMs: number | null, title = clipId): ClipVideoTruth => ({
@@ -62,4 +62,14 @@ test("本段视频版本排除失败、取消和运行中的尝试，保留原�
     assert.deepEqual(listPlayableSegmentVersions(rows), [v19, v18, kept]);
     assert.deepEqual(listPlayableSegmentVersions([failed]), []);
     assert.equal(rows.length, 7, "保留底层任务记录");
+});
+
+test("同一归档的不同生成回执保留各自正文；未知不代表相同", () => {
+    const a = takePromptEvidence({ params: { submission: { authoredPrompt: "  old  ", compiledPrompt: "compiled A" }, providerSubmission: {prompt: "wire A"} } });
+    const b = takePromptEvidence({ params: { submission: { authoredPrompt: "new", compiledPrompt: "compiled A" } } });
+    assert.equal(a.authoredPrompt, "  old  ");
+    assert.deepEqual(compareTakeEvidence({storageKey:"video:same",evidence:a},{storageKey:"video:same",evidence:b}),
+        {sameStorage:true,authoredPrompt:"different",compiledPrompt:"same",providerPrompt:"unavailable"});
+    assert.deepEqual(compareTakeEvidence({storageKey:"video:one",evidence:takePromptEvidence({prompt:"legacy"})},{storageKey:"video:two",evidence:a}),
+        {sameStorage:false,authoredPrompt:"unavailable",compiledPrompt:"unavailable",providerPrompt:"unavailable"});
 });

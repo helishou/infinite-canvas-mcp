@@ -1,3 +1,4 @@
+import { takePromptEvidence, type TakePromptEvidence } from "./studio-version-clip-videos";
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
@@ -377,6 +378,8 @@ export type StudioSegmentVersion = {
     canvasKept?: boolean;
     /** A playable archived log without its required runtime task can only be previewed. */
     previewOnlyReason?: string;
+    /** Only the archived log of this take, never current editor text. */
+    evidence?: TakePromptEvidence;
 };
 
 /** Bind the current badge to a receipt, never to every row sharing the same file.
@@ -1929,6 +1932,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 status: String(log.status || ""),
                 error: log.error ? String(log.error) : "",
                 source: deriveGenerationSource(log),
+                ...(success ? { evidence: takePromptEvidence(log) } : {}),
                 ...(success && !log.runtimeTaskId ? { previewOnlyReason: "仅可预览：此版本没有关联生成任务" } : {}),
                 storageKey,
                 url: storageKey ? backendMediaUrl(storageKey) : "",
