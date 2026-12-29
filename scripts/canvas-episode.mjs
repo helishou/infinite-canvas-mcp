@@ -87,37 +87,55 @@ async function apply(dir, api) {
     } else {
         const edits = changes(dir, initial);
         if (!edits.length) return { ok: true, changed: 0 };
-        const current = await inspect(api, initial.episodeId, edits.map(e => e.clip.clipId).join(','));
-        if (current.projectId !== initial.projectId) throw new Error('分集已更换画布');
-        const now = new Map(current.clips.map(c => [c.clipId, c]));
-        const updates = [], conflicts = [];
-        for (const { clip, prompt } of edits) {
-            const latest = now.get(clip.clipId);
-            if (!latest || !['nodeId', 'segmentId', 'shotId', 'shots', 'references', 'duration']
-                .every(key => isDeepStrictEqual(latest[key], clip[key]))) conflicts.push(clip.clipId);
-            else if (normalize(latest.prompt) === prompt) clip.prompt = prompt;
-            else if (latest.prompt !== clip.prompt) conflicts.push(clip.clipId);
-            else updates.push({ clipId: clip.clipId, prompt });
+        // New Backend supplies the same per-Clip authoring basis as the
+        // installed CLI. Only old on-disk workspaces use the legacy read-and-
+        // rebase path, retaining exact response-loss semantics.
+        const hasBasis=edits.every(({clip})=>/^[a-f0-9]{64}$/.test(clip.promptBasis||""));
+        if(hasBasis){
+            tx={episodeId:initial.episodeId,operationId:randomUUID(),productionRevision:initial.productionRevision,
+                canvasRevision:initial.canvasRevision,updates:edits.map(({clip,prompt})=>({clipId:clip.clipId,prompt,promptBasis:clip.promptBasis}))};
+            fs.writeFileSync(file,JSON.stringify(tx),{flag:"wx",mode:0o600});
+        }else{
+            const current = await inspect(api, initial.episodeId, edits.map(e => e.clip.clipId).join(','));
+            if (current.projectId !== initial.projectId) throw new Error('分集已更换画布');
+            const now = new Map(current.clips.map(c => [c.clipId, c]));
+            const updates = [], conflicts = [];
+            for (const { clip, prompt } of edits) {
+                const latest = now.get(clip.clipId);
+                if (!latest || !['nodeId', 'segmentId', 'shotId', 'shots', 'references', 'duration', 'selectedVideoModel', 'h3ParameterOverrides']
+                    .every(key => isDeepStrictEqual(latest[key], clip[key]))) conflicts.push(clip.clipId);
+                else if (normalize(latest.prompt) === prompt) clip.prompt = prompt;
+                else if (latest.prompt !== clip.prompt) conflicts.push(clip.clipId);
+                else updates.push({ clipId: clip.clipId, prompt });
+            }
+            if (conflicts.length) throw new Error('正文或依赖已改变，保留本地稿：' + conflicts.join(', '));
+            if (!updates.length) {
+                save(dir, initial);
+                return { ok: true, changed: 0 };
+            }
+            tx = { episodeId: initial.episodeId, operationId: randomUUID(),
+                productionRevision: current.productionRevision, canvasRevision: current.canvasRevision, updates };
+            fs.writeFileSync(file, JSON.stringify(tx), { flag: 'wx', mode: 0o600 });
         }
-        if (conflicts.length) throw new Error('正文或依赖已改变，保留本地稿：' + conflicts.join(', '));
-        if (!updates.length) {
-            save(dir, initial);
-            return { ok: true, changed: 0 };
-        }
-        tx = { episodeId: initial.episodeId, operationId: randomUUID(),
-            productionRevision: current.productionRevision, canvasRevision: current.canvasRevision, updates };
-        fs.writeFileSync(file, JSON.stringify(tx), { flag: 'wx', mode: 0o600 });
     }
     if (tx.episodeId !== initial.episodeId || !tx.operationId) throw new Error('待确认操作不属于本分集');
-    const updates = tx.updates.map(({ clipId, prompt }) => {
+    const updates = tx.updates.map(({ clipId, prompt,promptBasis }) => {
         const clip = initial.clips.find(c => c.clipId === clipId);
         if (!clip || !prompt?.trim()) throw new Error('待确认操作的片段或正文无效');
-        return { clip, prompt };
+        if(promptBasis&&promptBasis!==clip.promptBasis){
+            // A prior successful apply may have written the new snapshot but
+            // not yet removed the pending file. Only the original saved
+            // receipt can prove this is such a replay.
+            const saved=read(regular(dir,snapshot)).lastReceipt;
+            if(saved?.operationId!==tx.operationId||normalize(clip.prompt)!==normalize(prompt))throw new Error("待确认操作的正文基线已变化");
+        }
+        return { clip, prompt,promptBasis };
     });
     const body = { operationId: tx.operationId, expectedRevision: tx.productionRevision,
-        ops: updates.map(({ clip, prompt }) => ({
-            type: 'set_director_clip_prompt', shotId: clip.shotId, prompt,
-            canvasRevision: tx.canvasRevision, confirmed: true, allowDirectClipEdit: true,
+        ops: updates.map(({ clip, prompt,promptBasis }) => ({
+            type: 'set_director_clip_prompt', prompt,
+            ...(promptBasis?{nodeId:clip.nodeId,segmentId:clip.segmentId,expectedPromptBasis:promptBasis}:{shotId:clip.shotId,canvasRevision:tx.canvasRevision}),
+            confirmed: true, allowDirectClipEdit: true,
             reason: '分集工作区批量保存正文',
         })) };
     let result;
@@ -130,7 +148,7 @@ async function apply(dir, api) {
     }
     if (!result.ok || result.operationId !== tx.operationId || result.count !== updates.length)
         throw new Error('未确认保存结果，保留原操作 ' + tx.operationId);
-    for (const { clip, prompt } of updates) clip.prompt = prompt;
+    for (const { clip, prompt } of updates) {clip.prompt=prompt;delete clip.promptBasis;}
     save(dir, initial, result);
     fs.unlinkSync(file);
     return { ...result, changed: updates.length, remaining: changes(dir, initial).map(x => x.file) };

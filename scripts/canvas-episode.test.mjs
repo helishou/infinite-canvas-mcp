@@ -131,3 +131,18 @@ test('pending data for another episode is refused without calling the API or del
   assert.equal(requests, 0);
   assert.equal(fs.existsSync(pendingPath), true);
 });
+
+test('new workspaces write once using the authoritative per-Clip baseline',async t=>{
+  const baseline=context({clips:[{...context().clips[0],promptBasis:'a'.repeat(64)}]});
+  const w=await workspace(t,baseline);writePrompt(w.dir,'New text');
+  const calls=[];
+  const result=await runEpisode(['apply',w.dir,'--edit-only'],async(route,body)=>{
+    calls.push({route,body});return {ok:true,operationId:body.operationId,count:body.ops.length,revision:4};
+  });
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.ops[0].expectedPromptBasis,'a'.repeat(64));
+  assert.equal(calls[0].body.ops[0].nodeId,'node-a');
+  assert.equal(calls[0].body.ops[0].segmentId,'physical-a');
+  assert.equal(calls[0].body.ops[0].canvasRevision,undefined);
+  assert.equal(result.changed,1);
+});

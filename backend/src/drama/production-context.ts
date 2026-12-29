@@ -1,7 +1,9 @@
 import type { CanvasProject } from "../db.js";
 import type { ProductionRecord } from "./production.js";
-import { segmentExecutionIndex, type SegmentExecutionOwner } from "./segment-execution.js";
+import { segmentExecutionIndex } from "./segment-execution.js";
 
+import { clipPromptBasis } from "./episode-checkout.js";
+import type { BackendDatabase } from "../db.js";
 type Row = Record<string, any>;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Row[] : [];
 const text = (value: unknown) => typeof value === "string" ? value : "";
@@ -9,13 +11,13 @@ const text = (value: unknown) => typeof value === "string" ? value : "";
 export type ProductionContextClip = {
     clipId: string; nodeId: string; segmentId: string; shotId: string; prompt: string;
     duration: number; shots: Row[]; references: Row[]; selectedResult: unknown;
-    selectedVideoModel?: string; h3ParameterOverrides?: unknown;
+    selectedVideoModel?: string; h3ParameterOverrides?: unknown; promptBasis?:string;
 };
 
 /** Read a compact, stable batch-editing context from the current production and canvas snapshots. */
 export function readProductionContext(input: {
     episodeId: string; projectId: string; production: ProductionRecord; project: CanvasProject | null;
-    clipIds?: string[];
+    clipIds?: string[]; media?:Pick<BackendDatabase,"getMediaFile">;
 }) {
     const source = input.production.draft.director?.source || {};
     const formalSegments = rows(source.segments);
@@ -33,16 +35,20 @@ export function readProductionContext(input: {
         const shotIds = Array.isArray(segment.shot_ids) ? segment.shot_ids.map(String) : [];
         const shots = shotIds.map(id => shotsById.get(id)).filter((shot): shot is Row => !!shot);
         const clip = match.clip;
-        const duration = typeof clip.duration === "number" ? clip.duration : shots.reduce((sum, shot) => sum + (Number(shot.duration_frames) / 24 || Number(shot.duration ?? shot.seconds) || 0), 0);
+        const fps=Number(source.fps_num)/Number(source.fps_den);
+        const duration = typeof clip.duration === "number" ? clip.duration : shots.reduce((sum, shot) => sum + (fps>0&&Number(shot.duration_frames)>0?Number(shot.duration_frames)/fps:Number(shot.duration ?? shot.seconds)||0), 0);
+        // Compatibility projection, using the same scoped authoring baseline as checkout.
+        const promptBasis=input.media&&input.project&&input.production.draft.director
+            ?clipPromptBasis(input.production.draft.director.source,clipId,input.project,match.nodeId,clip,input.media).basis:undefined;
         const compactReferences = rows(clip.referenceBindings ?? segment.referenceBindings).map(ref => Object.fromEntries(
-            ["id", "bindingId", "assetId", "label", "role", "storageKey", "sourceNodeId", "subjectId", "enabled", "ordinal", "order"]
+            ["id", "bindingId", "assetId", "label", "role", "storageKey", "sourceNodeId", "sourceProjectId", "subjectId", "enabled", "ordinal", "order","picturePurpose","pictureBindingId","usage","mediaType"]
                 .filter(key => ref[key] !== undefined).map(key => [key, ref[key]]),
         ));
         return {
-            clipId, nodeId: match.nodeId, segmentId: match.segmentId, shotId: shotIds[0] || "",
+            clipId, nodeId: match.nodeId, segmentId: match.segmentId, shotId: shotIds[0] || "", ...(promptBasis?{promptBasis}:{}),
             prompt: typeof clip.prompt === "string" ? clip.prompt : text(segment.prompt), duration,
             shots: shots.map(shot => Object.fromEntries(
-                ["id", "title", "visual", "camera", "description", "action", "shot_type", "characters", "scene_id", "prop_ids", "dialogues", "duration_frames", "duration_seconds"]
+                ["id", "title", "visual", "camera", "description", "action", "shot_type", "characters", "scene_id", "prop_ids", "dialogues", "duration_frames", "duration_seconds", "subject_usages", "utterance_refs", "source_refs"]
                     .filter(key => shot[key] !== undefined).map(key => [key, shot[key]]),
             )),
             references: compactReferences,

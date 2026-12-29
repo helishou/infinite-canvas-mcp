@@ -884,10 +884,14 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const clipIds = req.query.clipIds === undefined ? undefined : z.string().min(1).transform(value => value.split(",").map(id => id.trim())).pipe(
                 z.array(z.string().min(1).max(256)).min(1).refine(ids => new Set(ids).size === ids.length, "clipIds 必须唯一"),
             ).parse(req.query.clipIds);
-            const production = service.getForRead(req.params.episodeId);
-            const projectId = service.episodeInfo(req.params.episodeId).canvasId || "";
-            const project = projectId ? service.storageDatabase().getCanvasProject(projectId) : null;
-            res.json({ ok: true, context: readProductionContext({ episodeId: production.episodeId, projectId, production, project, clipIds }) });
+            const db=service.storageDatabase();
+            const context=withProjectRead(db.db,()=>{
+                const production = service.getForRead(req.params.episodeId);
+                const projectId = service.episodeInfo(req.params.episodeId).canvasId || "";
+                const project = projectId ? db.getCanvasProject(projectId) : null;
+                return readProductionContext({ episodeId: production.episodeId, projectId, production, project, clipIds,media:db });
+            });
+            res.json({ ok:true,context });
         } catch (error) { handle(res, error); }
     });
     // 真预检：对齐影策 POST /dramas/:id/episodes/:episodeId/jianying-draft/preview。

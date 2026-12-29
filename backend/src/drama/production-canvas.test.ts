@@ -3568,6 +3568,8 @@ test("direct prompt batch rolls back the canvas, episode state and receipt toget
     assert.equal(contextResponse.status, 200);
     assert.equal(initialContext.context.canvasRevision, Number(afterExternalEdit.revision));
     assert.equal(initialContext.context.clips.length, 9);
+    const unifiedCheckout=await(await fetch(baseUrl+"?view=checkout")).json() as any;
+    assert.deepEqual(initialContext.context.clips.map((clip:any)=>clip.promptBasis),unifiedCheckout.production.clips.map((clip:any)=>clip.promptBasis));
     const httpRequest = { ...request, ops: initialContext.context.clips.map((clip: any, index: number) => ({
         type: "set_director_clip_prompt", confirmed: true, shotId: clip.shotId,
         prompt: directPromptForMerge(`HTTP批量正文${index + 1}`), canvasRevision: initialContext.context.canvasRevision,

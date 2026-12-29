@@ -13,7 +13,7 @@ const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? v
 /** The baseline describes what the author actually saw. No task/result state or
  * canvas revision; unrelated canvas movements and generation progress aren't edits. */
 type CheckoutReference = Pick<CompiledReference,"id"|"assetId"|"ordinal"|"mediaType"|"label"|"role"|"usage"|"storageKey"|"subjectId"|"pictureBindingId"|"picturePurpose"> & {sha256:string|null};
-type CheckoutBasis = {basis:string;references:CheckoutReference[];issues:ReferenceIssue[]};
+export type CheckoutBasis = {basis:string;references:CheckoutReference[];issues:ReferenceIssue[]};
 export function clipPromptBasis(source: DirectorProduction["source"], targetId: string, project: Record<string, unknown>, nodeId: string, clip: Record<string, unknown>, db: Pick<BackendDatabase,"getMediaFile">): CheckoutBasis {
     const segment = rows(source.segments).find(row => row.id === targetId);
     const shots = (segment?.shot_ids || []).map((id: string) => rows(source.shots).find(row => row.id === id));
@@ -33,9 +33,9 @@ export function clipPromptBasis(source: DirectorProduction["source"], targetId: 
         entities:registry.filter(entity=>entityIds.has(String(entity.id))),
         assetPlans:rows(source.asset_plan).filter(asset=>assetIds.has(String(asset.asset_id||asset.id))),
         referenceIssues:compiled.issues,
-        duration:clip.duration, storyboardShots:clip.storyboardShots, mode:clip.taskMode || clip.mode,
+        duration:clip.duration, storyboardShots:clip.storyboardShots, mode:clip.taskMode || clip.mode,selectedVideoModel:clip.selectedVideoModel,h3ParameterOverrides:clip.h3ParameterOverrides,
         styleTemplateId:clip.styleTemplateId, tailFrameContinuation:clip.tailFrameContinuation,
-        motionContextEnabled:clip.motionContextEnabled,
+        motionContextEnabled:clip.motionContextEnabled,videoContinuation:clip.videoContinuation,
         fps:[source.fps_num,source.fps_den],backgroundMusic:source.background_music_enabled});
     return {basis,references,issues:compiled.issues};
 }
