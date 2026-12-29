@@ -4163,7 +4163,7 @@ class McpPayloadOverflowError extends Error {
   readonly tool: string;
   constructor(bytes: number, chars: number, limitBytes: number, tool: string) {
     super(
-      `工具 ${tool} 的返回体为 ${bytes} 字节（${chars} 字符），超过单次输出上限 ${limitBytes} 字节。${tool === "h3_list_models" ? "使用 view: entries、categories、query 和显式 pageSize 分页读取。" : tool === "director_subagent" ? "使用 action:get、view:summary 获取状态；完整结果通过 view:result、chunkBytes/cursor 分块读取。" : tool === "production_get" ? "摘要使用 production_get；指定章节使用 production_get_source(sourceSection, pageSize/cursor)，产物目录使用 production_get_artifact_index 分页，单个提示词使用 production_get_artifact(targetId, chunkBytes/cursor)。不要请求完整制作稿。" : tool === "production_get_version" ? "摘要使用 production_get_version；历史章节使用 production_get_version_source，产物目录使用 production_get_version_artifact_index 分页，单个提示词使用 production_get_version_artifact(targetId, chunkBytes/cursor)。不要请求完整历史快照。" : /production|scene_version/.test(tool) ? "使用摘要视图；按 sourceSection、targetIds 定向读取，并用 pageSize/cursor 或 chunkBytes 分页和分块。" : tool === "canvas_get_state" ? "使用 nodeIds 定向读取，或 nodeLimit/nodeOffset 分页；H3 正文使用 h3_get_clip 定向工具。" : tool === "drama_get_episode" ? "传 view='summary'，或保持 canvasView='ref' 只读剧情与画布引用；画布节点用 canvas_get_state(nodeIds/nodeLimit/nodeOffset) 分页，协作文本用 canvas_read_text。" : "请使用该工具 schema 支持的定向读取参数缩小范围。"}`,
+      `工具 ${tool} 的返回体为 ${bytes} 字节（${chars} 字符），超过单次输出上限 ${limitBytes} 字节。${tool === "h3_list_models" ? "使用 view: entries、categories、query 和显式 pageSize 分页读取。" : tool === "director_subagent" ? "使用 action:get、view:summary 获取状态；完整结果通过 view:result、chunkBytes/cursor 分块读取。" : tool === "production_get" ? "checkout 超限使用原筛选与 chunkBytes/cursor 分块或缩小 targetIds；摘要使用 production_get；指定章节使用 production_get_source(sourceSection, pageSize/cursor)，产物目录使用 production_get_artifact_index 分页，单个提示词使用 production_get_artifact(targetId, chunkBytes/cursor)。不要请求完整制作稿。" : tool === "production_get_version" ? "摘要使用 production_get_version；历史章节使用 production_get_version_source，产物目录使用 production_get_version_artifact_index 分页，单个提示词使用 production_get_version_artifact(targetId, chunkBytes/cursor)。不要请求完整历史快照。" : /production|scene_version/.test(tool) ? "使用摘要视图；按 sourceSection、targetIds 定向读取，并用 pageSize/cursor 或 chunkBytes 分页和分块。" : tool === "canvas_get_state" ? "使用 nodeIds 定向读取，或 nodeLimit/nodeOffset 分页；H3 正文使用 h3_get_clip 定向工具。" : tool === "drama_get_episode" ? "传 view='summary'，或保持 canvasView='ref' 只读剧情与画布引用；画布节点用 canvas_get_state(nodeIds/nodeLimit/nodeOffset) 分页，协作文本用 canvas_read_text。" : "请使用该工具 schema 支持的定向读取参数缩小范围。"}`,
     );
     this.name = "McpPayloadOverflowError";
     this.bytes = bytes;
@@ -4642,7 +4642,7 @@ function classifyToolError(
         action: error instanceof McpPayloadOverflowError && error.tool === "production_get_contract"
           ? "传精确 operationType 获取单操作合同；省略不需要的 moduleId 和完整合同附加项。"
           : error instanceof McpPayloadOverflowError && ["production_get", "production_get_version"].includes(error.tool)
-          ? "不要重读完整制作稿；改用摘要工具、指定 sourceSection 的源稿工具、分页产物索引或指定 targetId 的提示词分块工具。"
+          ? "checkout 使用 chunkBytes/cursor 或 targetIds；不要重读完整制作稿；改用摘要工具、指定 sourceSection 的源稿工具、分页产物索引或指定 targetId 的提示词分块工具。"
           : error instanceof McpPayloadOverflowError && error.tool === "canvas_get_state"
           ? "使用 nodeIds 配合 projection:summary/media/generation，或用 nodeLimit/nodeOffset 分页；完整正文使用专用分块读取或 canvas_export_snapshot。"
           : error instanceof McpPayloadOverflowError && error.tool === "h3_get_clip"

@@ -4187,6 +4187,21 @@ export class EpisodeProductionService {
                     || (pairedPrompt.expectedRevision !== undefined && pairedPrompt.expectedRevision !== address.expectedCanvasRevision)))
                 rejectClipEditScope("最终提示词须是同一 Clip 的完整正文，且预期画布版本与本批基线一致");
         }
+        // Prompt-only batches may carry one shared checkout canvas revision. Validate
+        // the explicit fence once before any op writes; internal per-Clip writes
+        // naturally increment it. Per-target checkout digests remain exact CAS.
+        const promptOnlyBatch = input.ops.length > 1 && input.ops.every(op => op.type === "set_director_clip_prompt");
+        let promptBatchRevision: number | undefined;
+        if (promptOnlyBatch) {
+            const canvasId = this.episodeInfo(episodeId).canvasId;
+            const revision = canvasId ? this.db.getCanvasProjectRevision(canvasId) : undefined;
+            for (const op of input.ops) if (op.type === "set_director_clip_prompt" && !op.expectedPromptBasis) {
+                const fences = [op.canvasRevision, ...(op.replacements ? [op.expectedRevision] : [])].filter(value => value !== undefined);
+                if (fences.some(fence => fence !== revision))
+                    throw Object.assign(new Error("画布版本已变化，请核对当前正文后再保存"),{code:"CLIP_CANVAS_REVISION_CHANGED"});
+            }
+            if (revision != null) promptBatchRevision = revision;
+        }
         const revisions = { baseRevision: input.expectedRevision ?? record.revision, currentRevision: record.revision };
         const allowMissingSourceEntityCreate = revisions.baseRevision >= revisions.currentRevision;
         const directPromptWrites = new Map<string, { prompt: string; sourceHash: string }>();
@@ -4315,6 +4330,13 @@ export class EpisodeProductionService {
                     // repair/create targets and is intentionally unnecessary here.
                     operation = { ...operation, shotId: undefined, nodeId: address.nodeId, segmentId: address.segmentId,
                         canvasRevision: Number(this.db.getCanvasProjectRevision(address.projectId)) };
+                }
+                if (promptOnlyBatch && promptBatchRevision !== undefined && operation.type === "set_director_clip_prompt" && !operation.expectedPromptBasis) {
+                    const canvasId = this.episodeInfo(episodeId).canvasId;
+                    const revision = canvasId ? this.db.getCanvasProjectRevision(canvasId) : undefined;
+                    if (revision != null) operation = {...operation,
+                        ...(operation.canvasRevision !== undefined ? {canvasRevision:revision} : {}),
+                        ...(operation.replacements && operation.expectedRevision !== undefined ? {expectedRevision:revision} : {})};
                 }
                 const applied = operation;
                 measure(`operation_${applied.type}`, () => {

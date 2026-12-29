@@ -45,6 +45,7 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
+import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { auditDirectorPrompts } from "../drama/director-prompt-audit.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -579,7 +580,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionValidationError) {
             const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
             const nextActions = error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []);
-            return res.status(unsupported ? 422 : error.diagnostics.some(item => ["SEGMENT_LOOK_CONFLICT","CHARACTER_SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_CONFLICT","SHARED_SOURCE_BASELINE_CHANGED","SHARED_SOURCE_OCCUPIED","SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_SELECTION_STALE","SHARED_SOURCE_SELECTED_MEDIA_CONFLICT"].includes(item.code)) ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
+            return res.status(unsupported ? 422 : error.diagnostics.some(item => ["CLIP_PROMPT_BASIS_CHANGED","SEGMENT_LOOK_CONFLICT","CHARACTER_SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_CONFLICT","SHARED_SOURCE_BASELINE_CHANGED","SHARED_SOURCE_OCCUPIED","SHARED_SOURCE_AMBIGUOUS","SHARED_SOURCE_SELECTION_STALE","SHARED_SOURCE_SELECTED_MEDIA_CONFLICT"].includes(item.code)) ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
         }
         if (error instanceof ZodError) {
             const diagnostics = error.issues.map(issue => ({ code: issue.message.startsWith("UNSUPPORTED_PRODUCTION_FORMAT:") ? "UNSUPPORTED_PRODUCTION_FORMAT" : "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" }));
@@ -819,6 +820,13 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const query = productionReadSchema.parse({ ...req.query, view: req.query.view || "full", targetIds: typeof req.query.targetIds === "string" ? req.query.targetIds.split(",") : req.query.targetIds,
                 sourceSections: typeof req.query.sourceSections === "string" && req.query.sourceSections ? req.query.sourceSections.split(",") : req.query.sourceSections });
             validateProductionSourceFields(query);
+            if (query.view === "checkout") {
+                if (query.snapshot !== "draft" || query.ifRevision !== undefined || query.pageSize || query.targetName || query.clipNumber || query.shotNumber || query.shotInClip || query.fields || query.sourceSection || query.sourceSections)
+                    throw new Error("checkout 只读当前草稿；可按 targetIds 筛选，用 chunkBytes/cursor 分块，不使用制作 revision 条件读取");
+                const snapshot = readEpisodeCheckout(service,req.params.episodeId,query.targetIds);
+                res.json({ok:true,production:chunkEpisodeCheckout(snapshot,query.chunkBytes,query.cursor)});
+                return;
+            }
             if (query.targetName !== undefined || query.clipNumber !== undefined || query.shotNumber !== undefined || query.shotInClip !== undefined) {
                 if (query.targetIds?.length) throw new Error("TARGET_SELECTOR_CONFLICT: 稳定 ID、名称与展示编号只能选一种定位方式");
                 if (query.targetName !== undefined && !["subject_workbench", "shot_workbench", "clip_workbench"].includes(query.view)) throw new Error("TARGET_NAME_VIEW: 名称定位仅用于 subject/shot/clip_workbench");
@@ -1097,7 +1105,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const serviceStartedAt = performance.now();
             const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
             // A replay restores the committed outcome without scheduling new work.
-            if (!production.replayed && reopenWork) {
+            if (!production.replayed && reopenWork && req.body?.editOnly !== true) {
                 try {
                     const owner = service.ownerIdentity(req.params.episodeId);
                     if (owner.kind === "episode" && owner.id === production.episodeId) reopenWork(owner.id);
@@ -1107,7 +1115,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 }
             }
             serviceMs = Math.round(performance.now() - serviceStartedAt);
-            res.json({ ok: true, production: publicProductionRecord(production), targetIdentity: productionIdentity(service.storageDatabase(), req.params.episodeId, production.revision) });
+            res.json({ ok: true, production: publicProductionRecord(production), targetIdentity: (production as ProductionRecord & {targetIdentity?:unknown}).targetIdentity ?? productionIdentity(service.storageDatabase(), req.params.episodeId, production.revision), ...(req.body?.editOnly === true ? {mediaSubmitted:false,mediaAuthorized:false} : {}) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
         } catch (error) {
             serviceMs = Math.round(performance.now() - startedAt);

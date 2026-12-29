@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Verify production_get(view=checkout) and a single atomic production_edit using per-Clip promptBasis and editOnly:true; a conflict rolls back all changes without reopening completed production.
+
 - Rebind a saved canvas model alias to another gateway workflow with the same revision. Existing takes require verification; frozen revisions retain the mapped model, and recovering the original job does not submit again or record the new alias mapping.
 
 - Replace a referenced image, audio, video, or a non-first storyboard panel while retaining its archive key. The selected output no longer matches the changed inputs; identical bytes and changes to unused audio retain reuse. An accepted task retains its original receipt; historical reuse requires archive evidence.

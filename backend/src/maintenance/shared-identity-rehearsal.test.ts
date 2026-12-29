@@ -223,7 +223,11 @@ test("opt-in B projection mapping is deferred with active work; isolated idle co
             ["asset","old-alias","official"],["asset","historical-b","official"],["node","another-node","official"]]);
         const resolver=await import("../drama/shared-identity.js");
         const decode=(a:any)=>({id:a.id,kind:a.kind,dramaId:a.drama_id,metadata:JSON.parse(String(a.metadata_json)),data:{}});
-        const ctx={db:work,listSharedAssetRecordsForProject:(project:string)=>work.prepare("SELECT * FROM assets WHERE json_extract(metadata_json,'$.sharedAssetSource.sourceProjectId')=?").all(project).map(decode),
+        const {SqliteMediaCatalog}=await import("../stores/sqlite-media-catalog.js");
+        const catalog=new SqliteMediaCatalog(work);
+        const ctx={db:work,getMediaFile:catalog.getMediaFile.bind(catalog),
+            getSetting:(key:string)=>{const row=work.prepare("SELECT value_json FROM runtime_settings WHERE key=?").get(key) as {value_json?:string}|undefined;return row?.value_json?JSON.parse(row.value_json):undefined;},
+            listSharedAssetRecordsForProject:(project:string)=>work.prepare("SELECT * FROM assets WHERE json_extract(metadata_json,'$.sharedAssetSource.sourceProjectId')=?").all(project).map(decode),
             getAssetRecord:(id:string)=>{const row=work.prepare("SELECT * FROM assets WHERE id=?").get(id);return row?decode(row):null;}} as any;
         const got=resolver.resolveExactSharedIdentity(ctx,{consumerOwner:{kind:"canvas",id:"p"},kind:"character",...f.src("another-node","historical-b")});
         assert.equal(got.status,"resolved");if(got.status==="resolved")assert.deepEqual(got.canonical,f.src("authority","official"));
