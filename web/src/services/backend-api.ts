@@ -759,6 +759,20 @@ const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof 
     ? { kind: "episode", id: target }
     : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
+export type DirectorPromptReport = {
+    episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
+    mediaSubmitted: false; semanticVerified: false;
+    clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
+        promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
+        semanticReview: "not_reviewed"; visualReview: "not_reviewed";
+        references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
+        issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null } | null }>;
+};
+export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
+    return request<{ ok: true } & DirectorPromptReport>("GET",
+        `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
+}
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;

@@ -45,6 +45,7 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
+import { auditDirectorPrompts } from "../drama/director-prompt-audit.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
@@ -600,6 +601,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         router.post<Record<string, string>>(`${base}/final-compose`, async (req, res) => {
             try { res.json({ ok: true, ...await commitStudioFinal(service, req.params.episodeId, studioFinalComposeSchema.parse(req.body)) }); }
             catch (error) { handle(res, error); }
+        });
+        router.get<Record<string, string>>(`${base}/director-prompt-audit`, (req, res) => {
+            try {
+                const targetIds = req.query.targetId === undefined ? undefined : [z.string().trim().min(1).max(256).parse(req.query.targetId)];
+                res.json({ ok: true, ...auditDirectorPrompts(service, req.params.episodeId, targetIds) });
+            } catch (error) { handle(res, error); }
         });
         router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
             try {

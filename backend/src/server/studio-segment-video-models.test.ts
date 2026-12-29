@@ -208,7 +208,7 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
     const { db, stores, production, dir } = await fixture(t, true, {
         prompt, referenceBindings, taskMode: "ref2va", styleTemplateId: "soft-light", h3ParameterOverrides: ["styleTemplateId"],
     }, preceding);
-    function archive(storageKey: string, bytes: string, mimeType = "image/png") {
+    function archive(storageKey: string, bytes: string | Buffer, mimeType = "image/png") {
         const filePath = path.join(dir, storageKey.split(":")[1]);
         fs.writeFileSync(filePath, bytes);
         db.upsertMediaFile({ filePath, storageKey, sha256: createHash("sha256").update(bytes).digest("hex"), mimeType,
@@ -217,7 +217,7 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
     for (const { id, storageKey } of referenceBindings) archive(storageKey, id === "bell" ? "bell" : "river");
     if (withTail) {
         archive("video:previous", "previous", "video/mp4");
-        archive("image:tail", "tail");
+        archive("image:tail", await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "#345678" } }).png().toBuffer());
     }
     const before = stores.projects.get("canvas")!;
     const input = { targetId: "bound", canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound", expectedCanvasRevision: before.revision, prompt };
@@ -614,4 +614,35 @@ test("native V17 advertised tiers: Studio saves exact request and preflight repo
     assert.match(blocked.items[0].issues!.join(" "),/不支持已选分辨率 900p/);
     assert.equal((await get()).effective,null);
     assert.equal(submits,0);assert.equal(stores.tasks.list().length,0);
+});
+
+test("director prompt audit reads exact current episode targets, reports unknowns, and never writes or submits", async t => {
+    const { db, production, service } = await fixture(t, true, {}, [], true);
+    const before = db.getCanvasProject("canvas")!;
+    const revision = service.getForRead("ep").revision;
+    const endpoint = production + "/director-prompt-audit";
+    const res = await fetch(endpoint);
+    const report = await res.json() as any;
+    assert.equal(res.status, 200, JSON.stringify(report));
+    assert.equal(report.mediaSubmitted, false);
+    assert.equal(report.semanticVerified, false);
+    assert.equal(report.clips.length, 3);
+    const bound = report.clips.find((clip:any)=>clip.targetId==="bound");
+    assert.deepEqual(bound.shotIds, ["shot-bound","shot-bound-next"]);
+    assert.equal(bound.duration, 5);
+    assert.equal(bound.segmentId, "physical-bound");
+    assert.match(bound.promptSha256, /^[a-f0-9]{64}$/);
+    assert.equal(bound.semanticReview, "not_reviewed");
+    assert.equal(bound.visualReview, "not_reviewed");
+    assert.ok(bound.issues.some((issue:any)=>issue.code==="PROMPT_SHOT_COVERAGE_UNKNOWN"));
+    for (const clip of report.clips.filter((clip:any)=>clip.targetId!=="bound")) {
+        assert.equal(clip.segmentId, null);
+        assert.equal(clip.promptSha256, null);
+        assert.ok(clip.issues.some((issue:any)=>issue.code==="CLIP_BINDING_MISSING"));
+    }
+    const single = await (await fetch(endpoint+"?targetId=bound")).json() as any;
+    assert.deepEqual(single.clips,[bound]);
+    assert.equal((await fetch(endpoint+"?targetId=missing")).status,404);
+    assert.deepEqual(db.getCanvasProject("canvas"),before);
+    assert.equal(service.getForRead("ep").revision,revision);
 });

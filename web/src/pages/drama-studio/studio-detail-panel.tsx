@@ -35,7 +35,7 @@ import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
-import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
+import { previewStudioSubmission, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage } from "@/services/backend-api";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -2685,6 +2685,14 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [showBoundaries, setShowBoundaries] = useState(false);
+    const [directorAuditOpen, setDirectorAuditOpen] = useState(false);
+    const directorAudit = useQuery({
+        queryKey: ["director-prompt-audit", ep.id, production?.revision, directorAuditOpen],
+        queryFn: ({ signal }) => fetchDirectorPromptAudit(ep.id, undefined, signal),
+        enabled: directorAuditOpen, staleTime: 0,
+    });
+    const directorAuditData: DirectorPromptReport | undefined = directorAudit.data?.episodeId === ep.id ? directorAudit.data : undefined;
+    useEffect(() => { setDirectorAuditOpen(false); }, [ep.id]);
     const canAdjustBoundaries = (segments.length > 1 || segments.some(segment => Array.isArray(segment.shot_ids) && segment.shot_ids.length > 1)) && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     // Use the current cards' resolved state (including live task receipts), not a second queue query.
     const activity = useMemo(() => cards.reduce((totals, card) => {
@@ -4211,6 +4219,11 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         </>
                     )}
                     <StudioEpisodeIssues key={ep.id} issues={episodeIssues} />
+                    {!selected.size && production && <button type="button" data-studio-director-audit
+                        onClick={() => { setDirectorAuditOpen(true); }}
+                        className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent">
+                        导演质量检查
+                    </button>}
                     {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries
                         aria-expanded={showBoundaries} onClick={() => setShowBoundaries(value => !value)}
                         className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
@@ -4223,6 +4236,27 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
             {shotToolbarHost && !selected.size ? createPortal(toolbar, shotToolbarHost) : toolbar}
+            <Modal open={directorAuditOpen} title="全集导演提示词检查" width={780} onCancel={() => setDirectorAuditOpen(false)} footer={null}>
+                <div className="space-y-3" data-studio-director-audit-report>
+                    <p className="text-xs text-muted-foreground">只读检查正式分镜、当前提示词、参考图和归档结构，不调用生成模型。无静态问题不等于导演表现或真实视频通过，语义与画面仍需独立审核。</p>
+                    <button type="button" onClick={() => void directorAudit.refetch()} disabled={directorAudit.isFetching} className="rounded border border-border px-2 py-1 text-xs disabled:opacity-50">重新检查</button>
+                    {directorAudit.isFetching && <p className="text-xs">正在检查…</p>}
+                    {directorAudit.error && <p role="alert" className="text-xs text-red-600">{directorAudit.error.message}</p>}
+                    {directorAuditData && <div className="max-h-[60vh] space-y-2 overflow-auto">
+                        {directorAuditData.clips.map(clip => <div key={clip.targetId} className="rounded border border-border p-2" data-studio-director-audit-row>
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                                <span>第 {clip.clipNumber} 段 · {clip.shotIds.length} 镜 · {clip.duration ?? "未知"}秒</span>
+                                <span className={clip.technicalStatus === "blocked" ? "text-red-500" : clip.technicalStatus === "needs_review" ? "text-amber-500" : "text-muted-foreground"}>
+                                    {clip.technicalStatus === "blocked" ? "需修正" : clip.technicalStatus === "needs_review" ? "需核对" : "无静态发现"}
+                                </span>
+                                <button type="button" className="ml-auto underline" onClick={() => { setDirectorAuditOpen(false); const index = cards.findIndex(card => card.id === clip.targetId); if (index >= 0) guardPromptDiscard(() => openPromptSegment(index)); }}>查看本段</button>
+                            </div>
+                            <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义／画面未审核</p>
+                            {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
+                        </div>)}
+                    </div>}
+                </div>
+            </Modal>
             {production && canAdjustBoundaries && !selected.size && showBoundaries &&
                 <StudioClipBoundaries key={ep.id} episodeId={ep.id} revision={production.revision} shots={shots} segments={segments}
                     fps={fps} readOnly={Boolean(production.archivedAt)} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy
