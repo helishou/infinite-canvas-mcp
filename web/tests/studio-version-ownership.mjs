@@ -20,7 +20,7 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [], previews = [], restores = [], receiptReads = [];
+    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
@@ -81,6 +81,19 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
                 { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
             ] } });
         }
+        if (url.pathname === "/drama/episodes/ep0/production/director-visual-review") {
+            visualWrites.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true,mediaSubmitted:false}});
+        }
+        if (url.pathname === "/drama/episodes/ep0/production/director-prompt-audit") {
+            const last=visualWrites.at(-1);
+            return route.fulfill({json:{ok:true,episodeId:"ep0",semanticVerified:false,mediaSubmitted:false,clips:[{
+                targetId:"A2",clipNumber:2,shotIds:["S2"],duration:2,references:[{}],issues:[],technicalStatus:"no_static_findings",
+                reviewBasis:"a".repeat(64),visualReview:last?.decision||"not_reviewed",visualReceipt:last?{note:last.note,decision:last.decision}:null,
+                reviewReferences:[{id:"r",ordinal:1,label:"Room",role:"scene",storageKey:"image:river",sha256:"b".repeat(64),verified:"b".repeat(64)}],
+                selectedVideo:{storageKey:"video:A2",sha256:"c".repeat(64),sampleTimesMs:[0,1000],submitted:{model:"MODEL-A2"}}
+            }]}});
+        }
         if (url.pathname === "/drama/episodes/ep0/production/segment-submission-receipt") {
             assert.equal(url.searchParams.get("targetId"),"A2");
             receiptReads.push(url.pathname);
@@ -119,6 +132,17 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     }
     await page.locator('[data-studio-panel="script"]').waitFor({ timeout: 60_000 });
     await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-director-audit]").click();
+    const audit=page.locator("[data-studio-director-audit-report]");
+    await audit.getByText("查看实际归档视频抽样 · 2 帧").click();
+    await audit.getByText("对照当前真实参考图，并记录观察").click();
+    const review=audit.locator("[data-studio-visual-review]");
+    await review.getByPlaceholder("描述实际观察依据与问题").fill("服装颜色与定妆图不一致");
+    await review.getByRole("button",{name:"需局部返修",exact:true}).click();
+    await review.getByText("人工抽样审核：需局部返修",{exact:true}).waitFor();
+    assert.equal(visualWrites.length,1);assert.equal(visualWrites[0].targetId,"A2");assert.equal(visualWrites[0].basis,"a".repeat(64));
+    assert.equal(restores.length,0,"review cannot write production or trigger another selection");
+    await audit.locator("xpath=ancestor::*[@role='dialog']").locator(".ant-modal-close").click();
     const open = async (n, id) => {
         await page.getByRole("button", { name: "打开第 " + n + " 段" }).click();
         const version = page.locator('[data-studio-version="log-' + id + '"]');
@@ -184,5 +208,5 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.locator("[data-studio-seg-refine]").click();
     await page.locator(".ant-message-notice-title").getByText("本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定", { exact: true }).waitFor();
     assert.ok(await page.locator("[data-studio-seg-refine]").isVisible(), "refine must not leave the ambiguous Clip editor");
-    console.log("Studio preview-only and failed rows, one confirmed formal selection, refreshed current badge and take prompt verified.");
+    console.log("Studio preview and explicit visual review receipts, one confirmed formal selection, refreshed current badge and take prompt verified.");
 }

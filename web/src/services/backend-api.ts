@@ -771,12 +771,15 @@ const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof 
     ? { kind: "episode", id: target }
     : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
+export type DirectorVisualDecision = "consistent" | "needs_repair" | "uncertain";
 export type DirectorPromptReport = {
     episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
     mediaSubmitted: false; semanticVerified: false;
     clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
         promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
-        semanticReview: "not_reviewed"; visualReview: "not_reviewed";
+        semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
+        reviewBasis?:string|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
+        reviewReferences?:Array<{id:string;ordinal:number;role:string;label:string;storageKey:string;sha256:string|null;verified:string|null}>;
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
         selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
@@ -784,6 +787,9 @@ export type DirectorPromptReport = {
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",
         `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
+}
+export function saveDirectorVisualReview(episodeId:string,input:{targetId:string;basis:string;decision:DirectorVisualDecision;note:string;operationId:string}) {
+    return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-review`,input);
 }
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
 export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean};

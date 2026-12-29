@@ -229,7 +229,7 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
       // A playback URL is version-bound: a late range request must not splice replacement media.
       try {
         if (typeof req.query.reviewSha256 !== "string" || !/^[a-f0-9]{64}$/.test(req.query.reviewSha256)
-          || !media.mimeType.startsWith("video/") || selectedVideoArchiveDigest(media) !== req.query.reviewSha256) {
+          || !/^(video|image)\//.test(media.mimeType) || selectedVideoArchiveDigest(media) !== req.query.reviewSha256) {
           res.setHeader("Cache-Control", "no-store");
           return void res.status(409).end();
         }

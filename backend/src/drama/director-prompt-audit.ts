@@ -6,12 +6,26 @@ import { formalClipScheduleIssue, formalClipSpeechIssue, validateH3SixSectionPro
 import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { stableH3Fingerprint } from "../canvas/h3-cache.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { z } from "zod";
 import { createStores } from "../stores/index.js";
 import { FORMAL_CLIP_MAX_SECONDS, sourceClipTiming } from "./clip-timing.js";
 import type { EpisodeProductionService } from "./production.js";
 import { segmentExecutionTargets } from "./segment-execution.js";
 
 type Issue = { code: string; severity: "error" | "warning" | "unknown"; message: string };
+const visualReceiptSchema=z.object({
+    version:z.literal(1),basis:z.string().regex(/^[a-f0-9]{64}$/),
+    decision:z.enum(["consistent","needs_repair","uncertain"]),
+    note:z.string().trim().min(1).max(2000),reviewedAt:z.string(),operationId:z.string().min(1),
+    source:z.literal("human_sample_review"),
+}).strict();
+export const directorVisualReviewInput=z.object({
+    targetId:z.string().trim().min(1).max(256),
+    basis:z.string().regex(/^[a-f0-9]{64}$/),
+    decision:visualReceiptSchema.shape.decision,note:visualReceiptSchema.shape.note,
+    operationId:z.string().trim().min(1).max(128)
+}).strict();
+type VisualReceipt=z.infer<typeof visualReceiptSchema>;
 const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
 
 /** Bounded diagnostic for the current formal episode. This is not a visual or
@@ -51,12 +65,12 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
         if (!target) add("CLIP_BINDING_MISSING","unknown","本段没有唯一的现行画布执行载体，不能从旧稿或历史视频猜测提示词");
         if (!timing) add("CLIP_TIMING_UNKNOWN","error","正式镜头时长无法核实");
         else if (timing.duration > FORMAL_CLIP_MAX_SECONDS) add("CLIP_DURATION_LIMIT","error",`正式段时长 ${timing.duration} 秒，超过 ${FORMAL_CLIP_MAX_SECONDS} 秒上限`);
-        let references: Array<{id:string;ordinal:number;role:string;purpose:string[];storageKey:string;sha256:string|null;subjectId?:string}> = [];
+        let references: Array<{id:string;ordinal:number;role:string;purpose:string[];storageKey:string;sha256:string|null;subjectId?:string;label:string}> = [];
         if (target && project) {
             try {
                 const compiled = compileReferenceSubmission(project, target.clip);
                 references = compiled.references.filter(ref => ref.mediaType === "image").map(ref => ({
-                    id: ref.id, ordinal: ref.ordinal, role: ref.role, purpose: ref.picturePurpose || [],
+                    id: ref.id, ordinal: ref.ordinal, role: ref.role, purpose: ref.picturePurpose || [], label:ref.label||ref.id,
                     storageKey: ref.storageKey || "", sha256: ref.storageKey ? digest(ref.storageKey) : null,
                     ...(ref.subjectId ? {subjectId:ref.subjectId}:{}),
                 }));
@@ -99,12 +113,23 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
             }
             sampleTimes.add(Math.max(0,Math.floor(actualMs)-100));
         }
+        const outputDigest=media?.mimeType.startsWith("video/")?selectedVideoArchiveDigest(media):null;
         const inputFingerprint = target ? stableH3Fingerprint({targetId,shots:timing?.shots.map(s=>({id:s.id,source:s.sourceShot})),prompt,references}) : null;
+        // This is a scoped human observation, distinct from technical or dialogue approval.
+        // Bind actual current portrait/reference bytes and exact selected producing receipt.
+        const reviewRefs=references.map(ref=>({...ref,verified:ref.storageKey?selectedVideoArchiveDigest(stores.media.meta(ref.storageKey)):null}));
+        const reviewBasis=log&&outputDigest&&inputFingerprint&&actualMs!==null&&reviewRefs.length>0&&reviewRefs.every(ref=>ref.verified&&ref.verified===ref.sha256)
+            ? stableH3Fingerprint({episodeId,targetId,nodeId:target?.nodeId,segmentId:target?.segmentId,inputFingerprint,
+                storageKey:selectionKey,outputDigest,logId:log.id,taskId:log.runtimeTaskId,historySelectionId:target?.clip.historySelectionId,
+                reviewRefs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b)})
+            :null;
+        const stored=visualReceiptSchema.safeParse(log?.params.directorVisualReview);
+        const visualReceipt:VisualReceipt|null=stored.success&&stored.data.basis===reviewBasis?stored.data:null;
         return [{targetId,clipNumber:numbering.get(targetId)??index+1,nodeId:target?.nodeId||null,segmentId:target?.segmentId||null,
             duration:timing?.duration??null,shotIds:timing?.shots.map(shot=>shot.id)??[],promptSha256:prompt ? createHash("sha256").update(prompt).digest("hex"):null,
             inputFingerprint, references, issues, technicalStatus:issues.some(issue=>issue.severity==="error")?"blocked":issues.length?"needs_review":"no_static_findings",
-            semanticReview:"not_reviewed" as const,visualReview:"not_reviewed" as const,
-            selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:selectedVideoArchiveDigest(media),state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
+            semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,reviewBasis,reviewReferences:reviewRefs,
+            selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:outputDigest,state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
                 durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,
                 submitted:log?{model:log.model??null,workflow:log.workflow??null,taskId:log.runtimeTaskId??null,
                     promptSha256:log.prompt?createHash("sha256").update(log.prompt).digest("hex"):null}:null}:null}];
@@ -112,4 +137,37 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
     clips.sort((a,b)=>a.clipNumber-b.clipNumber);
     return {episodeId,productionRevision:production.revision,canvasRevision:project?.revision??null,sourceHash:director.sourceHash,
         mediaSubmitted:false as const,semanticVerified:false as const,clips};
+}
+
+
+/** Store an explicit reviewed observation on the exact successful generation log.
+ * The transaction rechecks the Clip and bytes; a changed input or selected take
+ * cannot inherit the observation. No production/generation state is changed. */
+export function saveDirectorVisualReview(service:EpisodeProductionService,episodeId:string,raw:unknown){
+    const input=directorVisualReviewInput.parse(raw),db=service.storageDatabase();
+    if(db.db.isTransaction)throw new Error("视觉审核需要独立事务");
+    db.db.exec("BEGIN IMMEDIATE");
+    try{
+        const scope="director-visual-review:"+episodeId;
+        const operationId="director-visual-review:"+stableH3Fingerprint([episodeId,input.operationId]);
+        const requestHash=stableH3Fingerprint(input);
+        const priorHash=db.getOperationReceiptHash(operationId,scope);
+        if(priorHash){
+            if(priorHash!==requestHash)throw Object.assign(new Error("审核操作 ID 已用于其他内容"),{code:"IDEMPOTENCY_CONFLICT"});
+            const previous=visualReceiptSchema.parse(db.getOperationReceipt(operationId,scope,requestHash)?.receipt);
+            db.db.exec("COMMIT");
+            return {receipt:previous,replayed:true,mediaSubmitted:false as const};
+        }
+        const report=auditDirectorPrompts(service,episodeId,[input.targetId]);
+        const clip=report.clips[0];
+        if(!clip?.reviewBasis||clip.reviewBasis!==input.basis||!clip.selectedVideo?.generationLogId)
+            throw Object.assign(new Error("所选视频或分镜参考已变化，请重新核对"),{code:"DIRECTOR_REVIEW_CHANGED"});
+        const log=db.getGenerationLog(clip.selectedVideo.generationLogId)!;
+        const receipt:VisualReceipt={version:1,basis:input.basis,decision:input.decision,note:input.note,
+            operationId:input.operationId,reviewedAt:new Date().toISOString(),source:"human_sample_review"};
+        db.updateGenerationLog(log.id,{params:{...log.params,directorVisualReview:receipt}});
+        db.putOperationReceipt(operationId,scope,requestHash,{receipt});
+        db.db.exec("COMMIT");
+        return {receipt,replayed:false,mediaSubmitted:false as const};
+    }catch(error){if(db.db.isTransaction)db.db.exec("ROLLBACK");throw error;}
 }

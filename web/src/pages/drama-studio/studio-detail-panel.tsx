@@ -37,6 +37,7 @@ import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
+import { StudioVisualReview } from "./studio-visual-review";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -4277,7 +4278,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 </span>
                                 <button type="button" className="ml-auto underline" onClick={() => { setDirectorAuditOpen(false); const index = cards.findIndex(card => card.id === clip.targetId); if (index >= 0) guardPromptDiscard(() => openPromptSegment(index)); }}>查看本段</button>
                             </div>
-                            <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义／画面未审核</p>
+                            <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义未审核</p>
                             {clip.selectedVideo?.sha256 && clip.selectedVideo.sampleTimesMs.length > 0 && <details className="mt-2 rounded border border-border p-2">
                                 <summary className="cursor-pointer text-xs">查看实际归档视频抽样 · {clip.selectedVideo.sampleTimesMs.length} 帧</summary>
                                 <p className="mt-1 text-[11px] text-muted-foreground">按本段正式镜头中点及媒体首尾附近取样；时间为请求位置，不能代替逐帧审核。{clip.selectedVideo.submitted?.model ? ` · ${clip.selectedVideo.submitted.model}` : ""}</p>
@@ -4289,6 +4290,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     </figure>)}
                                 </div>
                             </details>}
+                            <StudioVisualReview key={clip.reviewBasis||clip.targetId} episodeId={ep.id} clip={clip} onSaved={()=>void directorAudit.refetch()} />
                             {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
                         </div>)}
                     </div>}
