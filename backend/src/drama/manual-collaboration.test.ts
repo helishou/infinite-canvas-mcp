@@ -287,12 +287,16 @@ test('queued H3 resume and duplicate reuse the snapshot; explicit video retry ke
     const f = queuedH3Fixture(t);
     f.stores.settings.set('ai.config', { videoModel: 'fixture::first' });
     const batch = await f.service.startBatch('ep', f.request);
+    const beforeControl=f.events.replay().cursor;
     f.service.pauseBatch('ep', batch.runId);
+    assert.ok(f.events.replay(beforeControl).events.some(event=>event.type==='drama-production.updated'&&event.entityId==='ep'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='paused'));
     f.stores.settings.set('ai.config', { videoModel: 'fixture::second' });
     const duplicate = await f.service.startBatch('ep', f.request);
     assert.equal(duplicate.status, 'paused');
     assert.deepEqual(duplicate.executionSnapshot, batch.executionSnapshot);
+    const beforeResume=f.events.replay().cursor;
     f.service.resumeBatch('ep', batch.runId);
+    assert.ok(f.events.replay(beforeResume).events.some(event=>event.type==='drama-production.updated'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='pending'));
     await f.runner.runBatch('ep', batch.runId);
     await f.runner.runBatch('ep', batch.runId);
     const replay = await f.service.startBatch('ep', f.request);

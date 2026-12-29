@@ -4216,18 +4216,30 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     assert.equal(accepted.status,200,await accepted.text());
     const latest=await snap();
     assert.ok(latest.clips.every((clip:any,i:number)=>clip.prompt.includes("旧版本号同批编辑"+i)));
-    const path=url+"/drama/episodes/ep/production?view=checkout&targetIds=seg1&chunkBytes=500";
-    let page:any=(await (await fetch(path)).json()).production, text=page.chunk.text;
+    const chunkUrl=url+"/drama/episodes/ep/production?view=checkout&targetIds=seg1&chunkBytes=500";
+    let page:any=(await (await fetch(chunkUrl)).json()).production, text=page.chunk.text;
     const digest=page.chunk.sha256;
     let cursor=page.chunk.nextCursor;
-    while(cursor){page=(await (await fetch(path+"&cursor="+encodeURIComponent(cursor))).json()).production;assert.equal(page.chunk.sha256,digest);text+=page.chunk.text;cursor=page.chunk.nextCursor;}
+    while(cursor){page=(await (await fetch(chunkUrl+"&cursor="+encodeURIComponent(cursor))).json()).production;assert.equal(page.chunk.sha256,digest);text+=page.chunk.text;cursor=page.chunk.nextCursor;}
     assert.equal(crypto.createHash("sha256").update(text).digest("hex"),digest);
     assert.equal(JSON.parse(text).clips.length,1);
     assert.equal(JSON.parse(text).clips[0].prompt,latest.clips[0].prompt);
-    const head:any=(await(await fetch(path)).json()).production;
+    const head:any=(await(await fetch(chunkUrl)).json()).production;
     const scoped=await post({operationId:"after-unrelated-move",editOnly:true,ops:[{...body.ops[0],expectedPromptBasis:latest.clips[0].promptBasis,prompt:directPromptForMerge("更新段一")} ]});
     assert.equal(scoped.status,200,await scoped.text());
-    assert.equal((await fetch(path+"&cursor="+encodeURIComponent(head.chunk.nextCursor))).status,409);
+    assert.equal((await fetch(chunkUrl+"&cursor="+encodeURIComponent(head.chunk.nextCursor))).status,409);
+    assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
+    // Execute the built installed CLI as a separate process against this real service.
+    const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,...args],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},maxBuffer:4*1024*1024})).stdout);
+    const workspace=path.join(f.directory,"cli-workspace");
+    assert.equal((await invoke(["episode","checkout","--episode","ep","--dir",workspace])).editableClips,9);
+    fs.writeFileSync(path.join(workspace,"clips/001/prompt.md"),directPromptForMerge("CLI 第一段"));
+    fs.writeFileSync(path.join(workspace,"clips/009/prompt.md"),directPromptForMerge("CLI 第九段"));
+    assert.equal((await invoke(["diff",workspace])).changes.length,2);
+    assert.equal((await invoke(["apply",workspace,"--edit-only"])).mediaAuthorized,false);
+    const byCli=await snap();assert.match(byCli.clips[0].prompt,/CLI 第一段/);assert.match(byCli.clips[8].prompt,/CLI 第九段/);
     assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
     console.log(JSON.stringify({checkoutCalls:1,applyCalls:1,clips:9,checkoutBytes:Buffer.byteLength(JSON.stringify(before)),receiptBytes:Buffer.byteLength(JSON.stringify(result))}));
 });

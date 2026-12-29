@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+import { createBackendClient } from "./runtime/comfy-client.js";
+import { executeProductionTool } from "./drama/production-tools.js";
+import { inspectEpisode,checkoutEpisode,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
+
+const usage = "canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas run status|watch --episode ID --run-id ID";
+function parse(args:string[]) {
+    const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
+    for(let i=0;i<args.length;i++){
+        const v=args[i];
+        if(!v.startsWith("--")){position.push(v);continue;}
+        if(Object.hasOwn(flags,v))throw new Error("Repeated flag: "+v);
+        if(v==="--edit-only")flags[v]=true;
+        else {const value=args[++i];if(!value||value.startsWith("--"))throw new Error("Missing "+v);flags[v]=value;}
+    }
+    return {position,flags};
+}
+export async function runCanvasCli(args:string[]) {
+    if(args.length===0||args[0]==="--help"||args[0]==="-h")return {usage};
+    const {position,flags}=parse(args);
+    const flag=(key:string)=>{const val=flags[key];if(typeof val!=="string"||!val.trim())throw new Error("Missing "+key);return val;};
+    const allowed=(keys:string[],length:number)=>{if(position.length!==length||Object.keys(flags).some(key=>!keys.includes(key)))throw new Error(usage);};
+    const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
+    const owner=()=>({kind:"episode" as const,id:flag("--episode")});
+    if(position[0]==="diff"){allowed([],2);return diffEpisode(position[1]);}
+    if(position[0]==="apply"){allowed(["--edit-only"],2);if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");return applyEpisode(api,position[1]);}
+    if(position[0]==="episode"){
+        if(position[1]==="inspect"){allowed(["--episode"],2);return inspectEpisode(api,owner());}
+        if(position[1]==="checkout"){allowed(["--episode","--dir"],2);return checkoutEpisode(api,owner(),flag("--dir"));}
+        if(position[1]==="preflight"){allowed(["--episode"],2);return api.get("/drama/episodes/"+encodeURIComponent(owner().id)+"/prerun?includeAll=true");}
+        if(position[1]==="run"){
+            allowed(["--episode","--run-id","--revision","--targets"],2);
+            const runId=flag("--run-id"),expectedRevision=Number(flag("--revision")),targets=flag("--targets").split(",");
+            if(!Number.isSafeInteger(expectedRevision)||expectedRevision<0||targets.some(t=>!t.trim()))throw new Error("Invalid revision or targets");
+            return executeProductionTool(api,"production_start_run",{...owner(),runId,idempotencyKey:runId,expectedRevision,targets,inputBasis:"canvas",scope:"selected"});
+        }
+        if(position[1]==="results"){allowed(["--episode"],2);const snapshot=await inspectEpisode(api,owner());return {owner:snapshot.owner,clips:snapshot.clips.map(({targetId,clipNumber,...clip})=>({targetId,clipNumber,bindingStatus:clip.bindingStatus,selectedResult:(clip as any).selectedResult??null}))};}
+    }
+    if(position[0]==="run"&&["status","watch"].includes(position[1])){
+        allowed(["--episode","--run-id"],2);
+        const input={...owner(),runId:flag("--run-id")};
+        if(position[1]==="watch")return watchRun(api,input,receipt=>console.log(JSON.stringify(receipt)));
+        return executeProductionTool(api,"production_get_batch",input);
+    }
+    throw new Error(usage);
+}
+/** Subscribe before the first status read, then reconcile once per matching
+ * event. No timer-driven status polling; a lost stream returns a reconnect
+ * instruction, with the original persistent run untouched. */
+export async function watchRun(api:Pick<BackendClient,"get"|"post"|"backendUrl"|"backendToken">, input:{kind:"episode";id:string;runId:string}, onUpdate:(receipt:unknown)=>void) {
+    const stream=await fetch(api.backendUrl+"/events",{headers:{authorization:"Bearer "+api.backendToken}});
+    if(!stream.ok||!stream.body)throw new Error("Event stream unavailable; use the same run ID to reconnect");
+    const reader=stream.body.getReader(), decoder=new TextDecoder();
+    let last="",buffer="";
+    const reconcile=async()=>{
+        const result:any=await executeProductionTool(api,"production_get_batch",input);
+        if(!result.run)throw new Error("Run not found: "+input.runId);
+        const key=JSON.stringify(result.run);
+        if(key!==last){last=key;onUpdate(result);}
+        return {result,stop:["succeeded","failed","retired","cancelled","paused","awaiting_review"].includes(result.run.status)};
+    };
+    try {
+        const initial=await reconcile();
+        if(initial.stop)return initial.result;
+        while(true){
+            const {value,done}=await reader.read();
+            if(done)throw new Error("Event stream disconnected; reconnect with the same run ID");
+            buffer+=decoder.decode(value,{stream:true}).replace(/\r/g,"");
+            let end:number;
+            while((end=buffer.indexOf("\n\n"))>=0){
+                const event=buffer.slice(0,end);buffer=buffer.slice(end+2);
+                const data=event.split("\n").filter(line=>line.startsWith("data:")).map(line=>line.slice(5).trimStart()).join("\n");
+                if(!data)continue;
+                const value=JSON.parse(data);
+                if(value.type==="drama-production.updated"&&value.entityId===input.id&&value.payload?.runId===input.runId||event.includes("event: events.sync")){
+                    const verified=await reconcile();if(verified.stop)return verified.result;
+                }
+            }
+        }
+    }finally{await reader.cancel().catch(()=>{});}
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
+    runCanvasCli(process.argv.slice(2)).then(value=>console.log(JSON.stringify(value,null,2))).catch(error=>{
+        const data=error instanceof BackendClientError?{code:error.code,status:error.status,diagnostics:error.diagnostics,nextActions:error.nextActions}: {};
+        console.error(JSON.stringify({ok:false,error:error instanceof Error?error.message:String(error),...data}));process.exitCode=1;
+    });
+}

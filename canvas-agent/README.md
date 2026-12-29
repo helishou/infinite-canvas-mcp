@@ -51,3 +51,29 @@ npx -y @basketikun/canvas-agent
 - **画布对了但生成不可用**：检查对应模型渠道或执行引擎。有无配置 ComfyUI / H3 不影响基本连接；另见[快速开始](../docs/content/docs/overview/quick-start.zh-CN.mdx)。
 
 仓库开发：仅修改 Agent 或 Web 时，可在根目录分别启动 `corepack pnpm run start:backend` 与 `corepack pnpm run dev:web`。需要一起调试执行引擎时，先确认能检出私有 comfyui2api 子模块，再使用 `corepack pnpm run dev`。不需要单独运行本包的兼容 CLI。
+
+
+## Canvas episode workspace CLI
+
+After building the Canvas Agent package, use the installed `canvas` command (or `node canvas-agent/dist/canvas-cli.js` in a checkout). Uses the same Backend HTTP API and configured Backend token as the Agent.
+
+```sh
+canvas episode inspect --episode <stable-episode-id>
+canvas episode checkout --episode <stable-episode-id> --dir ./ep06
+canvas diff ./ep06
+canvas apply ./ep06 --edit-only
+canvas episode preflight --episode <stable-episode-id>
+canvas episode results --episode <stable-episode-id>
+```
+
+The workspace is a checkout of the authoritative SQLite data, not another data store. Edit `clips/*/prompt.md`; other context files are read-only in this first release. Checkout never overwrites existing files. Apply is an atomic edit-only operation, not generation; pending requests retain the original operation ID and exact payload on connection loss, and a successful local receipt prevents accidental duplicate applies. After success, use a new directory for another checkout. A rejected concurrent change must be reviewed against a fresh checkout.
+
+Explicitly authorized selected generation can be handed to the existing persistent Backend runner:
+
+```sh
+canvas episode run --episode <stable-episode-id> --run-id <stable-run-id> --revision <checkout-revision> --targets segment:SEG1,segment:SEG2
+canvas run status --episode <stable-episode-id> --run-id <stable-run-id>
+canvas run watch --episode <stable-episode-id> --run-id <stable-run-id>
+```
+
+Watch uses Backend event notifications and rechecks the original durable batch, with no periodic status polling. Retain the run ID during reconnect; the CLI need not remain open. No media is copied into the workspace. The initial version does not edit storyboard or asset JSON, do automatic semantic review, or start whole-drama work.

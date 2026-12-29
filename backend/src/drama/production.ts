@@ -3797,7 +3797,7 @@ export class EpisodeProductionService {
         const pending = batch.status === "pending";
         this.prepare("UPDATE episode_production_batches SET status=?, pause_requested=?, updated_at=? WHERE episode_id=? AND run_id=?")
             .run(pending ? "paused" : batch.status, pending ? 0 : 1, new Date().toISOString(), episodeId, runId);
-        return this.getBatch(episodeId, runId)!;
+        return this.notifyBatchControl(episodeId, runId);
     }
 
     resumeBatch(episodeId: string, runId: string): ProductionBatch {
@@ -3806,14 +3806,14 @@ export class EpisodeProductionService {
         if (!batch) throw new Error(`找不到生产运行 ${runId}`);
         if (batch.settings.parallelScenes && batch.status === "running" && batch.pauseRequested) {
             this.prepare("UPDATE episode_production_batches SET pause_requested=0, updated_at=? WHERE episode_id=? AND run_id=?").run(new Date().toISOString(), episodeId, runId);
-            return this.getBatch(episodeId, runId)!;
+            return this.notifyBatchControl(episodeId, runId);
         }
         if (!["paused", "pending", "awaiting_review"].includes(batch.status)) throw new Error(`该生产运行不能继续：${batch.status}`);
         if (this.get(episodeId).archivedAt) throw new ProductionArchivedError(episodeId);
         const settings = batch.settings;
         if (batch.executionSnapshot) {
             this.prepare("UPDATE episode_production_batches SET status='pending', pause_requested=0, settings_json=?, updated_at=? WHERE episode_id=? AND run_id=?").run(JSON.stringify(settings), new Date().toISOString(), episodeId, runId);
-            return this.getBatch(episodeId, runId)!;
+            return this.notifyBatchControl(episodeId, runId);
         }
         const currentProduction = this.get(episodeId);
         let targets = [...batch.targets];
@@ -3851,7 +3851,15 @@ export class EpisodeProductionService {
         }
         this.prepare("UPDATE episode_production_batches SET status='pending', version=?, targets_json=?, plan_json=?, settings_json=?, pause_requested=0, error=NULL, updated_at=? WHERE episode_id=? AND run_id=?")
             .run(currentProduction.publishedVersion, JSON.stringify(targets), JSON.stringify(plan), JSON.stringify(settings), new Date().toISOString(), episodeId, runId);
-        return this.getBatch(episodeId, runId)!;
+        return this.notifyBatchControl(episodeId, runId);
+    }
+
+    private notifyBatchControl(episodeId: string, runId: string): ProductionBatch {
+        const batch = this.getBatch(episodeId, runId)!;
+        this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: {
+            revision: batch.sourceRevision, publishedVersion: batch.version, runId, status: batch.status, pauseRequested: batch.pauseRequested,
+        } });
+        return batch;
     }
 
     pendingBatches() {
