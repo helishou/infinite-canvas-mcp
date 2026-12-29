@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "react";
+import { lazy, Suspense, useEffect, type ComponentType, type LazyExoticComponent } from "react";
 import { useTranslation } from "react-i18next";
 import { createBrowserRouter, Navigate, Outlet, useLocation, useRouteError } from "react-router-dom";
 
@@ -6,6 +6,7 @@ import { AnalyticsTracker } from "@/components/layout/analytics-tracker";
 import UserLayout from "@/layouts/user-layout";
 const AssetsPage = lazy(() => import("@/pages/assets"));
 import { loadCanvasProjectPage } from "@/lib/canvas-project-loader";
+import { maybeReloadForStaleModule } from "@/lib/stale-module-reload";
 
 const ProjectsPage = lazy(() => import("@/pages/projects"));
 const CanvasPage = lazy(() => import("@/pages/canvas"));
@@ -36,6 +37,13 @@ function RouteErrorPage() {
     const { t } = useTranslation();
     const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
     const stack = error instanceof Error ? error.stack || "" : "";
+
+    useEffect(() => {
+        // 懒加载路由 chunk 在 dev HMR/服务重启/重新预构建后瞬时失败时，先尝试一次性自动刷新；
+        // 非模块错误、dev server 未监听或短时间内已刷新过仍失败，则不自动重载，保留手动按钮与堆栈。
+        void maybeReloadForStaleModule(error);
+    }, [error]);
+
     return (
         <div data-route-error className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-8 text-center">
             <h1 className="text-lg font-semibold">{t("routeError.title")}</h1>
