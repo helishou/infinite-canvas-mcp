@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { productionNumbering, type DirectorProduction, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { compileReferenceSubmission, type ReferenceIssue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { inputHash } from "./canvas-inputs.js";
 import { segmentExecutionIndex } from "./segment-execution.js";
@@ -18,9 +19,15 @@ export function clipPromptBasis(source: DirectorProduction["source"], targetId: 
     const segment = rows(source.segments).find(row => row.id === targetId);
     const shots = (segment?.shot_ids || []).map((id: string) => rows(source.shots).find(row => row.id === id));
     const compiled = compileReferenceSubmission(project, { ...clip, prompt: "" });
-    const references = compiled.references.map(({id, assetId, ordinal, mediaType, label, role, usage, storageKey, subjectId, pictureBindingId, picturePurpose}) =>
-        ({id, assetId, ordinal, mediaType, label, role, usage, storageKey, subjectId, pictureBindingId, picturePurpose,
-            sha256:storageKey?db.getMediaFile(storageKey)?.sha256??null:null}));
+    const digests=new Map<string,{verified:string|null;claim:string|null}>();
+    const references = compiled.references.map(({id, assetId, ordinal, mediaType, label, role, usage, storageKey, subjectId, pictureBindingId, picturePurpose})=>{
+        if(storageKey&&!digests.has(storageKey)){
+            const media=db.getMediaFile(storageKey);
+            digests.set(storageKey,{verified:selectedVideoArchiveDigest(media),claim:media?.sha256??null});
+        }
+        return {id, assetId, ordinal, mediaType, label, role, usage, storageKey, subjectId, pictureBindingId, picturePurpose,
+            sha256:storageKey?digests.get(storageKey)?.verified??null:null};
+    });
     const subjectIds = new Set<string>(shots.flatMap((shot: any) => rows(shot?.subject_usages).map(row => String(row.subjectId))));
     const subjects = rows(source.subject_registry).filter(row => subjectIds.has(String(row.id)));
     const utteranceIds = new Set(shots.flatMap((shot: any) => rows(shot?.utterance_refs).map(row=>String(row.utteranceId))));
@@ -29,7 +36,7 @@ export function clipPromptBasis(source: DirectorProduction["source"], targetId: 
     const entityIds = new Set(subjects.map(subject=>String(subject.entityRef?.id || "")));
     const assetIds = new Set(subjects.flatMap(subject=>rows(subject.pictureBindings).map(binding=>String(binding.assetId))));
     const basis = inputHash({projectId:project.id,targetId,nodeId,segmentId:clip.id,segment,shots,subjects,utterances,
-        prompt: String(clip.prompt || ""), references, referenceLocations:compiled.references.map(ref=>ref.storageKey?null:ref.url||null), subjectMap:compiled.subjectMap,
+        prompt: String(clip.prompt || ""), references, referenceArchiveClaims:compiled.references.map(ref=>ref.storageKey?digests.get(ref.storageKey)?.claim??null:null), referenceLocations:compiled.references.map(ref=>ref.storageKey?null:ref.url||null), subjectMap:compiled.subjectMap,
         entities:registry.filter(entity=>entityIds.has(String(entity.id))),
         assetPlans:rows(source.asset_plan).filter(asset=>assetIds.has(String(asset.asset_id||asset.id))),
         referenceIssues:compiled.issues,
