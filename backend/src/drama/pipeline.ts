@@ -66,7 +66,7 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-spec";
 import {
     buildSegmentWriterPrompt,
-    writerPictureLegend, writerSpeechIssue, writerQualityWarnings,
+    writerPictureLegend, restoreQuotedDialogueLines, writerSpeechIssue, writerQualityWarnings,
     formalClipScheduleIssue, renderWriterClipSchedule,
     projectWriterDialogue,
     writerDialogueWarnings,
@@ -4654,6 +4654,9 @@ export class DramaPipeline {
             if (recovered !== undefined) cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
+            // 写作模型常把台词自带的成对弯引号当包装剥掉（词面逐字一致）；先按源稿恢复
+            // 引号包装再校验，只恢复标点包装，不改任何 spoken words。
+            cleaned = restoreQuotedDialogueLines(cleaned, writerShots);
             if (!rowsOf(source.utterances).length) cleaned = verifyWrittenSpeech(cleaned, orderedShots);
             // Structured drafts explicitly own the speech inventory, including silence.
             if (source.prompt_assembly?.version === 2) {

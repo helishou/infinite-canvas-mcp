@@ -134,6 +134,40 @@ export function writerSpeechIssue(prompt: string, shots: ReadonlyArray<Pick<Segm
     return undefined;
 }
 
+/**
+ * 写作模型常把台词自带的成对弯引号当包装剥掉（词面逐字一致、只差引号），
+ * 整段被 CLIP_DIALOGUE_MISMATCH 拒收。只在条数一致、且每行词面与源稿相同
+ * （差一层成对 “ ”）时按源稿逐字恢复引号包装；不改任何 spoken words，
+ * 任一行词面不同就整段原样交回校验拒收。
+ */
+export function restoreQuotedDialogueLines(prompt: string, shots: ReadonlyArray<Pick<SegmentWriterShot, "dialogues" | "dialogue">>): string {
+    const expected = shots.flatMap(shot => (shot.dialogues?.length ? shot.dialogues.map(line => line.text) : shot.dialogue ? [shot.dialogue] : []))
+        .filter(line => line.trim()).map(line => line.trim());
+    const tagRe = /<d(\s[^>]*)?>([\s\S]*?)<\/d>/giu;
+    const all = [...prompt.matchAll(tagRe)];
+    if (!expected.length || all.length !== expected.length) return prompt;
+    const detailed = readH3PromptSection(prompt, "detailed_description") || readH3PromptSection(prompt, "integrated_multimodal_description");
+    if (!detailed || [...detailed.matchAll(tagRe)].length !== all.length) return prompt;
+    if (all.some(tag => /<[^>]*>/u.test(tag[2]))) return prompt;
+    const stripLang = (content: string) => content.replace(/^\s*\[[^\]\r\n]+\]\s*/u, "");
+    const peel = (line: string) => (/^“[\s\S]*”$/.test(line) ? line.slice(1, -1).trim() : line);
+    const edits: Array<{ start: number; end: number; text: string }> = [];
+    for (const [index, tag] of all.entries()) {
+        const bare = stripLang(tag[2]).trim();
+        const want = expected[index];
+        if (bare === want) continue;
+        const wrapped = peel(want) === want ? `“${want}”` : want;
+        if (bare !== peel(want) && bare !== wrapped) return prompt;
+        const langMatch = tag[2].match(/^\s*(\[[^\]\r\n]+\]\s*)/u);
+        const prefix = langMatch ? langMatch[1] : "[Chinese] ";
+        edits.push({ start: tag.index!, end: tag.index! + tag[0].length, text: `<d${tag[1] || ""}>${prefix}${want}</d>` });
+    }
+    if (!edits.length) return prompt;
+    let out = prompt;
+    for (const edit of edits.reverse()) out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+    return out;
+}
+
 /** Read-only pre-submit check. Old or manually supplied drafts with no explicit
  * dialogue inventory cannot prove silence. Historical media is never changed. */
 export function formalClipSpeechIssue(source: Record<string, unknown> | undefined, segmentId: string, prompt: string) {
@@ -302,8 +336,13 @@ function dropRepeatedEnvPrefix(text: string, seenPrefixes: string[]): string {
 
 export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBindings = false): string {
     // 一句台词一行：台词：speaker：“text”。多句来自 dialogues；单条 dialogue/speaker 路径保留兼容。
-    const dialogueLine = (text: string, speaker: string) =>
-        `台词：${speaker ? `${speaker}：` : ""}“${text}”`;
+    // 台词自带首尾弯引号时不再包第二层：双重引号会让写作模型把引号当包装剥掉，
+    // <d> 内容与逐字对白（含引号）不等，整段被 CLIP_DIALOGUE_MISMATCH 拒收。
+    const dialogueLine = (text: string, speaker: string) => {
+        const value = text.trim();
+        const quoted = /^“[\s\S]*”$/.test(value);
+        return `台词：${speaker ? `${speaker}：` : ""}${quoted ? value : `“${value}”`}`;
+    };
     // 段内环境前缀记忆：首镜的完整环境句记为前缀，后续同前缀镜头只保留差异。
     const seenEnvPrefixes: string[] = [];
     return shots.map((s) => {
@@ -458,7 +497,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "non_diegetic_music:\n";
     b += "  Music cue or N/A.\n\n";
     b += "HARD RULES:\n";
-    b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words.\n";
+    b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words. Any quotation marks carried by the source line are part of the line and stay inside <d>.\n";
     b += "Speech cues use the Clip clock. Carry authored onset/end and full delivery into detailed_description. For unmarked timing, begin early and reserve the indicated release before the next line or cut. Trim lead-in silence, gasps and trailing action first; never shorten words to fit. Put timing and delivery outside <d>. Preserve a cross-cut line once, without restarting at the cut.\n";
     b += "2. Write within each source window; never add, remove, split, merge or reorder its content slots.\n";
     b += "3. Reference tokens: use only the picture numbers listed above; write <Picture N>, never 参考图N.\n";

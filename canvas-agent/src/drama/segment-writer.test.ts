@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildH3SixSectionCondensePrompt, buildSegmentDraft, buildSegmentWriterPrompt, validateH3SixSectionPrompt, writerPictureLegend, writerSpeechIssue, writerQualityWarnings, cleanWrittenPrompt, validH3Condensation, type SegmentWriterShot } from "./segment-writer.js";
+import { buildH3SixSectionCondensePrompt, buildSegmentDraft, buildSegmentWriterPrompt, restoreQuotedDialogueLines, validateH3SixSectionPrompt, writerPictureLegend, writerSpeechIssue, writerQualityWarnings, cleanWrittenPrompt, validH3Condensation, type SegmentWriterShot } from "./segment-writer.js";
 
 const shot = (overrides: Partial<SegmentWriterShot> = {}): SegmentWriterShot => ({
     startSec: 0,
@@ -299,6 +299,27 @@ test("model speech cannot add or discard any source words, including on silent c
     assert.match(writerSpeechIssue(exact.replace("Rain","<d>固定</d>"),planned) || "", /CLIP_DIALOGUE_MISMATCH/);
     assert.match(writerSpeechIssue(exact.replace("</d>",""),planned) || "", /CLIP_DIALOGUE_MISMATCH/);
     assert.equal(validH3Condensation(exact,exact.replace("你听我说","听我说")),false);
+});
+
+test("restoreQuotedDialogueLines：写作模型剥掉的成对弯引号按源稿恢复，词面不同整段不动", () => {
+    const prompt = (speech: string) => ["subject_definitions:\nS", "summary:\n[Ref2VA] S", "retention_analysis:\nR", "detailed_description:\n[Shot 1] " + speech, "overall_soundscape:\nRain", "non_diegetic_music:\nN/A"].join("\n\n");
+    const planned = [
+        shot({ dialogues: [{ text: "“现在知道叫主人了？”", speaker: "陆沉" }] }),
+        shot({ dialogues: [{ text: "“现在知道叫主人了？”", speaker: "陆沉" }] }),
+    ];
+    const stripped = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>\n<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>");
+    const fixed = restoreQuotedDialogueLines(stripped, planned);
+    assert.equal(writerSpeechIssue(fixed, planned), undefined, "恢复引号后逐字校验必须通过");
+    assert.equal(fixed.match(/<d>\[Chinese\] “现在知道叫主人了？”<\/d>/g)?.length, 2);
+    // 词面不同（多一个字）不是引号问题：整段原样交回校验拒收。
+    const wrongWords = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>\n<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了吧？</d>");
+    assert.equal(restoreQuotedDialogueLines(wrongWords, planned), wrongWords);
+    // 条数不符也不动。
+    const fewer = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>");
+    assert.equal(restoreQuotedDialogueLines(fewer, planned), fewer);
+    // 已逐字（含引号）的原样通过。
+    const exact = prompt("<Subject 2> (S1) says: <d>[Chinese] “现在知道叫主人了？”</d>\n<Subject 2> (S1) says: <d>[Chinese] “现在知道叫主人了？”</d>");
+    assert.equal(restoreQuotedDialogueLines(exact, planned), exact);
 });
 
 test("selects only relevant director guides and preserves actual multi-shot contract", () => {
