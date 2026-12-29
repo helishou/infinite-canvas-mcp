@@ -136,3 +136,13 @@ test("repeated scene/character automatic refresh remains stable with distinct ro
     for (let i = 0; i < 100; i++) result = mergeAutoReferenceBindings(result, [...incoming].reverse());
     assert.deepEqual(result, first);
 });
+
+
+test("matching formal slot fills missing purpose without replacing manual media or order", () => {
+    const existing = [binding("one", "image:a", { subjectId: "host", pictureBindingId: "portrait", role: "character_identity" })];
+    const incoming = [{ ...existing[0], picturePurpose: ["identity"], storageKey: "image:new" }];
+    const next = mergeAutoReferenceBindings(existing, incoming);
+    assert.deepEqual(next.map(row => [row.id, row.storageKey, row.picturePurpose]), [[existing[0].id, "image:a", ["identity"]]]);
+    assert.equal(referenceBindingsChanged(existing, next), true);
+    assert.deepEqual(mergeAutoReferenceBindings(next, incoming), next);
+});

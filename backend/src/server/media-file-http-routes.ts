@@ -7,6 +7,7 @@ import { createVideoPosterCache, videoPosterTime } from "./video-poster.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
 import { runImageOps } from "../canvas/image-ops-run.js";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { CHARACTER_VOICE_COMPRESSION_THRESHOLD_BYTES, prepareCharacterVoiceUpload } from "./character-voice-compression.js";
 
 export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
@@ -224,6 +225,16 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
     const media = stores.media.meta(storageKey);
     if (!media)
       return void res.status(404).json({ ok: false, error: "media not found" });
+    if (req.query.reviewSha256 !== undefined) {
+      // A playback URL is version-bound: a late range request must not splice replacement media.
+      try {
+        if (typeof req.query.reviewSha256 !== "string" || !/^[a-f0-9]{64}$/.test(req.query.reviewSha256)
+          || !media.mimeType.startsWith("video/") || selectedVideoArchiveDigest(media) !== req.query.reviewSha256) {
+          res.setHeader("Cache-Control", "no-store");
+          return void res.status(409).end();
+        }
+      } catch { return void res.status(409).end(); }
+    }
     if (req.query.poster === "1") {
       if (!media.mimeType.startsWith("video/")) return void res.status(404).end();
       const milliseconds = videoPosterTime(req.query.at);
@@ -260,7 +271,7 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
           // 缩略图失败就回退原图，不能让卡片彻底打不开。
         }
       }
-      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.setHeader("Cache-Control", req.query.reviewSha256 ? "no-store" : "private, max-age=3600");
       res.setHeader("Content-Type", media.mimeType);
       if (media.mimeType === "image/svg+xml") {
         res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'");

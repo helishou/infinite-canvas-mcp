@@ -2,6 +2,7 @@ import {encodeStoredJson} from "../json-storage.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import {DatabaseSync} from "node:sqlite";
@@ -209,4 +210,33 @@ test("verified physical aliases do not expose a second editable source or send a
   assert.equal((db.getCanvasProject("ordinary")!.nodes as any[]).find(n=>n.id==="fake2").metadata.sharedAssetHistoricalAlias,undefined);
   assert.equal(count(db,"shared_asset_identities"),1);
  } finally{db.close();}
+});
+
+test("portrait authority is exact current canonical media evidence; same-name sources and replaced or unlocked portraits cannot inherit confirmation", t => {
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"portrait-proof-")); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const db = new BackendDatabase(":memory:");
+ try {
+  folder(db); const a=sourceOf(db.upsertAsset(asset("A")))!; const b=sourceOf(db.upsertAsset(asset("B")))!;
+  const add = (storageKey:string) => {const data=Buffer.from(storageKey);const filePath=path.join(dir,storageKey.replace(":","-")+".png"); fs.writeFileSync(filePath,data);
+    const sha256=crypto.createHash("sha256").update(data).digest("hex");
+    db.upsertMediaFile({storageKey,sha256,filePath,bytes:data.length,mimeType:"image/png",width:8,height:8,durationMs:null,createdAt:"now"});return sha256;};
+  const digest=add("image:confirmed"); add("image:replaced"); add("image:outfit");
+  const choices = [{id:"main",storageKey:"image:confirmed",locked:true},{id:"outfit",storageKey:"image:outfit",locked:true,outfit:"第二造型"}];
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterImages:choices,characterPrimaryIndex:0}}]);
+  db.applyCanvasProjectOperations(b.sourceProjectId,undefined,[{type:"update_node",id:b.sourceNodeId,metadata:{characterImages:[{storageKey:"image:confirmed"}],characterPrimaryIndex:0}}]);
+  const read = (id:string) => searchSharedIdentityCandidates(db,{consumerOwner:{kind:"canvas",id:a.sourceProjectId},kind:"character"}).find(c=>c.assetId===id)!.portraitAuthority!;
+  assert.equal(read(a.assetId).status,"confirmed"); assert.equal(read(a.assetId).primaryStorageKey,"image:confirmed");
+  assert.equal(read(a.assetId).visualAnalysis,"unknown"); assert.deepEqual(read(a.assetId).portraits.map(p=>p.storageKey),["image:confirmed","image:outfit"]);
+  assert.equal(read(b.assetId).status,"unconfirmed");
+  db.db.prepare("INSERT INTO drama_asset_versions(id,drama_id,asset_id,source_project_id,source_node_id,source_version,storage_key,sha256,snapshot_json,evidence,created_at) VALUES('review','drama','A',?,?,1,'image:confirmed',?,'{}','reviewed','now')").run(a.sourceProjectId,a.sourceNodeId,digest);
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterImages:[{id:"main",storageKey:"image:confirmed"}]}}]);
+  assert.equal(read(a.assetId).portraits[0].confirmation,"reviewed");
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterImages:[{id:"main",storageKey:"image:confirmed",locked:false}]}}]);
+  assert.equal(read(a.assetId).status,"unconfirmed");
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterImages:[{id:"main",storageKey:"image:replaced"}]}}]);
+  assert.equal(read(a.assetId).status,"unconfirmed");
+  fs.unlinkSync(db.getMediaFile("image:replaced")!.filePath);
+  db.applyCanvasProjectOperations(a.sourceProjectId,undefined,[{type:"update_node",id:a.sourceNodeId,metadata:{characterImages:[{id:"main",storageKey:"image:replaced",locked:true}]}}]);
+  assert.equal(read(a.assetId).status,"unconfirmed","missing archive cannot be described as confirmed usable media");
+ } finally { db.close(); }
 });

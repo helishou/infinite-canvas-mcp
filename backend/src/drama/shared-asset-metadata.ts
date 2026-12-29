@@ -1,3 +1,5 @@
+import { hasLockedCharacterPortrait } from "./character-portrait-authority.js";
+
 /**
  * 资产库 ↔ 共享画布节点的元数据对账。
  *
@@ -44,12 +46,17 @@ export function diffSharedAssetMetadata(
     plan: Record<string, any> | undefined,
     node: Record<string, any> | undefined,
     baseline?: Partial<SharedAssetMetadata> | null,
+    protectConfirmedPortrait = false,
 ): SharedAssetMetadataDiff {
     const draft = draftAssetMetadata(plan), shared = sharedNodeMetadata(node);
     const push: Partial<SharedAssetMetadata> = {}, pull: Partial<SharedAssetMetadata> = {};
     let conflict = false;
     for (const field of ["title", "description", "prompt"] as const) {
         if (draft[field] === shared[field]) continue;
+        // An episode draft is not authorised to replace the design prose for a
+        // confirmed shared portrait. Preserve the draft text as historical context;
+        // only explicit edits through the shared node remain authoritative.
+        if (field !== "title" && (protectConfirmedPortrait || hasLockedCharacterPortrait(node))) continue;
         if (!baseline) { if (draft[field]) push[field] = draft[field]; continue; }
         const wasDraft = textOf(baseline[field]) === draft[field];
         const wasShared = textOf(baseline[field]) === shared[field];

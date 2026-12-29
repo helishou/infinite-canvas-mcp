@@ -3726,7 +3726,7 @@ function DramaStudioInner() {
                                         let skillName: string | undefined;
                                         if (skillRef) {
                                             const detail = await fetchSkillDetail(skillRef.name);
-                                            skillContent = skillInstruction(detail?.content || "", skillRef.title);
+                                            skillContent = detail?.content || "";
                                             skillName = skillRef.title;
                                         }
                                         const artStyle = String(((currentFolder?.productionPlan as Record<string, unknown> | undefined)?.topic as Record<string, unknown> | undefined)?.artStyle || "");

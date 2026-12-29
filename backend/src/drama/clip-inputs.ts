@@ -4,7 +4,7 @@ import { storyboardImageEnabled } from "./storyboard-media.js";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
-import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { deriveSegmentReferenceBindings, roleForPicturePurposes, nameForPicturePurposes } from "./segment-reference-bindings.js";
 import { entityStorageMap } from "./reference-storage.js";
 import { hasExecutableH3Prompt, inputHash } from "./canvas-inputs.js";
 import { outgoingDirectorBoundary } from "@basketikun/canvas-agent/drama/production-validation";
@@ -22,7 +22,7 @@ import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-
 import { assertReferenceCompilation, compileReferenceSubmission, referencePromptEditPatch, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "../canvas/h3-run-input.js";
-import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, pictureBindingPurposes, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { directorArtifact } from "./director.js";
 import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
 import { productionNodePosition } from "./production-layout-geometry.js";
@@ -1077,14 +1077,15 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" ? undefined
             : String(rawRef.subjectId || "") || (rawSubjectIds?.size === 1 ? [...rawSubjectIds][0] : undefined);
         const binding = pictureBindingFor(rawRef, subjectId);
-        const ref = binding?.selection?.mode === "selected_result" || binding?.provides?.some((purpose: string) => purpose === "clothing" || purpose === "wardrobe")
+        const purposes = pictureBindingPurposes(binding);
+        const ref = binding?.selection?.mode === "selected_result" || purposes.length
             ? rawRef : chapterRef(rawRef);
         const selected: Record<string, any> & typeof rawRef = { ...rawRef, ...ref, ...(subjectId ? { subjectId } : {}) };
         return { ref: selected, subjectId, pictureBinding: binding };
     });
     const bindings: Array<Record<string, unknown>> = selectedReferences.map(({ ref, subjectId, pictureBinding }, index) => {
         const pictureBindingId = String(pictureBinding?.id || "") || undefined;
-        const picturePurpose = Array.isArray(pictureBinding?.provides) ? pictureBinding.provides.map(String) : undefined;
+        const picturePurpose = pictureBindingPurposes(pictureBinding);
         const bindingId = String(ref.bindingId || stableId("binding", group.id, ref.label));
         // 参考图显示名：绑定过去只存 <Picture N>，前端只能显示「参考图 N」。
         // 名称真值优先取主体（角色）名，其次取源节点标题；都取不到就不写该字段，不编名字。
@@ -1092,15 +1093,19 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
             ? (Array.isArray(d.source.subject_registry) ? d.source.subject_registry as Array<Record<string, any>> : [])
                 .map(object).find(item => String(item.id || "") === String(subjectId))
             : undefined;
-        const displayName = String(ref.name || "")
-            || String(subjectRecord?.name || "")
-            || String(nodes.find(node => String(node.id) === String(ref.nodeId || ""))?.title || "");
+        const entityId = String(subjectRecord?.entityRef?.id || "");
+        const subjectAsset = (Array.isArray(d.source.asset_plan) ? d.source.asset_plan : []).map(object)
+            .find(row => String(row.entity_id || "") === entityId || String(row.id || "") === entityId);
+        const ownerName = String(subjectRecord?.name || subjectAsset?.asset_name || subjectAsset?.name || "");
+        const displayName = pictureBinding && ownerName
+            ? nameForPicturePurposes(ownerName, picturePurpose, String(subjectRecord?.kind || ""))
+            : String(ref.name || ownerName || nodes.find(node => String(node.id) === String(ref.nodeId || ""))?.title || "");
         const assetId = !ref.nodeId && ref.bindingId
             ? String(ref.bindingId)
             : stableId("asset", String(ref.nodeId || ref.assetId || ref.bindingId || ""), ref.storageKey);
         return {
             id: bindingId, assetId,
-            label: ref.label, role: ref.role === "environment" ? "scene" : ref.role, tags: [], enabled: true, usage: "reference",
+            label: ref.label, role: picturePurpose.length ? roleForPicturePurposes(String(subjectRecord?.kind || ""), picturePurpose) : ref.role === "environment" ? "scene" : ref.role, tags: [], enabled: true, usage: "reference",
             mediaType: ref.label.startsWith("<Video") ? "video" : ref.label.startsWith("<Audio") ? "audio" : "image",
             storageKey: ref.storageKey, ...(ref.nodeId ? { sourceNodeId: ref.nodeId } : {}), order: index,
             ...(displayName ? { name: displayName } : {}),
@@ -1113,6 +1118,16 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     const selectedRows = selectedReferences.map(({ ref }) => ref);
     for (const characterNodeId of new Set(selectedRows.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
         const refs = selectedRows.filter(ref => ref.nodeId === characterNodeId);
+        // A borrowed attribute must not create a character group named after
+        // its donor or automatically adopt the donor's voice/catalog.
+        const borrowed = selectedReferences.some(({ ref, subjectId, pictureBinding }) => {
+            if (ref.nodeId !== characterNodeId || !subjectId || !pictureBinding) return false;
+            const subject = (Array.isArray(d.source.subject_registry) ? d.source.subject_registry : []).map(object).find(row => row.id === subjectId);
+            const ownAsset = (Array.isArray(d.source.asset_plan) ? d.source.asset_plan : []).map(object)
+                .find(row => row.entity_id === subject?.entityRef?.id || row.id === subject?.entityRef?.id);
+            return ownAsset?.id && ownAsset.id !== pictureBinding.assetId;
+        });
+        if (borrowed) continue;
         // A source node may lend its image to another formal Subject. An H3
         // group can carry only one Subject; keep exact snapshots if ownership is mixed.
         if (new Set(refs.map(ref => ref.subjectId).filter(Boolean)).size > 1) continue;
@@ -1144,6 +1159,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         bindings.forEach((binding, index) => {
             const groupRef = built.refs.find(ref => ref.storageKey === binding.storageKey && ref.sourceNodeId === binding.sourceNodeId);
             if (groupRef) bindings[index] = { ...groupRef, order: index,
+                ...(binding.name ? { name: binding.name } : {}),
+                ...(Array.isArray(binding.picturePurpose) && binding.picturePurpose.length ? { role: binding.role } : {}),
                 ...(binding.pictureBindingId ? { pictureBindingId: binding.pictureBindingId } : {}),
                 ...(Array.isArray(binding.picturePurpose) ? { picturePurpose: binding.picturePurpose } : {}),
                 ...(Array.isArray(binding.picturePurpose) ? { tags: [...new Set([...groupRef.tags, ...binding.picturePurpose.map(String)])] } : {}) };

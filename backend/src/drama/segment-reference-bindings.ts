@@ -12,7 +12,7 @@
  *
  * 不写任何 DB / HTTP，只做数据派生，便于单测锁定顺序、去重与 id 稳定性。
  */
-import { REFERENCE_ROLES, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { REFERENCE_ROLES, stableReferenceId, mapH3PromptOutsideDialogue, roleForPicturePurposes as sharedRoleForPicturePurposes } from "@basketikun/canvas-agent/reference-contract";
 import { pictureBindingPurposes, resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
 import { buildReferenceIndex, type ReferenceIndex } from "./hermes-reference-map.js";
 
@@ -26,6 +26,9 @@ export type SegmentReferenceLegendEntry = {
     name: string;
     kind: string;
     role: Role;
+    subjectId?: string;
+    pictureBindingId?: string;
+    picturePurpose?: string[];
 };
 
 export type DerivedSegmentReferenceBindings = {
@@ -65,6 +68,24 @@ function textOf(value: unknown): string {
 
 function roleForKind(kind: string): Role {
     return ROLE_BY_KIND[kind.toLowerCase()] || "other";
+}
+
+/** An explicit Picture purpose takes precedence over the generic entity kind.
+ * Preserve the association with its formal owner separately from its image role. */
+export function roleForPicturePurposes(kind: string, purposes: string[]): Role {
+    return sharedRoleForPicturePurposes(purposes, roleForKind(kind));
+}
+
+const PICTURE_PURPOSE_NAMES: Record<string, string> = {
+    identity: "身份/面容", body: "体型", clothing: "服装", wardrobe: "服装", environment: "环境", scene: "环境",
+    motion: "动作", composition: "构图", prop: "道具", expression: "表情",
+};
+
+export function nameForPicturePurposes(name: string, purposes: string[], kind: string): string {
+    if (!purposes.length || purposes.every(purpose => purpose === "identity" || purpose === "environment" || purpose === "scene" || purpose === "prop")) return name;
+    const labels = [...new Set(purposes.map(purpose => PICTURE_PURPOSE_NAMES[purpose] || purpose))].join("、");
+    if (!purposes.includes("identity") && kind === "character") return `${name}的${labels}参考（仅取${labels}，不取图中人物的身份或面容）`;
+    return `${name}的${labels}参考`;
 }
 
 /**
@@ -453,17 +474,15 @@ export function deriveSegmentReferenceBindings(
         const { desc, storageKey, identityKey } = kept[index];
         const bindingId = stableReferenceId("binding", `${segmentId}:${identityKey}`, 0);
         const identity = desc.picture ?? identityFor(desc.assetId);
-        const role = desc.picture?.picturePurpose?.some(purpose => purpose === "clothing" || purpose === "wardrobe")
-            && !desc.picture.picturePurpose.includes("identity") ? "character_turnaround" : roleForKind(desc.kind);
+        const purposes = identity?.picturePurpose || [];
+        const role = roleForPicturePurposes(desc.kind, purposes);
         // The writer consumes the legend's display text, not the binding's
         // owner ID. Naming the source asset here casts the lender in the shot.
         const formalSubject = desc.picture ? subjectById.get(desc.picture.subjectId) : undefined;
         const ownerName = formalSubject ? textOf(formalSubject.name)
             || resolve(textOf(recordOf(formalSubject.entityRef).id))?.name || textOf(formalSubject.id) : "";
-        const purposes = desc.picture?.picturePurpose || [];
-        const clothingOnly = purposes.length > 0 && purposes.every(purpose => purpose === "clothing" || purpose === "wardrobe");
         const referenceName = ownerName
-            ? clothingOnly ? `${ownerName}的服装参考（仅取服装，不取图中人物的身份或面容）` : ownerName
+            ? nameForPicturePurposes(ownerName, purposes, desc.kind)
             : desc.name || desc.assetId;
         bindings.push({
             id: bindingId,
@@ -484,7 +503,10 @@ export function deriveSegmentReferenceBindings(
             ...(identity?.sourceNodeId ? { sourceNodeId: identity.sourceNodeId } : {}),
             ...(identity?.picturePurpose?.length ? { picturePurpose: identity.picturePurpose } : {}),
         });
-        legend.push({ ordinal: index + 1, assetId: desc.assetId, name: referenceName, kind: desc.kind, role });
+        legend.push({ ordinal: index + 1, assetId: desc.assetId, name: referenceName, kind: desc.kind, role,
+            ...(identity?.subjectId ? { subjectId: identity.subjectId } : {}),
+            ...(identity?.pictureBindingId ? { pictureBindingId: identity.pictureBindingId } : {}),
+            ...(purposes.length ? { picturePurpose: purposes } : {}) });
     }
 
     const ordinalByIdentity = new Map(kept.map((item, index) => [item.identityKey, index + 1]));
@@ -515,11 +537,11 @@ export function deriveSegmentReferenceBindings(
 export function alignPromptPictures(text: string, bindingCount: number): { text: string; warnings: string[] } {
     const warnings: string[] = [];
     const count = Math.max(0, Number(bindingCount) || 0);
-    const out = String(text || "").replace(/@?参考图\s*(\d+)/g, (_match, digits: string) => {
+    const out = mapH3PromptOutsideDialogue(String(text || ""), part => part.replace(/@?参考图\s*(\d+)/g, (_match, digits: string) => {
         const ordinal = Number(digits);
         if (ordinal >= 1 && ordinal <= count) return `<Picture ${ordinal}>`;
         warnings.push(`提示词引用 参考图${digits} 超出本段 ${count} 张绑定，已剔除`);
         return "";
-    });
+    }));
     return { text: out, warnings };
 }

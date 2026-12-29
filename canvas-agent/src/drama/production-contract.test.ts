@@ -445,3 +445,19 @@ test("manual Shot cast patch retracts only unresolved Hermes character labels",(
     assert.equal(shot.hermesCharacterNames,undefined);
     assert.deepEqual(shot.hermesPropNames,["书"]);
 });
+
+test("purpose selection diagnoses missing selected attributes and pinned expressions do not impersonate identity", () => {
+    const subject = { id: "P", kind: "character", pictureBindings: [
+        { id: "face", provides: ["identity"], defaultFor: ["identity"] },
+        { id: "body", provides: ["body"], defaultFor: ["body"] },
+        { id: "expression", provides: ["expression"], defaultFor: ["expression"], selection: { mode: "selected_result", resultId: "node:character-image:image:smile" } },
+        { id: "wardrobe", provides: ["wardrobe"], defaultFor: ["wardrobe"] },
+    ] };
+    const usage = { presentation: "visible", referencePurpose: ["identity", "expression", "body", "clothing"] };
+    assert.deepEqual(resolveSubjectPictureBindingIds(subject, usage), { bindingIds: ["face", "expression", "body", "wardrobe"], issues: [] });
+    const partial = resolveSubjectPictureBindingIds(subject, { ...usage, pictureBindingIds: ["expression", "body"] });
+    assert.deepEqual(partial.bindingIds, ["expression", "body"]);
+    assert.ok(partial.identityBlocker);
+    assert.ok(partial.issues.some(issue => issue.includes("clothing")));
+    assert.equal(resolveSubjectPictureBindingIds(subject, { ...usage, pictureBindingMode: "explicit", pictureBindingIds: [] }).issues.length, 0);
+});

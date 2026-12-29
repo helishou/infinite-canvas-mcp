@@ -1,3 +1,4 @@
+import {characterPortraitAuthority, type CharacterPortraitAuthority} from "./character-portrait-authority.js";
 import {decodeStoredJson} from "../json-storage.js";
 import { createHash } from "node:crypto";
 import type { Asset, BackendDatabase } from "../db.js";
@@ -7,7 +8,7 @@ export type SharedKind = "character" | "scene" | "prop";
 export type IdentityOwner = {kind: "canvas" | "episode"; id: string};
 export type ExactSource = {dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string};
 type IdentityInput = Partial<ExactSource> & {consumerOwner: IdentityOwner; kind: SharedKind; entityRef?: {kind: string; id: string; ownerKind?:string;ownerId?:string}};
-type Candidate = ExactSource & {kind: SharedKind; name:string; aliases:string[]; description?:string; identityRevision:number; sourceRevision:number; sourceRole:"canonical"|"unresolved"; storageKey?:string};
+type Candidate = ExactSource & {kind: SharedKind; name:string; aliases:string[]; description?:string; identityRevision:number; sourceRevision:number; sourceRole:"canonical"|"unresolved"; storageKey?:string;portraitAuthority?:CharacterPortraitAuthority};
 type Res = {status:"resolved";canonical:ExactSource;identityRevision:number;sourceRevision:number;matchedBy:"canonical"|"explicit-source"|"verified-alias"}
  | {status:"missing"|"conflict"|"ambiguous";code:"SHARED_SOURCE_MISSING"|"SHARED_SOURCE_CONFLICT"|"SHARED_SOURCE_AMBIGUOUS";reason:string;candidates:Candidate[]}
  | {status:"forbidden";code:"SHARED_SOURCE_OWNER_MISMATCH"};
@@ -125,7 +126,13 @@ export function searchSharedIdentityCandidates(db:BackendDatabase,input:{consume
  const s=scope(db,input.consumerOwner);if(!s)return [];
  const norm=(v:string)=>v.normalize("NFKC").trim().toLocaleLowerCase();
  const names=[input.name||"",...(input.aliases||[])].map(norm).filter(Boolean);
- return actualCandidates(db,s,input.kind).filter(c=>!names.length || [c.name,...c.aliases].some(n=>names.includes(norm(n))));
+ const matches = actualCandidates(db,s,input.kind).filter(c=>!names.length || [c.name,...c.aliases].some(n=>names.includes(norm(n))));
+ if(input.kind!=="character")return matches;
+ // Only catalog reads require image authority evidence; keep the hot exact-identity resolution path unchanged.
+ const canonical=matches.filter(c=>c.sourceRole==="canonical");
+ const nodes=canonical.length?readOrderedNodes(db.db,s.projectId,canonical.map(c=>c.sourceNodeId)) as Record<string,any>[]:[];
+ const byId=new Map(nodes.map(n=>[n.id,n]));
+ return matches.map(c=>{const node=byId.get(c.sourceNodeId);return c.sourceRole==="canonical"&&node?{...c,portraitAuthority:characterPortraitAuthority(db,node,c)}:c;});
  });
 }
 /** Read-only: all supplied identifiers must be verifiable and agree. A name is never an identity. */

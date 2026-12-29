@@ -239,6 +239,15 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         .map((item: Record<string, unknown>) => [String(item.factId), String(item.value)]));
     const applicable = (binding: Record<string, any>) => Object.entries(binding.applicableState || {})
         .every(([factId, value]) => requirements.get(factId) === String(value));
+    const purposes = [...new Set((Array.isArray(usage.referencePurpose) && usage.referencePurpose.length ? usage.referencePurpose : ["identity"]).map(canonicalPicturePurpose))];
+    const sceneEnvironment = (subject.kind === "scene" || subject.entityRef?.kind === "scene") && purposes.includes("environment");
+    const isPropSubject = subject.kind === "prop" || subject.entityRef?.kind === "asset";
+    const legacyPropBindings = isPropSubject && !bindings.some(binding => pictureBindingPurposes(binding).includes("prop"));
+    const legacySceneBindings = sceneEnvironment && !bindings.some(binding => pictureBindingPurposes(binding).includes("environment"));
+    const matchesPurpose = (values: unknown, purpose: string) => Array.isArray(values)
+        && (values.map(canonicalPicturePurpose).includes(purpose)
+            || purpose === "prop" && legacyPropBindings && values.map(String).includes("identity")
+            || purpose === "environment" && legacySceneBindings && values.map(String).includes("scene"));
     // Missing/default preserves the historical contract: an empty list inherits
     // purpose defaults, while a non-empty list is an explicit selection. The
     // new explicit mode lets callers represent an intentional empty selection.
@@ -261,15 +270,17 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         const identitySuggestion = identityBlocker && !missing.length && !mismatched.length && uniqueIdentity?.id
             && !(isClothingPictureBinding(uniqueIdentity) && selected.some(isClothingPictureBinding))
             ? String(uniqueIdentity.id) : undefined;
+        const missingPurposes = explicit.length && Array.isArray(usage.referencePurpose)
+            ? purposes.filter(purpose => purpose !== "identity" && !selected.some(binding => binding && applicable(binding)
+                && matchesPurpose(pictureBindingPurposes(binding), purpose))) : [];
         return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])),
             ...(identityBlocker ? { identityBlocker } : {}), ...(identitySuggestion ? { identitySuggestion } : {}), issues: [
             ...(identityBlocker ? [identityBlocker] : []),
+            ...missingPurposes.map(purpose => "缺少适用于 " + purpose + " 的已选图片绑定"),
             ...missing.map(id => "图片绑定 " + id + " 不属于 Subject " + String(subject.id || "")),
             ...mismatched.map(binding => "图片绑定 " + String(binding.id) + " 的适用状态与本镜状态要求冲突"),
         ] };
     }
-    const purposes = [...new Set((Array.isArray(usage.referencePurpose) && usage.referencePurpose.length ? usage.referencePurpose : ["identity"]).map(String))];
-    const sceneEnvironment = subject.entityRef?.kind === "scene" && purposes.includes("environment");
     // Scene environment references are visible background inputs even when the
     // Subject itself is carried as state context rather than a foreground subject.
     // Other non-visible usages remain excluded from default bindings.
@@ -278,21 +289,9 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
     }
     if (subject.entityRef?.kind === "scene" && !purposes.includes("environment")) return { bindingIds: [] as string[], issues: [
         "场景 " + String(subject.id || "") + " 的 referencePurpose 没有 environment；环境图不会进本镜参考"] };
-    // Older prop bindings were authored as identity. Keep them usable until a Subject has
-    // purpose-specific prop bindings, while new prop bindings use the explicit prop purpose.
-    const isPropSubject = subject.kind === "prop" || subject.entityRef?.kind === "asset";
-    const legacyPropBindings = isPropSubject && !bindings.some(binding => Array.isArray(binding.provides) && binding.provides.map(String).includes("prop"));
-    // Historical scene assets used their entity kind as the picture purpose.
-    // Modern environment bindings win; compatibility never bypasses state/selection gates.
-    const legacySceneBindings = sceneEnvironment && !bindings.some(binding => Array.isArray(binding.provides) && binding.provides.map(String).includes("environment"));
-    const matchesPurpose = (values: unknown, purpose: string) => Array.isArray(values)
-        && (values.map(String).includes(purpose)
-            || purpose === "prop" && legacyPropBindings && values.map(String).includes("identity")
-            || purpose === "environment" && legacySceneBindings && values.map(String).includes("scene"));
     const selected: string[] = [], issues: string[] = [];
     for (const purpose of purposes) {
-        const eligible = bindings.filter(binding => (matchesPurpose(binding.provides, purpose)
-            || purpose === "identity" && pictureBindingPurposes(binding).includes("identity")) && applicable(binding));
+        const eligible = bindings.filter(binding => matchesPurpose(pictureBindingPurposes(binding), purpose) && applicable(binding));
         const matches = eligible.filter(binding => matchesPurpose(binding.defaultFor, purpose));
         const fixedResults = eligible.filter(binding => binding.selection?.mode === "selected_result");
         if (matches.length === 1) selected.push(String(matches[0].id));
@@ -328,11 +327,20 @@ export function isCharacterLookPictureBinding(bindingValue: unknown): boolean {
 }
 
 /** 这张图实际提供的用途：角色造型图同时是身份图（identity），声明的 other 用途原样保留。 */
+function canonicalPicturePurpose(value: unknown): string {
+    const purpose = String(value);
+    return purpose === "wardrobe" ? "clothing" : purpose;
+}
+
 export function pictureBindingPurposes(bindingValue: unknown): string[] {
     const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
         ? bindingValue as Record<string, any> : undefined;
     const provides = Array.isArray(binding?.provides) ? binding!.provides.map(String) : [];
-    return isCharacterLookPictureBinding(binding) && !provides.includes("identity") ? [...provides, "identity"] : provides;
+    // Only the historical clothing-only look encoding is a coupled identity.
+    // Other explicitly declared purposes remain attributes, even when pinned to
+    // a characterImages result (pose/expression/body/etc.).
+    return isCharacterLookPictureBinding(binding) && provides.length > 0 && provides.every(purpose => canonicalPicturePurpose(purpose) === "clothing")
+        ? [...provides, "identity"] : provides;
 }
 export const productionPublishScopeSchema = z.object({ sceneId: id.optional(), targetIds: z.array(id).min(1).optional(), output: z.literal("selected").optional() }).strict().refine(scope => Boolean(scope.sceneId || scope.targetIds?.length), "发布范围不能为空");
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */

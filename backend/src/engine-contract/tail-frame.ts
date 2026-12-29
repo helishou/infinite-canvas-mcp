@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import sharp from "sharp";
 import { mediaToolPath } from "./media-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -41,3 +42,17 @@ export async function extractLastVideoFrame(videoPath: string): Promise<Buffer> 
         await rm(dir, { recursive: true, force: true });
     }
 }
+
+/** A fully black decoded picture supplies no visual continuity evidence. Do not
+ * treat darkness, low contrast, or a uniform non-black color as a defect. This
+ * deliberately says nothing about character identity or aesthetic quality. */
+export async function inspectTailFrame(frame: string | Buffer): Promise<"black" | "visible"> {
+    try {
+        const { data } = await sharp(frame, { failOn: "error" }).toColourspace("srgb").removeAlpha().raw().toBuffer({ resolveWithObject: true });
+        if (data.length === 0) throw new Error("empty image");
+        return data.every(value => value === 0) ? "black" : "visible";
+    } catch (error) {
+        throw new Error("尾帧图片无法解码；请重新截取或关闭该接续边界", { cause: error });
+    }
+}
+export const BLACK_TAIL_REASON = "上一段尾帧为全黑画面，无法提供动作与站位参考；可选用有效成片，或关闭该段的尾帧接续后按原角色参考生成";

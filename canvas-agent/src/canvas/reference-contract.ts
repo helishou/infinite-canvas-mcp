@@ -23,6 +23,19 @@ export const REFERENCE_ROLES = [
 ] as const;
 
 export type ReferenceRole = (typeof REFERENCE_ROLES)[number];
+/** Formal picture purpose and node/catalog role are separate: only the
+ * former tells the generation compiler what use a Shot selected. */
+export function roleForPicturePurposes(purposes: readonly string[], fallback: ReferenceRole): ReferenceRole {
+    if (!purposes.length) return fallback;
+    if (purposes.includes("environment") || purposes.includes("scene")) return "scene";
+    if (purposes.includes("prop")) return "prop";
+    if (purposes.includes("identity")) return ["scene", "prop"].includes(fallback) ? fallback : "character_identity";
+    if (purposes.includes("motion")) return "motion_reference";
+    if (purposes.includes("composition")) return "blocking";
+    if (purposes.some(purpose => ["body", "clothing", "wardrobe"].includes(purpose))) return "character_turnaround";
+    return "other";
+}
+
 export type ReferenceMediaType = "image" | "video" | "audio";
 export type ReferenceUsage = "reference" | "first_frame" | "last_frame";
 export type ReferenceRetention = "fully_preserved" | "partially_preserved" | "attribute_transfer" | "weak_reference";
@@ -52,6 +65,8 @@ export type ReferenceBinding = {
     id: string;
     assetId: string;
     label: string;
+    /** Existing display name for the slot (may describe its exact Picture purpose). */
+    name?: string;
     role: ReferenceRole;
     tags: string[];
     enabled: boolean;
@@ -205,6 +220,10 @@ export function findCharacterGroupTwin<T extends Record<string, unknown>>(row: R
         if (role === "other" && !row.pictureBindingId && !row.subjectId &&
             !(row.sourceNodeId && row.sourceNodeId === candidate.sourceNodeId)) return false;
         if (row.pictureBindingId && candidate.pictureBindingId && !sameFormalPictureBindingId(row.pictureBindingId, candidate.pictureBindingId)) return false;
+        // Purpose is a formal slot property, not a characteristic of bytes.
+        // Only legacy rows with no purpose may adopt that of a proven twin.
+        if (Array.isArray(row.picturePurpose) && row.picturePurpose.length && Array.isArray(candidate.picturePurpose) && candidate.picturePurpose.length
+            && JSON.stringify([...new Set(row.picturePurpose)].sort()) !== JSON.stringify([...new Set(candidate.picturePurpose)].sort())) return false;
         return !row.retentionLevel || row.retentionLevel === candidate.retentionLevel;
     });
     return candidates.length === 1 ? candidates[0] : undefined;
@@ -265,7 +284,7 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
             id: stableReferenceId("binding", `${groupId}:${outfitKey}`, index),
             assetId: stableReferenceId("asset", `${characterNodeId}:${key}`),
             label: `${characterName} · ${String(outfit.name || "outfit")}`,
-            role: inferReferenceRole(outfit),
+            role: roleForPicturePurposes(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [], inferReferenceRole(outfit)),
             tags: ["character-group", String(outfit.role || "character_turnaround"), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [])],
             ...(Array.isArray(outfit.picturePurpose) && outfit.picturePurpose.length ? { picturePurpose: outfit.picturePurpose.map(String) } : {}),
             ...(typeof outfit.pictureBindingId === "string" && outfit.pictureBindingId ? { pictureBindingId: outfit.pictureBindingId } : {}),
@@ -326,7 +345,9 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
                 return [{
                     ...twin,
                     ...(authored.label ? { label: authored.label } : {}),
+                    ...(authored.name ? { name: authored.name } : {}),
                     ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                    ...(authored.picturePurpose?.length ? { picturePurpose: authored.picturePurpose, role: authored.role } : {}),
                     ...(authored.order !== undefined ? { order: authored.order } : {}),
                 } as ReferenceBinding];
             }
@@ -395,8 +416,11 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             assetId: binding.assetId,
             enabled: binding.enabled,
             usage: binding.usage,
-            role: binding.role,
+            role: roleForPicturePurposes(binding.picturePurpose || [], binding.role),
             label: binding.label,
+            name: binding.name,
+            pictureBindingId: binding.pictureBindingId,
+            picturePurpose: binding.picturePurpose,
             tags: binding.tags,
             subjectId: binding.subjectId,
             sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId,

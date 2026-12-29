@@ -93,8 +93,11 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (identity && !pictureIdentity(current)) {
             current.subjectId = candidate.subjectId;
             current.pictureBindingId = candidate.pictureBindingId;
-            if (candidate.picturePurpose) current.picturePurpose = candidate.picturePurpose;
         }
+        // Exact formal identity can fill a missing purpose without changing
+        // any explicitly authored purpose, image, or slot order.
+        if (identity && pictureIdentity(current) === identity && Array.isArray(candidate.picturePurpose) && candidate.picturePurpose.length
+            && !(Array.isArray(current.picturePurpose) && current.picturePurpose.length)) current.picturePurpose = candidate.picturePurpose;
         for (const field of ["storageKey", "url", "mimeType", "label"]) {
             if (!String(current[field] || "").trim() && String(candidate[field] || "").trim()) current[field] = candidate[field];
         }
@@ -124,7 +127,7 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
 export function referenceBindingsChanged(before: unknown, after: unknown): boolean {
     const signature = (value: unknown) => rows(value)
         .filter(binding => binding.enabled !== false)
-        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}|${pictureIdentity(binding)}`)
+        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}|${pictureIdentity(binding)}|${JSON.stringify([...(Array.isArray(binding.picturePurpose) ? binding.picturePurpose : [])].sort())}`)
         .join("\n");
     return signature(before) !== signature(after);
 }

@@ -292,7 +292,7 @@ export function fetchBackendProjects(summary = false) {
     return sharedGet<{ ok: boolean; projects?: Record<string, unknown>[] }>(`/canvas/projects${summary ? "?summary=true" : ""}`);
 }
 
-export type SelectedClipOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable";
+export type SelectedClipOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable" | "selected_media_changed";
 export type SelectedClipOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none";
 export function fetchSelectedClipOutputs(id: string, signal?: AbortSignal) {
     return request<{ projectId: string; revision: number; selectedOutputs: Array<{ nodeId: string; segmentId: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason }> }>(
@@ -1525,7 +1525,7 @@ export function resolveBackendH3Confirmation(id: string, input: H3ConfirmationIn
 }
 
 /** 用户播放完已选视频后确认计入当前成片（服务端绑定当前输入指纹，输入变化会自动失效）。 */
-export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number }) {
+export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number; expectedOutputSha256?: string; expectedTakeIdentity?: string }) {
     return request<{ ok: boolean; confirmed: boolean; alreadyCounted?: boolean; state: string; revision: number }>(
         "POST", `/canvas/projects/${encodeURIComponent(projectId)}/selected-output/confirm`, input,
     );

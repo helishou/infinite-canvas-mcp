@@ -42,6 +42,12 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     db.createCanvasProject(projectWith("next-busy", [clip("clip-1", { runtimeTaskId: runningTask.id }), clip("clip-2")]));
     const temp = mkdtempSync(join(tmpdir(), "canvas-next-video-"));
     t.after(() => rmSync(temp, { recursive: true, force: true }));
+    // A successful selected output requires its reference bytes, not just a logical storage key.
+    const facePath = join(temp, "face.png");
+    const face = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=", "base64");
+    writeFileSync(facePath, face);
+    db.upsertMediaFile({ storageKey: "image:face", filePath: facePath, mimeType: "image/png",
+        bytes: face.byteLength, width: 1, height: 1, durationMs: null, createdAt: new Date().toISOString() });
     const videoPath = join(temp, "completed.mp4");
     writeFileSync(videoPath, "fixture");
     for (const storageKey of ["video:a", "video:b", "video:no-bytes"]) {
@@ -61,6 +67,11 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     ]));
     archive("next-done", "clip-1", 0);
     archive("next-done", "clip-2", 1);
+    db.createCanvasProject(projectWith("next-reference-unverified", [clip("one", {
+        status: "success", resultStorageKey: "video:a",
+        referenceBindings: [{ id: "missing-face", role: "other", enabled: true, storageKey: "image:missing-face", assetId: "missing" }],
+    })]));
+    archive("next-reference-unverified", "one", 0);
     db.createCanvasProject(projectWith("next-pruned-task", [clip("one", { runtimeTaskId: "purged", status: "success", resultStorageKey: "video:a" })]));
     archive("next-pruned-task", "one", 0);
     db.createCanvasProject(projectWith("next-stale", [clip("stale", { status: "success", resultStorageKey: "video:a", prompt: "新版提示词" })]));
@@ -224,6 +235,11 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(delivered.settled.clipRun, true);
     assert.ok(delivered.humanReview.length > 0, "身份/场景锚点应进入人眼确认清单");
 
+    const missingReferenceBytes = await next("next-reference-unverified", { view: "full" });
+    assert.equal(missingReferenceBytes.stage, "clip-run");
+    assert.equal(missingReferenceBytes.clips[0].outputState, "unverified");
+    assert.equal(missingReferenceBytes.clips[0].hasResult, false);
+    assert.equal(missingReferenceBytes.nextAction.tool, "h3_get_clip", "missing reference bytes must not trigger another generation");
     const falseDelivery = await next("next-false-delivery", { view: "full" });
     assert.notEqual(falseDelivery.stage, "deliver");
     assert.equal(falseDelivery.settled.clipRun, false);

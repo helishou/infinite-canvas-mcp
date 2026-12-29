@@ -18,6 +18,7 @@ import {
 import { continuationFields, h3VideoSettings, projectH3Pictures, projectH3AuxiliaryReferences, selectH3References, h3AudioModel, h3AudioSelectionHash, videoModelReferences } from "./h3-video-request.js";
 import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
+import { BLACK_TAIL_REASON, inspectTailFrame } from "../engine-contract/tail-frame.js";
 import { workflowPinFor } from "./workflow-revision-pin.js";
 
 const logger = createLogger("h3-runner");
@@ -278,19 +279,33 @@ export class H3ChildSubmission {
             let tailStorageKey = persistedTailKey;
             let tailUrl = persistedTailKey ? `/media/${encodeURIComponent(persistedTailKey)}` : "";
             let tailResolved = "";
+            let visualEvidence: "black" | "visible";
             if (persistedTailKey) {
                 tailResolved = await media.resolveRef({ url: tailUrl, storageKey: persistedTailKey, name: `clip-${plan.segmentIndex - 1}-tail.png`, type: "image" });
+                visualEvidence = await inspectTailFrame(tailResolved);
+                this.hooks.assertActive(parent.id);
+                if (!previous.tailFrameAnchor?.visualEvidence && previous.id && previous.resultStorageKey) {
+                    this.hooks.patchSegment(String(parent.input.projectId), sourceNodeId, previous.id, {
+                        tailFrameAnchor: { ...previous.tailFrameAnchor, visualEvidence },
+                    }, previous.resultStorageKey);
+                }
             } else {
                 // 存量兼容：上一段还没抽出尾帧，现场截帧并写回持久槽。
                 const tail = await this.hooks.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
                 this.hooks.assertActive(parent.id);
+                visualEvidence = await inspectTailFrame(tail.filePath);
+                this.hooks.assertActive(parent.id);
                 if (previous.id && previous.resultStorageKey) this.hooks.patchSegment(String(parent.input.projectId), sourceNodeId, previous.id, {
-                    tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: previous.resultStorageKey, capturedAt: Date.now() },
+                    tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: previous.resultStorageKey, capturedAt: Date.now(), visualEvidence },
                 }, previous.resultStorageKey);
                 tailStorageKey = tail.storageKey;
                 tailUrl = this.stores.media.url(tail);
                 tailResolved = tail.filePath;
             }
+            // Extraction success is not an approval of the source video. Reject
+            // objectively black or undecodable motion anchors, never replace the
+            // formal identity images or silently switch the selected source.
+            if (visualEvidence === "black") throw new Error(BLACK_TAIL_REASON);
             if (tailResolved) {
                 return routeTailFrameInput(taskMode, images, actualReferences, {
                     id: `runtime-tail-${plan.segmentId}`, name: `Clip ${sourceClipNumber} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",

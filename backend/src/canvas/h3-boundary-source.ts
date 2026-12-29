@@ -1,5 +1,6 @@
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { isOwnedH3ExecutionNode, type SegmentExecutionOwner } from "@basketikun/canvas-agent/drama/segment-execution-targets";
+import { BLACK_TAIL_REASON } from "../engine-contract/tail-frame.js";
 import { mediaStorageKey, recordOf, type H3Segment } from "./h3-run-input.js";
 
 export type H3FormalBoundary = { from: string; to: string; tailFrame: boolean; videoContinuation: boolean };
@@ -88,6 +89,10 @@ export function h3SourceMediaProblem(previous: H3Segment, archiveExists: (key: s
     const key = previous.resultStorageKey || mediaStorageKey(String(previous.result || ""));
     if (key && !archiveExists(key)) return "上一段的选中视频归档不存在";
     if (!previous.result && !key) return "上一段尚无选中成片";
+    // Quality is bound to the exact archived tail of the selected take. A
+    // failed attempt or a stale anchor for another selected video proves nothing.
+    if (previous.tailFrameContinuation === true && exactH3TailFrameKey(previous)
+        && previous.tailFrameAnchor?.visualEvidence === "black") return BLACK_TAIL_REASON;
     // Staleness describes the source's editorial inputs, not the usability of
     // its explicitly selected archived output. Never relax missing media.
     if (previous.inputOutdated === true && !key) return "上一段的选中成片已过期且没有可核验的归档";

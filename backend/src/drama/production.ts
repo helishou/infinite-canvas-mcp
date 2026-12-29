@@ -101,6 +101,7 @@ import { productionLayoutStableId } from "./production-layout-geometry.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
 import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
 import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
+import { characterPortraitAuthority } from "./character-portrait-authority.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
 import { remapEditedClipPictureTags, buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, REGROUPED_CLIP_ARCHIVE_LABEL, type ReferenceSync } from "./clip-inputs.js";
 import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
@@ -3239,11 +3240,17 @@ export class EpisodeProductionService {
         const plans = clipRows(director.source?.asset_plan).filter(plan => plan.sharedSource);
         const byProject = new Map<string, Array<{ nodeId: string; patch: Record<string, any> }>>();
         for (const plan of plans) {
-            const sharedProjectId = String(plan.sharedSource.sourceProjectId || ""), nodeId = String(plan.sharedSource.sourceNodeId || "");
+            const kind = plan.kind;
+            if (kind !== "character" && kind !== "scene" && kind !== "prop") continue;
+            const proof = resolveExactSharedIdentity(this.db, { ...plan.sharedSource, consumerOwner:{kind:"episode",id}, kind });
+            // Never write through stale alias addresses or unresolved projection nodes.
+            if (proof.status !== "resolved") continue;
+            const {sourceProjectId:sharedProjectId,sourceNodeId:nodeId} = proof.canonical;
             const project = this.db.getCanvasProject(sharedProjectId);
             const node = (project?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
             if (!node) continue;
-            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node);
+            const protectedPortrait = kind==="character" && characterPortraitAuthority(this.db,node,proof.canonical).portraits.length > 0;
+            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node, undefined, protectedPortrait);
             const patch = sharedNodeMetadataPatch(diff);
             if (!patch) continue;
             const list = byProject.get(sharedProjectId) || [];

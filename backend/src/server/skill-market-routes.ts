@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Express, Request, Response } from "express";
+import { loadDirectorPromptMethods } from "../drama/director-prompt-methods.js";
 
 /**
  * 技能广场（借鉴影策 Skill Market 形态，文件系统存储，无数据库）。
@@ -373,6 +374,10 @@ function validRelativeFile(relative: unknown): string | null {
 }
 
 export function registerSkillMarketRoutes(app: Express) {
+    app.get("/api/skill-market/director-prompt-methods", (req, res) => {
+        // Only known files inside the repository pinned skill; no user path input.
+        res.json({ ok: true, data: loadDirectorPromptMethods(repositoryRoot) });
+    });
     // 列表：内置 + 已安装 + catalog 可安装源 + 用户状态
     app.get("/api/skill-market/skills", (req, res) => {
         try {

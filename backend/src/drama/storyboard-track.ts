@@ -1,5 +1,5 @@
 import { clipDialogueWarnings } from "./clip-dialogue-window.js";
-import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
+import { formalClipScheduleIssue, formalClipSpeechIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { storyboardImageEnabled } from "./storyboard-media.js";
 import { sourceClipTiming } from "./clip-timing.js";
 import { isSubjectPromptAssembly, shotStoryboardKeyframe, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
@@ -26,7 +26,7 @@ export type StoryboardSlot = { id: string; duration: number; referenceBindingId?
 export type StoryboardTrack = {
     /** Read-only diagnostic for this saved prompt. Never project onto the canvas segment. */
     dialogueWarnings?: ReturnType<typeof clipDialogueWarnings>;
-    promptScheduleIssue?: NonNullable<ReturnType<typeof formalClipScheduleIssue>>;
+    promptScheduleIssue?: NonNullable<ReturnType<typeof formalClipScheduleIssue> | ReturnType<typeof formalClipSpeechIssue>>;
     duration: number;
     storyboardModeEnabled: true;
     storyboardShots: StoryboardSlot[];
@@ -140,7 +140,8 @@ export function derivedStoryboardTracks(data: ProductionLike, segments: Array<Re
         if (!shotIds.length) continue;
         const track = deriveStoryboardTrack(data, { shotIds }, segment);
         if (track) {
-            const issue = formalClipScheduleIssue(data.director?.source, targetId, String(segment.prompt || ""));
+            const issue = formalClipScheduleIssue(data.director?.source, targetId, String(segment.prompt || ""))
+                || formalClipSpeechIssue(data.director?.source, targetId, String(segment.prompt || ""));
             if (issue) track.promptScheduleIssue = issue;
             const dialogue = clipDialogueWarnings(data.director?.source, targetId);
             if (dialogue.length) track.dialogueWarnings = dialogue;

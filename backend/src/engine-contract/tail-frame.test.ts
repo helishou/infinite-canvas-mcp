@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { extractLastVideoFrame } from "./tail-frame.js";
+import sharp from "sharp";
+import { extractLastVideoFrame, inspectTailFrame } from "./tail-frame.js";
 import { mediaToolPath } from "./media-tools.js";
 
 const ffmpeg = mediaToolPath("ffmpeg");
@@ -67,4 +68,12 @@ test("B-frame reordering retains the last displayed image, rather than the last 
     const size = 4 * 4 * 3;
     assert.notDeepEqual(decoded.subarray(-size), decoded.subarray(-2 * size, -size));
     assert.deepEqual(pixels(await extractLastVideoFrame(file)), decoded.subarray(-size));
+});
+
+test("tail inspection only rejects complete black frames, not dark colored scenes or single visible details", async () => {
+    const png = (values: number[]) => sharp(Buffer.from(values), { raw: { width: 2, height: 2, channels: 3 } }).png().toBuffer();
+    assert.equal(await inspectTailFrame(await png(Array(12).fill(0))), "black");
+    assert.equal(await inspectTailFrame(await png(Array(12).fill(1))), "visible");
+    assert.equal(await inspectTailFrame(await png([0,0,0,0,0,0,0,0,0,0,0,1])), "visible");
+    await assert.rejects(inspectTailFrame(Buffer.from("corrupt PNG")), /无法解码/);
 });

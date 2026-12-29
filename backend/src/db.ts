@@ -1,4 +1,4 @@
-import { cleanWrittenPrompt, formalClipScheduleIssue, renderWriterClipSchedule, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { cleanWrittenPrompt, formalClipScheduleIssue, projectWriterDialogue, renderWriterClipSchedule, validateH3SixSectionPrompt, writerSpeechIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { SHARED_PROJECTION_OUTBOX_DDL } from "./canvas/shared-projection-outbox-schema.js";
@@ -3385,6 +3385,21 @@ export class BackendDatabase {
                     throw collaborationError("PROMPT_WRITE_STALE", "无法核对本轮提示词任务，请刷新制作台后重新保存");
                 }
                 receiptTaskId = task.id;
+            }
+            // Only model-authored task writeback is checked here. Explicit manual
+            // repairs keep their existing authority and old drafts their compatibility.
+            const source = recordOf(director.source);
+            if (receiptTaskId && recordOf(source.prompt_assembly).version === 2) {
+                const segments = Array.isArray(source.segments) ? source.segments.map(recordOf) : [];
+                const segment = segments.find(item => String(item.id) === target.targetId);
+                const ids = Array.isArray(segment?.shot_ids) ? segment.shot_ids.map(String) : [];
+                const allShots = Array.isArray(source.shots) ? source.shots.map(recordOf) : [];
+                const ordered = ids.map(id => allShots.find(shot => String(shot.id) === id));
+                if (ids.length && ordered.every(Boolean)) {
+                    const speech = writerSpeechIssue(text, projectWriterDialogue(source, ordered as Record<string, unknown>[],
+                        Number(source.fps_num || 24) / Number(source.fps_den || 1)));
+                    if (speech) throw collaborationError("CLIP_DIALOGUE_MISMATCH", speech);
+                }
             }
             if (!text.trim()) {
                 this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")

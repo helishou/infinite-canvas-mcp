@@ -1144,7 +1144,15 @@ export class CanvasH3Runner {
             const node = Array.isArray(project?.nodes) ? project.nodes.map(recordOf).find(row => row.id === nodeId) : undefined;
             const segments = recordOf(node?.metadata).segments;
             const segment = Array.isArray(segments) ? segments.map(recordOf).find(row => row.id === segmentId) : undefined;
-            if (segment?.resultStorageKey !== expectedResultStorageKey || exactH3TailFrameKey(segment)) return;
+            if (segment?.resultStorageKey !== expectedResultStorageKey) return;
+            const currentTail = recordOf(segment.tailFrameAnchor);
+            // Only enrich the exact existing anchor; never replace one produced by
+            // a concurrent extractor or overwrite its quality receipt.
+            if (exactH3TailFrameKey(segment)) {
+                const proposed = recordOf(patch.tailFrameAnchor);
+                if (currentTail.storageKey !== proposed.storageKey || currentTail.visualEvidence || !proposed.visualEvidence) return;
+                patch = { tailFrameAnchor: { ...currentTail, visualEvidence: proposed.visualEvidence } };
+            }
         }
         this.stores.projects.applyOperations(projectId, Number(project.revision || 0), [
             { type: "update_h3_segment", nodeId, segmentId, patch, ...(expectedResultStorageKey ? { expectedFields: { resultStorageKey: expectedResultStorageKey } } : {}) },

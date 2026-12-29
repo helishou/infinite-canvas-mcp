@@ -864,3 +864,22 @@ test("current H3 batch only marks pending members waiting and never revives comp
     db.updateTask("batch-current",{status:"cancelled"});
     assert.equal(view()["E01-SEG02"].execution,undefined);
 });
+
+test("Studio model completion with invented speech keeps old prompt and records writeback failure", t => {
+    const {db} = fixture(t);
+    const source = {version:2,prompt_assembly:{version:2},ledger:{contract_version:2},fps_num:24,fps_den:1,
+        shots:[{id:"a",duration_frames:72,dialogues:[]}],segments:[{id:"E01-SEG01",shot_ids:["a"]}]};
+    const hash = "c".repeat(64);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify({director:{source,sourceHash:hash}}));
+    const previous = clipOf(db,"clip-1").prompt;
+    const raw = validPrompt("silent").replace("演员甲隔门等候。","[Shot 1] Hold. <d>[Chinese] 固定</d>");
+    db.createTask("invented-speech","canvas-text",{mode:"text",projectId:"canvas",segmentId:"E01-SEG01",
+        params:{studioPromptTarget:{nodeId:"h3",clipId:"clip-1",sourceHash:hash}}},{});
+    db.updateTask("invented-speech",{status:"running"});
+    const result = db.updateTask("invented-speech",{status:"succeeded",result:{texts:[{content:raw}]}});
+    assert.equal(result.result?.studioPromptWriteback?.ok,false);
+    assert.match(String(result.result?.studioPromptWriteback?.error),/CLIP_DIALOGUE_MISMATCH/);
+    assert.equal(clipOf(db,"clip-1").prompt,previous);
+    assert.deepEqual(result.result?.texts,[{content:raw}]);
+});

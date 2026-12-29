@@ -52,7 +52,7 @@ import { buildClipTaskIndex, resolveCurrentClipTask, currentStudioVideoJob, scop
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
-import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { resolveSubjectPictureBindingIds, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { studioClipReferences } from "./studio-clip-references";
 import { projectStudioReferenceMediaEvent } from "./studio-reference-media-event";
 import type { CanvasDeltaProject } from "@/lib/canvas/canvas-delta";
@@ -62,18 +62,20 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-extract";
 import {
     buildSegmentWriterPrompt,
+    writerPictureLegend,
+    writerQualityWarnings,
     renderWriterClipSchedule,
     projectWriterDialogue,
     writerDialogueWarnings,
     buildH3SixSectionCondensePrompt,
     cleanWrittenPrompt,
-    unknownReferenceTokens,
     type SegmentWriterInput,
     type SegmentWriterShot,
 } from "@basketikun/canvas-agent/drama/segment-writer";
 import { createManualDirectorAsset } from "@/pages/drama/manual-director-assets";
 import { fetchSettings } from "@/services/settings-api";
-import { resolveModelForCapability, resolvePreferredTextModel, useConfigStore } from "@/stores/use-config-store";
+import { fetchDirectorPromptMethods } from "@/services/api/skill-market";
+import { resolveModelForCapability, resolvePreferredTextModel, modelVideoCapabilitiesOf, useConfigStore } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
 import { getI18n } from "react-i18next";
 import { sourceOptions, selectedSourceCommand, receiptContainsSource, type SourceCommand, type HandleSourceRecovery, type SourceChoice } from "./studio-shared-source-recovery";
@@ -183,6 +185,8 @@ export type StudioClipMedia = {
     selectedStorageKey?: string;
     outputState?: SelectedClipOutputState;
     outputReviewReason?: SelectedClipOutputReviewReason | "evidence_out_of_sync";
+    reviewOutputSha256?: string;
+    reviewTakeIdentity?: string;
     id: string;
     /** 画布 H3 段所属节点 ID；段卡「生成」直接提交视频任务时用它定位节点。 */
     nodeId?: string;
@@ -263,7 +267,7 @@ export type StudioSegmentState = {
     videoStatus?: string;
     videoTaskId?: string;
     videoParentTaskId?: string;
-    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions; durationMs?: number };
+    selectedVideo?: { reviewOutputSha256?: string; reviewTakeIdentity?: string; canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions; durationMs?: number };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -761,6 +765,8 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             storageKey: key, outputState,
             outputReviewReason: outputState === "unverified" ? (matchingEvidence?.reviewReason ?? (evidence && !matchingEvidence ? "evidence_out_of_sync" : undefined)) : undefined,
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
+            reviewOutputSha256: matchingEvidence?.reviewOutputSha256,
+            reviewTakeIdentity: matchingEvidence?.reviewTakeIdentity,
             duration: Number(s.duration || 0),
             ...(key && matchingEvidence?.durationMs && matchingEvidence.durationMs > 0 ? { videoDurationSec: matchingEvidence.durationMs / 1000 } : {}),
             status: String(s.status || ""),
@@ -1690,7 +1696,31 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const segShots = shotIds.map((id) => shotById.get(id)) as any[];
 
         // 写作者使用当前 Clip 的已解析 Picture 序号，不读旧编译产物。
-        const refNums = Object.values(studioClipReferences(project, live.clip).authoredOrdinals || {}).sort((a, b) => a - b);
+        const references = studioClipReferences(project, live.clip);
+        const slots: Array<Record<string, unknown> & {ordinal:number}> = (references.referenceBindings || []).flatMap((binding) => {
+            const ordinal = references.authoredOrdinals?.[String(binding.id || "")];
+            return ordinal ? [{ ...binding, ordinal }] : [];
+        }).sort((a, b) => a.ordinal - b.ordinal);
+        const refNums = slots.map(binding => binding.ordinal);
+        const formalSubjects = Array.isArray(source.subject_registry) ? source.subject_registry : [];
+        const referenceLegend = writerPictureLegend(slots, {}, formalSubjects);
+        const subjectsById = new Map<string, any>(formalSubjects.map((subject: any) => [String(subject.id),subject]));
+        const shotReferenceNumbers = (shot: any) => {
+            const usages = Array.isArray(shot.subject_usages) ? shot.subject_usages : [];
+            if (!usages.length) return refNums; // legacy unstructured source
+            const allowed = new Set<string>();
+            for (const usage of usages) {
+                if (usage.presentation === "offscreen_voice") continue;
+                const subject = subjectsById.get(String(usage.subjectId));
+                if (!subject) continue;
+                for (const id of resolveSubjectPictureBindingIds(subject,usage).bindingIds)
+                    allowed.add(JSON.stringify([String(subject.id),String(id)]));
+            }
+            // Only exact formal slots can be attributed to a shot; legacy or
+            // storyboard slots remain available as segment-level references.
+            return slots.filter(slot => slot.subjectId && slot.pictureBindingId &&
+                allowed.has(JSON.stringify([String(slot.subjectId),String(slot.pictureBindingId)]))).map(slot=>slot.ordinal);
+        };
         const firstShot = segShots[0] || {};
         const scene = scenes.find((sc) => String(sc.id) === String(firstShot.scene_id));
         const title = String(seg?.summary || seg?.title || firstShot.title || scene?.name || `第 ${segIndex + 1} 段`);
@@ -1703,8 +1733,13 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             return {
                 ...dialoguePlan[i],
                 visual: String(sh.visual || "").trim() || title,
-                camera: cameraText || undefined,
-                references: refNums.length ? refNums : undefined,
+                features: sh.features && typeof sh.features === "object" ? sh.features : undefined,
+                camera: [String(cam.description || "").trim(), cameraText].filter(Boolean).join("，") || undefined,
+                action: String(sh.action || "").trim() || undefined,
+                imagePrompt: String(sh.imagePrompt || "").trim() || undefined,
+                videoPrompt: String(sh.videoPrompt || "").trim() || undefined,
+                sourceQuote: String(sh.sourceQuote || "").trim() || undefined,
+                references: shotReferenceNumbers(sh),
             };
         });
         if (!writerShots.length) throw new Error("该段没有可用镜头，无法撰写提示词");
@@ -1729,7 +1764,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             .find((edge: any) => String(edge.from) === String(previous.id) && String(edge.to) === segmentId);
         const independent = Boolean(options?.independent)
             || !(boundary?.tailFrame === true || boundary?.videoContinuation === true || boundary?.motionContext === true);
+        const assignedVideoModel = await fetchStudioClipVideoModels(episodeId)
+            .then(result => result.models[segmentId]).catch(() => undefined);
+        const knownMax = assignedVideoModel ? modelVideoCapabilitiesOf(config,assignedVideoModel).promptMaxChars : undefined;
+        const maxChars = Number(options?.maxChars || 0);
         const input: SegmentWriterInput = {
+            maxChars: maxChars || knownMax,
             index: Math.max(0, segIndex),
             count: segs.length || groups.length,
             title,
@@ -1741,11 +1781,14 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             style: styleText,
             cameraMotion: cameraText,
             skillContent: options?.skillContent,
+            directorMethods: await fetchDirectorPromptMethods().catch(() => ({})),
             skillName: options?.skillName,
             previousEnding: independent ? undefined : options?.previousEnding || String(previous?.ending || ""),
             tailFrameReference: !independent && boundary?.tailFrame === true,
             independent,
             referenceCount: refNums.length,
+            referenceLegend,
+            noReferenceBindings: refNums.length === 0,
         };
         const built = buildSegmentWriterPrompt(input);
 
@@ -1770,7 +1813,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const model = picked.model;
         if (!model) throw new Error("没有可用的文本模型");
 
-        const maxChars = Number(options?.maxChars || 0);
         const sourceHash = String(dir.sourceHash || "");
         const started = await startBrowserAwareCanvasGeneration({
             mode: "text", model, projectId: canvasId, segmentId,
@@ -1798,7 +1840,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             try { promptText = selectCondensedSegmentPrompt(promptText, renderWriterClipSchedule(source, segmentId, cleanWrittenPrompt(condensed))); }
             catch { /* The shorter candidate changed the cut. Keep the validated original. */ }
         }
-        const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
+        const warnings = [...writerQualityWarnings(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
         if (maxChars > 0 && Array.from(promptText).length > maxChars) warnings.push(`提示词仍超过当前模型的 ${maxChars} 字上限，已保留完整正文，请出片前精简`);
         // 实际所用模型可见性：导演引擎模型被能力校验拒绝回落后，在告警里点名，禁止静默。
         if (picked.rejected.length) warnings.push(`撰写模型回落：${picked.rejected.join("、")} 未登记为文本能力，实际使用 ${model}`);

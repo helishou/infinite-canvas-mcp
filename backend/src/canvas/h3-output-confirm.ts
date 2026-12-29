@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import type { BackendDatabase } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
@@ -19,8 +20,8 @@ export type SelectedOutputConfirmReceipt = {
 
 /**
  * 用户播放完选中视频后的显式确认。
- * 只对当前已选且“未核实”的成片生效；确认证据绑定存储键与现行输入指纹，
- * 输入之后再变会自然失效，不会把旧确认当成新输入的核对结果。
+ * 只对当前已选且“未核实”的成片生效；确认证据绑定真实视频字节、take 与现行输入。
+ * 任一证据变化都不会把旧确认当成当前版本的核对结果。
  */
 export function confirmSelectedH3Output(
     db: Pick<BackendDatabase, "getCanvasProject" | "applyCanvasProjectOperations">,
@@ -44,10 +45,16 @@ export function confirmSelectedH3Output(
     const planner = new H3RunPlanner(stores);
     const state = planner.selectedOutputStates(project, nodeId).find(row => row.segmentId === segmentId);
     if (!state) throw new SelectedOutputConfirmError(404, "OUTPUT_NOT_FOUND", "找不到该剧情段的已选视频");
-    if (state.state === "current") {
+    const expectedDigest = typeof body.expectedOutputSha256 === "string" ? body.expectedOutputSha256 : "";
+    const expectedTake = typeof body.expectedTakeIdentity === "string" ? body.expectedTakeIdentity : "";
+    if ((expectedDigest || expectedTake) && (!expectedDigest || !expectedTake
+        || !/^[a-f0-9]{64}$/.test(expectedDigest) || !/^[a-f0-9]{64}$/.test(expectedTake))) {
+        throw new SelectedOutputConfirmError(400, "INVALID_INPUT", "视频核验证据不完整");
+    }
+    if (state.state === "current" && !expectedDigest && !expectedTake) {
         return { ok: true, confirmed: false, alreadyCounted: true, state: state.state, revision: currentRevision };
     }
-    if (state.state !== "unverified") {
+    if (state.state !== "unverified" && state.state !== "current") {
         throw new SelectedOutputConfirmError(409, "OUTPUT_NOT_CONFIRMABLE", "当前视频尚未就绪或已过期，不能通过播放确认", { state: state.state });
     }
     const target = planner.confirmableOutput(project, nodeId, segmentId);
@@ -55,7 +62,29 @@ export function confirmSelectedH3Output(
     if (storageKey && storageKey !== target.storageKey) {
         throw new SelectedOutputConfirmError(409, "OUTPUT_CHANGED", "当前选中的视频已变化，请重新播放后再确认", { storageKey: target.storageKey });
     }
-    const confirmation = { storageKey: target.storageKey, fingerprint: target.fingerprint, confirmedAt: new Date().toISOString() };
+    if ((expectedDigest && expectedDigest !== target.outputSha256) || (expectedTake && expectedTake !== target.takeIdentity)) {
+        throw new SelectedOutputConfirmError(409, "OUTPUT_CHANGED", "视频版本已变化，请重新播放当前视频后再确认");
+    }
+    // Establish the verdict from real bytes; catalog metadata alone is not visual evidence.
+    const media = stores.media.meta(target.storageKey);
+    let actualDigest = "";
+    try {
+        if (!media) throw new Error("missing archive");
+        const fd = fs.openSync(media.filePath, "r");
+        try {
+            const hash = crypto.createHash("sha256");
+            const buffer = Buffer.allocUnsafe(1024 * 1024);
+            for (let n = fs.readSync(fd, buffer, 0, buffer.length, null); n > 0; n = fs.readSync(fd, buffer, 0, buffer.length, null)) {
+                hash.update(buffer.subarray(0, n));
+            }
+            actualDigest = hash.digest("hex");
+        } finally { fs.closeSync(fd); }
+    } catch {
+        throw new SelectedOutputConfirmError(409, "OUTPUT_NOT_CONFIRMABLE", "无法核验现行视频归档，请刷新后重新预览");
+    }
+    if (actualDigest !== target.outputSha256) throw new SelectedOutputConfirmError(409, "OUTPUT_CHANGED", "视频实际字节与归档记录不一致，请先核对归档");
+    if (state.state === "current") return { ok: true, confirmed: false, alreadyCounted: true, state: state.state, revision: currentRevision };
+    const confirmation = { ...target, confirmedAt: new Date().toISOString() };
     try {
         const result = db.applyCanvasProjectOperations(projectId, expectedRevision, [{
             type: "update_h3_segment", nodeId, segmentId, patch: { outputConfirmation: confirmation },

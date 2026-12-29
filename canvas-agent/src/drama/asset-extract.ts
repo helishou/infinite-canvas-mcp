@@ -152,6 +152,8 @@ export type SharedAssetExtractCandidate = {
     assetId: string; kind: AssetKind; name: string; aliases?: string[];
     description?: string; sourceRole: "canonical" | "unresolved";
     sourceProjectId: string; sourceNodeId: string; sourceRevision: number; identityRevision?: number;
+    portraitAuthority?: { status: "confirmed" | "unconfirmed"; primaryStorageKey?: string;
+        portraits: Array<{storageKey:string; sha256:string; resultId?:string; outfit?:string; primary:boolean; confirmation:"locked"|"reviewed"}>; visualAnalysis:"unknown" };
 };
 export type SharedExtractedAsset = ExtractedAsset & {
     sharedAssetId: string | null;
@@ -164,6 +166,7 @@ export function buildSharedAssetExtractPrompt(input: AssetExtractPromptInput, ca
         "共享资产选择规则（强制）: 每条结果必须额外包含 identityDecision（reuse/new/ambiguous）、sharedAssetId（已有同一实体的精确资产 ID 或 null）和 identityEvidence（原文身份依据）。",
         "对照下方全剧共享目录的名称、别名、设定描述和原文语境，只有确认同一人物/同一空间/同一道具才选已有 ID。名称相似不代表同一实体。",
         "如果身份不能确认、同名异物或候选来源未核验，返回 identityDecision=ambiguous、identityEvidence 说明歧义并把 sharedAssetId 设为 null；系统将要求明确选择，不会按名称覆盖。",
+        "共享角色已有 portraitAuthority.status=confirmed 时，外观以所选定妆参考图为准。目录 description 是身份/剧情资料或旧设计稿，不是对图片视觉特征的确认；不得根据描述、文件名猜测图片长相。appearance 只写遵循定妆图，保留角色身份、关系和声线，剧情明确的造型变化另列，不覆盖已有定妆。",
         "已有共享资产即使有其他称呼也必须输出；name 使用本集线索中的称呼，sharedAssetId 使用目录精确 ID。不得猜造 ID、不得选择其他种类。",
         "需要补齐的角色、场景、道具线索每条都必须有唯一结果，已有本集资产不要重复输出。",
     ].join("\n");

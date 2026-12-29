@@ -225,6 +225,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const output = evidence?.get(JSON.stringify([nodeId, segmentId]));
                 state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey,
                     state: output?.state ?? "none", ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}),
+                    ...(output?.reviewOutputSha256 ? { reviewOutputSha256: output.reviewOutputSha256, reviewTakeIdentity: output.reviewTakeIdentity } : {}),
                     ...(dimensions ? { dimensions } : {}), ...(durationMs ? { durationMs } : {}) };
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"

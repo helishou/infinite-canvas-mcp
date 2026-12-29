@@ -668,6 +668,7 @@ export function segmentCardState(input: {
             missing_fingerprint: "这条视频没有留下生成时的输入记录，无法核对提示词、参考图和生成设置。",
             incomplete_status: "这条视频缺少成功完成的任务记录。可在本段视频版本中查看来源。",
             input_comparison_unavailable: "有生成记录，但无法确认其中的提示词、参考图和生成设置与当前一致。",
+            selected_media_changed: "当前视频的归档版本或生成回执与上次确认不一致（旧记录可能未保存视频摘要）。请直接预览本段现行视频后重新确认。",
             evidence_out_of_sync: "当前画布与读到的核验版本不一致。刷新制作台可重新读取同一版本。",
         };
         return { tone: "review", label: "已选视频未核实", detail: (reason ? detailByReason[reason] : "暂未读到可用于核对的视频生成记录。") + " 视频仍可预览，暂不计入当前成片；从头播放到结尾即确认使用此视频；无需仅因此重生成。" };
@@ -2409,7 +2410,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const clip = clipByTarget.get(segId);
         const clipKey = str(clip?.storageKey);
         // 只有本段真实 video: 产物才给 URL；其余段保持空串走占位分支。
-        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:") ? backendMediaUrl(clipKey) : "";
+        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:")
+            ? backendMediaUrl(clipKey) + (clip?.reviewOutputSha256 ? `&reviewSha256=${encodeURIComponent(clip.reviewOutputSha256)}` : "") : "";
         const videoInputOutdated = Boolean(clip?.inputOutdated);
         const rawClipStatus = str(clip?.status);
         // 单一派生：最新子任务终态覆盖画布 status（loading 残留不再让卡片冒充生成中）。
@@ -2603,6 +2605,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             promptBusy: Boolean(localWrite) || serverPromptStatus === "queued" || serverPromptStatus === "running",
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoDimensions: clip?.videoDimensions, videoInputOutdated, videoStatus, videoDuration,
+            reviewOutputSha256: clip?.reviewOutputSha256, reviewTakeIdentity: clip?.reviewTakeIdentity,
             videoWaitKind: clip?.pipelineVideoJob?.waitKind,
             firstFrame,
             tailBoundary: prevClip && clip && prevSeg ? {
@@ -2821,17 +2824,23 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
     /** 未核实视频播放到结尾即视为用户确认；服务端把当前输入指纹一起记下，之后改输入会自动失效。 */
-    const confirmPlayedOutput = async (card: { state: { label: string } }) => {
+    const confirmPlayedOutput = async (card: { state: { label: string }; reviewOutputSha256?: string; reviewTakeIdentity?: string }) => {
         if (card.state.label !== "已选视频未核实") return;
         const target = panelSnapshot.target;
         const storageKey = str(target?.seg?.resultStorageKey);
         if (!ep.canvasId || !target || !storageKey) return;
-        const key = `${target.nodeId}:${target.canvasSegmentId}:${storageKey}`;
+        if (!card.reviewOutputSha256 || !card.reviewTakeIdentity) {
+            message.warning("当前视频核验证据尚未就绪，请刷新后重新播放");
+            refreshPanelSnapshot();
+            return;
+        }
+        const key = `${target.nodeId}:${target.canvasSegmentId}:${storageKey}:${card.reviewOutputSha256}`;
         if (confirmingOutputRef.current.has(key)) return;
         confirmingOutputRef.current.add(key);
         try {
             const receipt = await confirmBackendH3Output(ep.canvasId, {
                 nodeId: target.nodeId, segmentId: target.canvasSegmentId, storageKey, expectedRevision: target.revision,
+                expectedOutputSha256: card.reviewOutputSha256, expectedTakeIdentity: card.reviewTakeIdentity,
             });
             if (receipt.confirmed) message.success("视频已播放完，确认计入当前成片");
             else if (receipt.alreadyCounted) message.info("该视频已核实并计入当前成片");

@@ -858,3 +858,18 @@ test("missing canonical shared source cannot be silently compiled from stale cat
         assert.equal(live.references[0].storageKey, "image:new");
     }
 });
+
+test("formal binding purpose and subject names outrank donor catalog data and ordinal labels", () => {
+    const refs = [
+        { ...formalSlot("pose", "<Picture 1>", "motion_reference", "wearer"), name: "Alice的动作参考（仅取动作，不取图中人物的身份或面容）", picturePurpose: ["motion"], pictureBindingId: "specific-pose" },
+        { ...formalSlot("face", "<Picture 2>", "character_identity", "wearer"), name: "Alice", picturePurpose: ["identity"], pictureBindingId: "specific-face" },
+    ];
+    const project = { referenceCatalog: [{ id: refs[0].assetId, name: "Donor", label: "donor", role: "character_identity", mediaType: "image", picturePurpose: ["identity"], pictureBindingId: "wrong" }] };
+    const segment = { ...riverSegment("subject_definitions:\n<Subject 1> is Alice in <Picture 2>.\nsummary:\n<Subject 1> follows the motion in <Picture 1>."), referenceBindings: refs, referenceOrder: refs.map(ref => ref.id) };
+    const result = compileReferenceSubmission(project, segment, { strictAuthoredReferences: true });
+    assert.deepEqual(result.subjectMap.map(row => [row.id, row.name, row.pictures]), [["wearer", "Alice", [1, 2]]]);
+    assert.deepEqual(result.references.map(ref => [ref.role, ref.pictureBindingId, ref.picturePurpose]), [
+        ["motion_reference", "specific-pose", ["motion"]], ["character_identity", "specific-face", ["identity"]],
+    ]);
+    assert.deepEqual(result.issues.filter(issue => issue.severity === "error"), []);
+});
