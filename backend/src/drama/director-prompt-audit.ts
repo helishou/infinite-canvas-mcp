@@ -7,11 +7,13 @@ import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archi
 import { stableH3Fingerprint } from "../canvas/h3-cache.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { z } from "zod";
-import {directorVisualReviewInput} from "@basketikun/canvas-agent/drama/director-review-api";
+import {directorVisualReviewInput,directorVisualRepairEditInput} from "@basketikun/canvas-agent/drama/director-review-api";
 import { visualInspectionReceipt } from "./director-visual-inspection-contract.js";
 import { createStores } from "../stores/index.js";
 import { FORMAL_CLIP_MAX_SECONDS, sourceClipTiming } from "./clip-timing.js";
 import type { EpisodeProductionService } from "./production.js";
+import { withProjectRead } from "../stores/canvas-project-storage.js";
+import { readEpisodeCheckout } from "./episode-checkout.js";
 import { segmentExecutionTargets } from "./segment-execution.js";
 
 type Issue = { code: string; severity: "error" | "warning" | "unknown"; message: string };
@@ -185,4 +187,60 @@ export function prepareDirectorVisualRepair(service:EpisodeProductionService,dra
         return clip;
     };
     return ()=>{verify();};
+}
+
+/** Bound, generation-free repair authoring. Persist the new editable input and
+ * its relationship with the reviewed original take in the same transaction. */
+const repairEditReceipt=z.object({targetId:z.string(),reviewBasis:z.string(),promptBasis:z.string(),generationLogId:z.string(),storageKey:z.string(),sha256:z.string(),reviewOperationId:z.string(),revision:z.number(),operationId:z.string()}).strict();
+const repairEditScope=(episodeId:string)=>"director-visual-repair-edit:"+episodeId;
+const repairEditKey=(episodeId:string,operationId:string)=>"director-visual-repair-edit:"+stableH3Fingerprint([episodeId,operationId]);
+function readRepairEdit(service:EpisodeProductionService,episodeId:string,operationId:string){
+    const db=service.storageDatabase(),scope=repairEditScope(episodeId),key=repairEditKey(episodeId,operationId);
+    const hash=db.getOperationReceiptHash(key,scope);
+    const stored=hash?repairEditReceipt.safeParse(db.getOperationReceipt(key,scope,hash)?.receipt):null;
+    return stored?.success?{hash,receipt:stored.data}:undefined;
+}
+const changedReview=()=>Object.assign(new Error("视觉返修依据、选片或输入已变化，请重新核对"),{code:"DIRECTOR_REVIEW_CHANGED"});
+export async function saveDirectorVisualRepairEdit(service:EpisodeProductionService,episodeId:string,raw:unknown){
+    const input=directorVisualRepairEditInput.parse(raw),db=service.storageDatabase(),requestHash=stableH3Fingerprint(input);
+    const prior=readRepairEdit(service,episodeId,input.operationId);
+    if(prior){if(prior.hash!==requestHash)throw Object.assign(new Error("返修操作 ID 已用于其他内容"),{code:"IDEMPOTENCY_CONFLICT"});return {receipt:prior.receipt,replayed:true,mediaSubmitted:false};}
+    const {report,initial}=withProjectRead(db.db,()=>({report:auditDirectorPrompts(service,episodeId,[input.targetId]).clips[0],initial:readEpisodeCheckout(service,episodeId,[input.targetId])}));
+    const old=report?.selectedVideo;
+    if(!report||report.reviewBasis!==input.basis||report.visualReceipt?.decision!=="needs_repair"||!old?.generationLogId||!old.sha256)throw changedReview();
+    if(report.promptSha256===createHash("sha256").update(input.prompt).digest("hex"))throw new Error("返修正文没有修改");
+    const clip=initial.clips[0];
+    if(!clip?.promptBasis||!clip.nodeId||!clip.segmentId||clip.bindingStatus!=="resolved")throw changedReview();
+    const productionOp=repairEditKey(episodeId,input.operationId);
+    const result=await service.edit(episodeId,{operationId:productionOp,editOnly:true,expectedRevision:initial.revision,
+        workspaceClipBases:[{targetId:input.targetId,nodeId:clip.nodeId,segmentId:clip.segmentId,basis:clip.promptBasis}],
+        ops:[{type:"set_director_clip_prompt",nodeId:clip.nodeId,segmentId:clip.segmentId,expectedPromptBasis:clip.promptBasis,prompt:input.prompt,
+            allowDirectClipEdit:true,confirmed:true,reason:"Apply exact reviewed visual repair prompt"}]},
+        undefined,false,(record)=>{
+            const latest=auditDirectorPrompts(service,episodeId,[input.targetId]).clips[0],selected=latest?.selectedVideo;
+            const review=visualReceiptSchema.safeParse(db.getGenerationLog(old.generationLogId!)?.params.directorVisualReview);
+            if(!selected||selected.generationLogId!==old.generationLogId||selected.storageKey!==old.storageKey||selected.sha256!==old.sha256
+                ||!review.success||review.data.operationId!==report.visualReceipt!.operationId||review.data.decision!=="needs_repair"||review.data.basis!==input.basis)
+                throw changedReview();
+            const after=readEpisodeCheckout(service,episodeId,[input.targetId]).clips[0];
+            if(!after?.promptBasis||after.promptBasis===clip.promptBasis||after.nodeId!==clip.nodeId||after.segmentId!==clip.segmentId)throw changedReview();
+            const written={targetId:input.targetId,reviewBasis:input.basis,promptBasis:after.promptBasis,generationLogId:old.generationLogId!,storageKey:old.storageKey,sha256:old.sha256!,
+                reviewOperationId:review.data.operationId,revision:record.revision,operationId:input.operationId};
+            db.putOperationReceipt(productionOp,repairEditScope(episodeId),requestHash,{receipt:written});
+        });
+    const saved=readRepairEdit(service,episodeId,input.operationId);
+    if(!saved||saved.hash!==requestHash)throw new Error("无法核对返修正文保存回执");
+    return {receipt:saved.receipt,replayed:!!result.replayed,mediaSubmitted:false};
+}
+export function prepareEditedVisualRepair(service:EpisodeProductionService,dramaId:string,episodeId:string,targetId:string,basis:string,editOperationId:string){
+    const db=service.storageDatabase();
+    return ()=>{
+        const saved=readRepairEdit(service,episodeId,editOperationId)?.receipt;
+        if(!saved||saved.targetId!==targetId||saved.reviewBasis!==basis||db.getDramaEpisode(episodeId)?.dramaId!==dramaId||service.getForRead(episodeId).archivedAt)throw changedReview();
+        const current=readEpisodeCheckout(service,episodeId,[targetId]).clips[0];
+        const selected=auditDirectorPrompts(service,episodeId,[targetId]).clips[0]?.selectedVideo;
+        const review=visualReceiptSchema.safeParse(db.getGenerationLog(saved.generationLogId)?.params.directorVisualReview);
+        if(current?.promptBasis!==saved.promptBasis||selected?.generationLogId!==saved.generationLogId||selected?.storageKey!==saved.storageKey||selected?.sha256!==saved.sha256
+            ||!review.success||review.data.operationId!==saved.reviewOperationId||review.data.basis!==basis||review.data.decision!=="needs_repair")throw changedReview();
+    };
 }

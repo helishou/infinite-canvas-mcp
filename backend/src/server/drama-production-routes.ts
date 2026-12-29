@@ -47,7 +47,7 @@ import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-fin
 import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { inspectDirectorVideo } from "../drama/director-visual-inspection.js";
-import { auditDirectorPrompts, saveDirectorVisualReview } from "../drama/director-prompt-audit.js";
+import { auditDirectorPrompts, saveDirectorVisualReview, saveDirectorVisualRepairEdit, prepareEditedVisualRepair, prepareDirectorVisualRepair } from "../drama/director-prompt-audit.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
@@ -472,6 +472,11 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     };
     return {
         versionedReview: true,
+        verifyVisualRepair(dramaId,episodeId,targetId,intent) {
+            const guard=intent.editOperationId?prepareEditedVisualRepair(service,dramaId,episodeId,targetId,intent.basis,intent.editOperationId)
+                :prepareDirectorVisualRepair(service,dramaId,episodeId,targetId,intent.basis);
+            guard();
+        },
         listEpisodes(dramaId) {
             // Only the durable identity, order and owning canvas are needed.
             if (!db.listCanvasFolders(dramaId)[0]) throw new Error("剧目不存在");
@@ -617,6 +622,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         });
         router.post<Record<string,string>>(`${base}/director-visual-review`,(req,res)=>{
             try{res.json({ok:true,...saveDirectorVisualReview(service,req.params.episodeId,req.body)});}
+            catch(error){if((error as {code?:string})?.code==="DIRECTOR_REVIEW_CHANGED")return void res.status(409).json({ok:false,code:"DIRECTOR_REVIEW_CHANGED",error:(error as Error).message});handle(res,error);}
+        });
+        router.post<Record<string,string>>(`${base}/director-visual-repair-edit`,async(req,res)=>{
+            try{res.json({ok:true,...await saveDirectorVisualRepairEdit(service,req.params.episodeId,req.body)});}
             catch(error){if((error as {code?:string})?.code==="DIRECTOR_REVIEW_CHANGED")return void res.status(409).json({ok:false,code:"DIRECTOR_REVIEW_CHANGED",error:(error as Error).message});handle(res,error);}
         });
         router.get<Record<string,string>>(`${base}/segment-submission-receipt`,(req,res)=>{

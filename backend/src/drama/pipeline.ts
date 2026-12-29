@@ -655,6 +655,7 @@ export type StudioSegmentQueueReader = {
     readVideoDependencies?(episodeId: string): SegmentVideoDependencies;
     readPromptInputs?(episodeId: string, includeHistoricalTarget?: string): PromptInputs;
     readSampleFingerprint?(episodeId: string): string | undefined;
+    verifyVisualRepair?(dramaId: string, episodeId: string, targetId: string, intent: {basis: string; editOperationId?: string}): void;
     /** Real backend provides this reader; small legacy/test adapters may not. */
     versionedReview?: boolean;
     readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string>; canvasNodeIds?: ReadonlyMap<string, string>;
@@ -1939,7 +1940,7 @@ export class DramaPipeline {
         }
     }
 
-    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string }): Promise<Record<string, unknown>> {
+    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string; editOperationId?: string }): Promise<Record<string, unknown>> {
         const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate])).digest("hex");
         if (standaloneReceipt && (delivery || !validateStandalone || segmentIds.length !== 1)) throw new Error("返修回执必须绑定单段及审核依据");
         const standaloneHash = standaloneReceipt && createHash("sha256").update(JSON.stringify([dramaId, episodeId, segmentIds, standaloneReceipt.basis])).digest("hex");
@@ -2002,6 +2003,7 @@ export class DramaPipeline {
             const cancelledTaskId = active && await this.cancelledStandaloneVideo(active);
             if (active && !cancelledTaskId && (active.status === "running"
                 || active.task_id || this.store.jobPayload(active).videoSubmission)) {
+                if (standaloneReceipt) throw new Error("本段已有原生成任务待核对或执行，请等待其收敛后再返修");
                 prepared.push({ index, segmentId, canvasSegmentId: String(this.store.jobPayload(active).canvasSegmentId || "") });
                 continue;
             }
@@ -2014,8 +2016,8 @@ export class DramaPipeline {
                         ? "本段提示词正在撰写，完成后再生成" : input.issue.message;
                     throw new Error(`GENERATE_SEGMENTS_${input.issue.code}: 第 ${index + 1} 段 ${reason}`);
                 }
-                const reviewTarget = standaloneReview ? admissionQueue.episodeReadiness(episodeId).segments.find(segment => segment.segmentId === segmentId) : undefined;
-                if (standaloneReview && (!reviewTarget?.contentFingerprint || reviewTarget.promptState !== "ready"))
+                const reviewTarget = standaloneReview || standaloneReceipt && this.versionedReview() ? admissionQueue.episodeReadiness(episodeId).segments.find(segment => segment.segmentId === segmentId) : undefined;
+                if ((standaloneReview || standaloneReceipt && this.versionedReview()) && (!reviewTarget?.contentFingerprint || reviewTarget.promptState !== "ready"))
                     throw new ReviewConflict("REVIEW_CONTENT_NOT_READY", `第 ${index + 1} 段提示词尚未就绪，请核对或保存当前正文`);
                 prepared.push({ index, segmentId, canvasSegmentId: input.clipId,
                     ...(reviewTarget?.contentFingerprint ? { standaloneReviewFingerprint: reviewTarget.contentFingerprint } : {}),
@@ -2095,7 +2097,7 @@ export class DramaPipeline {
                     if (this.store.job(id)?.status !== "queued") throw new Error("存在尚未恢复的段任务");
                     this.store.setJobRecovery(id, { episodeRun: plan, manualForceRegenerate: delivery.forceRegenerate,
                         canvasSegmentId: target.canvasSegmentId, segmentIndex: target.index, episodeNumber,
-                        expectedWorkflowRevisions: undefined, recoveryTaskId: undefined, retryAfter: undefined, standaloneRequestedAt: undefined, manualPauseRevision: undefined, standaloneReviewFingerprint: undefined });
+                        expectedWorkflowRevisions: undefined, recoveryTaskId: undefined, retryAfter: undefined, standaloneRequestedAt: undefined, manualPauseRevision: undefined, standaloneReviewFingerprint: undefined, standaloneRepairFingerprint: undefined, standaloneRepairIntent: undefined });
                 }
                 const live = this.store.get(dramaId);
                 if (live?.revision !== current?.revision) throw new Error("制作状态已变化，请重新提交");
@@ -2123,18 +2125,25 @@ export class DramaPipeline {
             if (standaloneReceipt && this.store.get(dramaId)?.revision !== current?.revision)
                 throw new Error("制作状态已变化，请重新提交");
             validateStandalone?.();
-            this.requestDramaWork(dramaId);
-
             let created = 0, reused = 0, manualSkippedRunning = 0;
             const currentJobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
             const manualPauseRevision = current?.status === "paused" ? current.revision : undefined;
             // Preflight all requested targets before changing any job. Re-read rows
             // after I/O; active jobs are reused only for the same stable identity.
-            const freshInputs = standaloneReview ? this.segmentQueueReader?.readPromptInputs?.(episodeId) : undefined;
+            const freshInputs = standaloneReview || standaloneReceipt ? this.segmentQueueReader?.readPromptInputs?.(episodeId) : undefined;
             for (const target of prepared) {
                 if (target.standaloneReviewFingerprint && freshInputs?.get(target.segmentId)?.contentFingerprint !== target.standaloneReviewFingerprint)
                     throw new ReviewConflict("REVIEW_CONTENT_CHANGED", "本段内容已变化，请重新核对");
             }
+            if (standaloneReceipt) {
+                for (const target of prepared) {
+                    const job = currentJobs.get(target.segmentId);
+                    if (job && (job.status === "running" || job.status === "queued" && (job.task_id || this.store.jobPayload(job).videoSubmission))
+                        && !(target.cancelled && job.id === target.cancelled.row.id && job.updated_at === target.cancelled.row.updated_at))
+                        throw new Error("本段已有原生成任务待核对或执行，请等待其收敛后再返修");
+                }
+            }
+            this.requestDramaWork(dramaId);
             for (const target of prepared) {
                 const cancelled = target.cancelled;
                 if (cancelled && currentJobs.get(target.segmentId)?.id === cancelled.row.id
@@ -2145,7 +2154,7 @@ export class DramaPipeline {
                         });
                         this.store.setJobRecovery(cancelled.row.id, {
                             segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
-                            manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
+                            manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint: standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneRepairIntent: standaloneReceipt, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
                             episodeRun: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
                             awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
                         });
@@ -2163,7 +2172,7 @@ export class DramaPipeline {
                      && this.store.jobPayload(now).recoveryTaskId === cancelled.taskId) && now.status !== "queued" && now.status !== "running"
                     && (!before || before.status === "queued" || before.status === "running"
                         || before.id !== now.id || before.updated_at !== now.updated_at)) { reused++; continue; }
-                const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision);
+                const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision, standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneReceipt);
                 if (now && outcome !== "running") {
                     const accepted = this.store.job(now.id);
                     if (accepted?.status === "queued" && !this.store.jobPayload(accepted).retryAfter) this.retryAt.delete(now.id);
@@ -2184,7 +2193,7 @@ export class DramaPipeline {
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,
-        target: { index: number; segmentId: string; canvasSegmentId: string; standaloneReviewFingerprint?: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false, pins?: WorkflowRevisionPins, standaloneRequestedAt?: string, manualPauseRevision?: number) {
+        target: { index: number; segmentId: string; canvasSegmentId: string; standaloneReviewFingerprint?: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false, pins?: WorkflowRevisionPins, standaloneRequestedAt?: string, manualPauseRevision?: number, standaloneRepairFingerprint?: string, standaloneRepairIntent?: {basis:string;editOperationId?:string}) {
         const { index, segmentId, canvasSegmentId } = target;
         const existing = jobs.get(segmentId);
         if (existing) {
@@ -2196,7 +2205,7 @@ export class DramaPipeline {
                 if (!existing.task_id && !prior.videoSubmission) this.store.commitCurrentJob(existing, () => {
                     this.store.setJobRecovery(existing.id, { ...patch, ...(canvasSegmentId ? { canvasSegmentId } : {}),
                         ...(manual ? { manualForceRegenerate: true, expectedWorkflowRevisions: undefined,
-                            episodeRun: undefined, retryAfter: undefined, lastDependencyWait: undefined, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint }
+                            episodeRun: undefined, retryAfter: undefined, lastDependencyWait: undefined, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent }
                             : pins && !prior.manualForceRegenerate && !prior.expectedWorkflowRevisions ? { expectedWorkflowRevisions: pins } : {}) });
                     return true;
                 });
@@ -2208,7 +2217,7 @@ export class DramaPipeline {
             if (existing.status === "succeeded" && !manual && completedMatches) return "reused";
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
-                    ...patch, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, runnerCorrection: undefined,
+                    ...patch, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, runnerCorrection: undefined,
                     // A manual segment request is a fresh standalone take, not the old
                     // episode-run plan: keeping its frozen sourceHash/model makes the
                     // snapshot guard reject every retry after the production was edited.
@@ -2223,7 +2232,7 @@ export class DramaPipeline {
         const id = `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(segmentId)}`;
         const created = this.store.enqueue({ id, dramaId, episodeId, kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: id,
             label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频`,
-            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, ...(pins ? { expectedWorkflowRevisions: pins } : {}) } });
+            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual, standaloneRequestedAt, manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, standaloneRepairFingerprint, standaloneRepairIntent, ...(pins ? { expectedWorkflowRevisions: pins } : {}) } });
         return created ? "created" : "reused";
     }
 
@@ -5168,6 +5177,17 @@ export class DramaPipeline {
         const dramaId = String(job.drama_id || "");
         const prior = readVideoSubmission(payload);
         const manualForceRegenerate = payload.manualForceRegenerate === true;
+        const verifyStandaloneRepair = () => {
+            if (typeof payload.standaloneRepairFingerprint !== "string") return;
+            const current = this.segmentQueueReader?.readPromptInputs?.(episodeId).get(segmentId);
+            if (!current || current.contentFingerprint !== payload.standaloneRepairFingerprint || current.issue)
+                throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 已确认的本段返修输入已变化，未提交");
+            const intent = payload.standaloneRepairIntent as {basis:string;editOperationId?:string} | undefined;
+            if (intent && this.segmentQueueReader?.verifyVisualRepair) {
+                try { this.segmentQueueReader.verifyVisualRepair(dramaId, episodeId, segmentId, intent); }
+                catch (error) { throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: " + errText(error), {cause:error}); }
+            }
+        };
         if (payload.videoSubmission && !prior) throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 原任务与当前制作段不一致，未提交");
         let submission = prior;
         let attachedTask = "";
@@ -5202,6 +5222,7 @@ export class DramaPipeline {
             }
         }
         if (!submission) {
+            verifyStandaloneRepair();
             const { canvas, h3Node, canvasSegment, currentIssue } = await this.currentVideoTarget(episodeId, segmentId).catch(error => {
                 if (/^SEGMENT_VIDEO_TARGET_MISMATCH:/.test(errText(error))) {
                     throw new Error("SEGMENT_VIDEO_WAITING_FOR_CLIP: 等待本段同步到唯一的画布 Clip", { cause: error });
@@ -5220,19 +5241,19 @@ export class DramaPipeline {
             const params: Record<string, unknown> = {};
             const model = String(videoOpts.videoModel || "").trim();
             // 模型走 Clip 保存值（与画布同一数据源），不再作为请求覆盖参数下发。
-            if (model) {
+            if (model && !payload.standaloneRepairIntent) {
                 const applied = await this.applyVideoModelToSegments(String(canvas.id),
                     [{ nodeId: String(h3Node.id), segmentIds: [canvasSegmentId] }],
                     model, videoOpts.referenceLimit, { onlyWhenEmpty: !plan });
                 // 段上已有手选模型（如「爱屋导演台·转标准H3流」）时 applied=0：h3-run 会读该段自己的模型。
                 if (!applied) this.store.log(dramaId, `段 ${canvasSegmentId} 已有手选视频模型，保留段级选择（剧目默认 ${model}）`);
-            } else if (videoOpts.referenceLimit !== undefined) {
+            } else if (!payload.standaloneRepairIntent && videoOpts.referenceLimit !== undefined) {
                 params.referenceLimit = videoOpts.referenceLimit;
             }
             if (plan?.resolution) {
                 const aspect = String(plan.aspectRatio || (await this.getProduction(episodeId)).production?.draft?.settings?.videoAspectRatio || "").trim();
                 Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, { videoResolution: plan.resolution, videoAspectRatio: aspect as DramaVideoAspectRatio }));
-            } else if (!plan) Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
+            } else if (!plan && !payload.standaloneRepairIntent) Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
             // Native Motion Context must keep its existing grouped execution: a
             // standalone downstream task cannot assume a compatible latent receipt.
             const clips = h3Node.metadata.segments as Array<Record<string, any>>;
@@ -5261,6 +5282,8 @@ export class DramaPipeline {
                 });
                 if (blocked > 0) groupMembers = blocked === 1 ? undefined : groupMembers.slice(0, blocked);
             }
+            if (group && typeof payload.standaloneRepairFingerprint === "string")
+                throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 本段属于潜空间连续组，单段返修不能隐式重跑邻段；请先明确连续组范围");
             if (groupMembers && !plan) {
                 const rows = this.store.listJobs(dramaId);
                 const scope = dispatchScope(rows.filter(row => row.kind === "render"), row => this.store.jobPayload(row));
@@ -5348,6 +5371,7 @@ export class DramaPipeline {
         if (!this.store.commitCurrentJob(job, () => {
             if (job.status !== "running") return false;
             if (!prior) {
+                verifyStandaloneRepair();
                 const conflict = submission && this.store.segmentVideoGroupConflict(job, submission);
                 if (conflict) throw new Error("SEGMENT_REVIEW_CHANGED: " + conflict + "，未提交");
                 if (this.versionedReview() && submission) {
@@ -5368,6 +5392,7 @@ export class DramaPipeline {
         try {
             let started: { taskId?: string } | undefined;
             if (!attachedTask) {
+                verifyStandaloneRepair();
                 const { expectedWorkflowRevisions, ...publicCommand } = command;
                 if (this.versionedReview() && this.startReviewedSegmentVideo) {
                     const members = submission.groupMembers ?? [{ targetId: String(payload.segmentId), canvasSegmentId: command.segmentId }];
@@ -5375,6 +5400,7 @@ export class DramaPipeline {
                     started = await this.startReviewedSegmentVideo(publicCommand, expectedWorkflowRevisions,
                         Object.fromEntries(members.map(member => [member.canvasSegmentId, member.targetId])), () => {
                             if (!this.store.isCurrentJob(submitting)) throw new StaleClaimError();
+                            verifyStandaloneRepair();
                             this.verifyReviewSubmission(dramaId, episodeId, submitting, currentSubmission);
                         });
                 } else if (expectedWorkflowRevisions) {
@@ -5391,7 +5417,7 @@ export class DramaPipeline {
         } catch (error) {
             // A deterministic 4xx may precede task creation. Only a confirmed missing task
             // permits a new command (e.g. after the user fixes the invalid inputs).
-            if (errText(error).startsWith("SEGMENT_REVIEW_CHANGED:")) throw new RejectedVideoSubmission(errText(error));
+            if (errText(error).startsWith("SEGMENT_REVIEW_CHANGED:") || errText(error).startsWith("SEGMENT_VIDEO_SNAPSHOT_MISMATCH:")) throw new RejectedVideoSubmission(errText(error));
             if (command.expectedWorkflowRevisions && errText(error).includes(WORKFLOW_REVISION_CHANGED)) {
                 throw new RejectedVideoSubmission(`SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${errText(error)}`);
             }

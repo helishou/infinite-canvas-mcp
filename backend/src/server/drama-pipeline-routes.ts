@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
-import {prepareDirectorVisualRepair} from "../drama/director-prompt-audit.js";
+import {prepareDirectorVisualRepair,prepareEditedVisualRepair} from "../drama/director-prompt-audit.js";
 import type {EpisodeProductionService} from "../drama/production.js";
 import { prepareDialogueRepair } from "./clip-dialogue-audit-routes.js";
 import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
@@ -205,9 +205,10 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             if(!production||!db)throw new Error("视觉返修入口尚未就绪");
             const input=directorVisualRepairInput.parse(req.body);
             const dramaId=String(req.params.dramaId);
-            const guard=prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
-            const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis])).digest("hex");
-            res.json({ok:true,...await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis})});
+            const guard=input.editOperationId?prepareEditedVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis,input.editOperationId)
+                :prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
+            const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis,...(input.editOperationId?[input.editOperationId]:[])])).digest("hex");
+            res.json({ok:true,...await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis,editOperationId:input.editOperationId})});
         }catch(error){
             const code=(error as {code?:string})?.code;
             res.status(code==="DIRECTOR_REVIEW_CHANGED"?409:400).json({ok:false,error:error instanceof Error?error.message:String(error),...(code?{code}:{})});

@@ -805,3 +805,34 @@ test("explicit video visual analysis sends verified reference images and real sa
     assert.equal((await read()).modelObservation,null);
     assert.equal(stores.tasks.list().length,0);
 });
+
+test("evidence-bound prompt repair saves once and permits only the exact repaired input to enter scheduling",async t=>{
+    const {db,production,stores,service}=await fixture(t,true,{sourceShotId:"shot-bound",storyboardShots:[{id:"shot-bound",duration:5}]});
+    const {h3Prompt}=await import("../../tests/h3-prompt.js");
+    const ref=stores.media.store(Buffer.from("reference"),{name:"reference.png",mimeType:"image/png",category:"input"});
+    const video=stores.media.store(Buffer.from("old take"),{name:"old.mp4",mimeType:"video/mp4",category:"output",durationMs:5000});
+    const log=db.createGenerationLog({projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success",platform:"h3",model:"fixture",prompt:"original",runtimeTaskId:"task",outputs:[{storageKey:video.storageKey}],references:[],inputCounts:{},params:{},startedAt:new Date().toISOString(),durationMs:1});
+    const patch=(patch:Record<string,unknown>)=>db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch}],{runtimeWrite:true});
+    const referenceBindings=[{id:"r",assetId:"r",storageKey:ref.storageKey,mediaType:"image",role:"scene",label:"Room",enabled:true,usage:"reference",tags:[]}];
+    patch({referenceBindings,taskMode:"ref2va",prompt:h3Prompt("Old costume mistake"),resultStorageKey:video.storageKey,result:"/media/"+video.storageKey,generationLogId:log.id,status:"success",results:[{storageKey:video.storageKey,generationLogId:log.id,taskId:"task"}]});
+    const read=async()=>(await(await fetch(production+"/director-prompt-audit?targetId=bound")).json() as any).clips[0];
+    const post=(suffix:string,body:unknown)=>fetch(production+suffix,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const original=await read();assert.ok(original.reviewBasis);
+    const input={targetId:"bound",basis:original.reviewBasis,operationId:"repair-op",prompt:h3Prompt("Use the correct costume")};
+    assert.equal((await post("/director-visual-repair-edit",input)).status,409);
+    assert.equal((await post("/director-visual-review",{targetId:"bound",basis:original.reviewBasis,decision:"needs_repair",note:"Costume mismatch",operationId:"review-op"})).status,200);
+    const saved=await post("/director-visual-repair-edit",input);assert.equal(saved.status,200,await saved.clone().text());
+    const receipt=(await saved.json() as any).receipt;assert.equal(receipt.reviewBasis,original.reviewBasis);
+    assert.equal((await read()).selectedVideo.generationLogId,log.id);
+    assert.notEqual((await read()).promptSha256,original.promptSha256);
+    const replay=await(await post("/director-visual-repair-edit",input)).json() as any;assert.equal(replay.replayed,true);assert.deepEqual(replay.receipt,receipt);
+    assert.equal((await post("/director-visual-repair-edit",{...input,prompt:h3Prompt("Other change")})).status,409);
+    const {prepareEditedVisualRepair,prepareDirectorVisualRepair}=await import("../drama/director-prompt-audit.js");
+    const guard=prepareEditedVisualRepair(service,"drama","ep","bound",original.reviewBasis,"repair-op");
+    assert.doesNotThrow(guard);
+    assert.throws(prepareDirectorVisualRepair(service,"drama","ep","bound",original.reviewBasis),{code:"DIRECTOR_REVIEW_CHANGED"});
+    assert.throws(prepareEditedVisualRepair(service,"drama","ep","other",original.reviewBasis,"repair-op"),{code:"DIRECTOR_REVIEW_CHANGED"});
+    patch({prompt:h3Prompt("Another author has changed it")});assert.throws(guard,{code:"DIRECTOR_REVIEW_CHANGED"});
+    assert.equal(stores.tasks.list().length,0);
+    assert.equal((await read()).selectedVideo.generationLogId,log.id);
+});

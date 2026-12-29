@@ -86,8 +86,11 @@ The same visual review workflow is available headlessly. Start from the exact cu
 ```sh
 canvas episode inspect-visual --episode <id> --target <segment-id> --basis <hash> --model <vision-model>
 canvas episode record-review --episode <id> --target <segment-id> --basis <hash> --decision needs_repair --note "Observed mismatch" --operation-id <stable-id>
-canvas episode repair --drama <id> --episode <id> --target <segment-id> --basis <hash>
+canvas episode repair-edit --episode <id> --target <segment-id> --basis <hash> --prompt-file corrected.md --operation-id <edit-id>
+canvas episode repair --drama <id> --episode <id> --target <segment-id> --basis <hash> --edit-operation-id <edit-id>
 ```
+
+The repair edit is save-only, preserves the reviewed take, and validates the original review and full prompt baseline. It may be omitted for an unchanged-input rerun (omit the edit ID as well). The scheduler revalidates the reviewed input before submission and rejects implicit expansion to a latent-continuation group.
 
 Explicitly authorized whole-episode delivery uses the existing Studio/MCP scheduler, including reuse, review and automatic composition. Supply and retain the same UUID for retries and status checks; it does not regenerate already matching media.
 

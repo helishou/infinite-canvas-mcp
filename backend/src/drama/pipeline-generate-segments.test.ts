@@ -1641,3 +1641,46 @@ test("reviewed segment repair admission and receipt commit together, replay neve
         assert.equal(checks,2,"only attempted and accepted admissions validate the evidence");
     }finally{f.close();}
 });
+
+test("visual repair queued intent rejects changed contents or selected take before any media submission",async()=>{
+    for(const change of ["prompt","selection","group"]){
+        const f=fixture(true);
+        const canvasSegments=segments.map(s=>({id:"canvas-"+s.id,prompt:s.prompt,referenceBindings:s.referenceBindings,
+            productionClipProjection:{targetId:s.id},selectedVideoModelEnabled:false,selectedVideoModel:"fixture::legacy",...(change==="group"&&s.id==="seg-a"?{motionContextEnabled:true}: {})}));
+        stubProduction(f.pipeline,segments,{canvasSegments});
+        const request=(f.pipeline as any).request;
+        (f.pipeline as any).request=async(method:string,url:string)=>{
+            if(method==="GET"&&url==="/drama/episodes/ep1")
+                return {canvas:{id:"canvas-1",nodes:[{id:"node-1",metadata:{segments:canvasSegments}}]}};
+            if(method==="POST"&&url==="/canvas/generation")assert.fail("repair submitted unexpectedly");
+            return request(method,url);
+        };
+        f.store.upsert({dramaId:"d1",status:"running",reviewMode:"auto"});
+        await f.pipeline.pause("d1","manual");
+        let fingerprint="a".repeat(64),valid=true;
+        const reader={
+            versionedReview:true,listEpisodes:()=>[{id:"ep1",episodeNumber:1,canvasId:"canvas-1"}],
+            readEpisode:()=>({segments:[],canvasSegmentIds:new Map()}),
+            readPromptInputs:()=>new Map(segments.map(s=>[s.id,{projectId:"canvas-1",nodeId:"node-1",clipId:"canvas-"+s.id,
+                issue:null,activeWriter:false,hasSavedPrompt:true,promptStatus:"ready",contentFingerprint:fingerprint}])),
+            verifyVisualRepair:()=>{if(!valid)throw new Error("selected take changed");},
+        };
+        (f.pipeline as any).segmentQueueReader=reader;
+        const intent={operationId:"repair-"+change,basis:"b".repeat(64),editOperationId:"edit-"+change};
+        try{
+            const result=await f.pipeline.generateSegments("d1","ep1",["seg-a"],undefined,()=>{},intent);
+            assert.equal(result.created,1);
+            const key=targetKey("seg-a"),row=f.store.job(key)!;
+            assert.equal(f.store.jobPayload(row).standaloneRepairFingerprint,fingerprint);
+            assert.deepEqual(f.store.jobPayload(row).standaloneRepairIntent,intent);
+            assert.equal(f.store.get("d1")?.status,"paused");
+            if(change==="prompt") fingerprint="c".repeat(64);
+            if(change==="selection") valid=false;
+            const claimed=f.store.claimById(key)!;
+            assert.ok(claimed);
+            await assert.rejects((f.pipeline as any).runSegmentVideo("ep1",claimed),change==="selection"?/selected take changed/:change==="group"?/连续组/:/返修输入已变化/);
+            assert.equal(f.store.jobPayload(f.store.job(key)!).videoSubmission,undefined);
+            assert.equal(f.store.job(targetKey("seg-b")),undefined);
+        }finally{f.close();}
+    }
+});
