@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Visual review: after a portrait change, compare current intended references with the selected take’s recorded image order and authored prompt. Missing or altered historical bytes must not show the current image as a substitute. Clothing/pose references are not identity authority; differences do not establish a generation fault. Existing review receipts remain historical when the evidence basis changes.
+
 - Verify CLI watch reconnects after SSE loss and temporary Backend unavailability, resumes the original receipt without another submission, and stops on authentication failure or a replaced operation.
 
 - MCP production summary exposes the bound canvas ID and separate revision. H3 single-clip reads distinguish formal and physical IDs, recover a stale node within the same canvas, and return structured errors for invalid or ambiguous identities without writing or generating.

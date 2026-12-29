@@ -108,7 +108,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
                 targetId:"A2",clipNumber:2,shotIds:["S2"],duration:2,references:[{}],issues:[],technicalStatus:"no_static_findings",
                 reviewBasis:(repairEdits.length?"d":"a").repeat(64),visualReview:repairEdits.length?"not_reviewed":last?.decision||"not_reviewed",visualReceipt:last&&!repairEdits.length?{note:last.note,decision:last.decision}:null,repairEdit:repairEdits.length?{operationId:repairEdits.at(-1).operationId,reviewBasis:"a".repeat(64),note:last.note}:null,modelObservation:{model:"fixture::vision",observation:{verdict:"possible_mismatch",observations:[{sampleIndex:0,referenceIndex:1,note:"Fixture mismatch"}],limitations:["Only sampled frames"]}},
                 reviewReferences:[{id:"r",ordinal:1,label:"Room",role:"scene",storageKey:"image:river",sha256:"b".repeat(64),verified:"b".repeat(64)}],
-                selectedVideo:{storageKey:"video:A2",sha256:"c".repeat(64),sampleTimesMs:[0,1000],submitted:{model:"MODEL-A2"}}
+                selectedVideo:{storageKey:"video:A2",sha256:"c".repeat(64),sampleTimesMs:[0,1000],submitted:{model:"MODEL-A2"},submissionEvidence:{basis:"recorded_submission",authoredPromptComparison:"different",orderedImageComparison:"different",images:[{id:"old",ordinal:1,label:"Historical portrait",role:"character_identity",purpose:["identity"],storageKey:"image:old",sha256:"f".repeat(64),verified:"f".repeat(64)},{id:"tail",ordinal:2,label:"Historical tail",role:"motion_reference",usage:"continuity_reference",storageKey:"image:tail",sha256:"e".repeat(64),verified:null}]}}
             }]}});
         }
         if (url.pathname === "/drama/episodes/ep0/production/segment-submission-receipt") {
@@ -155,6 +155,12 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await audit.getByText("对照当前真实参考图，并记录观察").click();
     const review=audit.locator("[data-studio-visual-review]");
     await review.getByText("抽样 1 · 图 1：Fixture mismatch").waitFor();
+    await review.getByText("当前选片的原始参考图记录").click();
+    await review.getByText("原始正文与当前：不同 · 记录图序与当前：不同").waitFor();
+    await review.getByAltText("Historical portrait").waitFor();
+    await review.getByText("原图未核实").waitFor();
+    assert.equal(await review.getByAltText("Historical tail").count(),0,"unverified historical bytes must not be rendered");
+    assert.equal(await review.getByAltText("Room").count(),1,"current and historical references remain separate");
     assert.equal(visualInspections.length,0,"opening review must never spend model tokens");
     await review.getByPlaceholder("描述实际观察依据与问题").fill("服装颜色与定妆图不一致");
     await review.getByRole("button",{name:"需局部返修",exact:true}).click();

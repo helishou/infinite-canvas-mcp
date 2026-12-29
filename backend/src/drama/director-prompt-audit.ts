@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { compileReferenceSubmission, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { formalClipScheduleIssue, formalClipSpeechIssue, validateH3SixSectionPrompt, writerQualityWarnings } from "@basketikun/canvas-agent/drama/segment-writer";
 import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { recordOf } from "../canvas/h3-run-input.js";
 import { stableH3Fingerprint } from "../canvas/h3-cache.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { z } from "zod";
@@ -74,15 +75,17 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
         if (!target) add("CLIP_BINDING_MISSING","unknown","本段没有唯一的现行画布执行载体，不能从旧稿或历史视频猜测提示词");
         if (!timing) add("CLIP_TIMING_UNKNOWN","error","正式镜头时长无法核实");
         else if (timing.duration > FORMAL_CLIP_MAX_SECONDS) add("CLIP_DURATION_LIMIT","error",`正式段时长 ${timing.duration} 秒，超过 ${FORMAL_CLIP_MAX_SECONDS} 秒上限`);
-        let references: Array<{id:string;ordinal:number;role:string;purpose:string[];storageKey:string;sha256:string|null;subjectId?:string;label:string}> = [];
+        let references: Array<{id:string;ordinal:number;role:string;usage:string;purpose:string[];storageKey:string;sha256:string|null;subjectId?:string;label:string}> = [];
+        let referenceCompilationAvailable=false;
         if (target && project) {
             try {
                 const compiled = compileReferenceSubmission(project, target.clip);
                 references = compiled.references.filter(ref => ref.mediaType === "image").map(ref => ({
-                    id: ref.id, ordinal: ref.ordinal, role: ref.role, purpose: ref.picturePurpose || [], label:ref.label||ref.id,
+                    id: ref.id, ordinal: ref.ordinal, role: ref.role, usage:ref.usage, purpose: ref.picturePurpose || [], label:ref.label||ref.id,
                     storageKey: ref.storageKey || "", sha256: ref.storageKey ? digest(ref.storageKey) : null,
                     ...(ref.subjectId ? {subjectId:ref.subjectId}:{}),
                 }));
+                referenceCompilationAvailable=true;
                 for (const ref of references) if (!ref.sha256) add("REFERENCE_ARCHIVE_UNKNOWN","unknown",`参考图 ${ref.ordinal} 缺少可核验归档`);
                 for (const problem of compiled.issues) add(problem.code,problem.severity,problem.message);
             } catch (error) { add("REFERENCE_COMPILATION_UNAVAILABLE","unknown",String(error)); }
@@ -126,11 +129,36 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
         const inputFingerprint = target ? stableH3Fingerprint({targetId,shots:timing?.shots.map(s=>({id:s.id,source:s.sourceShot})),prompt,references}) : null;
         // This is a scoped human observation, distinct from technical or dialogue approval.
         // Bind actual current portrait/reference bytes and exact selected producing receipt.
-        const reviewRefs=references.map(ref=>({...ref,verified:ref.storageKey?selectedVideoArchiveDigest(stores.media.meta(ref.storageKey)):null}));
+        const reviewRefs=references.map(ref=>{const media=ref.storageKey?stores.media.meta(ref.storageKey):null;return {...ref,verified:media?.mimeType.startsWith("image/")?selectedVideoArchiveDigest(media):null};});
+        // Current intended materials and the selected take's recorded H3 submission
+        // are independent evidence. Never substitute current catalog images for the
+        // historical digest, or imply the provider actually used every recorded image.
+        const submission=recordOf(log?.params.submission);
+        const actual=Array.isArray(submission.actualReferences)?submission.actualReferences:null;
+        const historicalImages=(actual??(log?.references||[])).map(recordOf)
+            .filter(ref=>String(ref.mediaType||ref.type||"").startsWith("image"))
+            .map((ref,index)=>{
+                const storageKey=typeof ref.storageKey==="string"?ref.storageKey:"";
+                const sha256=typeof ref.sha256==="string"&&/^[a-f0-9]{64}$/i.test(ref.sha256)?ref.sha256.toLowerCase():null;
+                const media=storageKey?stores.media.meta(storageKey):null;
+                const verified=sha256&&media?.mimeType.startsWith("image/")?selectedVideoArchiveDigest(media):null;
+                return {id:String(ref.id||"historical-"+index),ordinal:index+1,label:String(ref.label||ref.name||ref.id||""),
+                    role:String(ref.role||""),usage:String(ref.usage||""),purpose:Array.isArray(ref.picturePurpose)?ref.picturePurpose.filter((p):p is string=>typeof p==="string"):[],
+                    storageKey,sha256,verified:verified===sha256?verified:null};
+            });
+        const authoredPrompt=typeof submission.authoredPrompt==="string"?submission.authoredPrompt:null;
+        const submissionEvidence=log?{
+            basis:actual!==null?"recorded_submission" as const:"historical_log" as const,
+            authoredPromptComparison:authoredPrompt===null?"unavailable" as const:authoredPrompt===prompt?"same" as const:"different" as const,
+            orderedImageComparison:actual===null||!referenceCompilationAvailable||actual.some(ref=>!String(recordOf(ref).mediaType||recordOf(ref).type||""))||historicalImages.some(r=>!r.verified)||reviewRefs.some(r=>!r.verified||r.verified!==r.sha256)
+                ?"unavailable" as const
+                :JSON.stringify(historicalImages.map(r=>r.verified))===JSON.stringify(reviewRefs.map(r=>r.verified))?"same" as const:"different" as const,
+            images:historicalImages,
+        }:null;
         const reviewBasis=log&&outputDigest&&inputFingerprint&&actualMs!==null&&reviewRefs.length>0&&reviewRefs.every(ref=>ref.verified&&ref.verified===ref.sha256)
             ? stableH3Fingerprint({episodeId,targetId,nodeId:target?.nodeId,segmentId:target?.segmentId,inputFingerprint,
                 storageKey:selectionKey,outputDigest,logId:log.id,taskId:log.runtimeTaskId,historySelectionId:target?.clip.historySelectionId,
-                reviewRefs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b)})
+                reviewRefs,submissionEvidence,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b)})
             :null;
         const stored=visualReceiptSchema.safeParse(log?.params.directorVisualReview);
         const visualReceipt:VisualReceipt|null=stored.success&&stored.data.basis===reviewBasis?stored.data:null;
@@ -150,7 +178,7 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
             inputFingerprint, references, issues, technicalStatus:issues.some(issue=>issue.severity==="error")?"blocked":issues.length?"needs_review":"no_static_findings",
             semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,repairEdit,modelObservation:modelObservation.success&&modelObservation.data.basis===reviewBasis?modelObservation.data:null,reviewBasis,reviewReferences:reviewRefs,
             selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:outputDigest,state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
-                durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,
+                durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,submissionEvidence,
                 submitted:log?{model:log.model??null,workflow:log.workflow??null,taskId:log.runtimeTaskId??null,
                     promptSha256:log.prompt?createHash("sha256").update(log.prompt).digest("hex"):null}:null}:null}];
     });
