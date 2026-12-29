@@ -5,6 +5,7 @@ import { inspectEpisode,checkoutEpisode,checkoutProject,diffEpisode,applyEpisode
 import { realpathSync,readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairEditInput,directorVisualRepairPath } from "./drama/director-review-api.js";
+import { episodeFinalInputSummary } from "./drama/clip-freshness.js";
 import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
@@ -105,7 +106,17 @@ export async function runCanvasCli(args:string[]) {
             if(!Number.isSafeInteger(expectedRevision)||expectedRevision<0||targets.some(t=>!t.trim()))throw new Error("Invalid revision or targets");
             return executeProductionTool(api,"production_start_run",{...owner(),runId,idempotencyKey:runId,expectedRevision,targets,inputBasis:"canvas",scope:"selected"});
         }
-        if(position[1]==="results"){allowed(["--episode"],2);const snapshot=await inspectEpisode(api,owner());return {owner:snapshot.owner,finalResource:snapshot.finalResource??null,clips:snapshot.clips.map(({targetId,clipNumber,...clip})=>({targetId,clipNumber,bindingStatus:clip.bindingStatus,selectedResult:(clip as any).selectedResult??null}))};}
+        if(position[1]==="results"){
+            allowed(["--episode"],2);
+            const snapshot=await inspectEpisode(api,owner());
+            const finalInputSummary=episodeFinalInputSummary(snapshot.finalResource,snapshot.clips.map(clip=>({
+                targetId:clip.targetId,nodeId:clip.nodeId,segmentId:clip.segmentId,duration:clip.duration,
+                actualDuration:typeof clip.selectedResult?.durationMs==="number"?clip.selectedResult.durationMs/1000:undefined,
+                storageKey:clip.selectedResult?.storageKey,generationLogId:clip.selectedResult?.generationLogId,inputOutdated:clip.selectedResult?.inputOutdated,
+            })));
+            return {owner:snapshot.owner,finalResource:snapshot.finalResource??null,finalInputSummary,
+                clips:snapshot.clips.map(({targetId,clipNumber,bindingStatus,selectedResult})=>({targetId,clipNumber,bindingStatus,selectedResult:selectedResult??null}))};
+        }
     }
     if(position[0]==="run"&&["status","watch","pause","resume"].includes(position[1])){
         allowed(["--episode","--run-id"],2);

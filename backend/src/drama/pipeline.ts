@@ -6758,6 +6758,7 @@ export class DramaPipeline {
         const episodeJobs = this.store.listEpisodeSegmentJobs(dramaId, episodeId);
         const jobs = videoJobsByTarget(episodeJobs, job => this.store.jobPayload(job));
         const counts: Record<string, number> = {};
+        const selectedInputs = { selected: 0, outdated: 0, unverified: 0 };
         let waitingForReview = 0;
         let failure: { jobId: string; segmentId: string; retryVersion: string; message: string } | undefined;
         const queue = this.versionedReview() ? this.queueIndex(episodeJobs) : undefined;
@@ -6766,6 +6767,14 @@ export class DramaPipeline {
         for (const segment of segments) {
             const segmentId = String(segment?.id || "");
             const job = segmentId ? jobs.get(segmentId) : undefined;
+            // The task receipt describes execution; selected-video evidence describes input freshness.
+            // Do not let a historical succeeded job hide a subsequently edited production input.
+            const selected = segment?.state?.selectedVideo;
+            if (selected?.storageKey) {
+                selectedInputs.selected++;
+                if (selected.state === "outdated") selectedInputs.outdated++;
+                else if (selected.state !== "current") selectedInputs.unverified++;
+            }
             const rawStatus = job ? String(job.status || "") : String((segment?.state as Record<string, any> | undefined)?.videoStatus || "");
             const status = episodeVideoStatus(rawStatus);
             if (!status) continue;
@@ -6780,7 +6789,7 @@ export class DramaPipeline {
         if (!failure && render?.status === "failed") failure = { jobId: render.id, segmentId: "", retryVersion: retryVersion(render), message: String(render.error || "").slice(0, 240) };
         return {
             ...(registered ? { operationId: episodeRun!.operationId, source: "episode_run" as const } : { source: "episode" as const }),
-            episodeId, total: segments.length, counts,
+            episodeId, total: segments.length, counts, selectedInputs,
             pipelineState: pipeline?.status ?? "draft",
             paused: pipeline?.status === "paused",
             ...(pipeline?.pause_reason ? { pauseReason: pipeline.pause_reason } : {}),

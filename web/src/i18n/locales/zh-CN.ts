@@ -1506,6 +1506,8 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         finalClipPreview: "片段预览 · 第 {{segment}} 段",
         finalNoPreview: "暂无可预览视频",
         finalComposed: "整集成片已合成",
+        finalMatchedOldInputs: "已合成 {{total}}/{{total}} 段 · 当前有 {{count}} 段输入已修改 · 成片使用历史输入生成的视频",
+        finalInputChangedUnverified: "当前有 {{count}} 段选片的输入已修改 · 成片与当前选片的对应关系尚未完全确认",
         finalAcceptanceNote: "已合成不等于台词和画面验收通过，可在下方核对原声与切点。",
         finalPreviousAvailable: "有旧版成片 · 当前需重新合成",
         finalPreviewSegment: "预览第 {{segment}} 段",

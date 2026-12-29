@@ -153,7 +153,7 @@ export type StudioEpisode = {
     videoSyncPending?: number;
     /** 该集已写好真实提示词的段数（制作稿 segments[].prompt 非空）；无数据源时缺省。 */
     promptReady?: number;
-    /** 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 「已修改 · 待重新合成」。 */
+    /** 当前选片未被已归档成片包含，需重新合成；与段输入过时独立。 */
     finalStale?: boolean;
     episodeFinalStorageKey?: string;
     /** 该集真实成片时长（毫秒）；无任何真值来源时为 null。 */
@@ -280,12 +280,8 @@ export type StudioSegmentState = {
 };
 
 /**
- * 成片是否过期（影策 finalStale 的本地真实派生）：
- * - 只有存在成片产物才谈「过期」；
- * - 画布 H3 段被后端按输入 hash 标成 inputOutdated（段视频早于当前提示词/引用），成片必然是旧版；
- * - 或当前段视频的生成日志时间晚于 finalResource.at（合成后段被重生成），成片没有包含它。
- * 影策 final_stale 是显式落库字段：重新改编/回退阶段时写 true，只有成片重新合成才写回 false。
- * 本地现在也由 runScript 写 finalResource.stale=true；旧稿没有该字段时仍走 inputOutdated/时间兜底。
+ * 成片合成是否对应当前选片：优先精确清单，再使用显式 stale 或旧记录时间对账。
+ * inputOutdated 独立描述创作输入与选片的差异，不能单独触发重新合成。
  */
 export function deriveFinalStale(production: EpisodeProduction | undefined, clipMedia: ReadonlyArray<{ inputOutdated?: boolean; generatedAt?: string; targetId?: string; nodeId?: string; id?: string; storageKey?: string; duration?: number; videoDurationSec?: number; generationLogId?: string; selectedStorageKey?: string }>, exactSelection = true): boolean {
     const final = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.finalResource as { storageKey?: string; at?: string; stale?: boolean; clipManifest?: { version?: number; clips?: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }> } } | undefined;
@@ -1237,7 +1233,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 source,
                 promptReady: promptReadyByEpisodeId.get(ep.id),
             };
-            // 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 集卡显示「已修改 · 待重新合成」。
+            // 当前选片与已归档成片不一致才提示待重新合成。
             truth.outputCounts = authoritativeEpisodeOutputs(truth.currentSegmentIds!, clipVideosByEpisodeId.get(ep.id),
                 ep.id === episodeId && clipMediaQuery.data ? clipMedia : undefined);
             const stale = deriveFinalStale(production, truth.clips ?? [], ep.id === episodeId && Boolean(clipMediaQuery.data));

@@ -75,7 +75,7 @@ export const H3_DISCARD_CLIP_UPDATES_TOOL = {
 
 export const H3_GET_CLIP_TOOL = {
     id: "h3_get_clip", version: "1.8.0", name: "H3 读取片段总览",
-    description: "按 segmentId 读取单段，或用 segmentIds 一次读取同节点多段保存摘要、fields 和 include:runtime；两者二选一。projectId 必须为真实画布 ID（分集 production_get 返回 canvasId），不能用节点 ID 或其后缀；segmentId 兼容画布 Clip ID 与制作段 ID（productionClipProjection.targetId），返回 clipId 为物理 Clip ID、targetId 为正式制作段 ID、segmentId 保留请求值；单段读取可省略 nodeId，按 segmentId 自动定位所在 H3 节点，返回的 nodeId 为片段实际所在节点；批量读取仍必须提供 nodeId。默认只读保存字段摘要，不编译提示词或参考；需要编译结果/引用校验时显式 include:prompt 或 include:references。fields 只读指定叙事字段；include 可合并读取提示词、参考、运行参数或结果。已读正文可传 ifRevision；版本相同返回 unchanged 短回执并复用此前正文。include:result 始终读取动态结果。",
+    description: "按 segmentId 读单段，或 segmentIds 批量读取同节点保存摘要、fields、include:runtime，二者二选一。projectId 用 production_get 的 canvasId，不是节点 ID 或后缀；segmentId 可为画布 Clip ID 或制作段 ID，返回 clipId（物理）、targetId（正式）、segmentId（请求值）。单段可省 nodeId 自动定位，返回实际 nodeId；批量须提供 nodeId。默认不编译正文或参考；按需 include:prompt/references/runtime/result，fields 指定叙事字段。ifRevision 未变时返回 unchanged 短回执；include:result 始终实时读。",
     inputJsonSchema: {
         type: "object",
         properties: {

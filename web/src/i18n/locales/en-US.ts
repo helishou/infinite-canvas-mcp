@@ -1503,6 +1503,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         finalClipPreview: "Clip preview · Segment {{segment}}",
         finalNoPreview: "No video to preview",
         finalComposed: "Full cut assembled",
+        finalMatchedOldInputs: "Assembled {{total}}/{{total}} segments · {{count}} inputs changed · Cut contains videos from earlier inputs",
+        finalInputChangedUnverified: "{{count}} selected segment inputs changed · Full cut may not match the current selection",
         finalAcceptanceNote: "Assembly does not verify dialogue or visual continuity. Review original audio and cut points below.",
         finalPreviousAvailable: "Previous cut available · Recompose for the current edit",
         finalPreviewSegment: "Preview segment {{segment}}",

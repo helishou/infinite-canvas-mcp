@@ -1739,6 +1739,7 @@ export type DramaEpisodeRunProgress = {
     /** 有整集登记批次时带它的编号；普通流水线/手动逐段生成的进度没有这个字段。 */
     operationId?: string; source?: "episode_run" | "episode";
     episodeId: string; total: number; counts: Record<string, number>;
+    selectedInputs?: { selected: number; outdated: number; unverified: number };
     render: string; taskId?: string | null;
     firstFailure?: { jobId: string; segmentId?: string; retryVersion?: string; message?: string };
 };

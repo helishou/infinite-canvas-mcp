@@ -9,7 +9,7 @@ import { executeProductionTool } from "./production-tools.js";
 
 type Api = {get(path:string):Promise<unknown>;post(path:string,body:unknown):Promise<unknown>;backendUrl?:string};
 type Owner = {kind:"episode"|"canvas";id:string};
-type Clip = {targetId:string;clipNumber:number;nodeId:string|null;segmentId:string|null;prompt:string|null;promptBasis:string|null;bindingStatus:string;shots?:Array<{shotId:string}>;references?:unknown;referenceIssues?:unknown;selectedResult?:unknown};
+type Clip = {targetId:string;clipNumber:number;duration?:number;nodeId:string|null;segmentId:string|null;prompt:string|null;promptBasis:string|null;bindingStatus:string;shots?:Array<{shotId:string}>;references?:unknown;referenceIssues?:unknown;selectedResult?:{storageKey?:string;sha256?:string|null;durationMs?:number|null;generationLogId?:unknown;inputOutdated?:boolean}|null};
 type Checkout = {owner:Owner;episodeId:string;dramaId?:string|null;episodeNumber?:number|null;revision:number;checkoutFingerprint:string;clips:Clip[];shots:Array<Record<string,unknown>>;segments:Array<Record<string,unknown>>;assets:unknown;scriptScenes:unknown;originalText:string;settings:unknown;utterances:unknown;ledger:unknown;storyBeats?:unknown;episodeTitle?:string;finalResource?:unknown};
 type Manifest = {version:1;shotEditing?:true;backendUrl?:string;owner:Owner;revision:number;checkoutFingerprint:string;baselineHash:string;files:Record<string,string>;clips:Array<Clip & {file:string;originalHash:string}>};
 const sha = (value:string) => createHash("sha256").update(value).digest("hex");
