@@ -6383,6 +6383,7 @@ export class DramaPipeline {
         this.store.log(dramaId, `流水线暂停：${reason}；停止派发新作业，${running} 个已派发作业继续执行并回写`);
         const report: DramaPipelinePauseReport = { reason, at: new Date().toISOString(), pausedJobs: 0, canceledTasks: 0, canceledQueuedTasks: 0, alreadyTerminal: 0, failedTasks: 0, failures: [], truncated: false };
         this.pauseReports.set(dramaId, report);
+        this.events?.publish({type:"production.pipeline.changed",entityId:dramaId,payload:{status:"paused",reason}});
         this.wake(dramaId);
         return report;
     }
@@ -6475,6 +6476,7 @@ export class DramaPipeline {
         else this.store.setStatus(dramaId, "running", null);
         this.paused.delete(dramaId);
         this.store.log(dramaId, scope === "drama" ? "继续整剧制作" : "流水线恢复");
+        this.events?.publish({type:"production.pipeline.changed",entityId:dramaId,payload:{status:"running"}});
         this.wake(dramaId);
     }
 

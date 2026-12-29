@@ -8,7 +8,7 @@ import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -56,11 +56,10 @@ export async function runCanvasCli(args:string[]) {
             const req=pipelineRequest(flag("--drama"),"generate_segments",{episodeId:owner().id,delivery});
             return api.post(req.path,req.body);
         }
-        if(position[1]==="progress"){
+        if(position[1]==="progress"||position[1]==="watch"){
             allowed(["--drama","--episode","--operation-id"],2);
-            const result=await api.get<{progress?:{operationId?:string}|null}>("/drama/"+encodeURIComponent(flag("--drama"))+"/pipeline/status?view=episode_progress&episodeId="+encodeURIComponent(owner().id));
-            if(flags["--operation-id"]&&result.progress?.operationId!==flag("--operation-id"))throw new Error("The requested delivery is no longer the current episode run; do not submit a replacement");
-            return result;
+            const input={dramaId:flag("--drama"),episodeId:owner().id,operationId:flags["--operation-id"]?flag("--operation-id"):undefined};
+            return position[1]==="progress"?readDeliveryProgress(api,input):watchDelivery(api,input,receipt=>console.log(JSON.stringify(receipt)));
         }
         if(position[1]==="render"){
             allowed(["--episode"],2);
@@ -97,20 +96,49 @@ export async function runCanvasCli(args:string[]) {
     }
     throw new Error(usage);
 }
-/** Subscribe before the first status read, then reconcile once per matching
- * event. No timer-driven status polling; a lost stream returns a reconnect
- * instruction, with the original persistent run untouched. */
-export async function watchRun(api:Pick<BackendClient,"get"|"post"|"backendUrl"|"backendToken">, input:{kind:"episode";id:string;runId:string}, onUpdate:(receipt:unknown)=>void) {
-    const stream=await fetch(api.backendUrl+"/events",{headers:{authorization:"Bearer "+api.backendToken}});
+type WatchApi=Pick<BackendClient,"get"|"post"|"backendUrl"|"backendToken">;
+type DeliveryWatch={dramaId:string;episodeId:string;operationId?:string};
+async function readDeliveryProgress(api:WatchApi,input:DeliveryWatch){
+    const result=await api.get<{progress?:{operationId?:string;render?:string;paused?:boolean;waitingForReview?:number;firstFailure?:unknown}|null}>("/drama/"+encodeURIComponent(input.dramaId)+"/pipeline/status?view=episode_progress&episodeId="+encodeURIComponent(input.episodeId));
+    if(input.operationId&&result.progress?.operationId!==input.operationId)throw new Error("The requested delivery is no longer the current episode run; do not submit a replacement");
+    return result;
+}
+/** Read the actual scheduler's receipt after subscribing, not a separate
+ * progress store. A generation failure/approval wait is an actionable exit;
+ * stopping the CLI never stops the persisted delivery. */
+export async function watchDelivery(api:WatchApi,input:DeliveryWatch,onUpdate:(receipt:unknown)=>void){
+    return watchEvents(api,async()=>{
+        const result=await readDeliveryProgress(api,input);
+        const progress=result.progress;
+        if(!progress)throw new Error("Episode has no current production progress");
+        if(!input.operationId){
+            if(!progress.operationId)throw new Error("Episode has no registered delivery");
+            input={...input,operationId:progress.operationId};
+        }
+        return {result,identity:progress,stop:!!(progress.firstFailure||progress.paused||progress.waitingForReview||["succeeded","failed","canceled"].includes(progress.render||""))};
+    },event=>event.entityId===input.episodeId&&(
+        (["production.run.blocked","production.run.completed"].includes(event.type)&&event.operationId===input.operationId)||
+        event.type==="production.segment-video.settled"||event.type==="final-recomposed")
+        ||event.type==="production.pipeline.changed"&&event.entityId===input.dramaId,onUpdate);
+}
+export async function watchRun(api:WatchApi, input:{kind:"episode";id:string;runId:string}, onUpdate:(receipt:unknown)=>void) {
+    return watchEvents(api,async()=>{
+        const result:any=await executeProductionTool(api,"production_get_batch",input);
+        if(!result.run)throw new Error("Run not found: "+input.runId);
+        return {result,identity:result.run,stop:["succeeded","failed","retired","cancelled","paused","awaiting_review"].includes(result.run.status)};
+    },event=>event.type==="drama-production.updated"&&event.entityId===input.id&&event.payload?.runId===input.runId,onUpdate);
+}
+/** One subscription, one initial snapshot, then refresh only for matching
+ * events. Shared by selected batch and full episode delivery. */
+async function watchEvents<T>(api:WatchApi,read:()=>Promise<{result:T;identity:unknown;stop:boolean}>,matches:(event:any)=>boolean,onUpdate:(receipt:unknown)=>void){
+    const stream=await fetch(api.backendUrl+"/events",{headers:{authorization:"Bearer "+api.backendToken},redirect:"error"});
     if(!stream.ok||!stream.body)throw new Error("Event stream unavailable; use the same run ID to reconnect");
     const reader=stream.body.getReader(), decoder=new TextDecoder();
     let last="",buffer="",firstSync=true;
     const reconcile=async()=>{
-        const result:any=await executeProductionTool(api,"production_get_batch",input);
-        if(!result.run)throw new Error("Run not found: "+input.runId);
-        const key=JSON.stringify(result.run);
-        if(key!==last){last=key;onUpdate(result);}
-        return {result,stop:["succeeded","failed","retired","cancelled","paused","awaiting_review"].includes(result.run.status)};
+        const result=await read(),key=JSON.stringify(result.identity);
+        if(key!==last){last=key;onUpdate(result.result);}
+        return result;
     };
     try {
         const initial=await reconcile();
@@ -127,7 +155,7 @@ export async function watchRun(api:Pick<BackendClient,"get"|"post"|"backendUrl"|
                 const eventName=event.split("\n").find(line=>line.startsWith("event:"))?.slice(6).trim();
                 if(eventName==="events.sync"&&firstSync){firstSync=false;continue;}
                 const value=JSON.parse(data);
-                if(value.type==="drama-production.updated"&&value.entityId===input.id&&value.payload?.runId===input.runId||eventName==="events.sync"){
+                if(matches(value)||eventName==="events.sync"){
                     const verified=await reconcile();if(verified.stop)return verified.result;
                 }
             }

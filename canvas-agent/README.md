@@ -86,6 +86,7 @@ Explicitly authorized whole-episode delivery uses the existing Studio/MCP schedu
 ```sh
 canvas episode deliver --drama <stable-drama-id> --episode <stable-episode-id> --operation-id <uuid>
 canvas episode progress --drama <stable-drama-id> --episode <stable-episode-id> --operation-id <uuid>
+canvas episode watch --drama <stable-drama-id> --episode <stable-episode-id> --operation-id <uuid>
 ```
 
 Explicitly authorized selected generation can be handed to the existing persistent Backend runner:

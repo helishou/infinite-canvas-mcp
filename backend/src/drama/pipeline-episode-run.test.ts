@@ -1046,6 +1046,8 @@ test("installed CLI delivers once, reuses the original receipt after process exi
     const {fileURLToPath}=await import("node:url");
     const app=express();app.use(express.json());
     registerDramaPipelineRoutes(app,f.pipeline);
+    const {registerEventStreamHttpRoutes}=await import("../server/event-stream-http-routes.js");
+    registerEventStreamHttpRoutes(app,{events:f.events,comfy:undefined});
     const server=app.listen(0,"127.0.0.1");await once(server,"listening");
     t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));f.close();});
     const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
@@ -1058,4 +1060,13 @@ test("installed CLI delivers once, reuses the original receipt after process exi
     assert.equal(f.store.job(`${DRAMA}:${EPISODE}:render`)?.status,"queued");
     const result=await invoke(["progress","--operation-id",OP]);assert.equal(result.progress.operationId,OP);assert.equal(result.progress.total,3);
     await assert.rejects(()=>invoke(["progress","--operation-id",OP2]),/no longer the current episode run/);
+    const {BackendClient}=await import("../../../canvas-agent/dist/runtime/backend-client.js");
+    const {watchDelivery}=await import("../../../canvas-agent/dist/canvas-cli.js");
+    const watcher=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"fixture");
+    let notices=0;
+    const resultAfterPause=await watchDelivery(watcher,{dramaId:DRAMA,episodeId:EPISODE,operationId:OP},()=>{
+        if(++notices===1)void f.pipeline.pause(DRAMA,"manual");
+    });
+    assert.equal(resultAfterPause.progress?.paused,true);assert.equal(notices,2);
+    assert.equal(videoJobs(f.store).length,3,"watch never creates another job");
 });
