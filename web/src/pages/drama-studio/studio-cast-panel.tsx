@@ -2,6 +2,7 @@ import { adoptSharedImage, AdoptionOutcomeUnknown } from "./studio-shared-image-
 import { useQuery } from "@tanstack/react-query";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { exactDirectorEntry, type DirectorAssetFocus } from "./studio-director-asset";
+import { useConfigStore } from "@/stores/use-config-store";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { studioSharedCanvasQuery, studioSharedProductionQuery, type StudioScope } from "./studio-queries";
 import { useMemo, useRef, useState, useEffect } from "react";
@@ -28,6 +29,7 @@ import {
     type WorkAssetCandidate,
     fetchDramaCastImpact,
     fetchDramaAssetVersions,
+    fetchCharacterPortraitAuthority, inspectCharacterPortrait,
     restyleDramaCast,
     regenerateAllDramaAssets,
     regenerateDramaAssetReference,
@@ -979,6 +981,29 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const detailOpen = !sourcesPending && Boolean(current && (followingAsset || current.key === selectedKey));
     const librarySavedKind = (e: Entry) => e.entity === "character" ? "character" : e.entity === "environment" ? "scene" : "prop";
     const isLibrarySaved = Boolean(current && (current.scope === "shared" || allAssets.some(a => a.id === current.libraryAssetId && a.kind === librarySavedKind(current))));
+    const portraitModel = useConfigStore(state => state.config.textModel);
+    const portraitNode = current?.scope === "shared" && current.kind === "角色" ? current.nodeId : undefined;
+    const portraitProof = useQuery({
+        queryKey: ["character-portrait-authority", dramaId, sharedAssetCanvasId, portraitNode, sharedCanvasRev],
+        enabled: Boolean(dramaId && sharedAssetCanvasId && portraitNode),
+        queryFn: ({ signal }) => fetchCharacterPortraitAuthority(dramaId!, sharedAssetCanvasId!, portraitNode!, signal),
+        staleTime: 0,
+    });
+    const portraitRead = portraitProof.data?.sourceNodeId === portraitNode ? portraitProof.data : undefined;
+    const portraitPrimary = portraitRead?.authority.portraits.find(row => row.primary);
+    const [portraitInspecting, setPortraitInspecting] = useState(false);
+    const inspectPortrait = async () => {
+        if (!dramaId || !portraitRead || !portraitPrimary || portraitInspecting || !portraitModel) return;
+        setPortraitInspecting(true);
+        try {
+            await inspectCharacterPortrait(dramaId, { assetId: portraitRead.assetId, sourceProjectId: portraitRead.sourceProjectId,
+                sourceNodeId: portraitRead.sourceNodeId, storageKey: portraitPrimary.storageKey, sha256: portraitPrimary.sha256, model: portraitModel });
+            void portraitProof.refetch();
+            message.success("已保存此定妆图版本的视觉观察");
+        } catch (error) { message.error((error as Error).message); }
+        finally { setPortraitInspecting(false); }
+    };
+
 
     // 切换选中项时载入受控草稿（草稿带 key，切项自动回落到该条目的真实值）。
     // 不重置 restyle：影策 panels.tsx 的 restyle 是设定面板级开关（默认 true），切角色不自动关；
@@ -2530,6 +2555,21 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                 {/* 版本记录：影策右栏不显示该卡片；本地保留只读真值视图，收进右栏最底部折叠区（默认收起），不再挤占名称/外貌描述。
                                     真值仍来自 drama_asset_versions（按 dramaId + assetId 查询），与改前同源；「设为当前」仍不提供（无真实写链）。 */}
                                 {/* 标题左缘与字段左缘对齐：details 的 p-2 会把 summary 右推 9px，这里 -mx-2 抵回。 */}
+                                {portraitNode && <details className="mt-3 rounded-md border border-border bg-background/40 p-2" data-studio-portrait-authority>
+                                    <summary className="cursor-pointer text-xs font-medium">定妆图视觉依据</summary>
+                                    <div className="mt-2 space-y-2 text-xs">
+                                        {portraitProof.isFetching ? <p>读取当前定妆图…</p> : portraitRead?.authority.status !== "confirmed" ? <p className="text-muted-foreground">尚无可核实的已确认主形象图。</p> : <>
+                                            <p>定妆图已确认 · {portraitRead.authority.visualEvidence ? "已获得模型观察" : "尚未进行视觉分析"}</p>
+                                            {portraitPrimary && <img className="max-h-40 rounded object-contain" src={backendMediaUrl(portraitPrimary.storageKey)} alt="当前定妆图" />}
+                                            {portraitRead.authority.visualEvidence ? <>
+                                                {Object.entries(portraitRead.authority.visualEvidence.traits).filter(([,value]) => Array.isArray(value) ? value.length : value).map(([key,value]) => <p key={key}><span className="font-medium">{{face:"面部",hair:"发型",clothing:"服装",accessories:"配饰",body:"体态",visibility:"可见范围",uncertainties:"不确定项"}[key] || key}：</span>{Array.isArray(value) ? value.join("；") : value}</p>)}
+                                                <p className="text-muted-foreground">模型观察不等于人工验收；仅适用于本次归档图片。</p>
+                                            </> : <button type="button" disabled={!portraitPrimary || portraitInspecting || !portraitModel} onClick={() => void inspectPortrait()}
+                                                title={`调用当前文本模型 ${portraitModel} 识图一次，可能消耗模型额度；不会生成图片`}
+                                                className="rounded border border-border px-2 py-1 disabled:opacity-50">{portraitInspecting ? "识图中…" : "识别定妆图（调用视觉模型）"}</button>}
+                                        </>}
+                                    </div>
+                                </details>}
                                 <details className="mt-4 rounded-md border border-border bg-background/40 p-2" data-studio-cast-version-history>
                                     <summary className="-mx-2 flex cursor-pointer list-none items-center gap-1.5 text-[11px] font-medium text-foreground/60 [&::-webkit-details-marker]:hidden">
                                         <History className="size-3.5 text-muted-foreground" /> 版本记录

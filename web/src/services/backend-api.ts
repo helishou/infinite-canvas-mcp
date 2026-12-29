@@ -749,6 +749,18 @@ export function fetchDramaAssetCoverage(dramaId: string, signal?: AbortSignal) {
 }
 export function fetchProductionSharedAssets(owner: ProductionTarget, signal?: AbortSignal) { return request<{ ok: boolean; assets: ApprovedSharedAsset[]; versions: ApprovedSharedAsset[] }>("GET", `${productionPath(owner)}/shared-assets`, undefined, { signal }); }
 /** 单个设定的真实版本记录：drama_asset_versions 按 (dramaId, assetId) 只读查询，含 storage_key/来源/快照。 */
+export type PortraitVisualEvidence = { version: 1; storageKey: string; sha256: string; model: string; inspectedAt: string;
+    semanticAuthority: "model_observation"; traits: { face: string; hair: string; clothing: string; accessories: string; body: string; visibility: string; uncertainties: string[] } };
+export type PortraitAuthority = { status: "confirmed" | "unconfirmed"; primaryStorageKey?: string;
+    portraits: Array<{ storageKey: string; sha256: string; primary: boolean; confirmation: "locked" | "reviewed" }>;
+    visualAnalysis: "unknown" | "observed"; visualEvidence?: PortraitVisualEvidence };
+export function fetchCharacterPortraitAuthority(dramaId: string, sourceProjectId: string, sourceNodeId: string, signal?: AbortSignal) {
+    return request<{ ok: true; assetId: string; sourceProjectId: string; sourceNodeId: string; authority: PortraitAuthority }>("GET",
+        `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority?sourceProjectId=${encodeURIComponent(sourceProjectId)}&sourceNodeId=${encodeURIComponent(sourceNodeId)}`, undefined, { signal });
+}
+export function inspectCharacterPortrait(dramaId: string, input: { assetId: string; sourceProjectId: string; sourceNodeId: string; storageKey: string; sha256: string; model: string }) {
+    return request<{ ok: true; evidence: PortraitVisualEvidence }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority/inspect`, input);
+}
 export function fetchDramaAssetVersions(dramaId: string, assetId: string) {
     return sharedGet<{ ok: boolean; assetId: string; versions: ApprovedSharedAsset[] }>(`/drama/projects/${encodeURIComponent(dramaId)}/asset-versions?assetId=${encodeURIComponent(assetId)}`);
 }

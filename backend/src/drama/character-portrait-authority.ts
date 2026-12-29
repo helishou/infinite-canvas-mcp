@@ -1,15 +1,30 @@
 import fs from "node:fs";
+import crypto from "node:crypto";
 import type { BackendDatabase } from "../db.js";
 
 type Row = Record<string, any>;
 const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
 
+type PortraitSource = {dramaId:string;sourceProjectId:string;sourceNodeId:string};
+export type PortraitVisualEvidence = {
+    version:1; storageKey:string;sha256:string;model:string;inspectedAt:string;semanticAuthority:"model_observation";
+    traits:{face:string;hair:string;clothing:string;accessories:string;body:string;visibility:string;uncertainties:string[]};
+};
+export function portraitEvidenceKey(source:PortraitSource,portrait:{storageKey:string;sha256:string}) {
+    return "portrait-visual-evidence:v1:"+crypto.createHash("sha256").update(JSON.stringify([source.dramaId,source.sourceProjectId,source.sourceNodeId,portrait.storageKey,portrait.sha256])).digest("hex");
+}
+export function readPortraitVisualEvidence(db:BackendDatabase,source:PortraitSource,portrait:{storageKey:string;sha256:string}) {
+    const value=db.getSetting(portraitEvidenceKey(source,portrait)) as PortraitVisualEvidence|undefined;
+    return value?.version===1&&value.storageKey===portrait.storageKey&&value.sha256===portrait.sha256&&value.semanticAuthority==="model_observation"&&value.traits?value:undefined;
+}
+
 export type CharacterPortraitAuthority = {
     status: "confirmed" | "unconfirmed";
     portraits: Array<{ storageKey: string; sha256: string; resultId?: string; outfit?: string; primary: boolean; confirmation: "locked" | "reviewed" }>;
     primaryStorageKey?: string;
-    // No visual attributes are inferred from a filename, prompt, or old prose.
-    visualAnalysis: "unknown";
+    // Model observation is optional; no visual attributes inferred from filename, prompt, or old prose.
+    visualAnalysis: "unknown" | "observed";
+    visualEvidence?: PortraitVisualEvidence;
 };
 
 /** A character lock is a user's choice of image, not evidence that an image
@@ -34,8 +49,10 @@ export function characterPortraitAuthority(db: BackendDatabase, node: Row, sourc
             ...(text(image.outfit)?{outfit:text(image.outfit)}:{}), primary:index===primary, confirmation});
     }
     const primaryPortrait = portraits.find(p=>p.primary);
+    const visualEvidence=primaryPortrait?readPortraitVisualEvidence(db,source,primaryPortrait):undefined;
     return {status:primaryPortrait?"confirmed":"unconfirmed",portraits,
-        ...(primaryPortrait?{primaryStorageKey:primaryPortrait.storageKey}:{}),visualAnalysis:"unknown"};
+        ...(primaryPortrait?{primaryStorageKey:primaryPortrait.storageKey}:{}),visualAnalysis:visualEvidence?"observed":"unknown",
+        ...(visualEvidence?{visualEvidence}:{})};
 }
 
 /** Even unavailable locked media is protected from automatic prose writeback.
