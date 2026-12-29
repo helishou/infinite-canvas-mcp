@@ -827,9 +827,11 @@ export class PipelineStore {
             if (scripts.length > 1 || (scripts.length === 1 && scripts[0].id !== jobId)) throw new Error("RESCRIPT_JOB_OWNER_MISMATCH: 本集已有不明确的改编作业");
             const previous = scripts[0];
             const oldPayload = previous ? this.jobPayload(previous) : {};
-            const input = { instruction: scriptPatch.instruction, model: scriptPatch.model, options: scriptPatch.options };
+            const input = { instruction: scriptPatch.instruction, model: scriptPatch.model, options: scriptPatch.options,
+                ...(scriptPatch.sharedAssetDecisions ? { sharedAssetDecisions: scriptPatch.sharedAssetDecisions } : {}) };
             const sameQueued = previous?.status === "queued" && typeof oldPayload.manualRescriptId === "string"
-                && JSON.stringify([oldPayload.instruction, oldPayload.model, oldPayload.options]) === JSON.stringify([input.instruction, input.model, input.options]);
+                && JSON.stringify([oldPayload.instruction, oldPayload.model, oldPayload.options, oldPayload.sharedAssetDecisions])
+                    === JSON.stringify([input.instruction, input.model, input.options, input.sharedAssetDecisions]);
             if (previous?.status === "running" || previous?.status === "awaiting_review" ||
                 (previous?.status === "queued" && !sameQueued && this.taskReceiptPending(String(previous.task_id || oldPayload.recoveryTaskId || ""))))
                 throw new Error("RESCRIPT_PENDING: 本集改编仍在运行或等待处理，请先等当前改编收尾");

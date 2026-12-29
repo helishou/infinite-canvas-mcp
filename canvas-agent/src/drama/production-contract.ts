@@ -349,7 +349,7 @@ export const promptSourceMapSchema = z.object({
     entries: z.array(z.object({
         start: z.number().int().nonnegative(), end: z.number().int().nonnegative(),
         sourceKind: z.enum(["shot", "utterance"]), sourceId: id,
-        field: z.enum(["visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "text"]), sourceText: z.string(),
+        field: z.enum(["visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "dialogues", "text"]), sourceText: z.string(),
         sourceValue: z.string(), sourceStart: z.number().int().nonnegative(), sourceEnd: z.number().int().nonnegative(),
     }).strict()),
 }).strict().superRefine((map, context) => {
@@ -1091,7 +1091,7 @@ const productionOperationInputSchema = productionOperationSchema.superRefine(val
 /** File workspace authoring is a single CAS on each affected original Clip. */
 export const workspaceShotTextFields = ["title","visual","camera","description","action","imagePrompt","videoPrompt","state_description","transition"] as const;
 export const workspaceClipBasisSchema = z.object({targetId:id,nodeId:id,segmentId:id,basis:hash}).strict();
-export const productionEditSchema = z.object({ workspaceClipBases:z.array(workspaceClipBasisSchema).min(1).max(500).optional(), operationId: id, orchestrationIntentHash: hash.optional(), editOnly: z.boolean().optional().describe("只保存编辑，不重开已完成的后台生产；现有独立运行授权不变"), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+export const productionEditSchema = z.object({ workspaceClipBases:z.array(workspaceClipBasisSchema).min(1).max(500).optional(), operationId: id, orchestrationIntentHash: hash.optional(), editOnly: z.boolean().optional().describe("只保存编辑，不重开已完成的后台生产；现有独立运行授权不变"), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional(), adoptCompiledPrompts: z.array(id).min(1).optional().describe("显式采用这些 Clip 的当前编译正文：编译结果覆盖画布正文并清除人工标记（promptCustom/promptSourceHash）；不传时人工正文按三方合并保留") }).strict();
 // Public write contracts exclude the retired final-cutpoint review operation.
 const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
     option.shape.type.value !== "set_final_cutpoint_review");

@@ -1623,17 +1623,12 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 if (alignedPrompt !== undefined) {
                     mergedSegment.prompt = alignedPrompt;
                 } else if (hasManualReferences) {
-                    // The saved references were manually changed beyond a pure reorder.
-                    // Keep their paired prompt and reference/group inputs until the user
-                    // adopts the compiled pair from the projection receipt.
-                    mergedSegment.prompt = existing.prompt;
-                    mergedSegment.referenceBindings = existing.referenceBindings;
-                    mergedSegment.referenceOrder = existing.referenceOrder;
-                    mergedSegment.h3CharacterGroups = existing.h3CharacterGroups;
-                    if (canonicalProduction(existing.prompt ?? null) !== canonicalProduction(segment.prompt ?? null)) {
-                        if (!merged.conflicts.includes("prompt")) merged.conflicts.push("prompt");
-                        if (!merged.manualFields.includes("prompt")) merged.manualFields.push("prompt");
-                    }
+                    // 覆盖集合命中即显式采用：编译对（正文+引用+顺序+角色组）整体生效。
+                    // 人工参考改动不再扣住正文——那套保留语义属于未采用的普通同步。
+                    mergedSegment.prompt = segment.prompt;
+                    mergedSegment.referenceBindings = segment.referenceBindings;
+                    mergedSegment.referenceOrder = segment.referenceOrder;
+                    mergedSegment.h3CharacterGroups = segment.h3CharacterGroups;
                 } else {
                     // Never pair a newly compiled prompt with an unproven slot
                     // order. The caller retains the current editable Clip.
@@ -2232,6 +2227,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             // not just the existence of a ready artifact or a pre-existing prompt.
             compiledPrompts.set(group.id, projected.compiledPrompt);
         }
+        // 显式采用编译正文（adoptCompiledPrompts / 位置参数覆盖集合）才清人工标记；
+        // 普通同步的 compiledPrompt 恒为空，人工段照旧由三方合并保留。
+        const adoptedCompiled = projected.compiledPrompt !== undefined;
         const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
         if (existing) retained.add(String(existing.id));
         retainedProjectedSegments.set(nodeId, retained);
@@ -2244,11 +2242,16 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
                     operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch: storyboard });
                 }
             }
+            // 采用编译正文时人工标记必须一起清除：promptSourceHash 会把该段钉回旧稿，
+            // promptCustom 会让状态与 UI 继续把它当手工正文。覆盖后两者都归编译器所有。
+            const adoptedPatch = adoptedCompiled && projected.segment
+                ? { ...projected.segment, promptCustom: false, promptSourceHash: "" } : projected.segment;
             if (projected.segment && (clipInputHash(existing) !== clipInputHash(projected.segment)
                 || (projected.segment.promptSourceHash && existing.promptSourceHash !== projected.segment.promptSourceHash)
+                || (adoptedCompiled && (existing.promptCustom !== false || String(existing.promptSourceHash || "") !== ""))
                 || canonicalProduction(existing.productionClipProjection) !== canonicalProduction(projected.segment.productionClipProjection))) {
-                if (pendingNode) nodeMetadata.segments = existingSegments.map(segment => segment.id === existing.id ? projected.segment! : segment);
-                else operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch: projected.segment });
+                if (pendingNode) nodeMetadata.segments = existingSegments.map(segment => segment.id === existing.id ? adoptedPatch! : segment);
+                else operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch: adoptedPatch });
             }
             continue;
         }

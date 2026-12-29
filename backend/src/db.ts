@@ -3379,12 +3379,16 @@ export class BackendDatabase {
                 // the current task can finish a write without its explicit ID.
                 const task = row?.task_id ? this.getTask(row.task_id) : null;
                 const output = Array.isArray(task?.result?.texts) ? task.result.texts.map(item => recordOf(item).content || "").join("\n") : "";
-                if (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
+                // 显式采用编译正文（adoptCompiledPrompts）没有撰写任务：正文是编译器产物，
+                // 清空的 promptSourceHash 是采用的签名；六段校验在下方统一执行。
+                const adoptedCompilation = !task && patch.promptSourceHash === "" && check.ok;
+                if (!adoptedCompilation
+                    && (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
                     || row?.prompt_status === "none" || row?.prompt_status === "stale"
-                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text)) {
+                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text))) {
                     throw collaborationError("PROMPT_WRITE_STALE", "无法核对本轮提示词任务，请刷新制作台后重新保存");
                 }
-                receiptTaskId = task.id;
+                receiptTaskId = task?.id;
             }
             // Only model-authored task writeback is checked here. Explicit manual
             // repairs keep their existing authority and old drafts their compatibility.

@@ -136,6 +136,24 @@ test("planned silent Clips require actual audio evidence, and flag confident une
     assert.equal(compareClipDialogue([], { ...tr(), text: "只有粗略文本" }).status, "inconclusive");
     assert.equal(compareClipDialogue([], { ...tr(), durationSeconds: 0 }).status, "inconclusive");
 });
+test("部分匹配的台词不会掩盖同一段里的额外朗读候选", () => {
+    const planned = script(u("1", "也配来讨火"));
+    // 与第 9 段真实 Whisper 结果同形：计划台词只匹配到句首，另有两个独立发声片段。
+    const transcript = tr(
+        w("他", 2.06, 2.62, 0.52), w("亲", 2.62, 2.90, 0.51), w("笑", 2.90, 3.16, 0.74),
+        w("出", 3.16, 3.48, 0.98), w("声", 3.48, 4.02, 0.72),
+        w("也配来", 4.78, 5.80, 0.90), w("逃", 5.80, 6.06, 0.81), w("火", 6.06, 6.64, 0.74),
+        w("热", 9.82, 10.38, 0.94), w("狼", 10.38, 10.56, 0.81),
+        w("正", 10.56, 11.04, 0.99), w("面", 11.04, 11.28, 0.99),
+    );
+    const report = compareClipDialogue(planned, { ...transcript, durationSeconds: 12 });
+    assert.equal(report.lines[0].status, "inconclusive");
+    assert.equal(report.status, "review");
+    assert.equal(report.unmatchedSpeech.length, 2);
+    assert.equal(report.unmatchedSpeech[0].text, "他 亲 笑 出 声");
+    assert.match(report.unmatchedSpeech[1].text, /热 狼 正 面/);
+});
+
 test("a confirmed video-only archive cannot satisfy a required spoken line", () => {
     const silent: ClipTranscript = { ...tr(), audioTrack: "absent", noSpeechProbability: 1 };
     const report = compareClipDialogue(script(u("1", "出发")), silent);

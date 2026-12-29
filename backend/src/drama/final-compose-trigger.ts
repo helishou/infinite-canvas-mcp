@@ -24,11 +24,17 @@ export function startFinalComposition({db, pipeline, composer, events, onError}:
         pending.add(episodeId);
         if (!active.has(episodeId)) queueMicrotask(() => void drain(episodeId));
     }
+    // Continuous repairs often adopt several corrected takes in one batch. Let their
+    // selection writebacks settle before reading the manifest, so one final composition
+    // covers the whole batch instead of rendering an intermediate version for each take.
+    const settleMs = Math.max(0, Number(process.env.IC_FINAL_COMPOSE_COALESCE_MS ?? 1500) || 0);
     async function drain(episodeId: string) {
         if (stopped || active.has(episodeId)) return;
-        pending.delete(episodeId);
         active.add(episodeId);
         try {
+            if (settleMs) await new Promise(resolve => setTimeout(resolve, settleMs));
+            pending.delete(episodeId);
+            if (stopped) return;
             const episode = db.getDramaEpisode(episodeId);
             if (!episode?.canvasId || pipeline.get(episode.dramaId)?.status === "paused") return;
             // Scheduled delivery owns its render. A running concat is also

@@ -15,7 +15,7 @@ import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
 import { adoptSharedAssetImage, bindPipelineAssetImage, restoreAssetsFromCanvas } from "../drama/pipeline-asset-image.js";
-import { adoptTake, listTakes, recordTake } from "../drama/clip-video-versions.js";
+import { adoptTakeAsCanvasSelection, listTakes, recordTake } from "../drama/clip-video-versions.js";
 
 import { pipelineOptionsSchema, PIPELINE_STATUS_SUFFIX, pipelineRoutes, pipelineRoute, PIPELINE_REWRITE_SCRIPT_PATH, PIPELINE_REWRITE_PROMPTS_PATH, rewritePromptsSchema, rewriteScriptSchema } from "@basketikun/canvas-agent/drama/pipeline-api";
 export { pipelineOptionsSchema };
@@ -180,6 +180,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             res.json({ ok: true, ...await pipeline.rescript(parsed.data.episodeId, {
                 instruction: parsed.data.instruction, model: parsed.data.model, options: parsed.data.options, expectedDramaId: parsed.data.dramaId,
+                sharedAssetDecisions: parsed.data.sharedAssetDecisions,
             }) });
         } catch (error) { const message = error instanceof Error ? error.message : String(error); res.status(400).json({ ok: false, error: message, ...(message.startsWith("EPISODE_DRAMA_MISMATCH:") ? { code: "EPISODE_DRAMA_MISMATCH" } : {}) }); }
     });
@@ -310,9 +311,8 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         const parsed = takeAdoptSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
         try {
-            const ok = adoptTake(db, parsed.data.episodeId, parsed.data.ownerId, parsed.data.kind, parsed.data.version);
-            if (!ok) return void res.status(400).json({ ok: false, error: "版本不存在" });
-            res.json({ ok: true });
+            const result = adoptTakeAsCanvasSelection(db, parsed.data);
+            res.json({ ok: true, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     router.get("/drama/pipeline/takes", (req, res) => {

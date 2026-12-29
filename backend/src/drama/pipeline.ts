@@ -2905,7 +2905,9 @@ export class DramaPipeline {
         const prompt = buildSharedAssetExtractPrompt(input, catalog);
         const rules = await learnedRulesCompact(["asset"], 1000);
         const body = [prompt.system, prompt.user, rules ? `用户长期规则：${rules}` : ""].join("\n");
-        const options = this.optionsOf(dramaId);
+        const jobRow = jobId ? this.store.job(jobId) : undefined;
+        const jobOptions = jobRow ? (this.store.jobPayload(jobRow)?.options as Record<string, unknown> | undefined) : undefined;
+        const options = { ...this.optionsOf(dramaId), ...(jobOptions || {}) };
         const hash = createHash("sha256").update(JSON.stringify([body, this.resolveTextModel?.(options.assetExtractModel || "") || options.assetExtractModel, options.textThinking?.extract])).digest("hex");
         const previous = jobId ? this.store.job(jobId) : undefined;
         const receipt = previous && this.store.jobPayload(previous).sharedAssetExtraction as { hash?: string; raw?: string } | undefined;
@@ -2937,7 +2939,8 @@ export class DramaPipeline {
         }, dramaId, jobId, guard);
         guard?.();
         if (jobId) this.store.setJobRecovery(jobId, { sharedAssetExtraction: { hash, raw } });
-        const assets = parseSharedAssetExtract(raw, catalog);
+        const decisions = jobRow ? this.store.jobPayload(jobRow)?.sharedAssetDecisions : undefined;
+        const assets = parseSharedAssetExtract(raw, catalog, decisions as Parameters<typeof parseSharedAssetExtract>[2]);
         return { assets, catalog };
     }
 
@@ -4801,7 +4804,7 @@ export class DramaPipeline {
         return readAuthoredStoryboard(value, result.chapters);
     }
 
-    async rescript(episodeId: string, opts?: { instruction?: string; model?: string; options?: DramaPipelineRuntimeOptions; expectedDramaId?: string }): Promise<{ dramaId: string; episodeId: string; resetJobs: number; status: string; manualRescriptId: string }> {
+    async rescript(episodeId: string, opts?: { instruction?: string; model?: string; options?: DramaPipelineRuntimeOptions; expectedDramaId?: string; sharedAssetDecisions?: Record<string, { decision: "new" | "reuse"; sharedAssetId?: string | null; evidence?: string }> }): Promise<{ dramaId: string; episodeId: string; resetJobs: number; status: string; manualRescriptId: string }> {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const dramaId = String(episodeRes?.episode?.dramaId || "");
         if (!dramaId) throw new Error("EPISODE_DRAMA_MISSING: 分集缺少所属剧目 ID，无法重新改编");
@@ -4819,6 +4822,7 @@ export class DramaPipeline {
         if (this.budgetHeld(dramaId)) throw new Error("已达到预算上限（含画布精修花费），请先调整预算后再重新改编");
         if (String(opts?.instruction || "").trim()) scriptPatch.instruction = String(opts!.instruction).trim().slice(0, 2000);
         if (String(opts?.model || "").trim()) scriptPatch.model = String(opts!.model).trim();
+        if (opts?.sharedAssetDecisions && Object.keys(opts.sharedAssetDecisions).length) scriptPatch.sharedAssetDecisions = opts.sharedAssetDecisions;
         // 只登记本集改编候选。旧分镜/Clip、下游作业与任务凭证直到新拆镜成功才失效。
         const latest = this.store.get(dramaId);
         if (latest?.status === "paused" && latest.revision !== initialRevision) throw new Error("制作已在改编准备期间暂停，请重新确认");

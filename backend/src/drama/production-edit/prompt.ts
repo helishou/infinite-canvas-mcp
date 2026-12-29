@@ -293,7 +293,14 @@ export function reverseSyncPrompt(
     preserveCompilationProvenance(draft.director);
     if (result.sourceKind === "shot") {
         const shot = clipRows(draft.director.source.shots).find(item => item.id === result.sourceId);
-        if (result.field === "camera.editorial_reason") {
+        if (result.field === "dialogues") {
+            // 旧形状台词行（shot.dialogues 直写、无 utterance_refs）：按原文定位，
+            // 唯一命中才回写；重复行先由源稿清重，反向同步不猜。
+            const lines = clipRows(shot?.dialogues);
+            const hits = lines.filter(line => String(line.text ?? "") === result.sourceText);
+            if (!shot || hits.length !== 1) throw new Error("PROMPT_REVERSE_SYNC_SOURCE_CONFLICT: SourceMap 所指镜头台词已变化或存在重复行，保留人工 Prompt");
+            hits[0].text = result.value;
+        } else if (result.field === "camera.editorial_reason") {
             const camera = shot?.camera && typeof shot.camera === "object" && !Array.isArray(shot.camera) ? shot.camera as Record<string, any> : undefined;
             if (!camera || typeof camera.editorial_reason !== "string") throw new Error("PROMPT_REVERSE_SYNC_SOURCE_CONFLICT: SourceMap 所指摄影字段已变化或不可编辑，保留人工 Prompt");
             camera.editorial_reason = result.value;

@@ -82,6 +82,12 @@ export const rewriteScriptSchema = z.object({
     instruction: z.string().optional(),
     model: z.string().optional(),
     options: z.record(z.unknown()).optional(),
+    // 对 ambiguous 共享资产的明确身份选择：{ "prop:九州妖域图": { decision: "new" } }
+    sharedAssetDecisions: z.record(z.object({
+        decision: z.enum(["new", "reuse"]),
+        sharedAssetId: z.string().min(1).nullable().optional(),
+        evidence: z.string().min(1).optional(),
+    }).strict()).optional(),
     dramaId: z.string().min(1).optional(),
 }).strict();
 

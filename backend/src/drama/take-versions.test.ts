@@ -1,12 +1,13 @@
 /** take 版本库：递增版本、taskId 幂等、adopt 唯一当前、老库补列。 */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "../db.js";
 import { DATABASE_SCHEMA_VERSION } from "../database-upgrade.js";
-import { adoptTake, listTakes, recordTake, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
+import { adoptTake, adoptTakeAsCanvasSelection, listTakes, recordTake, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
 
 type TestFn = (name: string, fn: () => void | Promise<void>) => void;
 let test: TestFn;
@@ -91,5 +92,63 @@ test("takes are not publish snapshots, and a physical key collision preserves th
             { version: 3, inserted: true });
         assert.equal(adoptTake(db, "ep", "clip", "video", 3), true);
         assert.deepEqual(readClipVideoVersions(db, "ep", [2]).get(2), [release]);
+    } finally { f.close(); }
+});
+
+
+test("采纳局部修正 take 会同步画布正式选片，而不是只改 adopted 标记", () => {
+    const f = fixture();
+    try {
+        const { db } = f;
+        const filePath = path.join(f.dir, "fixed.mp4");
+        const bytes = Buffer.from("audio-fixed-video-bytes");
+        fs.writeFileSync(filePath, bytes);
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        db.db.prepare("INSERT INTO media_files(storage_key,file_path,mime_type,file_size,sha256,created_at) VALUES(?,?,?,?,?,?)")
+            .run("video:fixed", filePath, "video/mp4", bytes.length, sha256, "2026-01-01T00:00:00.000Z");
+        db.db.prepare("INSERT INTO canvas_projects(id,data_json,updated_at,node_count,connection_count,nodes_present,connections_present) VALUES(?,?,?,?,?,?,?)")
+            .run("canvas", JSON.stringify({ id: "canvas", revision: 1 }), "2026-01-01", 1, 0, 1, 0);
+        db.db.prepare("INSERT INTO canvas_folders(id,name,created_at) VALUES(?,?,?)")
+            .run("d", "Drama", "2026-01-01");
+        db.db.prepare("INSERT INTO drama_projects(folder_id,outline,description,tags_json,updated_at) VALUES(?,?,?,?,?)")
+            .run("d", "", "", "[]", "2026-01-01");
+        db.db.prepare("INSERT INTO drama_episodes(id,drama_id,episode_number,title,canvas_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+            .run("ep", "d", 1, "Episode", "canvas", "2026-01-01", "2026-01-01");
+        const node = { id: "h3", type: "minimax-h3:video", title: "H3", position: { x: 0, y: 0 },
+            metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", segments: [{
+                id: "phys", title: "Clip", duration: 15, status: "success", resultStorageKey: "video:old",
+                results: [{ url: "/media/video%3Aold", storageKey: "video:old" }],
+                productionClipProjection: { targetId: "clip-1", sourceHash: "h" },
+            }] } };
+        db.db.prepare("INSERT INTO canvas_nodes(project_id,node_id,ordinal,node_json) VALUES(?,?,?,?)")
+            .run("canvas", "h3", 0, JSON.stringify(node));
+        const applied: Array<Record<string, unknown>> = [];
+        db.applyCanvasProjectOperations = ((_id: string, _rev: number | undefined, ops: Array<Record<string, unknown>>) => {
+            applied.push(...ops);
+            for (const op of ops) {
+                const patch = op.patch as Record<string, unknown> | undefined;
+                if (!patch?.resultStorageKey) continue;
+                node.metadata.segments[0].resultStorageKey = patch.resultStorageKey;
+                node.metadata.segments[0].archivedResultOrigin = patch.archivedResultOrigin;
+                db.db.prepare("UPDATE canvas_nodes SET node_json=? WHERE project_id=? AND node_id=?")
+                    .run(JSON.stringify(node), "canvas", "h3");
+            }
+            return { revision: 2 };
+        }) as never;
+        const take = recordTake(db, { episodeId: "ep", ownerId: "clip-1", kind: "video", storageKey: "video:fixed", sha256 });
+        const result = adoptTakeAsCanvasSelection(db, { episodeId: "ep", ownerId: "clip-1", kind: "video", version: take.version });
+        assert.equal(result.changed, true);
+        assert.equal(result.storageKey, "video:fixed");
+        assert.equal(applied.length, 1);
+        assert.equal(applied[0].type, "update_h3_segment");
+        assert.equal(applied[0].nodeId, "h3");
+        assert.equal(applied[0].segmentId, "phys");
+        const patch = applied[0].patch as Record<string, unknown>;
+        assert.equal(patch.resultStorageKey, "video:fixed");
+        assert.equal((patch.archivedResultOrigin as Record<string, unknown>).storageKey, "video:fixed");
+        assert.equal(Number(listTakes(db, "ep", "clip-1", "video").find(row => Number(row.adopted) === 1)?.version), take.version);
+        const repeat = adoptTakeAsCanvasSelection(db, { episodeId: "ep", ownerId: "clip-1", kind: "video", version: take.version });
+        assert.equal(repeat.changed, false, "同一版本重复采纳不重复写画布");
+        assert.equal(applied.length, 1);
     } finally { f.close(); }
 });

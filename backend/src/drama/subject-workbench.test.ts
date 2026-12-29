@@ -570,6 +570,36 @@ test("Prompt reverse sync maps a physical canvas Clip to a different source Segm
     assert.equal(service.edit("ep", request).replayed, true);
 });
 
+test("Prompt reverse sync writes a legacy shot.dialogues line through a field-level SourceMap", t => {
+    let database!: BackendDatabase;
+    const service = fixture(t, true, db => { database = db; });
+    const d = directorV2(), source = d.source as Record<string, any>;
+    source.subject_registry[0].pictureBindings = [];
+    source.shots[0].subject_usages[0].presentation = "state_context";
+    source.shots[0].subject_usages[0].pictureBindingIds = [];
+    source.segments[0].mode = source.segments[0].mode_lock = "T2VA";
+    source.shots[0].visual = "A visitor whispers 站住 beside the coop.";
+    source.shots[0].dialogues = [{ speaker: "甲", text: "站住" }];
+    d.sourceHash = directorHash(source);
+    const visual = String(source.shots[0].visual), prompt = h3Prompt(visual);
+    const line = "站住", at = prompt.indexOf(line);
+    assert.ok(at >= 0 && prompt.indexOf(line, at + line.length) < 0, "台词原文在基线正文中唯一");
+    const sha256 = crypto.createHash("sha256").update(prompt).digest("hex");
+    d.artifacts = [{ id: "ART_C1", kind: "h3", targetId: "C1", prompt, sha256, sourceHash: d.sourceHash, status: "ready", references: [],
+        receipt: { sourceHash: d.sourceHash, promptHash: sha256, engineRuntimeId: d.engine.runtimeId, validator: "fixture", sourceMap: { version: 1, offsetUnit: "utf16", segmentId: "C1", sourceHash: d.sourceHash, promptHash: sha256,
+            entries: [{ start: at, end: at + line.length, sourceKind: "shot", sourceId: "S1", field: "dialogues", sourceText: line, sourceValue: line, sourceStart: 0, sourceEnd: line.length }] } } }];
+    service.edit("ep", { operationId: "save-legacy-dialogues", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director: d }] });
+    database.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "add_node", id: "VIDEO", nodeType: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 500, height: 400,
+        metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "SCENE", segments: [{ id: "PHYSICAL_C1", taskMode: "t2v", prompt, duration: 2, productionClipProjection: { targetId: "C1" } }] } }], { runtimeWrite: true });
+    service.edit("ep", { operationId: "bind-legacy-target", expectedRevision: service.get("ep").revision, ops: [{ type: "bind_director_segment", targetId: "C1", nodeId: "VIDEO", segmentId: "PHYSICAL_C1" }] });
+    const editedPrompt = prompt.replace(line, "别动");
+    const canvas = database.applyCanvasProjectOperations("CANVAS_EP", Number(database.getCanvasProject("CANVAS_EP")!.revision), [{ type: "update_h3_segment", nodeId: "VIDEO", segmentId: "PHYSICAL_C1", patch: { prompt: editedPrompt } }], { operationId: "manual-legacy-prompt" });
+    const before = service.get("ep");
+    const result = service.edit("ep", { operationId: "reverse-legacy-dialogue", expectedRevision: before.revision, ops: [{ type: "reverse_sync_director_prompt", segmentId: "C1", artifactId: "ART_C1", sourceHash: before.draft.director!.sourceHash, basePromptHash: sha256, prompt: editedPrompt, canvasRevision: canvas.revision }] });
+    assert.equal((result.draft.director!.source.shots as any[])[0].dialogues[0].text, "别动", "旧形状台词行按 SourceMap 原文唯一命中回写源稿");
+    assert.equal(result.draft.director!.artifacts[0].status, "stale");
+});
+
 test("Subject CRUD edits the original character registry and refuses referenced Subject deletion", t => {
     const service = fixture(t, true), d = directorV2();
     const saved = service.edit("ep", { operationId: "crud-source", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director: d }] });

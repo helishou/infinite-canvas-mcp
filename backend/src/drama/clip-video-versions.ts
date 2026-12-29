@@ -1,3 +1,4 @@
+import { existsSync as fsExists, statSync } from "node:fs";
 import { promptWithoutOwnedStoryboardCues } from "@basketikun/canvas-agent/reference-contract";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 /**
@@ -175,6 +176,43 @@ export function adoptTake(db: BackendDatabase, episodeId: string, ownerId: strin
         throw error;
     }
     return true;
+}
+
+/** 采纳一个已归档的修正版 take（如局部音轨修正）作为该 Clip 的正式选片。
+ * 正式选片真值在画布 resultStorageKey，take 版本库的 adopted 标记不会自动被合成读取，
+ * 因此采纳时必须按现有 update_h3_segment 操作回写画布；随后由既有合成触发器重新合成。 */
+export function adoptTakeAsCanvasSelection(
+    db: BackendDatabase, input: { episodeId: string; ownerId: string; kind: "video" | "final" | "cast"; version: number },
+): { storageKey: string; nodeId: string; segmentId: string; changed: boolean } {
+    const row = db.db.prepare(`SELECT storage_key,sha256,duration_ms,segment_id,source_task_id,title
+        FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind=? AND source='take' AND version=?`)
+        .get(input.episodeId, input.ownerId, input.kind, input.version) as Record<string, unknown> | undefined;
+    if (!row) throw new Error("版本不存在");
+    const storageKey = text(row.storage_key);
+    const media = db.getMediaFile(storageKey);
+    if (!media || !media.mimeType.startsWith("video/") || !fsExists(media.filePath)) throw new Error("该版本归档视频不可用");
+    const stat = statSync(media.filePath);
+    if (stat.size !== media.bytes || (text(row.sha256) && text(row.sha256) !== media.sha256)) throw new Error("该版本归档视频摘要与字节数已变化");
+    const episode = db.getDramaEpisode(input.episodeId);
+    if (!episode?.canvasId) throw new Error("分集画布不存在");
+    const target = segmentExecutionTargets(readOrderedNodes(db.db, episode.canvasId),
+        { kind: "episode", id: input.episodeId }, { targetIds: new Set([input.ownerId]) }).get(input.ownerId);
+    if (!target) throw new Error("该 Clip 不在当前正式分镜中");
+    const adopted = adoptTake(db, input.episodeId, input.ownerId, input.kind, input.version);
+    if (!adopted) throw new Error("版本不存在");
+    if (input.kind !== "video") return { storageKey, nodeId: target.nodeId, segmentId: target.segmentId, changed: false };
+    if (target.clip.resultStorageKey === storageKey) return { storageKey, nodeId: target.nodeId, segmentId: target.segmentId, changed: false };
+    const url = `/media/${encodeURIComponent(storageKey)}`;
+    const project = db.getCanvasProject(episode.canvasId);
+    db.applyCanvasProjectOperations(episode.canvasId, Number(project?.revision || 0), [{
+        type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId,
+        patch: {
+            result: url, resultStorageKey: storageKey, results: [{ url, storageKey, mimeType: media.mimeType }],
+            status: "success", progress: 1, generationLogId: "", errorDetails: "",
+            archivedResultOrigin: { storageKey, taskId: text(row.source_task_id), sha256: media.sha256, source: "take", adoptedVersion: input.version },
+        },
+    }], { runtimeWrite: true, source: { kind: "system", clientId: "production:adopt-take", label: "采纳已归档的段级修正版本" } });
+    return { storageKey, nodeId: target.nodeId, segmentId: target.segmentId, changed: true };
 }
 
 const rowToTruth = (row: Record<string, unknown>): ClipVideoTruth => ({

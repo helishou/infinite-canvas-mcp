@@ -24,3 +24,19 @@ test("unknown, unresolved, wrong-kind, ambiguous, missing decision and duplicate
     assert.equal(fresh[0].sharedAssetId,null);
     assert.deepEqual(parseSharedAssetExtract(response([]),catalog),[]);
 });
+test("explicit identity decision resolves ambiguous assets without guessing by name", () => {
+    const ambiguous = response([{ ...row, sharedAssetId: null, identityDecision: "ambiguous", identityEvidence: "两个候选均不确认" }]);
+    assert.throws(() => parseSharedAssetExtract(ambiguous, catalog), /SHARED_SOURCE_AMBIGUOUS/);
+    const decided = parseSharedAssetExtract(ambiguous, catalog, { "scene:卫生室": { decision: "new", evidence: "视觉核验两个候选均非同一实体" } });
+    assert.equal(decided[0].sharedAssetId, null);
+    assert.match(decided[0].identityEvidence, /视觉核验/);
+    const reused = parseSharedAssetExtract(ambiguous, catalog, { "scene:卫生室": { decision: "reuse", sharedAssetId: "scene-b" } });
+    assert.equal(reused[0].sharedAssetId, "scene-b");
+    assert.throws(() => parseSharedAssetExtract(ambiguous, catalog, { "scene:卫生室": { decision: "reuse", sharedAssetId: "fake" } }), /SHARED_SOURCE_UNVERIFIED/);
+    assert.equal(parseSharedAssetExtract(response([row]), catalog, { "scene:卫生室": { decision: "reuse", sharedAssetId: "scene-a" } })[0].sharedAssetId, "scene-a");
+    assert.throws(() => parseSharedAssetExtract(response([row]), catalog, { "scene:卫生室": { decision: "new" } }), /SHARED_SOURCE_DECISION_CONFLICT/);
+});
+test("default evidence records explicit identity choice", () => {
+    const ambiguous = response([{ ...row, sharedAssetId: null, identityDecision: "ambiguous", identityEvidence: "两个候选均不确认" }]);
+    assert.match(parseSharedAssetExtract(ambiguous, catalog, { "scene:卫生室": { decision: "new" } })[0].identityEvidence, /明确身份选择/);
+});

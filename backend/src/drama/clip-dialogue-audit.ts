@@ -108,7 +108,7 @@ const within = (x: number, lo: number, hi: number) => Math.max(0, lo - x, x - hi
 const reliable = (a: Atom[]) => a.length > 0 && a.every(x => x.confidence >= 0.35) && a.reduce((s, x) => s + x.confidence, 0) / a.length >= 0.6;
 
 /** Confident unmatched words are listening cues, never proof of an extra spoken line. */
-function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>) {
+function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>, minConfidence = 0.75, minWords = 2) {
     const claimedOrdinals = new Set([...claims].map(index => axis[index].ordinal));
     const cues: { start: number; end: number; text: string }[] = [];
     let run: Atom[] = [];
@@ -116,7 +116,7 @@ function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>) {
         if (run.length) {
             const first = run[0], end = Math.max(...run.map(w => w.end));
             // Ignore weak single interjections / likely ASR fragments.
-            if (end - first.start >= 0.3 && (run.length > 1
+            if (end - first.start >= 0.3 && (run.length >= minWords
                 || (first.confidence >= 0.85 && tokens(first.word).length >= 2))) {
                 cues.push({ start: first.start, end, text: run.map(w => w.word).join(" ").trim() });
             }
@@ -127,7 +127,7 @@ function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>) {
     for (const word of axis) {
         if (word.ordinal === previousOrdinal) continue;
         previousOrdinal = word.ordinal;
-        if (claimedOrdinals.has(word.ordinal) || word.confidence < 0.75) {
+        if (claimedOrdinals.has(word.ordinal) || word.confidence < minConfidence) {
             flush();
             continue;
         }
@@ -213,9 +213,20 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
         }
         l.status = "matched"; l.message = "转录匹配整句";
     }
-    // An unmatched word could be part of an unresolved or cross-Clip line. Do not speculate in that case.
-    const unmatchedSpeech = !uncertain && lines.every(l => l.status === "matched" || l.status === "timing_mismatch")
-        ? unmatchedSpeechCues(axis, claims) : [];
+    // An unmatched word could be part of an unresolved or cross-Clip line. Do not speculate
+    // about cross-Clip speech. When a planned line is inconclusive (partial ASR match), its
+    // own words must not be reported as extra, but clearly separate unexpected speech still
+    // deserves a review cue: that is exactly where extra readings tend to hide.
+    const noCrossBoundary = lines.every(l => !l.crossBoundary);
+    const unresolvedTokens = new Set(lines.filter(l => !["matched", "timing_mismatch"].includes(l.status))
+        .flatMap(l => tokens(l.text)));
+    const allMatched = lines.every(l => l.status === "matched" || l.status === "timing_mismatch");
+    const unmatchedSpeech = !uncertain && noCrossBoundary
+        ? allMatched ? unmatchedSpeechCues(axis, claims)
+            : lines.some(l => ["inconclusive", "suspected_omission", "suspected_truncation"].includes(l.status))
+                ? unmatchedSpeechCues(axis, claims, 0.45, 2).filter(cue =>
+                    !tokens(cue.text).some(token => unresolvedTokens.has(token))) : []
+        : [];
     // A silent plan is never evidence of a silent output. A confident unexpected utterance
     // is a review cue, not a proof of a generated extra line. Only a valid recognition
     // result with no word/text evidence, or a confirmed absent audio stream, can clear it.

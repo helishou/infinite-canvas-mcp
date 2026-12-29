@@ -3159,6 +3159,44 @@ test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布�
     assert.equal(clip.promptSourceHash, hashAtWrite, "画布段应记录写入时库内状态下的源稿哈希（提交收尾的规范化重算不在写入路径内）");
 });
 
+test("adoptCompiledPrompts 显式采用编译正文：源稿改动后画布跟走并清除人工标记", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; });
+    d.sourceHash = directorHash(d.source);
+    d.artifacts = d.artifacts.map(artifact => ({ ...artifact, sourceHash: d.sourceHash, receipt: { ...artifact.receipt, sourceHash: d.sourceHash } }));
+    save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1"], "prepare-adopt");
+    const group = prepared.draft.clipGroups.find(item => item.id === "seg1")!;
+    const shotId = String((d.source.segments as any[]).find(segment => segment.id === "seg1")!.shot_ids[0]);
+    const compiled = d.artifacts.find(artifact => artifact.targetId === "seg1" && artifact.status === "ready")?.prompt;
+    assert.ok(compiled, "fixture 应有 seg1 的 ready 编译产物");
+    const clipOf = () => ((f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!.metadata.segments as any[]).find((item: any) => item.id === group.segmentId)!;
+    const manualPrompt = "subject_definitions:\n<Subject 1> 夜雨长街灯笼高悬。\n\nsummary:\n[Ref2VA] 夜雨长街。\n\nretention_analysis:\n<Subject 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] 人工改笔的旧稿正文。\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A";
+    await f.episode.edit("ep", { operationId: "manual-pin", ops: [
+        { type: "set_director_clip_prompt", shotId, prompt: manualPrompt, confirmed: true, allowDirectClipEdit: true, reason: "既有测试的授权回写需要显式直改放行" },
+    ] });
+    assert.equal(clipOf().promptCustom, true);
+    assert.equal(clipOf().promptSourceHash, f.episode.get("ep").draft.director!.sourceHash);
+    // 源稿改一个字段：产物随之过期（与真实链路一致，先重编译再采用）
+    await f.episode.edit("ep", { operationId: "patch-title", ops: [
+        { type: "patch_director_source", entity: "shot", id: shotId, patch: { title: "雨夜官道" } },
+    ] });
+    save(f.episode, "ep", f.episode.get("ep").draft.director!);
+    const current = f.episode.get("ep").draft.director!;
+    save(f.episode, "ep", { ...current, artifacts: current.artifacts.map(artifact => ({ ...artifact, status: "ready", sourceHash: current.sourceHash, receipt: { ...artifact.receipt, sourceHash: current.sourceHash } })) });
+    // 显式采用：一次提交，画布正文回到编译产物，人工标记不留残
+    const after = await f.episode.edit("ep", { operationId: "adopt-compiled", adoptCompiledPrompts: ["seg1"], ops: [
+        { type: "patch_director_source", entity: "shot", id: shotId, patch: { title: "雨夜官道" } },
+    ] });
+    assert.equal((after.draft.director!.source.shots as any[]).find(item => item.id === shotId)?.title, "雨夜官道");
+    const clip = clipOf();
+    assert.equal(clip.prompt, compiled, "采用后画布正文 = 当前编译产物");
+    assert.equal(clip.promptCustom, false, "人工标记必须随采用清除");
+    assert.equal(clip.promptSourceHash, "", "旧稿哈希钉必须清空，后续同步才会继续跟随源稿");
+});
+
 const directPromptForMerge = (body: string) => `subject_definitions:\n<Subject 1> 夜雨长街。\n\nsummary:\n[Ref2VA] 夜雨长街。\n\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] ${body}\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A`;
 
 function threeShotMergeSource() {

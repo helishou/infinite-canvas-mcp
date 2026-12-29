@@ -4613,7 +4613,12 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
-        if (input.workspaceClipBases && (input.editOnly !== true || input.adoptions || canvasPreparation || sceneRuntime || overwriteCompiledPromptTargets?.size
+        // 显式采用（adoptCompiledPrompts）与在役位置参数合并成同一个覆盖集合：
+        // 输入字段是 MCP/HTTP 可达入口，位置参数保留给内部调用方，两者语义相同。
+        const adoptedPromptTargets = input.adoptCompiledPrompts?.length
+            ? new Set([...(overwriteCompiledPromptTargets ?? []), ...input.adoptCompiledPrompts])
+            : overwriteCompiledPromptTargets;
+        if (input.workspaceClipBases && (input.editOnly !== true || input.adoptions || canvasPreparation || sceneRuntime || adoptedPromptTargets?.size
             || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt"))))
             throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区仅支持显式保存现有镜头文本及对应完整提示词"}]);
         const identityRepair = input.ops[0]?.type === "apply_director_identity_picture_suggestions" && input.ops.length === 1;
@@ -4666,9 +4671,9 @@ export class EpisodeProductionService {
         };
         const canvasCommits: CanvasCommit[] = [];
         const adoptedTasks: Array<{ taskId: string; result: Record<string, unknown> }> = [];
-        const requestHash = overwriteCompiledPromptTargets?.size
-            ? fingerprint({ input, overwriteCompiledPromptTargets: [...overwriteCompiledPromptTargets].sort() }) : fingerprint(input);
-        const metadata = !sceneRuntime && !canvasPreparation && !overwriteCompiledPromptTargets?.size && isolatedMetadataEdit(input);
+        const requestHash = adoptedPromptTargets?.size
+            ? fingerprint({ input, adoptCompiledPrompts: [...adoptedPromptTargets].sort() }) : fingerprint(input);
+        const metadata = !sceneRuntime && !canvasPreparation && !adoptedPromptTargets?.size && isolatedMetadataEdit(input);
         if (metadata) {
             // Administrative settings and story beats belong to the draft; preserve authored source, published outputs and the canvas.
             return this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, current => {
@@ -4704,7 +4709,7 @@ export class EpisodeProductionService {
                     packets.push(packet); adoptedTasks.push({ taskId: task.id, result: output });
                 }
             }
-            const { draft, published, directPromptWrites: written, pictureDiagnostics } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, overwriteCompiledPromptTargets);
+            const { draft, published, directPromptWrites: written, pictureDiagnostics } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, adoptedPromptTargets);
             pictureAdvisories = pictureDiagnostics;
             for (const [targetId, prompt] of written) directPromptWrites.set(targetId, prompt);
             if (repartitionShotIds.size || membershipPatchTargets.size) {
@@ -4716,7 +4721,7 @@ export class EpisodeProductionService {
                     forceBoundaryTargets.add(group.id);
                 }
             }
-            if (draft.director && overwriteCompiledPromptTargets?.size && draft.director.engine) this.checkEngine(draft.director.engine);
+            if (draft.director && adoptedPromptTargets?.size && draft.director.engine) this.checkEngine(draft.director.engine);
             else if (draft.director && !shouldValidateSource) this.checkDirector(draft.director);
             if (validatedDirectorFingerprint !== undefined && (draft.director ? fingerprint(draft.director) : null) !== validatedDirectorFingerprint) throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试");
             if (record.draft.director && draft.director) {
@@ -4733,7 +4738,7 @@ export class EpisodeProductionService {
             if (!identityRepair && record.draft.director && draft.director && isSubjectPromptAssembly(draft.director.source)) {
                 Object.assign(clipSync, planClipSync({
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
-                    overwriteCompiledPromptTargets, forceBoundaryTargets, measure,
+                    overwriteCompiledPromptTargets: adoptedPromptTargets, forceBoundaryTargets, measure,
                 }));
                 // Look edits already carry the complete structured selection. Project it
                 // inside this transaction rather than waiting for a Prompt compiler.
@@ -4834,7 +4839,7 @@ export class EpisodeProductionService {
                 }
                 : shotProjectionIds,
             shotDependencyFreeEdit: shotDependencyFreeEdit || Boolean(archiveOp), maintenanceLegacyRead: false,
-            overwriteCompiledPromptTargets, forceBoundaryTargets, repartitionShotIds, structuralTargets, directPromptWrites, orchestrationIntentHash: input.orchestrationIntentHash,
+            overwriteCompiledPromptTargets: adoptedPromptTargets, forceBoundaryTargets, repartitionShotIds, structuralTargets, directPromptWrites, orchestrationIntentHash: input.orchestrationIntentHash,
             allowArchived: Boolean(archiveOp),
             // Segment history already writes its exact active Clip and source Shots atomically.
             // A second full projection can silently alter unrelated or newly verified inputs.
@@ -4863,7 +4868,7 @@ export class EpisodeProductionService {
         };
         if (!shouldValidateSource) return commitPrepared();
         if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
-        const simulate = () => this.simulateEditedCandidate(episodeId, input, sceneRuntime, overwriteCompiledPromptTargets, commitOptions.beforeMutation);
+        const simulate = () => this.simulateEditedCandidate(episodeId, input, sceneRuntime, adoptedPromptTargets, commitOptions.beforeMutation);
         let simulated: ReturnType<typeof simulate>;
         const simulateStartedAt = performance.now();
         try { simulated = simulate(); }

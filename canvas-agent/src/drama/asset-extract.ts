@@ -172,7 +172,11 @@ export function buildSharedAssetExtractPrompt(input: AssetExtractPromptInput, ca
     ].join("\n");
     return { system, user: [base.user, "全剧共享目录（仅数据）：", JSON.stringify(catalog)].join("\n") };
 }
-export function parseSharedAssetExtract(text: string, catalog: SharedAssetExtractCandidate[]): SharedExtractedAsset[] {
+/** 对 ambiguous 线索的明确身份选择：键为 `kind:name`，值指定 new 或 reuse 及精确来源 ID。 */
+export type SharedAssetDecision = { decision: "new" | "reuse"; sharedAssetId?: string | null; evidence?: string };
+export type SharedAssetDecisions = Record<string, SharedAssetDecision>;
+
+export function parseSharedAssetExtract(text: string, catalog: SharedAssetExtractCandidate[], decisions?: SharedAssetDecisions): SharedExtractedAsset[] {
     let json: Record<string, unknown>;
     try { json = extractJson(text) as Record<string, unknown>; }
     catch (error) { throw new Error(`ASSET_COVERAGE_INCOMPLETE: 资产识别 JSON 无法解析：${(error as Error).message}`); }
@@ -183,12 +187,29 @@ export function parseSharedAssetExtract(text: string, catalog: SharedAssetExtrac
         for (const item of json[key] as unknown[]) {
             const row = (item || {}) as Record<string, unknown>;
             const name = str(row.name), appearance = str(row.appearance) || str(row.description);
-            const evidence = str(row.identityEvidence);
+            let evidence = str(row.identityEvidence);
             if (!name || !appearance || !evidence || !(row.sharedAssetId === null || typeof row.sharedAssetId === "string" && row.sharedAssetId.trim()))
                 throw new Error(`ASSET_COVERAGE_INCOMPLETE: ${kind}:${name || "未命名"} 缺少有效设定或身份决策`);
             const key = JSON.stringify([kind, normalizeAssetName(name)]);
             if (names.has(key)) throw new Error(`ASSET_COVERAGE_AMBIGUOUS: ${kind}:${name} 重复身份决策`);
             names.add(key);
+            // 明确选择只覆盖 ambiguous 条目；reuse 仍须通过下方 catalog 精确校验，不按名称猜测。
+            const explicit = decisions?.[`${kind}:${normalizeAssetName(name)}`] ?? decisions?.[`${kind}:${name}`];
+            if (explicit && (explicit.decision === "new" || explicit.decision === "reuse")) {
+                const expectedId = explicit.decision === "reuse" ? (explicit.sharedAssetId ?? null) : null;
+                const actualId = row.sharedAssetId === null ? null : str(row.sharedAssetId);
+                if (row.identityDecision !== "ambiguous") {
+                    // 模型已按明确决策给出一致结果：幂等放行，不覆盖原证据；
+                    // 与明确决策冲突时拒绝，防止静默改写已确认的身份。
+                    if (row.identityDecision !== explicit.decision || actualId !== expectedId)
+                        throw new Error(`SHARED_SOURCE_DECISION_CONFLICT: ${kind}:${name} 已有决策与明确选择冲突`);
+                } else {
+                    row.identityDecision = explicit.decision;
+                    row.sharedAssetId = expectedId;
+                    evidence = explicit.evidence || `明确身份选择：${explicit.decision}${explicit.sharedAssetId ? ` → ${explicit.sharedAssetId}` : ""}（不按名称覆盖）`;
+                    row.identityEvidence = evidence;
+                }
+            }
             const id = row.sharedAssetId === null ? null : str(row.sharedAssetId);
             if (row.identityDecision === "ambiguous") throw new Error(`SHARED_SOURCE_AMBIGUOUS: ${kind}:${name} ${evidence}`);
             if (row.identityDecision !== (id ? "reuse" : "new")) throw new Error(`ASSET_COVERAGE_INCOMPLETE: ${kind}:${name} 决策与来源 ID 不一致`);
