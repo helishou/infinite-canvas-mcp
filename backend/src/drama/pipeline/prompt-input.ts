@@ -34,5 +34,6 @@ export type PromptInput = {
     hasSavedPrompt?: boolean;
     promptStatus?: string;
     contentFingerprint?: string;
+    executionFingerprint?: string;
 };
 export type PromptInputs = ReadonlyMap<string, PromptInput>;

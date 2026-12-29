@@ -23,6 +23,7 @@ import {
     segmentLimits,
     customDialogueRule,
     dialogueRuleFor,
+    SpokenMs,
     type DialogueRule,
     ShotTarget,
     LineTarget,
@@ -33,6 +34,17 @@ import {
 /** Derived evidence from the exact authoritative joined episode source, not a
  * second source document or semantic acceptance. Model replies cannot supply it. */
 export type ChapterSourceAnchor = { unit: "utf16"; start: number; end: number; sourceDigest: string };
+
+/** An Agent-authored line retains its exact wording and explicit speech window.
+ * Off-screen voice does not add a visible character reference. */
+export type AuthoredStoryboardLine = {
+    speaker: string;
+    text: string;
+    voiceover?: boolean;
+    delivery?: string;
+    localStartFrame: number;
+    localEndFrame: number;
+};
 
 export type ChapterBeat = {
     /** 镜头标题，进 Shot.title。 */
@@ -49,6 +61,11 @@ export type ChapterBeat = {
     timedSource?: { seconds: number; dialogues: Array<{ speaker: string; text: string }> };
     /** 本镜台词全文；与 speaker 同时给出时才写入。 */
     dialogue?: string;
+    /** Agent-authored multi-speaker lines. Use instead of the legacy dialogue/speaker pair. */
+    dialogues?: AuthoredStoryboardLine[];
+    /** Optional fully authored camera; no focal length or framing inference. */
+    cameraDetails?: ShotCamera;
+    audio?: string;
     /** 台词说话人称呼（契约里 speakerName 路径，不需要先登记 Subject）。 */
     speaker?: string;
     /** 本镜出场角色（character_registry.id，已在 parse 阶段白名单过滤）；进 Shot.characters。 */
@@ -127,6 +144,8 @@ export type ChapterStoryboardInput = {
      * 剧情段切分模式：auto / fixed / range（影策 SegmentMode）。
      * 不传时保持旧的「目标 clipSeconds 装箱」行为，向后兼容；传入后用 SegmentShotsForVideo 真实切段。
      */
+    /** Keep the current Agent's authored Shot timing and composition. */
+    timingPolicy?: "authored";
     segmentMode?: string;
     /** fixed 模式单段秒数；默认取 clipSeconds。 */
     segmentSeconds?: number;
@@ -174,6 +193,8 @@ export type PlannedShot = {
     duration_seconds: number;
     dialogue?: { speaker: string; text: string };
     dialogues?: Array<{ speaker: string; text: string }>;
+    authoredDialogues?: AuthoredStoryboardLine[];
+    audio?: string;
     /** 本镜出场角色 ID（白名单过滤后），写进 op.shots[].characters。 */
     characters?: string[];
     offscreenCharacterIds?: string[];
@@ -332,6 +353,7 @@ export function planStoryboardWriteOps(input: {
     clipCount?: number;
     /** MCP duration search: find the closest greedy Clip count without rebuilding Shots for each trial. */
     fitClipCount?: number;
+    timingPolicy?: "authored";
 }) {
     const planningInput: ChapterStoryboardInput = {
         chapterId: input.chapterId,
@@ -342,10 +364,11 @@ export function planStoryboardWriteOps(input: {
         pacing: input.pacing,
         dialogueMode: input.dialogueMode,
         executionMode: input.executionMode,
+        timingPolicy: input.timingPolicy,
     };
     let plan = planChapterStoryboard(planningInput);
     const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
-    const preferredCount = input.fitClipCount;
+    const preferredCount = input.timingPolicy === "authored" ? undefined : input.fitClipCount;
     if (preferredCount && plan.segments.length !== preferredCount) {
         const initialFrames = storyboardClipFrames(input.clipSeconds, fps);
         const testedFrames = new Set([initialFrames]);
@@ -439,6 +462,7 @@ export function planStoryboardWriteOps(input: {
 export function planChapterStoryboard(input: ChapterStoryboardInput): StoryboardPlan {
     const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
     const clipFrames = storyboardClipFrames(input.clipSeconds, fps);
+    const authored = input.timingPolicy === "authored";
     const minFrames = Math.max(1, Math.round(Math.max(0.1, input.minShotSeconds ?? DEFAULT_MIN_SHOT_SECONDS) * fps));
     if (minFrames > 15 * fps) throw new Error("CLIP_DURATION_OUT_OF_RANGE: 单镜最小时长不能大于 15 秒");
     const timelineId = (input.timelineId || "main").trim() || "main";
@@ -452,6 +476,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         ? customDialogueRule(input.customDialogueRule ?? {})
         : undefined;
     const scenes = (input.scenes || []).filter(scene => scene && Array.isArray(scene.beats));
+    if (authored && scenes.length !== input.scenes.length) throw new Error("AUTHORED_STORYBOARD_INVALID: 场次结构不完整");
+    if (authored && input.segmentMode) throw new Error("AUTHORED_STORYBOARD_INVALID: 直接创作按完整原镜头分组，不启用自动节奏切分");
     if (!scenes.length) throw new Error("CHAPTER_STORYBOARD_EMPTY: 章节草案没有场次");
     if (!input.chapterId?.trim()) throw new Error("CHAPTER_STORYBOARD_CHAPTER: 缺少章节标识");
 
@@ -466,8 +492,22 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         const environmentId = String(scene.environmentId || "").trim();
         if (!environmentId) throw new Error(`CHAPTER_STORYBOARD_ENVIRONMENT: 场次 ${scene.sceneKey || "(未命名)"} 缺少 environmentId`);
         // 影策分镜没有「画面描述」字段：画面正文写在 action；visual 兼容存量数据，两者有一即可。
-        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim())
-            .flatMap(beat => splitSpokenBeat(beat, customRule ?? dialogueRuleFor(resolvedDialogueMode), diagnostics));
+        const rule = customRule ?? dialogueRuleFor(resolvedDialogueMode);
+        if (authored) for (const [index, beat] of scene.beats.entries()) {
+            if (!beat || !String(beat.title || "").trim() || !String(beat.visual || beat.action || "").trim())
+                throw new Error(`AUTHORED_STORYBOARD_INVALID: 场次 ${scene.sceneKey || environmentId} 第 ${index + 1} 镜缺少标题或画面，未删除任何镜头`);
+            if (!Number.isFinite(beat.seconds) || beat.seconds <= 0 || beat.seconds > 15)
+                throw new Error(`CLIP_DURATION_OUT_OF_RANGE: 镜头「${beat.title}」原定时长必须大于 0 且 ≤15 秒，请拆镜而非压缩动作`);
+            if (beat.timedSource || beat.sourceAnchor) throw new Error("AUTHORED_STORYBOARD_INVALID: 原表锁定及原文校验证据由 Backend 生成，不接受调用方自报");
+            if (Array.isArray(beat.dialogues) && (beat.speaker || beat.dialogue))
+                throw new Error(`AUTHORED_STORYBOARD_INVALID: 镜头「${beat.title}」不能同时提供单句与多句对白`);
+            if (Boolean(beat.speaker?.trim()) !== Boolean(beat.dialogue?.trim()))
+                throw new Error(`AUTHORED_STORYBOARD_INVALID: 镜头「${beat.title}」对白缺少说话人或正文`);
+            if (beat.offscreenCharacterIds?.some(id => beat.characterIds?.includes(id)))
+                throw new Error(`AUTHORED_STORYBOARD_INVALID: 镜头「${beat.title}」同一角色不能同时声明可见及仅画外音`);
+        }
+        const beats = authored ? scene.beats : scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim())
+            .flatMap(beat => splitSpokenBeat(beat, rule, diagnostics));
         if (!beats.length) throw new Error(`CHAPTER_STORYBOARD_BEATS: 场次 ${scene.sceneKey || environmentId} 没有可用镜头`);
         // 场景切换断开用得到：优先场景名，其次场次键 / 环境 ID。
         const sceneLabel = String(scene.sceneName || scene.sceneKey || environmentId).trim() || environmentId;
@@ -489,31 +529,32 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 customRule,
             );
             // 原表的时码是已排定的镜头长度，不能再按对白字符数拉伸。
-            const rawFrames = Math.round((beat.timedSource?.seconds ?? shotMs / 1000) * fps);
+            const rawFrames = Math.round((authored ? hint : beat.timedSource?.seconds ?? shotMs / 1000) * fps);
             // H3 单段硬上限 15 秒：影策通用 fitDialogue 上限是 60 秒，台词一长就会拟合出
             // 16~23 秒的镜头，分段层的 maxClipFrames 只切多镜、切不开单镜自身超长，
             // 到编译器才被 4–15 秒校验拒收。这里在转帧处钳到 15 秒并留诊断，让问题前移到拆镜阶段。
             const h3MaxFrames = Math.round(15 * fps);
             if (rawFrames > h3MaxFrames && beat.timedSource) throw new Error(`CLIP_DURATION_OUT_OF_RANGE: 锁定时码镜头「${beat.title}」${(rawFrames/fps).toFixed(2)} 秒超过 15 秒，请按原文拆镜，不压缩对白`);
-            const cappedFrames = Math.min(h3MaxFrames, rawFrames);
+            const cappedFrames = authored ? rawFrames : Math.min(h3MaxFrames, rawFrames);
             if (cappedFrames < rawFrames) {
                 diagnostics.push(`镜头「${String(beat.title || `镜头 ${beatIndex + 1}`)}」台词拟合时长 ${(rawFrames / fps).toFixed(1)}s 超过 H3 单段上限 15s，已压到 15s；建议在草案里把该镜台词拆成两镜`);
             }
             // 单镜超过 5 秒会让一段只剩一镜；超过时留诊断，提示把长台词按 16 字拆成多镜。
-            if (cappedFrames > Math.round(5 * fps)) {
+            if (!authored && cappedFrames > Math.round(5 * fps)) {
                 const dialogueRun = Array.from(String(beat.dialogue || "")).length;
                 diagnostics.push(`镜头「${String(beat.title || `镜头 ${beatIndex + 1}`)}」${(cappedFrames / fps).toFixed(1)}s 偏长${dialogueRun > 16 ? `（台词 ${dialogueRun} 字，建议拆成多镜，每镜 ≤16 字）` : ""}；建议压缩 seconds 或拆镜`);
             }
-            const durationFrames = Math.max(minFrames, cappedFrames);
-            if (Number.isFinite(hint) && hint > 0 && durationFrames !== Math.round(hint * fps)) {
+            const durationFrames = authored ? rawFrames : Math.max(minFrames, cappedFrames);
+            if (authored && durationFrames <= 0) throw new Error(`AUTHORED_STORYBOARD_INVALID: 镜头「${beat.title}」不足一帧`);
+            if (!authored && Number.isFinite(hint) && hint > 0 && durationFrames !== Math.round(hint * fps)) {
                 diagnostics.push(`镜头「${beat.title}」时长按节奏档位从 ${hint}s 调整为 ${(durationFrames / fps).toFixed(1)}s`);
             }
             if (!Number.isFinite(hint) || hint <= 0) diagnostics.push(`镜头「${beat.title}」缺少有效时长，按节奏档位默认处理`);
             if (durationFrames > clipFrames) diagnostics.push(`镜头「${beat.title}」${durationFrames} 帧超过单段 ${clipFrames} 帧，将独占一段`);
             // 影策分镜没有「画面描述」字段：画面正文就是 action。visual 只做存量兼容——
             // 模型没给就不再编造，落空的 shot.visual 由下游（提示词/编译）回落到 action。
-            const visualText = String(beat.visual || "").trim();
-            const actionText = String(beat.action || "").trim();
+            const visualText = authored ? (beat.visual ?? "") : String(beat.visual || "").trim();
+            const actionText = authored ? (beat.action ?? "") : String(beat.action || "").trim();
             const shot: PlannedShot = {
                 id: stableId("shot", input.chapterId, scene.sceneKey || environmentId, beatIndex, beat.title, visualText || actionText),
                 scene_id: environmentId,
@@ -522,7 +563,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 story_order: order + beatIndex,
                 title: beat.title || `镜头 ${beatIndex + 1}`,
                 visual: visualText,
-                camera: buildShotCamera({
+                camera: authored && beat.cameraDetails ? { ...beat.cameraDetails } : buildShotCamera({
                     camera: beat.camera,
                     visual: visualText || actionText,
                     shotSize: beat.shotSize,
@@ -539,15 +580,35 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 ...(beat.hermesPropNames ? { hermesPropNames: [...beat.hermesPropNames] } : {}),
                 ...(beat.hermesSceneName ? { hermesSceneName: beat.hermesSceneName } : {}),
                 propAssetIds: [...new Set(beat.propIds ?? [])],
-                ...(String(beat.action || "").trim() ? { action: String(beat.action).trim() } : {}),
-                ...(String(beat.imagePrompt || "").trim() ? { imagePrompt: String(beat.imagePrompt).trim() } : {}),
-                ...(String(beat.videoPrompt || "").trim() ? { videoPrompt: String(beat.videoPrompt).trim() } : {}),
-                ...(String(beat.sourceQuote || "").trim() ? { sourceQuote: String(beat.sourceQuote).trim() } : {}),
+                ...(String(beat.action || "").trim() ? { action: authored ? beat.action! : String(beat.action).trim() } : {}),
+                ...(String(beat.imagePrompt || "").trim() ? { imagePrompt: authored ? beat.imagePrompt! : String(beat.imagePrompt).trim() } : {}),
+                ...(String(beat.videoPrompt || "").trim() ? { videoPrompt: authored ? beat.videoPrompt! : String(beat.videoPrompt).trim() } : {}),
+                ...(String(beat.sourceQuote || "").trim() ? { sourceQuote: authored ? beat.sourceQuote! : String(beat.sourceQuote).trim() } : {}),
                 ...(beat.sourceAnchor ? { sourceAnchor: beat.sourceAnchor } : {}),
             };
             const speaker = String(beat.speaker || "").trim();
             const text = String(beat.dialogue || "").trim();
-            if (beat.timedSource) {
+            if (authored) {
+                const lines: AuthoredStoryboardLine[] = beat.dialogues ?? (speaker && text ? [{
+                    speaker, text: beat.dialogue!, localStartFrame: 0, localEndFrame: durationFrames,
+                }] : []);
+                let previousEnd = 0;
+                for (const [index, line] of lines.entries()) {
+                    if (!String(line.speaker || "").trim() || !String(line.text || "").trim()
+                        || !Number.isInteger(line.localStartFrame) || !Number.isInteger(line.localEndFrame)
+                        || line.localStartFrame < previousEnd || line.localEndFrame <= line.localStartFrame || line.localEndFrame > durationFrames)
+                        throw new Error(`AUTHORED_DIALOGUE_WINDOW: 镜头「${beat.title}」第 ${index + 1} 句缺少说话人/正文，或时间窗无效/重叠，请修订创作稿`);
+                    if (SpokenMs(line.text, rule) > ((line.localEndFrame - line.localStartFrame) / fps) * 1000 + 0.001)
+                        throw new Error(`AUTHORED_DIALOGUE_TOO_LONG: 镜头「${beat.title}」第 ${index + 1} 句在当前节奏下无法完整说完，请调整对白时窗或拆镜，未删减原文`);
+                    previousEnd = line.localEndFrame;
+                }
+                shot.authoredDialogues = lines.map(line => ({ ...line, speaker: line.speaker.trim() }));
+                if (lines.length) {
+                    shot.dialogues = shot.authoredDialogues.map(line => ({ speaker: line.speaker, text: line.text }));
+                    shot.dialogue = shot.dialogues[0];
+                }
+                if (beat.audio !== undefined) shot.audio = beat.audio;
+            } else if (beat.timedSource) {
                 if (beat.timedSource.dialogues.length) {
                     shot.dialogues = beat.timedSource.dialogues;
                     shot.dialogue = shot.dialogues[0]; // 兼容只读单句的调用方
@@ -569,7 +630,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         shots.push(...sceneShots);
         // 未指定 segmentMode 时保持旧的装箱行为，向后兼容；指定后在循环外走影策真实切段。
         if (!input.segmentMode) {
-            segments.push(...planSceneSegments(input.chapterId, scene, sceneShots, clipFrames, diagnostics, mode, fps));
+            segments.push(...planSceneSegments(input.chapterId, scene, sceneShots, clipFrames, diagnostics, mode, fps, authored));
         }
     }
 
@@ -754,8 +815,32 @@ function groupSceneShots(shots: PlannedShot[], clipFrames: number, fps: number) 
     return groups;
 }
 
-function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number): PlannedSegment[] {
-    const groups = groupSceneShots(shots, clipFrames, fps);
+function planSceneSegments(chapterId: string, scene: ChapterScenePlan, shots: PlannedShot[], clipFrames: number, diagnostics: string[], mode: SegmentExecutionMode, fps: number, authored = false): PlannedSegment[] {
+    let groups = groupSceneShots(shots, clipFrames, fps);
+    if (authored && groups.some(group => group.frames < 4 * fps || group.frames > 15 * fps)) {
+        // Greedy preferred packing can strand a short tail even when another
+        // contiguous partition fits (e.g. 4 + 12 + 2 seconds). Preserve all
+        // authored Shot windows and choose a feasible partition, or refuse.
+        const best: Array<{ cost: number; end: number } | undefined> = Array(shots.length + 1);
+        best[shots.length] = { cost: 0, end: shots.length };
+        for (let start = shots.length - 1; start >= 0; start--) {
+            let frames = 0;
+            for (let end = start + 1; end <= shots.length; end++) {
+                frames += shots[end - 1].duration_frames;
+                if (frames > 15 * fps) break;
+                if (frames < 4 * fps || !best[end]) continue;
+                const cost = best[end]!.cost + (frames - clipFrames) ** 2;
+                if (!best[start] || cost < best[start]!.cost) best[start] = { cost, end };
+            }
+        }
+        if (!best[0]) throw new Error(`CLIP_DURATION_OUT_OF_RANGE: 场次 ${scene.sceneKey || scene.environmentId} 无法按原镜头分为 4–15 秒的段，请调整镜头设计，不自动压缩、补帧或删镜`);
+        groups = [];
+        for (let start = 0; start < shots.length;) {
+            const end = best[start]!.end;
+            groups.push({ start, end, seedEnd: end, frames: shots.slice(start, end).reduce((sum, shot) => sum + shot.duration_frames, 0) });
+            start = end;
+        }
+    }
     const mergedTailFrames = groups.at(-1)?.mergedTailFrames;
     if (mergedTailFrames !== undefined)
         diagnostics.push(`末段只有 ${(mergedTailFrames / fps).toFixed(1)} 秒，低于 4 秒下限，已并入前一段`);
@@ -842,7 +927,7 @@ function planYingceSegments(
 
 /** 按场次拆成 `replace_director_scene_storyboard` 的 op 载荷，一场一次提交。 */
 export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: Map<string, string>) {
-    const ops: Array<{ type: "replace_director_scene_storyboard"; sceneId: string; shots: Array<Record<string, unknown>>; segments: Array<Record<string, unknown>>; shotInputs: Record<string, unknown> }> = [];
+    const ops: Array<{ type: "replace_director_scene_storyboard"; sceneId: string; shots: Array<Record<string, unknown>>; segments: Array<Record<string, unknown>>; shotInputs: Record<string, unknown>; utterances?: Array<Record<string, unknown>> }> = [];
     const byScene = new Map<string, PlannedShot[]>();
     for (const shot of plan.shots) {
         const rows = byScene.get(shot.scene_id) || [];
@@ -852,9 +937,19 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
     for (const [environmentId, shots] of byScene) {
         const sceneId = environmentOfScene.get(environmentId) || environmentId;
         const shotIds = new Set(shots.map(shot => shot.id));
+        // Keep each line's real local timing and voiceover evidence in the
+        // same canonical scene edit. Empty authored lines explicitly clear
+        // prior dialogue of this occurrence; they do not create utterances.
+        const speech = new Map(shots.filter(shot => shot.authoredDialogues !== undefined).map(shot => [shot.id,
+            shot.authoredDialogues!.map((line, index) => ({
+                id: `UTT:${shot.id}:${index + 1}`, speakerName: line.speaker, text: line.text,
+                voiceover: line.voiceover ?? false, ...(line.delivery ? { delivery: line.delivery } : {}),
+                start: { shotId: shot.id, localFrame: line.localStartFrame }, end: { shotId: shot.id, localFrame: line.localEndFrame },
+            }))]));
         ops.push({
             type: "replace_director_scene_storyboard",
             sceneId,
+            ...(speech.size ? { utterances: [...speech.values()].flat() } : {}),
             // start_frame / end_frame 一律不出现：v2 由 duration_frames 派生帧窗。
             shots: shots.map(shot => ({
                 id: shot.id,
@@ -874,7 +969,8 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                     ? { dialogues: shot.dialogues.map(({ speaker, text }) => ({ speaker, text })) }
                     : shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
                 // shot.characters 是 shot 级白名单字段（production-contract.ts）；非空才写。
-                ...(shot.characters?.length ? { characters: shot.characters } : {}),
+                ...(speech.has(shot.id) ? { characters: shot.characters, offscreen_character_ids: shot.offscreenCharacterIds || [], referenceAuthority: "explicit" }
+                    : shot.characters?.length ? { characters: shot.characters } : {}),
                 ...(shot.offscreenCharacterIds ? { offscreen_character_ids: shot.offscreenCharacterIds } : {}),
                 ...(shot.hermesReferenceTraceMode ? { hermesReferenceTraceMode: shot.hermesReferenceTraceMode } : {}),
                 ...(shot.hermesCharacterNames ? { hermesCharacterNames: shot.hermesCharacterNames } : {}),
@@ -887,6 +983,11 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                 ...(shot.videoPrompt ? { videoPrompt: shot.videoPrompt } : {}),
                 ...(shot.sourceQuote ? { sourceQuote: shot.sourceQuote } : {}),
                 ...(shot.sourceAnchor ? { sourceAnchor: shot.sourceAnchor } : {}),
+                ...(shot.audio !== undefined ? { audio: shot.audio } : {}),
+                ...(speech.has(shot.id) ? { utterance_refs: speech.get(shot.id)!.map(line => ({
+                    utteranceId: line.id, role: "speaker", localStartFrame: line.start.localFrame,
+                    localEndFrame: line.end.localFrame, textStart: 0, textEnd: Array.from(line.text).length,
+                })) } : {}),
             })),
             segments: plan.segments
                 .filter(segment => segment.shot_ids.some(id => shotIds.has(id)))

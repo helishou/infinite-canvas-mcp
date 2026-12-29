@@ -8,6 +8,7 @@ import type { WorkflowRevisionPins } from "./workflow-revision-pin.js";
 
 export type H3RunInput = {
     projectId: string;
+    executionOnly?: boolean;
     nodeId?: string;
     nodeIds?: string[];
     segmentId?: string;
@@ -94,7 +95,7 @@ export function normalizeInput(input: H3RunInput): H3RunInput {
     const forceRegenerate = input.forceRegenerate === true || Boolean(input.expectedWorkflowRevisions);
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
-    return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
+    return { projectId, ...(input.executionOnly === true ? {executionOnly: true} : {}), nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
         endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: !forceRegenerate && input.skipCompleted === true, forceRegenerate,
         ...(input.expectedWorkflowRevisions ? { expectedWorkflowRevisions: input.expectedWorkflowRevisions } : {}),
         ...(input.requireMatchingOutput === true ? { requireMatchingOutput: true } : {}), ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };

@@ -36,7 +36,7 @@ const explicitTargetsSchema = z.array(z.object({
     segmentId: z.string().min(1),
 }).strict()).min(1).max(200);
 type PrerunTarget = z.infer<typeof explicitTargetsSchema>[number];
-const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true }).strict();
+const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true, executionOnly: true }).strict();
 type PrerunOptions = { model?: string; includeAll?: boolean; executionOnly?: boolean; targets?: PrerunTarget[]; execution?: z.infer<typeof batchExecutionSchema> };
 
 const clipKey = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
@@ -305,7 +305,7 @@ async function buildVideoPrerunReport(
     // Cached/reused Clips need no new provider work. Keep the static material checks for those Clips.
     const toExecute = execution && new Set(execution.clips.map(clip => clipKey(clip.nodeId, clip.segmentId)));
     const checkedWorkflows = toExecute ? segments.filter(segment => toExecute.has(clipKey(segment.nodeId, segment.segmentId))) : segments;
-    await checkPrerunEngineWorkflows(checkedWorkflows, aiConfig);
+    await checkPrerunEngineWorkflows(checkedWorkflows, aiConfig, options.execution?.executionOnly === true);
     const report = planVideoPrerun({
         episodeId,
         segments: options.executionOnly && toExecute ? checkedWorkflows : segments,
@@ -340,13 +340,13 @@ export async function assertScheduledVideoPrerun(
         throw new RejectedVideoSubmission("SEGMENT_VIDEO_PREFLIGHT_REJECTED: 缺少本集的明确画布 Clip");
     const scope = {
         projectId: command.projectId!, nodeIds: [command.nodeId], segmentIds: clipIds, requireMatchingOutput: true,
-        skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params,
+        skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params, executionOnly: command.executionOnly,
     };
     const stores = createStores(service.storageDatabase());
     const configBefore = JSON.stringify(stores.settings.get("ai.config"));
     const report = await collectVideoPrerunReport(service, owner.id, {
         targets: clipIds.map(segmentId => ({ nodeId: command.nodeId!, segmentId })),
-        execution: { skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params },
+        execution: { skipCompleted: command.skipCompleted, forceRegenerate: command.forceRegenerate, params: command.params, executionOnly: command.executionOnly },
         executionOnly: true,
     });
     // Receipt or review state may change while the descriptor GET is in flight.

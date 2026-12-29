@@ -65,6 +65,7 @@ async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, si
 
 export type CanvasVideoReference = CanvasImageReference & { usage?: "first_frame" | "last_frame" };
 export type CanvasVideoGenerationInput = {
+    executionOnly?: boolean;
     projectId?: string;
     nodeId?: string;
     sourceNodeId?: string;
@@ -162,6 +163,7 @@ export class CanvasVideoDispatcher {
         let plan = this.plan(input);
         const taskId = input.clientTaskId || `canvas-video-${crypto.randomUUID()}`;
         const existing = this.stores.tasks.get(taskId);
+        if (existing && (existing.input.executionOnly === true) !== (input.executionOnly === true)) throw new Error("EXECUTION_ONLY_RECEIPT_MISMATCH: 原任务执行模式不同");
         if (existing && plan.kind === "trim" && (existing.kind !== "canvas-video" || existing.input.model !== input.model || existing.projectId !== input.projectId
             || JSON.stringify(existing.input.params) !== JSON.stringify(input.params) || JSON.stringify(existing.input.videoReferences) !== JSON.stringify(input.videoReferences))) {
             throw new Error("视频裁剪任务 ID 已用于不同输入");
@@ -174,6 +176,7 @@ export class CanvasVideoDispatcher {
         if (this.stores.tasks.getTombstone?.(taskId)) throw Object.assign(new Error(`TASK_HISTORY_PRUNED: ${taskId}`), { code: "TASK_HISTORY_PRUNED", retryable: false });
         const active = this.findActive(input);
         if (active && input.workflowRevisionPin) throw workflowRevisionChanged("视频来源正由另一任务使用");
+        if (active && input.executionOnly) throw new Error("EXECUTION_ONLY_OLD_JOB_PENDING: 原视频任务正在执行，请先核对原回执");
         if (active) return { taskId: active.id, executor: String(active.executor || plan.kind) };
         const prepared = (plan.kind === "trim" ? prepareCanvasVideoTrimTarget : prepareCanvasGenerationTarget)(this.stores, { ...input, mode: "video" }, taskId);
         input = prepared.command as CanvasVideoGenerationInput;
@@ -855,10 +858,10 @@ export class CanvasVideoDispatcher {
         // input scenario during discovery instead of always inspecting text.
         let info: EngineModelInfo;
         try {
-            const catalog = pin ? undefined : await engine.modelInfo(workflowName);
+            const catalog = pin || plan.input.executionOnly ? undefined : await engine.modelInfo(workflowName);
             const count = (plan.input.references?.length || 0) + (plan.input.videoReferences?.length || 0) + (plan.input.audioReferences?.length || 0);
             info = catalog?.dynamicRouting || (catalog && !count && !isDramaVideoResolutionTier(plan.input.params?.[H3_WORKFLOW_RESOLUTION_TIER]))
-                ? catalog : await engine.modelInfo(workflowName, { referenceCount: count });
+                ? catalog : await engine.modelInfo(workflowName, { referenceCount: count, ...(plan.input.executionOnly ? { executionOnly: true } : {}) });
         } catch (error) {
             if (pin && error instanceof EngineRequestError && [400, 404, 409, 422].includes(error.status)) {
                 throw workflowRevisionChanged("引擎不再提供本次已核对的工作流");
@@ -866,6 +869,7 @@ export class CanvasVideoDispatcher {
             throw error;
         }
         const dynamic = info.dynamicRouting === true;
+        if (dynamic && plan.input.executionOnly) throw new Error("EXECUTION_ONLY_LLM_ROUTE_REQUIRED: 请选择固定工作流");
         if (dynamic && pin) throw workflowRevisionChanged("动态模型必须根据真实素材分析，不能固定工作流版本");
         const provisionalMediaFields = new Set([...info.mediaInputs.images, ...info.mediaInputs.videos, ...info.mediaInputs.audios,
             ...info.fields.filter(field => ["image", "video", "audio"].includes(field.type)).map(field => field.id)]);
@@ -1011,6 +1015,7 @@ export class CanvasVideoDispatcher {
             try {
                 created = await engine.createVideo({
                     model: workflowName, requestId,
+                    ...(plan.input.executionOnly ? { executionOnly: true } : {}),
                     ...(expected ? { expectedWorkflowRevision: expected } : {}),
                     prompt: plan.input.prompt,
                     fields: values,
@@ -1126,6 +1131,7 @@ export class CanvasVideoDispatcher {
             if (lifted.seconds === undefined && input.params?.duration !== undefined) lifted.seconds = String(input.params.duration);
             return { input: lifted, kind: "engine", engine: engineTarget };
         }
+        if (input.executionOnly) throw new Error("EXECUTION_ONLY_ROUTE_UNVERIFIED: 请选择支持纯执行的固定引擎工作流");
         if (isDramaVideoResolutionTier(input.params?.[H3_WORKFLOW_RESOLUTION_TIER])) {
             throw new Error("当前视频模型没有可核对的分辨率能力，未提交视频。请选择支持的模型或跟随默认");
         }

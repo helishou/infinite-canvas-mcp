@@ -117,6 +117,7 @@ import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type Workfl
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
 import type { ScheduledVideoDecisions } from "./pipeline/workflow-reuse.js";
 import { ReviewConflict, reviewProjection, type ReviewReceipt, type ReviewProjection } from "./pipeline/episode-readiness.js";
+import type { ExecutionBlocker } from "./execution-only.js";
 import { segmentVideoPreflight, type PromptInputs } from "./pipeline/prompt-input.js";
 import type { SegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 import { projectQueueStatus, jobAttempts, jobDurationMs } from "./pipeline/status.js";
@@ -653,7 +654,7 @@ export type StudioSegmentQueueReader = {
     listEpisodes(dramaId: string): Array<{ id: string; episodeNumber: number; canvasId: string | null }>;
     reusableScheduledVideos?(projectId: string, candidates: VideoReuseCandidate[], params: Record<string, unknown>): Promise<ScheduledVideoDecisions> | ScheduledVideoDecisions;
     readVideoDependencies?(episodeId: string): SegmentVideoDependencies;
-    readPromptInputs?(episodeId: string, includeHistoricalTarget?: string): PromptInputs;
+    readPromptInputs?(episodeId: string, includeHistoricalTarget?: string, executionOnly?: boolean): PromptInputs;
     readSampleFingerprint?(episodeId: string): string | undefined;
     verifyVisualRepair?(dramaId: string, episodeId: string, targetId: string, intent: {basis: string; editOperationId?: string}): void;
     /** Real backend provides this reader; small legacy/test adapters may not. */
@@ -663,8 +664,10 @@ export type StudioSegmentQueueReader = {
 };
 
 export type EpisodeVideoRequest = {
-    operationId: string; model?: string; resolution?: DramaVideoResolutionTier; aspectRatio?: DramaVideoAspectRatio; forceRegenerate: boolean;
+    operationId: string; model?: string; resolution?: DramaVideoResolutionTier; aspectRatio?: DramaVideoAspectRatio; forceRegenerate: boolean; executionOnly?: boolean;
 };
+
+type ExecutionOnlyPlan = EpisodeVideoRequest & { canvasId: string; sourceHash?: string; fingerprints?: Record<string,string>; params?: Record<string,unknown>; };
 
 export type DramaPipelineOptions = {
     events?: import("../events.js").BackendEventBus;
@@ -1516,6 +1519,7 @@ export class DramaPipeline {
 
     async start(dramaId: string, opts: DramaPipelineStartOpts): Promise<Record<string, unknown>> {
         const initialRevision = this.store.get(dramaId)?.revision;
+        if (this.store.scopedRenders(dramaId).some(job=>(this.store.jobPayload(job).episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) throw new Error("EXECUTION_ONLY_ACTIVE: 请先完成或取消已登记的执行范围");
         await this.ensureTopic(dramaId);
         // 新一轮 start 是显式开工：清掉暂停哨兵与上次暂停摘要，否则内存里的 paused 会让调度一直停摆。
         if (opts?.options) {
@@ -1537,6 +1541,7 @@ export class DramaPipeline {
         // Save an empty list on an unscoped start so old admissions cannot leak.
         this.settingsStore?.set(`drama.pipeline.episodeScope.${dramaId}`, forced);
         this.forcedPlanEpisodes.set(dramaId, new Set(forced));
+        for (const episodeId of forced) if (this.store.agentEpisodeHeld(episodeId) && this.store.episodeOwner(dramaId,episodeId)) this.store.releaseAgentEpisode(episodeId);
         const row = this.store.upsert({
             dramaId,
             status: "running",
@@ -1737,7 +1742,7 @@ export class DramaPipeline {
      */
     async plan(dramaId: string, pipeline?: PipelineRow, episodeId?: string): Promise<void> {
         const row = pipeline || this.store.get(dramaId);
-        if (!row || row.status !== "running" || this.store.manualRescriptScope(dramaId)) return;
+        if (!row || row.status !== "running" || this.store.manualRescriptScope(dramaId) || this.store.scopedRenders(dramaId).some(job=>(this.store.jobPayload(job).episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) return;
 
         // 阶段信号：HTTP 派生 stage API 仅用于日志/可观测，入队真值以 PipelineStore job 成功记录为准
         // （store.enqueue 用 dedupe_key 去重，天然幂等，重跑不会堆重复作业）。
@@ -1786,7 +1791,7 @@ export class DramaPipeline {
             : this.forcedPlanEpisodes.get(dramaId);
         for (const ep of episodes) {
             const currentEpisodeId = String(ep?.id || "");
-            if (!currentEpisodeId) continue;
+            if (!currentEpisodeId || this.store.agentEpisodeHeld(currentEpisodeId)) continue;
             if (episodeId && currentEpisodeId !== episodeId) continue;
             if (manualEpisodes.has(currentEpisodeId)) continue;
             const succeeded = succeededByEpisode.get(currentEpisodeId) || new Set<string>();
@@ -1855,7 +1860,7 @@ export class DramaPipeline {
         const cap = EMPTY_STORYBOARD_REQUEUE_CAP;
         for (const ep of episodes) {
             const episodeId = String(ep?.id || "");
-            if (!episodeId) continue;
+            if (!episodeId || this.store.agentEpisodeHeld(episodeId)) continue;
             try {
                 if (productions?.[episodeId]?.archived) continue;
                 const epJobs = jobs.filter(job => String(job.episode_id || "") === episodeId);
@@ -1941,12 +1946,21 @@ export class DramaPipeline {
     }
 
     async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string; editOperationId?: string }): Promise<Record<string, unknown>> {
-        const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate])).digest("hex");
+        const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate, ...(delivery?.executionOnly === true ? [true] : [])])).digest("hex");
         if (standaloneReceipt && (delivery || !validateStandalone || segmentIds.length !== 1)) throw new Error("返修回执必须绑定单段及审核依据");
         const standaloneHash = standaloneReceipt && createHash("sha256").update(JSON.stringify([dramaId, episodeId, segmentIds, standaloneReceipt.basis])).digest("hex");
         const replay = delivery ? this.store.episodeReceipt(delivery.operationId, hash) :
             standaloneReceipt && this.store.episodeReceipt(standaloneReceipt.operationId, standaloneHash!, "pipeline.segment-repair");
         if (replay) return replay;
+        const strict = delivery?.executionOnly === true;
+        const blocked = (blockers: ExecutionBlocker[]) => ({ ready: false, executionOnly: true, episodeId, blocked: blockers, submitted: [], textCalls: 0 });
+        if (this.store.agentEpisodeHeld(episodeId) && !strict) return blocked([{targetId:episodeId,code:"EXECUTION_ONLY_MODE_REQUIRED",message:"本集由 Agent 持有创作权，请明确使用执行模式或重新开始自动制作",action:"deliver_execution_only"}]);
+        if (strict) {
+            if (this.store.manualRescriptScope(dramaId)) return blocked([{targetId:episodeId,code:"EXECUTION_ONLY_OLD_JOB_PENDING",message:"本剧目仍有活动改编作业",action:"reconcile_original_task"}]);
+            const blockers = this.store.creativeJobBlockers(episodeId);
+            if (blockers.length) return blocked(blockers);
+            if (!this.segmentQueueReader?.readPromptInputs) return blocked([{targetId:episodeId,code:"EXECUTION_ONLY_INPUT_UNVERIFIED",message:"当前后端不能核验作者的正式输入",action:"upgrade_backend"}]);
+        }
         const owner = delivery && this.store.episodeOwner(dramaId, episodeId);
         if (delivery && !owner?.canvas_id) throw new Error("该集不属于本剧目或没有绑定画布");
         const initialPipeline = this.store.get(dramaId);
@@ -1959,7 +1973,10 @@ export class DramaPipeline {
         const episodeNumber = Number(owner?.episode_number || (production?.draft?.director?.source as any)?.episodeNumber
             || this.store.listJobs(dramaId).find(job => job.episode_id === episodeId)
             && Number(this.store.jobPayload(this.store.listJobs(dramaId).find(job => job.episode_id === episodeId)!).episodeNumber || 0) || 0);
-        if (!segments.length) throw new Error("GENERATE_SEGMENTS_NO_SEGMENTS: 本集还没有拆镜段");
+        if (!segments.length) {
+            if (strict) return blocked([{targetId:episodeId,code:"STORYBOARD_MISSING",message:"本集尚无正式拆镜段",action:"author_storyboard"}]);
+            throw new Error("GENERATE_SEGMENTS_NO_SEGMENTS: 本集还没有拆镜段");
+        }
         if (delivery) {
             if (production.archivedAt) throw new Error("已归档分集不能生成");
             segmentIds = segments.map((s: { id: string }) => s.id);
@@ -1979,7 +1996,7 @@ export class DramaPipeline {
             throw new Error("GENERATE_SEGMENTS_NEEDS_REVIEW: 本集尚未审阅放行，不能生成视频");
         }
         // 模型能力门禁与预算闸门与自动链路同源。
-        this.assertModelsReady(dramaId, ["video"]);
+        if (!strict) this.assertModelsReady(dramaId, ["video"]);
         if (this.budgetHeld(dramaId)) throw new Error("GENERATE_SEGMENTS_BUDGET_EXCEEDED: 预算已耗尽");
 
         // 前端只持有段稳定 ID（可能是画布段 id），服务端用 targetId 桥接解析成制作段序号，避免前端猜 index。
@@ -1995,11 +2012,17 @@ export class DramaPipeline {
         const prepared: Array<{ index: number; segmentId: string; canvasSegmentId: string; cancelled?: { row: JobRow; taskId: string }; standaloneReviewFingerprint?: string }> = [];
         let project: Record<string, any> | undefined;
         let inputs: PromptInputs | undefined;
+        const blockers: ExecutionBlocker[] = [];
+        const fingerprints: Record<string,string> = {};
+        const preflightTargets: {nodeId:string;segmentId:string}[] = [];
         for (const index of [...wanted].sort((a, b) => a - b)) {
             const segmentId = String(segments[index]?.id || "");
             if (!segmentId) throw new Error(`GENERATE_SEGMENTS_NO_ID: 第 ${index + 1} 段缺少制作段 ID`);
             const existing = knownJobs.get(segmentId);
             const active = existing && (existing.status === "running" || existing.status === "queued") ? existing : undefined;
+            if (strict && active && (active.status === "running" || active.task_id || this.store.jobPayload(active).videoSubmission)) {
+                blockers.push({targetId:segmentId,code:"EXECUTION_ONLY_OLD_JOB_PENDING",message:"本段原任务仍待执行或核对",action:"reconcile_original_task"}); continue;
+            }
             const cancelledTaskId = active && await this.cancelledStandaloneVideo(active);
             if (active && !cancelledTaskId && (active.status === "running"
                 || active.task_id || this.store.jobPayload(active).videoSubmission)) {
@@ -2008,8 +2031,18 @@ export class DramaPipeline {
                 continue;
             }
             if (this.segmentQueueReader?.readPromptInputs) {
-                inputs ??= this.segmentQueueReader.readPromptInputs(episodeId);
+                inputs ??= this.segmentQueueReader.readPromptInputs(episodeId,undefined,strict);
                 const input = inputs.get(segmentId);
+                if (strict) {
+                    if (!input?.clipId || !input.nodeId || !input.contentFingerprint || !input.executionFingerprint) {
+                        blockers.push({targetId:segmentId,code:"EXECUTION_ONLY_INPUT_UNVERIFIED",message:"缺少唯一正式 Clip 或内容指纹",action:"sync_storyboard"}); continue;
+                    }
+                    if (input.issue || input.activeWriter || input.promptStatus === "stale") {
+                        blockers.push({targetId:segmentId,code:input.issue?.code || "EXECUTION_ONLY_OLD_JOB_PENDING",message:input.issue?.message || (input.activeWriter?"旧提示词作业尚未结束":"本段提示词已过期，请作者确认并保存"),action:input.issue?.code?.includes("REFERENCE")?"bind_references":"author_prompt"}); continue;
+                    }
+                    fingerprints[segmentId] = input.executionFingerprint;
+                    preflightTargets.push({nodeId:input.nodeId,segmentId:input.clipId});
+                }
                 if (!input?.clipId) throw new Error(`GENERATE_SEGMENTS_CANVAS_SEGMENT_NOT_FOUND: 第 ${index + 1} 段缺少唯一的正式画布 Clip，请同步本集分镜`);
                 if (input.issue) {
                     const reason = input.issue.code === "SEGMENT_PROMPT_EMPTY" && input.activeWriter
@@ -2039,6 +2072,19 @@ export class DramaPipeline {
             if (issue) throw new Error(`GENERATE_SEGMENTS_${issue.code}: 第 ${index + 1} 段 ${issue.message}`);
             prepared.push({ index, segmentId, canvasSegmentId: String(matches[0].id),
                 ...(active && cancelledTaskId ? { cancelled: { row: active, taskId: cancelledTaskId } } : {}) });
+        }
+        if (strict && blockers.length) return blocked(blockers);
+        const executionParams: Record<string,unknown> = {};
+        if (strict && delivery) {
+            if (delivery.model) Object.assign(executionParams,{selectedVideoModel:delivery.model,selectedVideoModelEnabled:true});
+            if (delivery.resolution) Object.assign(executionParams,await this.prepareVideoResolution(episodeId,dramaId,{videoResolution:delivery.resolution,videoAspectRatio:delivery.aspectRatio}));
+            const report = await this.request("POST", `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`, {
+                targets:preflightTargets, execution:{skipCompleted:!delivery.forceRegenerate,forceRegenerate:delivery.forceRegenerate,params:executionParams,executionOnly:true}
+            });
+            if (report?.ok !== true) return blocked((Array.isArray(report?.items) ? report.items.filter((item:any)=>item.status==="error") : []).map((item:any)=>({
+                targetId:item.targetId || item.segmentId || episodeId,code:item.engineCheck?.blockerCode || "EXECUTION_ONLY_PRERUN_FAILED",
+                message:(item.issues || ["当前输入未通过执行预检"]).join("；"),action:item.engineCheck?.blockerCode?"choose_fixed_workflow":"fix_prerun_inputs"
+            })).concat(!Array.isArray(report?.items) || !report.items.some((item:any)=>item.status==="error")?[{targetId:episodeId,code:"EXECUTION_ONLY_PRERUN_FAILED",message:"无法核验正式执行预检",action:"inspect_prerun"}]:[]));
         }
         // Complete the potentially failing preflight before reopening dispatch
         // or changing any jobs. Generate explicitly resumes an existing pause
@@ -2087,7 +2133,16 @@ export class DramaPipeline {
                     if (!supersede) throw new Error("本集已有生成或合成任务，请在原队列中继续");
                 }
                 if (previousDoomed && previousRun) this.store.log(dramaId, `上一轮整集登记 ${previousRun.operationId} 已有段终态失败，被新的登记 ${delivery.operationId} 接管：失败段复活、合成作业重置`, "warn", episodeId);
-                const plan = { ...delivery, canvasId: owner.canvas_id, sourceHash: production.draft?.director?.sourceHash };
+                if (strict) {
+                    const latestInputs = this.segmentQueueReader!.readPromptInputs!(episodeId,undefined,true);
+                    const changed = prepared.some(target => latestInputs.get(target.segmentId)?.executionFingerprint !== fingerprints[target.segmentId] || latestInputs.get(target.segmentId)?.issue);
+                    if (changed) throw new Error("EXECUTION_ONLY_INPUT_CHANGED: 核验期间正式输入已变化");
+                    const pending = this.store.creativeJobBlockers(episodeId);
+                    if (pending.length) throw new Error(pending.map(item=>item.code+": "+item.message).join("；"));
+                    this.store.holdAgentEpisode(episodeId);
+                }
+                const plan = { ...delivery, canvasId: owner.canvas_id, sourceHash: production.draft?.director?.sourceHash,
+                    ...(strict ? {fingerprints,params:executionParams} : {}) };
                 for (const target of prepared) {
                     const prior = videos.get(target.segmentId);
                     if (prior && (prior.status === "running" || (prior.status !== "succeeded" && (this.store.jobPayload(prior).videoSubmission || prior.task_id && prior.status === "queued"))))
@@ -2103,7 +2158,7 @@ export class DramaPipeline {
                 if (live?.revision !== current?.revision) throw new Error("制作状态已变化，请重新提交");
                 const scope = this.store.scopedRenders(dramaId)[0];
                 const previous = scope && this.store.jobPayload(scope);
-                const episodeOnly = !!previous || live?.status !== "running";
+                const episodeOnly = strict || !!previous || live?.status !== "running";
                 const payload = { episodeId, episodeNumber, episodeRun: plan, renderTargets: targets,
                     episodeOnly, episodeScopeStartedAt: previous?.episodeScopeStartedAt ?? scope?.created_at ?? new Date().toISOString(),
                     previousStatus: previous?.previousStatus ?? live?.status, previousPause: previous?.previousPause ?? live?.pause_reason };
@@ -2114,7 +2169,7 @@ export class DramaPipeline {
                     dedupeKey: renderId, label: `第${episodeNumber}集 · 合成成片`, payload })) throw new Error("合成作业登记失败");
                 if (!live) this.store.upsert({ dramaId, status: "running" });
                 else if (live.status !== "running") this.store.setStatus(dramaId, "running", null);
-                return { operationId: delivery.operationId, episodeId, requested: targets.length, renderJobId: renderId };
+                return { operationId: delivery.operationId, episodeId, requested: targets.length, renderJobId: renderId, ...(strict ? {ready:true,executionOnly:true,textCalls:0} : {}) };
             });
             if (!result.replayed) this.paused.delete(dramaId);
             this.wake(dramaId);
@@ -2359,10 +2414,12 @@ export class DramaPipeline {
     private async reconcileExistingFinals(dramaId: string): Promise<number> {
         const port = this.commitRender;
         const pipeline = this.store.get(dramaId);
+        if (this.store.scopedRenders(dramaId).some(row=>(this.store.jobPayload(row).episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) return 0;
         if (!port?.reconcileSelectedFinal || !pipeline || pipeline.status !== "running" || this.stopped
             || this.isPaused(dramaId) || this.optionsOf(dramaId).acceptingWork === false) return 0;
         let settled = 0;
         for (const job of this.store.listJobs(dramaId, ["queued"])) {
+            if (job.episode_id && this.store.agentEpisodeHeld(job.episode_id)) continue;
             if (job.kind !== "render" || !job.episode_id || hasSubmission(job, this.store.jobPayload(job))
                 || this.store.jobPayload(job).episodeRun || this.archivedIdsOf(dramaId).has(job.episode_id)) continue;
             const allowed = () => {
@@ -2552,7 +2609,8 @@ export class DramaPipeline {
     // A durable render receipt, not a newly added generation stage. Only a
     // post-render intent captured during an opted-in running revision may start.
     private startAutomaticDialogueAudit(job: JobRow) {
-        if (!automaticDialogueAuditEnabled() || this.stopped || !job.episode_id) return;
+        if (!automaticDialogueAuditEnabled() || this.stopped || !job.episode_id || this.store.agentEpisodeHeld(job.episode_id)
+            || this.store.scopedRenders(job.drama_id).some(row=>(this.store.jobPayload(row).episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) return;
         const intent = automaticDialogueAuditIntent(job);
         if (!intent || this.autoDialogueAuditAdmissions.has(job.id)) return;
         const payload = this.store.jobPayload(job);
@@ -2813,6 +2871,7 @@ export class DramaPipeline {
         // 暂停哨兵：被 pause 退回队列后又被领到的作业不得继续提交新的生成任务。
         await this.assertNotPaused(String(job.drama_id || ""));
         const dramaId = String(job.drama_id || "");
+        if (episodeId && this.store.agentEpisodeHeld(episodeId) && !(["segment_video","render"].includes(job.kind) && (payload.episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) throw new Error("EXECUTION_ONLY_CREATIVE_CALL: 作者持有本集，未调用自动制作");
         // 剧目级作业没有 episodeId，不能受逐集硬门槛拦截。
         if (!episodeId && job.kind !== "bible" && job.kind !== "plan") throw new Error("JOB_EPISODE_MISSING: 作业缺少分集 ID");
         if (job.kind === "bible") return this.runBible(dramaId);
@@ -4766,6 +4825,7 @@ export class DramaPipeline {
     private readonly interactivePromptWrites = new Map<string, { fingerprint: string; future: Promise<{ segments: number; written: number; skipped: number }> }>();
 
     async rewritePrompts(episodeId: string, onlyIndexes?: number[], expectedDramaId?: string): Promise<{ segments: number; written: number; skipped: number }> {
+        if (this.store.agentEpisodeHeld(episodeId)) throw new Error("EXECUTION_ONLY_MODE_REQUIRED: 请由当前作者直接编辑提示词");
         const indexes = onlyIndexes?.length ? [...new Set(onlyIndexes)].sort((a, b) => a - b) : undefined;
         const key = JSON.stringify([episodeId, indexes || null]);
         // Snapshot the authoritative source, selected stable Clip and authored
@@ -4826,6 +4886,7 @@ export class DramaPipeline {
         const dramaId = String(episodeRes?.episode?.dramaId || "");
         if (!dramaId) throw new Error("EPISODE_DRAMA_MISSING: 分集缺少所属剧目 ID，无法重新改编");
         if (opts?.expectedDramaId && dramaId !== opts.expectedDramaId) throw new Error("EPISODE_DRAMA_MISMATCH: 分集不属于指定剧目");
+        if (this.store.agentEpisodeHeld(episodeId)) throw new Error("EXECUTION_ONLY_MODE_REQUIRED: 请由当前作者直接编辑分镜，或明确重新启动该集自动制作");
         const initialRevision = this.store.get(dramaId)?.revision;
         // 重新改编携带的是「本集」制作设置：放进 script 作业 payload，绝不覆盖剧目 runOptions（五集会串集）。
         // runScript 用 payload.options 覆盖全局默认，其它集保持自己的拆镜规则。
@@ -5200,6 +5261,15 @@ export class DramaPipeline {
         if (!segmentId) throw new Error("SEGMENT_VIDEO_NO_ID: 段级视频作业缺少 segmentId");
         const dramaId = String(job.drama_id || "");
         const prior = readVideoSubmission(payload);
+        const executionPlan = payload.episodeRun as ExecutionOnlyPlan | undefined;
+        const strict = executionPlan?.executionOnly === true;
+        const verifyStrict = (targets: readonly string[] = [segmentId]) => {
+            if (!strict) return;
+            const inputs = this.segmentQueueReader?.readPromptInputs?.(episodeId,undefined,true);
+            if (!executionPlan?.fingerprints || targets.some(id=>!executionPlan.fingerprints?.[id] || inputs?.get(id)?.executionFingerprint!==executionPlan.fingerprints[id] || inputs?.get(id)?.issue))
+                throw new Error("EXECUTION_ONLY_INPUT_CHANGED: 作者输入已变化，未提交；请重新预检并登记");
+        };
+        if (prior && strict && prior.command.executionOnly !== true) throw new Error("EXECUTION_ONLY_RECEIPT_MISMATCH: 原命令不属于执行模式");
         const manualForceRegenerate = payload.manualForceRegenerate === true;
         const verifyStandaloneRepair = () => {
             if (typeof payload.standaloneRepairFingerprint !== "string") return;
@@ -5246,6 +5316,7 @@ export class DramaPipeline {
             }
         }
         if (!submission) {
+            verifyStrict();
             verifyStandaloneRepair();
             const { canvas, h3Node, canvasSegment, currentIssue } = await this.currentVideoTarget(episodeId, segmentId).catch(error => {
                 if (/^SEGMENT_VIDEO_TARGET_MISMATCH:/.test(errText(error))) {
@@ -5262,19 +5333,19 @@ export class DramaPipeline {
                 || (plan.sourceHash && (await this.getProduction(episodeId)).production?.draft?.director?.sourceHash !== plan.sourceHash)))
                 throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 整集入队后制作输入已变化，未提交");
             const videoOpts = plan ? { videoModel: plan.model, referenceLimit: undefined } : this.optionsOf(dramaId);
-            const params: Record<string, unknown> = {};
+            const params: Record<string, unknown> = strict ? {...executionPlan?.params} : {};
             const model = String(videoOpts.videoModel || "").trim();
             // 模型走 Clip 保存值（与画布同一数据源），不再作为请求覆盖参数下发。
-            if (model && !payload.standaloneRepairIntent) {
+            if (!strict && model && !payload.standaloneRepairIntent) {
                 const applied = await this.applyVideoModelToSegments(String(canvas.id),
                     [{ nodeId: String(h3Node.id), segmentIds: [canvasSegmentId] }],
                     model, videoOpts.referenceLimit, { onlyWhenEmpty: !plan });
                 // 段上已有手选模型（如「爱屋导演台·转标准H3流」）时 applied=0：h3-run 会读该段自己的模型。
                 if (!applied) this.store.log(dramaId, `段 ${canvasSegmentId} 已有手选视频模型，保留段级选择（剧目默认 ${model}）`);
-            } else if (!payload.standaloneRepairIntent && videoOpts.referenceLimit !== undefined) {
+            } else if (!strict && !payload.standaloneRepairIntent && videoOpts.referenceLimit !== undefined) {
                 params.referenceLimit = videoOpts.referenceLimit;
             }
-            if (plan?.resolution) {
+            if (!strict && plan?.resolution) {
                 const aspect = String(plan.aspectRatio || (await this.getProduction(episodeId)).production?.draft?.settings?.videoAspectRatio || "").trim();
                 Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, { videoResolution: plan.resolution, videoAspectRatio: aspect as DramaVideoAspectRatio }));
             } else if (!plan && !payload.standaloneRepairIntent) Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
@@ -5342,6 +5413,7 @@ export class DramaPipeline {
                 }
             }
             const selectedClipIds = groupMembers?.map(member => member.canvasSegmentId) ?? [canvasSegmentId];
+            verifyStrict(groupMembers?.map(member=>member.targetId) ?? [segmentId]);
             let expectedWorkflowRevisions: WorkflowRevisionPins | undefined;
             if (!manualForceRegenerate) {
                 try {
@@ -5381,6 +5453,7 @@ export class DramaPipeline {
                     mode: "video", operation: "h3-run", projectId: String(canvas.id), nodeId: String(h3Node.id),
                     segmentId: canvasSegmentId, segmentIds: selectedClipIds,
                     idempotencyKey: randomUUID(), skipCompleted: !nativeGroup && !forceRegenerate,
+                    ...(strict ? {executionOnly:true} : {}),
                     forceRegenerate,
                     ...(expectedWorkflowRevisions ? { expectedWorkflowRevisions } : {}),
                     ...(Object.keys(params).length ? { params } : {}),
@@ -5395,6 +5468,7 @@ export class DramaPipeline {
         if (!this.store.commitCurrentJob(job, () => {
             if (job.status !== "running") return false;
             if (!prior) {
+                verifyStrict(submission?.groupMembers?.map(member=>member.targetId));
                 verifyStandaloneRepair();
                 const conflict = submission && this.store.segmentVideoGroupConflict(job, submission);
                 if (conflict) throw new Error("SEGMENT_REVIEW_CHANGED: " + conflict + "，未提交");
@@ -5416,6 +5490,7 @@ export class DramaPipeline {
         try {
             let started: { taskId?: string } | undefined;
             if (!attachedTask) {
+                verifyStrict(submission.groupMembers?.map(member=>member.targetId));
                 verifyStandaloneRepair();
                 const { expectedWorkflowRevisions, ...publicCommand } = command;
                 if (this.versionedReview() && this.startReviewedSegmentVideo) {
@@ -5424,6 +5499,7 @@ export class DramaPipeline {
                     started = await this.startReviewedSegmentVideo(publicCommand, expectedWorkflowRevisions,
                         Object.fromEntries(members.map(member => [member.canvasSegmentId, member.targetId])), () => {
                             if (!this.store.isCurrentJob(submitting)) throw new StaleClaimError();
+                            verifyStrict(currentSubmission.groupMembers?.map(member=>member.targetId));
                             verifyStandaloneRepair();
                             this.verifyReviewSubmission(dramaId, episodeId, submitting, currentSubmission);
                         });
@@ -6041,6 +6117,8 @@ export class DramaPipeline {
         // 断连恢复改由会话消息（recoverOutput）承担，不依赖 task id 复用。
         const claim = this.promptClaim.getStore();
         const requireCurrent = () => {
+            const owner = claim?.episode_id || (jobId && this.store.job(jobId)?.episode_id);
+            if (owner && this.store.agentEpisodeHeld(owner)) throw new Error("EXECUTION_ONLY_CREATIVE_CALL: 作者持有本集，不发起文字调用");
             scriptGuard?.();
             if (claim) this.assertPromptClaim(claim, String(this.store.jobPayload(claim).segmentId));
         };
@@ -6516,7 +6594,7 @@ export class DramaPipeline {
         }
         const budget = this.budgetState.get(dramaId);
         if (budget) budget.exceeded = false;
-        this.assertModelsReady(dramaId); // C4：恢复=重新开工，同样拒绝缺模型能力
+        if (!this.store.scopedRenders(dramaId).some(row=>(this.store.jobPayload(row).episodeRun as EpisodeVideoRequest|undefined)?.executionOnly===true)) this.assertModelsReady(dramaId);
         // 暂停期间 tick 不跑，孤儿 running job（执行 Promise 已随重载/暂停消失）不会被回收。
         // 恢复前先按 TTL 回收这些卡死作业，否则它们永远占着 running，让整条链无法继续。
         const recovered = this.store.recoverStaleRunning(dramaId, STALE_JOB_TTL_MS, new Set(this.runTokens.keys()));
@@ -6601,6 +6679,7 @@ export class DramaPipeline {
         // 由父作业重跑时经 castJobIds 回写子行状态。直接 requeue 子行只会把它永久留在 queued。
         const requeuedTargets = new Set<string>();
         for (const job of failed) {
+            if (job.episode_id && this.store.agentEpisodeHeld(job.episode_id)) { skippedUnverified++; continue; }
             // 归档集不参与重试：用户已按「这集做完」归档，重试会把它重新拉起来跑。
             if (job.episode_id && archivedIds.has(String(job.episode_id))) { skippedArchived += 1; continue; }
             // 已作废孤儿（ORPHAN_SEGMENT_CANCELED 留痕）永不重排：段已重拆消失，重试必然在错段烧生成；
@@ -6664,6 +6743,8 @@ export class DramaPipeline {
         const manualPauseRevision = pipeline?.status === "paused" ? pipeline.revision : undefined;
         if (this.budgetHeld(dramaId)) throw new Error("已达到预算上限，请先调整预算");
         const retryPayload = this.store.jobPayload(target);
+        if (target.episode_id && this.store.agentEpisodeHeld(target.episode_id))
+            throw new Error("EXECUTION_ONLY_MODE_REQUIRED: 已冻结作者输入，请使用执行模式登记或核对原回执");
         const clearPlan = target.kind === "segment_video" && Boolean(retryPayload.episodeRun);
         const standalone = target.kind === "segment_video" && !retryPayload.videoSubmission;
         const needsCleanup = retryPayload.runnerCorrection === MISSING_RUNNER_NODE || clearPlan || standalone || manualPauseRevision !== undefined;
@@ -6811,6 +6892,7 @@ export class DramaPipeline {
         return {
             ...(registered ? { operationId: episodeRun!.operationId, source: "episode_run" as const } : { source: "episode" as const }),
             episodeId, total: segments.length, counts, selectedInputs,
+            ...(this.store.agentEpisodeHeld(episodeId) ? {executionOnly:true} : {}),
             pipelineState: pipeline?.status ?? "draft",
             paused: pipeline?.status === "paused",
             ...(pipeline?.pause_reason ? { pauseReason: pipeline.pause_reason } : {}),

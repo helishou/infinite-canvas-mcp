@@ -1088,3 +1088,51 @@ test("successful historical jobs and changed selected inputs are reported indepe
         assert.deepEqual(progress.selectedInputs,{selected:3,outdated:2,unverified:1});
     } finally {f.close();}
 });
+
+test("execution-only HTTP delivery blocks missing author inputs, fences old work across restart and replays unchanged ledger",async t=>{
+    const f=fixture({status:"paused"});
+    const {default:express}=await import("express");
+    const {once}=await import("node:events");
+    const {registerDramaPipelineRoutes}=await import("../server/drama-pipeline-routes.js");
+    const {pipelineRoute}=await import("@basketikun/canvas-agent/drama/pipeline-api");
+    const db=new DatabaseSync(f.file); db.exec("CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL)");
+    db.prepare("INSERT INTO drama_episodes(id,drama_id,episode_number,canvas_id) VALUES(?,?,?,?)").run("other",DRAMA,5,"othercanvas"); db.close();
+    f.store.enqueue({id:"old-writer",dramaId:DRAMA,episodeId:EPISODE,kind:"segment_prompt",stage:"segment_prompt",dedupeKey:"old-writer",payload:{segmentId:"seg-a"}});
+    f.store.enqueue({id:"other-script",dramaId:DRAMA,episodeId:"other",kind:"script",stage:"script",dedupeKey:"other-script",payload:{}});
+    stubProduction(f.pipeline,segments,{videoAspectRatio:"16:9"});
+    const baseRequest=(f.pipeline as any).request, calls: Array<[string,string,any]>=[];
+    let missing=true;
+    (f.pipeline as any).segmentQueueReader={readPromptInputs:()=>new Map(segments.map(row=>[row.id,{
+        projectId:"canvas-1",nodeId:"node-1",clipId:"canvas-"+row.id,contentFingerprint:"content:"+row.id,executionFingerprint:"strict:"+row.id,
+        activeWriter:false,issue:missing&&row.id==="seg-b"?{code:"SEGMENT_PROMPT_EMPTY",message:"Missing authored prompt"}:null
+    }]))};
+    (f.pipeline as any).request=async(method:string,url:string,body:any)=>{
+        calls.push([method,url,body]);
+        return url.endsWith("/prerun")?{ok:true,items:[]}:baseRequest(method,url,body);
+    };
+    const app=express();app.use(express.json());registerDramaPipelineRoutes(app,f.pipeline);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));f.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+pipelineRoute("generate_segments",DRAMA);
+    const request={episodeId:EPISODE,delivery:{operationId:OP,model:"fixed",executionOnly:true,forceRegenerate:true}};
+    const submit=async(body:any=request)=>(await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json() as any;
+    const blocked=await submit();assert.equal(blocked.ok,false,JSON.stringify(blocked));assert.equal(blocked.blocked[0].targetId,"seg-b");
+    assert.equal(videoJobs(f.store).length,0); assert.equal(calls.some(([method])=>method==="POST"),false);
+    missing=false;
+    const accepted=await submit();assert.equal(accepted.ok,true,JSON.stringify(accepted));
+    assert.equal(accepted.executionOnly,true);assert.equal(accepted.textCalls,0);
+    assert.equal(calls.filter(([method])=>method==="POST").length,1);
+    const prerun=calls.find(([,url])=>url.endsWith("/prerun"))![2];
+    assert.equal(prerun.execution.executionOnly,true);assert.deepEqual(prerun.targets.map((row:any)=>row.segmentId),["canvas-seg-a","canvas-seg-b","canvas-seg-c"]);
+    const restart=new PipelineStore(f.file);try {
+        assert.equal(restart.agentEpisodeHeld(EPISODE),true);
+        assert.equal(restart.claimById("old-writer"),undefined);
+        assert.equal(restart.claimById("other-script"),undefined);
+        assert.equal(restart.scopedRenders(DRAMA).length,1);
+        assert.equal(restart.jobPayload(videoJobs(restart)[0]).episodeRun.executionOnly,true);
+        assert.equal(restart.jobPayload(videoJobs(restart)[0]).episodeRun.fingerprints["seg-a"],"strict:seg-a");
+        const replay=await submit();assert.equal(replay.replayed,true);
+        assert.equal(calls.filter(([method])=>method==="POST").length,1);
+        assert.equal(videoJobs(restart).length,3);
+    } finally {restart.close();}
+});

@@ -245,7 +245,7 @@ export class H3RunPlanner {
         const fingerprintInput = { projectId: normalized.projectId,
             selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIds: normalized.segmentIds,
                 segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId, runFromCurrent: normalized.runFromCurrent,
-                skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
+                skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate, ...(normalized.executionOnly?{executionOnly:true}:{}) },
             clips: inspected.map(({ clip, segment, continuation, submissionRefs, referenceArchiveHash }) => {
                 return { nodeId: clip.nodeId, segmentId: clip.segmentId, targetId: recordOf(segment.productionClipProjection).targetId,
                     promptHash: clip.promptHash, continuation, referenceArchiveHash,

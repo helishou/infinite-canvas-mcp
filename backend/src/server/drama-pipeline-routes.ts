@@ -197,12 +197,16 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         const parsed = pipelineRoutes.generate_segments.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "请指定分集，并提供段列表或完整的整集生成参数" });
         try {
-            if ("delivery" in parsed.data) return void res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery) });
+            if ("delivery" in parsed.data) {
+                const result = await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery);
+                return void res.json({ ok: result.ready !== false, ...result });
+            }
             const dramaId=String(req.params.dramaId);
             const evidence=parsed.data.dialogueRepair;
             if (evidence && (!db || parsed.data.segmentIds.length!==1)) throw new Error("对白返修仅允许一个明确且可验证的片段");
             const guard=evidence && db ? await prepareDialogueRepair(db,dramaId,parsed.data.episodeId,parsed.data.segmentIds[0],evidence) : undefined;
-            res.json({ ok: true, ...await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard) });
+            const result = await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard);
+            res.json({ ok: result.ready !== false, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
@@ -216,7 +220,8 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const guard=input.editOperationId?prepareEditedVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis,input.editOperationId)
                 :prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
             const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis,...(input.editOperationId?[input.editOperationId]:[])])).digest("hex");
-            res.json({ok:true,...await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis,editOperationId:input.editOperationId})});
+            const result = await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis,editOperationId:input.editOperationId});
+            res.json({ok:result.ready!==false,...result});
         }catch(error){
             const code=(error as {code?:string})?.code;
             res.status(code==="DIRECTOR_REVIEW_CHANGED"?409:400).json({ok:false,error:error instanceof Error?error.message:String(error),...(code?{code}:{})});

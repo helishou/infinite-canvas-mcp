@@ -49,6 +49,7 @@ function imageTaskSettings(input: CanvasImageGenerationInput) {
 
 function imageIntentFingerprint(input: CanvasImageGenerationInput) {
   return commandFingerprint({
+    ...(input.executionOnly ? { executionOnly: true } : {}),
     sourceNodeId: input.sourceNodeId || input.nodeId,
     model: input.model,
     prompt: input.prompt,

@@ -26,6 +26,8 @@ import type { CanvasProject } from "../db.js";
 import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment-execution.js";
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { compileReferenceSubmission, inferReferenceRole, inferReferenceMediaType, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
@@ -486,13 +488,29 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             return rows.map(row => ({ ...row }));
         },
         reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
-        readPromptInputs(episodeId, includeHistoricalTarget) {
+        readPromptInputs(episodeId, includeHistoricalTarget, executionOnly) {
             return withProjectRead(db.db, () => {
                 const info = service.episodeInfo(episodeId);
                 const director = service.getForRead(episodeId).draft.director;
                 const source = director?.source;
                 const rows = source?.segments;
-                return promptInputs(episodeId, info.canvasId ? db.getCanvasProject(info.canvasId) : null, source || {}, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget, director?.sourceHash);
+                const project = info.canvasId ? db.getCanvasProject(info.canvasId) : null;
+                const result = promptInputs(episodeId, project, source || {}, Array.isArray(rows) ? rows : [], undefined, includeHistoricalTarget, director?.sourceHash);
+                if (executionOnly && project) {
+                    const defaults = db.h3ExecutionDefaults();
+                    const cfgHash = inputHash(db.getSetting("ai.config"));
+                    for (const input of result.values()) {
+                        if (!input.nodeId || !input.clipId || !input.contentFingerprint) continue;
+                        try {
+                            const node = (project.nodes as any[]).find(node=>node.id===input.nodeId);
+                            const clip = node?.metadata?.segments?.find((segment:any)=>segment.id===input.clipId);
+                            const refs = compileReferenceSubmission(project,clip).references.map(ref=>[ref.id,ref.storageKey,ref.storageKey?selectedVideoArchiveDigest(db.getMediaFile(ref.storageKey)):null]);
+                            if (refs.some((ref:any[])=>ref[1] && !ref[2])) continue;
+                            input.executionFingerprint = inputHash([input.contentFingerprint,effectiveTargetInput(project,input.nodeId,input.clipId,defaults),refs,cfgHash]);
+                        } catch { /* unverifiable input cannot be admitted */ }
+                    }
+                }
+                return result;
             });
         },
         readSampleFingerprint(episodeId) {

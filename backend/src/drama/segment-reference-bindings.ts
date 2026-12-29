@@ -278,12 +278,13 @@ export function deriveSegmentReferenceBindings(
 
         // 具体场景优先取 beat 级 sceneAssetId（由 shotInputs 透传）；场次级 scene_id 只能是章节占位时用它纠正。
         const sceneInputId = textOf(recordOf(shotInputs[rawShotId]).sceneAssetId);
+        const explicitAuthority = shot.referenceAuthority === "explicit";
         const scene = resolveScene(sceneInputId)
             // A stale or mis-typed override must not hide the shot's valid scene.
-            || resolveScene(textOf(shot.scene_id) || textOf(shot.sceneId))
+            || (!explicitAuthority || !sceneInputId ? resolveScene(textOf(shot.scene_id) || textOf(shot.sceneId)) : undefined)
             // Names are legacy fallbacks, not a replacement for a valid ID.
-            || resolveScene(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
-            || resolveScene(byText(shot, refIndex.scenes)[0] || "");
+            || (!explicitAuthority ? resolveScene(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
+                || resolveScene(byText(shot, refIndex.scenes)[0] || "") : undefined);
         // Formal scene/prop usages own their Picture selection just as a
         // character usage does. Preserve legacy scene_id/assetIds only for
         // entities that do not have a formal usage in this Shot.
@@ -300,7 +301,7 @@ export function deriveSegmentReferenceBindings(
             // Initial storyboard registration may precede image-node creation.
             // Such legacy shells still derive the registered asset, unless the
             // author explicitly chose no Picture or marked the usage offscreen.
-            if (!explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)
+            if (!explicitAuthority && !explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)
                 && usage.presentation !== "offscreen_voice" && (kind === "scene" || usage.presentation === "visible")) continue;
             if (kind === "scene") formalScene = true;
             else {
@@ -364,7 +365,7 @@ export function deriveSegmentReferenceBindings(
             const presentation = textOf(usage.presentation);
             if (presentation && presentation !== "visible") continue;
             const explicit = usage.pictureBindingMode === "explicit" || (Array.isArray(usage.pictureBindingIds) && usage.pictureBindingIds.length > 0);
-            if (!explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)) {
+            if (!explicitAuthority && !explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)) {
                 // Old imported usages can name a character without a formal picture contract.
                 const legacy = resolve(textOf(pictures[0]?.assetId) || entityId);
                 if (legacy) byCategory.character.push(legacy);
@@ -388,7 +389,7 @@ export function deriveSegmentReferenceBindings(
         // Known structured IDs and exact late-resolved Hermes labels may
         // coexist. Formal subject selections still own their image slots.
         const lateTrace = shot.hermesReferenceTraceMode === "unresolved";
-        const characterIds = structuredCharacters.length || hasCharacterUsage
+        const characterIds = explicitAuthority || structuredCharacters.length || hasCharacterUsage
             ? [...new Set([...structuredCharacters, ...(lateTrace ? namedCharacters : [])])]
             : namedCharacters.length ? namedCharacters : byText(shot, refIndex.characters);
         for (const entityId of characterIds) {
@@ -400,7 +401,7 @@ export function deriveSegmentReferenceBindings(
         const structuredProps = Array.isArray(input.assetIds) && input.assetIds.length
             ? input.assetIds.map((value: unknown) => textOf(value)) : [];
         const namedProps = fallbackIds(shot.hermesPropNames, refIndex.props);
-        const propAssetIds = structuredProps.length
+        const propAssetIds = explicitAuthority || structuredProps.length
             ? [...new Set([...structuredProps, ...(lateTrace ? namedProps : [])])]
             : namedProps.length ? namedProps : byText(shot, refIndex.props);
         for (const assetId of propAssetIds) {

@@ -197,7 +197,7 @@ export function diffEpisode(root:string) {
     const {m,changes,shotChanges}=loadWorkspace(root);
     return {owner:m.owner,revision:m.revision,changes:changes.map(({nodeId,segmentId,expectedPromptBasis,...diff})=>diff),...(shotChanges.length?{shotChanges}: {})};
 }
-export async function applyEpisode(api:Api,root:string) {
+export async function applyEpisode(api:Api,root:string,agentAuthored=false) {
     const {m,changes,shotChanges,snapshot}=loadWorkspace(root);
     if(m.backendUrl&&m.backendUrl!==api.backendUrl)throw new Error("Workspace belongs to another Backend endpoint");
     const active=".canvas/pending.json", receipt=".canvas/receipt.json";
@@ -208,7 +208,7 @@ export async function applyEpisode(api:Api,root:string) {
     }));
     const shotOps:ProductionOperation[]=shotChanges.map(change=>({type:"patch_director_source",entity:"shot",id:change.shotId,patch:change.patch}));
     const selected=new Set([...shotChanges,...changes].map(change=>change.targetId));
-    const draft={kind:m.owner.kind,id:m.owner.id,expectedRevision:m.revision,editOnly:true,ops:[...shotOps,...promptOps],
+    const draft={kind:m.owner.kind,id:m.owner.id,expectedRevision:m.revision,editOnly:true,...(agentAuthored?{agentAuthored:true as const}:{}),ops:[...shotOps,...promptOps],
         ...(shotChanges.length?{workspaceClipBases:snapshot.clips.filter(clip=>selected.has(clip.targetId)).map(clip=>({targetId:clip.targetId,nodeId:clip.nodeId!,segmentId:clip.segmentId!,basis:clip.promptBasis!}))}:{})};
     if(exists(path.join(root,receipt))){
         const saved=parse<{requestHash:string;result:unknown}>(root,receipt);

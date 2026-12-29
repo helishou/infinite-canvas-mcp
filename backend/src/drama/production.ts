@@ -1,3 +1,6 @@
+import { assertNoActiveCreativeJobs, agentEpisodeHeld, holdAgentEpisode } from "./execution-only.js";
+import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
+import { CanvasEngineClient } from "../canvas/engine-client.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { resolveExactSharedIdentity, searchSharedIdentityCandidates, sharedNodeAlias, isSharedKind, reconcileEmptySharedProjections } from "./shared-identity.js";
 import { assetCoverage } from "./asset-coverage.js";
@@ -241,7 +244,7 @@ function stripLegacySharedAssetPointers(director?: DirectorProduction) {
     if (!director) return;
     for (const asset of Object.values(director.assets) as Array<Record<string, any>>) delete asset.sharedSource;
 }
-const batchRequestHash = (input: DirectorRunStart) => fingerprint({ idempotencyKey: input.idempotencyKey, workId: input.workId, expectedRevision: input.expectedRevision, version: input.version, targets: input.targets, scope: input.scope, inputBasis: input.inputBasis, expectedCanvasRevision: input.expectedCanvasRevision, expectedPlanHash: input.expectedPlanHash, });
+const batchRequestHash = (input: DirectorRunStart) => fingerprint({ idempotencyKey: input.idempotencyKey, workId: input.workId, expectedRevision: input.expectedRevision, version: input.version, targets: input.targets, scope: input.scope, inputBasis: input.inputBasis, expectedCanvasRevision: input.expectedCanvasRevision, expectedPlanHash: input.expectedPlanHash, ...(input.executionOnly===true?{executionOnly:true}:{}) });
 const promptHashBytes = (file: string) => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 function clipAudioRuntime(segmentBindings: any[], canvasInput: Record<string, any> | undefined) {
     const enabled = canvasInput?.audioDrive === true;
@@ -2404,11 +2407,18 @@ export class EpisodeProductionService {
                 if (checked.director && this.checkEngine === assertDirectorEngine) await this.validateSource(checked.director, "generate", undefined, input.request.inputBasis === "canvas");
                 if (checked.executionSnapshot) {
                     const snapshot = checked.executionSnapshot;
-                    const readyTargets = snapshot.targets.map(target => target.id);
-                    const batch = summarizeBatchPreflight(readyTargets.length, new Set(snapshot.blockedTargets.map(item => item.targetId)).size);
-                    const diagnostics: ProductionDiagnostic[] = "executionDiagnostics" in checked ? checked.executionDiagnostics || [] : [];
+                    const diagnostics: ProductionDiagnostic[] = "executionDiagnostics" in checked ? [...checked.executionDiagnostics || []] : [];
+                    const blockedTargets = [...snapshot.blockedTargets];
+                    if (input.request.executionOnly) {
+                        const failures = await this.executionOnlyBatchDiagnostics(snapshot);
+                        diagnostics.push(...failures);
+                        blockedTargets.push(...failures.map(item=>({targetId:item.targetId!,code:item.code,message:item.message})));
+                    }
+                    const blockedIds = new Set(blockedTargets.map(item => item.targetId));
+                    const readyTargets = snapshot.targets.filter(target=>!blockedIds.has(target.id)).map(target => target.id);
+                    const batch = summarizeBatchPreflight(readyTargets.length, blockedIds.size);
                     return { ...result, batch, valid: batch.status === "ready", generationReady: batch.status === "ready", engine: null,
-                        ...(checked.director && isSubjectPromptAssembly(checked.director.source) ? { sourceValidator: bundledSourceValidatorIdentity() } : {}), readyTargets, blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision,
+                        ...(checked.director && isSubjectPromptAssembly(checked.director.source) ? { sourceValidator: bundledSourceValidatorIdentity() } : {}), readyTargets, blockedTargets, warnings: snapshot.warnings, planHash: snapshot.planHash, canvasRevision: snapshot.canvasRevision,
                         diagnostics, nextActions: diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []) };
                 }
                 candidate = current.published!;
@@ -3434,7 +3444,7 @@ export class EpisodeProductionService {
         if (!director) throw new Error("生产对象缺少导演登记信息");
         // 生成前先把源稿已具备、画布尚未绑定的参考图补到 Clip 上（画布权威 + 自动补缺）。
         // Read-only inspection and submission of an already inspected plan must not rewrite its inputs.
-        if (!preview && !input.expectedPlanHash) {
+        if (!preview && !input.expectedPlanHash && !input.executionOnly) {
             try { this.autoBindClipReferences(id, input.targets); } catch { /* 补绑失败不阻断生成，制作台侧检验会暴露差异 */ }
             try { this.pushSharedAssetMetadata(id); } catch { /* 共享节点不可写时保留制作稿，审计会报漂移 */ }
         }
@@ -3479,6 +3489,15 @@ export class EpisodeProductionService {
             executionSnapshot.blockedTargets.push(...extra);
             executionSnapshot.planHash = inputHash({ canvasRevision: executionSnapshot.canvasRevision, defaults: executionSnapshot.defaults, targets: executionSnapshot.targets, blockedTargets: executionSnapshot.blockedTargets });
         }
+        if (input.executionOnly) {
+            for (const target of executionSnapshot.targets) {
+                target.command.executionOnly = true;
+                if (target.dependencies.length) executionSnapshot.blockedTargets.push({targetId:target.id,code:"EXECUTION_ONLY_REFERENCE_MISSING",message:"执行模式仅使用已具备的精确参考；请先执行指定素材并显式绑定"});
+            }
+            const represented = new Set([...executionSnapshot.targets.map(target=>target.id),...executionSnapshot.blockedTargets.map(target=>target.targetId)]);
+            for (const targetId of input.targets) if (!represented.has(targetId)) executionSnapshot.blockedTargets.push({targetId,code:"EXECUTION_ONLY_TARGET_UNVERIFIED",message:"目标没有独立的已保存执行输入"});
+            executionSnapshot.planHash = inputHash({canvasRevision:executionSnapshot.canvasRevision,defaults:executionSnapshot.defaults,targets:executionSnapshot.targets,blockedTargets:executionSnapshot.blockedTargets});
+        }
         const executionDiagnostics: ProductionDiagnostic[] = [...missingMedia,
             ...executionSnapshot.blockedTargets.filter(item => !missingMedia.some(diagnostic => diagnostic.targetId === item.targetId && diagnostic.code === item.code && diagnostic.message === item.message))
                 .map(item => ({ ...item, path: "targets", severity: "error" as const, blockingActions: ["generate" as const] }))];
@@ -3486,7 +3505,7 @@ export class EpisodeProductionService {
         for (const batch of this.listBatches(id)) if (["pending", "running", "paused", "awaiting_review"].includes(batch.status) && batch.targets.some(target => input.targets.includes(target))) {
             throw new ProductionValidationError([{ code: "TARGET_OCCUPIED", path: "targets", message: `目标已由运行 ${batch.runId} 占用`, severity: "error", blockingRun: { runId: batch.runId, status: batch.status, taskIds: batch.submitted.map(item => item.taskId) } }]);
         }
-        if (!preview && !executionSnapshot.targets.length) throw new ProductionValidationError(executionDiagnostics);
+        if (!preview && (!executionSnapshot.targets.length || input.executionOnly && executionDiagnostics.length)) throw new ProductionValidationError(executionDiagnostics);
         const selectedTargets = executionSnapshot.targets.map(target => target.id);
         const plan: ProductionImpact = { changedSceneIds: [], affectedShotIds: [], imageShotIds: [], clipGroupIds: [], missingAssetNodeIds: [], assetIds: [] };
         for (const target of selectedTargets) {
@@ -3508,6 +3527,7 @@ export class EpisodeProductionService {
     }
 
     private batchCandidate(episodeId: string, current: ProductionRecord, input: DirectorRunStart, preview = false) {
+            if (input.executionOnly && (input.inputBasis!=="canvas" || input.scope!=="selected" || !input.targets.length)) throw new ProductionValidationError([{code:"EXECUTION_ONLY_EXPLICIT_SCOPE_REQUIRED",path:"targets",message:"执行模式必须明确选择已保存的画布目标",severity:"error"}]);
             if (input.inputBasis === "canvas") return this.canvasBatchCandidate(episodeId, current, input, preview);
             // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
             if (current.publishedVersion !== input.version || !current.published?.director) throw new Error("请先发布当前 Acheng 制作稿");
@@ -3630,6 +3650,25 @@ export class EpisodeProductionService {
             return { selectedTargets, plan, workflow, runSettings, nextDraft, director, executionSnapshot };
     }
 
+    private async executionOnlyBatchDiagnostics(snapshot: CanvasExecutionSnapshot): Promise<ProductionDiagnostic[]> {
+        const cfg = this.db.getSetting("ai.config");
+        const failures: ProductionDiagnostic[] = [];
+        for (const target of snapshot.targets) {
+            try {
+                const route = resolveVideoEngineTarget(cfg,String(target.command.model || ""));
+                if (!route) throw new Error("请选择固定且具备纯执行能力的模型");
+                const effective = effectiveTargetInput(snapshot.project,target.nodeId,target.segmentId,snapshot.defaults);
+                const refs = target.segmentId ? effective.references : target.command.references;
+                const count = Array.isArray(refs) ? refs.length : 0;
+                const probe = await new CanvasEngineClient(route.baseUrl,route.token,5000).modelInfo(route.model,{referenceCount:count, executionOnly:true,image:target.command.mode==="image"});
+                if (probe.dynamicRouting) throw new Error("请选择固定工作流，禁止使用 LLM 动态选流");
+            } catch (error) {
+                failures.push({code:"EXECUTION_ONLY_ROUTE_UNVERIFIED",path:"targets",targetId:target.id,message:(error as Error).message,severity:"error"});
+            }
+        }
+        return failures;
+    }
+
     startBatch(episodeId: string, raw: unknown): ProductionBatch | Promise<ProductionBatch> {
         const linked = this.linked(episodeId); if (linked) return linked.service.startBatch(linked.id, raw);
         const input = directorRunStartSchema.parse(raw);
@@ -3639,10 +3678,13 @@ export class EpisodeProductionService {
             if (existing.request_hash !== requestHash) throw new Error("idempotencyKey 已用于不同生产范围");
             return this.batchFromRow(existing);
         }
+        if (this.ownerKind==="episode" && agentEpisodeHeld(this.db.db,episodeId) && !input.executionOnly)
+            throw new ProductionValidationError([{code:"EXECUTION_ONLY_MODE_REQUIRED",path:"executionOnly",message:"本集已有作者创作权，请明确使用 executionOnly=true",severity:"error"}]);
         const validationBase = this.get(episodeId);
         if (validationBase.archivedAt) throw new ProductionArchivedError(episodeId);
         assertSingleSourceStorage(validationBase);
         const prepared = this.batchCandidate(episodeId, validationBase, input);
+        const strictConfig = input.executionOnly ? JSON.stringify(this.db.getSetting("ai.config")) : undefined;
         this.checkPublishedCompiler(prepared.director, input.inputBasis, prepared.selectedTargets);
         const shouldValidateSource = Boolean(prepared.director && this.checkEngine === assertDirectorEngine);
         if (prepared.director && !shouldValidateSource) this.checkDirector(prepared.director);
@@ -3662,6 +3704,10 @@ export class EpisodeProductionService {
                 throw new ProductionValidationError([{ code: "TARGET_OCCUPIED", path: "targets", message: `目标已由运行 ${active.runId} 占用`, severity: "error", blockingRun: { runId: active.runId, status: active.status, taskIds: active.submitted.map(item => item.taskId) } }]);
             }
             if (prepared.executionSnapshot && this.db.getCanvasProjectRevision(prepared.executionSnapshot.canvasId) !== prepared.executionSnapshot.canvasRevision) throw new Error("画布版本已变化，请重新预检生产批次");
+            if (input.executionOnly) {
+                if (strictConfig !== JSON.stringify(this.db.getSetting("ai.config"))) throw new Error("EXECUTION_ONLY_INPUT_CHANGED: 渠道配置已改变，请重新预检");
+                if (this.ownerKind==="episode") { assertNoActiveCreativeJobs(this.db.db,episodeId); holdAgentEpisode(this.db.db,episodeId); }
+            }
             const { selectedTargets, plan, workflow, runSettings, nextDraft, director, executionSnapshot } = prepared;
             const now = new Date().toISOString();
             const productionRevision = nextDraft ? current.revision + 1 : current.revision;
@@ -3676,6 +3722,13 @@ export class EpisodeProductionService {
             return created!;
         } catch (error) { try { this.db.db.exec("ROLLBACK"); } catch { /* Preserve the original failure after a completed transaction. */ } throw error; }
         };
+        if (input.executionOnly) return (async () => {
+            const snapshot = prepared.executionSnapshot!;
+            const failures = await this.executionOnlyBatchDiagnostics(snapshot);
+            if (failures.length) throw new ProductionValidationError(failures);
+            if (shouldValidateSource) await this.validateSource(prepared.director!,"generate",undefined,true);
+            return commitPrepared();
+        })();
         if (shouldValidateSource) return this.validateSource(prepared.director!, "generate", undefined, input.inputBasis === "canvas").then(commitPrepared);
         return commitPrepared();
     }
@@ -4613,6 +4666,21 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
+        if (input.agentAuthored && (this.ownerKind !== "episode" || input.editOnly !== true || input.expectedRevision === undefined
+            || canvasPreparation || sceneRuntime || input.adoptions || input.adoptCompiledPrompts?.length || overwriteCompiledPromptTargets?.size
+            || input.ops.some(op => ![
+                "initialize_director_from_demand", "set_director_brief", "patch_director_source", "patch_shot_inputs",
+                "set_director_scene_environment", "replace_director_scene_storyboard", "rebuild_director_scene_storyboard",
+                "set_director_clip_prompt", "set_director_shot_utterances", "create_manual_director_asset", "upsert_director_subject",
+                "set_episode_story_beats", "set_director_story_beats", "set_director_production",
+            ].includes(op.type))))
+            throw new Error("AGENT_AUTHOR_SCOPE: 当前 Agent 接管须为分集 editOnly 保存、当前 revision 和明确创作操作，不可授权媒体执行");
+        const claimAgentEdit = (current: ProductionRecord) => {
+            if (!input.agentAuthored) return;
+            if (input.expectedRevision !== current.revision) throw new ProductionConflictError(current);
+            assertNoActiveCreativeJobs(this.db.db, episodeId);
+            holdAgentEpisode(this.db.db, episodeId);
+        };
         // 显式采用（adoptCompiledPrompts）与在役位置参数合并成同一个覆盖集合：
         // 输入字段是 MCP/HTTP 可达入口，位置参数保留给内部调用方，两者语义相同。
         const adoptedPromptTargets = input.adoptCompiledPrompts?.length
@@ -4679,7 +4747,7 @@ export class EpisodeProductionService {
             return this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, current => {
                 const draft = withEpisodeMetadata(current.draft, metadata);
                 return draft === current.draft ? current : { ...current, draft, updatedAt: new Date().toISOString() };
-            }, { skipCanvasProjection: true, beforeCommit, onStage });
+            }, { skipCanvasProjection: true, beforeMutation: input.agentAuthored ? claimAgentEdit : undefined, beforeCommit, onStage });
         }
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let pictureAdvisories: ProductionDiagnostic[] = [];
@@ -4775,7 +4843,8 @@ export class EpisodeProductionService {
         };
         const commitOptions: Parameters<EpisodeProductionService["commitCore"]>[5] = {
             shotAddressOps: input.ops,
-            beforeMutation: canvasPreparation ? (record, commits) => {
+            beforeMutation: canvasPreparation || input.agentAuthored ? (record, commits) => {
+                claimAgentEdit(record);
                 if (canvasPreparation) {
                     const ownerCanvasId = this.episodeInfo(episodeId).canvasId;
                     if (ownerCanvasId !== canvasPreparation.projectId) throw new Error("布局准备画布不属于当前制作对象");

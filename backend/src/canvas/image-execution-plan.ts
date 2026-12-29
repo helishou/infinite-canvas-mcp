@@ -18,6 +18,7 @@ import {
 } from "./model-workflow.js";
 
 export type CanvasImageGenerationInput = {
+  executionOnly?: boolean;
   projectId?: string;
   nodeId?: string;
   sourceNodeId?: string;
@@ -144,6 +145,7 @@ export class CanvasImagePlanner {
       if (!legacy.ok && legacy.reason === "unsupported") throw new Error(workflowResolutionMessage(legacy));
       return { executor: "engine-image", input: normalized, engine: engineTarget };
     }
+    if (input.executionOnly) throw new Error("EXECUTION_ONLY_ROUTE_UNVERIFIED: 请选择支持纯执行的固定引擎工作流");
     if (usesWorkflowExecutor(aiConfig, selectedModel)) {
       const resolved = resolveWorkflowBindingForModel(
         aiConfig,

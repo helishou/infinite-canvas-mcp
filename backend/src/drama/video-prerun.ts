@@ -50,6 +50,7 @@ export type PrerunVideoGeometry = {
 };
 
 export type PrerunEngineCheck = {
+    blockerCode?: string;
     model: string;
     status: "verified_model" | "missing" | "unverified" | "incompatible";
     resolvedModel?: string;

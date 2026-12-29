@@ -23,7 +23,7 @@ export function dispatchScope(renders: readonly JobRow[], read: ReadPayload) {
     const standalone = (job: JobRow) => {
         if (job.kind !== "segment_video" || !isActive(job) || !job.episode_id) return false;
         const data = read(job);
-        if (runOperation(data)) return false;
+        if (runOperation(data) || scopes.some(scope => (read(scope).episodeRun as {executionOnly?:boolean} | undefined)?.executionOnly === true && isActive(scope))) return false;
         // The explicit admission survives a restart. Legacy manual rows are
         // admissible only if they were written during this scope, target a member,
         // and the original run is no longer attached.

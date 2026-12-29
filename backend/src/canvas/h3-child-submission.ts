@@ -195,7 +195,7 @@ export class H3ChildSubmission {
                     taskId: String(previousChildId || selectedH3Take(previous)?.taskId || "") } : undefined;
             const continuationIntent = segment.videoContinuation === true || continuationSource
                 ? { saveLatent: segment.videoContinuation === true, ...(continuationSource ? { source: continuationSource } : {}) } : undefined;
-            const request = { model: selectedVideoModel, prompt, seconds, ...(continuationIntent ? { continuation: continuationIntent } : {}), ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
+            const request = { model: selectedVideoModel, prompt, seconds, ...(input.executionOnly ? { executionOnly: true } : {}), ...(continuationIntent ? { continuation: continuationIntent } : {}), ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
                 workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({

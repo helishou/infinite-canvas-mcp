@@ -44,6 +44,7 @@ export type EngineModelInfo = {
     capability?: string;
     driver?: string;
     dynamicRouting?: boolean;
+    executionOnlyAllowed?: boolean;
     fields: WorkflowField[];
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
@@ -85,6 +86,7 @@ export type EngineTaskLivePreview = {
 
 export type EngineImageRequest = {
     model: string;
+    executionOnly?: boolean;
     prompt?: string;
     fields: Record<string, unknown>;
     /** data URL 或 http(s) 地址，按工作流图片槽位顺序。 */
@@ -97,6 +99,7 @@ export type EngineImageRequest = {
 
 export type EngineVideoRequest = {
     model: string;
+    executionOnly?: boolean;
     expectedWorkflowRevision?: string;
     continuation?: { mode: "video" | "latent"; save_latent: boolean; source_task_id?: string; source_video?: string };
     requestId?: string;
@@ -207,18 +210,21 @@ export class CanvasEngineClient {
         return this.request<unknown>(`/v1/models/${encodeURIComponent(name)}?omni_reference_budget=1`, { cache: "no-store", redirect: "error" });
     }
 
-    async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
+    async modelInfo(name: string, videoPlan?: { referenceCount: number; executionOnly?: boolean; image?: boolean }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; execution_only?: {allowed?: boolean;textCalls?: number}; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             video_size?: unknown; run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
-        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
+        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?${videoPlan.image ? "" : "video_workflow_plan=1&"}reference_count=${videoPlan.referenceCount}${videoPlan.executionOnly ? "&executionOnly=1" : ""}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
         if (!body || typeof body.id !== "string" || !body.id.trim()
             || (body.workflow_revision != null && !(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision)))) {
             throw new EngineRequestError("执行引擎返回的模型或工作流版本标识无效", 502);
         }
+        const executionOnlyAllowed = body.execution_only?.allowed === true && body.execution_only?.textCalls === 0 && body.routing_mode !== "llm";
+        if (videoPlan?.executionOnly && !executionOnlyAllowed) throw new EngineRequestError("当前执行引擎未确认纯执行能力，请更新引擎或选择固定工作流", 409, undefined, undefined, false, "execution_only_workflow_unverified");
         return {
             id: body.id,
+            ...(executionOnlyAllowed ? {executionOnlyAllowed} : {}),
             title: body.title,
             ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
@@ -288,6 +294,7 @@ export class CanvasEngineClient {
             ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId } } : {}),
             body: JSON.stringify({
                 model: request.model,
+                ...(request.executionOnly === true ? { executionOnly: true } : {}),
                 ...(expected ? { expected_workflow_revision: expected } : {}),
                 prompt: request.prompt,
                 fields: request.fields,
@@ -298,6 +305,7 @@ export class CanvasEngineClient {
                 ...(request.firstFrame ? { first_frame: request.firstFrame } : {}),
                 ...(request.lastFrame ? { last_frame: request.lastFrame } : {}),
                 ...request.nativeVideo,
+                ...(request.executionOnly && !request.nativeVideo?.negative_prompt?.trim() ? {negative_prompt:undefined} : {}),
                 ...(request.seconds ? { seconds: request.seconds } : {}),
                 ...(request.size ? { size: request.size } : {}),
             }),
@@ -384,6 +392,7 @@ export class CanvasEngineClient {
             method: "POST",
             body: JSON.stringify({
                 model: request.model,
+                ...(request.executionOnly === true ? { executionOnly: true } : {}),
                 prompt: request.prompt,
                 fields: request.fields,
                 ...(request.images?.length ? { images: request.images } : {}),

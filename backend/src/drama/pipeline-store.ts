@@ -1,3 +1,4 @@
+import { agentEpisodeHeld, holdAgentEpisode, releaseAgentEpisode, creativeJobBlockers } from "./execution-only.js";
 /**
  * 全自动流水线持久化（对齐影策 drama_jobs / drama_productions 状态记录）。
  *
@@ -127,9 +128,9 @@ const accountOccupancySql = `(
  * candidate is usable. Old work remains in place; claim-time guards are SQL
  * predicates so that a scheduler reading an older QueueIndex cannot race it. */
 export const manualScriptPending = (job: JobRow, payload: Record<string, unknown>) =>
-    job.kind === "script" && (job.status === "awaiting_review" || Boolean(payload.manualRescriptId)
+    job.kind === "script" && payload.agentExecutionHeld !== true && (job.status === "awaiting_review" || Boolean(payload.manualRescriptId)
     && ["queued", "running", "failed"].includes(job.status));
-const pendingManualSql = (alias: string) => `${alias}.kind='script'
+const pendingManualSql = (alias: string) => `${alias}.kind='script' AND COALESCE(json_extract(${alias}.payload_json,'$.agentExecutionHeld'),0)=0
     AND (${alias}.status='awaiting_review' OR (${alias}.status IN ('queued','running','failed')
     AND json_type(${alias}.payload_json,'$.manualRescriptId')='text'))`;
 const replaySql = `(kind='segment_video' AND json_type(payload_json,'$.videoSubmission')='object')
@@ -307,6 +308,8 @@ export class PipelineStore {
 
     enqueuePlanned(input: Parameters<PipelineStore["enqueue"]>[0]): boolean {
         return this.transactionally(() => {
+            if (this.scopedRenders(input.dramaId).some(row => (this.jobPayload(row).episodeRun as {executionOnly?:boolean})?.executionOnly === true)) return false;
+            if (input.episodeId && this.agentEpisodeHeld(input.episodeId)) return false;
             if (this.manualRescriptScope(input.dramaId) || (input.episodeId && this.db.prepare(`
                 SELECT 1 FROM drama_pipeline_jobs AS script WHERE drama_id=? AND episode_id=? AND ${pendingManualSql("script")} LIMIT 1
             `).get(input.dramaId, input.episodeId))) return false;
@@ -331,6 +334,12 @@ export class PipelineStore {
         // the exact stable-target owner read through the existing claim UPDATE.
         if (!this.db.isTransaction) return this.transactionally(() => this.claimById(id, observed, accountLimit, pipelineRevision));
         const candidate = this.job(id);
+        if (candidate && !this.authorizedAgentJob(candidate)) return;
+        if (candidate) {
+            const scopes = this.scopedRenders(candidate.drama_id);
+            if (scopes.some(row => (this.jobPayload(row).episodeRun as {executionOnly?:boolean})?.executionOnly === true)
+                && !dispatchScope(scopes, row => this.jobPayload(row)).allows(candidate)) return;
+        }
         const peers = candidate?.status === "queued" && ["segment_prompt", "segment_video"].includes(candidate.kind) && candidate.episode_id
             ? this.listEpisodeSegmentJobs(candidate.drama_id, candidate.episode_id) : [];
         const readPayload = (row: JobRow) => this.jobPayload(row);
@@ -420,6 +429,17 @@ export class PipelineStore {
         return !!this.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE episode_id=? AND stage='render' AND status IN ('queued','running')").get(episodeId);
     }
 
+    agentEpisodeHeld(episodeId: string) { return agentEpisodeHeld(this.db, episodeId); }
+    holdAgentEpisode(episodeId: string) { holdAgentEpisode(this.db, episodeId); }
+    releaseAgentEpisode(episodeId: string) { releaseAgentEpisode(this.db, episodeId); }
+    creativeJobBlockers(episodeId: string) { return creativeJobBlockers(this.db, episodeId); }
+
+    private authorizedAgentJob(job: JobRow) {
+        if (!job.episode_id || !this.agentEpisodeHeld(job.episode_id)) return true;
+        const data = this.jobPayload(job);
+        return (job.kind === "segment_video" || job.kind === "render") && (data.episodeRun as {executionOnly?:boolean} | undefined)?.executionOnly === true;
+    }
+
     scopedRenders(dramaId: string) {
         return this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND stage='render' AND json_extract(payload_json,'$.episodeOnly')=1 ORDER BY created_at")
             .all(dramaId) as JobRow[];
@@ -429,7 +449,10 @@ export class PipelineStore {
     resumeWholeDrama(dramaId: string) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-            for (const row of this.scopedRenders(dramaId)) this.setJobRecovery(row.id, { episodeOnly: undefined });
+            for (const row of this.scopedRenders(dramaId)) {
+                if ((this.jobPayload(row).episodeRun as {executionOnly?:boolean}|undefined)?.executionOnly===true) throw new Error("EXECUTION_ONLY_ACTIVE: 不得扩展已登记执行范围，请先结束该批次");
+                this.setJobRecovery(row.id, { episodeOnly: undefined });
+            }
             this.setStatus(dramaId, "running", null);
             this.db.exec("COMMIT");
         } catch (error) {

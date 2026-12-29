@@ -88,6 +88,7 @@ export const canvasGenerationCommandSchema = z
   .object({
     mode: z.enum(["text", "image", "video", "audio"]),
     operation: z.enum(["generate", "h3-run"]).optional(),
+    executionOnly: z.boolean().optional(),
     projectId: z.string().optional(),
     nodeId: z.string().optional(),
     /** 生成结果节点与参考配置节点分离时，指定本次生成的源节点。 */

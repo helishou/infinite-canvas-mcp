@@ -10,7 +10,7 @@ import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 
 /** Inspect the same configured engine/model as video dispatch. No prompt, credentials, reference media,
  * or graph is returned in diagnostics. Never use a generation POST (including dry_run) for discovery. */
-export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiConfig: unknown) {
+export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiConfig: unknown, executionOnly = false) {
     const lookups = new Map<string, Promise<EngineModelInfo>>();
     await Promise.all(segments.map(async segment => {
         const model = (segment.model || "").trim();
@@ -33,6 +33,7 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
         }
         const target = resolveVideoEngineTarget(aiConfig, model);
         if (!target) {
+            if (executionOnly) { probe.status = "incompatible"; probe.blockerCode = "EXECUTION_ONLY_ROUTE_UNVERIFIED"; fail("执行模式需要已核验的固定工作流"); return; }
             if (segment.resolutionIntent) {
                 probe.status = "incompatible";
                 fail(`当前模型没有可核对的 ${segment.resolutionIntent.tier} 分辨率能力，请选择支持的模型或跟随默认`);
@@ -62,8 +63,8 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
         let lookup = lookups.get(key);
         if (!lookup) {
             const client = new CanvasEngineClient(target.baseUrl, target.token, 5_000);
-            lookup = client.modelInfo(target.model, { referenceCount }).catch(async error => {
-                if (error instanceof EngineRequestError && error.code === "workflow_revision_unavailable") {
+            lookup = client.modelInfo(target.model, { referenceCount, ...(executionOnly ? {executionOnly:true} : {}) }).catch(async error => {
+                if (!executionOnly && error instanceof EngineRequestError && error.code === "workflow_revision_unavailable") {
                     const catalog = await client.modelInfo(target.model);
                     if (catalog.dynamicRouting) return catalog;
                 }
@@ -75,7 +76,8 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
         try { info = await lookup; }
         catch (error) {
             const status = error instanceof EngineRequestError ? error.status : 0;
-            if (status === 404) { probe.status = "missing"; fail("目标执行引擎找不到所选模型或其工作流（HTTP 404）"); }
+            if (executionOnly && error instanceof EngineRequestError && error.code?.toLowerCase().startsWith("execution_only")) { probe.status = "incompatible"; probe.blockerCode = error.code.toUpperCase(); fail("执行模式无法证明此工作流不调用文字模型，请选择固定且可直接执行的工作流"); }
+            else if (status === 404) { probe.status = "missing"; fail("目标执行引擎找不到所选模型或其工作流（HTTP 404）"); }
             else if (status === 401 || status === 403) fail(`目标执行引擎拒绝读取模型工作流（HTTP ${status}），请检查渠道权限`);
             else {
                 if (!status || status === 429 || status >= 500) probe.retryable = true;
@@ -84,6 +86,7 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             return;
         }
         if (info.dynamicRouting) {
+            if (executionOnly) { probe.status = "incompatible"; probe.blockerCode = "EXECUTION_ONLY_LLM_ROUTE_REQUIRED"; fail("请明确选择固定工作流，执行模式禁止文字模型选流"); return; }
             probe.status = "unverified";
             probe.resolvedModel = info.id;
             warn("动态模型将在提交时根据实际素材及提示词选择工作流，当前未核验具体槽位、分辨率和执行引擎");

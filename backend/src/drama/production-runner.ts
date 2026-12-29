@@ -950,6 +950,7 @@ export class EpisodeProductionRunner {
                     task = this.stores.tasks.get(started.taskId);
                 }
                 if (!task) throw new Error("生成任务未持久化");
+                if (target.command.executionOnly===true && task.input.executionOnly!==true) throw new Error("EXECUTION_ONLY_RECEIPT_MISMATCH: 批次原回执不是纯执行");
                 for (const member of chain) run = await this.recordTask(run, member.segmentId ? "h3" : "image", member.id, task.id,
                     { projectId: snapshot.canvasId, nodeId: member.nodeId, segmentId: member.segmentId });
                 try {

@@ -1,3 +1,4 @@
+import { agentEpisodeHeld } from "./execution-only.js";
 import { captureCanvasInputs, effectiveTargetInput, inputHash } from "./canvas-inputs.js";
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { buildPublishedProductionClip, clipInputHash, CLIP_PROJECTION_FIELDS } from "./clip-inputs.js";
@@ -24,6 +25,11 @@ export class NativeProductionGeneration {
         private canvases: EpisodeProductionService, private events: BackendEventBus) {}
     private service(owner: NativeProductionTarget["owner"]) { return owner.kind === "episode" ? this.episodes : this.canvases; }
     prepare(command: CanvasGenerationCommand): { command: CanvasGenerationCommand; context?: NativeProductionTarget; executionProject?: import("../db.js").CanvasProject; executionDefaults?: Record<string, unknown> } {
+        if (command.projectId) {
+            const episode = this.db.getDramaEpisodeByCanvasId(command.projectId);
+            if (episode && agentEpisodeHeld(this.db.db, episode.id) && command.executionOnly !== true)
+                throw new Error("EXECUTION_ONLY_MODE_REQUIRED: 本集由当前 Agent 主导，请使用明确的纯执行任务，避免后台隐式改写");
+        }
         if (!command.projectId || !command.nodeId || !["image", "video"].includes(command.mode)) return { command };
         if (command.inputBasis !== "published") return this.prepareCanvas(command);
         const owner = productionCanvasContext(this.db, command.projectId).owner;

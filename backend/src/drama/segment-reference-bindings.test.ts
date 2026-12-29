@@ -458,3 +458,16 @@ test("Chinese reference normalization leaves literal dialogue untouched", () => 
     assert.deepEqual(alignPromptPictures("按参考图1拍摄。<d>请看看参考图9和参考图1</d>", 1),
         { text: "按<Picture 1>拍摄。<d>请看看参考图9和参考图1</d>", warnings: [] });
 });
+
+test("explicit Agent shot cast and props stay empty despite names in the authored visual text", () => {
+    const {source,director}=fixture();
+    const explicit={...source,subject_registry:[
+        {id:"S",kind:"scene",entityRef:{id:"ENV_A",kind:"scene"},pictureBindings:[{id:"scene",assetId:SCENE_A,sourceNode:{nodeId:"scene"},provides:["environment"],defaultFor:["environment"]}]},
+        {id:"Voice",kind:"character",entityRef:{id:"CHAR_2",kind:"character"},pictureBindings:[{id:"voice",assetId:CHAR_2,sourceNode:{nodeId:"voice"},provides:["identity"],defaultFor:["identity"]}]}
+    ]};
+    const shot={id:"s",scene_id:"ENV_A",referenceAuthority:"explicit",characters:[],offscreen_character_ids:["CHAR_2"],visual:"崇良的油纸伞已拿走。远处传来蟒妻声音。",
+        subject_usages:[{subjectId:"S",presentation:"state_context",referencePurpose:["environment"]},{subjectId:"Voice",presentation:"offscreen_voice",pictureBindingMode:"explicit",pictureBindingIds:[]}]};
+    const result=deriveSegmentReferenceBindings(explicit,{...director,shotInputs:{s:{sceneAssetId:SCENE_A,assetIds:[]}}},"clip",["s"],[shot]);
+    assert.deepEqual(result.bindings.map(b=>b.assetId),[SCENE_A]);
+    assert.deepEqual(result.referencesByShot.s,[1]);
+});

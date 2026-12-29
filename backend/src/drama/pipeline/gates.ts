@@ -112,11 +112,11 @@ export class QueueIndex {
                 pendingVideos: 0, pendingImages: [], lateAssets: [], segmentJobs: [],
             };
             this.episodes.set(id, state);
-            if (job.kind === "script" && (job.status === "awaiting_review" ||
+            if (job.kind === "script" && payload.agentExecutionHeld !== true && (job.status === "awaiting_review" ||
                 (payload.manualRescriptId && ["queued", "running", "failed"].includes(job.status)))) state.pendingScript = job;
             const segmentId = String(payload.segmentId || "");
             if (job.kind === "segment_prompt" || job.kind === "segment_video") state.segmentJobs.push(job);
-            if (job.stage === "segment_prompt" && segmentId && !payload.directWrite) {
+            if (job.stage === "segment_prompt" && segmentId && !payload.directWrite && payload.agentExecutionHeld !== true) {
                 const previous = state.writers.get(segmentId);
                 if (!previous || compareSegmentJobs(job, previous) > 0)
                     state.writers.set(segmentId, job);
@@ -333,7 +333,8 @@ export class QueueIndex {
         if (job.episode_id && payload.episodeId && job.episode_id !== payload.episodeId) {
             return block("input", "作业分集与当前制作段不匹配，请在当前 Clip 重新发起生成");
         }
-        const blocked = this.videoPromptBlock(episodeId, state, segmentId);
+        const strict = (payload.episodeRun as {executionOnly?:boolean}|undefined)?.executionOnly===true;
+        const blocked = strict ? undefined : this.videoPromptBlock(episodeId, state, segmentId);
         if (blocked) return blocked;
         const dependencies = this.videoDependencies(episodeId);
         const dependency = dependencies.get(segmentId);

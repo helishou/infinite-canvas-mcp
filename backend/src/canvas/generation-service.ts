@@ -109,6 +109,8 @@ export class CanvasGenerationService {
                 }
             }
         }
+        if (command.executionOnly && existing && existing.input.executionOnly !== true) throw new Error("EXECUTION_ONLY_RECEIPT_MISMATCH: 原任务非纯执行");
+        if (command.executionOnly && !["image","video"].includes(command.mode)) throw new Error("EXECUTION_ONLY_CREATIVE_CALL: 纯执行不允许文字或音频创作");
         const prepared = options?.productionManaged ? { command } : this.productionObserver?.prepare(command) || { command };
         if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject || (key && (prepared.command.mode === "audio" || options?.h3BatchTargets))) {
             prepared.command = { ...prepared.command, params: { ...prepared.command.params, canvasCallerHash: callerHash, canvasProductionTarget: prepared.context || null } };
@@ -156,6 +158,8 @@ export class CanvasGenerationService {
             return this.startH3(command, frozen, Boolean(h3BatchTargets || command.segmentIds?.length || keyedSelection), expectedWorkflowRevisions);
         }
         validateLoopGenerationCommand(command, command.projectId ? this.stores.projects.get(command.projectId) : null);
+        if (command.executionOnly && command.model && (resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model)
+            || requiresBrowserProvider(this.stores.settings?.get?.("ai.config"), command))) throw new Error("EXECUTION_ONLY_ROUTE_UNVERIFIED: 浏览器脚本执行不提供纯执行证明");
         const script = command.model ? resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model) : "";
         if (script) {
             if (!this.browserScript) throw new Error("浏览器脚本执行器未初始化");
@@ -190,6 +194,7 @@ export class CanvasGenerationService {
         if (!command.projectId || (!command.nodeId && !command.nodeIds?.length)) throw new Error("H3 生成缺少 projectId 或节点 ID");
         const input = {
             projectId: command.projectId,
+            ...(command.executionOnly ? {executionOnly: true} : {}),
             ...(command.nodeId ? { nodeId: command.nodeId } : {}),
             ...(command.nodeIds?.length ? { nodeIds: command.nodeIds } : {}),
             ...(command.endSegmentId ? { endSegmentId: command.endSegmentId } : {}),

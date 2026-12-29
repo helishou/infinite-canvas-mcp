@@ -281,6 +281,73 @@ export function alignStoryboardSceneAssets(
         if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
     }
 
+    // Directly authored rows explicitly specify who is visible, voice-only,
+    // and which physical environment/props are required. Resolve stable IDs
+    // into the existing Subject contract; missing or ambiguous identity must
+    // be actionable before saving, while missing media remains preflight work.
+    for (const shot of asRows(source.shots).filter(row => row.referenceAuthority === "explicit" && shots.some(raw => raw.id === row.id))) {
+        const input = asRecord(director.shotInputs[asText(shot.id)]);
+        const fail = (kind: string, key: string): never => {
+            throw new Error(`AUTHORED_REFERENCE_IDENTITY: 镜头 ${shot.title || shot.id} 的 ${kind} ${key} 未登记或身份不唯一；请先登记明确稳定 ID`);
+        };
+        const subjectFor = (kind: "character" | "scene" | "prop", key: string) => {
+            const matchingPlans = planRows.filter(plan => asText(plan.kind || plan.asset_kind) === kind
+                && [asText(plan.id || plan.asset_id), asText(plan.entity_id || plan.entityId)].includes(key));
+            const entityIds = new Set(matchingPlans.map(plan => asText(plan.entity_id || plan.entityId || plan.id || plan.asset_id)));
+            const exact = subjectRows.filter(subject => subject.kind === kind && asText(subject.id) === key);
+            const candidates = exact.length ? exact : subjectRows.filter(subject => subject.kind === kind &&
+                (asText(asRecord(subject.entityRef).id) === key || entityIds.has(asText(asRecord(subject.entityRef).id))));
+            if (candidates.length > 1) fail(kind, key);
+            if (candidates.length === 1) return candidates[0];
+            const registry = kind === "character" ? asRows(source.character_registry) : kind === "scene" ? registryRows : [];
+            const entityId = registry.some(row => asText(row.id) === key) ? key : entityIds.size === 1 ? [...entityIds][0] : "";
+            if (!entityId || subjectRows.some(subject => asText(subject.id) === entityId)) fail(kind, key);
+            const plan = matchingPlans.length === 1 ? matchingPlans[0] : undefined;
+            const assetId = asText(plan?.id || plan?.asset_id);
+            const ownerAsset = asRecord(asRecord(director.assets)[assetId]);
+            const shared = asRecord(plan?.sharedSource);
+            const projectId = asText(shared.sourceProjectId || ownerAsset.projectId || canvasId), nodeId = asText(shared.sourceNodeId || ownerAsset.nodeId);
+            const purpose = kind === "character" ? "identity" : kind === "scene" ? "environment" : "prop";
+            const subject = {
+                id: entityId, kind, entityRef: { ownerKind: ctx.owner.kind, ownerId: ctx.owner.id, kind: kind === "prop" ? "asset" : kind, id: entityId },
+                pictureBindings: assetId && projectId && nodeId ? [{
+                    id: `pb-${entityId}`, assetId, sourceNode: { projectId, nodeId },
+                    selection: { mode: "node_selection" }, provides: [purpose], retain: [], exclude: [], applicableState: {}, defaultFor: [purpose],
+                }] : [],
+            };
+            subjectRows.push(subject);
+            return subject;
+        };
+        const usages: Array<Record<string,unknown>> = [];
+        const add = (kind: "character" | "scene" | "prop", key: string, presentation: "visible" | "offscreen_voice" | "state_context") => {
+            const subject = subjectFor(kind, key);
+            const old = usages.find(usage => usage.subjectId === subject.id);
+            if (old && old.presentation !== presentation) fail(kind, key);
+            if (!old) usages.push({ subjectId: subject.id, presentation, pictureBindingMode: presentation === "offscreen_voice" ? "explicit" : "default",
+                pictureBindingIds: [], referencePurpose: presentation === "offscreen_voice" ? [] : [kind === "character" ? "identity" : kind === "scene" ? "environment" : "prop"] });
+            return asText(asRecord(subject.entityRef).id);
+        };
+        shot.characters = [...new Set((shot.characters || []).map((id: string) => add("character", id, "visible")))];
+        shot.offscreen_character_ids = [...new Set((shot.offscreen_character_ids || []).map((id: string) => add("character", id, "offscreen_voice")))];
+        const sceneKey = asText(input.sceneAssetId || shot.scene_id);
+        const sceneEntity = add("scene", sceneKey, "state_context");
+        const scenePlans = planRows.filter(plan => asText(plan.kind || plan.asset_kind) === "scene" && asText(plan.entity_id || plan.entityId) === sceneEntity);
+        const selectedScenePlan = scenePlans.find(plan => asText(plan.id || plan.asset_id) === sceneKey) || (scenePlans.length === 1 ? scenePlans[0] : undefined);
+        input.sceneAssetId = selectedScenePlan ? asText(selectedScenePlan.id || selectedScenePlan.asset_id) : sceneEntity;
+        // Preserve exact asset ID (used by the rest of the production system);
+        // resolve a Subject/entity ID into a unique formal asset, never name-match.
+        input.assetIds = [...new Set((input.assetIds || []).map((key: string) => {
+            const entityId = add("prop", key, "visible");
+            const candidates = planRows.filter(plan => asText(plan.kind || plan.asset_kind) === "prop"
+                && [entityId, key].includes(asText(plan.entity_id || plan.entityId || plan.id || plan.asset_id)));
+            const direct = planRows.find(plan => asText(plan.kind || plan.asset_kind) === "prop" && asText(plan.id || plan.asset_id) === key);
+            const plan = direct || (candidates.length === 1 ? candidates[0] : undefined);
+            if (!plan) fail("prop", key);
+            return asText(plan!.id || plan!.asset_id);
+        }))];
+        shot.subject_usages = usages;
+    }
+
     source.asset_plan = planRows;
     source.scene_registry = registryRows;
     source.subject_registry = subjectRows;

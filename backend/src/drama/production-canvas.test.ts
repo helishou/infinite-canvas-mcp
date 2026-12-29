@@ -4469,3 +4469,101 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     }
 
 });
+
+test("agent direct authored blank episode preserves full source, explicit references, timed dialogue and batch prompts through MCP and HTTP", async t => {
+    const f=fixture(t);
+    f.episode=new EpisodeProductionService(f.db,f.events,f.directory);
+    let wakes=0;
+    const app=express(); app.use(express.json());
+    app.get("/plugins/mcp", (_req,res)=>res.json({ok:true,plugins:[]}));
+    app.post("/mcp/observability/events", (_req,res)=>res.json({ok:true}));
+    const runner=new EpisodeProductionRunner(f.episode,f.stores,{} as CanvasGenerationService);
+    registerDramaProductionRoutes(app,f.episode,runner,undefined,f.events,undefined,()=>{wakes++;});
+    const server=app.listen(0,"127.0.0.1"); await once(server,"listening");
+    const url=`http://127.0.0.1:${(server.address() as any).port}`;
+    const routes=registerBackendMcpHttpRoutes(app,{url,token:"fixture",port:0,origins:[]});
+    const client=new Client({name:"agent-direct-test",version:"1"});
+    t.after(async()=>{await client.close();await routes.closeAll();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    await client.connect(new StreamableHTTPClientTransport(new URL(url+"/mcp?profile=full")));
+    const call=async(name:string,value:Record<string,unknown>)=>{
+        const result:any=await client.callTool({name,arguments:{kind:"episode",id:"ep",...value}});
+        return {error:result.isError===true,value:JSON.parse(result.content[0].text)};
+    };
+    const post=async(value:unknown)=>{
+        const response=await fetch(url+"/drama/episodes/ep/production/ops",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(value)});
+        return {status:response.status,body:await response.json() as any};
+    };
+    const init=await call("production_edit",{operationId:"author-init",expectedRevision:f.episode.get("ep").revision,editOnly:true,agentAuthored:true,ops:[
+        {type:"set_director_brief",brief:"原创测试：静默展示空房间，然后谈话"},
+        {type:"patch_director_source",entity:"environment",id:"ROOM",patch:{name:"屋内",description:"石墙、木桌"}},
+        {type:"patch_director_source",entity:"scene",id:"SC1",patch:{scene_name:"屋内",text:"空房间。甲推门，甲说你好。乙画外说再见。"}},
+        {type:"set_director_scene_environment",sceneId:"SC1",environmentId:"ROOM"},
+        {type:"patch_director_source",entity:"character",id:"A",patch:{name:"甲",description:"旅行者"}},
+        {type:"patch_director_source",entity:"character",id:"B",patch:{name:"乙",description:"远方声音"}},
+        {type:"create_manual_director_asset",assetPlan:{id:"CUP",kind:"prop",asset_name:"茶杯",version:"v1",description:"白瓷",purpose:"道具",depends_on:[],status:"planned"},assetCard:{id:"CUP",asset_id:"CUP",asset_kind:"prop",asset_version:"v1",prompt:"白瓷茶杯",references:[]}},
+    ]});
+    assert.equal(init.error,false,JSON.stringify(init));
+    const start=f.episode.get("ep").revision;
+    assert.equal(f.db.getSetting("drama.agent.executionOnly.ep"),true);
+    const storyboard={operationId:"direct-story",expectedRevision:start,chapterId:"test-ch",timingPolicy:"authored",executionMode:"T2VA",clipSeconds:8,
+        scene:{sourceSceneId:"SC1",environmentId:"ROOM",beats:[
+            {title:"空镜",action:"甲留下茶杯，空房间，窗外雨声。",seconds:3,audio:"环境雨声",characterIds:[],propIds:[]},
+            {title:"动镜",action:"甲推门进入，轻放茶杯。",seconds:5,characterIds:["A"],propIds:["CUP"]},
+            {title:"对话",action:"甲转头倾听，乙不出镜。",seconds:6,characterIds:["A"],offscreenCharacterIds:["B"],dialogues:[
+                {speaker:"甲",text:"你好。",localStartFrame:0,localEndFrame:70},
+                {speaker:"乙",text:"再见。",voiceover:true,localStartFrame:72,localEndFrame:144},
+            ]},
+        ]}};
+    const preview=await call("production_write_storyboard",{...storyboard,dryRun:true});
+    assert.equal(preview.error,false,JSON.stringify(preview));assert.equal(f.episode.get("ep").revision,start);
+    const storyboardFile=path.join(f.directory,"authored-storyboard.json");
+    fs.writeFileSync(storyboardFile,JSON.stringify({...storyboard,dryRun:true}));
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const cli=await promisify(execFile)(process.execPath,[path.resolve(import.meta.dirname,"../../../canvas-agent/dist/canvas-cli.js"),
+        "episode","write-storyboard","--episode","ep","--input",storyboardFile],
+        {env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}});
+    assert.equal(JSON.parse(cli.stdout).dryRun,true);
+    assert.equal(f.episode.get("ep").revision,start);
+    const result=await call("production_write_storyboard",storyboard);
+    assert.equal(result.error,false,JSON.stringify(result));
+    const d=f.episode.get("ep").draft.director!, src=d.source as Record<string,any>;
+    assert.equal(f.episode.get("ep").revision,start+1);
+    assert.deepEqual(src.shots.map((shot:any)=>shot.duration_frames),[72,120,144]);
+    assert.deepEqual(src.shots.map((shot:any)=>shot.characters),[[],["A"],["A"]]);
+    assert.deepEqual(src.shots[0].subject_usages.map((usage:any)=>usage.presentation),["state_context"]);
+    assert.deepEqual(src.shots[1].subject_usages.map((usage:any)=>usage.presentation),["visible","state_context","visible"]);
+    assert.deepEqual(src.shots[2].subject_usages.map((usage:any)=>usage.presentation),["visible","offscreen_voice","state_context"]);
+    assert.deepEqual(src.utterances.map((line:any)=>[line.text,line.voiceover,line.start.localFrame,line.end.localFrame]),[
+        ["你好。",false,0,70],["再见。",true,72,144],
+    ]);
+    const replay=await call("production_write_storyboard",storyboard);
+    assert.equal(replay.value.replayed,true,JSON.stringify(replay));
+    assert.equal(f.episode.get("ep").revision,start+1);
+    // Actual formal H3 prompt editing, through the same public API, in one
+    // revision. No text service is configured on this fixture.
+    const groups=f.episode.get("ep").draft.clipGroups;
+    assert.equal(groups.length,2);
+    const promptFor=(index:number)=>index===0?h3Prompt("An empty room.\n[Shot 2] The visitor sets down a cup."):h3Prompt("The visitor says <d>[Chinese]你好。</d> The distant voice says <d>[Chinese]再见。</d>");
+    const batch={operationId:"direct-prompts",expectedRevision:start+1,editOnly:true,agentAuthored:true,
+        ops:groups.map((group,index)=>({type:"set_director_clip_prompt",shotId:group.shotIds[0],prompt:promptFor(index),confirmed:true}))};
+    const saved=await post(batch);assert.equal(saved.status,200,JSON.stringify(saved.body));
+    const active=f.episode.get("ep");
+    assert.equal(active.revision,start+2);
+    const project=f.db.getCanvasProject(f.episode.episodeInfo("ep").canvasId!)!;
+    for(const [index,group] of active.draft.clipGroups.entries()){
+        const node=(project.nodes as any[]).find(node=>node.id===group.nodeId);
+        assert.equal(node.metadata.segments.find((segment:any)=>segment.id===group.segmentId).prompt,promptFor(index));
+    }
+    assert.equal(wakes,0);
+    assert.equal(f.stores.tasks.list().length,0);
+    const now=new Date().toISOString();
+    const existing=f.db.db.prepare("SELECT 1 FROM drama_pipelines WHERE drama_id='drama'").get();
+    if(!existing) f.db.db.prepare("INSERT INTO drama_pipelines(drama_id,status,review_mode,media_mode,revision,created_at,updated_at) VALUES('drama','running','auto','automatic',0,?,?)").run(now,now);
+    f.db.db.prepare("INSERT INTO drama_pipeline_jobs(id,drama_id,episode_id,kind,stage,status,priority,attempt,dedupe_key,label,payload_json,attempts_json,created_at,updated_at) VALUES('old-job','drama','ep','script','script','running',0,1,'old-job','old-job','{}','[]',?,?)").run(now,now);
+    const blocked=await post({operationId:"agent-stale-old-job",expectedRevision:start+2,editOnly:true,agentAuthored:true,
+        ops:[{type:"patch_director_source",entity:"shot",id:src.shots[0].id,patch:{visual:"must not overwrite"}}]});
+    assert.notEqual(blocked.status,200);assert.match(JSON.stringify(blocked.body),/EXECUTION_ONLY_OLD_JOB_PENDING/);
+    assert.equal(f.episode.get("ep").revision,start+2);
+    assert.equal(wakes,0);assert.equal(f.stores.tasks.list().length,0);
+});

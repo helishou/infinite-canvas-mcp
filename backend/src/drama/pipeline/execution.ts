@@ -145,7 +145,7 @@ export function classifyFailure(message: string, attempt: number): Outcome {
         return { action: "failed", message };
     }
     if (message.startsWith("SEGMENT_REVIEW_CHANGED:")) return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
-    if (message.startsWith("SEGMENT_VIDEO_PREFLIGHT_REJECTED:")) return { action: "failed", message };
+    if (/^(?:EXECUTION_ONLY_|SEGMENT_VIDEO_PREFLIGHT_REJECTED:)/.test(message)) return { action: "failed", message };
     if (message.startsWith("PROMPT_SUBMISSION_UNVERIFIED:")) return { action: "failed", message };
     if (message.startsWith("ASSET_SCAN_REVIEW_REQUIRED:") || message.startsWith("SHARED_IMAGE_REVIEW_REQUIRED:") || message.startsWith("STORYBOARD_DEMAND_INVALID:") || message.startsWith("REFERENCE_BINDINGS_OVER_LIMIT:") || message.startsWith("STORYBOARD_REFERENCE_LIMIT:")) return { action: "failed", message };
     if (/(?:^|HTTP 409 [^\n]*: )(?:ASSET_COVERAGE_(?:AMBIGUOUS|UNRESOLVED|INCOMPLETE)|SHARED_SOURCE_(?:AMBIGUOUS|CONFLICT|UNVERIFIED|SELECTION_STALE)):/u.test(message)) return { action: "failed", message };

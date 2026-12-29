@@ -26,7 +26,7 @@ export type StudioToolName = keyof typeof studioToolSchemas;
 
 export const studioToolDescriptions: Record<StudioToolName, string> = {
     drama_pipeline_status: "只读读取剧目全自动流水线状态：运行/暂停状态、分集作业、闸门与失败计数。jobs 默认每页 20 条、最多 100 条，用 cursor 续读并给出 totalJobs 与 nextCursor；传 episodeId 仅回该集作业和段级数据，总体计数仍为整部剧目。段级明细（每集每段的提示词/视频记录）默认只回 segmentJobsSummary 的数量与状态分布，需要逐段核对时显式传 segmentJobs:true。手动重试使用同一失败行的 jobId（jobs 中为 id）及 retryVersion。页面「制作」tab 的进度与待处理卡片同源；不启动、不暂停、不生成。",
-    drama_pipeline_control: "控制剧目制作流水线。先读 drama_pipeline_status；start 可指定 episodes、reviewMode、mediaMode、options；resume(scope=current|drama) 为显式恢复；pause 保持人工暂停。approve 必须携带当前 episodeReadiness.review 对应 kind、expectedFingerprint 和稳定 operationId，仅在用户确认当前内容后提交；revoke 撤销审批。generate_episode 带稳定 UUID operationId 和出片参数；generate_segments 指定 segmentIds；cancel_job 使用同一作业的 jobId 和段凭据 stopVersion；retry_job 使用 retryVersion；retry_failed、release、options、rewrite_prompts 均与制作台同源。单独的产出操作不解除整剧人工暂停。不要用整剧启动代替局部任务。",
+    drama_pipeline_control: "制作流水线与制作台同源。先读 drama_pipeline_status。start 为后台自动制作；resume/pause 为显式恢复/暂停。approve 仅在用户确认后携带当前 review 凭证；revoke 撤销审批。generate_episode 提交 UUID operationId 与出片参数，当前 Agent 创作请设 executionOnly=true；generate_segments 仅指定目标段；cancel_job/retry_job 使用当前作业凭据。不用整剧启动代替局部任务。",
     drama_rescript_episode: "仅登记指定剧目与分集的改编候选；保留旧制作稿和成片到新拆镜完成。可传 instruction、model 和本集 options。改编阶段的临时执行范围仅限本集候选，不自动放行其他制作。",
     drama_get_script_review: "读取待审改编候选及当前稿正文、operationId 和 reviewToken；只读，不发起模型请求。",
     drama_resolve_script_review: "仅在明确核对候选后 apply 或 decline；使用原候选的 episodeId、jobId、operationId、reviewToken，冲突重新读取，不自动采纳。",

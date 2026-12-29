@@ -105,6 +105,7 @@ export const deliverySchema = z.object({
     resolution: z.enum(DRAMA_VIDEO_RESOLUTION_TIERS).optional(),
     aspectRatio: z.enum(DRAMA_VIDEO_ASPECT_RATIOS).optional(),
     forceRegenerate: z.boolean().default(false),
+    executionOnly: z.boolean().optional().describe("Use saved inputs; no background writing or LLM routing."),
 }).strict();
 export const segmentSelectionSchema = z.object({
     episodeId: z.string().min(1),

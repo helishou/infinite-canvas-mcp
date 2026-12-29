@@ -103,6 +103,7 @@ export function matchesVideoTask(submission: VideoSubmission, task: unknown): bo
     return row.id === command.idempotencyKey && row.kind === "canvas-h3-run"
         && input.projectId === command.projectId && input.nodeId === command.nodeId
         && input.segmentId === command.segmentId
+        && (input.executionOnly === true) === (command.executionOnly === true)
         && (!submission.groupMembers || JSON.stringify(input.segmentIds) === JSON.stringify(command.segmentIds))
         && matchesExpectedWorkflowRevisions(command.expectedWorkflowRevisions, input.expectedWorkflowRevisions);
 }

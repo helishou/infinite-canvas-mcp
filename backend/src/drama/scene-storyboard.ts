@@ -7,7 +7,7 @@ import { removeShotContent } from "./shot-edit.js";
 import { inheritClipReferencePolicy } from "./clip-reference-policy.js";
 
 type Row = Record<string, any>;
-type Replacement = { sceneId: string; shots: Row[]; segments: Row[]; shotInputs: Record<string, unknown> };
+type Replacement = { sceneId: string; shots: Row[]; segments: Row[]; shotInputs: Record<string, unknown>; utterances?: Row[] };
 const AUTO_BOUNDARY_REASONS = new Set([
     CROSS_SCENE_CUT_REASON,
     "Separate authored Shot coverage changes camera or viewpoint; carry no latent frames across this edge.",
@@ -234,7 +234,47 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
     const overlong = changedOverlongClips(director.source, {...source,shots:nextShotArray,segments:nextSegmentArray});
     if (overlong.length) reject("CLIP_DURATION_OUT_OF_RANGE", overlong.map(({id,seconds})=>`Clip ${id} 时长 ${seconds.toFixed(2)} 秒超过 15 秒上限，请拆段`).join("；"));
     const removedIds = new Set([...ownedIds].filter(id => !newIds.has(id)));
+    // Agent-authored lines include an explicit canonical utterance set in the
+    // scene command; retain all other scene speech and reject cross-owner IDs.
+    // A replace can retain Shot IDs, so removed-Shot cleanup alone is not enough.
+    let authoredSpeech: Row[] | undefined;
+    if (op.utterances !== undefined) {
+        const oldOwnedSpeech = new Set(ownedShots.flatMap(shot => rows(shot.utterance_refs).map(ref => String(ref.utteranceId))));
+        const foreignSpeech = new Set(oldShots.filter(shot => !ownedIds.has(String(shot.id)))
+            .flatMap(shot => rows(shot.utterance_refs).map(ref => String(ref.utteranceId))));
+        if ([...oldOwnedSpeech].some(id => foreignSpeech.has(id))) reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", "旧对白跨场次；无法只替换本场");
+        const kept = rows(source.utterances).filter(line => !oldOwnedSpeech.has(String(line.id)));
+        const occupied = new Set(kept.map(line => String(line.id)));
+        const byId = new Map<string, Row>();
+        for (const line of op.utterances) {
+            const id = String(line.id || "");
+            if (!id || occupied.has(id) || foreignSpeech.has(id) || byId.has(id)
+                || !newIds.has(String(line.start?.shotId)) || line.start?.shotId !== line.end?.shotId)
+                reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", `对白 ${id} 不唯一、跨镜或不属于本场`);
+            byId.set(id, line);
+        }
+        const seen = new Set<string>();
+        for (const shot of newShots) {
+            const lines = rows(shot.utterance_refs).map(ref => {
+                const id = String(ref.utteranceId), line = byId.get(id);
+                if (!line || seen.has(id) || String(line.start.shotId) !== String(shot.id) || ref.role !== "speaker"
+                    || ref.localStartFrame !== line.start.localFrame || ref.localEndFrame !== line.end.localFrame
+                    || ref.textStart !== 0 || ref.textEnd !== Array.from(String(line.text)).length)
+                    reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", `镜头 ${shot.id} 白话引用无效或非逐字覆盖`);
+                seen.add(id);
+                // Agent-direct scene inputs use names as the authored display
+                // text. Explicit ID resolution remains available through setShotUtterances.
+                return { speaker: line.speakerName, text: line.text };
+            });
+            const sourceLines = rows(shot.dialogues).map(line => ({ speaker: line.speaker, text: line.text }));
+            if (canonicalProduction(lines) !== canonicalProduction(sourceLines))
+                reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", `镜头 ${shot.id} 的对白与正式声音事件不一致`);
+        }
+        if (seen.size !== byId.size) reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", "新对白没有被完整引用");
+        authoredSpeech = [...kept, ...structuredClone(op.utterances)];
+    }
     if (removedIds.size) removeShotContent(source, removedIds);
+    if (authoredSpeech) source.utterances = authoredSpeech;
     source.shots = nextShotArray;
     source.segments = nextSegmentArray;
     for (const id of ownedIds) delete next.shotInputs[id];
@@ -267,6 +307,13 @@ export function rebuildDirectorSceneStoryboard(director: DirectorProduction, op:
     if (!scene) reject("SCENE_STORYBOARD_SCENE_NOT_FOUND", `剧本场次未登记：${op.sceneId}`);
     const ownedIds = new Set(scene.shotIds.map(String));
     if (ownedIds.size) {
+        if (op.utterances !== undefined) {
+            const ownedSpeech = new Set(rows(source.shots).filter(shot => ownedIds.has(String(shot.id)))
+                .flatMap(shot => rows(shot.utterance_refs).map(ref => String(ref.utteranceId))));
+            if (rows(source.shots).some(shot => !ownedIds.has(String(shot.id))
+                && rows(shot.utterance_refs).some(ref => ownedSpeech.has(String(ref.utteranceId)))))
+                reject("SCENE_STORYBOARD_UTTERANCE_SCOPE", "旧对白跨场次；无法只重建本场");
+        }
         const dropped = rows(source.segments).filter(segment => ids(segment.shot_ids).some(id => ownedIds.has(id)));
         if (dropped.some(segment => ids(segment.shot_ids).some(id => !ownedIds.has(id)))) reject("SCENE_STORYBOARD_SCOPE", "场次 Clip 跨场次");
         const droppedSegments = new Set(dropped.map(segment => String(segment.id)));

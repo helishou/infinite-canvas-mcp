@@ -35,7 +35,9 @@ export class ImageProviders {
     const references = executionImageInputs(input);
     // 预检要走本次「参考图张数 + 提示词」真实路由到的那条流，而不是 /v1/models 的
     // 0 图默认详情（全能模型那条是文生图流，0 图槽）——否则带参考图会被误拦。
-    const info = await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
+    const info = input.executionOnly ? await engine.modelInfo(workflowName, { referenceCount: references.length, executionOnly: true, image: true })
+      : await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
+    if (input.executionOnly && info.dynamicRouting) throw new Error("EXECUTION_ONLY_LLM_ROUTE_REQUIRED: 请选择固定工作流");
     // channelId routes the Canvas request, not a workflow field. Keep the
     // stored channel identity in the task, but never send it as a node input.
     const { channelId: _routingChannel, ...workflowParams } = input.params || {};
@@ -59,6 +61,7 @@ export class ImageProviders {
       const size = resolveImageSize(input);
       const started = await engine.generateImages({
         model: workflowName,
+        ...(input.executionOnly ? { executionOnly: true } : {}),
         prompt: input.prompt,
         fields: fieldValues,
         images,

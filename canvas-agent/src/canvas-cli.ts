@@ -10,14 +10,14 @@ import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
         const v=args[i];
         if(!v.startsWith("--")){position.push(v);continue;}
         if(Object.hasOwn(flags,v))throw new Error("Repeated flag: "+v);
-        if(v==="--edit-only")flags[v]=true;
+        if(v==="--edit-only" || v==="--agent-authored" || v==="--execution-only")flags[v]=true;
         else {const value=args[++i];if(!value||value.startsWith("--"))throw new Error("Missing "+v);flags[v]=value;}
     }
     return {position,flags};
@@ -31,7 +31,7 @@ export async function runCanvasCli(args:string[]) {
     const owner=()=>({kind:"episode" as const,id:flag("--episode")});
     if(position[0]==="media"&&position[1]==="fetch"){allowed(["--storage-key","--sha256","--out"],2);return fetchWorkspaceMedia(api,flag("--storage-key"),flag("--sha256"),flag("--out"));}
     if(position[0]==="diff"){allowed([],2);return diffEpisode(position[1]);}
-    if(position[0]==="apply"){allowed(["--edit-only"],2);if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");return applyEpisode(api,position[1]);}
+    if(position[0]==="apply"){allowed(["--edit-only","--agent-authored"],2);if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");return applyEpisode(api,position[1],flags["--agent-authored"]===true);}
     if(position[0]==="project"&&position[1]==="checkout"){
         allowed(["--drama","--dir","--episodes"],2);
         const episodeIds=flags["--episodes"]?flag("--episodes").split(",").map(id=>id.trim()):undefined;
@@ -50,8 +50,8 @@ export async function runCanvasCli(args:string[]) {
     }
     if(position[0]==="episode"){
         if(position[1]==="deliver"){
-            allowed(["--drama","--episode","--operation-id","--model","--resolution","--aspect-ratio"],2);
-            const delivery=deliverySchema.parse({operationId:flag("--operation-id"),
+            allowed(["--drama","--episode","--operation-id","--model","--resolution","--aspect-ratio","--execution-only"],2);
+            const delivery=deliverySchema.parse({operationId:flag("--operation-id"),...(flags["--execution-only"]?{executionOnly:true}:{}),
                 ...(flags["--model"]?{model:flag("--model")}:{}) ,
                 ...(flags["--resolution"]?{resolution:flag("--resolution")}:{}) ,
                 ...(flags["--aspect-ratio"]?{aspectRatio:flag("--aspect-ratio")}:{}) });
@@ -71,6 +71,13 @@ export async function runCanvasCli(args:string[]) {
         }
         if(position[1]==="inspect"){allowed(["--episode"],2);return inspectEpisode(api,owner());}
         if(position[1]==="checkout"){allowed(["--episode","--dir"],2);return checkoutEpisode(api,owner(),flag("--dir"));}
+        if(position[1]==="write-storyboard"){
+            allowed(["--episode","--input"],2);
+            const input=JSON.parse(readFileSync(flag("--input"),"utf8"));
+            if(!input||typeof input!=="object"||Array.isArray(input)||Object.hasOwn(input,"kind")||Object.hasOwn(input,"id"))
+                throw new Error("Storyboard file cannot override the episode owner");
+            return executeProductionTool(api,"production_write_storyboard",{...input,...owner(),timingPolicy:"authored"});
+        }
         if(position[1]==="inspect-visual"){
             allowed(["--episode","--target","--basis","--model"],2);
             const input=directorVisualInspectionInput.parse({targetId:flag("--target"),basis:flag("--basis"),model:flag("--model")});
@@ -101,10 +108,10 @@ export async function runCanvasCli(args:string[]) {
         }
         if(position[1]==="preflight"){allowed(["--episode"],2);return api.get("/drama/episodes/"+encodeURIComponent(owner().id)+"/prerun?includeAll=true");}
         if(position[1]==="run"){
-            allowed(["--episode","--run-id","--revision","--targets"],2);
+            allowed(["--episode","--run-id","--revision","--targets","--execution-only"],2);
             const runId=flag("--run-id"),expectedRevision=Number(flag("--revision")),targets=flag("--targets").split(",");
             if(!Number.isSafeInteger(expectedRevision)||expectedRevision<0||targets.some(t=>!t.trim()))throw new Error("Invalid revision or targets");
-            return executeProductionTool(api,"production_start_run",{...owner(),runId,idempotencyKey:runId,expectedRevision,targets,inputBasis:"canvas",scope:"selected"});
+            return executeProductionTool(api,"production_start_run",{...owner(),runId,idempotencyKey:runId,expectedRevision,targets,inputBasis:"canvas",scope:"selected",...(flags["--execution-only"]?{executionOnly:true}:{})});
         }
         if(position[1]==="results"){
             allowed(["--episode"],2);
