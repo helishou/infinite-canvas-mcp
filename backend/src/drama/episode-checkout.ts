@@ -54,7 +54,7 @@ export type EpisodeCheckout = {
     sourceTextBasis:string;archived:boolean;sourceHash:string|null;settings:EpisodeProductionData["settings"];
     scriptScenes:Record<string,any>[];storyBeats:EpisodeProductionData["storyBeats"];assets:Record<string,Record<string,any>[]>;
     shots:Record<string,any>[];segments:Record<string,any>[];utterances:Record<string,any>[];ledger:unknown;
-    clips:CheckoutClip[];totalClips:number;selectedClips:number;mediaSubmitted:false;checkoutFingerprint:string;
+    clips:CheckoutClip[];totalClips:number;selectedClips:number;finalResource:unknown;mediaSubmitted:false;checkoutFingerprint:string;
 };
 export function readEpisodeCheckout(service: EpisodeProductionService, id: string, targetIds?: string[]): EpisodeCheckout {
     const db = service.storageDatabase();
@@ -96,6 +96,7 @@ export function readEpisodeCheckout(service: EpisodeProductionService, id: strin
             segments:rows(source?.segments).filter(row=>wanted.has(String(row.id))),
             utterances:rows(source?.utterances),ledger:source?.ledger,
             clips,totalClips:numbering.clips.length,selectedClips:clips.length,
+            finalResource:current.draft.director?.workflow.finalResource??(episode?.finalResource?{storageKey:episode.finalResource}:null),
             mediaSubmitted:false as const,
         };
         return {...body,checkoutFingerprint:inputHash(body)};

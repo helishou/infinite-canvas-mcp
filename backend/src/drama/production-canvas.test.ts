@@ -4179,6 +4179,8 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     app.get("/plugins/mcp",(_req,res)=>res.json({ok:true,plugins:[]}));
     app.post("/mcp/observability/events",(_req,res)=>res.json({ok:true}));
     registerDramaProductionRoutes(app,f.episode,runner,undefined,f.events,undefined,()=>{reopened++;});
+    const {registerDramaManagementHttpRoutes}=await import("../server/drama-management-http-routes.js");
+    registerDramaManagementHttpRoutes(app,{db:f.db,stores:f.stores,events:f.events,renameEpisodeTitle:undefined});
     const server=app.listen(0,"127.0.0.1");await once(server,"listening");
     const url="http://127.0.0.1:"+(server.address() as any).port;
     const routes=registerBackendMcpHttpRoutes(app,{url,token:"fixture",port:0,origins:[]});
@@ -4241,6 +4243,9 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");
     const {fileURLToPath}=await import("node:url");const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
     const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,...args],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},maxBuffer:4*1024*1024})).stdout);
+    const project=await invoke(["project","inspect","--drama","drama"]);
+    assert.equal(project.project.drama.name,"Drama");assert.equal(project.production.total,2);
+    assert.equal(project.assetCoverage.coverage.dramaId,"drama");
     const workspace=path.join(f.directory,"cli-workspace");
     assert.equal((await invoke(["episode","checkout","--episode","ep","--dir",workspace])).editableClips,9);
     fs.writeFileSync(path.join(workspace,"clips/001/prompt.md"),directPromptForMerge("CLI 第一段"));

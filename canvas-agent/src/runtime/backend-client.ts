@@ -153,6 +153,7 @@ export class BackendClient {
   /** 读请求 15s；写请求按耗时预算放宽，避免把仍在进行的写误报为超时。 */
   private timeoutFor(method: string, path: string): number {
     if (method === "GET") return 15_000;
+    if (/\/final\/recompose$/.test(path)) return 330_000;
     if (/\/production\/ops|\/compile|apply-compilation|scene-work/.test(path)) return 90_000;
     return 30_000;
   }

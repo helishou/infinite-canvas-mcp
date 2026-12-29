@@ -24,6 +24,7 @@ import { registerAudioTranscribeRoutes } from "./server/audio-transcribe-routes.
 import { registerAgentRuntimeRoutes } from "./server/agent-runtime-routes.js";
 import { H3RunPlanner } from "./canvas/h3-run-planner.js";
 import { FinalComposer } from "./drama/final-composer.js";
+import { registerDramaFinalComposeRoutes } from "./server/drama-final-compose-routes.js";
 import { startFinalComposition } from "./drama/final-compose-trigger.js";
 import { createAgentRuntime } from "@basketikun/canvas-agent/runtime/agent-runtime";
 import { HermesAgent, isHermesThread } from "@basketikun/canvas-agent/agent/hermes-agent";
@@ -331,15 +332,7 @@ async function startBackendHttpServer() {
     }),
   });
   // 手动兜底入口：前端「合成成品」或诊断可显式触发（默认只在确实过期时动手，force=true 强制）。
-  app.post("/drama/episodes/:episodeId/final/recompose", async (req, res) => {
-    try {
-      if (pipelineStore.episodeRenderPending(req.params.episodeId)) return void res.status(409).json({ ok: false, error: "本集已在流水线排队合成" });
-      const result = await finalComposer.recomposeIfStale(req.params.episodeId, { force: (req.body as Record<string, unknown> | undefined)?.force === true });
-      res.json({ ok: result.status !== "failed", ...result });
-    } catch (error) {
-      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
-    }
-  });
+  registerDramaFinalComposeRoutes(app, pipelineStore, finalComposer);
   markStartupStage("beforeHermes");
   const productionHermes = new HermesAgent(runtime.stores.settings, config.url, config.token);
   // 无状态文本调用（script/outline/topic/grouping/translation/prompts 的 structured，onThread 不落盘）

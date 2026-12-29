@@ -342,3 +342,26 @@ test("automatic composition rejects a same-size substituted final before recordi
     assert.equal(f.state.final?.storageKey,"video:old-final");
     assert.equal(f.state.edits.length,0);
 });
+
+test("CLI render reuses the same manual selected-media compositor; no forced recomposition",async t=>{
+    const f=fixture(t);
+    const composer=new FinalComposer(f.deps);
+    const express=(await import("express")).default;
+    const {registerDramaFinalComposeRoutes}=await import("../server/drama-final-compose-routes.js");
+    const {once}=await import("node:events");
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const app=express();app.use(express.json());
+    let pipelinePending=true;
+    registerDramaFinalComposeRoutes(app,{episodeRenderPending:()=>pipelinePending},composer);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async()=>JSON.parse((await promisify(execFile)(process.execPath,[cli,"episode","render","--episode","ep"],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:"http://127.0.0.1:"+(server.address() as any).port,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}})).stdout);
+    await assert.rejects(invoke,/本集已在流水线排队合成/);assert.equal(f.state.runCalls.length,0);
+    pipelinePending=false;
+    assert.equal((await invoke()).status,"composed");
+    assert.deepEqual(f.state.runCalls[0].videos,["video:seg-new"]);
+    assert.equal((await invoke()).reason,"not-stale");
+    assert.equal(f.state.runCalls.length,1);
+});

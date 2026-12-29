@@ -58,6 +58,7 @@ npx -y @basketikun/canvas-agent
 After building the Canvas Agent package, use the installed `canvas` command (or `node canvas-agent/dist/canvas-cli.js` in a checkout). Uses the same Backend HTTP API and configured Backend token as the Agent.
 
 ```sh
+canvas project inspect --drama <stable-drama-id>
 canvas episode inspect --episode <stable-episode-id>
 canvas episode checkout --episode <stable-episode-id> --dir ./ep06
 canvas diff ./ep06
@@ -66,6 +67,7 @@ canvas episode preflight --episode <stable-episode-id>
 canvas episode results --episode <stable-episode-id>
 canvas episode review --episode <stable-episode-id>
 canvas episode submission --episode <stable-episode-id> --target <stable-segment-id>
+canvas episode render --episode <stable-episode-id>
 ```
 
 The workspace is a checkout of the authoritative SQLite data, not another data store. Edit `clips/*/prompt.md`; other context files are read-only in this first release. Checkout never overwrites existing files. Apply is an atomic edit-only operation, not generation; pending requests retain the original operation ID and exact payload on connection loss, and a successful local receipt prevents accidental duplicate applies. After success, use a new directory for another checkout. A rejected concurrent change must be reviewed against a fresh checkout.
@@ -80,4 +82,4 @@ canvas run pause --episode <stable-episode-id> --run-id <stable-run-id>
 canvas run resume --episode <stable-episode-id> --run-id <stable-run-id>
 ```
 
-Watch uses Backend event notifications and rechecks the original durable batch, with no periodic status polling. Retain the run ID during reconnect; the CLI need not remain open. The review command reads static director diagnostics and explicitly unreviewed semantic/visual evidence. Submission reads the exact current selected take receipt, not the last attempt. Pause and resume address the original batch and do not alter whole-drama authorization. No media is copied into the workspace. The initial version does not edit storyboard or asset JSON, do automatic semantic review, or start whole-drama work.
+Watch uses Backend event notifications and rechecks the original durable batch, with no periodic status polling. Retain the run ID during reconnect; the CLI need not remain open. Render explicitly requests existing selected-media composition through the same Backend service. It does not regenerate missing Clips or widen a paused drama. The project command returns project summary, shared identity catalog and the first episode page. The review command reads static director diagnostics and explicitly unreviewed semantic/visual evidence. Submission reads the exact current selected take receipt, not the last attempt. Pause and resume address the original batch and do not alter whole-drama authorization. No media is copied into the workspace. The initial version does not edit storyboard or asset JSON, do automatic semantic review, or start whole-drama work.
