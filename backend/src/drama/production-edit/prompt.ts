@@ -28,7 +28,7 @@ function validateEditablePromptReferences(project: Record<string, unknown>, segm
     return authoredPromptForWrite(compiled, { projectId: String(project.id), nodeId, segmentId: String(segment.id) });
 }
 
-type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory" | "storyboardPromptBase">;
+type WriteContext = Pick<EditContext, "canvasId" | "canvasRevisionAtStart" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory" | "storyboardPromptBase">;
 type PromptOp = Op<"set_director_clip_prompt">;
 
 function promptTarget(draft: EpisodeProductionData, op: PromptOp, ctx: WriteContext) {
@@ -58,9 +58,10 @@ export function writeClipPrompt(
     // （mergeDirectorInput / hasManualProjectionEdits）识别为人工改动并保留该 prompt。
     const canvasId = ctx.canvasId();
     let project = canvasId ? ctx.db.getCanvasProject(canvasId) : undefined;
-    // canvasRevision 可选：省略时跳过乐观锁（confirmed 显式覆盖 + prompt 全文自带 + 重复写幂等），
-    // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
-    if (op.canvasRevision !== undefined && (!project || Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+    // Compare every supplied canvas revision with the transaction's external baseline.
+    // Earlier prompt writes in this same SQLite transaction may advance the live canvas
+    // revision; those internal advances do not make sibling writes stale.
+    if (op.canvasRevision !== undefined && (!project || Number(ctx.canvasRevisionAtStart ?? project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
     const group = promptTarget(draft, op, ctx);
     // Only a complete, authorized write by Shot may recover a missing projection.
     // A physical address or a text replacement must keep its original CAS target.

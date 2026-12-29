@@ -18,6 +18,8 @@ export interface EditContext {
     readonly canvasCommits: CanvasCommit[];
     readonly sourceVersion: number;
     readonly productionRevision: number;
+    /** Canvas revision observed before any operations in this production transaction run. */
+    readonly canvasRevisionAtStart?: number;
     hasClipHistory(targetId: string): boolean;
     readonly allowMissingSourceEntityCreate: boolean;
     readonly overwriteCompiledPromptTargets?: ReadonlySet<string>;

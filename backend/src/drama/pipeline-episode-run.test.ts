@@ -468,6 +468,24 @@ test("没登记整集批次也报本集进度：按当前正式段汇总段作�
     } finally { f.close(); }
 });
 
+test("episode_progress reports pause and review-gated queued work", async () => {
+    const f = fixture({ status: "paused" });
+    stubProduction(f.pipeline, segments);
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "paused", reviewMode: "every", mediaMode: "auto", pauseReason: "manual" });
+        const id = `${DRAMA}:${EPISODE}:segment_video:target:seg-a`;
+        f.store.enqueue({ id, dramaId: DRAMA, episodeId: EPISODE, kind: "segment_video", stage: "segment_video", dedupeKey: id,
+            payload: { episodeId: EPISODE, episodeNumber: 4, segmentIndex: 0, segmentId: "seg-a", canvasSegmentId: "canvas-seg-a" } });
+        f.store.listJobs = () => { throw new Error("episode progress must not scan the full drama queue"); };
+        const progress = (await f.pipeline.episodeProgress(DRAMA, EPISODE))!;
+        assert.equal(progress.pipelineState, "paused");
+        assert.equal(progress.paused, true);
+        assert.equal(progress.pauseReason, "manual");
+        assert.equal(progress.waitingForReview, 1);
+        assert.deepEqual(progress.counts, { queued: 1 });
+    } finally { f.close(); }
+});
+
 test("整集跑完后再有段过期：进度按当前段状态报过期，不假装全成功", async () => {
     const f = fixture();
     stubProduction(f.pipeline, segments);

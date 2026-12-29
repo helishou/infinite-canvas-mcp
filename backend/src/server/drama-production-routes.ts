@@ -48,6 +48,7 @@ import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
+import { readProductionContext } from "../drama/production-context.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
 const logger = createLogger("drama-production-routes");
@@ -854,6 +855,17 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             res.json({ ok: true, production: withSegmentState(selected, runtime, req.params.episodeId) });
         } catch (error) { handle(res, error); }
     });
+    if (base === "/drama/episodes/:episodeId/production") router.get(`${base}/context`, (req, res) => {
+        try {
+            const clipIds = req.query.clipIds === undefined ? undefined : z.string().min(1).transform(value => value.split(",").map(id => id.trim())).pipe(
+                z.array(z.string().min(1).max(256)).min(1).refine(ids => new Set(ids).size === ids.length, "clipIds 必须唯一"),
+            ).parse(req.query.clipIds);
+            const production = service.getForRead(req.params.episodeId);
+            const projectId = service.episodeInfo(req.params.episodeId).canvasId || "";
+            const project = projectId ? service.storageDatabase().getCanvasProject(projectId) : null;
+            res.json({ ok: true, context: readProductionContext({ episodeId: production.episodeId, projectId, production, project, clipIds }) });
+        } catch (error) { handle(res, error); }
+    });
     // 真预检：对齐影策 POST /dramas/:id/episodes/:episodeId/jianying-draft/preview。
     // 只读制作稿 + 画布 Clip + media_files + 首字节；不生成 ZIP、不写用户本机路径。
     // 资产库 → 共享画布：把制作稿的资产名称/描述/造型提示词推到共享节点（图片媒体由 adopt 负责）。
@@ -1075,6 +1087,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         } catch (error) { handle(res, error); }
     });
     router.post<Record<string, string>>(base + PRODUCTION_EDIT_SUFFIX, async (req, res) => {
+        const editOnly = req.query.intent === "edit_only";
+        if (req.query.intent !== undefined && (!editOnly || base !== "/drama/episodes/:episodeId/production"
+            || !Array.isArray(req.body?.ops) || !req.body.ops.length
+            || !req.body.ops.every((op: { type?: string } | null) => op?.type === "set_director_clip_prompt"))) {
+            return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "仅分集正文批量保存支持 intent=edit_only" });
+        }
         const startedAt = performance.now();
         let serviceMs: number | undefined;
         const stages: Record<string, number> = {};
@@ -1089,7 +1107,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const serviceStartedAt = performance.now();
             const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
             // A replay restores the committed outcome without scheduling new work.
-            if (!production.replayed && reopenWork) {
+            if (!editOnly && !production.replayed && reopenWork) {
                 try {
                     const owner = service.ownerIdentity(req.params.episodeId);
                     if (owner.kind === "episode" && owner.id === production.episodeId) reopenWork(owner.id);
@@ -1099,6 +1117,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 }
             }
             serviceMs = Math.round(performance.now() - serviceStartedAt);
+            if (editOnly) {
+                res.json({ ok: true, operationId: req.body.operationId, revision: production.revision,
+                    replayed: !!production.replayed, count: req.body.ops.length });
+                if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
+                return;
+            }
             res.json({ ok: true, production: publicProductionRecord(production), targetIdentity: productionIdentity(service.storageDatabase(), req.params.episodeId, production.revision) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
         } catch (error) {

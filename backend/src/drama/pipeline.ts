@@ -6672,7 +6672,8 @@ export class DramaPipeline {
      * 带上它的 operationId。读不到本集制作稿或没有正式段时返回 null（没东西可看，不是 0 段）。
      */
     async episodeProgress(dramaId: string, episodeId: string) {
-        if (!this.store.episodeOwner(dramaId, episodeId)) return null;
+        const owner = this.store.episodeOwner(dramaId, episodeId);
+        if (!owner) return null;
         let segments: Array<Record<string, any>> = [];
         try {
             const production = (await this.getProduction(episodeId)).production as Record<string, any>;
@@ -6680,9 +6681,14 @@ export class DramaPipeline {
             segments = Array.isArray(source.segments) ? source.segments : [];
         } catch { return null; }
         if (!segments.length) return null;
-        const jobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
+        const episodeJobs = this.store.listEpisodeSegmentJobs(dramaId, episodeId);
+        const jobs = videoJobsByTarget(episodeJobs, job => this.store.jobPayload(job));
         const counts: Record<string, number> = {};
+        let waitingForReview = 0;
         let failure: { jobId: string; segmentId: string; retryVersion: string; message: string } | undefined;
+        const queue = this.versionedReview() ? this.queueIndex(episodeJobs) : undefined;
+        const requiresReview = this.segmentReviewGate(dramaId, queue);
+        const pipeline = this.store.get(dramaId);
         for (const segment of segments) {
             const segmentId = String(segment?.id || "");
             const job = segmentId ? jobs.get(segmentId) : undefined;
@@ -6690,6 +6696,7 @@ export class DramaPipeline {
             const status = episodeVideoStatus(rawStatus);
             if (!status) continue;
             counts[status] = (counts[status] ?? 0) + 1;
+            if (job?.status === "queued" && requiresReview(Number(owner.episode_number || 0), episodeId, job)) waitingForReview++;
             if (status === "failed" && job && !failure) failure = { jobId: job.id, segmentId, retryVersion: retryVersion(job), message: String(job.error || "").slice(0, 240) };
         }
         const render = this.store.job(`${dramaId}:${episodeId}:render`);
@@ -6700,6 +6707,10 @@ export class DramaPipeline {
         return {
             ...(registered ? { operationId: episodeRun!.operationId, source: "episode_run" as const } : { source: "episode" as const }),
             episodeId, total: segments.length, counts,
+            pipelineState: pipeline?.status ?? "draft",
+            paused: pipeline?.status === "paused",
+            ...(pipeline?.pause_reason ? { pauseReason: pipeline.pause_reason } : {}),
+            ...(waitingForReview ? { waitingForReview } : {}),
             render: render?.status ?? "none", taskId: render?.task_id ?? null,
             ...(failure ? { firstFailure: failure } : {}),
         };

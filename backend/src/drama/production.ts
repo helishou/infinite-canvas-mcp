@@ -4145,6 +4145,8 @@ export class EpisodeProductionService {
         let priorClip: { project: Record<string, unknown>; clip: Record<string, unknown> } | undefined;
         const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
         const owner = { kind: this.ownerKind, id: episodeId };
+        const initialCanvasId = this.episodeInfo(episodeId).canvasId;
+        const canvasRevisionAtStart = initialCanvasId ? Number(this.db.getCanvasProjectRevision(initialCanvasId)) : undefined;
         if (addressed) {
             // Only a standalone ordinary reference edit carries a compare-and-swap value
             // for both its source policy and the visible Clip. Other edits retain the full fence.
@@ -4190,6 +4192,7 @@ export class EpisodeProductionService {
             ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId,
                 ...(addressed.type === "replace_director_clip_storyboard" ? { storyboardPromptBase: priorClip?.clip } : {}) } : {}),
             productionRevision: record.revision,
+            canvasRevisionAtStart,
             hasClipHistory: targetId => {
                 if (this.ownerKind === "episode" && this.db.db.prepare(
                     "SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' LIMIT 1",

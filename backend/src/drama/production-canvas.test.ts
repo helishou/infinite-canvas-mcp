@@ -3515,39 +3515,120 @@ test("Clip merge and prompt write commit together, with ordered Shot timing and 
     assert.equal(f.stores.tasks.list().length, 0);
 });
 
-test("direct prompt batch rolls back the canvas, episode state and receipt together; replay never re-applies a prompt", async t => {
+test("direct prompt batch rolls back the canvas, episode state and receipt together; replay never re-applies a prompt (nine clip HTTP/CLI intent coverage)", async t => {
     const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     const d = director();
+    const shotIds = Array.from({ length: 9 }, (_, index) => `batch-shot-${index + 1}`);
+    (d.source as any).shots = shotIds.map((id, index) => ({ ...(d.source.shots as any[])[0], id, story_order: index }));
+    (d.source as any).segments = shotIds.map((id, index) => ({ ...(d.source.segments as any[])[0], id: `batch-clip-${index + 1}`, shot_ids: [id] }));
+    d.shotInputs = Object.fromEntries(shotIds.map(id => [id, { assetIds: [], keyframePolicy: "none" as const }]));
+    d.artifacts = [];
     for (const input of Object.values(d.shotInputs)) {
         input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId;
     }
     save(f.episode, "ep", d);
     const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
-    const before = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1", "segment:seg2"], "prepare-direct-write");
+    const before = await runner.prepareTargets("ep", f.episode.get("ep").revision, shotIds.map((_, index) => `segment:batch-clip-${index + 1}`), "prepare-direct-write");
     const canvas = () => f.db.getCanvasProject(projectId)!;
     const state = () => f.db.db.prepare("SELECT * FROM episode_segment_prompt_states WHERE episode_id='ep' ORDER BY segment_id").all();
+    const firstPreparedGroup = before.draft.clipGroups.find(group => group.id === "batch-clip-1")!;
+    f.db.applyCanvasProjectOperations(projectId, Number(canvas().revision), [{ type: "update_h3_segment", nodeId: firstPreparedGroup.nodeId!, segmentId: firstPreparedGroup.segmentId!, patch: {
+        status: "success", resultStorageKey: "video:old-batch-take", referenceBindings: [{ id: "ref-preserved", storageKey: "image:old-reference", enabled: false }],
+    } }], { runtimeWrite: true });
     const oldCanvas = canvas(), oldState = state();
     const observed: number[] = [];
     f.db.onCanvasCommit(commit => observed.push(commit.revision));
-    const first = { type: "set_director_clip_prompt", confirmed: true, shotId: "s1", prompt: directPromptForMerge("新正文一"), allowDirectClipEdit: true, reason: "测试正式片段的原子写回与重放" };
-    const second = { ...first, shotId: "s2", prompt: directPromptForMerge("新正文二") };
-    const operationId = "write-two-prompts";
-    await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId, ops: [first, { ...second, shotId: "missing" }] }), /missing/);
+    const canvasBaseline = Number(oldCanvas.revision);
+    const ops = shotIds.map((shotId, index) => ({ type: "set_director_clip_prompt", confirmed: true, shotId,
+        prompt: directPromptForMerge(`批量正文${index + 1}`), canvasRevision: canvasBaseline,
+        allowDirectClipEdit: true, reason: "测试九段正式片段的原子写回与重放" }));
+    const operationId = "write-nine-prompts";
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId, ops: [...ops.slice(0, 8), { ...ops[8], shotId: "missing" }] }), /missing/);
     assert.deepEqual(canvas(), oldCanvas);
     assert.deepEqual(state(), oldState);
     assert.deepEqual(observed, []);
     assert.equal(f.episode.get("ep").revision, before.revision);
     assert.equal(f.db.db.prepare("SELECT 1 FROM episode_production_operations WHERE operation_id=?").get(operationId), undefined);
 
-    const request = { operationId, expectedRevision: before.revision, ops: [first, second] };
-    const committed = await f.episode.edit("ep", request);
+    const request = { operationId, expectedRevision: before.revision, ops };
+    // A revision that became stale before the transaction starts must remain a real conflict.
+    f.db.applyCanvasProjectOperations(projectId, canvasBaseline, [{ type: "update_h3_segment", nodeId: firstPreparedGroup.nodeId!, segmentId: firstPreparedGroup.segmentId!, patch: { prompt: "external edit" } }], { runtimeWrite: true });
+    const afterExternalEdit = canvas();
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { ...request, operationId: "stale-nine-prompts" }), /画布版本已变化/);
+    assert.deepEqual(canvas(), afterExternalEdit);
+    assert.equal(f.episode.get("ep").revision, before.revision);
+    const app = express(); app.use(express.json());
+    let reopenCalls = 0;
+    registerDramaProductionRoutes(app, f.episode, undefined, undefined, f.events, undefined, () => { reopenCalls++; });
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    const baseUrl = `http://127.0.0.1:${(server.address() as any).port}/drama/episodes/ep/production`;
+    const contextResponse = await fetch(baseUrl + "/context");
+    const initialContext = await contextResponse.json() as any;
+    assert.equal(contextResponse.status, 200);
+    assert.equal(initialContext.context.canvasRevision, Number(afterExternalEdit.revision));
+    assert.equal(initialContext.context.clips.length, 9);
+    const httpRequest = { ...request, ops: initialContext.context.clips.map((clip: any, index: number) => ({
+        type: "set_director_clip_prompt", confirmed: true, shotId: clip.shotId,
+        prompt: directPromptForMerge(`HTTP批量正文${index + 1}`), canvasRevision: initialContext.context.canvasRevision,
+        allowDirectClipEdit: true, reason: "HTTP 九段人工提示词批量编辑测试",
+    })) };
+    const postEditOnly = async () => {
+        const response = await fetch(baseUrl + "/ops?intent=edit_only", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(httpRequest) });
+        return { status: response.status, body: await response.json() as any };
+    };
+    const firstHttp = await postEditOnly();
+    assert.equal(firstHttp.status, 200, JSON.stringify(firstHttp.body));
+    assert.deepEqual(firstHttp.body, { ok: true, operationId, revision: before.revision + 1, replayed: false, count: 9 });
+    assert.equal(reopenCalls, 0, "edit_only must not reopen pipeline work");
+    const committed = f.episode.get("ep");
     const afterCanvas = canvas(), afterState = state(), deltas = [...observed];
     assert.ok(deltas.length >= 2);
-    assert.deepEqual(afterState.map(row => [row.segment_id, row.prompt_status]), [["seg1", "ready"], ["seg2", "ready"]]);
-    assert.equal((await f.episode.edit("ep", request)).revision, committed.revision);
+    assert.equal(afterState.length, 9);
+    assert.ok(afterState.every(row => row.prompt_status === "ready"));
+    const firstAfter = (afterCanvas.nodes as any[]).find(node => node.id === firstPreparedGroup.nodeId)!.metadata.segments.find((item: any) => item.id === firstPreparedGroup.segmentId);
+    assert.equal(firstAfter.resultStorageKey, "video:old-batch-take");
+    assert.deepEqual(firstAfter.referenceBindings, [{ id: "ref-preserved", storageKey: "image:old-reference", enabled: false }]);
+    assert.equal(firstAfter.status, "success");
+    const readbackResponse = await fetch(baseUrl + "/context");
+    const readback = await readbackResponse.json() as any;
+    assert.equal(readback.context.productionRevision, committed.revision);
+    assert.equal(readback.context.clips.length, 9);
+    assert.equal(readback.context.clips[0].prompt, httpRequest.ops[0].prompt);
+    assert.deepEqual(readback.context.clips[0].references, [{ id: "ref-preserved", storageKey: "image:old-reference", enabled: false }]);
+    assert.deepEqual(readback.context.clips[0].selectedResult, { storageKey: "video:old-batch-take" });
+    const replayHttp = await postEditOnly();
+    assert.deepEqual(replayHttp.body, { ok: true, operationId, revision: committed.revision, replayed: true, count: 9 });
+    assert.equal(reopenCalls, 0, "replay must not reopen pipeline work");
     assert.deepEqual(canvas(), afterCanvas);
     assert.deepEqual(state(), afterState);
     assert.deepEqual(observed, deltas);
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-episode-http-"));
+    t.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+    const workspace = path.join(workspaceRoot, "episode");
+    const cli = await import(new URL("../../../scripts/canvas-episode.mjs", import.meta.url).href) as {
+        runEpisode(argv: string[], api: (route: string, body?: unknown) => Promise<any>): Promise<any>;
+    };
+    const api = async (route: string, body?: unknown) => {
+        const response = await fetch(`http://127.0.0.1:${(server.address() as any).port}${route}`, {
+            method: body ? "POST" : "GET", headers: { "content-type": "application/json" },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+        const result = await response.json() as any;
+        if (!response.ok) throw Object.assign(new Error(result.error?.message || result.error || response.statusText), { status: response.status, committed: result.committed });
+        return result;
+    };
+    await cli.runEpisode(["checkout", "ep", workspace], api);
+    for (let index = 0; index < 9; index++) fs.writeFileSync(path.join(workspace, `${String(index + 1).padStart(3, "0")}.md`), directPromptForMerge(`CLI 批量正文${index + 1}`));
+    const cliResult = await cli.runEpisode(["apply", workspace, "--edit-only"], api);
+    assert.equal(cliResult.changed, 9);
+    assert.equal(cliResult.remaining.length, 0);
+    assert.equal(reopenCalls, 0, "CLI edit_only calls must not reopen pipeline work");
+    const cliContextResponse = await fetch(baseUrl + "/context?clipIds=batch-clip-1");
+    const cliContext = await cliContextResponse.json() as any;
+    assert.equal(cliContext.context.clips[0].prompt, directPromptForMerge("CLI 批量正文1"));
+    assert.deepEqual(cliContext.context.clips[0].references, [{ id: "ref-preserved", storageKey: "image:old-reference", enabled: false }]);
+    assert.deepEqual(cliContext.context.clips[0].selectedResult, { storageKey: "video:old-batch-take" });
     assert.equal(f.stores.tasks.list().length, 0);
 });
 
