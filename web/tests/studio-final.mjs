@@ -200,6 +200,16 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);
     await expectShot(1, "video:first", 0);
     const label = panel.locator("[data-studio-preview-label]");
+    const timeline = panel.locator("[data-studio-segment-timeline]");
+    const timelineSegment = n => timeline.locator(`[data-studio-timeline-segment="${n}"]`);
+    assert.equal(await timelineSegment(2).isDisabled(),true,"missing video is a disabled slot, not a shifted segment");
+    assert.equal(await timelineSegment(1).getAttribute("aria-current"),"true");
+    await panel.locator("[data-studio-final-duration]").filter({hasText:/实际片段 5.00 秒/}).waitFor();
+    await timelineSegment(3).click();
+    await expectShot(4,"video:third",0);
+    assert.equal(await timelineSegment(3).getAttribute("aria-current"),"true");
+    await timelineSegment(1).click();
+    await expectShot(1,"video:first",0);
     assert.equal(await label.textContent(), "片段预览 · 第 1 段");
     const blockers = panel.locator("[data-studio-final-blockers]");
     await blockers.locator("summary").click();
@@ -266,6 +276,7 @@ export async function checkStudioFinal(page, origin, theme) {
     await notifyClipChange();
     await panel.getByText("已核对 2/3 段 · 缺片 1 段", { exact: true }).waitFor();
     assert.equal(await compose.isDisabled(), true, "missing archive cannot count as an available video");
+    assert.equal(await timelineSegment(2).isDisabled(),true);
     assert.deepEqual(concat, []);
     select("B", "second");
     await page.reload();
@@ -350,6 +361,13 @@ export async function checkStudioFinal(page, origin, theme) {
     // The same shot seeks the completed video, not the source Clip: (2 + 2 + 1) / 8 * 5s.
     await row(5).press("Enter");
     await expectShot(5, "video:final", 3.125);
+    await panel.locator("[data-studio-final-duration]").filter({hasText:/实际成片 5.00 秒/}).waitFor();
+    await timelineSegment(2).click();
+    await expectShot(3, "video:final", 1.25);
+    assert.equal(await timelineSegment(2).getAttribute("aria-current"),"true");
+    assert.equal(await timeline.locator("[data-studio-timeline-locate]").innerText(),"编辑第 2 段");
+    await timelineSegment(3).click();
+    await expectShot(4, "video:final", 2.5);
     await video.evaluate(el => { el.currentTime = 0.001; });
     await expectShot(1, "video:final", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-complete.png" });

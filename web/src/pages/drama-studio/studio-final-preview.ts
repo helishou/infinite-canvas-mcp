@@ -4,7 +4,7 @@
  * 真值口径：
  * - 镜号按本集正式分镜顺序从 1 编排；时长来自 draft.director.source.shots（duration_frames 按 fps 换算）。
  * - 段边界优先用画布 H3 段视频的实测 duration（与 index.tsx 合成顺序一致），源稿帧数只用于段内分镜比例。
- * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点：整条时间轴按实测时长缩放，避免拼接误差导致高亮漂移。
+ * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点；段内镜头分配及全片比例仍是估算，不冒充模型实际剪辑点。
  * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
  */
 import { buildSegmentTargetIndex } from "./studio-segment-targets";
@@ -16,6 +16,7 @@ export type PreviewClip = {
     nodeId?: string;
     targetId?: string;
     storageKey?: string;
+    outputState?: string;
     /** 分镜计划秒数（无实测时回退）。 */
     duration?: number;
     /** 实际生成时长（媒体归档实测，秒）：段边界按它算，成片切点也按它。 */
@@ -84,6 +85,22 @@ function segmentSec(seg: StudioRow, source: StudioSource): number {
 
 const str = (value: unknown): string =>
     typeof value === "string" || typeof value === "number" ? String(value) : "";
+
+export type FinalPreviewSegment = {
+    segmentIndex: number;
+    start: number;
+    end: number;
+    duration: number;
+    durationSource: "media" | "planned" | "unknown";
+    plannedDuration: number;
+    playable: boolean;
+    firstShot?: number;
+    lastShot?: number;
+};
+
+export function playablePreviewClip(clip: PreviewClip | undefined): boolean {
+    return Boolean(clip?.storageKey?.startsWith("video:") && clip.outputState !== "archive_missing" && clip.outputState !== "none");
+}
 
 type SegmentGroup = {
     segmentIndex: number;
@@ -181,44 +198,50 @@ export function finalPreviewTimeline(
     source: StudioSource,
     clipMedia: readonly PreviewClip[] = [],
     options: { segmentIndex?: number; videoDuration?: number; clipGroups?: unknown } = {},
-): { shots: FinalPreviewShot[]; totalSec: number } {
+): { shots: FinalPreviewShot[]; totalSec: number; segments: FinalPreviewSegment[] } {
     const shots = studioRows(source.shots);
-    if (!shots.length) return { shots: [], totalSec: 0 };
+    if (!shots.length) return { shots: [], totalSec: 0, segments: [] };
     const numberByShot = studioShotNumbers(shots);
     let groups = buildGroups(source, finalClipSlots(source, clipMedia, options.clipGroups));
     let shotOffset = 0;
     if (typeof options.segmentIndex === "number") {
         const picked = groups[options.segmentIndex];
-        if (!picked) return { shots: [], totalSec: 0 };
+        if (!picked) return { shots: [], totalSec: 0, segments: [] };
         // 修改意见按全集镜 key 写回。单段播放器只重置时间，不能把第二段的镜 key 从 0 重编。
         shotOffset = groups.slice(0, options.segmentIndex).reduce((count, group) => count + group.shots.length, 0);
         groups = [picked];
     }
 
-    type TimedGroup = SegmentGroup & { start: number; dur: number; localSecs: number[]; scale: number };
+    type TimedGroup = SegmentGroup & { start: number; dur: number; localSecs: number[]; weights: number[]; weightTotal: number };
     let cursor = 0;
     const timed: TimedGroup[] = groups.map((g) => {
         const localSecs = g.shots.map((sh) => shotSec(sh, source));
         const planned = localSecs.reduce((s, v) => s + v, 0);
         // 优先实际生成时长（媒体实测），没有才用分镜计划秒数；成片按实际时长拼接。
-        const measured = composeClipSeconds(g.clip);
+        const measured = playablePreviewClip(g.clip) ? composeClipSeconds(g.clip) : num(g.clip?.duration);
         const dur = measured > 0 ? measured : (planned > 0 ? planned : g.fallbackSec);
-        const group = { ...g, start: cursor, dur, localSecs, scale: planned > 0 ? dur / planned : 1 };
+        // Unknown shot durations receive an equal average weight, never a
+        // second unbounded share on top of the known shots' full allocation.
+        const knownCount = localSecs.filter(sec => sec > 0).length;
+        const unknownWeight = knownCount ? planned / knownCount : 1;
+        const weights = localSecs.map(sec => sec > 0 ? sec : unknownWeight);
+        const weightTotal = weights.reduce((sum, value) => sum + value, 0);
+        const group = { ...g, start: cursor, dur, localSecs, weights, weightTotal };
         cursor += dur;
         return group;
     });
     const rawTotal = cursor;
     const globalScale = num(options.videoDuration) > 0 && rawTotal > 0 ? num(options.videoDuration) / rawTotal : 1;
     const result: FinalPreviewShot[] = [];
+    const ranges: FinalPreviewSegment[] = [];
     const speakers = speakerRegistryOf(source);
     for (const group of timed) {
         let t = group.start * globalScale;
         let clipTime = 0;
         group.shots.forEach((sh, j) => {
-            const local = group.localSecs[j] > 0
-                ? group.localSecs[j] * group.scale
-                : group.dur / Math.max(1, group.shots.length);
-            const end = t + local * globalScale;
+            const local = j === group.shots.length - 1 ? Math.max(0, group.dur - clipTime)
+                : group.weightTotal > 0 ? group.dur * group.weights[j] / group.weightTotal : 0;
+            const end = j === group.shots.length - 1 ? (group.start + group.dur) * globalScale : t + local * globalScale;
             const lines = utterancesOfShot(source, sh, speakers);
             const cam = (sh.camera || {}) as StudioRow;
             const index = shotOffset + result.length;
@@ -230,7 +253,7 @@ export function finalPreviewTimeline(
                 end,
                 sec: end - t,
                 segmentIndex: group.segmentIndex,
-                clipKey: str(group.clip?.storageKey),
+                clipKey: playablePreviewClip(group.clip) ? str(group.clip?.storageKey) : "",
                 videoKey: str(group.clip?.generationLogId) || str(group.clip?.storageKey),
                 clipLocalStart: group.localSecs.slice(0, j).reduce((s, v) => s + v, 0),
                 clipStart: clipTime,
@@ -249,8 +272,15 @@ export function finalPreviewTimeline(
             t = end;
             clipTime += local;
         });
+        ranges.push({ segmentIndex: group.segmentIndex, plannedDuration: group.localSecs.reduce((sum, n) => sum+n, 0) || group.fallbackSec, start: group.start * globalScale,
+            end: (group.start + group.dur) * globalScale, duration: group.dur,
+            durationSource: playablePreviewClip(group.clip) && num(group.clip?.videoDurationSec) > 0 ? "media" : group.dur > 0 ? "planned" : "unknown",
+            playable: playablePreviewClip(group.clip),
+            firstShot: group.shots.length ? numberByShot.get(group.shots[0]) : undefined,
+            lastShot: group.shots.length ? numberByShot.get(group.shots.at(-1)!) : undefined,
+        });
     }
-    return { shots: result, totalSec: rawTotal * globalScale };
+    return { shots: result, totalSec: rawTotal * globalScale, segments: ranges };
 }
 
 /** 参考视频顶部时间码：mm:ss.mmm。 */
@@ -280,7 +310,9 @@ export function activePreviewShotIndex(
         const shot = shots[i];
         if (clip && (shot.segmentIndex !== clip.segmentIndex || !shot.clipKey)) continue;
         last = i;
-        if (t < previewShotWindow(shot, clip?.duration).end) return i;
+        const window = previewShotWindow(shot, clip?.duration);
+        if (t < window.start) return -1;
+        if (t < window.end) return i;
     }
     return last;
 }
