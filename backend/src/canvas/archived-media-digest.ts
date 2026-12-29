@@ -14,18 +14,16 @@ export function archivedMediaDigest(media: ArchivedMedia | null | undefined): st
     return createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex");
 }
 
-// Legacy selected videos may lack catalog hashes. Cache a bounded stat-versioned
-// fingerprint so polling and seek ranges never reread a large video repeatedly.
-const legacyVideoDigests = new Map<string, string>();
+// Review binds actual bytes, not only a catalog claim. Cache a bounded stat-versioned
+// fingerprint so repeated review reads do not hash the same unchanged video.
+const selectedVideoDigests = new Map<string, string | null>();
 export function selectedVideoArchiveDigest(media: ArchivedMedia | null | undefined): string | null {
     if (!media?.filePath) return null;
     try {
         const stat = fs.statSync(media.filePath);
         if (!stat.isFile() || !stat.size) return null;
-        if (media.sha256) return media.sha256;
-        const key = JSON.stringify([media.filePath, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-        const cached = legacyVideoDigests.get(key);
-        if (cached) return cached;
+        const key = JSON.stringify([media.filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs, media.sha256??null]);
+        if (selectedVideoDigests.has(key)) return selectedVideoDigests.get(key) ?? null;
         const hash = createHash("sha256");
         const fd = fs.openSync(media.filePath, "r");
         try {
@@ -37,11 +35,12 @@ export function selectedVideoArchiveDigest(media: ArchivedMedia | null | undefin
             if (stat.ino !== after.ino || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) return null;
         } finally { fs.closeSync(fd); }
         const digest = hash.digest("hex");
-        if (legacyVideoDigests.size >= 128) {
-            const first = legacyVideoDigests.keys().next().value;
-            if (first) legacyVideoDigests.delete(first);
+        const verified = media.sha256 && media.sha256 !== digest ? null : digest;
+        if (selectedVideoDigests.size >= 128) {
+            const first = selectedVideoDigests.keys().next().value;
+            if (first) selectedVideoDigests.delete(first);
         }
-        legacyVideoDigests.set(key, digest);
-        return digest;
+        selectedVideoDigests.set(key, verified);
+        return verified;
     } catch { return null; }
 }

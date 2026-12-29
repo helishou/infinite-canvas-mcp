@@ -244,7 +244,11 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
         const stat = await fs.promises.stat(media.filePath);
         const key = JSON.stringify([storageKey, media.filePath, stat.size, stat.mtimeMs, stat.ctimeMs, milliseconds]);
         const poster = await videoPosters.get(key, media.filePath, milliseconds);
-        res.setHeader("Cache-Control", "private, max-age=300");
+        if (req.query.reviewSha256 !== undefined && selectedVideoArchiveDigest(stores.media.meta(storageKey)) !== req.query.reviewSha256) {
+          res.setHeader("Cache-Control", "no-store");
+          return void res.status(409).end();
+        }
+        res.setHeader("Cache-Control", req.query.reviewSha256 ? "no-store" : "private, max-age=300");
         res.setHeader("Content-Type", "image/webp");
         res.setHeader("Content-Length", String(poster.length));
         return void res.end(poster);

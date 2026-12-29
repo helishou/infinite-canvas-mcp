@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { archivedMediaDigest } from "./archived-media-digest.js";
+import { archivedMediaDigest, selectedVideoArchiveDigest } from "./archived-media-digest.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
@@ -179,4 +179,16 @@ test("stable authored Picture IDs select composite panels after canonical refere
     assert.deepEqual(compilation.subjectMap.map(ref => [ref.id, ref.ordinal, ref.pictures]), [["scene-river", 1, [2]]]);
     assert.match(compilation.compiledPrompt, /\[Shot 1\] <Picture 1> over the river\.\n\[Shot 2\] <Picture 1> by the bank\./);
     assert.equal(compilation.issues.filter(issue => issue.severity === "error").length, 0);
+});
+
+test("selected video review validates actual bytes even with a retained catalog hash",t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"selected-review-digest-"));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const filePath=path.join(dir,"video.mp4");
+    const original=Buffer.from("video A");
+    fs.writeFileSync(filePath,original);
+    const sha256=createHash("sha256").update(original).digest("hex");
+    assert.equal(selectedVideoArchiveDigest({filePath,sha256}),sha256);
+    fs.writeFileSync(filePath,Buffer.from("video B"));
+    assert.equal(selectedVideoArchiveDigest({filePath,sha256}),null);
+    assert.equal(archivedMediaDigest({filePath,sha256}),sha256,"planning uses its frozen catalog, not review trust");
 });
