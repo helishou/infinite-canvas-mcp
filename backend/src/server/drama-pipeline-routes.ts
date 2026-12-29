@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import {prepareDirectorVisualRepair} from "../drama/director-prompt-audit.js";
+import type {EpisodeProductionService} from "../drama/production.js";
 import { prepareDialogueRepair } from "./clip-dialogue-audit-routes.js";
 import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
 /**
@@ -59,7 +62,7 @@ export function summarizeSegmentJobs(segmentJobs: ReadonlyArray<Record<string, u
     return { total: segmentJobs.length, byStatus, nextRead: { tool: "canvas_next", note: "段级明细请按集读取；此摘要只给数量与状态分布" } };
 }
 
-export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipeline, db?: BackendDatabase) {
+export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipeline, db?: BackendDatabase, production?:EpisodeProductionService) {
     // 一键全自动启动（幂等；影策 create(start:true) 的等价物）
     router.post(pipelineRoute("start"), async (req, res) => {
         const parsed = pipelineRoutes.start.schema.safeParse(req.body || {});
@@ -192,6 +195,22 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const guard=evidence && db ? await prepareDialogueRepair(db,dramaId,parsed.data.episodeId,parsed.data.segmentIds[0],evidence) : undefined;
             res.json({ ok: true, ...await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard) });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+
+    // Explicit visual repair reuses the same scheduler; no duplicate
+    // generation contract or independent runtime is introduced.
+    router.post("/drama/:dramaId/pipeline/segments/visual-repair",async(req,res)=>{
+        try{
+            if(!production||!db)throw new Error("视觉返修入口尚未就绪");
+            const input=z.object({episodeId:z.string().min(1),targetId:z.string().min(1),basis:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body);
+            const dramaId=String(req.params.dramaId);
+            const guard=prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
+            const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis])).digest("hex");
+            res.json({ok:true,...await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis})});
+        }catch(error){
+            const code=(error as {code?:string})?.code;
+            res.status(code==="DIRECTOR_REVIEW_CHANGED"?409:400).json({ok:false,error:error instanceof Error?error.message:String(error),...(code?{code}:{})});
+        }
     });
 
     // 闸门放行（影策 /episodes/:eid/approve）

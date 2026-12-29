@@ -788,6 +788,9 @@ export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, s
     return request<{ ok: true } & DirectorPromptReport>("GET",
         `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
 }
+export function repairDirectorVisualSegment(dramaId:string,episodeId:string,targetId:string,basis:string) {
+    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",`/drama/${encodeURIComponent(dramaId)}/pipeline/segments/visual-repair`,{episodeId,targetId,basis});
+}
 export function inspectDirectorVideo(episodeId:string,input:{targetId:string;basis:string;model:string}) {
     return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-inspection`,input);
 }

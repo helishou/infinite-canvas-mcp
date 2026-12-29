@@ -2,12 +2,13 @@ import { useRef,useState } from "react";
 import { App, Input, Popconfirm } from "antd";
 import {useConfigStore} from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
-import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
-export function StudioVisualReview({episodeId,clip,onSaved}:{episodeId:string;clip:DirectorPromptReport["clips"][number];onSaved:()=>void}){
+import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
+export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onRepairQueued}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onRepairQueued?:()=>void}){
     const {message}=App.useApp();
     const [note,setNote]=useState("");
     const [saving,setSaving]=useState(false);
     const [inspecting,setInspecting]=useState(false);
+    const [repairing,setRepairing]=useState(false);
     const model=useConfigStore(state=>state.config.textModel);
     const pending=useRef<{operationId:string;key:string}|undefined>(undefined);
     const decisionLabel={consistent:"抽样观察一致",needs_repair:"需局部返修",uncertain:"无法确定","not_reviewed":"未审核"};
@@ -30,9 +31,19 @@ export function StudioVisualReview({episodeId,clip,onSaved}:{episodeId:string;cl
         catch(error){message.error(error instanceof Error?error.message:String(error));}
         finally{setInspecting(false);}
     };
+    const repair=async()=>{
+        if(!dramaId||!basis||clip.visualReview!=="needs_repair"||repairing)return;
+        setRepairing(true);
+        try{const result=await repairDirectorVisualSegment(dramaId,episodeId,clip.targetId,basis);message.success(!result.replayed&&result.created?"已登记本段返修":"已存在对应执行请求");onRepairQueued?.();}
+        catch(error){message.error(error instanceof Error?error.message:String(error));}
+        finally{setRepairing(false);}
+    };
     return <div className="mt-2 space-y-2 rounded border border-border p-2 text-xs" data-studio-visual-review>
         <p>人工抽样审核：{decisionLabel[clip.visualReview]}</p>
         {clip.visualReceipt&&<p className="break-words text-muted-foreground">{clip.visualReceipt.note}</p>}
+        {basis&&dramaId&&clip.visualReview==="needs_repair"&&<Popconfirm title="仅按当前保存输入重新生成这一段？" description="这会提交对应段的新生成请求，可能消耗额度。保留历史选片，不解除整剧暂停，不修改提示词。" okText="确认返修本段" onConfirm={()=>void repair()}>
+            <button type="button" disabled={repairing} className="rounded border border-border px-2 py-1 disabled:opacity-50">{repairing?"正在登记…":"返修本段"}</button>
+        </Popconfirm>}
         {basis?<details><summary className="cursor-pointer">对照当前真实参考图，并记录观察</summary>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {clip.reviewReferences?.filter(ref=>ref.verified&&ref.storageKey).map(ref=><figure key={ref.id}><a href={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} target="_blank" rel="noreferrer">

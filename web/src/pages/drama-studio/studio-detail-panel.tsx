@@ -4290,7 +4290,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     </figure>)}
                                 </div>
                             </details>}
-                            <StudioVisualReview key={clip.reviewBasis||clip.targetId} episodeId={ep.id} clip={clip} onSaved={()=>void directorAudit.refetch()} />
+                            <StudioVisualReview key={clip.reviewBasis||clip.targetId} episodeId={ep.id} dramaId={dramaId} clip={clip} onSaved={()=>void directorAudit.refetch()} onRepairQueued={()=>{setDirectorAuditOpen(false);onChanged?.();}} />
                             {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
                         </div>)}
                     </div>}

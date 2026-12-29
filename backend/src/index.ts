@@ -744,7 +744,7 @@ async function startBackendHttpServer() {
   const hermesAuthoring = new HermesAuthoring(runtime.stores, runtime.events, authoringHermes, config.url, config.token);
   registerHermesAuthoringRoutes(app, hermesAuthoring);
   hermesAuthoring.reconcileStartup();
-  registerDramaPipelineRoutes(app, dramaPipeline, runtime.db);
+  registerDramaPipelineRoutes(app, dramaPipeline, runtime.db, episodeProduction);
   // 启动自愈：上一个进程里「同一 Clip 被占用」的熔断终态，以及引擎离线/网络类失败，都会把段级链卡死。
   // 段级视频链是「上一段成功才跑下一段」，不解除就会让整集后面所有段一直显示「排队中，等待调度」。
   try {

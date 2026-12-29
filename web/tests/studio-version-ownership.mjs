@@ -148,6 +148,9 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await review.getByText("人工抽样审核：需局部返修",{exact:true}).waitFor();
     assert.equal(visualWrites.length,1);assert.equal(visualWrites[0].targetId,"A2");assert.equal(visualWrites[0].basis,"a".repeat(64));
     assert.equal(restores.length,0,"review cannot write production or trigger another selection");
+    await review.getByRole("button",{name:"返修本段",exact:true}).click();
+    await page.getByText("仅按当前保存输入重新生成这一段？",{exact:true}).waitFor();
+    await page.locator(".ant-popconfirm").getByRole("button",{name:/取消|Cancel/}).click();
     await audit.locator("xpath=ancestor::*[@role='dialog']").locator(".ant-modal-close").click();
     const open = async (n, id) => {
         await page.getByRole("button", { name: "打开第 " + n + " 段" }).click();

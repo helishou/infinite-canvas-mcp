@@ -173,3 +173,20 @@ export function saveDirectorVisualReview(service:EpisodeProductionService,episod
         return {receipt,replayed:false,mediaSubmitted:false as const};
     }catch(error){if(db.db.isTransaction)db.db.exec("ROLLBACK");throw error;}
 }
+
+
+/** Reuse the existing selected-segment scheduler's last synchronous admission
+ * guard. The review is never an authorization to generate, nor an automatic
+ * repair instruction. The user must explicitly request that exact target. */
+export function prepareDirectorVisualRepair(service:EpisodeProductionService,dramaId:string,episodeId:string,targetId:string,basis:string){
+    const db=service.storageDatabase();
+    const verify=()=>{
+        const owner=db.getDramaEpisode(episodeId);
+        const report=auditDirectorPrompts(service,episodeId,[targetId]);
+        const clip=report.clips[0];
+        if(owner?.dramaId!==dramaId||service.getForRead(episodeId).archivedAt||!clip||clip.reviewBasis!==basis||clip.visualReceipt?.decision!=="needs_repair")
+            throw Object.assign(new Error("视觉返修依据或当前选片已变化，请重新核对"),{code:"DIRECTOR_REVIEW_CHANGED"});
+        return clip;
+    };
+    return ()=>{verify();};
+}

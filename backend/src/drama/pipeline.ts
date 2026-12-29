@@ -1939,9 +1939,12 @@ export class DramaPipeline {
         }
     }
 
-    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void): Promise<Record<string, unknown>> {
+    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string }): Promise<Record<string, unknown>> {
         const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate])).digest("hex");
-        const replay = delivery && this.store.episodeReceipt(delivery.operationId, hash);
+        if (standaloneReceipt && (delivery || !validateStandalone || segmentIds.length !== 1)) throw new Error("返修回执必须绑定单段及审核依据");
+        const standaloneHash = standaloneReceipt && createHash("sha256").update(JSON.stringify([dramaId, episodeId, segmentIds, standaloneReceipt.basis])).digest("hex");
+        const replay = delivery ? this.store.episodeReceipt(delivery.operationId, hash) :
+            standaloneReceipt && this.store.episodeReceipt(standaloneReceipt.operationId, standaloneHash!, "pipeline.segment-repair");
         if (replay) return replay;
         const owner = delivery && this.store.episodeOwner(dramaId, episodeId);
         if (delivery && !owner?.canvas_id) throw new Error("该集不属于本剧目或没有绑定画布");
@@ -2116,59 +2119,68 @@ export class DramaPipeline {
             return result;
         }
         // A manual segment is an admission for this target only; do not resume the drama.
-        validateStandalone?.();
-        this.requestDramaWork(dramaId);
+        const admitStandalone = () => {
+            if (standaloneReceipt && this.store.get(dramaId)?.revision !== current?.revision)
+                throw new Error("制作状态已变化，请重新提交");
+            validateStandalone?.();
+            this.requestDramaWork(dramaId);
 
-        let created = 0, reused = 0, manualSkippedRunning = 0;
-        const currentJobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
-        const manualPauseRevision = current?.status === "paused" ? current.revision : undefined;
-        // Preflight all requested targets before changing any job. Re-read rows
-        // after I/O; active jobs are reused only for the same stable identity.
-        const freshInputs = standaloneReview ? this.segmentQueueReader?.readPromptInputs?.(episodeId) : undefined;
-        for (const target of prepared) {
-            if (target.standaloneReviewFingerprint && freshInputs?.get(target.segmentId)?.contentFingerprint !== target.standaloneReviewFingerprint)
-                throw new ReviewConflict("REVIEW_CONTENT_CHANGED", "本段内容已变化，请重新核对");
-        }
-        for (const target of prepared) {
-            const cancelled = target.cancelled;
-            if (cancelled && currentJobs.get(target.segmentId)?.id === cancelled.row.id
-                && this.store.commitCurrentJob(cancelled.row, () => {
-                    this.store.appendAttemptRecord(cancelled.row.id, {
-                        at: new Date().toISOString(), attempt: cancelled.row.attempt, taskId: cancelled.taskId,
-                        status: "canceled", reason: "明确取消后手动重新生成",
-                    });
-                    this.store.setJobRecovery(cancelled.row.id, {
-                        segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
-                        manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
-                        episodeRun: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
-                        awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
-                    });
-                    return this.store.requeueForRetry(cancelled.row.id);
-                })) {
-                this.runTokens.delete(cancelled.row.id);
-                this.retryAt.delete(cancelled.row.id);
-                created++;
-                continue;
+            let created = 0, reused = 0, manualSkippedRunning = 0;
+            const currentJobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(dramaId, episodeId), job => this.store.jobPayload(job));
+            const manualPauseRevision = current?.status === "paused" ? current.revision : undefined;
+            // Preflight all requested targets before changing any job. Re-read rows
+            // after I/O; active jobs are reused only for the same stable identity.
+            const freshInputs = standaloneReview ? this.segmentQueueReader?.readPromptInputs?.(episodeId) : undefined;
+            for (const target of prepared) {
+                if (target.standaloneReviewFingerprint && freshInputs?.get(target.segmentId)?.contentFingerprint !== target.standaloneReviewFingerprint)
+                    throw new ReviewConflict("REVIEW_CONTENT_CHANGED", "本段内容已变化，请重新核对");
             }
-            const before = knownJobs.get(target.segmentId), now = currentJobs.get(target.segmentId);
-            // A repeated click may finish preflight just after the original submission
-            // completed. It was a duplicate of that run, not an order for another take.
-            if (now && !(cancelled && cancelled.row.id === now.id && /^TASK_CANCEL(?:L)?ED:/.test(now.error || "")
-                 && this.store.jobPayload(now).recoveryTaskId === cancelled.taskId) && now.status !== "queued" && now.status !== "running"
-                && (!before || before.status === "queued" || before.status === "running"
-                    || before.id !== now.id || before.updated_at !== now.updated_at)) { reused++; continue; }
-            const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision);
-            if (now && outcome !== "running") {
-                const accepted = this.store.job(now.id);
-                if (accepted?.status === "queued" && !this.store.jobPayload(accepted).retryAfter) this.retryAt.delete(now.id);
+            for (const target of prepared) {
+                const cancelled = target.cancelled;
+                if (cancelled && currentJobs.get(target.segmentId)?.id === cancelled.row.id
+                    && this.store.commitCurrentJob(cancelled.row, () => {
+                        this.store.appendAttemptRecord(cancelled.row.id, {
+                            at: new Date().toISOString(), attempt: cancelled.row.attempt, taskId: cancelled.taskId,
+                            status: "canceled", reason: "明确取消后手动重新生成",
+                        });
+                        this.store.setJobRecovery(cancelled.row.id, {
+                            segmentIndex: target.index, episodeNumber, canvasSegmentId: target.canvasSegmentId,
+                            manualForceRegenerate: true, standaloneRequestedAt: new Date().toISOString(), manualPauseRevision, standaloneReviewFingerprint: target.standaloneReviewFingerprint, videoSubmission: undefined, expectedWorkflowRevisions: undefined,
+                            episodeRun: undefined, recoveryTaskId: undefined, recoveryStage: undefined, recoveryFingerprint: undefined,
+                            awaitingObservationForTaskId: undefined, receiptMissingForTaskId: undefined, submissionReviewForTaskId: undefined, runnerCorrection: undefined, retryAfter: undefined,
+                        });
+                        return this.store.requeueForRetry(cancelled.row.id);
+                    })) {
+                    this.runTokens.delete(cancelled.row.id);
+                    this.retryAt.delete(cancelled.row.id);
+                    created++;
+                    continue;
+                }
+                const before = knownJobs.get(target.segmentId), now = currentJobs.get(target.segmentId);
+                // A repeated click may finish preflight just after the original submission
+                // completed. It was a duplicate of that run, not an order for another take.
+                if (now && !(cancelled && cancelled.row.id === now.id && /^TASK_CANCEL(?:L)?ED:/.test(now.error || "")
+                     && this.store.jobPayload(now).recoveryTaskId === cancelled.taskId) && now.status !== "queued" && now.status !== "running"
+                    && (!before || before.status === "queued" || before.status === "running"
+                        || before.id !== now.id || before.updated_at !== now.updated_at)) { reused++; continue; }
+                const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision);
+                if (now && outcome !== "running") {
+                    const accepted = this.store.job(now.id);
+                    if (accepted?.status === "queued" && !this.store.jobPayload(accepted).retryAfter) this.retryAt.delete(now.id);
+                }
+                if (outcome === "running") manualSkippedRunning++;
+                if (outcome === "created" || outcome === "revived") created++;
+                else if (outcome === "running" || outcome === "reused") reused++;
             }
-            if (outcome === "running") manualSkippedRunning++;
-            if (outcome === "created" || outcome === "revived") created++;
-            else if (outcome === "running" || outcome === "reused") reused++;
-        }
-        this.store.log(dramaId, `手动逐段生成：请求 ${wanted.size} 段，新建/复活 ${created}、复用 ${reused}${manualSkippedRunning ? `（其中 running 跳过 ${manualSkippedRunning}）` : ""}`, "info", episodeId);
-        this.wake(dramaId);
-        return { requested: wanted.size, created, reused, ...(manualSkippedRunning ? { skippedRunning: manualSkippedRunning } : {}) };
+            this.store.log(dramaId, `手动逐段生成：请求 ${wanted.size} 段，新建/复活 ${created}、复用 ${reused}${manualSkippedRunning ? `（其中 running 跳过 ${manualSkippedRunning}）` : ""}`, "info", episodeId);
+            this.wake(dramaId);
+            return { requested: wanted.size, created, reused, ...(manualSkippedRunning ? { skippedRunning: manualSkippedRunning } : {}) };
+        };
+        // A repair receipt and its scheduler mutations share the same transaction.
+        // Replaying after an HTTP disconnect or restart cannot create another take.
+        return standaloneReceipt
+            ? this.store.admitEpisode(standaloneReceipt.operationId, standaloneHash!, admitStandalone, "pipeline.segment-repair")
+            : admitStandalone();
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,

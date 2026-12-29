@@ -362,21 +362,21 @@ export class PipelineStore {
      * HTTP 对账返回后再加写锁。只允许同步写入，状态、重试时间、attempt 记录与事件共同提交。
      * 一旦换任务、撤回、暂停或直写已收敛，旧结果整批丢弃。
      */
-    episodeReceipt(operationId: string, hash: string) {
+    episodeReceipt(operationId: string, hash: string, scope = "pipeline.episode") {
         const row = this.db.prepare("SELECT scope, request_hash, receipt_json FROM drama_operation_receipts WHERE operation_id=?")
             .get(operationId) as { scope: string; request_hash: string; receipt_json: string } | undefined;
         if (!row) return;
-        if (row.scope !== "pipeline.episode" || row.request_hash !== hash) throw new Error("本次操作编号已用于其他请求");
+        if (row.scope !== scope || row.request_hash !== hash) throw new Error("本次操作编号已用于其他请求");
         return { ...JSON.parse(row.receipt_json), replayed: true };
     }
 
-    admitEpisode(operationId: string, hash: string, apply: () => Record<string, unknown>) {
+    admitEpisode(operationId: string, hash: string, apply: () => Record<string, unknown>, scope = "pipeline.episode") {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-            const prior = this.episodeReceipt(operationId, hash);
+            const prior = this.episodeReceipt(operationId, hash, scope);
             const result = prior ?? apply();
-            if (!prior) this.db.prepare("INSERT INTO drama_operation_receipts(operation_id,scope,request_hash,receipt_json,created_at) VALUES (?,'pipeline.episode',?,?,?)")
-                .run(operationId, hash, JSON.stringify(result), new Date().toISOString());
+            if (!prior) this.db.prepare("INSERT INTO drama_operation_receipts(operation_id,scope,request_hash,receipt_json,created_at) VALUES (?,?,?,?,?)")
+                .run(operationId, scope, hash, JSON.stringify(result), new Date().toISOString());
             this.db.exec("COMMIT");
             return result;
         } catch (error) {

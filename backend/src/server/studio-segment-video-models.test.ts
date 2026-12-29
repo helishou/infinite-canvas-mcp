@@ -710,13 +710,34 @@ test("explicit visual review binds current references, exact selected take and o
     const before=await read();assert.match(before.reviewBasis,/^[a-f0-9]{64}$/);assert.equal(before.visualReview,"not_reviewed");
     const revision=service.getForRead("ep").revision;
     const input={targetId:"bound",basis:before.reviewBasis,decision:"needs_repair",note:"Observed costume mismatch",operationId:"review1"};
+    const {registerDramaPipelineRoutes}=await import("./drama-pipeline-routes.js");
+    const app=express();app.use(express.json());
+    let queued=0,lateChange=false;const receipts=new Map<string,Record<string,unknown>>();
+    registerDramaPipelineRoutes(app,{async generateSegments(dramaId:string,episodeId:string,ids:string[],delivery:unknown,guard?:()=>void,receipt?:{operationId:string;basis:string}){
+        assert.equal(dramaId,"drama");assert.equal(episodeId,"ep");assert.deepEqual(ids,["bound"]);assert.equal(delivery,undefined);
+        assert.match(receipt!.operationId,/^director-visual-repair:[a-f0-9]{64}$/);
+        const prior=receipts.get(receipt!.operationId);if(prior)return {...prior,replayed:true};
+        if(lateChange)patch({prompt:"Changed during scheduler preflight"});
+        guard!();queued++;const result={requested:1,created:1,reused:0};receipts.set(receipt!.operationId,result);return result;
+    }} as any,db,service);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const queue=(basis=before.reviewBasis)=>fetch("http://127.0.0.1:"+(server.address() as any).port+"/drama/drama/pipeline/segments/visual-repair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({episodeId:"ep",targetId:"bound",basis})});
+    assert.equal((await queue()).status,409);assert.equal(queued,0,"unreviewed observations are not authorization");
+
     const written=await post(input);assert.equal(written.status,200,await written.clone().text());
     assert.equal((await read()).visualReview,"needs_repair");
+    assert.equal((await queue()).status,200);assert.equal(queued,1);
+    const originalPrompt=before.promptSha256;const currentPrompt=(await read()).promptSha256;
+    assert.equal(currentPrompt,originalPrompt);
+
     const replay=await(await post(input)).json() as any;assert.equal(replay.replayed,true);
     assert.equal((await post({...input,note:"Different note"})).status,409);
     const next={...input,operationId:"review2",decision:"uncertain",note:"Occluded"};
     assert.equal((await post(next)).status,200);
     assert.equal((await read()).visualReview,"uncertain");
+    const repairReplay=await(await queue()).json() as any;assert.equal(repairReplay.replayed,true);assert.equal(queued,1);
+
     assert.equal((await(await post(input)).json() as any).replayed,true);
     assert.equal((await read()).visualReview,"uncertain","old replay does not overwrite newer review");
     const newer=db.createGenerationLog({...log,params:{},runtimeTaskId:"another-task"});
@@ -732,6 +753,11 @@ test("explicit visual review binds current references, exact selected take and o
     assert.equal((await post({...input,operationId:"review3"})).status,409);
     assert.equal(service.getForRead("ep").revision,revision);
     assert.equal(stores.tasks.list().length,0);
+    // Latest reviewed basis is checked again after the asynchronous scheduler preflight.
+    const changed=await read();
+    await post({...input,operationId:"repair-current",basis:changed.reviewBasis});
+    lateChange=true;
+    assert.equal((await queue(changed.reviewBasis)).status,409);assert.equal(queued,1);
 });
 
 test("explicit video visual analysis sends verified reference images and real sampled frames, caches result and refuses a late changed take",async t=>{

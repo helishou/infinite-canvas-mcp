@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
+import { DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL } from "../database-schema.js";
 import { executeClaim } from "./pipeline/execution.js";
 import { DramaPipeline } from "./pipeline.js";
 import { PipelineStore } from "./pipeline-store.js";
@@ -22,7 +22,7 @@ function fixture(modelsReady = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-gen-seg-"));
     const file = path.join(dir, "runtime.sqlite");
     const seed = new DatabaseSync(file);
-    seed.exec(DRAMA_PIPELINE_DDL);
+    seed.exec(DRAMA_PIPELINE_DDL+DRAMA_OPERATION_RECEIPTS_DDL);
     seed.close();
     const store = new PipelineStore(file);
     const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9",
@@ -1605,4 +1605,39 @@ test("dialogue repair guard runs before any job mutation and a confirmed isolate
         assert.equal(f.store.get("d1")?.status,"paused");
         assert.deepEqual(f.store.listJobs("d1").map(job=>f.store.jobPayload(job).segmentId),["seg-b"]);
     } finally {f.close();}
+});
+
+test("reviewed segment repair admission and receipt commit together, replay never regenerates a completed segment", async()=>{
+    const f=fixture(true);
+    stubProduction(f.pipeline,segments);
+    f.store.upsert({dramaId:"d1",status:"running",reviewMode:"auto"});
+    await f.pipeline.pause("d1","manual");
+    const intent={operationId:"visual-repair-fixture",basis:"a".repeat(64)};
+    try {
+        let checks=0;
+        const generate=()=>f.pipeline.generateSegments("d1","ep1",["seg-b"],undefined,()=>{checks++;},intent);
+        await assert.rejects(f.pipeline.generateSegments("d1","ep1",["seg-b"],undefined,()=>{throw new Error("stale");},intent),/stale/);
+        assert.deepEqual(f.store.listJobs("d1"),[]);
+        const originalEnqueue=f.store.enqueue.bind(f.store);
+        f.store.enqueue=((...args:Parameters<typeof f.store.enqueue>)=>{
+            originalEnqueue(...args);throw new Error("admission interrupted");
+        }) as typeof f.store.enqueue;
+        await assert.rejects(generate(),/admission interrupted/);
+        assert.deepEqual(f.store.listJobs("d1"),[],"job and idempotency receipt both rolled back");
+        f.store.enqueue=originalEnqueue;
+        const [first,duplicate]=await Promise.all([generate(),generate()]);
+        assert.equal(first.created,1);assert.equal(duplicate.replayed,true);
+        const job=f.store.listJobs("d1").find(job=>job.kind==="segment_video")!;
+        f.store.succeed(job.id,{});
+        const before=f.store.job(job.id);
+        const peer=new PipelineStore(path.join(f.dir,"runtime.sqlite"));
+        const restarted=new DramaPipeline({store:peer,token:"t",baseUrl:"http://127.0.0.1:9"});
+        try {
+            const replay=await restarted.generateSegments("d1","ep1",["seg-b"],undefined,()=>{throw new Error("stale now");},intent);
+            assert.equal(replay.replayed,true);
+            assert.deepEqual(peer.job(job.id),before);
+            assert.equal(peer.get("d1")?.status,"paused");
+        }finally{restarted.stop();peer.close();}
+        assert.equal(checks,2,"only attempted and accepted admissions validate the evidence");
+    }finally{f.close();}
 });
