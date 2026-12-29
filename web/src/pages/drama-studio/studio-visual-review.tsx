@@ -3,7 +3,7 @@ import { App, Input, Modal, Popconfirm } from "antd";
 import {useConfigStore} from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
 import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, fetchDirectorVisualRepairDraft, saveDirectorVisualRepairEdit, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
-export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onRepairQueued}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onRepairQueued?:()=>void}){
+export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,onRepairQueued}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onEditSaved?:()=>void;onRepairQueued?:()=>void}){
     const {message}=App.useApp();
     const [note,setNote]=useState("");
     const [saving,setSaving]=useState(false);
@@ -52,7 +52,7 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onRepairQueue
         setSavingEdit(true);
         try{
             await saveDirectorVisualRepairEdit(episodeId,{targetId:clip.targetId,basis:editing.basis,prompt:editing.prompt.trim(),operationId:editPending.current.operationId});
-            setEditing(null);setSavedEdit(true);editPending.current=undefined;message.success("已保存返修提示词，尚未生成");onSaved();
+            setEditing(null);setSavedEdit(true);editPending.current=undefined;message.success("已保存返修提示词，尚未生成");onSaved();onEditSaved?.();
         }catch(error){message.error(error instanceof Error?error.message:String(error));}
         finally{setSavingEdit(false);}
     };

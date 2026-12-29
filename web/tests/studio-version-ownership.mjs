@@ -180,7 +180,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.locator(".ant-popconfirm").getByRole("button",{name:"确认返修本段"}).click();
     await audit.waitFor({state:"hidden"});
     assert.deepEqual(repairQueues,[{episodeId:"ep0",targetId:"A2",basis:"a".repeat(64),editOperationId:repairEdits[0].operationId}]);
-    // The one explicit queue admission refreshes the episode and production.
+    // The explicit save and queue admission each refresh the episode and production.
 
     const open = async (n, id) => {
         await page.getByRole("button", { name: "打开第 " + n + " 段" }).click();
@@ -218,8 +218,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.getByText("复制提交全文失败：画布已变化").waitFor();
     assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
     assert.equal(previews.length, 2);
-    assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 2, "one initial read and one explicit repair refresh");
-    assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 2, "one initial read and one explicit repair refresh");
+    assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 3, "one initial read plus save and queue refreshes");
+    assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 3, "one initial read plus save and queue refreshes");
     await page.locator("[data-studio-seg-submission-detail]").click();
     const submission=page.locator("[data-studio-submission-detail]");
     await submission.getByText("下次提交 · 预览",{exact:true}).waitFor();
