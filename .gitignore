@@ -69,6 +69,9 @@ deliverables/
 # 本地安装的第三方技能包，不入库
 /.agents/skills/drama-topic/
 
+# loomy 学习工具的本地暂存/版本目录（工具自管，会自行增删与版本轮换）；磁盘保留，不入库
+/.loomy-skill-learned-*/
+
 
 # 运行期临时产物不入库
 browse/
