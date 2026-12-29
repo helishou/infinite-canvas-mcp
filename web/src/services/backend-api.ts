@@ -773,6 +773,8 @@ const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof 
     : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
 export type DirectorVisualDecision = "consistent" | "needs_repair" | "uncertain";
+export type DirectorReviewImage = {id:string;ordinal:number;role:string;usage?:string;purpose?:string[];label:string;storageKey:string;sha256:string|null;verified:string|null};
+export type DirectorSubmissionEvidence = {basis:"recorded_submission"|"historical_log";authoredPromptComparison:"same"|"different"|"unavailable";orderedImageComparison:"same"|"different"|"unavailable";images:DirectorReviewImage[]};
 export type DirectorPromptReport = {
     episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
     mediaSubmitted: false; semanticVerified: false;
@@ -781,10 +783,10 @@ export type DirectorPromptReport = {
         semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
         reviewBasis?:string|null;modelObservation?:{model:string;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
         repairEdit?:{operationId:string;reviewBasis:string;note:string}|null;
-        reviewReferences?:Array<{id:string;ordinal:number;role:string;label:string;storageKey:string;sha256:string|null;verified:string|null}>;
+        reviewReferences?:DirectorReviewImage[];
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
-        selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submissionEvidence?:DirectorSubmissionEvidence|null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
 };
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",

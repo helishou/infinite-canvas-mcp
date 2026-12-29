@@ -697,6 +697,44 @@ test("selected submission receipt uses the exact archived take and never the new
     assert.equal(stores.tasks.list().length,0);
 });
 
+test("director audit separates recorded take references and current intention, and verifies original media bytes",async t=>{
+    const {db,production,stores}=await fixture(t,true);
+    const old=stores.media.store(Buffer.from("old portrait"),{name:"old.png",mimeType:"image/png",category:"input"});
+    const current=stores.media.store(Buffer.from("new portrait"),{name:"current.png",mimeType:"image/png",category:"input"});
+    const tail=stores.media.store(Buffer.from("tail image"),{name:"tail.png",mimeType:"image/png",category:"input"});
+    const video=stores.media.store(Buffer.from("selected"),{name:"selected.mp4",mimeType:"video/mp4",category:"output",durationMs:5000});
+    const refs=[{id:"face",storageKey:old.storageKey,sha256:old.sha256,mediaType:"image",role:"character_identity",picturePurpose:["identity"],subjectId:"phoenix"},
+        {id:"runtime-tail",storageKey:tail.storageKey,sha256:tail.sha256,type:"image",role:"motion_reference",usage:"continuity_reference",runtime:true}];
+    const log=db.createGenerationLog({projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success",platform:"h3",model:"fixture",prompt:"compiled",runtimeTaskId:"task",outputs:[{storageKey:video.storageKey}],references:refs,inputCounts:{image:2},params:{submission:{authoredPrompt:"Old authored prompt",actualReferences:refs}},startedAt:new Date().toISOString(),durationMs:1});
+    const patch=(patch:Record<string,unknown>)=>db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch}],{runtimeWrite:true});
+    patch({referenceBindings:[{id:"face",assetId:"face",storageKey:current.storageKey,mediaType:"image",role:"character_identity",label:"Current portrait",enabled:true,usage:"reference",tags:[]}],taskMode:"ref2va",resultStorageKey:video.storageKey,generationLogId:log.id,status:"success",results:[{storageKey:video.storageKey,generationLogId:log.id,taskId:"task"}]});
+    const read=async()=>(await(await fetch(production+"/director-prompt-audit?targetId=bound")).json() as any).clips[0];
+    const baseline=await read();
+    assert.deepEqual(baseline.reviewReferences.map((ref:any)=>ref.storageKey),[current.storageKey]);
+    assert.equal(baseline.selectedVideo.submissionEvidence.basis,"recorded_submission");
+    assert.equal(baseline.selectedVideo.submissionEvidence.authoredPromptComparison,"different");
+    assert.equal(baseline.selectedVideo.submissionEvidence.orderedImageComparison,"different");
+    assert.deepEqual(baseline.selectedVideo.submissionEvidence.images.map((r:any)=>[r.storageKey,r.verified,r.usage]),[[old.storageKey,old.sha256,""],[tail.storageKey,tail.sha256,"continuity_reference"]]);
+    assert.deepEqual(baseline.selectedVideo.submissionEvidence.images[0].purpose,["identity"]);
+    fs.writeFileSync(old.filePath,"bad portrait");
+    const damaged=await read();
+    assert.equal(damaged.selectedVideo.submissionEvidence.images[0].verified,null);
+    assert.equal(damaged.selectedVideo.submissionEvidence.orderedImageComparison,"unavailable");
+    assert.notEqual(damaged.reviewBasis,baseline.reviewBasis);
+    fs.writeFileSync(old.filePath,"old portrait");
+    const sameRef={...refs[0],storageKey:current.storageKey,sha256:current.sha256};
+    db.updateGenerationLog(log.id,{params:{submission:{authoredPrompt:"Keep this prompt.",actualReferences:[sameRef]}}});
+    const matched=await read();
+    assert.equal(matched.selectedVideo.submissionEvidence.orderedImageComparison,"same");
+    assert.equal(matched.selectedVideo.submissionEvidence.authoredPromptComparison,"same");
+    db.updateGenerationLog(log.id,{params:{}});
+    const legacy=await read();
+    assert.equal(legacy.selectedVideo.submissionEvidence.basis,"historical_log");
+    assert.equal(legacy.selectedVideo.submissionEvidence.orderedImageComparison,"unavailable");
+    assert.equal(legacy.selectedVideo.submissionEvidence.authoredPromptComparison,"unavailable");
+    assert.equal(stores.tasks.list().length,0);
+});
+
 test("explicit visual review binds current references, exact selected take and operation receipt",async t=>{
     const {db,production,stores,service}=await fixture(t,true);
     const ref=stores.media.store(Buffer.from("reference A"),{name:"ref.png",mimeType:"image/png",category:"input"});
@@ -779,7 +817,7 @@ test("explicit video visual analysis sends verified reference images and real sa
     const file=path.join(dir,"sample.mp4");
     execFileSync(ffmpeg,["-y","-v","error","-f","lavfi","-i","testsrc2=s=96x64:r=24","-t","5","-threads","1","-c:v","mpeg4",file]);
     const out=stores.media.store(fs.readFileSync(file),{name:"sample.mp4",mimeType:"video/mp4",category:"output",durationMs:5000});
-    const referenceBindings=[{id:"r",assetId:"r",storageKey:ref.storageKey,mediaType:"image",role:"scene",label:"Room",enabled:true,usage:"reference",tags:[]}];
+    const referenceBindings=[{id:"r",assetId:"r",storageKey:ref.storageKey,mediaType:"image",role:"character_turnaround",label:"Borrowed coat",picturePurpose:["clothing"],subjectId:"wearer",enabled:true,usage:"reference",tags:[]}];
     const log=db.createGenerationLog({projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success",platform:"h3",model:"fixture",prompt:"original",runtimeTaskId:"task",outputs:[{storageKey:out.storageKey}],references:[],inputCounts:{},params:{},startedAt:new Date().toISOString(),durationMs:1});
     const patch=(patch:Record<string,unknown>)=>db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch}],{runtimeWrite:true});
     patch({referenceBindings,taskMode:"ref2va",resultStorageKey:out.storageKey,result:"/media/"+out.storageKey,generationLogId:log.id,status:"success",results:[{storageKey:out.storageKey,generationLogId:log.id,taskId:"task"}]});
@@ -789,6 +827,8 @@ test("explicit video visual analysis sends verified reference images and real sa
     let calls=0;
     const request:Parameters<typeof inspectDirectorVideo>[3]=async(provider,prompt,images)=>{
         calls++;assert.match(provider.id,/visual::vision/);assert.match(prompt,/sampled video frames/);
+        assert.match(prompt,/"purposes":\["clothing"\]/);assert.match(prompt,/"subjectId":"wearer"/);
+        assert.match(prompt,/clothing-only reference is not a face or identity reference/);assert.match(prompt,/current creative target, not the original engine inputs/);
         assert.equal(images.length,1+before.selectedVideo.sampleTimesMs.length);
         for(const img of images)assert.equal((await sharp(Buffer.from(img.split(",")[1],"base64")).metadata()).format,"png");
         return JSON.stringify({verdict:"uncertain",observations:[{sampleIndex:0,referenceIndex:1,note:"Visible sampled pixels"}],limitations:["Only sampled frames"]});

@@ -2,7 +2,20 @@ import { useRef,useState } from "react";
 import { App, Input, Modal, Popconfirm } from "antd";
 import {useConfigStore} from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
-import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, fetchDirectorVisualRepairDraft, saveDirectorVisualRepairEdit, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
+import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, fetchDirectorVisualRepairDraft, saveDirectorVisualRepairEdit, type DirectorPromptReport,type DirectorVisualDecision,type DirectorReviewImage } from "@/services/backend-api";
+const purposeText:Record<string,string>={identity:"身份/面容",body:"体型",clothing:"服装",wardrobe:"服装",environment:"环境",scene:"场景",motion:"动作",composition:"构图",prop:"道具",expression:"表情",
+    character_identity:"身份参考",character_turnaround:"形体参考",motion_reference:"动作参考",blocking:"构图参考",keyframe:"关键帧",storyboard:"分镜图",style:"风格",palette:"色彩"};
+const comparisonText={same:"相同",different:"不同",unavailable:"无法核实"};
+function ReviewImages({images}:{images:DirectorReviewImage[]}){
+    return <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">{images.map((ref,i)=><figure key={i} className="min-w-0">
+        {ref.verified&&ref.storageKey?<a href={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} target="_blank" rel="noreferrer">
+            <img loading="lazy" className="mt-2 aspect-video w-full rounded object-contain" src={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} alt={ref.label}/></a>
+            :<div className="mt-2 flex aspect-video items-center justify-center rounded border border-border text-muted-foreground">原图未核实</div>}
+        <figcaption className="break-words">图 {ref.ordinal} · {ref.label}</figcaption>
+        <p className="text-muted-foreground">{ref.usage==="continuity_reference"?"上一段尾帧":ref.usage==="first_frame"?"首帧":ref.usage==="last_frame"?"尾帧":""}
+            {ref.purpose?.length?ref.purpose.map(p=>purposeText[p]||p).join("、"):purposeText[ref.role]||ref.role}</p>
+    </figure>)}</div>;
+}
 export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,onRepairQueued}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onEditSaved?:()=>void;onRepairQueued?:()=>void}){
     const {message}=App.useApp();
     const [note,setNote]=useState("");
@@ -18,6 +31,7 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
     const pending=useRef<{operationId:string;key:string}|undefined>(undefined);
     const decisionLabel={consistent:"抽样观察一致",needs_repair:"需局部返修",uncertain:"无法确定","not_reviewed":"未审核"};
     const basis=clip.reviewBasis;
+    const submission=clip.selectedVideo?.submissionEvidence;
     const save=async(decision:DirectorVisualDecision)=>{
         if(!basis||!note.trim()||saving)return;
         const key=JSON.stringify([basis,decision,note.trim()]);
@@ -77,12 +91,16 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
             <p className="mb-2 text-sm text-muted-foreground">围绕已经记录的视觉问题修改本段正文，原分镜、对白、历史视频继续保留。保存不会发起生成。</p>
             <Input.TextArea aria-label="返修提示词" rows={12} maxLength={100000} value={editing?.prompt||""} disabled={savingEdit} onChange={e=>setEditing(current=>current?{...current,prompt:e.target.value}:null)} />
         </Modal>
+        {clip.selectedVideo&&<details className="rounded border border-border p-2" data-studio-original-reference-evidence>
+            <summary className="cursor-pointer">当前选片的原始参考图记录</summary>
+            {submission?<><p className="my-1 text-muted-foreground">{submission.basis==="recorded_submission"?"当时已记录的提交图序（不等于引擎最终使用证明）":"旧日志参考记录，无法证明提交图序"}</p>
+                <p>原始正文与当前：{comparisonText[submission.authoredPromptComparison]} · 记录图序与当前：{comparisonText[submission.orderedImageComparison]}</p>
+                {submission.orderedImageComparison==="different"&&<p className="text-amber-600 dark:text-amber-300">图序可能包含尾帧、合成分镜或后续换图；有差异不代表生成错误。</p>}
+                {submission.images.length?<ReviewImages images={submission.images}/>:<p className="text-muted-foreground">没有已记录参考图</p>}</>:<p className="text-muted-foreground">缺少可确认的原始提交回执。</p>}
+        </details>}
         {basis?<details><summary className="cursor-pointer">对照当前真实参考图，并记录观察</summary>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {clip.reviewReferences?.filter(ref=>ref.verified&&ref.storageKey).map(ref=><figure key={ref.id}><a href={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} target="_blank" rel="noreferrer">
-                    <img loading="lazy" className="mt-2 aspect-video w-full rounded object-contain" src={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} alt={ref.label}/></a><figcaption>图 {ref.ordinal} · {ref.label}</figcaption></figure>)}
-            </div>
-            <p className="my-2 text-muted-foreground">检查上方抽样后填写人物、服装或画面问题。仅保存本次人工观察，不自动确认成片、改稿或生成。</p>
+            <ReviewImages images={clip.reviewReferences||[]}/>
+            <p className="my-2 text-muted-foreground">下方观察对照当前创作目标；如原始输入不同，请先核对上面的原始记录。仅保存人工抽样观察，不自动确认成片、改稿或生成。</p>
             {clip.modelObservation&&<div className="rounded border border-border p-2 space-y-1">
                 <p>模型抽样观察 · {clip.modelObservation.model} · {({consistent_in_samples:"抽样未见明显冲突",possible_mismatch:"可能不一致",uncertain:"无法确定"} as Record<string,string>)[clip.modelObservation.observation.verdict]||"未知"}</p>
                 {clip.modelObservation.observation.observations.map((item,i)=><p key={i}>抽样 {item.sampleIndex+1} · {item.referenceIndex==null?"无指定图":`图 ${item.referenceIndex}`}：{item.note}</p>)}
