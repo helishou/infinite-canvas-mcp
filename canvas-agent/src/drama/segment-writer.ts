@@ -339,8 +339,8 @@ export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBinding
     // 台词自带首尾弯引号时不再包第二层：双重引号会让写作模型把引号当包装剥掉，
     // <d> 内容与逐字对白（含引号）不等，整段被 CLIP_DIALOGUE_MISMATCH 拒收。
     const dialogueLine = (text: string, speaker: string) => {
-        const value = text.trim();
-        const quoted = /^“[\s\S]*”$/.test(value);
+        const value = text;
+        const quoted = /^“[\s\S]*”$/.test(value.trim());
         return `台词：${speaker ? `${speaker}：` : ""}${quoted ? value : `“${value}”`}`;
     };
     // 段内环境前缀记忆：首镜的完整环境句记为前缀，后续同前缀镜头只保留差异。

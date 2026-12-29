@@ -19,6 +19,10 @@ test("source-to-writer keeps cross-cut lines once, subject identity, literal whi
     assert.equal(plan[1].dialogues[0].speaker, "月琴");
     const draft = buildSegmentDraft(plan.map(s => ({ ...s, visual: "reaction" })));
     assert.equal(draft.split(text).length - 1, 1);
+    const quoted = "  “原文对白。”  ";
+    const quotedDraft = buildSegmentDraft([{ startSec: 0, endSec: 3, visual: "reaction", dialogue: quoted }]);
+    assert.equal(quotedDraft.split(quoted).length - 1, 1);
+    assert.ok(!quotedDraft.includes("“  “"), "already quoted dialogue does not acquire another wrapper");
     assert.ok(draft.includes(`onset ${(60 / fps).toFixed(3)}s; end ${(150 / fps).toFixed(3)}s`));
     assert.match(draft, /2\.002–6\.006秒/);
     assert.match(draft, /voice-over.*delivery: 缓慢/);
