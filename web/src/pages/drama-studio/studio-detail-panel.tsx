@@ -48,6 +48,7 @@ import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, 
 import { requireStudioLiveClip, studioLiveClipIndex, uniqueClipMediaByTarget } from "./studio-live-clips";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
+import { episodeFinalInputSummary } from "@basketikun/canvas-agent/drama/clip-freshness";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
 import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow, type FinalPreviewShot } from "./studio-final-preview";
 import { studioShotNumbers } from "./studio-shot-numbering";
@@ -5843,8 +5844,14 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const pickedClip = slots.findIndex((clip, i) => clip && segmentId(i) === selectedSegmentId);
     const activeClip = pickedClip >= 0 ? pickedClip : slots.findIndex(Boolean);
     const clipPreview = slots[activeClip];
-    // 影策 finalStale：只用真实产物对账（段输入 hash 变化 / 段视频晚于成片合成时间），不读只写不更新的 stale 字段。
+    // 成片清单对账与输入新鲜度独立，不自动触发任何生成或合成。
     const finalStale = useMemo(() => deriveFinalStale(production, clips), [production, clips]);
+    const finalInputSummary = useMemo(() => episodeFinalInputSummary(finalResource, slots.map((clip, index) => ({
+        targetId: str(segments[index]?.id), nodeId: clip?.nodeId, segmentId: clip?.id,
+        storageKey: clip?.selectedStorageKey === clip?.storageKey ? clip?.storageKey : undefined,
+        generationLogId: clip?.generationLogId, inputOutdated: clip?.inputOutdated, duration: clip?.duration, actualDuration: clip?.videoDurationSec,
+    }))), [finalResource, slots, segments]);
+    const finalUsesOldInput = !finalStale && finalInputSummary.assembly === "selection_matched" && finalInputSummary.outdated > 0;
     // Keep the saved full cut playable after its inputs go stale. Segment review is a separate,
     // explicit mode because comments must stay attached to the currently selected segment video.
     const previewFinal = hasArchivedFinal && (!finalStale || !previewCurrentSegments);
@@ -6363,6 +6370,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                         ? t("studioLayout.finalMixedToCompose", { count: readiness.blockers.length })
                                         : t("studioLayout.finalWaitingToCompose")}
                         </div>
+                        {hasArchivedFinal && finalInputSummary.outdated > 0 && (
+                            <p role="status" data-studio-final-input-freshness className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300">
+                                {t(finalUsesOldInput ? "studioLayout.finalMatchedOldInputs" : "studioLayout.finalInputChangedUnverified", { count: finalInputSummary.outdated, total: finalInputSummary.total })}
+                            </p>
+                        )}
                         {hasArchivedFinal && !finalStale && <p data-studio-final-acceptance className="mt-1 text-muted-foreground">{t("studioLayout.finalAcceptanceNote")}</p>}
                         {finalStale ? (
                             <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300" role="status" data-studio-final-stale>
@@ -6405,10 +6417,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] transition hover:bg-muted disabled:opacity-50">
                             {rendering ? <LoaderCircle className="size-3.5 animate-spin" /> : <Film className="size-3.5" />} {rendering ? "合成中…" : "合成成品"}
                         </button>
-                        <button type="button" disabled={!hasArchivedFinal} title={hasArchivedFinal ? (finalStale ? t("studioLayout.finalDownloadPrevious") : "下载成片") : "成片尚未合成，先点「合成成品」"}
+                        <button type="button" disabled={!hasArchivedFinal} title={hasArchivedFinal ? (finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片") : "成片尚未合成，先点「合成成品」"}
                             onClick={() => { if (finalResource?.storageKey) { const a = document.createElement("a"); a.href = backendMediaUrl(finalResource.storageKey); a.download = `${ep.title || "成片"}-第${ep.no}集.mp4`; document.body.appendChild(a); a.click(); a.remove(); } }}
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-foreground transition hover:bg-muted disabled:opacity-40" data-studio-download-final>
-                            <Download className="size-3.5" /> {finalStale ? t("studioLayout.finalDownloadPrevious") : "下载成片"}
+                            <Download className="size-3.5" /> {finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片"}
                         </button>
                         <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Download className="size-3.5" /> 下载当前片段

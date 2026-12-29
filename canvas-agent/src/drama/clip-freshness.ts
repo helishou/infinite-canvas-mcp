@@ -35,3 +35,27 @@ export function clipPromptFreshness(director: DirectorProduction | undefined, in
     if (projectedPromptHash && projectedPromptHash !== artifact.sha256) return { state: "compiled_stale", staleReason: "clip_not_applied", artifactId: artifact.id };
     return { state: "compiled_current", artifactId: artifact.id, promptHash: artifact.sha256 };
 }
+
+/** Compare selected take receipts with the saved cut; input changes never imply that
+ * the current selection needs recomposition. Unknown history is not an exact match. */
+export function episodeFinalInputSummary(finalValue: unknown, selected: readonly {
+    targetId: string; nodeId?: string | null; segmentId?: string | null;
+    storageKey?: string | null; generationLogId?: unknown; inputOutdated?: boolean; duration?: number; actualDuration?: number;
+}[]) {
+    const final = identity(finalValue), manifest = identity(final.clipManifest);
+    const archived = Array.isArray(manifest.clips) && manifest.version === 1 ? manifest.clips.map(identity) : null;
+    const outdated = selected.filter(row => row.storageKey && row.inputOutdated === true).length;
+    const selectedCount = selected.filter(row => row.storageKey).length;
+    const hasFinal = Boolean(final.storageKey);
+    const exact = hasFinal && !!archived && archived.length > 0 && archived.length === selected.length
+        && new Set(selected.map(row => row.targetId)).size === selected.length
+        && selected.every((row, index) => {
+            const receipt = archived[index];
+            return Boolean(row.targetId && row.nodeId && row.segmentId && row.storageKey && row.generationLogId)
+                && row.targetId === receipt.targetId && row.nodeId === receipt.nodeId && row.segmentId === receipt.segmentId
+                && row.storageKey === receipt.storageKey && row.generationLogId === receipt.generationLogId
+                && (receipt.duration === row.duration || (row.actualDuration !== undefined && receipt.duration === row.actualDuration));
+        });
+    return { total: selected.length, selected: selectedCount, outdated, hasFinal,
+        assembly: !hasFinal ? "missing" as const : final.stale === true ? "stale" as const : exact ? "selection_matched" as const : "unverified" as const };
+}

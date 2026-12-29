@@ -32,3 +32,19 @@ test("a missing artifact blocks with its own reason", () => {
     assert.equal(freshness.state, "compiled_stale");
     if (freshness.state === "compiled_stale") assert.equal(freshness.staleReason, "artifact_missing");
 });
+
+
+test("assembled cut has independent input freshness; exact old-input takes not new generation", async () => {
+    const { episodeFinalInputSummary } = await import("./clip-freshness.js");
+    const rows = Array.from({length:9}, (_,i)=>({targetId:`target-${i}`,nodeId:"node",segmentId:`physical-${i}`,storageKey:`video:${i}`,generationLogId:`log-${i}`,inputOutdated:true,duration:5}));
+    const final = {storageKey:"video:final",stale:false,clipManifest:{version:1,clips:rows}};
+    assert.deepEqual(episodeFinalInputSummary(final, rows), {total:9,selected:9,outdated:9,hasFinal:true,assembly:"selection_matched"});
+    assert.equal(episodeFinalInputSummary(final, [...rows.slice(0,8),{...rows[8],generationLogId:"other"}]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final, [...rows.slice(0,8),{...rows[8],duration:6}]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final, [...rows].reverse()).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary({storageKey:"video:final"},rows).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(null,rows).assembly,"missing");
+    assert.equal(episodeFinalInputSummary({...final,stale:true},rows).assembly,"stale");
+    assert.equal(episodeFinalInputSummary(final,rows.map(row=>({...row,inputOutdated:false}))).outdated,0);
+    assert.equal(episodeFinalInputSummary(final,rows.map(row=>({...row,generationLogId:undefined}))).assembly,"unverified");
+});

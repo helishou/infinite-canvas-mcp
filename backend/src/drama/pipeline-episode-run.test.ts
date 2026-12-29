@@ -1070,3 +1070,21 @@ test("installed CLI delivers once, reuses the original receipt after process exi
     assert.equal(resultAfterPause.progress?.paused,true);assert.equal(notices,2);
     assert.equal(videoJobs(f.store).length,3,"watch never creates another job");
 });
+
+
+test("successful historical jobs and changed selected inputs are reported independently", async () => {
+    const f = fixture();
+    try {
+        stubProduction(f.pipeline, segments.map((row, index) => ({ ...row, state: {
+            videoStatus: "stale", selectedVideo: { storageKey:`video:${index}`, state:index===2 ? "unverified" : "outdated" },
+        } })));
+        for (const [index,row] of segments.entries()) {
+            const id=`${DRAMA}:${EPISODE}:segment_video:target:${row.id}`;
+            f.store.enqueue({id,dramaId:DRAMA,episodeId:EPISODE,kind:"segment_video",stage:"segment_video",dedupeKey:id,payload:{episodeId:EPISODE,segmentIndex:index,segmentId:row.id}});
+            f.store.succeed(id,{});
+        }
+        const progress=(await f.pipeline.episodeProgress(DRAMA,EPISODE))!;
+        assert.deepEqual(progress.counts,{succeeded:3});
+        assert.deepEqual(progress.selectedInputs,{selected:3,outdated:2,unverified:1});
+    } finally {f.close();}
+});
