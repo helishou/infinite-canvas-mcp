@@ -778,7 +778,7 @@ export type DirectorPromptReport = {
     clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
         promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
         semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
-        reviewBasis?:string|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
+        reviewBasis?:string|null;modelObservation?:{model:string;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
         reviewReferences?:Array<{id:string;ordinal:number;role:string;label:string;storageKey:string;sha256:string|null;verified:string|null}>;
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
@@ -787,6 +787,9 @@ export type DirectorPromptReport = {
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",
         `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
+}
+export function inspectDirectorVideo(episodeId:string,input:{targetId:string;basis:string;model:string}) {
+    return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-inspection`,input);
 }
 export function saveDirectorVisualReview(episodeId:string,input:{targetId:string;basis:string;decision:DirectorVisualDecision;note:string;operationId:string}) {
     return request<{ok:true;mediaSubmitted:false}>("POST",`${productionPath(episodeId)}/director-visual-review`,input);

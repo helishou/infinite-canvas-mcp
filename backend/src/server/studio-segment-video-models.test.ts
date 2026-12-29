@@ -733,3 +733,43 @@ test("explicit visual review binds current references, exact selected take and o
     assert.equal(service.getForRead("ep").revision,revision);
     assert.equal(stores.tasks.list().length,0);
 });
+
+test("explicit video visual analysis sends verified reference images and real sampled frames, caches result and refuses a late changed take",async t=>{
+    const {db,production,stores,service,dir}=await fixture(t,true);
+    const {inspectDirectorVideo}=await import("../drama/director-visual-inspection.js");
+    const sharp=(await import("sharp")).default;
+    const {execFileSync}=await import("node:child_process");
+    const {mediaToolPath}=await import("../engine-contract/media-tools.js");
+    const ffmpeg=mediaToolPath("ffmpeg");
+    try{execFileSync(ffmpeg,["-version"],{stdio:"ignore"});}catch{t.skip("ffmpeg unavailable");return;}
+    const pixels=await sharp({create:{width:32,height:32,channels:3,background:"#417ca0"}}).png().toBuffer();
+    const ref=stores.media.store(pixels,{name:"ref.png",mimeType:"image/png",category:"input"});
+    const file=path.join(dir,"sample.mp4");
+    execFileSync(ffmpeg,["-y","-v","error","-f","lavfi","-i","testsrc2=s=96x64:r=24","-t","5","-threads","1","-c:v","mpeg4",file]);
+    const out=stores.media.store(fs.readFileSync(file),{name:"sample.mp4",mimeType:"video/mp4",category:"output",durationMs:5000});
+    const referenceBindings=[{id:"r",assetId:"r",storageKey:ref.storageKey,mediaType:"image",role:"scene",label:"Room",enabled:true,usage:"reference",tags:[]}];
+    const log=db.createGenerationLog({projectId:"canvas",nodeId:"h3",segmentId:"physical-bound",status:"success",platform:"h3",model:"fixture",prompt:"original",runtimeTaskId:"task",outputs:[{storageKey:out.storageKey}],references:[],inputCounts:{},params:{},startedAt:new Date().toISOString(),durationMs:1});
+    const patch=(patch:Record<string,unknown>)=>db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"physical-bound",patch}],{runtimeWrite:true});
+    patch({referenceBindings,taskMode:"ref2va",resultStorageKey:out.storageKey,result:"/media/"+out.storageKey,generationLogId:log.id,status:"success",results:[{storageKey:out.storageKey,generationLogId:log.id,taskId:"task"}]});
+    db.setSetting("ai.config",{channels:[{id:"visual",baseUrl:"http://127.0.0.1:9999/v1",apiFormat:"openai-chat",models:[{name:"vision",capability:"text",supportsImages:true},{name:"vision2",capability:"text",supportsImages:true}]}]});
+    const read=async()=>(await(await fetch(production+"/director-prompt-audit?targetId=bound")).json() as any).clips[0];
+    const before=await read();assert.match(before.reviewBasis,/^[a-f0-9]{64}$/);
+    let calls=0;
+    const request:Parameters<typeof inspectDirectorVideo>[3]=async(provider,prompt,images)=>{
+        calls++;assert.match(provider.id,/visual::vision/);assert.match(prompt,/sampled video frames/);
+        assert.equal(images.length,1+before.selectedVideo.sampleTimesMs.length);
+        for(const img of images)assert.equal((await sharp(Buffer.from(img.split(",")[1],"base64")).metadata()).format,"png");
+        return JSON.stringify({verdict:"uncertain",observations:[{sampleIndex:0,referenceIndex:1,note:"Visible sampled pixels"}],limitations:["Only sampled frames"]});
+    };
+    const input={targetId:"bound",basis:before.reviewBasis,model:"visual::vision"};
+    const [first,second]=await Promise.all([inspectDirectorVideo(service,"ep",input,request),inspectDirectorVideo(service,"ep",input,request)]);
+    assert.deepEqual(first,second);assert.equal(calls,1);
+    assert.equal((await read()).modelObservation.source,"model_sample_observation");
+    assert.equal((await read()).visualReview,"not_reviewed");
+    assert.deepEqual(await inspectDirectorVideo(service,"ep",input,request),first);assert.equal(calls,1);
+    await assert.rejects(inspectDirectorVideo(service,"ep",{...input,model:"visual::vision2"},async (...args)=>{
+        const response=await request(...args);patch({prompt:"Changed during visual analysis"});return response;
+    }),/已变化/);
+    assert.equal((await read()).modelObservation,null);
+    assert.equal(stores.tasks.list().length,0);
+});

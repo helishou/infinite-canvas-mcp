@@ -7,6 +7,7 @@ import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archi
 import { stableH3Fingerprint } from "../canvas/h3-cache.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { z } from "zod";
+import { visualInspectionReceipt } from "./director-visual-inspection-contract.js";
 import { createStores } from "../stores/index.js";
 import { FORMAL_CLIP_MAX_SECONDS, sourceClipTiming } from "./clip-timing.js";
 import type { EpisodeProductionService } from "./production.js";
@@ -125,10 +126,11 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
             :null;
         const stored=visualReceiptSchema.safeParse(log?.params.directorVisualReview);
         const visualReceipt:VisualReceipt|null=stored.success&&stored.data.basis===reviewBasis?stored.data:null;
+        const modelObservation=visualInspectionReceipt.safeParse(log?.params.directorVisualInspection);
         return [{targetId,clipNumber:numbering.get(targetId)??index+1,nodeId:target?.nodeId||null,segmentId:target?.segmentId||null,
             duration:timing?.duration??null,shotIds:timing?.shots.map(shot=>shot.id)??[],promptSha256:prompt ? createHash("sha256").update(prompt).digest("hex"):null,
             inputFingerprint, references, issues, technicalStatus:issues.some(issue=>issue.severity==="error")?"blocked":issues.length?"needs_review":"no_static_findings",
-            semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,reviewBasis,reviewReferences:reviewRefs,
+            semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,modelObservation:modelObservation.success&&modelObservation.data.basis===reviewBasis?modelObservation.data:null,reviewBasis,reviewReferences:reviewRefs,
             selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:outputDigest,state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
                 durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,
                 submitted:log?{model:log.model??null,workflow:log.workflow??null,taskId:log.runtimeTaskId??null,

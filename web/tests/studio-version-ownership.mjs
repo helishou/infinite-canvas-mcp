@@ -20,7 +20,7 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [];
+    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
@@ -81,6 +81,10 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
                 { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
             ] } });
         }
+        if (url.pathname === "/drama/episodes/ep0/production/director-visual-inspection") {
+            visualInspections.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true,mediaSubmitted:false}});
+        }
         if (url.pathname === "/drama/episodes/ep0/production/director-visual-review") {
             visualWrites.push(route.request().postDataJSON());
             return route.fulfill({json:{ok:true,mediaSubmitted:false}});
@@ -89,7 +93,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
             const last=visualWrites.at(-1);
             return route.fulfill({json:{ok:true,episodeId:"ep0",semanticVerified:false,mediaSubmitted:false,clips:[{
                 targetId:"A2",clipNumber:2,shotIds:["S2"],duration:2,references:[{}],issues:[],technicalStatus:"no_static_findings",
-                reviewBasis:"a".repeat(64),visualReview:last?.decision||"not_reviewed",visualReceipt:last?{note:last.note,decision:last.decision}:null,
+                reviewBasis:"a".repeat(64),visualReview:last?.decision||"not_reviewed",visualReceipt:last?{note:last.note,decision:last.decision}:null,modelObservation:{model:"fixture::vision",observation:{verdict:"possible_mismatch",observations:[{sampleIndex:0,referenceIndex:1,note:"Fixture mismatch"}],limitations:["Only sampled frames"]}},
                 reviewReferences:[{id:"r",ordinal:1,label:"Room",role:"scene",storageKey:"image:river",sha256:"b".repeat(64),verified:"b".repeat(64)}],
                 selectedVideo:{storageKey:"video:A2",sha256:"c".repeat(64),sampleTimesMs:[0,1000],submitted:{model:"MODEL-A2"}}
             }]}});
@@ -137,6 +141,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await audit.getByText("查看实际归档视频抽样 · 2 帧").click();
     await audit.getByText("对照当前真实参考图，并记录观察").click();
     const review=audit.locator("[data-studio-visual-review]");
+    await review.getByText("抽样 1 · 图 1：Fixture mismatch").waitFor();
+    assert.equal(visualInspections.length,0,"opening review must never spend model tokens");
     await review.getByPlaceholder("描述实际观察依据与问题").fill("服装颜色与定妆图不一致");
     await review.getByRole("button",{name:"需局部返修",exact:true}).click();
     await review.getByText("人工抽样审核：需局部返修",{exact:true}).waitFor();

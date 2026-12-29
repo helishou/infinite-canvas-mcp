@@ -1,11 +1,14 @@
 import { useRef,useState } from "react";
-import { App, Input } from "antd";
+import { App, Input, Popconfirm } from "antd";
+import {useConfigStore} from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
-import { backendMediaUrl, saveDirectorVisualReview, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
+import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, type DirectorPromptReport,type DirectorVisualDecision } from "@/services/backend-api";
 export function StudioVisualReview({episodeId,clip,onSaved}:{episodeId:string;clip:DirectorPromptReport["clips"][number];onSaved:()=>void}){
     const {message}=App.useApp();
     const [note,setNote]=useState("");
     const [saving,setSaving]=useState(false);
+    const [inspecting,setInspecting]=useState(false);
+    const model=useConfigStore(state=>state.config.textModel);
     const pending=useRef<{operationId:string;key:string}|undefined>(undefined);
     const decisionLabel={consistent:"抽样观察一致",needs_repair:"需局部返修",uncertain:"无法确定","not_reviewed":"未审核"};
     const basis=clip.reviewBasis;
@@ -20,6 +23,13 @@ export function StudioVisualReview({episodeId,clip,onSaved}:{episodeId:string;cl
         }catch(error){message.error(error instanceof Error?error.message:String(error));}
         finally{setSaving(false);}
     };
+    const inspect=async()=>{
+        if(!basis||!model||inspecting)return;
+        setInspecting(true);
+        try{await inspectDirectorVideo(episodeId,{targetId:clip.targetId,basis,model});message.success("已取得模型抽样观察");onSaved();}
+        catch(error){message.error(error instanceof Error?error.message:String(error));}
+        finally{setInspecting(false);}
+    };
     return <div className="mt-2 space-y-2 rounded border border-border p-2 text-xs" data-studio-visual-review>
         <p>人工抽样审核：{decisionLabel[clip.visualReview]}</p>
         {clip.visualReceipt&&<p className="break-words text-muted-foreground">{clip.visualReceipt.note}</p>}
@@ -29,6 +39,15 @@ export function StudioVisualReview({episodeId,clip,onSaved}:{episodeId:string;cl
                     <img loading="lazy" className="mt-2 aspect-video w-full rounded object-contain" src={backendMediaUrl(ref.storageKey)+`&reviewSha256=${ref.verified}`} alt={ref.label}/></a><figcaption>图 {ref.ordinal} · {ref.label}</figcaption></figure>)}
             </div>
             <p className="my-2 text-muted-foreground">检查上方抽样后填写人物、服装或画面问题。仅保存本次人工观察，不自动确认成片、改稿或生成。</p>
+            {clip.modelObservation&&<div className="rounded border border-border p-2 space-y-1">
+                <p>模型抽样观察 · {clip.modelObservation.model} · {({consistent_in_samples:"抽样未见明显冲突",possible_mismatch:"可能不一致",uncertain:"无法确定"} as Record<string,string>)[clip.modelObservation.observation.verdict]||"未知"}</p>
+                {clip.modelObservation.observation.observations.map((item,i)=><p key={i}>抽样 {item.sampleIndex+1} · {item.referenceIndex==null?"无指定图":`图 ${item.referenceIndex}`}：{item.note}</p>)}
+                {clip.modelObservation.observation.limitations.map((item,i)=><p key={i} className="text-muted-foreground">{item}</p>)}
+            </div>}
+            {!clip.modelObservation&&<Popconfirm title="调用当前视觉文本模型分析本段？" description={`将本段参考图与抽样帧发送给当前模型 ${model||"未选择"}，可能使用模型额度；不会生成或修改视频。`} onConfirm={()=>void inspect()}>
+                <button type="button" disabled={!model||inspecting} className="rounded border border-border px-2 py-1 disabled:opacity-50">{inspecting?"视觉分析中…":"视觉模型抽样分析"}</button>
+            </Popconfirm>}
+
             <Input.TextArea rows={2} value={note} maxLength={2000} onChange={e=>setNote(e.target.value)} placeholder="描述实际观察依据与问题" />
             <div className="mt-2 flex flex-wrap gap-2">{(["consistent","needs_repair","uncertain"] as const).map(decision=><button key={decision} type="button" className="rounded border border-border px-2 py-1 disabled:opacity-50" disabled={saving||!note.trim()} onClick={()=>void save(decision)}>{decisionLabel[decision]}</button>)}</div>
         </details>:<p className="text-muted-foreground">当前选片或参考图未取得可绑定的归档证据，暂不能记录一致性判断。</p>}
