@@ -47,7 +47,7 @@ import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-fin
 import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { inspectDirectorVideo } from "../drama/director-visual-inspection.js";
-import { auditDirectorPrompts, saveDirectorVisualReview, saveDirectorVisualRepairEdit, prepareEditedVisualRepair, prepareDirectorVisualRepair } from "../drama/director-prompt-audit.js";
+import { auditDirectorPrompts, saveDirectorVisualReview, saveDirectorVisualRepairEdit, prepareEditedVisualRepair, prepareDirectorVisualRepair, readDirectorVisualRepairDraft } from "../drama/director-prompt-audit.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
@@ -623,6 +623,13 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         router.post<Record<string,string>>(`${base}/director-visual-review`,(req,res)=>{
             try{res.json({ok:true,...saveDirectorVisualReview(service,req.params.episodeId,req.body)});}
             catch(error){if((error as {code?:string})?.code==="DIRECTOR_REVIEW_CHANGED")return void res.status(409).json({ok:false,code:"DIRECTOR_REVIEW_CHANGED",error:(error as Error).message});handle(res,error);}
+        });
+        router.get<Record<string,string>>(`${base}/director-visual-repair-edit`,(req,res)=>{
+            try{
+                const targetId=z.string().trim().min(1).max(256).parse(req.query.targetId);
+                const basis=z.string().regex(/^[a-f0-9]{64}$/).parse(req.query.basis);
+                res.json({ok:true,...readDirectorVisualRepairDraft(service,req.params.episodeId,targetId,basis)});
+            }catch(error){if((error as {code?:string})?.code==="DIRECTOR_REVIEW_CHANGED")return void res.status(409).json({ok:false,code:"DIRECTOR_REVIEW_CHANGED",error:(error as Error).message});handle(res,error);}
         });
         router.post<Record<string,string>>(`${base}/director-visual-repair-edit`,async(req,res)=>{
             try{res.json({ok:true,...await saveDirectorVisualRepairEdit(service,req.params.episodeId,req.body)});}

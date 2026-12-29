@@ -20,7 +20,7 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[];
+    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[], repairEdits=[], repairQueues=[];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
@@ -89,11 +89,24 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
             visualWrites.push(route.request().postDataJSON());
             return route.fulfill({json:{ok:true,mediaSubmitted:false}});
         }
+        if(url.pathname==="/drama/episodes/ep0/production/director-visual-repair-edit"){
+            if(route.request().method()==="GET"){
+                assert.equal(url.searchParams.get("targetId"),"A2");
+                assert.equal(url.searchParams.get("basis"),"a".repeat(64));
+                return route.fulfill({json:{ok:true,targetId:"A2",basis:"a".repeat(64),prompt:"Original visual prompt",mediaSubmitted:false}});
+            }
+            repairEdits.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true,receipt:{operationId:repairEdits.at(-1).operationId,reviewBasis:"a".repeat(64)},replayed:false,mediaSubmitted:false}});
+        }
+        if(url.pathname.endsWith("/pipeline/segments/visual-repair")){
+            repairQueues.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true,requested:1,created:1,reused:0}});
+        }
         if (url.pathname === "/drama/episodes/ep0/production/director-prompt-audit") {
             const last=visualWrites.at(-1);
             return route.fulfill({json:{ok:true,episodeId:"ep0",semanticVerified:false,mediaSubmitted:false,clips:[{
                 targetId:"A2",clipNumber:2,shotIds:["S2"],duration:2,references:[{}],issues:[],technicalStatus:"no_static_findings",
-                reviewBasis:"a".repeat(64),visualReview:last?.decision||"not_reviewed",visualReceipt:last?{note:last.note,decision:last.decision}:null,modelObservation:{model:"fixture::vision",observation:{verdict:"possible_mismatch",observations:[{sampleIndex:0,referenceIndex:1,note:"Fixture mismatch"}],limitations:["Only sampled frames"]}},
+                reviewBasis:(repairEdits.length?"d":"a").repeat(64),visualReview:repairEdits.length?"not_reviewed":last?.decision||"not_reviewed",visualReceipt:last&&!repairEdits.length?{note:last.note,decision:last.decision}:null,repairEdit:repairEdits.length?{operationId:repairEdits.at(-1).operationId,reviewBasis:"a".repeat(64),note:last.note}:null,modelObservation:{model:"fixture::vision",observation:{verdict:"possible_mismatch",observations:[{sampleIndex:0,referenceIndex:1,note:"Fixture mismatch"}],limitations:["Only sampled frames"]}},
                 reviewReferences:[{id:"r",ordinal:1,label:"Room",role:"scene",storageKey:"image:river",sha256:"b".repeat(64),verified:"b".repeat(64)}],
                 selectedVideo:{storageKey:"video:A2",sha256:"c".repeat(64),sampleTimesMs:[0,1000],submitted:{model:"MODEL-A2"}}
             }]}});
@@ -151,7 +164,24 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await review.getByRole("button",{name:"返修本段",exact:true}).click();
     await page.getByText("仅按当前保存输入重新生成这一段？",{exact:true}).waitFor();
     await page.locator(".ant-popconfirm").getByRole("button",{name:/取消|Cancel/}).click();
-    await audit.locator("xpath=ancestor::*[@role='dialog']").locator(".ant-modal-close").click();
+    await review.getByRole("button",{name:"修改返修提示词",exact:true}).click();
+    const repairEditor=page.getByRole("dialog",{name:"修订本段视觉提示词"});
+    await repairEditor.getByRole("textbox",{name:"返修提示词"}).fill("Corrected costume visual prompt");
+    await repairEditor.getByRole("button",{name:"仅保存返修提示词"}).click();
+    await review.getByText("已保存定向返修",{exact:false}).waitFor();
+    assert.equal(repairEdits.length,1);assert.equal(repairEdits[0].targetId,"A2");
+    assert.equal(repairEdits[0].prompt,"Corrected costume visual prompt");
+    assert.equal(repairQueues.length,0,"Saving repair must never generate");
+    await review.getByRole("button",{name:"生成已修订段",exact:true}).click();
+    await page.getByText("按已保存的返修提示词生成本段？",{exact:true}).waitFor();
+    await page.locator(".ant-popconfirm").getByRole("button",{name:/取消|Cancel/}).click();
+    assert.equal(repairQueues.length,0,"Cancel leaves repair saved only");
+    await review.getByRole("button",{name:"生成已修订段",exact:true}).click();
+    await page.locator(".ant-popconfirm").getByRole("button",{name:"确认返修本段"}).click();
+    await audit.waitFor({state:"hidden"});
+    assert.deepEqual(repairQueues,[{episodeId:"ep0",targetId:"A2",basis:"a".repeat(64),editOperationId:repairEdits[0].operationId}]);
+    // The one explicit queue admission refreshes the episode and production.
+
     const open = async (n, id) => {
         await page.getByRole("button", { name: "打开第 " + n + " 段" }).click();
         const version = page.locator('[data-studio-version="log-' + id + '"]');
@@ -188,8 +218,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.getByText("复制提交全文失败：画布已变化").waitFor();
     assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
     assert.equal(previews.length, 2);
-    assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 1);
-    assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 1);
+    assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 2, "one initial read and one explicit repair refresh");
+    assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 2, "one initial read and one explicit repair refresh");
     await page.locator("[data-studio-seg-submission-detail]").click();
     const submission=page.locator("[data-studio-submission-detail]");
     await submission.getByText("下次提交 · 预览",{exact:true}).waitFor();

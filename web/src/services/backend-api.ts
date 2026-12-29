@@ -1,4 +1,4 @@
-import {directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
+import {directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairPath,directorVisualRepairEditInput} from "@basketikun/canvas-agent/drama/director-review-api";
 import { workAssetImportPath, type ImportWorkAsset, type ImportWorkAssetsInput, type ImportWorkReplacement, type ImportWorkCandidate, type ImportWorkAssetsResult } from "@basketikun/canvas-agent/drama/work-asset-import-api";
 import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
@@ -780,6 +780,7 @@ export type DirectorPromptReport = {
         promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
         semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
         reviewBasis?:string|null;modelObservation?:{model:string;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
+        repairEdit?:{operationId:string;reviewBasis:string;note:string}|null;
         reviewReferences?:Array<{id:string;ordinal:number;role:string;label:string;storageKey:string;sha256:string|null;verified:string|null}>;
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
@@ -789,8 +790,14 @@ export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, s
     return request<{ ok: true } & DirectorPromptReport>("GET",
         directorReviewPath(episodeId,"director-prompt-audit")+(targetId ? "?targetId="+encodeURIComponent(targetId) : ""), undefined, { signal });
 }
-export function repairDirectorVisualSegment(dramaId:string,episodeId:string,targetId:string,basis:string) {
-    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",directorVisualRepairPath(dramaId),directorVisualRepairInput.parse({episodeId,targetId,basis}));
+export function repairDirectorVisualSegment(dramaId:string,episodeId:string,targetId:string,basis:string,editOperationId?:string) {
+    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",directorVisualRepairPath(dramaId),directorVisualRepairInput.parse({episodeId,targetId,basis,editOperationId}));
+}
+export function fetchDirectorVisualRepairDraft(episodeId:string,targetId:string,basis:string,signal?:AbortSignal){
+    return request<{ok:true;targetId:string;basis:string;prompt:string;mediaSubmitted:false}>("GET",directorReviewPath(episodeId,"director-visual-repair-edit")+"?"+new URLSearchParams({targetId,basis}),undefined,{signal});
+}
+export function saveDirectorVisualRepairEdit(episodeId:string,input:{targetId:string;basis:string;prompt:string;operationId:string}){
+    return request<{ok:true;receipt:{operationId:string;reviewBasis:string};replayed:boolean;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-repair-edit"),directorVisualRepairEditInput.parse(input));
 }
 export function inspectDirectorVideo(episodeId:string,input:{targetId:string;basis:string;model:string}) {
     return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-inspection"),directorVisualInspectionInput.parse(input));

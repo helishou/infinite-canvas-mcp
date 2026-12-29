@@ -53,6 +53,16 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
         }
         return digestMemo.get(key) ?? null;
     };
+    const repairRows=service.storageDatabase().db.prepare("SELECT receipt_json FROM drama_operation_receipts WHERE scope=? ORDER BY created_at DESC, rowid DESC").all(repairEditScope(episodeId)) as Array<{receipt_json:string}>;
+    const edits=new Map<string,z.infer<typeof repairEditReceipt>[]>();
+    for(const row of repairRows){
+        try{
+            const parsed=repairEditReceipt.safeParse(JSON.parse(row.receipt_json)?.receipt);
+            if(parsed.success&&(!wanted||wanted.has(parsed.data.targetId))){
+                const list=edits.get(parsed.data.targetId)||[];list.push(parsed.data);edits.set(parsed.data.targetId,list);
+            }
+        }catch{/* Historical corrupt receipts confer no authorization. */}
+    }
     const clips = formal.flatMap((row,index) => {
         const targetId = String(row.id);
         if (wanted && !wanted.has(targetId)) return [];
@@ -125,10 +135,20 @@ export function auditDirectorPrompts(service: EpisodeProductionService, episodeI
         const stored=visualReceiptSchema.safeParse(log?.params.directorVisualReview);
         const visualReceipt:VisualReceipt|null=stored.success&&stored.data.basis===reviewBasis?stored.data:null;
         const modelObservation=visualInspectionReceipt.safeParse(log?.params.directorVisualInspection);
+        let repairEdit: {operationId:string;reviewBasis:string;note:string}|null=null;
+        if(!production.archivedAt&&log&&outputDigest&&stored.success&&stored.data.decision==="needs_repair"){
+            const candidates=edits.get(targetId)?.filter(edit=>edit.generationLogId===log.id&&edit.storageKey===selectionKey&&edit.sha256===outputDigest
+                &&edit.reviewOperationId===stored.data.operationId&&edit.reviewBasis===stored.data.basis);
+            if(candidates?.length){
+                const current=readEpisodeCheckout(service,episodeId,[targetId]).clips[0];
+                const match=candidates.find(edit=>edit.promptBasis===current?.promptBasis);
+                if(match)repairEdit={operationId:match.operationId,reviewBasis:match.reviewBasis,note:stored.data.note};
+            }
+        }
         return [{targetId,clipNumber:numbering.get(targetId)??index+1,nodeId:target?.nodeId||null,segmentId:target?.segmentId||null,
             duration:timing?.duration??null,shotIds:timing?.shots.map(shot=>shot.id)??[],promptSha256:prompt ? createHash("sha256").update(prompt).digest("hex"):null,
             inputFingerprint, references, issues, technicalStatus:issues.some(issue=>issue.severity==="error")?"blocked":issues.length?"needs_review":"no_static_findings",
-            semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,modelObservation:modelObservation.success&&modelObservation.data.basis===reviewBasis?modelObservation.data:null,reviewBasis,reviewReferences:reviewRefs,
+            semanticReview:"not_reviewed" as const,visualReview:visualReceipt?.decision??"not_reviewed" as const,visualReceipt,repairEdit,modelObservation:modelObservation.success&&modelObservation.data.basis===reviewBasis?modelObservation.data:null,reviewBasis,reviewReferences:reviewRefs,
             selectedVideo:selectionKey&&target?{storageKey:selectionKey,sha256:outputDigest,state:selected.get(JSON.stringify([target.nodeId,target.segmentId]))||"unknown",
                 durationMs:actualMs,sampleTimesMs:[...sampleTimes].sort((a,b)=>a-b),generationLogId:log?.id??null,
                 submitted:log?{model:log.model??null,workflow:log.workflow??null,taskId:log.runtimeTaskId??null,
@@ -243,4 +263,17 @@ export function prepareEditedVisualRepair(service:EpisodeProductionService,drama
         if(current?.promptBasis!==saved.promptBasis||selected?.generationLogId!==saved.generationLogId||selected?.storageKey!==saved.storageKey||selected?.sha256!==saved.sha256
             ||!review.success||review.data.operationId!==saved.reviewOperationId||review.data.basis!==basis||review.data.decision!=="needs_repair")throw changedReview();
     };
+}
+
+
+/** Fetch only the reviewed target's editable prompt, rejecting stale review before authoring. */
+export function readDirectorVisualRepairDraft(service:EpisodeProductionService,episodeId:string,targetId:string,basis:string){
+    return withProjectRead(service.storageDatabase().db,()=>{
+        const owner=service.storageDatabase().getDramaEpisode(episodeId)?.dramaId;
+        if(!owner)throw changedReview();
+        prepareDirectorVisualRepair(service,owner,episodeId,targetId,basis)();
+        const clip=readEpisodeCheckout(service,episodeId,[targetId]).clips[0];
+        if(!clip?.promptBasis||clip.bindingStatus!=="resolved"||typeof clip.prompt!=="string")throw changedReview();
+        return {targetId,basis,prompt:clip.prompt,mediaSubmitted:false as const};
+    });
 }

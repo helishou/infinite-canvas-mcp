@@ -821,10 +821,16 @@ test("evidence-bound prompt repair saves once and permits only the exact repaire
     const input={targetId:"bound",basis:original.reviewBasis,operationId:"repair-op",prompt:h3Prompt("Use the correct costume")};
     assert.equal((await post("/director-visual-repair-edit",input)).status,409);
     assert.equal((await post("/director-visual-review",{targetId:"bound",basis:original.reviewBasis,decision:"needs_repair",note:"Costume mismatch",operationId:"review-op"})).status,200);
+    const draftUrl=production+"/director-visual-repair-edit?targetId=bound&basis="+original.reviewBasis;
+    const draftResponse=await fetch(draftUrl);
+    assert.equal(draftResponse.status,200);
+    assert.equal((await draftResponse.json() as any).prompt,h3Prompt("Old costume mistake"));
     const saved=await post("/director-visual-repair-edit",input);assert.equal(saved.status,200,await saved.clone().text());
     const receipt=(await saved.json() as any).receipt;assert.equal(receipt.reviewBasis,original.reviewBasis);
     assert.equal((await read()).selectedVideo.generationLogId,log.id);
     assert.notEqual((await read()).promptSha256,original.promptSha256);
+    assert.deepEqual((await read()).repairEdit,{operationId:"repair-op",reviewBasis:original.reviewBasis,note:"Costume mismatch"});
+    assert.equal((await fetch(draftUrl)).status,409);
     const replay=await(await post("/director-visual-repair-edit",input)).json() as any;assert.equal(replay.replayed,true);assert.deepEqual(replay.receipt,receipt);
     assert.equal((await post("/director-visual-repair-edit",{...input,prompt:h3Prompt("Other change")})).status,409);
     const {prepareEditedVisualRepair,prepareDirectorVisualRepair}=await import("../drama/director-prompt-audit.js");
@@ -833,6 +839,7 @@ test("evidence-bound prompt repair saves once and permits only the exact repaire
     assert.throws(prepareDirectorVisualRepair(service,"drama","ep","bound",original.reviewBasis),{code:"DIRECTOR_REVIEW_CHANGED"});
     assert.throws(prepareEditedVisualRepair(service,"drama","ep","other",original.reviewBasis,"repair-op"),{code:"DIRECTOR_REVIEW_CHANGED"});
     patch({prompt:h3Prompt("Another author has changed it")});assert.throws(guard,{code:"DIRECTOR_REVIEW_CHANGED"});
+    assert.equal((await read()).repairEdit,null);
     assert.equal(stores.tasks.list().length,0);
     assert.equal((await read()).selectedVideo.generationLogId,log.id);
 });
