@@ -101,6 +101,7 @@ import { productionLayoutStableId } from "./production-layout-geometry.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
 import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
 import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
+import { characterPortraitAuthority } from "./character-portrait-authority.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
 import { remapEditedClipPictureTags, buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, REGROUPED_CLIP_ARCHIVE_LABEL, type ReferenceSync } from "./clip-inputs.js";
 import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
@@ -3239,11 +3240,17 @@ export class EpisodeProductionService {
         const plans = clipRows(director.source?.asset_plan).filter(plan => plan.sharedSource);
         const byProject = new Map<string, Array<{ nodeId: string; patch: Record<string, any> }>>();
         for (const plan of plans) {
-            const sharedProjectId = String(plan.sharedSource.sourceProjectId || ""), nodeId = String(plan.sharedSource.sourceNodeId || "");
+            const kind = plan.kind;
+            if (kind !== "character" && kind !== "scene" && kind !== "prop") continue;
+            const proof = resolveExactSharedIdentity(this.db, { ...plan.sharedSource, consumerOwner:{kind:"episode",id}, kind });
+            // Never write through stale alias addresses or unresolved projection nodes.
+            if (proof.status !== "resolved") continue;
+            const {sourceProjectId:sharedProjectId,sourceNodeId:nodeId} = proof.canonical;
             const project = this.db.getCanvasProject(sharedProjectId);
             const node = (project?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
             if (!node) continue;
-            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node);
+            const protectedPortrait = kind==="character" && characterPortraitAuthority(this.db,node,proof.canonical).portraits.length > 0;
+            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node, undefined, protectedPortrait);
             const patch = sharedNodeMetadataPatch(diff);
             if (!patch) continue;
             const list = byProject.get(sharedProjectId) || [];
@@ -3790,7 +3797,7 @@ export class EpisodeProductionService {
         const pending = batch.status === "pending";
         this.prepare("UPDATE episode_production_batches SET status=?, pause_requested=?, updated_at=? WHERE episode_id=? AND run_id=?")
             .run(pending ? "paused" : batch.status, pending ? 0 : 1, new Date().toISOString(), episodeId, runId);
-        return this.getBatch(episodeId, runId)!;
+        return this.notifyBatchControl(episodeId, runId);
     }
 
     resumeBatch(episodeId: string, runId: string): ProductionBatch {
@@ -3799,14 +3806,14 @@ export class EpisodeProductionService {
         if (!batch) throw new Error(`找不到生产运行 ${runId}`);
         if (batch.settings.parallelScenes && batch.status === "running" && batch.pauseRequested) {
             this.prepare("UPDATE episode_production_batches SET pause_requested=0, updated_at=? WHERE episode_id=? AND run_id=?").run(new Date().toISOString(), episodeId, runId);
-            return this.getBatch(episodeId, runId)!;
+            return this.notifyBatchControl(episodeId, runId);
         }
         if (!["paused", "pending", "awaiting_review"].includes(batch.status)) throw new Error(`该生产运行不能继续：${batch.status}`);
         if (this.get(episodeId).archivedAt) throw new ProductionArchivedError(episodeId);
         const settings = batch.settings;
         if (batch.executionSnapshot) {
             this.prepare("UPDATE episode_production_batches SET status='pending', pause_requested=0, settings_json=?, updated_at=? WHERE episode_id=? AND run_id=?").run(JSON.stringify(settings), new Date().toISOString(), episodeId, runId);
-            return this.getBatch(episodeId, runId)!;
+            return this.notifyBatchControl(episodeId, runId);
         }
         const currentProduction = this.get(episodeId);
         let targets = [...batch.targets];
@@ -3844,7 +3851,15 @@ export class EpisodeProductionService {
         }
         this.prepare("UPDATE episode_production_batches SET status='pending', version=?, targets_json=?, plan_json=?, settings_json=?, pause_requested=0, error=NULL, updated_at=? WHERE episode_id=? AND run_id=?")
             .run(currentProduction.publishedVersion, JSON.stringify(targets), JSON.stringify(plan), JSON.stringify(settings), new Date().toISOString(), episodeId, runId);
-        return this.getBatch(episodeId, runId)!;
+        return this.notifyBatchControl(episodeId, runId);
+    }
+
+    private notifyBatchControl(episodeId: string, runId: string): ProductionBatch {
+        const batch = this.getBatch(episodeId, runId)!;
+        this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: {
+            revision: batch.sourceRevision, publishedVersion: batch.version, runId, status: batch.status, pauseRequested: batch.pauseRequested,
+        } });
+        return batch;
     }
 
     pendingBatches() {
@@ -4145,8 +4160,6 @@ export class EpisodeProductionService {
         let priorClip: { project: Record<string, unknown>; clip: Record<string, unknown> } | undefined;
         const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
         const owner = { kind: this.ownerKind, id: episodeId };
-        const initialCanvasId = this.episodeInfo(episodeId).canvasId;
-        const canvasRevisionAtStart = initialCanvasId ? Number(this.db.getCanvasProjectRevision(initialCanvasId)) : undefined;
         if (addressed) {
             // Only a standalone ordinary reference edit carries a compare-and-swap value
             // for both its source policy and the visible Clip. Other edits retain the full fence.
@@ -4182,6 +4195,21 @@ export class EpisodeProductionService {
                     || (pairedPrompt.expectedRevision !== undefined && pairedPrompt.expectedRevision !== address.expectedCanvasRevision)))
                 rejectClipEditScope("最终提示词须是同一 Clip 的完整正文，且预期画布版本与本批基线一致");
         }
+        // Prompt-only batches may carry one shared checkout canvas revision. Validate
+        // the explicit fence once before any op writes; internal per-Clip writes
+        // naturally increment it. Per-target checkout digests remain exact CAS.
+        const promptOnlyBatch = input.ops.length > 1 && input.ops.every(op => op.type === "set_director_clip_prompt");
+        let promptBatchRevision: number | undefined;
+        if (promptOnlyBatch) {
+            const canvasId = this.episodeInfo(episodeId).canvasId;
+            const revision = canvasId ? this.db.getCanvasProjectRevision(canvasId) : undefined;
+            for (const op of input.ops) if (op.type === "set_director_clip_prompt" && !op.expectedPromptBasis) {
+                const fences = [op.canvasRevision, ...(op.replacements ? [op.expectedRevision] : [])].filter(value => value !== undefined);
+                if (fences.some(fence => fence !== revision))
+                    throw Object.assign(new Error("画布版本已变化，请核对当前正文后再保存"),{code:"CLIP_CANVAS_REVISION_CHANGED"});
+            }
+            if (revision != null) promptBatchRevision = revision;
+        }
         const revisions = { baseRevision: input.expectedRevision ?? record.revision, currentRevision: record.revision };
         const allowMissingSourceEntityCreate = revisions.baseRevision >= revisions.currentRevision;
         const directPromptWrites = new Map<string, { prompt: string; sourceHash: string }>();
@@ -4192,7 +4220,6 @@ export class EpisodeProductionService {
             ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId,
                 ...(addressed.type === "replace_director_clip_storyboard" ? { storyboardPromptBase: priorClip?.clip } : {}) } : {}),
             productionRevision: record.revision,
-            canvasRevisionAtStart,
             hasClipHistory: targetId => {
                 if (this.ownerKind === "episode" && this.db.db.prepare(
                     "SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' LIMIT 1",
@@ -4311,6 +4338,13 @@ export class EpisodeProductionService {
                     // repair/create targets and is intentionally unnecessary here.
                     operation = { ...operation, shotId: undefined, nodeId: address.nodeId, segmentId: address.segmentId,
                         canvasRevision: Number(this.db.getCanvasProjectRevision(address.projectId)) };
+                }
+                if (promptOnlyBatch && promptBatchRevision !== undefined && operation.type === "set_director_clip_prompt" && !operation.expectedPromptBasis) {
+                    const canvasId = this.episodeInfo(episodeId).canvasId;
+                    const revision = canvasId ? this.db.getCanvasProjectRevision(canvasId) : undefined;
+                    if (revision != null) operation = {...operation,
+                        ...(operation.canvasRevision !== undefined ? {canvasRevision:revision} : {}),
+                        ...(operation.replacements && operation.expectedRevision !== undefined ? {expectedRevision:revision} : {})};
                 }
                 const applied = operation;
                 measure(`operation_${applied.type}`, () => {

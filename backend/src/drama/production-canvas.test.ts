@@ -4234,3 +4234,93 @@ test("formal edit rejects direct Shot duration patch over 15 seconds without cha
     }]});
     assert.equal(result.draft.clipGroups.find(x=>x.id==="seg1")?.shotIds[0],"s1");
 });
+
+test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP write, no automatic production", async t => {
+    const f=fixture(t), projectId=ensureProductionCanvas(f.db,"episode","ep").project.id;
+    const d=director();
+    const seed=d.source.shots as any[];
+    d.source.shots=Array.from({length:9},(_,i)=>({...seed[0],id:"s"+(i+1),story_order:i,title:"镜"+(i+1)}));
+    d.source.segments=Array.from({length:9},(_,i)=>({id:"seg"+(i+1),timeline_id:"main",shot_ids:["s"+(i+1)],mode:"T2VA"}));
+    d.shotInputs=Object.fromEntries(Array.from({length:9},(_,i)=>["s"+(i+1),{assetIds:[],keyframePolicy:"none" as const}]));
+    d.artifacts=[];d.boundaries=[];
+    await save(f.episode,"ep",d);
+    const runner=new EpisodeProductionRunner(f.episode,f.stores,{} as CanvasGenerationService);
+    await runner.prepareTargets("ep",f.episode.get("ep").revision,Array.from({length:9},(_,i)=>"segment:seg"+(i+1)),"prepare-nine");
+    const app=express();app.use(express.json());
+    const requests:string[]=[];let reopened=0;
+    app.use((req,_res,next)=>{if(req.path.startsWith("/drama/episodes/"))requests.push(req.method+" "+req.path);next();});
+    app.get("/plugins/mcp",(_req,res)=>res.json({ok:true,plugins:[]}));
+    app.post("/mcp/observability/events",(_req,res)=>res.json({ok:true}));
+    registerDramaProductionRoutes(app,f.episode,runner,undefined,f.events,undefined,()=>{reopened++;});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    const url="http://127.0.0.1:"+(server.address() as any).port;
+    const routes=registerBackendMcpHttpRoutes(app,{url,token:"fixture",port:0,origins:[]});
+    const client=new Client({name:"checkout-test",version:"1"});
+    t.after(async()=>{await client.close();await routes.closeAll();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    await client.connect(new StreamableHTTPClientTransport(new URL(url+"/mcp?profile=full")));
+    const call=async(name:string,args:Record<string,unknown>)=>{
+        const res=await client.callTool({name,arguments:{kind:"episode",id:"ep",...args}});const body=JSON.parse((res.content as any[])[0].text);
+        assert.notEqual(res.isError,true,JSON.stringify(body));return body;
+    };
+    const snap=()=>call("production_get",{view:"checkout"}).then(r=>r.production);
+    const before=await snap();
+    assert.equal(before.clips.length,9);assert.equal(before.shots.length,9);assert.equal(before.owner.id,"ep");
+    assert.ok(before.clips.every((clip:any)=>clip.bindingStatus==="resolved" && /^[a-f0-9]{64}$/.test(clip.promptBasis)));
+    assert.equal(before.clips[0].clipNumber,1);assert.equal(before.clips[8].clipNumber,9);
+    assert.deepEqual(requests,["GET /drama/episodes/ep/production"]);
+    const body={operationId:"nine-atomic",expectedRevision:before.revision,editOnly:true,ops:before.clips.map((clip:any,i:number)=>({
+        type:"set_director_clip_prompt",nodeId:clip.nodeId,segmentId:clip.segmentId,expectedPromptBasis:clip.promptBasis,
+        prompt:directPromptForMerge("第"+(i+1)+"段新正文"),confirmed:true,allowDirectClipEdit:true,reason:"批量编辑工作区正式提示词"
+    }))};
+    const result=await call("production_edit",body);
+    assert.equal(result.mediaAuthorized,false);assert.equal(result.mediaSubmitted,false);assert.equal(reopened,0);
+    assert.deepEqual(requests,["GET /drama/episodes/ep/production","POST /drama/episodes/ep/production/ops"]);
+    assert.equal(result.production.revision,before.revision+1);
+    const after=await snap();assert.ok(after.clips.every((clip:any,i:number)=>clip.prompt.includes("第"+(i+1)+"段新正文")));
+    assert.equal(f.stores.tasks.list().length,0);
+    const replay=await call("production_edit",body);assert.equal(replay.production.replayed,true);
+    assert.deepEqual(await snap(),after);
+    const post=(body:unknown)=>fetch(url+"/drama/episodes/ep/production/ops",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const mixed=after.clips.map((clip:any,i:number)=>({...body.ops[i],expectedPromptBasis:i===8?before.clips[i].promptBasis:clip.promptBasis,prompt:directPromptForMerge("冲突测试"+i)}));
+    const rejected=await post({operationId:"reject-nine",editOnly:true,ops:mixed});
+    assert.equal(rejected.status,409);
+    const conflict:any=await rejected.json();assert.equal(conflict.code,"CLIP_PROMPT_BASIS_CHANGED");assert.equal(conflict.diagnostics[0].targetId,"seg9");
+    assert.deepEqual(await snap(),after,"last Clip conflict rolls back the other eight");
+    assert.equal(f.db.db.prepare("SELECT 1 FROM episode_production_operations WHERE operation_id='reject-nine'").get(),undefined);
+    assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
+    // Unrelated viewport/node metadata and task progress are not authored fields.
+    f.db.applyCanvasProjectOperations(projectId,after.canvasRevision,[{type:"update_node",id:after.clips[0].nodeId,patch:{position:{x:999,y:101}}}]);
+    const moved=await snap();assert.notEqual(moved.canvasRevision,after.canvasRevision);
+    assert.deepEqual(moved.clips.map((c:any)=>c.promptBasis),after.clips.map((c:any)=>c.promptBasis));
+    const legacy=moved.clips.map((clip:any,i:number)=>{const {expectedPromptBasis,...op}=body.ops[i];return {...op,canvasRevision:moved.canvasRevision,prompt:directPromptForMerge("旧版本号同批编辑"+i)};});
+    const accepted=await post({operationId:"legacy-nine",editOnly:true,ops:legacy});
+    assert.equal(accepted.status,200,await accepted.text());
+    const latest=await snap();
+    assert.ok(latest.clips.every((clip:any,i:number)=>clip.prompt.includes("旧版本号同批编辑"+i)));
+    const chunkUrl=url+"/drama/episodes/ep/production?view=checkout&targetIds=seg1&chunkBytes=500";
+    let page:any=(await (await fetch(chunkUrl)).json()).production, text=page.chunk.text;
+    const digest=page.chunk.sha256;
+    let cursor=page.chunk.nextCursor;
+    while(cursor){page=(await (await fetch(chunkUrl+"&cursor="+encodeURIComponent(cursor))).json()).production;assert.equal(page.chunk.sha256,digest);text+=page.chunk.text;cursor=page.chunk.nextCursor;}
+    assert.equal(crypto.createHash("sha256").update(text).digest("hex"),digest);
+    assert.equal(JSON.parse(text).clips.length,1);
+    assert.equal(JSON.parse(text).clips[0].prompt,latest.clips[0].prompt);
+    const head:any=(await(await fetch(chunkUrl)).json()).production;
+    const scoped=await post({operationId:"after-unrelated-move",editOnly:true,ops:[{...body.ops[0],expectedPromptBasis:latest.clips[0].promptBasis,prompt:directPromptForMerge("更新段一")} ]});
+    assert.equal(scoped.status,200,await scoped.text());
+    assert.equal((await fetch(chunkUrl+"&cursor="+encodeURIComponent(head.chunk.nextCursor))).status,409);
+    assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
+    // Execute the built installed CLI as a separate process against this real service.
+    const {execFile}=await import("node:child_process");const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,...args],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},maxBuffer:4*1024*1024})).stdout);
+    const workspace=path.join(f.directory,"cli-workspace");
+    assert.equal((await invoke(["episode","checkout","--episode","ep","--dir",workspace])).editableClips,9);
+    fs.writeFileSync(path.join(workspace,"clips/001/prompt.md"),directPromptForMerge("CLI 第一段"));
+    fs.writeFileSync(path.join(workspace,"clips/009/prompt.md"),directPromptForMerge("CLI 第九段"));
+    assert.equal((await invoke(["diff",workspace])).changes.length,2);
+    assert.equal((await invoke(["apply",workspace,"--edit-only"])).mediaAuthorized,false);
+    const byCli=await snap();assert.match(byCli.clips[0].prompt,/CLI 第一段/);assert.match(byCli.clips[8].prompt,/CLI 第九段/);
+    assert.equal(reopened,0);assert.equal(f.stores.tasks.list().length,0);
+    console.log(JSON.stringify({checkoutCalls:1,applyCalls:1,clips:9,checkoutBytes:Buffer.byteLength(JSON.stringify(before)),receiptBytes:Buffer.byteLength(JSON.stringify(result))}));
+});

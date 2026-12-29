@@ -199,3 +199,13 @@ test("skip still projects a manually selected Shot image; an archived automatic 
     assert.deepEqual(track.referenceBindings.map(ref => [ref.id,ref.storageKey]), [["manual-slot","image:manual"]]);
     assert.equal(data.settings.storyboardImageMode, "skip");
 });
+
+test("formal silence inventory prevents extra spoken directions in preflight, without mutating saved prompt", () => {
+    const data = production({}, {});
+    data.director.source.shots.forEach((shot: any)=>{shot.dialogues=[];});
+    const prompt = "subject_definitions:\nS\nsummary:\n[Ref2VA] X\nretention_analysis:\nR\ndetailed_description:\n[Shot 1] Hold. <d>[Chinese] 固定</d>\n[Shot 2] Hold.\noverall_soundscape:\nRain\nnon_diegetic_music:\nN/A";
+    const clip = {id:"bound",productionClipProjection:{targetId:"CLIP"},prompt};
+    assert.equal(derivedStoryboardTracks(data,[clip]).bound.promptScheduleIssue?.code,"CLIP_DIALOGUE_MISMATCH");
+    assert.equal(derivedStoryboardTracks(data,[{...clip,prompt:prompt.replace("<d>[Chinese] 固定</d>","No speech.")}]).bound.promptScheduleIssue,undefined);
+    assert.equal(clip.prompt,prompt);
+});

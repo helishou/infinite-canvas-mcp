@@ -52,3 +52,12 @@ test("对齐快照取合并后的值，供下一次比对当基线", () => {
     assert.deepEqual(alignedMetadataSnapshot(plan, node("画布名", "画布描述"), diff),
         { title: "库里名", description: "画布描述", prompt: "" });
 });
+
+test("stale draft visual prose cannot be pushed over an explicitly locked portrait, including missing media", () => {
+ const source = {...node("演员","锁定后的说明","锁定提示"),metadata:{ description:"锁定后的说明", prompt:"锁定提示",characterImages:[{locked:true,storageKey:"image:missing"}]}};
+ const plan = {asset_name:"演员",description:"老外貌",prompt:"老造型"};
+ const diff = diffSharedAssetMetadata(plan,source);
+ assert.deepEqual(diff.push,{});
+ assert.equal(sharedNodeMetadataPatch(diff),undefined);
+ assert.deepEqual(plan,{asset_name:"演员",description:"老外貌",prompt:"老造型"});
+});

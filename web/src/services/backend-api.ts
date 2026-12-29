@@ -292,7 +292,7 @@ export function fetchBackendProjects(summary = false) {
     return sharedGet<{ ok: boolean; projects?: Record<string, unknown>[] }>(`/canvas/projects${summary ? "?summary=true" : ""}`);
 }
 
-export type SelectedClipOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable";
+export type SelectedClipOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable" | "selected_media_changed";
 export type SelectedClipOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none";
 export function fetchSelectedClipOutputs(id: string, signal?: AbortSignal) {
     return request<{ projectId: string; revision: number; selectedOutputs: Array<{ nodeId: string; segmentId: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason }> }>(
@@ -749,6 +749,18 @@ export function fetchDramaAssetCoverage(dramaId: string, signal?: AbortSignal) {
 }
 export function fetchProductionSharedAssets(owner: ProductionTarget, signal?: AbortSignal) { return request<{ ok: boolean; assets: ApprovedSharedAsset[]; versions: ApprovedSharedAsset[] }>("GET", `${productionPath(owner)}/shared-assets`, undefined, { signal }); }
 /** 单个设定的真实版本记录：drama_asset_versions 按 (dramaId, assetId) 只读查询，含 storage_key/来源/快照。 */
+export type PortraitVisualEvidence = { version: 1; storageKey: string; sha256: string; model: string; inspectedAt: string;
+    semanticAuthority: "model_observation"; traits: { face: string; hair: string; clothing: string; accessories: string; body: string; visibility: string; uncertainties: string[] } };
+export type PortraitAuthority = { status: "confirmed" | "unconfirmed"; primaryStorageKey?: string;
+    portraits: Array<{ storageKey: string; sha256: string; primary: boolean; confirmation: "locked" | "reviewed" }>;
+    visualAnalysis: "unknown" | "observed"; visualEvidence?: PortraitVisualEvidence };
+export function fetchCharacterPortraitAuthority(dramaId: string, sourceProjectId: string, sourceNodeId: string, signal?: AbortSignal) {
+    return request<{ ok: true; assetId: string; sourceProjectId: string; sourceNodeId: string; authority: PortraitAuthority }>("GET",
+        `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority?sourceProjectId=${encodeURIComponent(sourceProjectId)}&sourceNodeId=${encodeURIComponent(sourceNodeId)}`, undefined, { signal });
+}
+export function inspectCharacterPortrait(dramaId: string, input: { assetId: string; sourceProjectId: string; sourceNodeId: string; storageKey: string; sha256: string; model: string }) {
+    return request<{ ok: true; evidence: PortraitVisualEvidence }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority/inspect`, input);
+}
 export function fetchDramaAssetVersions(dramaId: string, assetId: string) {
     return sharedGet<{ ok: boolean; assetId: string; versions: ApprovedSharedAsset[] }>(`/drama/projects/${encodeURIComponent(dramaId)}/asset-versions?assetId=${encodeURIComponent(assetId)}`);
 }
@@ -759,6 +771,20 @@ const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof 
     ? { kind: "episode", id: target }
     : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
+export type DirectorPromptReport = {
+    episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
+    mediaSubmitted: false; semanticVerified: false;
+    clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
+        promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
+        semanticReview: "not_reviewed"; visualReview: "not_reviewed";
+        references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
+        issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
+};
+export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
+    return request<{ ok: true } & DirectorPromptReport>("GET",
+        `${productionPath(episodeId)}/director-prompt-audit${targetId ? `?targetId=${encodeURIComponent(targetId)}` : ""}`, undefined, { signal });
+}
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
@@ -1525,7 +1551,7 @@ export function resolveBackendH3Confirmation(id: string, input: H3ConfirmationIn
 }
 
 /** 用户播放完已选视频后确认计入当前成片（服务端绑定当前输入指纹，输入变化会自动失效）。 */
-export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number }) {
+export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number; expectedOutputSha256?: string; expectedTakeIdentity?: string }) {
     return request<{ ok: boolean; confirmed: boolean; alreadyCounted?: boolean; state: string; revision: number }>(
         "POST", `/canvas/projects/${encodeURIComponent(projectId)}/selected-output/confirm`, input,
     );

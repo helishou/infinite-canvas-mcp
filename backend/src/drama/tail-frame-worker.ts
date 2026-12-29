@@ -12,7 +12,7 @@ import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-
 import { randomUUID } from "node:crypto";
 import type { BackendDatabase } from "../db.js";
 import type { MediaStore } from "../stores/types.js";
-import { extractLastVideoFrame } from "../engine-contract/tail-frame.js";
+import { extractLastVideoFrame, inspectTailFrame } from "../engine-contract/tail-frame.js";
 import { MEDIA_RECOVERY_DELAYS_MS, MEDIA_RECOVERY_WINDOW_MS } from "./media-recovery.js";
 
 const LEASE_TTL_MS = 8 * 60_000;
@@ -27,13 +27,15 @@ type TailJob = {
 };
 
 /** 可注入的抽帧函数（测试用真 ffmpeg 或 mock）；返回归档后的 storageKey。 */
-export type CaptureTail = (videoStorageKey: string, name: string) => Promise<{ storageKey: string }>;
+export type CaptureTail = (videoStorageKey: string, name: string) => Promise<{ storageKey: string; visualEvidence?: "black" | "visible" }>;
 
 function defaultCapture(db: BackendDatabase, media: MediaStore): CaptureTail {
     return async (videoStorageKey, name) => {
         const videoPath = db.getMediaFile(videoStorageKey)?.filePath;
         if (!videoPath || typeof videoPath !== "string") throw new Error(`尾帧源媒体未归档: ${videoStorageKey}`);
-        return media.store(await extractLastVideoFrame(videoPath), { name, mimeType: "image/png", category: "input" });
+        const frame = await extractLastVideoFrame(videoPath);
+        const visualEvidence = await inspectTailFrame(frame);
+        return { ...media.store(frame, { name, mimeType: "image/png", category: "input" }), visualEvidence };
     };
 }
 
@@ -124,7 +126,7 @@ export class TailFrameWorker {
             }
             this.db.applyCanvasProjectOperations(job.project_id, Number(fresh?.revision || 0), [{
                 type: "update_h3_segment", nodeId: job.node_id, segmentId: job.segment_id,
-                patch: { tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: job.source_storage_key, capturedAt: Date.now() } },
+                patch: { tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: job.source_storage_key, capturedAt: Date.now(), ...(tail.visualEvidence ? { visualEvidence: tail.visualEvidence } : {}) } },
                 expectedFields: { resultStorageKey: job.source_storage_key },
             }] as never, { runtimeWrite: true, source: { clientId: `tail:${randomUUID()}`, kind: "task", label: "尾帧抽取" } } as never);
             this.release(job, { status: "succeeded", tail_storage_key: tail.storageKey, last_error: null });

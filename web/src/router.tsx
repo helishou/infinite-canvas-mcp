@@ -37,7 +37,7 @@ function RouteErrorPage() {
     const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
     const stack = error instanceof Error ? error.stack || "" : "";
     return (
-        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-8 text-center">
+        <div data-route-error className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-8 text-center">
             <h1 className="text-lg font-semibold">{t("routeError.title")}</h1>
             <p className="max-w-[640px] text-sm text-muted-foreground">{t("routeError.hint")}</p>
             {message ? <pre className="max-w-[720px] overflow-auto rounded-md border p-3 text-left text-xs">{message}</pre> : null}

@@ -1,4 +1,5 @@
 import { findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
+import { modelOptionName } from "./model-workflow.js";
 
 /** Server-verified identity of the workflow a scheduled Clip must use. Never a routing override. */
 export type WorkflowRevisionPin = { model: string; baseUrl: string; engineModel?: string; revision: string };
@@ -17,7 +18,7 @@ export function resolveVideoEngineTarget(aiConfig: unknown, model: string) {
 }
 
 export function assertWorkflowRevisionTarget(pin: WorkflowRevisionPin, model: string, target: EngineChannelTarget | null | undefined) {
-    if (pin.model !== model || !target || pin.baseUrl !== normalizeWorkflowEngineUrl(target.baseUrl) || (pin.engineModel !== undefined && pin.engineModel !== target.model)) {
+    if (pin.model !== model || !target || pin.baseUrl !== normalizeWorkflowEngineUrl(target.baseUrl) || (pin.engineModel ?? modelOptionName(pin.model)) !== target.model) {
         throw workflowRevisionChanged("Clip 所选视频模型或引擎地址已变化");
     }
 }

@@ -61,7 +61,7 @@ test("HTTP MCP defaults stay compact while historic source and model catalog rem
     };
     const tools = await client.listTools();
     assert.ok((tools.tools.find(tool => tool.name === "production_get")!.inputSchema.properties as any).ifRevision);
-    assert.deepEqual((tools.tools.find(tool => tool.name === "production_get")!.inputSchema.properties as any).view.enum, ["summary", "numbering"]);
+    assert.deepEqual((tools.tools.find(tool => tool.name === "production_get")!.inputSchema.properties as any).view.enum, ["summary", "numbering", "checkout"]);
     // sourceSection 与 sourceSections 二选一：多段读取是同一入口的可发现能力，不再强制单段。
     const sourceTool = tools.tools.find(tool => tool.name === "production_get_source")!;
     assert.ok((sourceTool.inputSchema.properties as any).sourceSections);

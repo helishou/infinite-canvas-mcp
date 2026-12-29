@@ -2,6 +2,7 @@ import { adoptSharedImage, AdoptionOutcomeUnknown } from "./studio-shared-image-
 import { useQuery } from "@tanstack/react-query";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { exactDirectorEntry, type DirectorAssetFocus } from "./studio-director-asset";
+import { useConfigStore } from "@/stores/use-config-store";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { studioSharedCanvasQuery, studioSharedProductionQuery, type StudioScope } from "./studio-queries";
 import { useMemo, useRef, useState, useEffect } from "react";
@@ -28,6 +29,7 @@ import {
     type WorkAssetCandidate,
     fetchDramaCastImpact,
     fetchDramaAssetVersions,
+    fetchCharacterPortraitAuthority, inspectCharacterPortrait,
     restyleDramaCast,
     regenerateAllDramaAssets,
     regenerateDramaAssetReference,
@@ -395,6 +397,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [restyle, setRestyle] = useState(true);
     const [castImpact, setCastImpact] = useState<Awaited<ReturnType<typeof fetchDramaCastImpact>> | null>(null);
     const [castImpactLoading, setCastImpactLoading] = useState(false);
+    const [castImpactError, setCastImpactError] = useState(false);
     const [castImpactTick, setCastImpactTick] = useState(0);
     // effect 里才置 true 会让切设定的首帧沿用上一设定的旧影响；渲染期按查询键判 pending。
     const [castImpactKey, setCastImpactKey] = useState("");
@@ -978,6 +981,29 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const detailOpen = !sourcesPending && Boolean(current && (followingAsset || current.key === selectedKey));
     const librarySavedKind = (e: Entry) => e.entity === "character" ? "character" : e.entity === "environment" ? "scene" : "prop";
     const isLibrarySaved = Boolean(current && (current.scope === "shared" || allAssets.some(a => a.id === current.libraryAssetId && a.kind === librarySavedKind(current))));
+    const portraitModel = useConfigStore(state => state.config.textModel);
+    const portraitNode = current?.scope === "shared" && current.kind === "角色" ? current.nodeId : undefined;
+    const portraitProof = useQuery({
+        queryKey: ["character-portrait-authority", dramaId, sharedAssetCanvasId, portraitNode, sharedCanvasRev],
+        enabled: Boolean(dramaId && sharedAssetCanvasId && portraitNode),
+        queryFn: ({ signal }) => fetchCharacterPortraitAuthority(dramaId!, sharedAssetCanvasId!, portraitNode!, signal),
+        staleTime: 0,
+    });
+    const portraitRead = portraitProof.data?.sourceNodeId === portraitNode ? portraitProof.data : undefined;
+    const portraitPrimary = portraitRead?.authority.portraits.find(row => row.primary);
+    const [portraitInspecting, setPortraitInspecting] = useState(false);
+    const inspectPortrait = async () => {
+        if (!dramaId || !portraitRead || !portraitPrimary || portraitInspecting || !portraitModel) return;
+        setPortraitInspecting(true);
+        try {
+            await inspectCharacterPortrait(dramaId, { assetId: portraitRead.assetId, sourceProjectId: portraitRead.sourceProjectId,
+                sourceNodeId: portraitRead.sourceNodeId, storageKey: portraitPrimary.storageKey, sha256: portraitPrimary.sha256, model: portraitModel });
+            void portraitProof.refetch();
+            message.success("已保存此定妆图版本的视觉观察");
+        } catch (error) { message.error((error as Error).message); }
+        finally { setPortraitInspecting(false); }
+    };
+
 
     // 切换选中项时载入受控草稿（草稿带 key，切项自动回落到该条目的真实值）。
     // 不重置 restyle：影策 panels.tsx 的 restyle 是设定面板级开关（默认 true），切角色不自动关；
@@ -1057,14 +1083,24 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const castImpactPending = Boolean(castImpactQueryKey) && castImpactKey !== castImpactQueryKey;
     useEffect(() => {
         let alive = true;
-        if (!dramaId || !currentCastId) { setCastImpact(null); return; }
+        setCastImpact(null);
+        setCastImpactError(false);
+        if (!dramaId || !currentCastId) {
+            setCastImpactLoading(false);
+            setCastImpactKey("");
+            return;
+        }
+        const controller = new AbortController();
+        // This is an advisory read, never a deletion gate. A slow/unavailable
+        // backend must release the spinner, and selecting another asset aborts it.
+        const timeout = setTimeout(() => controller.abort(), 15_000);
         setCastImpactLoading(true);
-        fetchDramaCastImpact(dramaId, currentCastId)
-            .then((result) => { if (alive) { setCastImpact(result.ok ? result : null); setCastImpactKey(castImpactQueryKey); } })
-            .catch(() => { if (alive) { setCastImpact(null); setCastImpactKey(castImpactQueryKey); } })
-            .finally(() => { if (alive) setCastImpactLoading(false); });
-        return () => { alive = false; };
-    }, [dramaId, currentCastId, castImpactTick]);
+        fetchDramaCastImpact(dramaId, currentCastId, undefined, controller.signal)
+            .then((result) => { if (alive) { setCastImpact(result.ok ? result : null); setCastImpactError(!result.ok); setCastImpactKey(castImpactQueryKey); } })
+            .catch(() => { if (alive) { setCastImpact(null); setCastImpactError(true); setCastImpactKey(castImpactQueryKey); } })
+            .finally(() => { clearTimeout(timeout); if (alive) setCastImpactLoading(false); });
+        return () => { alive = false; clearTimeout(timeout); controller.abort(); };
+    }, [dramaId, currentCastId, castImpactQueryKey]);
 
     // 版本记录：dramaId + 当前设定 assetId 决定真值查询；缺 ID 时清空，不造假列表。
     const currentVersionAssetId = current?.assetId || current?.libraryAssetId || "";
@@ -1757,9 +1793,18 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
     // A grouped display card may contain name-based matches. Never use its rewritten
     // assetId/entityId as a destructive target; recover the exact original row by key.
+    const deleteTarget = current && rawEntries.find(entry => entry.key === current.key);
+    const archivedDeleteSource = deleteTarget?.scope === "episode"
+        ? sources.find(source => source.episodeId === deleteTarget.episodeId && source.archived) : undefined;
+    // Historical generation flags and an unrelated batch are not deletion authority.
+    // The backend transaction checks the exact node's live tasks, production batches,
+    // source dependencies and archive status, including any changes since this render.
+    const deleteBusy = deleting || formBusy || imageAdopting || restyleSubmitting;
+    const deleteDisabledReason = archivedDeleteSource ? t("studioLayout.deleteCastArchived", { episode: archivedDeleteSource.episodeNo })
+        : deleteBusy ? t("studioLayout.deleteCastBusy") : !deleteTarget ? t("studioLayout.deleteCastTargetChanged") : "";
     const handleDelete = () => {
         const target = current && rawEntries.find(entry => entry.key === current.key);
-        if (!target || deleting || target.kind === "造型") return;
+        if (!target || deleteDisabledReason || target.kind === "造型") return;
         const targetSource = sources.find(source => source.episodeId === target.episodeId);
         const label = target.scope === "shared" ? t("studioLayout.deleteCastShared")
             : t("studioLayout.deleteCastEpisode", { episode: targetSource?.episodeNo ?? target.episodeId });
@@ -2456,6 +2501,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                         </Checkbox>
                                         {castImpactLoading || castImpactPending ? <span className="text-[11px] text-muted-foreground">影响查询中…</span> : castImpact ? (
                                             <span className="text-[11px] text-muted-foreground">{castImpact.episodes} 集 · {castImpact.segments} 段</span>
+                                        ) : castImpactError ? (
+                                            <button type="button" className="text-[11px] text-muted-foreground underline" onClick={() => setCastImpactTick(tick => tick + 1)}>{t("studioLayout.castImpactRetry")}</button>
                                         ) : null}
                                     </div>
                                     {/* 保存按钮校验对齐影策：无改动、名称或描述为空时禁用 */}
@@ -2495,16 +2542,34 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             onOpenCanvas(projectId ? { projectId, ...(current.nodeId ? { nodeId: current.nodeId } : {}) } : undefined);
                                         }} className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
                                     </div>
-                                    {current.kind !== "造型" && <button type="button" onClick={handleDelete}
-                                        disabled={deleting || formBusy || imageAdopting || current.genStatus === "busy" || batchGenerating || (current.scope === "episode" && sources.some(source => source.episodeId === current.episodeId && source.archived))}
-                                        data-studio-cast-delete className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[8px] border border-border text-xs font-medium text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50">
-                                        <Trash2 className="size-3.5" /> {t("studioLayout.deleteCastAction")}
-                                    </button>}
+                                    {current.kind !== "造型" && <div className="space-y-1">
+                                        <button type="button" onClick={handleDelete}
+                                            disabled={Boolean(deleteDisabledReason)} title={deleteDisabledReason || undefined}
+                                            data-studio-cast-delete className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[8px] border border-border text-xs font-medium text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50">
+                                            <Trash2 className="size-3.5" /> {t("studioLayout.deleteCastAction")}
+                                        </button>
+                                        {deleteDisabledReason && <p data-studio-cast-delete-reason className="text-[11px] text-muted-foreground">{deleteDisabledReason}</p>}
+                                    </div>}
                                     <p className="text-[11px] leading-[1.6] text-muted-foreground">上传或从素材库采用的形象图会自动锁定，之后的剧情段视频按这张图生成，并要求外貌、发型与服装以它为准；流水线不会自动重生成覆盖。</p>
                                 </div>
                                 {/* 版本记录：影策右栏不显示该卡片；本地保留只读真值视图，收进右栏最底部折叠区（默认收起），不再挤占名称/外貌描述。
                                     真值仍来自 drama_asset_versions（按 dramaId + assetId 查询），与改前同源；「设为当前」仍不提供（无真实写链）。 */}
                                 {/* 标题左缘与字段左缘对齐：details 的 p-2 会把 summary 右推 9px，这里 -mx-2 抵回。 */}
+                                {portraitNode && <details className="mt-3 rounded-md border border-border bg-background/40 p-2" data-studio-portrait-authority>
+                                    <summary className="cursor-pointer text-xs font-medium">定妆图视觉依据</summary>
+                                    <div className="mt-2 space-y-2 text-xs">
+                                        {portraitProof.isFetching ? <p>读取当前定妆图…</p> : portraitRead?.authority.status !== "confirmed" ? <p className="text-muted-foreground">尚无可核实的已确认主形象图。</p> : <>
+                                            <p>定妆图已确认 · {portraitRead.authority.visualEvidence ? "已获得模型观察" : "尚未进行视觉分析"}</p>
+                                            {portraitPrimary && <img className="max-h-40 rounded object-contain" src={backendMediaUrl(portraitPrimary.storageKey)} alt="当前定妆图" />}
+                                            {portraitRead.authority.visualEvidence ? <>
+                                                {Object.entries(portraitRead.authority.visualEvidence.traits).filter(([,value]) => Array.isArray(value) ? value.length : value).map(([key,value]) => <p key={key}><span className="font-medium">{{face:"面部",hair:"发型",clothing:"服装",accessories:"配饰",body:"体态",visibility:"可见范围",uncertainties:"不确定项"}[key] || key}：</span>{Array.isArray(value) ? value.join("；") : value}</p>)}
+                                                <p className="text-muted-foreground">模型观察不等于人工验收；仅适用于本次归档图片。</p>
+                                            </> : <button type="button" disabled={!portraitPrimary || portraitInspecting || !portraitModel} onClick={() => void inspectPortrait()}
+                                                title={`调用当前文本模型 ${portraitModel} 识图一次，可能消耗模型额度；不会生成图片`}
+                                                className="rounded border border-border px-2 py-1 disabled:opacity-50">{portraitInspecting ? "识图中…" : "识别定妆图（调用视觉模型）"}</button>}
+                                        </>}
+                                    </div>
+                                </details>}
                                 <details className="mt-4 rounded-md border border-border bg-background/40 p-2" data-studio-cast-version-history>
                                     <summary className="-mx-2 flex cursor-pointer list-none items-center gap-1.5 text-[11px] font-medium text-foreground/60 [&::-webkit-details-marker]:hidden">
                                         <History className="size-3.5 text-muted-foreground" /> 版本记录

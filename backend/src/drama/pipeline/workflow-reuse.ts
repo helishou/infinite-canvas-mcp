@@ -1,5 +1,6 @@
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip } from "../../canvas/h3-boundary-source.js";
+import { modelOptionName } from "../../canvas/model-workflow.js";
 import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import { CanvasEngineClient, EngineRequestError } from "../../canvas/engine-client.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-run-input.js";
@@ -73,13 +74,35 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
                 && scope(child.projectId, binding.projectId, projectId) && scope(child.nodeId, binding.nodeId, c.nodeId)
                 && scope(child.segmentId, binding.segmentId, c.clipId) && (!take?.generationLogId || binding.generationLogId === take.generationLogId) && Array.isArray(child.result?.media)
                 && child.result.media.some(m => recordOf(m).storageKey === clip.resultStorageKey);
-            const exact = Boolean(exactChild && event?.payload.model === model && event.payload.baseUrl === engine.baseUrl
+            // The canvas model name is an alias, not the actual gateway model.
+            // Only a request tied to this exact acceptance can establish the old
+            // mapping. For old direct names, retain the established legacy path;
+            // a remapped alias without such proof must remain unverified.
+            const requestEvents = events.filter(e => e.type === "engine_video_request");
+            const matchingRequests = typeof event?.payload.requestId === "string"
+                ? requestEvents.filter(e => e.payload.requestId === event.payload.requestId) : [];
+            const request = matchingRequests.length === 1 ? matchingRequests[0].payload : undefined;
+            const acceptedEngineModel = event?.payload.engineModel;
+            const explicitModel = typeof acceptedEngineModel === "string" ? acceptedEngineModel : undefined;
+            const requestModel = typeof request?.model === "string" ? request.model : undefined;
+            const mappedModel = explicitModel ?? requestModel;
+            const mappingInvalid = matchingRequests.length > 1
+                || (typeof event?.payload.requestId === "string" && requestEvents.length > 0 && matchingRequests.length !== 1)
+                || (acceptedEngineModel !== undefined && (typeof acceptedEngineModel !== "string" || !acceptedEngineModel.trim()))
+                || (request && !requestModel)
+                || (request && (request.canvasModel !== model || request.baseUrl !== engine.baseUrl || request.channelId !== engine.channelId))
+                || (event?.payload.channelId !== undefined && event.payload.channelId !== engine.channelId)
+                || (explicitModel !== undefined && requestModel !== undefined && explicitModel !== requestModel)
+                || (mappedModel !== undefined ? mappedModel !== engine.model : engine.model !== modelOptionName(model));
+            if (mappingInvalid) { held.add(id); continue; }
+            const exact = Boolean(exactChild && !mappingInvalid && event?.payload.model === model && event.payload.baseUrl === engine.baseUrl
                 && typeof event.payload.engineTaskId === "string" && Boolean(event.payload.engineTaskId.trim()));
             const recordReceipt = (version: "fixed" | "dynamic") => {
                 if (!exact || !child || !clip.resultStorageKey || typeof take?.taskId !== "string") return;
                 const storageKey = clip.resultStorageKey;
                 const taskId = child.id;
                 const eventSnapshot = JSON.stringify(event);
+                const requestSnapshot = JSON.stringify(requestEvents);
                 verifiedReceipts.set(id, { targetId: id, projectId, nodeId: c.nodeId, clipId: c.clipId, taskId, storageKey, version,
                     stillSelected: () => {
                         // Revalidate after the awaited engine query and under the
@@ -89,12 +112,21 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
                             || JSON.stringify(h3Defaults(stores.settings)) !== JSON.stringify(defaults)) return false;
                         const latest = stores.tasks.get(taskId);
                         if (!latest || latest.status !== "succeeded" || JSON.stringify(latest) !== JSON.stringify(child)) return false;
-                        if (JSON.stringify(stores.tasks.events(taskId).findLast(e=>e.type==="engine_submitted")) !== eventSnapshot) return false;
+                        const latestEvents = stores.tasks.events(taskId);
+                        if (JSON.stringify(latestEvents.findLast(e=>e.type==="engine_submitted")) !== eventSnapshot
+                            || JSON.stringify(latestEvents.filter(e=>e.type==="engine_video_request")) !== requestSnapshot) return false;
                         return reusableScheduledVideos(stores, projectId, candidates, params).has(id);
                     },
                 });
             };
             const recorded = exact && typeof event?.payload.workflowRevision === "string" ? event.payload.workflowRevision : null;
+            const expected = typeof event?.payload.expectedWorkflowRevision === "string" ? event.payload.expectedWorkflowRevision : undefined;
+            const requestRevision = typeof request?.workflowRevision === "string" ? request.workflowRevision : undefined;
+            const childPin = child?.input.workflowRevisionPin as WorkflowRevisionPin | undefined;
+            // A missing or contradictory pinned acceptance is not proof for reuse or a paid rerun.
+            if (event && ((expected !== undefined && expected !== recorded) || (requestRevision !== undefined && requestRevision !== recorded)
+                || (childPin && (childPin.revision !== recorded || childPin.model !== model || childPin.baseUrl !== engine.baseUrl
+                    || (childPin.engineModel ?? modelOptionName(childPin.model)) !== engine.model)))) { held.add(id); continue; }
             const requestInput = child?.input ?? {};
             const count = ["references","videoReferences","audioReferences"].reduce((sum,key)=>sum+(Array.isArray(requestInput[key]) ? requestInput[key].length : 0),0);
             const key = JSON.stringify([engine.channelId, engine.baseUrl, engine.model, count]);
@@ -123,7 +155,7 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
                 continue;
             }
             if (!recorded || !/^v1:[a-f0-9]{64}$/.test(recorded)) { held.add(id); continue; }
-            pins.set(id, { model, baseUrl: engine.baseUrl, revision: current });
+            pins.set(id, { model, baseUrl: engine.baseUrl, engineModel: engine.model, revision: current });
             if (recorded !== current) changed.add(id);
             else recordReceipt("fixed");
         }

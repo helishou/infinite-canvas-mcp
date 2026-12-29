@@ -7,7 +7,7 @@ import { productionSourceFieldsSchema, projectProductionSourceFields, validatePr
 // 因此不再把 production_shots / clip_groups 暴露成可读段：声明可选的段必须在 v2 上真能读到。
 export const productionSourceSectionSchema = z.enum(["context", "script", "story_beats", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
 export const productionReadSchema = z.object({
-    view: z.enum(["summary", "numbering", "source", "artifacts", "artifact_index", "full", "subject_workbench", "shot_workbench", "clip_workbench"]).default("summary"),
+    view: z.enum(["summary", "numbering", "checkout", "source", "artifacts", "artifact_index", "full", "subject_workbench", "shot_workbench", "clip_workbench"]).default("summary"),
     snapshot: z.enum(["draft", "published"]).default("draft"),
     targetIds: z.array(z.string().min(1)).optional(),
     targetName: z.string().trim().min(1).optional().describe("按显示名称定位单个工作台目标；仅在 subject/shot/clip_workbench 可用，歧义时要求改用稳定 ID"),

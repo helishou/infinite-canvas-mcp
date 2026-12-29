@@ -85,7 +85,9 @@ test("An aliased submission retains both archived scene identities in the author
     assert.deepEqual(card.submittedThumbnails.map(t => [t.bindingId, t.ordinal]), [["river", 1], ["layout", 2]]);
     // Role, usage and task mode can change without changing image keys or slot ordering.
     // Delay the old production response until after the new canvas has arrived.
-    for (const changed of [{ role: "blocking" }, { usage: "last_frame" }, { subjectId: "other-subject" }]) {
+    for (const changed of [{ role: "blocking" }, { usage: "last_frame" }, { subjectId: "other-subject" },
+        { pictureBindingId: "other-formal-scene" }, { mediaBinding: "fixed_archive" },
+        { resultSelectionPolicy: { mode: "selected_result", resultId: "other" } }]) {
         const newer = project({ ...segment, referenceBindings: segment.referenceBindings.map(item =>
             item.id === "other" ? { ...item, ...changed } : item) }, { revision: 13 }, owner);
         assert.equal(newer.cardThumbnails.length, 3);

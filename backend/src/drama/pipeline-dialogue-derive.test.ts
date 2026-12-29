@@ -226,7 +226,7 @@ test("蟒妻真实 fixture：无对白 → knownCharacterNames 从 script_scenes
         source,
         canvasSegments: source.segments.map((seg: any) => ({ id: `cs-${seg.id}`, targetId: String(seg.id), prompt: "" })),
         respond: (prompt, i) => prompt.includes("你是短剧对白编剧") ? DIALOGUE_RESPONSE
-            : sixSectionWith(source.segments[i - 1].shot_ids.map((_: string, n: number) => `[Shot ${n + 1}] The actor waits.`).join("\n")),
+            : sixSectionWith(source.segments[i - 1].shot_ids.map((_: string, n: number) => `[Shot ${n + 1}] The actor waits.${prompt.includes("妻：“你回来了。”") && n === 0 ? " <d>[Chinese] 你回来了。</d>" : ""}`).join("\n")),
     });
     try {
         const result = await (h.p as any).runPrompts(EP, DRAMA);
@@ -524,5 +524,19 @@ test("changed source during pending manual rewrite does not join stale promise",
         await first;
         await h.p.rewritePrompts(EP, [0]);
         assert.equal(h.state.generationPrompts.length, 2);
+    } finally { await h.close(); }
+});
+
+test("structured writer rejects invented spoken stage directions before any canvas write", async () => {
+    const source = {...simpleSource([{start:{shotId:"shot-a"},speaker:"甲",text:"我等你"}]),prompt_assembly:{version:2}};
+    const h = await harness({
+        source, canvasSegments:[{id:"cs-a",targetId:"seg-a",prompt:""}],
+        respond:()=>sixSectionWith("[Shot 1] <d>[Chinese] 我等你</d> <d>[Chinese] 固定</d>"),
+        forceRewrite:true,
+    });
+    try {
+        await assert.rejects((h.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}), /CLIP_DIALOGUE_MISMATCH/);
+        assert.equal(h.state.generationPrompts.length,1);
+        assert.equal(h.state.ops.length,0);
     } finally { await h.close(); }
 });

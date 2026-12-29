@@ -808,6 +808,25 @@ test("dynamic video sends real ordered references once even when catalog's first
     } finally {db.close();await fake.close();}
 });
 
+test("formal dynamic H3 sends only the frozen media, not legacy model field snapshots", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, {routing_mode:"llm",workflow_capability_provisional:true});
+    const {db,stores,dispatcher}=makeDispatcher(fake.url);
+    try {
+        const refs = [1,2,3].map(n => stores.media.store(Buffer.from("ref"+n), {mimeType:"image/png",category:"output",name:n+".png"}));
+        const wire = refs.map((_, i) => "data:image/png;base64,"+Buffer.from("ref"+(i+1)).toString("base64"));
+        await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model:"omni"},
+            input:{model:"ch1::omni",prompt:"semantic",sourceClipTiming:true,seconds:"12",references:refs.map(r=>({storageKey:r.storageKey})),
+                params:{canvasBinding:{segmentId:"clip"},selectedVideoModelFieldValues:{"ch1::omni":{reference_image_1:wire[0],reference_image_2:wire[1],reference_image_3:wire[2],image1:wire[0],seed:7}}}}},"canvas-video-parent");
+        assert.deepEqual(seen[0].images,wire);
+        assert.equal((seen[0].fields as any).reference_image_1,undefined);
+        assert.equal((seen[0].fields as any).reference_image_2,undefined);
+        assert.equal((seen[0].fields as any).reference_image_3,undefined);
+        assert.equal((seen[0].fields as any).image1,undefined);
+        assert.equal((seen[0].fields as any).seed,7);
+    } finally {db.close();await fake.close();}
+});
+
 test("H3 materializes external references once; binding map and provider bytes remain identical", async () => {
     const seen: Array<Record<string, unknown>> = [];
     const fake = await startFakeEngine(seen, { driver: "tela", fields: [], workflow_revision: null });

@@ -82,7 +82,8 @@
     },
     "types": "./dist/index.d.ts",
     "bin": {
-        "canvas-agent": "dist/index.js"
+        "canvas-agent": "dist/index.js",
+        "canvas": "dist/canvas-cli.js"
     },
     "files": [
         "dist",

@@ -104,6 +104,8 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   SCRIPT_REVIEW_NOT_FOUND: "input",
   SCRIPT_REVIEW_NOT_SAVED: "transient",
   REVISION_CONFLICT: "conflict",
+  CLIP_PROMPT_BASIS_CHANGED: "conflict",
+  CLIP_CANVAS_REVISION_CHANGED: "conflict",
   TARGET_BUSY: "conflict",
   TARGET_OCCUPIED: "conflict",
   TARGET_AWAITING_REVIEW: "conflict",
@@ -217,6 +219,9 @@ function fixForCode(code: string, message: string, tool?: string): ErrorFix | un
     case "SCRIPT_REVIEW_STALE":
     case "SCRIPT_REVIEW_RECEIPT_INVALID":
       return { summary: "重新读取原候选并核对，不自动采纳或重跑改编", tool: "drama_get_script_review" };
+    case "CLIP_PROMPT_BASIS_CHANGED":
+      return { summary: "仅回读冲突段并核对保留原稿", tool: "production_get" };
+    case "CLIP_CANVAS_REVISION_CHANGED":
     case "REVISION_CONFLICT":
       return { summary: "定向回读当前 revision 与目标状态后重算，不要换 ID 重来" };
     case "H3_CLIP_OCCUPIED":

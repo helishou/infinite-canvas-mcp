@@ -47,7 +47,7 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
             try {
                 const override = clips.continuationOverride(input, plan, params);
                 const cache = clips.cacheState(input, plan, override, new Map());
-                if (!clips.selectedOutputMatches(clip, cache.matchingOutputFingerprint, true)) {
+                if (!cache.referenceArchivesMatch || !clips.selectedOutputMatches(clip, cache.matchingOutputFingerprint, true)) {
                     // Historical production observers changed technical receipt keys on every run.
                     // Without the original task we cannot distinguish that from a real input edit.
                     if (cache.unprovenArchiveMismatch && clips.selectedOutputMatches(clip, String(clip.cacheFingerprint), true)) {

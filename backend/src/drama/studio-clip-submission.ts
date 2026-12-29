@@ -1,6 +1,6 @@
 import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { clipDialogueWarnings, dialogueRepeatWarnings } from "./clip-dialogue-window.js";
-import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
+import { formalClipScheduleIssue, writerQualityWarnings } from "@basketikun/canvas-agent/drama/segment-writer";
 import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
 import { storyboardTargetKey } from "./storyboard-track.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
@@ -61,5 +61,5 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: exactH3TailFrameKey(previous) });
     }
     const warnings = [...clipDialogueWarnings(source, targetId), ...dialogueRepeatWarnings(String(segment.prompt || ""), source, targetId)];
-    return { images, warnings, tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };
+    return { images, warnings: [...warnings, ...writerQualityWarnings(input.prompt, editableReferences.filter(ref => ref.mediaType === "image").length).map(message => ({code: "PROMPT_DIRECTOR_QUALITY", message}))], tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };
 }

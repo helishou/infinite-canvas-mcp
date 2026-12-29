@@ -76,7 +76,36 @@ try {
 
 if (process.argv.includes('--browser')) {
     const { chromium } = await import('playwright');
-    const browser = await chromium.launch({ headless: true });
+    // Verify the exact persisted project through the same proxy before involving React.
+    // An authenticated socket failure is distinct from a route that never opens one.
+    const backendRequire = createRequire(new URL('../backend/package.json', import.meta.url));
+    const { WebSocket } = backendRequire('ws');
+    const socketUrl = new URL(base + '/canvas/realtime');
+    socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    socketUrl.search = new URLSearchParams({ token, projectId: fixture.id, clientId: 'deployment-direct-probe' });
+    await new Promise((resolve, reject) => {
+        const socket = new WebSocket(socketUrl, { origin });
+        let finished = false;
+        const fail = () => finish(new Error('Direct authenticated fixture WebSocket probe failed'));
+        const timer = setTimeout(fail, 10_000);
+        function finish(error) {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            socket.terminate();
+            if (error) reject(error); else resolve();
+        }
+        socket.once('error', fail);
+        socket.once('open', () => socket.send(JSON.stringify({ type: 'subscribe', afterRevision: 0 })));
+        socket.on('message', data => {
+            try {
+                const value = JSON.parse(String(data));
+                if (value.type === 'canvas.sync' && value.projectId === fixture.id && value.revision === replay.revision) finish();
+            } catch { /* malformed/unrelated frames do not prove sync */ }
+        });
+    });
+    console.log('Direct authenticated fixture WebSocket verified before browser navigation');
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     try {
         const context = await browser.newContext();
         await context.addInitScript(value => {
@@ -108,7 +137,11 @@ if (process.argv.includes('--browser')) {
             const route = apiPath(response.url());
             if (route.startsWith(`${new URL(base).pathname}/`)) record('http.response', { status: response.status(), path: route });
         });
-        page.on('requestfailed', request => record('http.failed', { path: apiPath(request.url()) }));
+        page.on('requestfailed', request => {
+            const code = request.failure()?.errorText;
+            record('http.failed', { path: apiPath(request.url()), code: /^net::ERR_[A-Z0-9_]+$/.test(code || '') ? code : 'unknown' });
+        });
+        page.on('framenavigated', frame => { if (frame === page.mainFrame()) record('nav.main', { path: apiPath(frame.url()) }); });
         page.on('pageerror', error => record('page.error', { name: error.name }));
         let socketCount = 0;
         let syncedSocket;
@@ -155,7 +188,7 @@ if (process.argv.includes('--browser')) {
             await Promise.race([
                 Promise.all([page.goto(`${origin}/canvas/${fixture.id}`, { waitUntil: 'domcontentloaded' }), sync]),
                 new Promise((_, reject) => {
-                    syncTimer = setTimeout(() => reject(new Error('Browser did not receive canvas.sync through the proxy prefix')), 30_000);
+                    syncTimer = setTimeout(() => reject(new Error('Browser did not establish fixture canvas.sync (direct proxy probe passed)')), 30_000);
                 }),
             ]);
             await page.getByText('Persists across restart', { exact: true }).first().waitFor();
@@ -179,6 +212,10 @@ if (process.argv.includes('--browser')) {
                     pathMatches: location.pathname === `/canvas/${id}`,
                     readyState: document.readyState,
                     hasCanvas: Boolean(document.querySelector(`[data-canvas-project-id="${id}"]`)),
+                    hasHeader: Boolean(document.querySelector('[data-workspace-header]')),
+                    hasCanvasEntry: Boolean(document.querySelector('[data-canvas-entry-state]')),
+                    hasCanvasSurface: Boolean(document.querySelector('[data-canvas-surface-state]')),
+                    hasRouteError: Boolean(document.querySelector('[data-route-error]')),
                     backendConfirmed: (window.__deploymentBackendConnected || 0) > 0,
                 }), fixture.id);
                 console.error('Browser deployment view:', JSON.stringify(view));

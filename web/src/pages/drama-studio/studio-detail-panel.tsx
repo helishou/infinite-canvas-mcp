@@ -35,7 +35,7 @@ import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
-import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
+import { previewStudioSubmission, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage } from "@/services/backend-api";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -668,6 +668,7 @@ export function segmentCardState(input: {
             missing_fingerprint: "这条视频没有留下生成时的输入记录，无法核对提示词、参考图和生成设置。",
             incomplete_status: "这条视频缺少成功完成的任务记录。可在本段视频版本中查看来源。",
             input_comparison_unavailable: "有生成记录，但无法确认其中的提示词、参考图和生成设置与当前一致。",
+            selected_media_changed: "当前视频的归档版本或生成回执与上次确认不一致（旧记录可能未保存视频摘要）。请直接预览本段现行视频后重新确认。",
             evidence_out_of_sync: "当前画布与读到的核验版本不一致。刷新制作台可重新读取同一版本。",
         };
         return { tone: "review", label: "已选视频未核实", detail: (reason ? detailByReason[reason] : "暂未读到可用于核对的视频生成记录。") + " 视频仍可预览，暂不计入当前成片；从头播放到结尾即确认使用此视频；无需仅因此重生成。" };
@@ -2409,7 +2410,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const clip = clipByTarget.get(segId);
         const clipKey = str(clip?.storageKey);
         // 只有本段真实 video: 产物才给 URL；其余段保持空串走占位分支。
-        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:") ? backendMediaUrl(clipKey) : "";
+        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:")
+            ? backendMediaUrl(clipKey) + (clip?.reviewOutputSha256 ? `&reviewSha256=${encodeURIComponent(clip.reviewOutputSha256)}` : "") : "";
         const videoInputOutdated = Boolean(clip?.inputOutdated);
         const rawClipStatus = str(clip?.status);
         // 单一派生：最新子任务终态覆盖画布 status（loading 残留不再让卡片冒充生成中）。
@@ -2603,6 +2605,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             promptBusy: Boolean(localWrite) || serverPromptStatus === "queued" || serverPromptStatus === "running",
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoDimensions: clip?.videoDimensions, videoInputOutdated, videoStatus, videoDuration,
+            reviewOutputSha256: clip?.reviewOutputSha256, reviewTakeIdentity: clip?.reviewTakeIdentity,
             videoWaitKind: clip?.pipelineVideoJob?.waitKind,
             firstFrame,
             tailBoundary: prevClip && clip && prevSeg ? {
@@ -2682,6 +2685,14 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [showBoundaries, setShowBoundaries] = useState(false);
+    const [directorAuditOpen, setDirectorAuditOpen] = useState(false);
+    const directorAudit = useQuery({
+        queryKey: ["director-prompt-audit", ep.id, production?.revision, directorAuditOpen],
+        queryFn: ({ signal }) => fetchDirectorPromptAudit(ep.id, undefined, signal),
+        enabled: directorAuditOpen, staleTime: 0,
+    });
+    const directorAuditData: DirectorPromptReport | undefined = directorAudit.data?.episodeId === ep.id ? directorAudit.data : undefined;
+    useEffect(() => { setDirectorAuditOpen(false); }, [ep.id]);
     const canAdjustBoundaries = (segments.length > 1 || segments.some(segment => Array.isArray(segment.shot_ids) && segment.shot_ids.length > 1)) && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     // Use the current cards' resolved state (including live task receipts), not a second queue query.
     const activity = useMemo(() => cards.reduce((totals, card) => {
@@ -2821,17 +2832,23 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
     /** 未核实视频播放到结尾即视为用户确认；服务端把当前输入指纹一起记下，之后改输入会自动失效。 */
-    const confirmPlayedOutput = async (card: { state: { label: string } }) => {
+    const confirmPlayedOutput = async (card: { state: { label: string }; reviewOutputSha256?: string; reviewTakeIdentity?: string }) => {
         if (card.state.label !== "已选视频未核实") return;
         const target = panelSnapshot.target;
         const storageKey = str(target?.seg?.resultStorageKey);
         if (!ep.canvasId || !target || !storageKey) return;
-        const key = `${target.nodeId}:${target.canvasSegmentId}:${storageKey}`;
+        if (!card.reviewOutputSha256 || !card.reviewTakeIdentity) {
+            message.warning("当前视频核验证据尚未就绪，请刷新后重新播放");
+            refreshPanelSnapshot();
+            return;
+        }
+        const key = `${target.nodeId}:${target.canvasSegmentId}:${storageKey}:${card.reviewOutputSha256}`;
         if (confirmingOutputRef.current.has(key)) return;
         confirmingOutputRef.current.add(key);
         try {
             const receipt = await confirmBackendH3Output(ep.canvasId, {
                 nodeId: target.nodeId, segmentId: target.canvasSegmentId, storageKey, expectedRevision: target.revision,
+                expectedOutputSha256: card.reviewOutputSha256, expectedTakeIdentity: card.reviewTakeIdentity,
             });
             if (receipt.confirmed) message.success("视频已播放完，确认计入当前成片");
             else if (receipt.alreadyCounted) message.info("该视频已核实并计入当前成片");
@@ -4202,6 +4219,11 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         </>
                     )}
                     <StudioEpisodeIssues key={ep.id} issues={episodeIssues} />
+                    {!selected.size && production && <button type="button" data-studio-director-audit
+                        onClick={() => { setDirectorAuditOpen(true); }}
+                        className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent">
+                        导演质量检查
+                    </button>}
                     {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries
                         aria-expanded={showBoundaries} onClick={() => setShowBoundaries(value => !value)}
                         className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
@@ -4214,6 +4236,38 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
             {shotToolbarHost && !selected.size ? createPortal(toolbar, shotToolbarHost) : toolbar}
+            <Modal open={directorAuditOpen} title="全集导演提示词检查" width={780} onCancel={() => setDirectorAuditOpen(false)} footer={null}>
+                <div className="space-y-3" data-studio-director-audit-report>
+                    <p className="text-xs text-muted-foreground">只读检查正式分镜、当前提示词、参考图和归档结构，不调用生成模型。无静态问题不等于导演表现或真实视频通过，语义与画面仍需独立审核。</p>
+                    <button type="button" onClick={() => void directorAudit.refetch()} disabled={directorAudit.isFetching} className="rounded border border-border px-2 py-1 text-xs disabled:opacity-50">重新检查</button>
+                    {directorAudit.isFetching && <p className="text-xs">正在检查…</p>}
+                    {directorAudit.error && <p role="alert" className="text-xs text-red-600">{directorAudit.error.message}</p>}
+                    {directorAuditData && <div className="max-h-[60vh] space-y-2 overflow-auto">
+                        {directorAuditData.clips.map(clip => <div key={clip.targetId} className="rounded border border-border p-2" data-studio-director-audit-row>
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                                <span>第 {clip.clipNumber} 段 · {clip.shotIds.length} 镜 · {clip.duration ?? "未知"}秒</span>
+                                <span className={clip.technicalStatus === "blocked" ? "text-red-500" : clip.technicalStatus === "needs_review" ? "text-amber-500" : "text-muted-foreground"}>
+                                    {clip.technicalStatus === "blocked" ? "需修正" : clip.technicalStatus === "needs_review" ? "需核对" : "无静态发现"}
+                                </span>
+                                <button type="button" className="ml-auto underline" onClick={() => { setDirectorAuditOpen(false); const index = cards.findIndex(card => card.id === clip.targetId); if (index >= 0) guardPromptDiscard(() => openPromptSegment(index)); }}>查看本段</button>
+                            </div>
+                            <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义／画面未审核</p>
+                            {clip.selectedVideo?.sha256 && clip.selectedVideo.sampleTimesMs.length > 0 && <details className="mt-2 rounded border border-border p-2">
+                                <summary className="cursor-pointer text-xs">查看实际归档视频抽样 · {clip.selectedVideo.sampleTimesMs.length} 帧</summary>
+                                <p className="mt-1 text-[11px] text-muted-foreground">按本段正式镜头中点及媒体首尾附近取样；时间为请求位置，不能代替逐帧审核。{clip.selectedVideo.submitted?.model ? ` · ${clip.selectedVideo.submitted.model}` : ""}</p>
+                                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                                    {clip.selectedVideo.sampleTimesMs.map(ms => <figure key={ms}>
+                                        <img loading="lazy" className="aspect-video w-full rounded bg-black object-contain" alt={`请求时间 ${(ms / 1000).toFixed(2)} 秒预览`}
+                                            src={backendVideoPosterUrl(clip.selectedVideo!.storageKey, ms / 1000) + `&reviewSha256=${clip.selectedVideo!.sha256}`} />
+                                        <figcaption className="text-[10px] text-muted-foreground">{(ms / 1000).toFixed(2)}s</figcaption>
+                                    </figure>)}
+                                </div>
+                            </details>}
+                            {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
+                        </div>)}
+                    </div>}
+                </div>
+            </Modal>
             {production && canAdjustBoundaries && !selected.size && showBoundaries &&
                 <StudioClipBoundaries key={ep.id} episodeId={ep.id} revision={production.revision} shots={shots} segments={segments}
                     fps={fps} readOnly={Boolean(production.archivedAt)} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy

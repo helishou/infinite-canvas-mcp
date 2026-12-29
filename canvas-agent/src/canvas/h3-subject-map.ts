@@ -22,9 +22,18 @@ export function createH3SubjectMap(references: CompiledReference[], names: Reado
     // Picture order sets ordinal numbers, never a character's name. A
     // wardrobe image may be labelled after its donor and precede the face.
     const identityNames = new Map(names);
-    const displayName = (ref: CompiledReference) => stripPicture(ref.label).split(" · ")[0];
+    const displayName = (ref: CompiledReference) => {
+        // Formal slot labels may be pure ordinals. Prefer the actual slot name,
+        // which describes the wearer (not the source/donor asset). A purpose
+        // suffix explains a reference's limits but is not part of owner name.
+        const name = String(ref.name || "").trim();
+        const ownerName = ref.subjectId && ref.pictureBindingId && ref.picturePurpose?.length
+            ? name.replace(/的[^（]+参考（仅取[^）]+）$/u, "").replace(/的(?:身份\/面容|体型|服装|环境|动作|构图|道具|表情)(?:、[^、]+)*参考$/u, "")
+            : name;
+        return ownerName || stripPicture(ref.label).split(" · ")[0];
+    };
     for (const ref of included) {
-        if (ref.role !== "character_identity" || identityNames.has(owner(ref))) continue;
+        if (identityNames.has(owner(ref)) || !(ref.picturePurpose?.includes("identity") || ref.role === "character_identity")) continue;
         const name = displayName(ref);
         if (name) identityNames.set(owner(ref), name);
     }

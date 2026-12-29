@@ -1,3 +1,4 @@
+import { writerQualityWarnings } from "@basketikun/canvas-agent/drama/segment-writer";
 import { REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
 import { summarizeBatchPreflight, type H3PreflightCause, type H3PreflightIssue, type DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
@@ -8,7 +9,8 @@ import type { CanvasProject, RuntimeTask } from "../db.js";
 import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
 import { VIDEO_SUBMISSION_UNVERIFIED, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
-import { archivedMediaDigest } from "./archived-media-digest.js";
+import { h3ReferenceArchiveIdentity, h3ReferenceArchiveKeys } from "./h3-reference-identity.js";
+import { archivedMediaDigest, selectedVideoArchiveDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
 import { h3VideoSettings } from "./h3-video-request.js";
 import { projectH3Submission } from "./h3-child-submission.js";
@@ -23,16 +25,28 @@ import { FORMAL_CLIP_MAX_SECONDS } from "../drama/clip-timing.js";
 import { archiveFrozenClipTiming } from "../drama/history-clip-inputs.js";
 import type { CanvasOperation } from "./project-ops.js";
 
-export type H3SelectedOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable";
+export type H3SelectedOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable" | "selected_media_changed";
 export type H3SelectedOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only";
 type BlockedClip = { nodeId: string; segmentId: string; clipNumber: number; reason: string };
 
-/** 用户确认证据：只对该存储键与当时现行输入指纹同时成立时有效（输入变了自然失效）。 */
+/** 用户确认证据绑定实际归档版本、选中 take 与当前输入；旧确认保留但不推断未知的视频字节。 */
 function selectedOutputConfirmation(segment: Record<string, unknown>) {
     const value = recordOf(segment.outputConfirmation);
     const storageKey = typeof value.storageKey === "string" ? value.storageKey : "";
     const fingerprint = typeof value.fingerprint === "string" ? value.fingerprint : "";
-    return storageKey && fingerprint ? { storageKey, fingerprint } : null;
+    const outputSha256 = typeof value.outputSha256 === "string" ? value.outputSha256 : "";
+    const takeIdentity = typeof value.takeIdentity === "string" ? value.takeIdentity : "";
+    return storageKey && fingerprint ? { storageKey, fingerprint, outputSha256, takeIdentity } : null;
+}
+
+/** Identity of the selected producing receipt, excluding cosmetic result metadata. */
+function selectedTakeIdentity(segment: H3Segment): string {
+    const take = selectedH3Take(segment);
+    return stableH3Fingerprint({
+        generationLogId: take?.generationLogId ?? segment.generationLogId ?? null,
+        taskId: take?.taskId ?? null,
+        historySelectionId: segment.historySelectionId ?? null,
+    });
 }
 
 /**
@@ -140,6 +154,10 @@ export class H3RunPlanner {
             // A fallback hash from digestFor protects file integrity only. It must not
             // silently collapse additional Picture slots after the user previews a Clip.
             // Even a sheet without scene candidates uses the new authored-order mapping.
+            plan.sceneIdentityVersion = 2;
+            plan.auxiliaryReferenceVersion = 1;
+            plan.audioCacheVersion = 1;
+            plan.referenceArchiveVersion = 1;
             if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];
@@ -178,15 +196,20 @@ export class H3RunPlanner {
             try {
                 projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
                     this.stores.settings.get("ai.config"), previous);
+                if (recordOf(segment.productionClipProjection).targetId) {
+                    for (const message of writerQualityWarnings(String(segment.prompt || ""), projection.editableReferences.filter(ref => ref.mediaType === "image").length))
+                        warnings.push({ code: "PROMPT_DIRECTOR_QUALITY", nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+                }
                 plan.audioSelectionHash = projection.audioSelectionHash;
+                plan.referenceArchiveHash = h3ReferenceArchiveIdentity(h3ReferenceArchiveKeys(projection), digestFor);
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
-                for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
+                for (const { storageKey } of [...projection.editableReferences, ...projection.selected.audioRefs]) if (storageKey) digestFor(storageKey);
             }
             catch (error) {
                 const detail = error as { code?: string; issues?: Array<{ code: string; message: string }> };
                 const identity = detail.issues?.filter(row => [REFERENCE_PROMPT_IDENTITY_ISSUE, "prompt_subject_reference_conflict", "shot_outfit_directive_conflict", "shot_outfit_prompt_stale"].includes(row.code)) || [];
                 if (identity.length) identity.forEach(row => issue(row.code, row.message));
-                else issue(detail.code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message);
+                else issue(detail.code && ['H3_PICTURE_LIMIT_CONFLICT', 'H3_AUDIO_REFERENCE_CONFLICT', 'H3_VIDEO_REFERENCE_CONFLICT'].includes(detail.code) ? detail.code : 'REFERENCE_INVALID', (error as Error).message);
             }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;
@@ -207,7 +230,7 @@ export class H3RunPlanner {
                 ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
                     result: previous.resultStorageKey || previous.result, sourceInputOutdated: previous.inputOutdated === true, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }
                 : undefined;
-            return { segment, clip, continuation, submissionRefs };
+            return { segment, clip, continuation, submissionRefs, referenceArchiveHash: plan.referenceArchiveHash };
         });
         // The duplicate-charge guard belongs to each planned engine POST. Reused
         // outputs need no POST; dependent cuts inherit the cause through the same
@@ -222,9 +245,9 @@ export class H3RunPlanner {
             selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIds: normalized.segmentIds,
                 segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId, runFromCurrent: normalized.runFromCurrent,
                 skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
-            clips: inspected.map(({ clip, segment, continuation, submissionRefs }) => {
+            clips: inspected.map(({ clip, segment, continuation, submissionRefs, referenceArchiveHash }) => {
                 return { nodeId: clip.nodeId, segmentId: clip.segmentId, targetId: recordOf(segment.productionClipProjection).targetId,
-                    promptHash: clip.promptHash, continuation,
+                    promptHash: clip.promptHash, continuation, referenceArchiveHash,
                     params: Object.fromEntries(Object.entries(clip.effectiveRuntime).filter(([key]) => (H3_PARAM_KEYS as readonly string[]).includes(key) || key === "resolution")),
                     storyboard: segment.storyboardShots || [], composite: segment.storyboardCompositeEnabled === true,
                     references: clip.referenceMap.map((reference, index) => {
@@ -454,7 +477,7 @@ export class H3RunPlanner {
         return ordered;
     }
 
-    /** Cheap read-only counterpart of strict skip/reuse. Never probes the provider or hashes video bytes. */
+    /** Read-only counterpart of strict skip/reuse. Uses archived digests, not provider calls. */
     selectedOutputStates(project: CanvasProject, nodeId?: string) {
         const { project: derived, stale, missingTiming, scheduleIssues } = this.projectWithDerivedStoryboard(project.id, project);
         if (!derived) return [];
@@ -462,7 +485,7 @@ export class H3RunPlanner {
         const timingMissing = new Set(missingTiming);
         const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
         const input: H3RunInput = { projectId: project.id, requireMatchingOutput: true };
-        const states: Array<{ nodeId: string; segmentId: string; state: H3SelectedOutputState; reviewReason?: H3SelectedOutputReviewReason }> = [];
+        const states: Array<{ nodeId: string; segmentId: string; state: H3SelectedOutputState; reviewReason?: H3SelectedOutputReviewReason; reviewOutputSha256?: string; reviewTakeIdentity?: string }> = [];
         for (const node of (derived.nodes ?? []) as Array<Record<string, unknown>>) {
             const id = String(node.id || "");
             if (!id || (nodeId && id !== nodeId) || !String(node.type || "").includes("minimax")) continue;
@@ -498,26 +521,33 @@ export class H3RunPlanner {
                         : !segment.cacheFingerprint ? "missing_fingerprint"
                         : !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, restoredTake ? { ...segment, firstPassReady: false } : segment, true) ? "input_comparison_unavailable"
                         : undefined;
-                    // 用户看完视频手动确认后，只要仍是同一存储键且现行输入指纹一致，就按当前成片计入。
-                    // 之后改提示词/参考/参数会改变指纹，确认自然失效，不会放行过期输入。
-                    if (reviewReason) {
-                        const confirmation = selectedOutputConfirmation(segment as Record<string, unknown>);
-                        if (confirmation && confirmation.storageKey === String(segment.resultStorageKey || "")) {
-                            try {
+                    // A human verdict is not transferable to replacement bytes or another producing take.
+                    // Technical input equality remains independent when there is no human confirmation.
+                    const confirmation = selectedOutputConfirmation(segment as Record<string, unknown>);
+                    if (confirmation?.storageKey === String(segment.resultStorageKey || "")) {
+                        try {
+                            const sameOutput = !!confirmation.outputSha256 && confirmation.outputSha256 === selectedVideoArchiveDigest(media)
+                                && confirmation.takeIdentity === selectedTakeIdentity(segment);
+                            if (!sameOutput) reviewReason = "selected_media_changed";
+                            else if (reviewReason) {
                                 const current = snapshot.cacheState(input, { nodeId: id, segmentId, segmentIndex } as H3Plan, {}, new Map());
-                                if (current.fingerprint === confirmation.fingerprint) reviewReason = undefined;
-                            } catch { /* keep unverified */ }
-                        }
+                                if (current.referenceArchivesMatch && current.fingerprint === confirmation.fingerprint) reviewReason = undefined;
+                            }
+                        } catch { reviewReason = "selected_media_changed"; }
                     }
-                    states.push(reviewReason ? { nodeId: id, segmentId, state: "unverified", reviewReason } : { nodeId: id, segmentId, state: "current" });
+                    if (reviewReason) {
+                        const reviewOutputSha256 = selectedVideoArchiveDigest(media);
+                        states.push({ nodeId: id, segmentId, state: "unverified", reviewReason,
+                            ...(reviewOutputSha256 ? { reviewOutputSha256, reviewTakeIdentity: selectedTakeIdentity(segment) } : {}) });
+                    } else states.push({ nodeId: id, segmentId, state: "current" });
                 }
             });
         }
         return states;
     }
 
-    /** 可被用户播放确认的已选视频：返回绑定确认所需存储键与现行输入指纹。 */
-    confirmableOutput(project: CanvasProject, nodeId: string, segmentId: string): { storageKey: string; fingerprint: string } | null {
+    /** 可被用户播放确认的已选视频：绑定现行输入、具体 take 和真实归档字节。 */
+    confirmableOutput(project: CanvasProject, nodeId: string, segmentId: string): { storageKey: string; fingerprint: string; outputSha256: string; takeIdentity: string } | null {
         const { project: derived } = this.projectWithDerivedStoryboard(project.id, project);
         if (!derived) return null;
         const node = ((derived.nodes ?? []) as Array<Record<string, unknown>>).find(item => String(recordOf(item).id || "") === nodeId);
@@ -531,7 +561,10 @@ export class H3RunPlanner {
         try {
             const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
             const current = snapshot.cacheState({ projectId: project.id, requireMatchingOutput: true }, { nodeId, segmentId, segmentIndex } as H3Plan, {}, new Map());
-            return { storageKey, fingerprint: current.fingerprint };
+            const media = this.stores.media.meta(storageKey);
+            if (!current.referenceArchivesMatch || !media?.mimeType.startsWith("video/")) return null;
+            const outputSha256 = selectedVideoArchiveDigest(media);
+            return outputSha256 ? { storageKey, fingerprint: current.fingerprint, outputSha256, takeIdentity: selectedTakeIdentity(segment) } : null;
         } catch { return null; }
     }
 
@@ -932,7 +965,8 @@ export class H3RunPlanner {
         const stored = typeof segment.cacheFingerprint === "string" ? segment.cacheFingerprint.trim() : "";
         if (!plan.segmentId || !stored) return !requireProof;
         try {
-            return clips.selectedOutputMatches(segment, clips.cacheState(input, plan, input.params || {}, new Map()).matchingOutputFingerprint, requireProof);
+            const cache = clips.cacheState(input, plan, input.params || {}, new Map());
+            return cache.referenceArchivesMatch && clips.selectedOutputMatches(segment, cache.matchingOutputFingerprint, requireProof);
         } catch {
             return !requireProof;
         }

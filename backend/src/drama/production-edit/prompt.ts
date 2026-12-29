@@ -9,6 +9,8 @@ import { completeAuthorizedPromptWrite } from "../../segment-prompt-events.js";
 import { reverseSyncPromptEdit, type PromptSourceMap } from "../prompt-reverse-sync.js";
 import { adoptedDirectorFields } from "../input-merge.js";
 import crypto from "node:crypto";
+import { clipPromptBasis } from "../episode-checkout.js";
+import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { currentCompilationArtifact, preserveCompilationProvenance } from "@basketikun/canvas-agent/drama/compilation-scope";
 
 import { isSubjectPromptAssembly, promptSourceMapSchema, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
@@ -28,7 +30,7 @@ function validateEditablePromptReferences(project: Record<string, unknown>, segm
     return authoredPromptForWrite(compiled, { projectId: String(project.id), nodeId, segmentId: String(segment.id) });
 }
 
-type WriteContext = Pick<EditContext, "canvasId" | "canvasRevisionAtStart" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory" | "storyboardPromptBase">;
+type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory" | "storyboardPromptBase">;
 type PromptOp = Op<"set_director_clip_prompt">;
 
 function promptTarget(draft: EpisodeProductionData, op: PromptOp, ctx: WriteContext) {
@@ -58,10 +60,9 @@ export function writeClipPrompt(
     // （mergeDirectorInput / hasManualProjectionEdits）识别为人工改动并保留该 prompt。
     const canvasId = ctx.canvasId();
     let project = canvasId ? ctx.db.getCanvasProject(canvasId) : undefined;
-    // Compare every supplied canvas revision with the transaction's external baseline.
-    // Earlier prompt writes in this same SQLite transaction may advance the live canvas
-    // revision; those internal advances do not make sibling writes stale.
-    if (op.canvasRevision !== undefined && (!project || Number(ctx.canvasRevisionAtStart ?? project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+    // canvasRevision 可选：省略时跳过乐观锁（confirmed 显式覆盖 + prompt 全文自带 + 重复写幂等），
+    // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
+    if (!op.expectedPromptBasis && op.canvasRevision !== undefined && (!project || Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
     const group = promptTarget(draft, op, ctx);
     // Only a complete, authorized write by Shot may recover a missing projection.
     // A physical address or a text replacement must keep its original CAS target.
@@ -97,6 +98,11 @@ function planClipPromptWrite(
     if (!target || !nodeId || !segmentId) missingClip(ctx, targetId);
     if (target.nodeId !== nodeId || target.segmentId !== segmentId) throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
     const segment = target.clip;
+    if (op.expectedPromptBasis && (!draft.director || clipPromptBasis(draft.director.source,targetId,project,nodeId,segment,ctx.db).basis !== op.expectedPromptBasis)) {
+        throw new ProductionValidationError([{code:"CLIP_PROMPT_BASIS_CHANGED",targetId,path:"segments."+targetId,
+            severity:"error",message:"本段正文、分镜或参考基线已变化，整批未提交；请核对该段后再保存",
+            nextAction:{action:"refresh",tool:"production_get",input:{...ctx.owner,view:"checkout",targetIds:[targetId]},message:"仅回读冲突段，保留其他段的编辑意图"}}]);
+    }
     // Writes by physical address and atomic replacements cannot rebind a Clip as a side effect.
     // A valid prompt must not mark the wrong Shot schedule ready; preparing aligns the existing target first.
     if (draft.director && isSubjectPromptAssembly(draft.director.source)
@@ -133,7 +139,7 @@ function planClipPromptWrite(
     let resolvedPrompt = op.prompt as string;
     if (Array.isArray((op as { replacements?: unknown }).replacements)) {
         const expRev = (op as { expectedRevision?: number }).expectedRevision;
-        if (expRev !== undefined && Number(expRev) !== Number(project.revision)) {
+        if (!op.expectedPromptBasis && expRev !== undefined && Number(expRev) !== Number(project.revision)) {
             throw Object.assign(new Error(`画布版本冲突：expectedRevision=${String(expRev)}，当前 revision=${Number(project.revision)}`), { code: "REVISION_CONFLICT", expectedRevision: Number(expRev), actualRevision: Number(project.revision) });
         }
         const current = String(segment.prompt || "");

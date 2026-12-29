@@ -66,6 +66,7 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-spec";
 import {
     buildSegmentWriterPrompt,
+    writerPictureLegend, writerSpeechIssue, writerQualityWarnings,
     formalClipScheduleIssue, renderWriterClipSchedule,
     projectWriterDialogue,
     writerDialogueWarnings,
@@ -79,7 +80,7 @@ import {
 } from "@basketikun/canvas-agent/drama/segment-writer";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { styleTemplateText } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
-import { inferReferenceMediaType } from "@basketikun/canvas-agent/reference-contract";
+import { inferReferenceMediaType, mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { deriveSegmentReferenceBindings, alignPromptPictures } from "./segment-reference-bindings.js";
 import { applySegmentReferenceOverrides, reconcileFormalCharacterGroupSelections } from "./clip-inputs.js";
 import { entityStorageMap } from "./reference-storage.js";
@@ -616,12 +617,12 @@ export function parseDerivedUtterances(
 
 /** 段无真参考图绑定时清除模型编造的「参考图N / 参考图1-5 / 参考图编号」。 */
 export function sanitizeNoReferencePrompt(text: string): string {
-    return String(text || "")
+    return mapH3PromptOutsideDialogue(String(text || ""), part => part
         .replace(/（[^）]{0,16}参考图[^）]{0,16}）/g, "")
         .replace(/@?参考图\s*\d+(?:\s*[-~—至到、,，]\s*\d+)*/g, "已设定的角色形象")
         .replace(/参考图编号/g, "已设定的角色形象")
         .replace(/以参考图为准/g, "以已设定的角色形象为准")
-        .replace(/参考图/g, "已设定的角色形象");
+        .replace(/参考图/g, "已设定的角色形象"));
 }
 
 export { segmentVideoPreflight } from "./pipeline/prompt-input.js";
@@ -2876,7 +2877,7 @@ export class DramaPipeline {
         const coverage = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage?catalogOnly=true`);
         if (!Array.isArray(coverage?.coverage?.catalog)) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法读取权威共享目录");
         const catalog = (coverage.coverage.catalog as SharedAssetExtractCandidate[]).map(c => ({
-            assetId:c.assetId,kind:c.kind,name:c.name,aliases:c.aliases,description:c.description,
+            assetId:c.assetId,kind:c.kind,name:c.name,aliases:c.aliases,description:c.description,portraitAuthority:c.portraitAuthority,
             sourceRole:c.sourceRole,sourceProjectId:c.sourceProjectId,sourceNodeId:c.sourceNodeId,
             sourceRevision:c.sourceRevision,identityRevision:c.identityRevision,
         })).sort((a,b)=>JSON.stringify([a.kind,a.assetId,a.sourceNodeId]).localeCompare(JSON.stringify([b.kind,b.assetId,b.sourceNodeId])));
@@ -2926,14 +2927,15 @@ export class DramaPipeline {
         const id = candidate?.assetId || `asset-${asset.kind}-${createHash("sha256").update(JSON.stringify([dramaId, episodeId, asset.kind, asset.name])).digest("hex").slice(0, 24)}`;
         const entityId = asset.kind === "prop" ? "" : existingEntityId || `entity-${asset.kind}-${this.shortHash(id)}`;
         const name = asset.name;
-        const description = candidate?.description || asset.appearance;
+        const confirmedPortrait = candidate?.kind === "character" && candidate.portraitAuthority?.status === "confirmed";
+        const description = candidate?.description || (confirmedPortrait ? "角色外观以已确认的定妆参考图为准；视觉特征尚未核验。" : asset.appearance);
         return {
             type: "create_manual_director_asset",
             ...(existingEntityId ? { attachExistingEntity: true } : {}),
             assetPlan: { id, kind: asset.kind, asset_name: name, ...(entityId ? { entity_id: entityId } : {}), version: "v1",
                 description, purpose: description, depends_on: [], status: "planned" },
             assetCard: { id, asset_id: id, asset_kind: asset.kind, target_skill: "im2-clean-image", source_repository: "im2-image-skills",
-                asset_version: "v1", prompt: description, references: [] },
+                asset_version: "v1", prompt: confirmedPortrait ? "角色外观以已确认的定妆参考图为准；视觉特征尚未核验。" : description, references: [] },
             ...(entityId ? { registryKind: asset.kind, registryEntity: { id: entityId, name, description,
                 ...(asset.voice ? { voice_description: asset.voice } : {}),
                 ...(asset.aliases?.length ? { identity: { aliasNames: asset.aliases, aliases: asset.aliases } } : {}) } } : {}),
@@ -3737,7 +3739,7 @@ export class DramaPipeline {
         if (!sharedId) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法初始化共享资产画布");
         const { selectedSharedCandidate, ...writeOp } = op;
         op = writeOp;
-        const plan = op.assetPlan, kind = plan.kind, id = plan.id;
+        let plan = op.assetPlan; const kind = plan.kind, id = plan.id;
         const coveragePath = `/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage?catalogOnly=true`;
         const coverage = await this.request("GET", coveragePath);
         if (!Array.isArray(coverage?.coverage?.catalog)) throw new Error("SHARED_SOURCE_UNAVAILABLE: 无法读取权威共享目录");
@@ -3778,6 +3780,16 @@ export class DramaPipeline {
         // Same ID is the precondition, but check every tuple component and kind before authoring.
         if (canonical.dramaId !== dramaId || canonical.sourceProjectId !== sharedId || !canonical.sourceNodeId || canonical.assetId !== id)
             throw new Error(`SHARED_SOURCE_CONFLICT: ${id}`);
+        if (kind === "character" && canonical.portraitAuthority?.status === "confirmed") {
+            // Exact current canonical source, not name or old episode appearance, controls visual identity.
+            const appearance = "角色外观以已确认的定妆参考图为准；视觉特征尚未核验。";
+            const description = canonical.description || appearance;
+            plan = {...plan, description, purpose: description};
+            op = {...op, assetPlan:plan,
+                ...(op.assetCard ? {assetCard:{...op.assetCard,prompt:appearance}} : {}),
+                ...(op.registryEntity ? {registryEntity:{...op.registryEntity,description,
+                    ...(Object.hasOwn(op.registryEntity,"appearance")?{appearance}:{} )}} : {})};
+        }
         const sharedBase = `/canvas/projects/${encodeURIComponent(sharedId)}/production`;
         const current = await this.request("GET", sharedBase);
         const source = current?.production?.draft?.director?.source;
@@ -4283,7 +4295,7 @@ export class DramaPipeline {
         if (!segments.length) throw new Error("PROMPTS_NO_SEGMENTS: 制作稿还没有可写提示词的段");
         const promptOpts = this.optionsOf(dramaId);
         const referenceEvidenceByModel = new Map<string, Promise<ReferenceBudgetEvidence>>();
-        const referenceLimitFor = async (id: string, images: number, tail: boolean) => {
+        const effectiveWriterVideoParams = (id: string) => {
             const target = this.findCanvasSegment(canvasNodes,id);
             const owner = target && canvasNodes.find(node=>String(node.id)===target.nodeId);
             const clip = owner?.metadata?.segments?.find((row:Record<string,unknown>)=>String(row.id)===target?.segmentId);
@@ -4295,6 +4307,10 @@ export class DramaPipeline {
                 ? {selectedVideoModel:wanted,selectedVideoModelEnabled:true,...(promptOpts.referenceLimit!==undefined?{referenceLimit:promptOpts.referenceLimit}:{})}
                 : !wanted && promptOpts.referenceLimit!==undefined ? {referenceLimit:promptOpts.referenceLimit} : {};
             const params = effectiveH3Runtime(clip || {},override,owner?.metadata || {},defaults,true).params;
+            return params;
+        };
+        const referenceLimitFor = async (id: string, images: number, tail: boolean) => {
+            const params = effectiveWriterVideoParams(id);
             const model = String(params.selectedVideoModel || "");
             let evidence:ReferenceBudgetEvidence|undefined;
             // Images alone prove the fixed multi scenario only at >=2. The
@@ -4350,8 +4366,13 @@ export class DramaPipeline {
         const styleParts = [perfStyle, ...ruleStyle];
         const sceneNodes = canvasNodes.filter(node => node.type === "scene");
         // 写作技能（提示词撰写）真值：优先前端预解析 content，否则按 name 读 SKILL.md；循环外解析一次。
-        // 用 resolveSlotSkill：槽位空时回退 drama-06-h3-prompt，保证提示词撰写有方法约束。
-        const promptSkill = await this.resolveSlotSkill(promptOpts.textSkills?.prompt, "prompt", dramaId);
+        // The bundled default is the old single-shot format, not the current Clip writer.
+        // Explicit custom skills still contribute creative methodology.
+        const promptSkill = promptOpts.textSkills?.prompt?.name
+            ? await this.resolveSlotSkill(promptOpts.textSkills.prompt, "prompt", dramaId) : {};
+        const methodResult = await this.request("GET", "/api/skill-market/director-prompt-methods").then(result => result?.data).catch(() => undefined);
+        const directorMethods = methodResult?.modules as SegmentWriterInput["directorMethods"];
+        if (!methodResult || methodResult.missing?.length) this.store.log(dramaId, "部分导演专业指南暂不可用，本次采用内置多镜导演方法；未声称已加载缺失技能", "warn");
         // 提示词类、连续性类、视频生成类长期规则进提示词撰写；分镜/资产规则不进这里。
         const writerRules = await learnedRulesCompact(["prompt", "continuity", "video"], 1800);
         const writerRuleNote = writerRules ? `【用户长期规则·提示词与视频生成】${writerRules}。` : "";
@@ -4409,6 +4430,7 @@ export class DramaPipeline {
                     ...dialoguePlan[i],
                     // 画面描述为空（影策口径：画面写在 action）时用 action 兜底，写作模型始终能看到这一镜的画面。
                     visual: String(shot.visual || shot.action || "").trim(),
+                    features: shot.features && typeof shot.features === "object" ? shot.features : undefined,
                     ...(shot.camera?.description ? { camera: String(shot.camera.description) } : {}),
                     // 分镜可拍性字段：不传下去的话，写作模型只能看到「画面」一句，
                     // 起幅构图/镜内运动/原文依据全丢——这正是分镜字段白生成的原因。
@@ -4527,6 +4549,8 @@ export class DramaPipeline {
                 title: String(segment.title || `第${index + 1}段`),
                 totalSec: writerShots[writerShots.length - 1].endSec,
                 shots: writerShots,
+                directorMethods,
+                maxChars: this.resolveVideoPromptMaxChars?.(String(effectiveWriterVideoParams(segmentId).selectedVideoModel || promptOpts.videoModel || "")),
                 ...(index > 0 && !independent ? { previousEnding: String(segments[index - 1]?.ending || "") } : {}),
                 style: styleParts.join("，"),
                 cameraMotion,
@@ -4545,7 +4569,8 @@ export class DramaPipeline {
                 independent,
                 noReferenceBindings: noRefs,
                 // 六段式模板用 <Picture N> token 定义主体；旧式「参考图N」写法会让 H3 prompt 缺 Picture。
-                referenceLegend: legend.map((entry) => `<Picture ${entry.ordinal}>：${entry.name}（${entry.kind}）`),
+                referenceLegend: writerPictureLegend(enabledImages.map((binding, index) => ({ ...binding, ordinal: index + 1 })),
+                    Object.fromEntries(enabledImages.map((binding, index) => [String(binding.id), legend[index]?.name || ""])), rowsOf(source.subject_registry)),
                 referenceCount: pictureCount,
             };
             const recovered = options.recoveredText;
@@ -4571,8 +4596,7 @@ export class DramaPipeline {
 
                 // C5：按选定视频模型的 promptMaxChars 真值自动精简重跑（对齐影策 condenseSegmentPrompt）
                 cleaned = renderWriterClipSchedule(source, segmentId, cleaned);
-                const videoModel = String(promptOpts.videoModel || "").trim();
-                const maxChars = this.resolveVideoPromptMaxChars?.(videoModel);
+                const maxChars = input.maxChars;
                 const condense = await this.condensePromptToLimit(cleaned, maxChars, (text, limit) =>
                     isH3Prompt(text)
                         ? this.generateText([H3_CONDENSE_SYSTEM_PROMPT, "", buildH3SixSectionCondensePrompt(text, limit)].join("\n"), {
@@ -4610,7 +4634,14 @@ export class DramaPipeline {
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
             if (!rowsOf(source.utterances).length) cleaned = verifyWrittenSpeech(cleaned, orderedShots);
+            // Structured drafts explicitly own the speech inventory, including silence.
+            if (source.prompt_assembly?.version === 2) {
+                const speech = writerSpeechIssue(cleaned, writerShots);
+                if (speech) throw new Error(speech);
+            }
 
+            for (const warning of writerQualityWarnings(cleaned, pictureCount))
+                this.store.log(dramaId, `${segment.title || segmentId}: 提示词质量提示：${warning}`, "warn");
             // taskMode 固定 ref2va：这是剧目的出片模式，与单段是否恰好派生到参考图无关。
             // 旧逻辑 noRefs 时降级 t2v，会让「场景图还没绑上」的段悄悄走纯文生视频，
             // 参考图彻底不进片。参考图缺失应当暴露出来补绑，而不是用 t2v 掩盖。

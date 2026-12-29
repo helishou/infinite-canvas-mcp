@@ -159,3 +159,33 @@ test("a partial saved group pin never authorizes unfrozen siblings", async () =>
     assert.throws(() => readWorkflowRevisionPins({ a: pin }, ["a", "b"]), /未覆盖全部/);
     assert.deepEqual(readWorkflowRevisionPins({ a: pin, b: pin }, ["a", "b"]), { a: pin, b: pin });
 });
+
+
+test("persisted workflow pins retain the real mapped engine model and reject malformed identities", async () => {
+    const { readWorkflowRevisionPins } = await import("../drama/pipeline/video-submission.js");
+    const exact = { ...pin, engineModel: "tela-preset-a" };
+    assert.deepEqual(readWorkflowRevisionPins({ a: exact }, ["a"]), { a: exact });
+    for (const engineModel of ["", " whitespace ", 42, null]) {
+        assert.throws(() => readWorkflowRevisionPins({ a: { ...exact, engineModel } }, ["a"]), /无效/);
+    }
+});
+
+
+test("a server pin cannot silently target a remapped alias after acceptance or replay", async t => {
+    const { stores, service, command, seen, wait } = fixture(t);
+    const configure = (name: string) => stores.settings.set("ai.config", { videoModel: selected, channels: [{
+        id: "engine-local", kind: "api", baseUrl: endpoint, models: [{ name: "same-model", engineModel: name }]
+    }] });
+    const exact = { ...pin, engineModel: "tela-preset-a" };
+    configure("tela-preset-b");
+    await assert.rejects(service.start({ ...command, idempotencyKey: "moved-engine" }, { expectedWorkflowRevisions: { a: exact } }), /视频模型或引擎地址已变化/);
+    await assert.rejects(service.start({ ...command, idempotencyKey: "old-pin" }, { expectedWorkflowRevisions: { a: pin } }), /视频模型或引擎地址已变化/);
+    assert.equal(seen.length, 0);
+    configure("tela-preset-a");
+    const accepted = await service.start({ ...command, idempotencyKey: "correct-engine" }, { expectedWorkflowRevisions: { a: exact } });
+    assert.equal((await wait(accepted.taskId)).status, "succeeded");
+    assert.deepEqual(seen[0].workflowRevisionPin, exact);
+    configure("tela-preset-b");
+    assert.equal((await service.start({ ...command, idempotencyKey: "correct-engine" }, { expectedWorkflowRevisions: { a: exact } })).taskId, accepted.taskId);
+    assert.equal(seen.length, 1);
+});

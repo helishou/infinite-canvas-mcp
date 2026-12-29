@@ -4,7 +4,7 @@ import { storyboardImageEnabled } from "./storyboard-media.js";
 import { matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
-import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { deriveSegmentReferenceBindings, roleForPicturePurposes, nameForPicturePurposes } from "./segment-reference-bindings.js";
 import { entityStorageMap } from "./reference-storage.js";
 import { hasExecutableH3Prompt, inputHash } from "./canvas-inputs.js";
 import { outgoingDirectorBoundary } from "@basketikun/canvas-agent/drama/production-validation";
@@ -22,7 +22,7 @@ import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-
 import { assertReferenceCompilation, compileReferenceSubmission, referencePromptEditPatch, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "../canvas/h3-run-input.js";
-import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, pictureBindingPurposes, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { directorArtifact } from "./director.js";
 import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
 import { productionNodePosition } from "./production-layout-geometry.js";
@@ -155,16 +155,57 @@ function enabledImageBindings(value: unknown) {
         && (String(binding.mediaType || "image") === "image")) : [];
 }
 
+/** Slot identity outranks a physical-media match. Source aliases can witness a
+ * reminted legacy row, but cannot transfer its citation to another known owner,
+ * purpose, or temporal anchor. */
+function referenceBindingMatchRank(left: Record<string, any>, right: Record<string, any>) {
+    const field = (row: Record<string, any>, key: string) => String(row[key] || "").trim();
+    const role = (row: Record<string, any>) => {
+        const value = field(row, "role");
+        if (["identity", "character", "character_identity", "character_turnaround"].includes(value)) return "character";
+        if (value === "environment") return "scene";
+        if (value === "keyframe") return "storyboard";
+        return ["other", "reference"].includes(value) ? "" : value;
+    };
+    for (const key of ["subjectId", "pictureBindingId", "sourceProjectId", "mediaType", "retentionLevel"]) {
+        if (field(left, key) && field(right, key) && field(left, key) !== field(right, key)) return 0;
+    }
+    if ((left.usage || "reference") !== (right.usage || "reference")) return 0;
+    if (role(left) && role(right) && role(left) !== role(right)) return 0;
+    const purposes = (row: Record<string, any>) => Array.isArray(row.picturePurpose)
+        ? [...new Set(row.picturePurpose.map(String))].sort().join("|") : "";
+    if (purposes(left) && purposes(right) && purposes(left) !== purposes(right)) return 0;
+    const leftId = field(left, "id") || field(left, "bindingId"), rightId = field(right, "id") || field(right, "bindingId");
+    if (leftId && leftId === rightId) return 3;
+    const leftPicture = field(left, "pictureBindingId"), rightPicture = field(right, "pictureBindingId");
+    if (leftPicture && leftPicture === rightPicture && field(left, "subjectId")
+        && field(left, "subjectId") === field(right, "subjectId")) return 2;
+    const leftAssetId = field(left, "assetId"), rightAssetId = field(right, "assetId");
+    const leftNodeId = field(left, "sourceNodeId") || field(left, "nodeId"), rightNodeId = field(right, "sourceNodeId") || field(right, "nodeId");
+    const leftMedia = field(left, "storageKey") || field(left, "url"), rightMedia = field(right, "storageKey") || field(right, "url");
+    if (!leftMedia || leftMedia !== rightMedia || (leftNodeId && rightNodeId && leftNodeId !== rightNodeId)) return 0;
+    return (leftAssetId && leftAssetId === rightAssetId) || (leftNodeId && leftNodeId === rightNodeId) ? 1 : 0;
+}
 function referenceBindingMatch(left: Record<string, any>, right: Record<string, any>) {
-    const leftId = String(left.id || left.bindingId || ""), rightId = String(right.id || right.bindingId || "");
-    if (leftId && rightId && leftId === rightId) return true;
-    const leftPicture = String(left.pictureBindingId || ""), rightPicture = String(right.pictureBindingId || "");
-    if (leftPicture && leftPicture === rightPicture) return true;
-    const leftAssetId = String(left.assetId || ""), rightAssetId = String(right.assetId || "");
-    const leftNodeId = String(left.sourceNodeId || ""), rightNodeId = String(right.sourceNodeId || "");
-    const leftMedia = String(left.storageKey || left.url || ""), rightMedia = String(right.storageKey || right.url || "");
-    if (leftAssetId && rightAssetId && leftAssetId === rightAssetId && leftMedia && leftMedia === rightMedia) return true;
-    return Boolean(leftNodeId && leftNodeId === rightNodeId && leftMedia && leftMedia === rightMedia);
+    return referenceBindingMatchRank(left, right) > 0;
+}
+
+/** Resolve the strongest unique candidate; a weaker alias must never make an
+ * exact match ambiguous. A tie at the strongest level remains unresolved. */
+function uniqueReferenceMatch(binding: Record<string, any>, candidates: Array<Record<string, any>>) {
+    const id = String(binding.id || binding.bindingId || "").trim();
+    const exact = id ? candidates.flatMap((candidate, index) => String(candidate.id || candidate.bindingId || "").trim() === id ? [index] : []) : [];
+    // A conflicting exact ID is a corrupt mapping, not permission to fall back
+    // to a different same-image slot.
+    if (exact.length) return exact.length === 1 && referenceBindingMatchRank(binding, candidates[exact[0]]) === 3
+        ? exact[0] : undefined;
+    let bestRank = 0, bestIndex: number | undefined;
+    candidates.forEach((candidate, index) => {
+        const rank = referenceBindingMatchRank(binding, candidate);
+        if (rank > bestRank) { bestRank = rank; bestIndex = index; }
+        else if (rank && rank === bestRank) bestIndex = undefined;
+    });
+    return bestIndex;
 }
 
 /**
@@ -304,17 +345,17 @@ export function remapPromptPicturesByBinding(prompt: string, beforeValue: unknow
     // manual references. Keep the compiler's Picture identities stable across
     // that larger effective list instead of skipping the rebase on count alone.
     const matches = before.map(binding => {
-        const candidates = after.map((candidate, index) => ({ candidate, index })).filter(item => referenceBindingMatch(binding, item.candidate));
-        return candidates.length === 1 ? candidates[0].index + 1 : undefined;
+        const index = uniqueReferenceMatch(binding, after);
+        return index === undefined ? undefined : index + 1;
     });
     if (matches.some(value => value === undefined) || new Set(matches).size !== before.length) return undefined;
     const ordinals = new Map(before.map((_, index) => [index + 1, matches[index]!]));
     let unresolved = false;
-    const remapped = prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+    const remapped = mapH3PromptOutsideDialogue(prompt, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
         const target = ordinals.get(Number(number));
         if (target === undefined) { unresolved = true; return tag; }
         return `<Picture ${target}>`;
-    });
+    }));
     return unresolved ? undefined : remapped;
 }
 
@@ -689,29 +730,19 @@ function dedupeInheritedSceneBindings(bindings: Array<Record<string, any>>): Arr
     return unique;
 }
 
-/** 按编译产物的参考顺序重排：提示词的 <Picture N> 就是产物里的序号。 */
+/** The normalized compiled slot order, not its raw image keys, pairs with
+ * the freshly compiled Prompt. Preserve distinct manual slots and never assign
+ * two rows the same compiled ordinal just because they share media bytes. */
 function orderReferenceBindingsByArtifact<T>(bindings: T[], compiled: Array<Record<string, any>>): T[] {
     if (!compiled.length || !bindings.length) return bindings;
-    const rank = new Map<string, { index: number; label: string }>();
-    compiled.forEach((reference, index) => {
-        const reference_ = object(reference);
-        // 用资源键做主键：节点侧 role 写法（character_turnaround / character_identity）
-        // 与产物里的 role（identity / scene / prop）并不一致，按 role 拼键会全部落空。
-        const storageKey = String(reference_.storageKey || "");
-        const key = storageKey ? `k:${storageKey}` : `a:${String(reference_.assetId || "")}`;
-        if (!rank.has(key)) rank.set(key, { index, label: String(reference_.label || "") });
+    const rows = bindings.map(object);
+    const positions = new Map<number, number>();
+    compiled.forEach((reference, rank) => {
+        const index = uniqueReferenceMatch(reference, rows);
+        if (index === undefined || positions.has(index)) return;
+        positions.set(index, rank);
     });
-    return bindings
-        .map((value, index) => {
-            const reference = object(value);
-            const storageKey = String(reference.storageKey || "");
-            const key = storageKey ? `k:${storageKey}` : `a:${String(reference.assetId || "")}`;
-            const hit = rank.get(key);
-            // 产物里的 label 就是提示词使用的 <Picture N>，一并写回，避免节点侧
-            // 继续沿用旧编号（例如环境图还挂着上一版的 <Picture 1>）。
-            if (hit?.label) reference.label = hit.label;
-            return { value, index, rank: hit?.index ?? Number.MAX_SAFE_INTEGER };
-        })
+    return bindings.map((value, index) => ({ value, index, rank: positions.get(index) ?? Number.MAX_SAFE_INTEGER }))
         .sort((left, right) => left.rank - right.rank || left.index - right.index)
         .map(item => item.value);
 }
@@ -1046,14 +1077,15 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" ? undefined
             : String(rawRef.subjectId || "") || (rawSubjectIds?.size === 1 ? [...rawSubjectIds][0] : undefined);
         const binding = pictureBindingFor(rawRef, subjectId);
-        const ref = binding?.selection?.mode === "selected_result" || binding?.provides?.some((purpose: string) => purpose === "clothing" || purpose === "wardrobe")
+        const purposes = pictureBindingPurposes(binding);
+        const ref = binding?.selection?.mode === "selected_result" || purposes.length
             ? rawRef : chapterRef(rawRef);
         const selected: Record<string, any> & typeof rawRef = { ...rawRef, ...ref, ...(subjectId ? { subjectId } : {}) };
         return { ref: selected, subjectId, pictureBinding: binding };
     });
     const bindings: Array<Record<string, unknown>> = selectedReferences.map(({ ref, subjectId, pictureBinding }, index) => {
         const pictureBindingId = String(pictureBinding?.id || "") || undefined;
-        const picturePurpose = Array.isArray(pictureBinding?.provides) ? pictureBinding.provides.map(String) : undefined;
+        const picturePurpose = pictureBindingPurposes(pictureBinding);
         const bindingId = String(ref.bindingId || stableId("binding", group.id, ref.label));
         // 参考图显示名：绑定过去只存 <Picture N>，前端只能显示「参考图 N」。
         // 名称真值优先取主体（角色）名，其次取源节点标题；都取不到就不写该字段，不编名字。
@@ -1061,15 +1093,19 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
             ? (Array.isArray(d.source.subject_registry) ? d.source.subject_registry as Array<Record<string, any>> : [])
                 .map(object).find(item => String(item.id || "") === String(subjectId))
             : undefined;
-        const displayName = String(ref.name || "")
-            || String(subjectRecord?.name || "")
-            || String(nodes.find(node => String(node.id) === String(ref.nodeId || ""))?.title || "");
+        const entityId = String(subjectRecord?.entityRef?.id || "");
+        const subjectAsset = (Array.isArray(d.source.asset_plan) ? d.source.asset_plan : []).map(object)
+            .find(row => String(row.entity_id || "") === entityId || String(row.id || "") === entityId);
+        const ownerName = String(subjectRecord?.name || subjectAsset?.asset_name || subjectAsset?.name || "");
+        const displayName = pictureBinding && ownerName
+            ? nameForPicturePurposes(ownerName, picturePurpose, String(subjectRecord?.kind || ""))
+            : String(ref.name || ownerName || nodes.find(node => String(node.id) === String(ref.nodeId || ""))?.title || "");
         const assetId = !ref.nodeId && ref.bindingId
             ? String(ref.bindingId)
             : stableId("asset", String(ref.nodeId || ref.assetId || ref.bindingId || ""), ref.storageKey);
         return {
             id: bindingId, assetId,
-            label: ref.label, role: ref.role === "environment" ? "scene" : ref.role, tags: [], enabled: true, usage: "reference",
+            label: ref.label, role: picturePurpose.length ? roleForPicturePurposes(String(subjectRecord?.kind || ""), picturePurpose) : ref.role === "environment" ? "scene" : ref.role, tags: [], enabled: true, usage: "reference",
             mediaType: ref.label.startsWith("<Video") ? "video" : ref.label.startsWith("<Audio") ? "audio" : "image",
             storageKey: ref.storageKey, ...(ref.nodeId ? { sourceNodeId: ref.nodeId } : {}), order: index,
             ...(displayName ? { name: displayName } : {}),
@@ -1082,6 +1118,16 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     const selectedRows = selectedReferences.map(({ ref }) => ref);
     for (const characterNodeId of new Set(selectedRows.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
         const refs = selectedRows.filter(ref => ref.nodeId === characterNodeId);
+        // A borrowed attribute must not create a character group named after
+        // its donor or automatically adopt the donor's voice/catalog.
+        const borrowed = selectedReferences.some(({ ref, subjectId, pictureBinding }) => {
+            if (ref.nodeId !== characterNodeId || !subjectId || !pictureBinding) return false;
+            const subject = (Array.isArray(d.source.subject_registry) ? d.source.subject_registry : []).map(object).find(row => row.id === subjectId);
+            const ownAsset = (Array.isArray(d.source.asset_plan) ? d.source.asset_plan : []).map(object)
+                .find(row => row.entity_id === subject?.entityRef?.id || row.id === subject?.entityRef?.id);
+            return ownAsset?.id && ownAsset.id !== pictureBinding.assetId;
+        });
+        if (borrowed) continue;
         // A source node may lend its image to another formal Subject. An H3
         // group can carry only one Subject; keep exact snapshots if ownership is mixed.
         if (new Set(refs.map(ref => ref.subjectId).filter(Boolean)).size > 1) continue;
@@ -1113,6 +1159,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         bindings.forEach((binding, index) => {
             const groupRef = built.refs.find(ref => ref.storageKey === binding.storageKey && ref.sourceNodeId === binding.sourceNodeId);
             if (groupRef) bindings[index] = { ...groupRef, order: index,
+                ...(binding.name ? { name: binding.name } : {}),
+                ...(Array.isArray(binding.picturePurpose) && binding.picturePurpose.length ? { role: binding.role } : {}),
                 ...(binding.pictureBindingId ? { pictureBindingId: binding.pictureBindingId } : {}),
                 ...(Array.isArray(binding.picturePurpose) ? { picturePurpose: binding.picturePurpose } : {}),
                 ...(Array.isArray(binding.picturePurpose) ? { tags: [...new Set([...groupRef.tags, ...binding.picturePurpose.map(String)])] } : {}) };
@@ -1504,12 +1552,12 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 // 提示词里的 <Picture N> 按编译产物（artifact.references）的顺序编号。
                 // 保留行（故事板、手工参考）现在被追加到末尾，节点侧按数组序号重新编号就会
                 // 整体错位（故事板从 P1 变成 P6）。这里按产物顺序重排，产物里没有的行排到末尾。
-                mergedSegment.referenceBindings = orderReferenceBindingsByArtifact(
-                    mergedSegment.referenceBindings as Array<Record<string, any>>,
-                    (Array.isArray(data.director?.artifacts) ? data.director.artifacts : [])
-                        .map(artifact => object(artifact))
-                        .find(artifact => String(artifact.targetId || "") === String(group.id))?.references as Array<Record<string, any>> || [],
-                );
+                if (overwriteCompiledPrompt || !merged.manualFields.includes("referenceBindings")) {
+                    mergedSegment.referenceBindings = orderReferenceBindingsByArtifact(
+                        mergedSegment.referenceBindings as Array<Record<string, any>>,
+                        compiledReferenceBindings,
+                    );
+                }
                 // A full permutation of the same binding identities is a
                 // user order, not a new set of references. Honor it before
                 // rebasing <Picture N> below. Partial/duplicate/stale orders
@@ -1580,13 +1628,16 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                     // adopts the compiled pair from the projection receipt.
                     mergedSegment.prompt = existing.prompt;
                     mergedSegment.referenceBindings = existing.referenceBindings;
+                    mergedSegment.referenceOrder = existing.referenceOrder;
                     mergedSegment.h3CharacterGroups = existing.h3CharacterGroups;
                     if (canonicalProduction(existing.prompt ?? null) !== canonicalProduction(segment.prompt ?? null)) {
                         if (!merged.conflicts.includes("prompt")) merged.conflicts.push("prompt");
                         if (!merged.manualFields.includes("prompt")) merged.manualFields.push("prompt");
                     }
                 } else {
-                    mergedSegment.prompt = segment.prompt;
+                    // Never pair a newly compiled prompt with an unproven slot
+                    // order. The caller retains the current editable Clip.
+                    throw new Error(`Segment ${group.id} 的新提示词与有效图片槽位无法唯一对应，请核对引用身份后重新应用。`);
                 }
             }
             // User-authored panel bindings may survive a three-way merge, but their

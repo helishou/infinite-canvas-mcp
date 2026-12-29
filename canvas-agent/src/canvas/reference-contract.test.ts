@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { assertReferenceCompilation, characterGroupBindings, compileReferenceSubmission, formalPictureBindingBase, normalizeReferenceRole, resolveCharacterGroupBindings, sameFormalPictureBindingId } from "./reference-contract.js";
+import { assertReferenceCompilation, characterGroupBindings, compileReferenceSubmission, referenceGroupingInputHash, formalPictureBindingBase, normalizeReferenceRole, resolveCharacterGroupBindings, sameFormalPictureBindingId } from "./reference-contract.js";
 
 test("legacy director identity references normalize to H3 character_identity, not other", () => {
     assert.equal(normalizeReferenceRole("identity"), "character_identity");
@@ -506,6 +506,40 @@ test("same archived ordinary scene collapses to one Ref2VA slot and remaps old p
     assert.equal(shared.sceneReferenceAliases, undefined);
 });
 
+test("scene dedup preserves different formal scene slots and explicit archive selections", () => {
+    const scene = (id: string, extra = {}) => ({ id, assetId: id, label: id, role: "scene",
+        mediaType: "image", enabled: true, usage: "reference", storageKey: "image:river", ...extra });
+    const refs = [
+        scene("east", { subjectId: "river", pictureBindingId: "east-view" }),
+        scene("east-alias", { subjectId: "river", pictureBindingId: "east-view" }),
+        scene("west", { subjectId: "river", pictureBindingId: "west-view" }),
+        scene("pinned", { subjectId: "river", pictureBindingId: "east-view", mediaBinding: "fixed_archive" }),
+        scene("manual", { mediaBinding: "fixed_archive" }),
+        scene("manual-2", { mediaBinding: "fixed_archive" }),
+        scene("chosen", { resultSelectionPolicy: { mode: "selected_result", resultId: "different" } }),
+        scene("live"),
+    ];
+    const prompt = refs.map((ref, index) => ref.id + " <Picture " + (index + 1) + ">").join("; ");
+    const segment = { taskMode: "ref2va", prompt, referenceBindings: refs };
+    const result = compileReferenceSubmission({}, segment, { collapseSceneSlots: true });
+    assert.deepEqual(result.references.map(ref => ref.id), ["east", "west", "pinned", "manual", "manual-2", "chosen", "live"]);
+    assert.deepEqual({ ...result.sceneReferenceAliases }, { "east-alias": "east" });
+    assert.match(result.compiledPrompt, /east <Picture 1>; east-alias <Picture 1>; west <Picture 2>; pinned <Picture 3>/);
+    assert.equal(result.semanticPrompt, prompt);
+});
+
+test("scene grouping witness changes with formal slot and explicit selection semantics", () => {
+    const ref = (id: string) => ({ id, assetId: id, label: id, role: "scene", storageKey: "image:same", enabled: true });
+    const segment = { taskMode: "ref2va", referenceBindings: [ref("a"), ref("b")] };
+    const hash = (input: typeof segment) => referenceGroupingInputHash(input, compileReferenceSubmission({}, input).references);
+    const baseline = hash(segment);
+    assert.ok(baseline);
+    for (const update of [{ pictureBindingId: "different" }, { mediaBinding: "fixed_archive" },
+        { resultSelectionPolicy: { mode: "selected_result", resultId: "result" } }]) {
+        assert.notEqual(hash({ ...segment, referenceBindings: [ref("a"), { ...ref("b"), ...update }] }), baseline);
+    }
+});
+
 test("Ref2VA coalesces distinct scene archive keys only when trusted digests and uses match", () => {
     const ref = (id: string, storageKey: string, extra = {}) => ({
         id, assetId: id, label: "澜河河底（纯环境）", mediaType: "image", enabled: true,
@@ -823,4 +857,19 @@ test("missing canonical shared source cannot be silently compiled from stale cat
         const live = compileReferenceSubmission({ ...project, nodes: [{ id: "node", type, metadata: { ...metadata, [field]: current } }] }, clip);
         assert.equal(live.references[0].storageKey, "image:new");
     }
+});
+
+test("formal binding purpose and subject names outrank donor catalog data and ordinal labels", () => {
+    const refs = [
+        { ...formalSlot("pose", "<Picture 1>", "motion_reference", "wearer"), name: "Alice的动作参考（仅取动作，不取图中人物的身份或面容）", picturePurpose: ["motion"], pictureBindingId: "specific-pose" },
+        { ...formalSlot("face", "<Picture 2>", "character_identity", "wearer"), name: "Alice", picturePurpose: ["identity"], pictureBindingId: "specific-face" },
+    ];
+    const project = { referenceCatalog: [{ id: refs[0].assetId, name: "Donor", label: "donor", role: "character_identity", mediaType: "image", picturePurpose: ["identity"], pictureBindingId: "wrong" }] };
+    const segment = { ...riverSegment("subject_definitions:\n<Subject 1> is Alice in <Picture 2>.\nsummary:\n<Subject 1> follows the motion in <Picture 1>."), referenceBindings: refs, referenceOrder: refs.map(ref => ref.id) };
+    const result = compileReferenceSubmission(project, segment, { strictAuthoredReferences: true });
+    assert.deepEqual(result.subjectMap.map(row => [row.id, row.name, row.pictures]), [["wearer", "Alice", [1, 2]]]);
+    assert.deepEqual(result.references.map(ref => [ref.role, ref.pictureBindingId, ref.picturePurpose]), [
+        ["motion_reference", "specific-pose", ["motion"]], ["character_identity", "specific-face", ["identity"]],
+    ]);
+    assert.deepEqual(result.issues.filter(issue => issue.severity === "error"), []);
 });

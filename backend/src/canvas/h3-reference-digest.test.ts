@@ -96,6 +96,33 @@ test("queued sheet-enabled Clips retain their original slots; only new runs can 
     }
 });
 
+test("new frozen plans preserve intentional same-file scene Pictures; old queued plans keep their original numbering", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const referenceBindings = ["east", "west"].map(id => ({
+        id, assetId: id, label: id, mediaType: "image", role: "scene", storageKey: "image:river",
+        subjectId: "river", pictureBindingId: id + "-formal", enabled: true, usage: "reference",
+    }));
+    const segment = { id: "s", taskMode: "ref2va", prompt: "East <Picture 1>; west <Picture 2>.", referenceBindings };
+    stores.projects.create({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [segment] } }], connections: [] });
+    const input = { projectId: "p", nodeId: "n", segmentId: "s" };
+    const planner = new H3RunPlanner(stores);
+    const preview = planner.preview(input);
+    assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), ["east", "west"]);
+    const { runPlan } = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {});
+    assert.equal(runPlan.plans[0].sceneIdentityVersion, 2);
+    for (const [plan, expected] of [[runPlan.plans[0], ["east", "west"]], [
+        { ...runPlan.plans[0], sceneIdentityVersion: undefined }, ["east"],
+    ]] as const) {
+        const clip = planner.clips.read({ ...input, runPlan }, plan);
+        const submitted = projectH3Submission(clip, { taskMode: "ref2va" }, {});
+        assert.deepEqual(submitted.selected.imageRefs.map(ref => ref.id), expected);
+        assert.deepEqual(submitted.editableReferences.map(ref => ref.id), ["east", "west"]);
+        assert.equal(submitted.promptFor(0), expected.length === 2 ? segment.prompt : "East <Picture 1>; west <Picture 1>.");
+    }
+});
+
 test("all 120 authored orders preserve each Picture across sheet composition and scene deduplication", () => {
     function* orders(ids: string[]): Generator<string[]> {
         if (!ids.length) { yield []; return; }

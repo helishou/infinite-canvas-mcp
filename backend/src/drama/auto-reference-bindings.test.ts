@@ -77,3 +77,72 @@ test("相同图片、相同名称或资产前缀不等于相同来源，保留�
     assert.deepEqual(result.map(x => x.assetId), ["asset-a-x", "asset-a"]);
     assert.equal(result[0].enabled, false);
 });
+
+test("repeat auto-binding does not append the same alternate role or source again", () => {
+    const first = binding("original", "image:a", { assetId: "asset", sourceNodeId: "actor", role: "character_identity" });
+    const second = binding("pose", "image:a", { assetId: "asset", sourceNodeId: "actor", role: "blocking" });
+    const third = binding("remote", "image:a", { assetId: "asset", sourceNodeId: "actor", sourceProjectId: "remote", role: "prop" });
+    const once = mergeAutoReferenceBindings([first], [second, third]);
+    assert.deepEqual(once.map(row => row.id), ["original", "pose", "remote"]);
+    assert.deepEqual(mergeAutoReferenceBindings(once, [second, third]), once);
+});
+
+test("auto-binding preserves explicit media roles, owners, pinned archives and first/last frames sharing one asset", () => {
+    const base = binding("base", "image:a", { assetId: "same", subjectId: "host", sourceNodeId: "node" });
+    const others = [
+        { ...base, id: "lender", subjectId: "lender" },
+        { ...base, id: "first", usage: "first_frame" },
+        { ...base, id: "last", usage: "last_frame" },
+        { ...base, id: "archive", mediaBinding: "fixed_archive" },
+        { ...base, id: "chosen", resultSelectionPolicy: { mode: "selected_result", resultId: "r" } },
+    ];
+    const merged = mergeAutoReferenceBindings([base], others);
+    assert.deepEqual(merged.map(row => row.id), ["base", ...others.map(row => row.id)]);
+    assert.deepEqual(mergeAutoReferenceBindings(merged, others), merged);
+});
+
+test("a formal picture cannot adopt another subject's legacy binding with matching media and node", () => {
+    const prior = binding("prior", "image:a", { assetId: "same", sourceNodeId: "node", subjectId: "lender", enabled: false });
+    const next = binding("next", "image:a", { assetId: "same", sourceNodeId: "node", subjectId: "host", pictureBindingId: "host-picture" });
+    const result = mergeAutoReferenceBindings([prior], [next]);
+    assert.deepEqual(result.map(row => [row.id, row.subjectId, row.enabled]), [["prior", "lender", false], ["next", "host", true]]);
+});
+
+test("an ambiguous legacy asset-only refresh does not create endless anonymous slots", () => {
+    const existing = [binding("a", "image:a", { assetId: "same" }), binding("b", "image:b", { assetId: "same" })];
+    const incoming = [{ assetId: "same", storageKey: "image:c" }];
+    const result = mergeAutoReferenceBindings(existing, incoming);
+    assert.deepEqual(result.map(row => row.id), ["a", "b"]);
+    assert.deepEqual(mergeAutoReferenceBindings(result, incoming), result);
+});
+
+test("existing same-ID conflicts preserve the canvas row without introducing duplicate IDs", () => {
+    const existing = [binding("one", "image:a", { subjectId: "host", enabled: false })];
+    const incoming = [binding("one", "image:a", { subjectId: "lender" })];
+    assert.deepEqual(mergeAutoReferenceBindings(existing, incoming), [{ ...existing[0], order: 0 }]);
+});
+
+test("repeated scene/character automatic refresh remains stable with distinct roles and manual ordering", () => {
+    const existing = [binding("room", "image:room", { assetId: "scene", role: "scene", sourceNodeId: "room-node" }),
+        binding("actor", "image:person", { assetId: "actor-plan", role: "character_identity", sourceNodeId: "actor-node" })];
+    const incoming = [
+        { ...existing[0], id: "room-derived", role: "environment" },
+        { ...existing[1], id: "actor-derived", role: "identity" },
+        { ...existing[1], id: "actor-pose", role: "blocking" },
+    ];
+    let result = mergeAutoReferenceBindings(existing, incoming);
+    assert.deepEqual(result.map(row => row.id), ["room", "actor", "actor-pose"]);
+    const first = structuredClone(result);
+    for (let i = 0; i < 100; i++) result = mergeAutoReferenceBindings(result, [...incoming].reverse());
+    assert.deepEqual(result, first);
+});
+
+
+test("matching formal slot fills missing purpose without replacing manual media or order", () => {
+    const existing = [binding("one", "image:a", { subjectId: "host", pictureBindingId: "portrait", role: "character_identity" })];
+    const incoming = [{ ...existing[0], picturePurpose: ["identity"], storageKey: "image:new" }];
+    const next = mergeAutoReferenceBindings(existing, incoming);
+    assert.deepEqual(next.map(row => [row.id, row.storageKey, row.picturePurpose]), [[existing[0].id, "image:a", ["identity"]]]);
+    assert.equal(referenceBindingsChanged(existing, next), true);
+    assert.deepEqual(mergeAutoReferenceBindings(next, incoming), next);
+});

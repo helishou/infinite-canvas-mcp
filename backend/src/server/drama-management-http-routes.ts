@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
+import { inspectConfirmedPortrait } from "../drama/portrait-visual-evidence.js";
+import { searchSharedIdentityCandidates } from "../drama/shared-identity.js";
 import { sharedAssetVersionsForAsset } from "../drama/shared-assets.js";
 import { summarizeVersionDuration } from "../drama/production-version-compare.js";
 import { episodeCanvasRead } from "../drama/episode-read.js";
@@ -92,6 +94,23 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     res.json({ ok: true, drama });
   });
   // 单资产版本记录（只读真值 drama_asset_versions）：按 asset_id 拉历史版本，含 storage_key/来源/快照。
+  app.get("/drama/projects/:dramaId/portrait-authority", (req,res) => {
+    const dramaId=String(req.params.dramaId), projectId=String(req.query.sourceProjectId||""), nodeId=String(req.query.sourceNodeId||"");
+    if (!db.isDramaProject(dramaId) || !projectId || !nodeId) return void res.status(400).json({ok:false,error:"缺少角色来源"});
+    const match=searchSharedIdentityCandidates(db,{consumerOwner:{kind:"canvas",id:projectId},kind:"character"})
+        .find(row=>row.dramaId===dramaId&&row.sourceProjectId===projectId&&row.sourceNodeId===nodeId&&row.sourceRole==="canonical");
+    if (!match?.portraitAuthority) return void res.status(404).json({ok:false,error:"无唯一共享角色来源"});
+    res.json({ok:true,assetId:match.assetId,sourceProjectId:projectId,sourceNodeId:nodeId,authority:match.portraitAuthority});
+  });
+  app.post("/drama/projects/:dramaId/portrait-authority/inspect", async (req,res) => {
+    try {
+      const evidence=await inspectConfirmedPortrait(db,String(req.params.dramaId),req.body);
+      res.json({ok:true,evidence,mediaSubmitted:false});
+    } catch(error) {
+      res.status((error as {code?:string})?.code==="PORTRAIT_CHANGED"?409:400)
+        .json({ok:false,error:error instanceof Error?error.message:String(error)});
+    }
+  });
   app.get("/drama/projects/:dramaId/asset-versions", (req, res) => {
     const dramaId = String(req.params.dramaId || "");
     const assetId = typeof req.query.assetId === "string" ? req.query.assetId.trim() : "";

@@ -431,3 +431,30 @@ test("Hermes partial structured references retain exact late cast and prop bindi
     const legacy=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[{...shot,hermesReferenceTraceMode:undefined}]);
     assert.deepEqual(legacy.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,PROP],"old resolved labels cannot undo structured edits");
 });
+
+test("shot-specific purpose slots preserve identity and exact reference order even for identical media", () => {
+    const { source, director } = fixture();
+    const purposeList = ["identity", "body", "clothing", "motion", "composition", "expression"];
+    const pictures = purposeList.map(purpose => ({ id: purpose, assetId: CHAR_1, sourceNode: { nodeId: "actor" },
+        provides: [purpose], defaultFor: [purpose], selection: { mode: "node_selection" } }));
+    const formal = { ...source, subject_registry: [{ id: "P", name: "Host", kind: "character", entityRef: { id: "CHAR_1" }, pictureBindings: pictures }] };
+    const shots = [
+        { id: "close", scene_id: "ENV_A", characters: ["CHAR_1"], subject_usages: [{ subjectId: "P", presentation: "visible", referencePurpose: ["identity", "expression"] }] },
+        { id: "wide", scene_id: "ENV_A", subject_usages: [{ subjectId: "P", presentation: "visible", referencePurpose: ["identity", "body", "clothing", "motion", "composition"] }] },
+    ];
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["close", "wide"], shots);
+    assert.deepEqual(result.bindings.slice(1).map(row => [row.pictureBindingId, row.role]), [
+        ["identity", "character_identity"], ["expression", "other"], ["body", "character_turnaround"],
+        ["clothing", "character_turnaround"], ["motion", "motion_reference"], ["composition", "blocking"],
+    ]);
+    assert.equal(new Set(result.referenceOrder).size, 7);
+    assert.deepEqual(result.referencesByShot, { close: [1, 2, 3], wide: [1, 2, 4, 5, 6, 7] });
+    assert.deepEqual(result.legend.slice(1).map(row => [row.subjectId, row.pictureBindingId, row.picturePurpose]), result.bindings.slice(1).map(row => [row.subjectId, row.pictureBindingId, row.picturePurpose]));
+    assert.match(result.legend[2].name, /表情.*不取图中人物的身份/);
+    assert.deepEqual(result.warnings, []);
+});
+
+test("Chinese reference normalization leaves literal dialogue untouched", () => {
+    assert.deepEqual(alignPromptPictures("按参考图1拍摄。<d>请看看参考图9和参考图1</d>", 1),
+        { text: "按<Picture 1>拍摄。<d>请看看参考图9和参考图1</d>", warnings: [] });
+});

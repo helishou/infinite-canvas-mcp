@@ -239,6 +239,15 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         .map((item: Record<string, unknown>) => [String(item.factId), String(item.value)]));
     const applicable = (binding: Record<string, any>) => Object.entries(binding.applicableState || {})
         .every(([factId, value]) => requirements.get(factId) === String(value));
+    const purposes = [...new Set((Array.isArray(usage.referencePurpose) && usage.referencePurpose.length ? usage.referencePurpose : ["identity"]).map(canonicalPicturePurpose))];
+    const sceneEnvironment = (subject.kind === "scene" || subject.entityRef?.kind === "scene") && purposes.includes("environment");
+    const isPropSubject = subject.kind === "prop" || subject.entityRef?.kind === "asset";
+    const legacyPropBindings = isPropSubject && !bindings.some(binding => pictureBindingPurposes(binding).includes("prop"));
+    const legacySceneBindings = sceneEnvironment && !bindings.some(binding => pictureBindingPurposes(binding).includes("environment"));
+    const matchesPurpose = (values: unknown, purpose: string) => Array.isArray(values)
+        && (values.map(canonicalPicturePurpose).includes(purpose)
+            || purpose === "prop" && legacyPropBindings && values.map(String).includes("identity")
+            || purpose === "environment" && legacySceneBindings && values.map(String).includes("scene"));
     // Missing/default preserves the historical contract: an empty list inherits
     // purpose defaults, while a non-empty list is an explicit selection. The
     // new explicit mode lets callers represent an intentional empty selection.
@@ -261,15 +270,17 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         const identitySuggestion = identityBlocker && !missing.length && !mismatched.length && uniqueIdentity?.id
             && !(isClothingPictureBinding(uniqueIdentity) && selected.some(isClothingPictureBinding))
             ? String(uniqueIdentity.id) : undefined;
+        const missingPurposes = explicit.length && Array.isArray(usage.referencePurpose)
+            ? purposes.filter(purpose => purpose !== "identity" && !selected.some(binding => binding && applicable(binding)
+                && matchesPurpose(pictureBindingPurposes(binding), purpose))) : [];
         return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])),
             ...(identityBlocker ? { identityBlocker } : {}), ...(identitySuggestion ? { identitySuggestion } : {}), issues: [
             ...(identityBlocker ? [identityBlocker] : []),
+            ...missingPurposes.map(purpose => "缺少适用于 " + purpose + " 的已选图片绑定"),
             ...missing.map(id => "图片绑定 " + id + " 不属于 Subject " + String(subject.id || "")),
             ...mismatched.map(binding => "图片绑定 " + String(binding.id) + " 的适用状态与本镜状态要求冲突"),
         ] };
     }
-    const purposes = [...new Set((Array.isArray(usage.referencePurpose) && usage.referencePurpose.length ? usage.referencePurpose : ["identity"]).map(String))];
-    const sceneEnvironment = subject.entityRef?.kind === "scene" && purposes.includes("environment");
     // Scene environment references are visible background inputs even when the
     // Subject itself is carried as state context rather than a foreground subject.
     // Other non-visible usages remain excluded from default bindings.
@@ -278,21 +289,9 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
     }
     if (subject.entityRef?.kind === "scene" && !purposes.includes("environment")) return { bindingIds: [] as string[], issues: [
         "场景 " + String(subject.id || "") + " 的 referencePurpose 没有 environment；环境图不会进本镜参考"] };
-    // Older prop bindings were authored as identity. Keep them usable until a Subject has
-    // purpose-specific prop bindings, while new prop bindings use the explicit prop purpose.
-    const isPropSubject = subject.kind === "prop" || subject.entityRef?.kind === "asset";
-    const legacyPropBindings = isPropSubject && !bindings.some(binding => Array.isArray(binding.provides) && binding.provides.map(String).includes("prop"));
-    // Historical scene assets used their entity kind as the picture purpose.
-    // Modern environment bindings win; compatibility never bypasses state/selection gates.
-    const legacySceneBindings = sceneEnvironment && !bindings.some(binding => Array.isArray(binding.provides) && binding.provides.map(String).includes("environment"));
-    const matchesPurpose = (values: unknown, purpose: string) => Array.isArray(values)
-        && (values.map(String).includes(purpose)
-            || purpose === "prop" && legacyPropBindings && values.map(String).includes("identity")
-            || purpose === "environment" && legacySceneBindings && values.map(String).includes("scene"));
     const selected: string[] = [], issues: string[] = [];
     for (const purpose of purposes) {
-        const eligible = bindings.filter(binding => (matchesPurpose(binding.provides, purpose)
-            || purpose === "identity" && pictureBindingPurposes(binding).includes("identity")) && applicable(binding));
+        const eligible = bindings.filter(binding => matchesPurpose(pictureBindingPurposes(binding), purpose) && applicable(binding));
         const matches = eligible.filter(binding => matchesPurpose(binding.defaultFor, purpose));
         const fixedResults = eligible.filter(binding => binding.selection?.mode === "selected_result");
         if (matches.length === 1) selected.push(String(matches[0].id));
@@ -328,11 +327,20 @@ export function isCharacterLookPictureBinding(bindingValue: unknown): boolean {
 }
 
 /** 这张图实际提供的用途：角色造型图同时是身份图（identity），声明的 other 用途原样保留。 */
+function canonicalPicturePurpose(value: unknown): string {
+    const purpose = String(value);
+    return purpose === "wardrobe" ? "clothing" : purpose;
+}
+
 export function pictureBindingPurposes(bindingValue: unknown): string[] {
     const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)
         ? bindingValue as Record<string, any> : undefined;
     const provides = Array.isArray(binding?.provides) ? binding!.provides.map(String) : [];
-    return isCharacterLookPictureBinding(binding) && !provides.includes("identity") ? [...provides, "identity"] : provides;
+    // Only the historical clothing-only look encoding is a coupled identity.
+    // Other explicitly declared purposes remain attributes, even when pinned to
+    // a characterImages result (pose/expression/body/etc.).
+    return isCharacterLookPictureBinding(binding) && provides.length > 0 && provides.every(purpose => canonicalPicturePurpose(purpose) === "clothing")
+        ? [...provides, "identity"] : provides;
 }
 export const productionPublishScopeSchema = z.object({ sceneId: id.optional(), targetIds: z.array(id).min(1).optional(), output: z.literal("selected").optional() }).strict().refine(scope => Boolean(scope.sceneId || scope.targetIds?.length), "发布范围不能为空");
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */
@@ -949,7 +957,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
     z.object({ type: z.literal("rebuild_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
-    z.object({ type: z.literal("set_director_clip_prompt"), shotId: id.optional().describe("传 shotId 即可：服务端按 clipGroups 解析该镜所在 Clip 的 nodeId/segmentId，免读画布；与显式 nodeId+segmentId 二选一"), nodeId: id.optional(), segmentId: id.optional(), canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1).optional(), replacements: z.array(z.object({ oldText: z.string().min(1), newText: z.string() }).strict()).min(1).max(100).optional().describe("原子补丁模式：每项要求 oldText 在当前 Clip 正文唯一命中（0/多命中拒写 EDIT_TARGET_MISMATCH）；与 prompt 互斥（二选一），expectedRevision 可选 CAS"), expectedRevision: z.number().int().nonnegative().optional(), allowDirectClipEdit: z.boolean().optional().describe("未发布、未出片的空白正式 Clip 首次写入完整正文无需覆盖授权。覆盖已有正文、发布或出片目标须显式 true + reason（>=8 字），回执标 source=direct_clip_edit；源稿对白必须保留"), reason: z.string().trim().min(8).max(400).optional(), confirmed: z.literal(true) }).strict().describe("shotId 与 nodeId+segmentId 二选一（服务端校验；shotId 路径自动解析所在 Clip 与画布段）。整段写法用 prompt；原子补丁用 replacements（与 prompt 互斥）"),
+    z.object({ type: z.literal("set_director_clip_prompt"), shotId: id.optional().describe("传 shotId 即可：服务端按 clipGroups 解析该镜所在 Clip 的 nodeId/segmentId，免读画布；与显式 nodeId+segmentId 二选一"), nodeId: id.optional(), segmentId: id.optional(), canvasRevision: z.number().int().nonnegative().optional(), expectedPromptBasis: hash.optional().describe("checkout 返回的本段正文、分镜和引用基线；同段实际输入变化时拒绝覆盖，无关画布修订可合并"), prompt: z.string().min(1).optional(), replacements: z.array(z.object({ oldText: z.string().min(1), newText: z.string() }).strict()).min(1).max(100).optional().describe("原子补丁模式：每项要求 oldText 在当前 Clip 正文唯一命中（0/多命中拒写 EDIT_TARGET_MISMATCH）；与 prompt 互斥（二选一），expectedRevision 可选 CAS"), expectedRevision: z.number().int().nonnegative().optional(), allowDirectClipEdit: z.boolean().optional().describe("未发布、未出片的空白正式 Clip 首次写入完整正文无需覆盖授权。覆盖已有正文、发布或出片目标须显式 true + reason（>=8 字），回执标 source=direct_clip_edit；源稿对白必须保留"), reason: z.string().trim().min(8).max(400).optional(), confirmed: z.literal(true) }).strict().describe("shotId 与 nodeId+segmentId 二选一（服务端校验；shotId 路径自动解析所在 Clip 与画布段）。整段写法用 prompt；原子补丁用 replacements（与 prompt 互斥）"),
     z.object({ type: z.literal("archive_director_scene"), sceneId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("restore_director_scene"), archiveId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("delete_director_clip"), segmentId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
@@ -1080,7 +1088,7 @@ function validateProductionOperationInput(operation: z.infer<typeof productionOp
 }
 const productionOperationInputSchema = productionOperationSchema.superRefine(validateProductionOperationInput);
 
-export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), editOnly: z.boolean().optional().describe("只保存编辑，不重开已完成的后台生产；现有独立运行授权不变"), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
 // Public write contracts exclude the retired final-cutpoint review operation.
 const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
     option.shape.type.value !== "set_final_cutpoint_review");

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import sharp from "sharp";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
 import { CanvasH3Runner } from "./h3-runner.js";
+import { h3SourceMediaProblem } from "./h3-boundary-source.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 
 for (const crossNode of [false, true]) for (const prewritten of [false, true]) test(
@@ -12,7 +14,7 @@ for (const crossNode of [false, true]) for (const prewritten of [false, true]) t
     t.after(() => db.close());
     const stores = createStores(db);
     const previous = stores.media.store(Buffer.from("previous-video"), { name: "previous.mp4", mimeType: "video/mp4", category: "output" });
-    const tail = stores.media.store(Buffer.from("captured-image"), { name: "tail.png", mimeType: "image/png", category: "input" });
+    const tail = stores.media.store(await sharp({ create: { width: 4, height: 4, channels: 3, background: "#070707" } }).png().toBuffer(), { name: "tail.png", mimeType: "image/png", category: "input" });
     const source = { id: "previous", mode: "t2v", prompt: "Previous shot", tailFrameContinuation: !crossNode, motionContextEnabled: false, result: stores.media.url(previous), resultStorageKey: previous.storageKey };
     const cue = "Inherit the previous ending physical state: keep the hand on the door, then show the transition after the opening.";
     const saved = "The next shot follows its own camera plan." + (prewritten ? `\n${cue}` : "");
@@ -91,4 +93,45 @@ for (const crossNode of [false, true]) for (const prewritten of [false, true]) t
     assert.equal(next.prompt, saved);
     assert.equal(next.referenceBindings?.length || 0, 0, "运行时尾帧不能回写为参考绑定");
     assert.equal(next.refItems?.length || 0, 0);
+});
+
+test("only exact selected black tail evidence blocks continuity; a new selection or video-only continuation does not inherit it", () => {
+    const previous = { id: "clip-a", resultStorageKey: "video:old", status: "failed", tailFrameContinuation: true,
+        tailFrameAnchor: { captureMethod: "last-decoded-v1", storageKey: "image:black", sourceStorageKey: "video:old", visualEvidence: "black" as const } };
+    const exists = () => true;
+    assert.match(h3SourceMediaProblem(previous, exists)!, /全黑/);
+    assert.equal(h3SourceMediaProblem({ ...previous, resultStorageKey: "video:new" }, exists), undefined);
+    assert.equal(h3SourceMediaProblem({ ...previous, tailFrameContinuation: false, videoContinuation: true }, exists), undefined);
+    assert.equal(h3SourceMediaProblem({ ...previous, tailFrameAnchor: { ...previous.tailFrameAnchor, visualEvidence: undefined } }, exists), undefined);
+});
+
+for (const cached of [true, false]) test(`black tail (${cached ? "legacy cache" : "new capture"}) prevents dispatch without altering selected take or saved prompt`, async t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const previous = stores.media.store(Buffer.from("previous-video"), { name: "previous.mp4", mimeType: "video/mp4", category: "output" });
+    const black = stores.media.store(await sharp({ create: { width: 4, height: 4, channels: 3, background: "#000000" } }).png().toBuffer(), { name: "tail.png", mimeType: "image/png", category: "input" });
+    db.createCanvasProject({ id: "black-project", nodes: [{ id: "h3", type: "minimax-h3", metadata: { segments: [
+        { id: "previous", mode: "t2v", prompt: "Previous", tailFrameContinuation: true, status: "success",
+            result: stores.media.url(previous), resultStorageKey: previous.storageKey,
+            ...(cached ? { tailFrameAnchor: { captureMethod: "last-decoded-v1", storageKey: black.storageKey, sourceStorageKey: previous.storageKey } } : {}) },
+        { id: "next", mode: "t2v", prompt: "Next shot" },
+    ] } }], connections: [] });
+    let sent = 0;
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), {
+        generationSettings: () => ({}),
+        start: () => { sent++; throw new Error("unexpected generation"); },
+    } as never);
+    Object.assign(runner, { captureTailFrame: async () => { assert.equal(cached, false); return black; } });
+    const parent = runner.start({ projectId: "black-project", nodeId: "h3", segmentId: "next" }, `black-${cached}`);
+    for (let i = 0; i < 100 && !["succeeded", "failed"].includes(db.getTask(parent.id)?.status || ""); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(db.getTask(parent.id)?.status, "failed");
+    assert.equal(sent, 0);
+    assert.equal(stores.logs.list({ projectId: "black-project" }).length, 0);
+    const [a,b] = (stores.projects.get("black-project")!.nodes as any[])[0].metadata.segments;
+    assert.equal(a.resultStorageKey, previous.storageKey);
+    assert.equal(a.status, "success");
+    assert.equal(a.tailFrameAnchor.visualEvidence, "black");
+    assert.equal(b.prompt, "Next shot");
+    assert.match(h3SourceMediaProblem(a, () => true)!, /全黑/);
 });

@@ -23,6 +23,19 @@ export const REFERENCE_ROLES = [
 ] as const;
 
 export type ReferenceRole = (typeof REFERENCE_ROLES)[number];
+/** Formal picture purpose and node/catalog role are separate: only the
+ * former tells the generation compiler what use a Shot selected. */
+export function roleForPicturePurposes(purposes: readonly string[], fallback: ReferenceRole): ReferenceRole {
+    if (!purposes.length) return fallback;
+    if (purposes.includes("environment") || purposes.includes("scene")) return "scene";
+    if (purposes.includes("prop")) return "prop";
+    if (purposes.includes("identity")) return ["scene", "prop"].includes(fallback) ? fallback : "character_identity";
+    if (purposes.includes("motion")) return "motion_reference";
+    if (purposes.includes("composition")) return "blocking";
+    if (purposes.some(purpose => ["body", "clothing", "wardrobe"].includes(purpose))) return "character_turnaround";
+    return "other";
+}
+
 export type ReferenceMediaType = "image" | "video" | "audio";
 export type ReferenceUsage = "reference" | "first_frame" | "last_frame";
 export type ReferenceRetention = "fully_preserved" | "partially_preserved" | "attribute_transfer" | "weak_reference";
@@ -52,6 +65,8 @@ export type ReferenceBinding = {
     id: string;
     assetId: string;
     label: string;
+    /** Existing display name for the slot (may describe its exact Picture purpose). */
+    name?: string;
     role: ReferenceRole;
     tags: string[];
     enabled: boolean;
@@ -205,6 +220,10 @@ export function findCharacterGroupTwin<T extends Record<string, unknown>>(row: R
         if (role === "other" && !row.pictureBindingId && !row.subjectId &&
             !(row.sourceNodeId && row.sourceNodeId === candidate.sourceNodeId)) return false;
         if (row.pictureBindingId && candidate.pictureBindingId && !sameFormalPictureBindingId(row.pictureBindingId, candidate.pictureBindingId)) return false;
+        // Purpose is a formal slot property, not a characteristic of bytes.
+        // Only legacy rows with no purpose may adopt that of a proven twin.
+        if (Array.isArray(row.picturePurpose) && row.picturePurpose.length && Array.isArray(candidate.picturePurpose) && candidate.picturePurpose.length
+            && JSON.stringify([...new Set(row.picturePurpose)].sort()) !== JSON.stringify([...new Set(candidate.picturePurpose)].sort())) return false;
         return !row.retentionLevel || row.retentionLevel === candidate.retentionLevel;
     });
     return candidates.length === 1 ? candidates[0] : undefined;
@@ -265,7 +284,7 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
             id: stableReferenceId("binding", `${groupId}:${outfitKey}`, index),
             assetId: stableReferenceId("asset", `${characterNodeId}:${key}`),
             label: `${characterName} · ${String(outfit.name || "outfit")}`,
-            role: inferReferenceRole(outfit),
+            role: roleForPicturePurposes(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [], inferReferenceRole(outfit)),
             tags: ["character-group", String(outfit.role || "character_turnaround"), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [])],
             ...(Array.isArray(outfit.picturePurpose) && outfit.picturePurpose.length ? { picturePurpose: outfit.picturePurpose.map(String) } : {}),
             ...(typeof outfit.pictureBindingId === "string" && outfit.pictureBindingId ? { pictureBindingId: outfit.pictureBindingId } : {}),
@@ -326,7 +345,9 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
                 return [{
                     ...twin,
                     ...(authored.label ? { label: authored.label } : {}),
+                    ...(authored.name ? { name: authored.name } : {}),
                     ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                    ...(authored.picturePurpose?.length ? { picturePurpose: authored.picturePurpose, role: authored.role } : {}),
                     ...(authored.order !== undefined ? { order: authored.order } : {}),
                 } as ReferenceBinding];
             }
@@ -354,7 +375,7 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
     return resolveCharacterGroupSlots(bindings, segment).bindings;
 }
 
-export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; strictAuthoredReferences?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
+export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; legacySceneIdentity?: boolean; strictAuthoredReferences?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
     const catalog = new Map(referenceCatalogOf(project).map((asset) => [asset.id, asset]));
     const { bindings: rawBindings, migratedLegacyRefs } = referenceBindingsOf(segment);
     const { bindings: originalBindings, referenceOrder } = resolveCharacterGroupSlots(rawBindings, segment);
@@ -395,8 +416,11 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             assetId: binding.assetId,
             enabled: binding.enabled,
             usage: binding.usage,
-            role: binding.role,
+            role: roleForPicturePurposes(binding.picturePurpose || [], binding.role),
             label: binding.label,
+            name: binding.name,
+            pictureBindingId: binding.pictureBindingId,
+            picturePurpose: binding.picturePurpose,
             tags: binding.tags,
             subjectId: binding.subjectId,
             sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId,
@@ -512,7 +536,7 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     validateShotOutfitSchedule(schedule, references, wearerOrdinals, issues);
     const sceneProjection = !options.collapseSceneSlots
         ? { references, prompt: promptWithBoundSubjects, aliases: {} }
-        : collapseDuplicateScenePictures(segment, references, promptWithBoundSubjects, options.sceneDigest);
+        : collapseDuplicateScenePictures(segment, references, promptWithBoundSubjects, options.sceneDigest, options.legacySceneIdentity);
     if (sceneProjection.references !== references) {
         for (let i = issues.length - 1; i >= 0; i--) {
             const issue = issues[i];
@@ -643,7 +667,8 @@ export function referenceGroupingInputHash(segment: Record<string, unknown>, ref
     if (!sheet && refs.filter(isOrdinaryScenePicture).length < 2) return;
     const images = refs.filter(ref => ref.mediaType === "image").map(ref => [
         ref.id, ref.assetId, ref.storageKey || ref.url, ref.role, ref.usage, ref.groupId, ref.outfitId,
-        ref.subjectId, ref.retentionLevel, [...new Set(ref.picturePurpose)].sort(),
+        ref.subjectId, ref.pictureBindingId, ref.mediaBinding, ref.resultSelectionPolicy,
+        ref.retentionLevel, [...new Set(ref.picturePurpose)].sort(),
     ]);
     // Sheet selection reads [Shot]/Picture markers in raw binding order, before H3's reordering.
     const sheetInputs = sheet && [String(segment.prompt || ""), referenceBindingsOf(segment).bindings
@@ -654,7 +679,7 @@ export function referenceGroupingInputHash(segment: Record<string, unknown>, ref
 
 /** Only ordinary archived scene images are interchangeable. Never merge first/last frames, look slots or by title. */
 function collapseDuplicateScenePictures(segment: Record<string, unknown>, references: CompiledReference[], prompt: string,
-    sceneDigest?: (storageKey: string) => string | undefined) {
+    sceneDigest?: (storageKey: string) => string | undefined, legacySceneIdentity = false) {
     const aliases: Record<string, string> = Object.create(null);
     const mode = String(segment.taskMode || segment.mode || "ref2va").toLowerCase();
     if (mode !== "ref2va") return { references, prompt, aliases };
@@ -662,17 +687,19 @@ function collapseDuplicateScenePictures(segment: Record<string, unknown>, refere
     const mapping = new Map<number, number>();
     const kept: CompiledReference[] = [];
     let picture = 0;
-    const candidateCount = references.filter(isOrdinaryScenePicture).length;
+    const isCandidate = (ref: CompiledReference) => isOrdinaryScenePicture(ref)
+        && (legacySceneIdentity || (!ref.mediaBinding && ref.resultSelectionPolicy?.mode !== "selected_result"));
+    const candidateCount = references.filter(isCandidate).length;
     if (candidateCount < 2) return { references, prompt, aliases };
     const digestByKey = new Map<string, string | undefined>();
     for (const ref of references) {
         if (ref.mediaType !== "image") { kept.push(ref); continue; }
-        const storageKey = isOrdinaryScenePicture(ref) ? ref.storageKey! : "";
+        const storageKey = isCandidate(ref) ? ref.storageKey! : "";
         if (storageKey && !digestByKey.has(storageKey)) digestByKey.set(storageKey, sceneDigest?.(storageKey));
         const digest = storageKey ? digestByKey.get(storageKey) : undefined;
         const key = storageKey
             ? JSON.stringify([digest && /^[0-9a-f]{64}$/i.test(digest) ? `sha256:${digest.toLowerCase()}` : `key:${storageKey}`, ref.subjectId || "", ref.retentionLevel || "",
-                [...new Set(ref.picturePurpose || [])].sort()])
+                [...new Set(ref.picturePurpose || [])].sort(), ...(legacySceneIdentity ? [] : [ref.pictureBindingId || ""])])
             : "";
         const prior = key ? seen.get(key) : undefined;
         if (prior) { aliases[ref.id] = prior.id; mapping.set(ref.ordinal, prior.ordinal); continue; }

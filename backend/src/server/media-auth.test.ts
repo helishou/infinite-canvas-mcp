@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { BackendDatabase } from "../db.js";
 import { startServer } from "../server.js";
+import { createStores } from "../stores/index.js";
 
 test("媒体 GET/HEAD 免 token，但上传和删除仍要求 token", async (t) => {
   const db = new BackendDatabase(":memory:");
@@ -55,6 +56,37 @@ test("媒体 GET/HEAD 免 token，但上传和删除仍要求 token", async (t) 
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});
+
+test("review playback and range reads bind to the displayed archived video digest", async () => {
+  const db = new BackendDatabase(":memory:");
+  const { media } = createStores(db);
+  const key = "video:review";
+  const save = (bytes: string) => media.store(Buffer.from(bytes), { storageKey: key, name: "review.mp4", mimeType: "video/mp4", category: "output" });
+  const a = save("old video");
+  const app = startServer(db, { url: "http://127.0.0.1", token: "test-secret", port: 0, origins: [] }).app;
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/media/${encodeURIComponent(key)}`;
+  try {
+    const reviewed = base + "?reviewSha256=" + a.sha256;
+    const first = await fetch(reviewed, { headers: { range: "bytes=0-2" } });
+    assert.equal(first.status, 206);
+    assert.equal(first.headers.get("cache-control"), "no-store");
+    assert.equal(await first.text(), "old");
+    const b = save("new video");
+    const stale = await fetch(reviewed, { headers: { range: "bytes=0-2" } });
+    assert.equal(stale.status, 409);
+    assert.equal(await stale.text(), "");
+    const updated = await fetch(base + "?reviewSha256=" + b.sha256);
+    assert.equal(updated.status, 200);
+    assert.equal(await updated.text(), "new video");
+    assert.equal(await (await fetch(base)).text(), "new video");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     db.close();
   }
 });

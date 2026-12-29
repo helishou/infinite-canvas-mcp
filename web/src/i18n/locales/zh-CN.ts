@@ -1422,6 +1422,9 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         ended: "原改编已结束，请查看当前剧本。",
     },
     studioLayout: {
+        deleteCastArchived: "第 {{episode}} 集已归档。请在该集菜单选择取消归档（恢复制作），再删除设定。",
+        deleteCastBusy: "当前设定正在写入，请等待操作完成。",
+        castImpactRetry: "影响查询失败，点击重试",
         deleteCastAction: "删除设定",
         deleteCastTitle: "删除「{{name}}」？",
         deleteCastShared: "全剧共享资产",

@@ -340,7 +340,7 @@ export default function CanvasPage() {
         };
     }, []);
 
-    if (!entry || entry.key !== entryKey) return <CanvasRefreshShell />;
+    if (!entry || entry.key !== entryKey) return <CanvasRefreshShell stage="entry" />;
     // 后端不可达时不跳转、也不把画布换成错误页：原地保留画布页（读不到就由 CanvasSurface 自己的失败态兜底），
     // 断联原因由顶部横幅说明。只有确定性错误（404/401、缺少剧目归属等）才提示读取失败。
     if (entry.error && !entry.unreachable) return <main className="mx-auto max-w-[720px] space-y-4 p-6"><Alert type="error" showIcon message={t("director.loadFailed")} description={entry.error} /><Button onClick={() => setRetry(value => value + 1)}>{t("director.refresh")}</Button></main>;
@@ -4349,7 +4349,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             </div>
         );
     const missingTarget = active && projectLoaded && (searchParams.get("nodeId") ? !nodes.some(node => node.id === searchParams.get("nodeId")) : searchParams.get("segmentId") ? !nodes.some(node => Array.isArray(node.metadata?.segments) && (node.metadata.segments as Array<{ id: string }>).some(segment => segment.id === searchParams.get("segmentId"))) : false);
-    if (!projectLoaded) return <CanvasRefreshShell />;
+    if (!projectLoaded) return <CanvasRefreshShell stage="surface" />;
     const screenEditorOpen = Boolean(dialogNodeId
         && !getNodeDefinition(nodeById.get(dialogNodeId)?.type || "")?.Panel
         && !(nodeById.get(dialogNodeId)?.type === CanvasNodeType.Config && nodeById.get(dialogNodeId)?.metadata?.smart === true));
