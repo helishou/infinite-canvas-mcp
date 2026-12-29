@@ -261,6 +261,7 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
     if (!nodes(before).some(node => node.metadata?.productionEntity)) return empty;
     const episode = db.getDramaEpisodeByCanvasId(projectId);
     const owner: Owner = episode ? { kind: "episode", id: episode.id } : { kind: "canvas", id: projectId };
+    const historicalNodes = new Set(owner.kind === "canvas" ? db.db.prepare("SELECT alias_id FROM shared_asset_aliases WHERE alias_type='node' AND alias_project_id=?").all(projectId).map(row => String(row.alias_id)) : []);
     const table = episode ? "episode_productions" : "canvas_productions", column = episode ? "episode_id" : "project_id";
     const row = db.db.prepare(`SELECT revision,draft_json FROM ${table} WHERE ${column}=?`).get(owner.id) as { revision: number; draft_json: string } | undefined;
     if (!row) return empty;
@@ -269,7 +270,7 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
     const previousSource = structuredClone(draft.director.source);
     let changed = false;
     for (const entity of productionEntities(draft.director.source, owner)) {
-        const old = nodes(before).find(node => node.metadata?.productionEntity?.kind === entity.kind && node.metadata.productionEntity.entityId === entity.entityId);
+        const old = nodes(before).find(node => !historicalNodes.has(node.id) && node.metadata?.productionEntity?.kind === entity.kind && node.metadata.productionEntity.entityId === entity.entityId);
         if (!old) continue;
         const node = nodes(after).find(node => node.id === old.id);
         if (!node) {
@@ -392,7 +393,7 @@ export function syncEntityNodeEdits(db: BackendDatabase, projectId: string, befo
         const imageProjection = subjectImageForEntity(after, draft.director.source as Record<string, any>, owner, entity);
         if (!imageProjection) continue;
         const binding: ProductionEntityBinding = { ownerKind: owner.kind, ownerId: owner.id, kind: entity.kind, entityId: entity.entityId };
-        const entityNode = nodes(after).find(node => JSON.stringify(node.metadata?.productionEntity) === JSON.stringify(binding));
+        const entityNode = nodes(after).find(node => !historicalNodes.has(node.id) && JSON.stringify(node.metadata?.productionEntity) === JSON.stringify(binding));
         if (!entityNode || Object.entries(imageProjection).every(([key, value]) => JSON.stringify(entityNode.metadata?.[key]) === JSON.stringify(value))) continue;
         imageOperations.push({ type: "update_node", id: entityNode.id, metadata: imageProjection });
     }

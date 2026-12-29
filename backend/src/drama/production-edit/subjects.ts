@@ -489,13 +489,39 @@ export function createManualAsset(
         assetOperation = { ...op, assetPlan: { ...op.assetPlan, id: stableAssetId, sharedSource: currentSource },
             assetCard: { ...op.assetCard, id: stableAssetId, asset_id: stableAssetId }, ...(subject ? { subject } : {}) };
     }
+    // Bind the canonical source before choosing a shared registry ID. A preexisting
+    // library entity can have an older stable formal ID even if it has no asset card.
+    // The episode's registry ID must not displace that formal owner.
+    const sharedIdentity = sharedCanvas && resolveExactSharedIdentity(ctx.db, { consumerOwner: ctx.owner, kind: assetOperation.assetPlan.kind,
+        dramaId: sharedCanvas.id, assetId: assetOperation.assetPlan.id });
+    if (sharedIdentity) {
+        if (sharedIdentity.status !== "resolved") throw new SubjectSourceError(sharedIdentity.code, "无法验证该资产的权威共享源节点");
+        const node = clipRows(ctx.db.getCanvasProject(ctx.owner.id)?.nodes).find(n => n.id === sharedIdentity.canonical.sourceNodeId);
+        if (!node || node.type !== assetOperation.assetPlan.kind) throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "共享源节点类型不一致");
+        const binding = node.metadata?.productionEntity;
+        if (binding) {
+            const kind = assetOperation.assetPlan.kind;
+            if (binding.ownerKind !== "canvas" || binding.ownerId !== ctx.owner.id || binding.kind !== kind || !binding.entityId)
+                throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "共享源已绑定其他制作归属");
+            if (kind === "prop") {
+                if (binding.entityId !== assetOperation.assetPlan.id) throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "道具正式实体与资产ID不一致");
+            } else {
+                const entityId = String(binding.entityId);
+                if (assetOperation.subject && assetOperation.subject.entityRef.id !== entityId)
+                    throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "主体登记与共享实体身份不一致");
+                const registry = clipRows(draft.director.source[kind === "character" ? "character_registry" : "scene_registry"]);
+                const existing = registry.filter(r => String(r.id) === entityId);
+                if (existing.length > 1) throw new SubjectSourceError("SHARED_SOURCE_CONFLICT", "共享实体档案不唯一");
+                assetOperation = { ...assetOperation, assetPlan: { ...assetOperation.assetPlan, entity_id: entityId },
+                    registryEntity: { ...assetOperation.registryEntity, id: entityId,
+                        ...(existing.length ? { name: existing[0].name || existing[0].scene_name } : {}) },
+                    ...(existing.length ? { attachExistingEntity: true as const } : {}) };
+            }
+        }
+    }
     createManualDirectorAsset(draft.director, assetOperation, ctx.owner);
-    if (sharedCanvas) {
-        const identity = resolveExactSharedIdentity(ctx.db, { consumerOwner: ctx.owner, kind: assetOperation.assetPlan.kind as SharedKind,
-            dramaId: sharedCanvas.id, assetId: assetOperation.assetPlan.id });
-        if (identity.status !== "resolved") throw new SubjectSourceError(identity.code, "无法验证该资产的权威共享源节点");
-        const nodeId = identity.canonical.sourceNodeId;
-        draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned", nodeId };
+    if (sharedIdentity && sharedIdentity.status === "resolved") {
+        draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned", nodeId: sharedIdentity.canonical.sourceNodeId };
     } else if (sharedSource) {
         draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned" };
         const episodeCanvasId = ctx.db.getDramaEpisode(ctx.owner.id)?.canvasId;

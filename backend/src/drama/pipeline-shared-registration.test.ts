@@ -10,6 +10,7 @@ import { EpisodeProductionService } from "./production.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
 import { resolveExactSharedIdentity } from "./shared-identity.js";
+import { sourceOf } from "../canvas/drama-asset-library.js";
 import { DramaPipeline, storyboardLookAssets, registerStoryboardSubjects } from "./pipeline.js";
 import { PipelineStore } from "./pipeline-store.js";
 import { BackendEventBus } from "../events.js";
@@ -49,12 +50,27 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
         const proof=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:shared},kind,assetId:id});
         assert.equal(proof.status,"resolved",JSON.stringify(proof)); if(proof.status!=="resolved") throw new Error("no proof");
         assert.deepEqual(sharedOp.assetPlan.sharedSource,proof.canonical);
+        if (kind !== "prop") {
+            const sharedPlan = (canvas.get(shared).draft.director!.source.asset_plan as any[]).find(p => p.id === id);
+            assert.notEqual(sharedPlan.entity_id, entityId, "shared registry ownership must not copy local episode IDs");
+            assert.equal(sharedOp.assetPlan.entity_id, entityId);
+        }
         for(const e of ["ep1","ep2"]) {
             const reuse=await (pipeline as any).registerNewSharedAsset("drama",e,op);
             assert.deepEqual(reuse.assetPlan.sharedSource,proof.canonical);
             await post("/drama/episodes/"+e+"/production/ops",{operationId:"adopt-"+id+"-"+e,expectedRevision:episode.get(e).revision,ops:[reuse]});
         }
     }
+    // A legacy, already-verified historical physical alias can retain the same
+    // formal binding as the current shared node. A subsequent unrelated registration
+    // must not re-elect this immutable historical address as another current source.
+    const currentHero = (canvas.get(shared).draft.director!.source.asset_plan as any[]).find(p => p.id === "canonical-character");
+    const authority = sourceOf(db.getAssetRecord("canonical-character"))!;
+    const currentNode = (db.getCanvasProject(shared)!.nodes as any[]).find(n => n.id === authority.sourceNodeId);
+    db.applyCanvasProjectOperations(shared, undefined, [{type:"add_node",id:"historical-projection",nodeType:"character",title:"医生旧图",
+        position:{x:4800,y:400},metadata:{productionEntity:currentNode.metadata.productionEntity,directorNodeRole:"projection",characterDescription:"旧造型"}}],{runtimeWrite:true});
+    db.db.prepare("INSERT INTO shared_asset_aliases VALUES('drama','character','node',?,'historical-projection','canonical-character','fixture proof')").run(shared);
+    const beforeHistorical = db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id='historical-projection'").get(shared);
     // Existing entity with no card is attached without replacing the registry row.
     const ep2 = episode.get("ep2");
     const director=structuredClone(ep2.draft.director!) as any;
@@ -62,6 +78,8 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     await post("/drama/episodes/ep2/production/ops",{operationId:"existing-space-seed",expectedRevision:ep2.revision,ops:[{type:"set_director_production",director}]});
     const existing = {type:"create_manual_director_asset",attachExistingEntity:true,assetPlan:{id:"shared-office",kind:"scene",asset_name:"村委会",entity_id:"existing-space",version:"v1",description:"办公室",purpose:"办公室",depends_on:[],status:"planned"},assetCard:{id:"shared-office",asset_id:"shared-office",asset_kind:"scene",asset_version:"v1",prompt:"办公室",references:[]},registryKind:"scene",registryEntity:{id:"existing-space",name:"村委会",description:"不得覆盖"}};
     const linked=await (pipeline as any).registerNewSharedAsset("drama","ep2",existing);
+    assert.deepEqual(db.db.prepare("SELECT node_json FROM canvas_nodes WHERE project_id=? AND node_id='historical-projection'").get(shared),beforeHistorical);
+    assert.equal(canvas.layoutPlan(shared)!.units.find(u=>u.id==="entity:character:"+currentHero.entity_id)!.members[0].nodeId,authority.sourceNodeId);
     await post("/drama/episodes/ep2/production/ops",{operationId:"attach-office",expectedRevision:episode.get("ep2").revision,ops:[linked]});
     assert.equal((episode.get("ep2").draft.director!.source.scene_registry as any[]).find(r=>r.id==="existing-space").description,"用户已写的陈设");
     await assert.rejects(()=>(pipeline as any).registerNewSharedAsset("drama","ep1",{...existing,assetPlan:{...existing.assetPlan,id:"different-office"},assetCard:{...existing.assetCard,id:"different-office",asset_id:"different-office"}}),/SHARED_SOURCE_AMBIGUOUS/);
@@ -152,7 +170,7 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     assert.equal(value.coverage.episodes.length,3);
     for(const [i,e] of value.coverage.episodes.entries()) assert.deepEqual(e.counts,i<2?{character:1,scene:1+i,prop:1,registered:3+i,shared:3+i,unresolved:0}:{character:0,scene:1,prop:0,registered:1,shared:1,unresolved:0});
     assert.deepEqual(db.db.prepare("SELECT * FROM episode_productions ORDER BY episode_id").all(),before);
-    assert.equal((db.getCanvasProject(shared)!.nodes as any[]).filter(n=>["character","scene","prop"].includes(n.type)).length,4);
+    assert.equal((db.getCanvasProject(shared)!.nodes as any[]).filter(n=>["character","scene","prop"].includes(n.type)&&!n.metadata?.sharedAssetHistoricalAlias).length,4);
     const voiceOnly={source:{character_registry:[{id:"voice",name:"广播员"}],
         shots:[{id:"shot",offscreen_character_ids:["voice"],dialogues:[{speaker:"广播员",text:"请注意"}]}]}};
     const originalGet=(pipeline as any).getProduction;
@@ -169,6 +187,32 @@ test("fresh scene, prop and character can be created on one shared canvas, adopt
     const voiceResult=await (pipeline as any).runAssets("ep3","drama");
     assert.equal(voiceResult.total,0); assert.equal(textCalls,1,"registered voice-only stage must not request extraction or images");
     (pipeline as any).request=originalRequest; (pipeline as any).getProduction=originalGet;
+
+    // A preexisting canonical source with a different formal entity ID is reused,
+    // and the existing episode's local registry proposal remains local.
+    const oldSource = sourceOf(db.upsertAsset({id:"legacy-formal-scene",kind:"scene",dramaId:"drama",title:"旧正式场景",data:{name:"旧正式场景",description:"原始描述"},metadata:{},coverUrl:"",tags:[],folderId:null,note:null,source:"studio",createdAt:"now",updatedAt:"now"}))!;
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"update_node",id:oldSource.sourceNodeId,metadata:{productionEntity:{ownerKind:"canvas",ownerId:shared,kind:"scene",entityId:"LEGACY_SCENE"}}}],{runtimeWrite:true});
+    const legacyOp={...existing,attachExistingEntity:undefined,assetPlan:{...existing.assetPlan,id:"legacy-formal-scene",asset_name:"旧正式场景",entity_id:"proposed-local"},assetCard:{...existing.assetCard,id:"legacy-formal-scene",asset_id:"legacy-formal-scene"},registryEntity:{id:"proposed-local",name:"旧正式场景",description:"原始描述"}};
+    const legacyLinked=await (pipeline as any).registerNewSharedAsset("drama","ep3",legacyOp);
+    assert.equal(legacyLinked.assetPlan.entity_id,"proposed-local");
+    assert.equal((canvas.get(shared).draft.director!.source.asset_plan as any[]).find(p=>p.id==="legacy-formal-scene").entity_id,"LEGACY_SCENE");
+    assert.equal(canvas.layoutPlan(shared)!.units.find(u=>u.id==="entity:scene:LEGACY_SCENE")!.members[0].nodeId,oldSource.sourceNodeId);
+    await post("/drama/episodes/ep3/production/ops",{operationId:"legacy-source-adopt",expectedRevision:episode.get("ep3").revision,ops:[legacyLinked]});
+
+    // A different unverified physical node claiming the same entity is a real
+    // conflict. The layout must not guess by name, prefix or matching entity ID.
+    db.applyCanvasProjectOperations(shared,undefined,[{type:"add_node",id:"unverified-conflict",nodeType:"character",title:"医生",
+        metadata:{productionEntity:currentNode.metadata.productionEntity,directorNodeRole:"projection"}}],{runtimeWrite:true});
+    const sharedBefore=canvas.get(shared), canvasBefore=db.getCanvasProject(shared);
+    const responseConflict=await fetch(base+"/canvas/projects/"+shared+"/production/ops",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({expectedRevision:sharedBefore.revision,operationId:"conflicting-formal-source",ops:[{type:"patch_director_source",entity:"character",id:currentHero.entity_id,patch:{name:"医生新版"}}]})});
+    const rejected=await responseConflict.json() as any;
+    assert.equal(responseConflict.status,400,JSON.stringify(rejected));
+    assert.match(rejected.error,/制作实体存在冲突/);
+    assert.equal(rejected.code,"SHARED_SOURCE_CONFLICT");
+    assert.deepEqual(new Set(rejected.details.nodeIds),new Set([authority.sourceNodeId,"unverified-conflict"]));
+    assert.equal(canvas.get(shared).revision,sharedBefore.revision);
+    assert.deepEqual(db.getCanvasProject(shared),canvasBefore);
 
 });
 

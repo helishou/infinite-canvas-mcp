@@ -3818,11 +3818,14 @@ export class DramaPipeline {
         const current = await this.request("GET", sharedBase);
         const source = current?.production?.draft?.director?.source;
         if (!rowsOf(source?.asset_plan).some(p => String(p.id || p.asset_id) === id)) {
+            // Episode registry IDs describe local script occurrences, never shared ownership.
+            // Even an existing local entity must receive an independent stable shared ID.
+            const sharedEntityId = kind === "prop" ? undefined : `shared-entity-${kind}-${createHash("sha256").update(JSON.stringify([sharedId, kind, id])).digest("hex").slice(0, 24)}`;
             await this.request("POST", sharedBase + "/ops", {
                 operationId: randomUUID(), expectedRevision: Number(current?.production?.revision || 0),
-                ops: [{ ...Object.fromEntries(Object.entries(op).filter(([key]) => key !== "attachExistingEntity")),
-                    ...(op.registryEntity ? { registryEntity: { ...op.registryEntity, name: canonical.name || plan.asset_name } } : {}),
-                    assetPlan: { ...plan, asset_name: canonical.name || plan.asset_name, canvas_scope: "shared" } }],
+                ops: [{ ...Object.fromEntries(Object.entries(op).filter(([key]) => !["attachExistingEntity", "subject"].includes(key))),
+                    ...(op.registryEntity ? { registryEntity: { ...op.registryEntity, id: sharedEntityId, name: canonical.name || plan.asset_name } } : {}),
+                    assetPlan: { ...plan, ...(sharedEntityId ? { entity_id: sharedEntityId } : {}), asset_name: canonical.name || plan.asset_name, canvas_scope: "shared" } }],
             });
         }
         // The backend checks this revision atomically with adoption, closing the

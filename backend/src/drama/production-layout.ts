@@ -293,8 +293,20 @@ export function compileProductionLayout({ canvasId, owner, production, project, 
         const targets = entityAssetIds.get(`${entity.kind}:${entity.entityId}`) || [];
         const matches = new Set<string>();
         const add = (id: unknown) => {
-            const node = nodeById.get(String(id || ""));
+            let node = nodeById.get(String(id || ""));
             if (!node || node.type !== entity.kind || node.metadata?.characterLookOf || node.metadata?.lookOf) return;
+            // getCanvasProject attaches this marker only from the durable shared-identity
+            // registry. Historical physical addresses are retained for pinned receipts,
+            // but they are never a second live layout member.
+            const alias = node.metadata?.sharedAssetHistoricalAlias;
+            if (alias) {
+                const canonical = owner.kind === "canvas" && owner.id === canvasId && alias.sourceProjectId === canvasId
+                    ? nodeById.get(String(alias.sourceNodeId || "")) : undefined;
+                if (!canonical || canonical.type !== entity.kind || canonical.metadata?.sharedAssetHistoricalAlias
+                    || canonical.metadata?.characterLookOf || canonical.metadata?.lookOf)
+                    throw new Error(`SHARED_SOURCE_CONFLICT: ${entity.kind}:${entity.entityId} 历史来源 ${node.id} 缺少当前权威节点`);
+                node = canonical;
+            }
             const binding = node.metadata?.productionEntity;
             if (binding && (binding.ownerKind !== owner.kind || binding.ownerId !== owner.id || binding.entityId !== entity.entityId || binding.kind !== entity.kind)) throw new Error("制作实体来源已绑定其他正式实体");
             matches.add(String(node.id));
@@ -308,7 +320,8 @@ export function compileProductionLayout({ canvasId, owner, production, project, 
             if (owner.kind==="canvas" && owner.id===canvasId) for(const n of nodes)
                 if(n.metadata?.sharedLibraryAssetId===id && !n.metadata?.sharedAssetReference && !n.metadata?.sharedAssetOrigin) add(n.id);
         }
-        if (matches.size > 1) throw new Error("制作实体存在冲突的正式来源，请选择共享来源；未改动原节点");
+        if (matches.size > 1) throw Object.assign(new Error(`制作实体存在冲突的正式来源，请选择共享来源；未改动原节点（${entity.kind}:${entity.entityId}；资产 ${targets.join(", ")}；节点 ${[...matches].join(", ")}）`),
+            { code: "SHARED_SOURCE_CONFLICT", details: { canvasId, kind: entity.kind, entityId: entity.entityId, assetIds: targets, nodeIds: [...matches] } });
         const nodeId = [...matches][0] || entityNodeId(owner, entity.kind, entity.entityId);
         const position = { x: -1260, y: 280 + index * 580 };
         const linkedAssetIds = targets;
