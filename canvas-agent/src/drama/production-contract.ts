@@ -1088,7 +1088,10 @@ function validateProductionOperationInput(operation: z.infer<typeof productionOp
 }
 const productionOperationInputSchema = productionOperationSchema.superRefine(validateProductionOperationInput);
 
-export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), editOnly: z.boolean().optional().describe("只保存编辑，不重开已完成的后台生产；现有独立运行授权不变"), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+/** File workspace authoring is a single CAS on each affected original Clip. */
+export const workspaceShotTextFields = ["title","visual","camera","description","action","imagePrompt","videoPrompt","state_description","transition"] as const;
+export const workspaceClipBasisSchema = z.object({targetId:id,nodeId:id,segmentId:id,basis:hash}).strict();
+export const productionEditSchema = z.object({ workspaceClipBases:z.array(workspaceClipBasisSchema).min(1).max(500).optional(), operationId: id, orchestrationIntentHash: hash.optional(), editOnly: z.boolean().optional().describe("只保存编辑，不重开已完成的后台生产；现有独立运行授权不变"), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
 // Public write contracts exclude the retired final-cutpoint review operation.
 const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
     option.shape.type.value !== "set_final_cutpoint_review");

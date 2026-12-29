@@ -9,7 +9,7 @@ function fixture(t:test.TestContext){
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),"canvas-workspace-")),root=path.join(dir,"episode");
     t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const owner={kind:"episode" as const,id:"ep"};
-    const checkout={owner,episodeId:"ep",revision:5,checkoutFingerprint:"a".repeat(64),clips:[clip(1),clip(2)],shots:[],segments:[],assets:{},scriptScenes:[],originalText:"原文",settings:{},utterances:[],ledger:{}};
+    const checkout={owner,episodeId:"ep",revision:5,checkoutFingerprint:"a".repeat(64),clips:[{...clip(1),shots:[{shotId:"s1"}]},{...clip(2),shots:[{shotId:"s2"}]}],shots:[{id:"s1",visual:"原画面",duration_frames:120},{id:"s2",visual:"第二镜"}],segments:[],assets:{},scriptScenes:[],originalText:"原文",settings:{},utterances:[],ledger:{}};
     const calls:Array<{method:string,path:string,body?:unknown}>=[];
     let lose=false;
     const api={get:async(p:string)=>{calls.push({method:"GET",path:p});return {ok:true,production:checkout};},post:async(p:string,b:unknown)=>{
@@ -86,4 +86,32 @@ test("project checkout includes full story, shared catalog, exact episode owners
     await assert.rejects(()=>checkoutProject(projectApi,"show",f.root),/already exists/);
     await assert.rejects(()=>checkoutProject(projectApi,"show",f.root+"-foreign",["missing"]),/does not belong/);
     assert.equal(fs.existsSync(f.root+"-foreign"),false);
+});
+
+test("workspace changes existing shot text and direct prompt in a single edit-only request, with exact initial Clip bases",async t=>{
+    const f=fixture(t);await checkoutEpisode(f.api,f.owner,f.root);
+    const file=path.join(f.root,"clips/001/shots.json");
+    const data=JSON.parse(fs.readFileSync(file,"utf8"));
+    data[0].source.visual="新画面";
+    fs.writeFileSync(file,JSON.stringify(data));
+    f.edit(1,"重新写词");
+    const diff=diffEpisode(f.root);
+    assert.deepEqual(diff.shotChanges?.map(x=>x.patch),[{visual:"新画面"}]);
+    f.lose();await assert.rejects(()=>applyEpisode(f.api,f.root),/connection lost/);
+    await applyEpisode(f.api,f.root);
+    assert.deepEqual(f.calls[1].body,f.calls[2].body);
+    const body=f.calls[2].body as any;
+    assert.equal(body.editOnly,true);
+    assert.deepEqual(body.workspaceClipBases,[{targetId:"seg1",nodeId:"node",segmentId:"c1",basis:"1".repeat(64)}]);
+    assert.deepEqual(body.ops[0],{type:"patch_director_source",entity:"shot",id:"s1",patch:{visual:"新画面"}});
+    assert.equal(body.ops[1].type,"set_director_clip_prompt");
+});
+test("workspace refuses edits to shot identity, timing, dialogue or nested camera structure",async t=>{
+    const f=fixture(t);await checkoutEpisode(f.api,f.owner,f.root);
+    const file=path.join(f.root,"clips/001/shots.json"),baseline=JSON.parse(fs.readFileSync(file,"utf8"));
+    for(const patch of [{id:"foreign"},{duration_frames:999},{dialogues:["bad"]},{camera:{type:"pan"}}]){
+        const data=structuredClone(baseline);Object.assign(data[0].source,patch);fs.writeFileSync(file,JSON.stringify(data));
+        assert.throws(()=>diffEpisode(f.root),/Read-only shot field/);
+    }
+    assert.equal(f.calls.length,1);
 });

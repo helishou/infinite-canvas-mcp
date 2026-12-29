@@ -29,7 +29,7 @@ const workbenchRead = z.object({ ...owner, ...readSnapshot, targetId: z.string()
     shotNumber: z.number().int().positive().optional().describe("全片镜头编号，从 1 开始"),
     shotInClip: z.number().int().positive().optional().describe("配合 clipNumber 定位 Clip 内第几镜，从 1 开始"),
     view: z.enum(["subject_workbench", "shot_workbench", "clip_workbench"]), includeContext: z.boolean().default(false), includeRuntime: z.boolean().default(false), chunkBytes: z.number().int().min(1).max(65536).default(32768), cursor: z.string().optional() }).strict();
-const edit = activeProductionEditSchema.omit({ orchestrationIntentHash: true }).extend(owner).strict();
+const edit = activeProductionEditSchema.omit({ orchestrationIntentHash: true, workspaceClipBases: true }).extend(owner).strict();
 /** shotInputs 定点补丁工具：只改镜头输入字段，走 production_edit 的 patch_shot_inputs 操作。 */
 const patchShotInputs = z.object({
     ...owner,

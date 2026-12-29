@@ -21,6 +21,7 @@ export { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
 import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
+import { validateWorkspaceEdit } from "./workspace-edit.js";
 import { clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
 import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
@@ -31,7 +32,7 @@ import { SourceHistory } from "./production-edit/source-history.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
-import { formalClipScheduleIssue, resyncClipPromptSchedule } from "@basketikun/canvas-agent/drama/segment-writer";
+import { formalClipScheduleIssue, formalClipSpeechIssue, resyncClipPromptSchedule } from "@basketikun/canvas-agent/drama/segment-writer";
 import { changedOverlongClips, matchesSourceClipTiming, sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { archiveClipShots, archiveFrozenClipTiming, archivedClipShotsAreComplete, restoreArchivedClipShots } from "./history-clip-inputs.js";
 import { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
@@ -4161,6 +4162,7 @@ export class EpisodeProductionService {
         let priorClip: { project: Record<string, unknown>; clip: Record<string, unknown> } | undefined;
         const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
         const owner = { kind: this.ownerKind, id: episodeId };
+        const workspaceTargets = input.workspaceClipBases ? validateWorkspaceEdit(this.db, record, owner, this.episodeInfo(episodeId).canvasId, input) : undefined;
         if (addressed) {
             // Only a standalone ordinary reference edit carries a compare-and-swap value
             // for both its source policy and the visible Clip. Other edits retain the full fence.
@@ -4339,6 +4341,16 @@ export class EpisodeProductionService {
                     // repair/create targets and is intentionally unnecessary here.
                     operation = { ...operation, shotId: undefined, nodeId: address.nodeId, segmentId: address.segmentId,
                         canvasRevision: Number(this.db.getCanvasProjectRevision(address.projectId)) };
+                }
+                if (workspaceTargets && operation.type === "set_director_clip_prompt") {
+                    // The complete initial scope was compared while holding the write transaction.
+                    // Source edits in this same transaction intentionally change the old basis.
+                    const {nodeId,segmentId} = operation;
+                    const base = input.workspaceClipBases!.find(item => item.nodeId === nodeId && item.segmentId === segmentId)!;
+                    const speech = formalClipSpeechIssue(draft.director?.source, base.targetId, operation.prompt!);
+                    if (speech) throw new ProductionValidationError([{code:speech.code,path:"request.ops."+index,targetId:base.targetId,severity:"error",message:speech.message}]);
+                    const {expectedPromptBasis: _baseline, ...verified} = operation;
+                    operation = verified;
                 }
                 if (promptOnlyBatch && promptBatchRevision !== undefined && operation.type === "set_director_clip_prompt" && !operation.expectedPromptBasis) {
                     const canvasId = this.episodeInfo(episodeId).canvasId;
@@ -4601,6 +4613,9 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
+        if (input.workspaceClipBases && (input.editOnly !== true || input.adoptions || canvasPreparation || sceneRuntime || overwriteCompiledPromptTargets?.size
+            || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt"))))
+            throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区仅支持显式保存现有镜头文本及对应完整提示词"}]);
         const identityRepair = input.ops[0]?.type === "apply_director_identity_picture_suggestions" && input.ops.length === 1;
         const identityScopeIssue = identityPictureBatchScopeDiagnostic(input.ops, Boolean(input.adoptions || canvasPreparation));
         if (identityScopeIssue) throw new ProductionValidationError([identityScopeIssue]);

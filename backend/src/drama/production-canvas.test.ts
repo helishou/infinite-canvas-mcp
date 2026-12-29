@@ -4344,6 +4344,28 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     assert.equal((await invoke(["diff",workspace])).changes.length,2);
     assert.equal((await invoke(["apply",workspace,"--edit-only"])).mediaAuthorized,false);
     const byCli=await snap();assert.match(byCli.clips[0].prompt,/CLI 第一段/);assert.match(byCli.clips[8].prompt,/CLI 第九段/);
+    const mixedWorkspace=path.join(f.directory,"mixed-workspace");
+    await invoke(["episode","checkout","--episode","ep","--dir",mixedWorkspace]);
+    const shotFile=path.join(mixedWorkspace,"clips/001/shots.json");
+    const localShots=JSON.parse(fs.readFileSync(shotFile,"utf8"));
+    localShots[0].source.visual="Workspace cinematic closeup";
+    fs.writeFileSync(shotFile,JSON.stringify(localShots));
+    fs.writeFileSync(path.join(mixedWorkspace,"clips/001/prompt.md"),directPromptForMerge("混合原子正文"));
+    const previous=await snap();
+    assert.equal((await invoke(["diff",mixedWorkspace])).shotChanges.length,1);
+    const mixedResult=await invoke(["apply",mixedWorkspace,"--edit-only"]);
+    assert.equal(mixedResult.mediaAuthorized,false);
+    const afterMixed=await snap();assert.equal(afterMixed.shots.find((s:any)=>s.id==="s1").visual,"Workspace cinematic closeup");
+    assert.match(afterMixed.clips[0].prompt,/混合原子正文/);
+    assert.equal(afterMixed.clips[8].prompt,previous.clips[8].prompt);
+    assert.equal(afterMixed.revision,previous.revision+1);
+    const staleBody={operationId:"workspace-stale",editOnly:true,workspaceClipBases:[{targetId:"seg1",nodeId:previous.clips[0].nodeId,segmentId:previous.clips[0].segmentId,basis:previous.clips[0].promptBasis}],
+        ops:[{type:"patch_director_source",entity:"shot",id:"s1",patch:{visual:"Do not overwrite"}}]};
+    assert.equal((await post(staleBody)).status,409);
+    assert.deepEqual(await snap(),afterMixed);
+    const foreignBody={...staleBody,operationId:"workspace-foreign",workspaceClipBases:[{...staleBody.workspaceClipBases[0],basis:afterMixed.clips[0].promptBasis}],ops:[{type:"patch_director_source",entity:"shot",id:"s9",patch:{visual:"Do not overwrite"}}]};
+    assert.equal((await post(foreignBody)).status,409);
+    assert.deepEqual(await snap(),afterMixed);
     const review=await invoke(["episode","review","--episode","ep","--target","seg9"]);
     assert.equal(review.clips.length,1);assert.equal(review.clips[0].targetId,"seg9");assert.equal(review.semanticVerified,false);assert.equal(review.mediaSubmitted,false);
     const originalSubmission=await invoke(["episode","submission","--episode","ep","--target","seg9"]);
