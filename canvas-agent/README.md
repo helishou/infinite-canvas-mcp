@@ -59,6 +59,7 @@ After building the Canvas Agent package, use the installed `canvas` command (or 
 
 ```sh
 canvas project inspect --drama <stable-drama-id>
+canvas project checkout --drama <stable-drama-id> --dir ./show [--episodes <episode-id>,<episode-id>]
 canvas episode inspect --episode <stable-episode-id>
 canvas episode checkout --episode <stable-episode-id> --dir ./ep06
 canvas diff ./ep06
@@ -70,7 +71,16 @@ canvas episode submission --episode <stable-episode-id> --target <stable-segment
 canvas episode render --episode <stable-episode-id>
 ```
 
+Project checkout exports the full story, shared catalog and selected episode directories with per-Clip shot, reference and result files (media keys only). The project manifest identifies independent episode snapshots, not an atomic project-wide snapshot; run diff/apply in an individual episode directory.
+
 The workspace is a checkout of the authoritative SQLite data, not another data store. Edit `clips/*/prompt.md`; other context files are read-only in this first release. Checkout never overwrites existing files. Apply is an atomic edit-only operation, not generation; pending requests retain the original operation ID and exact payload on connection loss, and a successful local receipt prevents accidental duplicate applies. After success, use a new directory for another checkout. A rejected concurrent change must be reviewed against a fresh checkout.
+
+Explicitly authorized whole-episode delivery uses the existing Studio/MCP scheduler, including reuse, review and automatic composition. Supply and retain the same UUID for retries and status checks; it does not regenerate already matching media.
+
+```sh
+canvas episode deliver --drama <stable-drama-id> --episode <stable-episode-id> --operation-id <uuid>
+canvas episode progress --drama <stable-drama-id> --episode <stable-episode-id> --operation-id <uuid>
+```
 
 Explicitly authorized selected generation can be handed to the existing persistent Backend runner:
 

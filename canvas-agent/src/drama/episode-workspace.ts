@@ -7,8 +7,8 @@ import { executeProductionTool } from "./production-tools.js";
 
 type Api = {get(path:string):Promise<unknown>;post(path:string,body:unknown):Promise<unknown>;backendUrl?:string};
 type Owner = {kind:"episode"|"canvas";id:string};
-type Clip = {targetId:string;clipNumber:number;nodeId:string|null;segmentId:string|null;prompt:string|null;promptBasis:string|null;bindingStatus:string};
-type Checkout = {owner:Owner;episodeId:string;revision:number;checkoutFingerprint:string;clips:Clip[];shots:Array<Record<string,unknown>>;segments:Array<Record<string,unknown>>;assets:unknown;scriptScenes:unknown;originalText:string;settings:unknown;utterances:unknown;ledger:unknown;storyBeats?:unknown;episodeTitle?:string;finalResource?:unknown};
+type Clip = {targetId:string;clipNumber:number;nodeId:string|null;segmentId:string|null;prompt:string|null;promptBasis:string|null;bindingStatus:string;shots?:Array<{shotId:string}>;references?:unknown;referenceIssues?:unknown;selectedResult?:unknown};
+type Checkout = {owner:Owner;episodeId:string;dramaId?:string|null;episodeNumber?:number|null;revision:number;checkoutFingerprint:string;clips:Clip[];shots:Array<Record<string,unknown>>;segments:Array<Record<string,unknown>>;assets:unknown;scriptScenes:unknown;originalText:string;settings:unknown;utterances:unknown;ledger:unknown;storyBeats?:unknown;episodeTitle?:string;finalResource?:unknown};
 type Manifest = {version:1;backendUrl?:string;owner:Owner;revision:number;checkoutFingerprint:string;baselineHash:string;files:Record<string,string>;clips:Array<Clip & {file:string;originalHash:string}>};
 const sha = (value:string) => createHash("sha256").update(value).digest("hex");
 const json = (value:unknown) => JSON.stringify(value,null,2)+"\n";
@@ -61,6 +61,9 @@ export async function inspectEpisode(api:Api,owner:Owner):Promise<Checkout> {
 export async function checkoutEpisode(api:Api,owner:Owner,root:string) {
     if(exists(root))throw new Error("Checkout directory already exists; use a new directory to preserve edits");
     const snapshot=await inspectEpisode(api,owner);
+    return writeEpisodeWorkspace(api,snapshot,root);
+}
+function writeEpisodeWorkspace(api:Api,snapshot:Checkout,root:string) {
     fs.mkdirSync(root,{recursive:true,mode:0o700});
     const files:Record<string,string>={};
     const put=(file:string,value:string)=>{writeNew(root,file,value);files[file]=sha(value);};
@@ -70,19 +73,71 @@ export async function checkoutEpisode(api:Api,owner:Owner,root:string) {
     put("assets/catalog.json",json(snapshot.assets));
     put("episode.json",json({owner:snapshot.owner,episodeTitle:snapshot.episodeTitle,settings:snapshot.settings,storyBeats:snapshot.storyBeats}));
     const clips:Manifest["clips"]=[];
+    const sourceShots=new Map(snapshot.shots.map(shot=>[String(shot.id),shot]));
     for(const clip of snapshot.clips){
         const dir="clips/"+String(clip.clipNumber).padStart(3,"0");
-        put(dir+"/context.json",json({...clip,prompt:undefined,promptBasis:undefined}));
+        put(dir+"/context.json",json({...clip,prompt:undefined,promptBasis:undefined,shots:undefined,references:undefined,referenceIssues:undefined,selectedResult:undefined}));
+        put(dir+"/shots.json",json((clip.shots||[]).map(shot=>({timing:shot,source:sourceShots.get(shot.shotId)??null}))));
+        put(dir+"/references.json",json({references:clip.references??null,issues:clip.referenceIssues??null}));
+        put(dir+"/result.json",json(clip.selectedResult??null));
         if(clip.bindingStatus!=="resolved"||typeof clip.prompt!=="string"||!clip.promptBasis||!clip.segmentId||!clip.nodeId)continue;
         const file=dir+"/prompt.md";
         writeNew(root,file,clip.prompt);
         clips.push({targetId:clip.targetId,clipNumber:clip.clipNumber,nodeId:clip.nodeId,segmentId:clip.segmentId,prompt:null,promptBasis:clip.promptBasis,bindingStatus:clip.bindingStatus,file,originalHash:sha(clip.prompt)});
     }
+    put("final/result.json",json(snapshot.finalResource??null));
     const baseline=json(snapshot);
     put(".canvas/baseline.json",baseline);
     const manifest:Manifest={version:1,backendUrl:api.backendUrl,owner:snapshot.owner,revision:snapshot.revision,checkoutFingerprint:snapshot.checkoutFingerprint,baselineHash:sha(baseline),files,clips};
     writeNew(root,".canvas/manifest.json",json(manifest));
     return {owner:snapshot.owner,revision:snapshot.revision,clips:snapshot.clips.length,editableClips:clips.length,directory:path.resolve(root)};
+}
+/** Project checkout contains independently revisioned episode workspaces. No
+ * media is copied, no project-wide transaction is implied, and no file is an
+ * editable source of truth except the existing per-episode prompt files. */
+export async function checkoutProject(api:Api,dramaId:string,root:string,episodeIds?:readonly string[]) {
+    if(exists(root))throw new Error("Checkout directory already exists; use a new directory to preserve edits");
+    if(episodeIds&&(!episodeIds.length||new Set(episodeIds).size!==episodeIds.length))throw new Error("Invalid episode selection");
+    const base="/drama/projects/"+encodeURIComponent(dramaId);
+    const [project,catalog]=await Promise.all([api.get(base),api.get(base+"/production/asset-coverage?catalogOnly=true")]) as any[];
+    if(project?.drama?.id!==dramaId||catalog?.coverage?.dramaId!==dramaId||!Array.isArray(catalog.coverage.catalog))throw new Error("Project checkout owner mismatch");
+    const episodes:Array<{id:string;dramaId:string;episodeNumber:number;title:string}>=[],ids=new Set<string>();
+    let total:number|undefined;
+    for(let page=1;;page++){
+        const result:any=await api.get(base+"/episodes?view=summary&pageSize=100&page="+page);
+        if(result.dramaId!==dramaId||result.page!==page||result.pageSize!==100||!Number.isSafeInteger(result.total)||result.total<0||!Array.isArray(result.episodes)||result.episodes.length>100)throw new Error("Invalid project episode listing");
+        total??=Number(result.total);
+        if(total!==result.total)throw new Error("Episode listing changed during checkout");
+        for(const ep of result.episodes){
+            if(ep.dramaId!==dramaId||typeof ep.id!=="string"||!ep.id||ids.has(ep.id)||!Number.isSafeInteger(ep.episodeNumber)||ep.episodeNumber<1)throw new Error("Episode listing is ambiguous");
+            ids.add(ep.id);episodes.push(ep);
+        }
+        if(episodes.length===total)break;
+        if(!result.episodes.length||episodes.length>total)throw new Error("Episode listing changed during checkout");
+    }
+    if(episodeIds?.some(id=>!ids.has(id)))throw new Error("Selected episode does not belong to this project");
+    const chosen=episodes.filter(ep=>!episodeIds||episodeIds.includes(ep.id));
+    if(!chosen.length)throw new Error("No episodes to checkout");
+    fs.mkdirSync(root,{recursive:true,mode:0o700});
+    writeNew(root,"PROJECT.md","# Canvas project workspace\n\n"+String(project.drama.name||dramaId)+"\n\nEach episode has an independent Backend revision. Edit its clips/*/prompt.md, then run canvas diff and canvas apply --edit-only on that episode directory. Shared assets and story files are read-only context. No media bytes are copied.\n");
+    writeNew(root,"project.json",json(project.drama));
+    writeNew(root,"story/outline.md",String(project.drama.outline||""));
+    writeNew(root,"story/description.md",String(project.drama.description||""));
+    writeNew(root,"assets/catalog.json",json(catalog.coverage.catalog));
+    writeNew(root,"episodes/index.json",json(episodes));
+    const entries=[];
+    // Export one episode at a time so even a large drama need not retain its
+    // full production graph in CLI memory. On failure no completed project
+    // manifest is written; already exported episode workspaces stay usable.
+    for(const episode of chosen){
+        const snapshot=await inspectEpisode(api,{kind:"episode",id:episode.id});
+        if(snapshot.dramaId!==dramaId||snapshot.episodeNumber!==episode.episodeNumber)throw new Error("Episode moved during checkout: "+episode.id);
+        const relative="episodes/"+String(episode.episodeNumber).padStart(3,"0")+"-"+sha(episode.id).slice(0,16);
+        const result=writeEpisodeWorkspace(api,snapshot,path.join(root,relative));
+        entries.push({episodeId:episode.id,episodeNumber:episode.episodeNumber,title:episode.title,revision:result.revision,checkoutFingerprint:snapshot.checkoutFingerprint,directory:relative});
+    }
+    writeNew(root,".canvas/manifest.json",json({version:1,kind:"project",dramaId,backendUrl:api.backendUrl,scope:"independent_episode_snapshots",episodes:entries}));
+    return {dramaId,directory:path.resolve(root),episodes:entries,mediaCopied:false};
 }
 function loadWorkspace(root:string) {
     if(fs.lstatSync(root).isSymbolicLink())throw new Error("Workspace root may not be a symlink");

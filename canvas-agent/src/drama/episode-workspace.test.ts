@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {checkoutEpisode,diffEpisode,applyEpisode} from "./episode-workspace.js";
+import {checkoutEpisode,checkoutProject,diffEpisode,applyEpisode} from "./episode-workspace.js";
 const clip=(i:number)=>({targetId:"seg"+i,clipNumber:i,nodeId:"node",segmentId:"c"+i,prompt:"中文旧词"+i,promptBasis:String(i).repeat(64),bindingStatus:"resolved"});
 function fixture(t:test.TestContext){
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),"canvas-workspace-")),root=path.join(dir,"episode");
@@ -58,4 +58,32 @@ test("definite validation rejection preserves original request and permits corre
     assert.ok(fs.existsSync(path.join(f.root,".canvas/rejected",first.operationId+".json")));
     f.edit(1,"修正后");await applyEpisode(f.api,f.root);
     assert.notEqual((f.calls[1].body as any).operationId,first.operationId);
+});
+
+test("project checkout includes full story, shared catalog, exact episode owners and separate editable workspaces",async t=>{
+    const f=fixture(t);const snapshots=(await f.api.get("checkout") as any).production;
+    const projectApi={get:async(route:string)=>{
+        if(route==="/drama/projects/show")return {drama:{id:"show",name:"故事",outline:"完整大纲",description:"世界观"}};
+        if(route.includes("asset-coverage"))return {coverage:{dramaId:"show",catalog:[{assetId:"character",name:"角色",portraitAuthority:{storageKey:"img"}}]}};
+        if(route.includes("/episodes?"))return {dramaId:"show",page:1,pageSize:100,total:2,episodes:[{id:"one",dramaId:"show",episodeNumber:1,title:"第一集"},{id:"two",dramaId:"show",episodeNumber:2,title:"第二集"}]};
+        const ep=route.includes("/one/")?"one":"two";
+        const owner={kind:"episode",id:ep};
+        const c={...clip(1),shots:[{shotId:"shot"}],references:[{ordinal:1,storageKey:"image:shared"}],selectedResult:{storageKey:"video:result"}};
+        return {ok:true,production:{...snapshots,owner,episodeId:ep,dramaId:"show",episodeNumber:ep==="one"?1:2,
+            clips:[c],shots:[{id:"shot",title:"真实镜头"}],finalResource:{storageKey:"video:final"}}};
+    },post:async()=>{throw Error("Unexpected media/write");}};
+    const result=await checkoutProject(projectApi,"show",f.root,["two"]);
+    assert.equal(result.mediaCopied,false);assert.equal(result.episodes.length,1);
+    assert.equal(fs.readFileSync(path.join(f.root,"story/outline.md"),"utf8"),"完整大纲");
+    const ep=path.join(f.root,result.episodes[0].directory);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ep,"clips/001/shots.json"),"utf8"))[0].source.title,"真实镜头");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ep,"clips/001/references.json"),"utf8")).references[0].storageKey,"image:shared");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ep,"clips/001/result.json"),"utf8")).storageKey,"video:result");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(ep,"final/result.json"),"utf8")).storageKey,"video:final");
+    assert.equal(diffEpisode(ep).owner.id,"two");
+    fs.writeFileSync(path.join(ep,"clips/001/prompt.md"),"只修改第二集");
+    assert.equal(diffEpisode(ep).changes.length,1);
+    await assert.rejects(()=>checkoutProject(projectApi,"show",f.root),/already exists/);
+    await assert.rejects(()=>checkoutProject(projectApi,"show",f.root+"-foreign",["missing"]),/does not belong/);
+    assert.equal(fs.existsSync(f.root+"-foreign"),false);
 });

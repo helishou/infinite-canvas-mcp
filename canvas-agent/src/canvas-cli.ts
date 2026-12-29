@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { createBackendClient } from "./runtime/comfy-client.js";
 import { executeProductionTool } from "./drama/production-tools.js";
-import { inspectEpisode,checkoutEpisode,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
+import { inspectEpisode,checkoutEpisode,checkoutProject,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas project inspect --drama ID | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID | canvas episode progress --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas diff DIR | canvas apply DIR --edit-only | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... | canvas episode results|review --episode ID | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -27,6 +28,12 @@ export async function runCanvasCli(args:string[]) {
     const owner=()=>({kind:"episode" as const,id:flag("--episode")});
     if(position[0]==="diff"){allowed([],2);return diffEpisode(position[1]);}
     if(position[0]==="apply"){allowed(["--edit-only"],2);if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");return applyEpisode(api,position[1]);}
+    if(position[0]==="project"&&position[1]==="checkout"){
+        allowed(["--drama","--dir","--episodes"],2);
+        const episodeIds=flags["--episodes"]?flag("--episodes").split(",").map(id=>id.trim()):undefined;
+        if(episodeIds?.some(id=>!id))throw new Error("Invalid episode IDs");
+        return checkoutProject(api,flag("--drama"),flag("--dir"),episodeIds);
+    }
     if(position[0]==="project"&&position[1]==="inspect"){
         allowed(["--drama"],2);
         const dramaId=encodeURIComponent(flag("--drama"));
@@ -38,6 +45,21 @@ export async function runCanvasCli(args:string[]) {
         return {project,assetCoverage,production};
     }
     if(position[0]==="episode"){
+        if(position[1]==="deliver"){
+            allowed(["--drama","--episode","--operation-id","--model","--resolution","--aspect-ratio"],2);
+            const delivery=deliverySchema.parse({operationId:flag("--operation-id"),
+                ...(flags["--model"]?{model:flag("--model")}:{}) ,
+                ...(flags["--resolution"]?{resolution:flag("--resolution")}:{}) ,
+                ...(flags["--aspect-ratio"]?{aspectRatio:flag("--aspect-ratio")}:{}) });
+            const req=pipelineRequest(flag("--drama"),"generate_segments",{episodeId:owner().id,delivery});
+            return api.post(req.path,req.body);
+        }
+        if(position[1]==="progress"){
+            allowed(["--drama","--episode","--operation-id"],2);
+            const result=await api.get<{progress?:{operationId?:string}|null}>("/drama/"+encodeURIComponent(flag("--drama"))+"/pipeline/status?view=episode_progress&episodeId="+encodeURIComponent(owner().id));
+            if(flags["--operation-id"]&&result.progress?.operationId!==flag("--operation-id"))throw new Error("The requested delivery is no longer the current episode run; do not submit a replacement");
+            return result;
+        }
         if(position[1]==="render"){
             allowed(["--episode"],2);
             // Reuse the existing composition service. No new video generation,

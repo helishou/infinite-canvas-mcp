@@ -1035,3 +1035,27 @@ test("archived frozen scope restores previously-running authorization; a newer p
         assert.ok(launched.includes("authorized-other"));
     }finally{f.close();}
 });
+
+test("installed CLI delivers once, reuses the original receipt after process exit, and reads exact run progress", async t=>{
+    const f=fixture({status:"paused"});stubProduction(f.pipeline);
+    const {default:express}=await import("express");
+    const {registerDramaPipelineRoutes}=await import("../server/drama-pipeline-routes.js");
+    const {once}=await import("node:events");
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");
+    const app=express();app.use(express.json());
+    registerDramaPipelineRoutes(app,f.pipeline);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));f.close();});
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,"episode",...args,"--drama",DRAMA,"--episode",EPISODE],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:"http://127.0.0.1:"+(server.address() as any).port,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}})).stdout);
+    const args=["deliver","--operation-id",OP,"--resolution","1080p"];
+    const admitted=await invoke(args);assert.equal(admitted.operationId,OP);assert.equal(admitted.requested,3);
+    const replay=await invoke(args);assert.equal(replay.replayed,true);
+    assert.equal(videoJobs(f.store).length,3);
+    assert.equal(videoJobs(f.store).every(job=>f.store.jobPayload(job).episodeRun.forceRegenerate===false),true);
+    assert.equal(f.store.job(`${DRAMA}:${EPISODE}:render`)?.status,"queued");
+    const result=await invoke(["progress","--operation-id",OP]);assert.equal(result.progress.operationId,OP);assert.equal(result.progress.total,3);
+    await assert.rejects(()=>invoke(["progress","--operation-id",OP2]),/no longer the current episode run/);
+});

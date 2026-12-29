@@ -4329,6 +4329,14 @@ test("episode checkout and nine prompt edits: one MCP read, one atomic HTTP writ
     const project=await invoke(["project","inspect","--drama","drama"]);
     assert.equal(project.project.drama.name,"Drama");assert.equal(project.production.total,2);
     assert.equal(project.assetCoverage.coverage.dramaId,"drama");
+    const projectWorkspace=path.join(f.directory,"project-workspace");
+    const projectCheckout=await invoke(["project","checkout","--drama","drama","--dir",projectWorkspace,"--episodes","ep"]);
+    assert.equal(projectCheckout.mediaCopied,false);assert.equal(projectCheckout.episodes[0].episodeId,"ep");
+    assert.equal(projectCheckout.episodes.length,1);
+    const epWorkspace=path.join(projectWorkspace,projectCheckout.episodes[0].directory);
+    assert.equal((await invoke(["diff",epWorkspace])).changes.length,0);
+    assert.ok(fs.existsSync(path.join(epWorkspace,"clips/009/references.json")));
+    assert.ok(fs.existsSync(path.join(epWorkspace,"final/result.json")));
     const workspace=path.join(f.directory,"cli-workspace");
     assert.equal((await invoke(["episode","checkout","--episode","ep","--dir",workspace])).editableClips,9);
     fs.writeFileSync(path.join(workspace,"clips/001/prompt.md"),directPromptForMerge("CLI 第一段"));
