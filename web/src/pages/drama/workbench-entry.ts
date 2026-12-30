@@ -32,3 +32,11 @@ export function migrateSeriesLocation(search: URLSearchParams): URLSearchParams 
     } else next.set("workspace", "story");
     return next;
 }
+
+/** File and database authoring are different authorities inside the same workbench. */
+export function folderWorkbenchPath() {
+    return "/drama-studio?source=folder";
+}
+export function isFolderWorkbench(search: URLSearchParams) {
+    return search.getAll("source").length === 1 && search.get("source") === "folder";
+}

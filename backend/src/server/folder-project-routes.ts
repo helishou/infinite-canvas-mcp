@@ -4,13 +4,15 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, FolderValidationError } from "@basketikun/canvas-agent/drama/folder-project";
-import { validateFolderReferences } from "@basketikun/canvas-agent/drama/folder-references";
+import { validateFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService } from "../drama/folder-migration.js";
+import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
+import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
 import { isLocalConnection } from "./connection-routes.js";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
@@ -20,6 +22,7 @@ const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().r
 const mime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".wav":"audio/wav",".mp3":"audio/mpeg"};
 type Loaded=ReturnType<typeof readFolderProject>;
 type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>};
+class FolderSessionExpired extends Error {}
 
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
@@ -36,6 +39,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");next();
     });
     const handle=(res:Response,error:unknown)=>{
+        if(error instanceof FolderSessionExpired)return res.status(404).json({ok:false,code:"FOLDER_SESSION_EXPIRED",error:error.message});
         if(error instanceof FolderEditConflict)return res.status(409).json({ok:false,code:"FOLDER_EDIT_CONFLICT",paths:error.paths,error:error.message});
         if(error instanceof FolderValidationError)return res.status(422).json({ok:false,code:"FOLDER_INVALID",issues:error.issues,error:error.message});
         return res.status(400).json({ok:false,error:error instanceof Error?error.message:String(error)});
@@ -74,7 +78,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     };
     const sessionOf=(req:Request)=>{
         const s=sessions.get(String(req.params.sessionId));
-        if(!s)throw Error("Folder session expired; reopen the project directory");
+        if(!s)throw new FolderSessionExpired("Folder session expired; reopen the project directory");
         return s;
     };
     if(migration){
@@ -136,6 +140,45 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const next=load(s);
             res.json({ok:true,...snapshot(s,next),receipt,merged:merged!==input.text});
         }catch(error){handle(res,error);}
+    });
+    // Reuse the same dependency-bound plans as the offline CLI. Scope is one file;
+    // the server rederives the requested plan rather than accepting client-authored content.
+    const referenceRequest=z.discriminatedUnion("kind",[
+        z.object({kind:z.literal("look"),assetId:key,lookId:key,episodeId:key.optional()}).strict(),
+        z.object({kind:z.literal("scene"),episodeId:key,sceneId:key,assetId:key,lookId:key.optional(),targetIds:z.array(key).min(1).optional()}).strict(),
+    ]);
+    const referencePlan=(p:Loaded,input:z.infer<typeof referenceRequest>)=>input.kind==="look"?previewFolderLook(p,input):previewFolderScene(p,input);
+    app.post(base+"/:sessionId/reference-preview",(req,res)=>{
+        try{
+            const plan=referencePlan(load(sessionOf(req),true),referenceRequest.parse(req.body));
+            res.json({ok:true,planId:plan.plan?.id??null,affected:plan.affected.map(a=>({episodeId:a.episodeId,clipId:a.clipId,sceneId:a.sceneId,promptReviewRequired:a.promptReviewRequired,selectedMediaRetained:a.selectedMediaRetained})),blockers:plan.blockers,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/reference-apply",(req,res)=>{
+        try{
+            const s=sessionOf(req),input=z.object({request:referenceRequest,planId:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body);
+            const plan=referencePlan(load(s,true),input.request);
+            if(!plan.plan||plan.plan.id!==input.planId)throw new FolderEditConflict([plan.sourceFile]);
+            const receipt=applyFolderEditPlan(s.root,plan.plan);
+            res.json({ok:true,...snapshot(s,load(s)),receipt,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    const deliveryInput=z.object({episodeId:key,draftRoot:z.string().optional()}).strict();
+    app.post(base+"/:sessionId/delivery-preview",async(req,res)=>{
+        try{
+            const result=await previewFolderDelivery(load(sessionOf(req),true),deliveryInput.parse(req.body));
+            res.json({ok:true,preview:result.preview,unknownInputs:result.unknownInputs,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/delivery-export",async(req,res)=>{
+        let writer:JianyingZipWriter|undefined;
+        try{
+            const plan=await prepareFolderDelivery(load(sessionOf(req),true),deliveryInput.extend({revision:key,allowHistorical:z.boolean()}).parse(req.body));
+            res.type("application/zip").setHeader("Content-Disposition",`attachment; filename="jianying-draft.zip"; filename*=UTF-8''${encodeURIComponent(plan.draft.fileName)}`);
+            writer=new JianyingZipWriter(chunk=>res.write(chunk));
+            res.on("drain",()=>writer?.resume());res.on("close",()=>writer?.terminate());
+            await writeJianyingExport(plan.draft,writer,plan.evidence);res.end();
+        }catch(error){writer?.terminate();if(res.headersSent)res.destroy();else handle(res,error);}
     });
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){

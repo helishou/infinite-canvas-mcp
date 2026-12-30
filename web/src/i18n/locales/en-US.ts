@@ -422,6 +422,11 @@ export default {
         splitLocal: "Split by chapters (no model)",
     },
     folderProject: {
+        cancelRun: "Cancel this task",
+        delivery: "Jianying delivery", exportDelivery: "Download Jianying draft", deliveryHint: "Build a video-only draft in selected order and measured duration; no generation or inferred subtitles.", allowHistorical: "I reviewed historical or unknown-input selections and authorize their delivery",
+        assetChanges: "Batch asset bindings", assetChangeKind: "Binding change", changeLook: "Default character look", changeScene: "Replace scene environment", assetChoice: "Choose asset", lookChoice: "Choose look", defaultLook: "Default", changeScope: "Scope", projectScope: "Whole project", sceneScope: "Only replace references in this narrative scene; retain prose and video history.", previewChange: "Preview impact", applyChange: "Apply bindings", saveBeforeEdit: "Save or resolve drafts first", affectedClips: "Affected Clips", reviewPrompts: "Review prompts", keptSelections: "Retained selections",
+        identityChanged: "The directory project identity changed. Reopen explicitly; original drafts are retained.", reconnected: "Reconnected to the original folder",
+        studioEntry: "Studio · Folder project", databaseEntry: "Database projects", shot: "Shot", visual: "Visual", action: "Action", framing: "Framing", movement: "Camera movement", saveShots: "Save shot edits",
         selectionDetails: "See takes below for provenance and input freshness",
         explicitExecution: "File authoring · explicit generation",
         execution: "Execution & takes",

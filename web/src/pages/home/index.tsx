@@ -407,7 +407,7 @@ function HomeWorkbench() {
 
     const creationActions = (
         <section className={hasWork ? "flex flex-wrap items-center gap-2" : "mb-5 grid gap-3 sm:grid-cols-3"} aria-label={t("productionCanvas.entryTitle")}>
-            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }, { path: "/folder-project", title: "folderEntry", description: "folderEntryHint", icon: FolderOpen }].map(({ path, title, description, icon: Icon }) => (
+            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }, { path: "/drama-studio?source=folder", title: "folderEntry", description: "folderEntryHint", icon: FolderOpen }].map(({ path, title, description, icon: Icon }) => (
                 <Link
                     key={path}
                     to={path}

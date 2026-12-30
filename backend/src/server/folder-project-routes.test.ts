@@ -14,6 +14,8 @@ test("folder project routes open actual files, merge distinct shots, reject conf
         const f=path.join(root,relative);fs.mkdirSync(path.dirname(f),{recursive:true});
         fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");
     };
+    put("assets/scenes/room/asset.json",{id:"room",name:"Room",kind:"scene",defaultLook:"main",looks:{main:{main:"room.png"}}});
+    put("assets/scenes/room/room.png","fixture room");
     put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["ep"]});
     const base="episodes/ep",file=base+"/scenes/sc.json",prompt=base+"/prompts/c.md";
     const scene={id:"sc",shots:[{id:"s1",duration:4,characters:[],visual:"base A"},{id:"s2",duration:4,characters:[],visual:"base B"}],clips:[{id:"c",shotIds:["s1","s2"]}]};
@@ -31,6 +33,8 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.equal((await call("/open",{directory:root},"bad")).status,403);
     assert.equal((await call("/open",{directory:root},"test",{"x-forwarded-for":"127.0.0.1"})).status,403);
     assert.equal((await call("/open",{directory:root},"test",{"Origin":"https://other.example"})).status,403);
+    const expired=await call("/expired");
+    assert.equal(expired.status,404);assert.equal(expired.data.code,"FOLDER_SESSION_EXPIRED");
     let opened=await call("/open",{directory:root});assert.equal(opened.status,200,JSON.stringify(opened.data));
     const id=opened.data.sessionId,old=opened.data.files.find((x:any)=>x.file===file);
     assert.equal(opened.data.mediaSubmitted,false);assert.equal(opened.data.files.find((r:any)=>r.file==="story/世界观.md").text,"世界观");assert.equal(opened.data.files.some((r:any)=>r.file==="secret.txt"),false);
@@ -55,4 +59,16 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");
     put(file,saved);const reopened=await call("/open",{directory:root});assert.equal(reopened.status,200);
     assert.deepEqual(reopened.data.episodes.ep.sceneRecords.sc.shots.map((s:any)=>s.visual),["local","external"]);
+    const request={kind:"scene",episodeId:"ep",sceneId:"sc",assetId:"room",targetIds:["c"]};
+    const preview=await call("/"+id+"/reference-preview",request);
+    assert.equal(preview.status,200,JSON.stringify(preview.data));assert.equal(preview.data.affected.length,1);
+    assert.ok(preview.data.planId);assert.equal(preview.data.mediaSubmitted,false);
+    assert.equal((await call("/"+id+"/reference-apply",{request,planId:"0".repeat(64)})).status,409);
+    const applied=await call("/"+id+"/reference-apply",{request,planId:preview.data.planId});
+    assert.equal(applied.status,200,JSON.stringify(applied.data));assert.equal(applied.data.receipt.writes,1);
+    assert.equal(applied.data.mediaSubmitted,false);
+    assert.deepEqual(applied.data.episodes.ep.sceneRecords.sc.shots.map((r:any)=>r.scene.assetId),["room","room"]);
+    assert.deepEqual(applied.data.episodes.ep.sceneRecords.sc.shots.map((r:any)=>r.visual),["local","external"]);
+    assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");
+    assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");
 });

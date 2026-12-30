@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useRef,useState} from "react";
 import {Alert,Button,Input,Modal,Select,Tag} from "antd";
 import {useTranslation} from "react-i18next";
-import {getBackendUrl} from "@/services/backend-api";
+import {cancelBackendTask,getBackendUrl} from "@/services/backend-api";
 import {folderModels,folderHistory,previewFolderRun,submitFolderRun,captureFolderTake,reclaimFolderRun,recordFolderLocalTake,adoptFolderTake,folderHistoryMedia,type FolderSnapshot,type FolderPreviewRequest,type FolderExecutionPreview,type FolderHistory,type FolderAttempt,type FolderTake} from "@/services/folder-project-api";
 
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -63,6 +63,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
                 <details><summary>{label("frozenInput")}</summary><p>{a.input.clip.seconds}s · {a.input.engineModel} · {a.input.size||label("modelDefault")}</p><pre className="max-h-40 overflow-auto whitespace-pre-wrap">{a.input.clip.compiledPrompt}</pre><p>{a.input.clip.references.map(r=>r.picture+" · "+r.name+" ("+r.lookId+")").join(" / ")}</p></details>
                 <div className="flex flex-wrap gap-1">
                     {a.status==="registered"&&<Button size="small" disabled={!enabled||busy||hasDraft} onClick={()=>resume(a)}>{label("resumeAttempt")}</Button>}
+                    {["queued","running","awaiting_confirmation"].includes(a.status)&&<Button size="small" danger disabled={!enabled||busy} onClick={()=>act(async()=>{await cancelBackendTask(a.taskId);})}>{label("cancelRun")}</Button>}
                     {a.canReclaim&&<Button size="small" disabled={!enabled||busy} onClick={()=>act(async()=>{await reclaimFolderRun(snapshot.sessionId,target,a.id);})}>{label("reconcile")}</Button>}
                     {a.status==="succeeded"&&!captured&&<Button size="small" disabled={!enabled||busy} onClick={()=>act(async()=>{await captureFolderTake(snapshot.sessionId,target,a.id);})}>{label("captureTake")}</Button>}
                 </div>

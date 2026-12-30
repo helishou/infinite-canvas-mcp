@@ -40,3 +40,18 @@ export const captureFolderTake=(sessionId:string,target:FolderTarget,attemptId:s
 export const recordFolderLocalTake=(sessionId:string,target:FolderTarget)=>request<unknown>("POST",route(sessionId,"local-take"),target);
 export const adoptFolderTake=(sessionId:string,target:FolderTarget,takeId:string,selectionHash:string)=>request<FolderSnapshot>("POST",route(sessionId,"adopt"),{...target,takeId,selectionHash});
 export const folderHistoryMedia=(sessionId:string,target:FolderTarget,take:Pick<FolderTake,"file"|"sha256">)=>getBackendUrl().replace(/\/$/,"")+route(sessionId,"media")+"?"+new URLSearchParams({...target,file:take.file,sha256:take.sha256,token:getBackendTokenShared()});
+
+
+export type FolderReferenceRequest={kind:"look";assetId:string;lookId:string;episodeId?:string}|{kind:"scene";assetId:string;episodeId:string;sceneId:string;lookId?:string;targetIds?:string[]};
+export type FolderReferencePlan={planId:string|null;affected:Array<{episodeId:string;clipId:string;sceneId:string;promptReviewRequired:boolean;selectedMediaRetained:boolean}>;blockers:Array<{clipId:string;issues:Array<{message:string}>}>};
+export const previewFolderReference=(sessionId:string,input:FolderReferenceRequest)=>request<FolderReferencePlan>("POST",route(sessionId,"reference-preview"),input);
+export const applyFolderReference=(sessionId:string,input:FolderReferenceRequest,planId:string)=>request<FolderSnapshot>("POST",route(sessionId,"reference-apply"),{request:input,planId});
+
+export type FolderDeliveryPreview={revision:string;totalSegments:number;availableSegments:number;missingSegments:number;staleSegments:number;durationMs:number;mediaBytes:number;warnings:string[];segments:Array<{index:number;title:string;included:boolean;durationMs:number;stale:boolean;reason?:string}>};
+export const previewFolderDelivery=(sessionId:string,episodeId:string)=>request<{preview:FolderDeliveryPreview;unknownInputs:number}>("POST",route(sessionId,"delivery-preview"),{episodeId});
+export async function exportFolderDelivery(sessionId:string,episodeId:string,revision:string,allowHistorical:boolean) {
+    const url=getBackendUrl().replace(/\/$/,"")+route(sessionId,"delivery-export")+"?token="+encodeURIComponent(getBackendTokenShared());
+    const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({episodeId,revision,allowHistorical})});
+    if(!res.ok)throw Error((await res.json().catch(()=>({}))).error??("HTTP "+res.status));
+    return await res.blob();
+}

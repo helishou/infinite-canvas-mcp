@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dramaWorkbenchEpisode, dramaWorkbenchPath } from "./workbench-entry";
+import { dramaWorkbenchEpisode, dramaWorkbenchPath, folderWorkbenchPath, isFolderWorkbench } from "./workbench-entry";
 import type { DramaEpisode } from "@/services/backend-api";
 const episodes = [{ id: "ep2", episodeNumber: 2 }, { id: "ep1", episodeNumber: 1 }] as DramaEpisode[];
 test("entering a drama selects its latest episode while explicit episode selection remains authoritative", () => {
@@ -17,4 +17,12 @@ test("workbench links preserve episode and workspace without canvas or modal rou
     assert.equal(url.searchParams.get("episodeId"), "ep 2");
     assert.equal(url.searchParams.get("workspace"), "shots");
     assert.equal(url.searchParams.has("edit"), false);
+});
+
+test("folder studio is explicit and duplicate source query never switches authority", () => {
+    const path = new URL(folderWorkbenchPath(), "https://example.test");
+    assert.equal(path.pathname, "/drama-studio");
+    assert.equal(isFolderWorkbench(path.searchParams), true);
+    assert.equal(isFolderWorkbench(new URLSearchParams("dramaId=abc")), false);
+    assert.equal(isFolderWorkbench(new URLSearchParams("source=folder&source=database")), false);
 });

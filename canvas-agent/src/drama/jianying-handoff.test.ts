@@ -7,7 +7,7 @@ import path from "node:path";
 import os from "node:os";
 import {createHash} from "node:crypto";
 import {BackendClient} from "../runtime/backend-client.js";
-import {episodeHandoff} from "./jianying-handoff.js";
+import {episodeHandoff,folderHandoff} from "./jianying-handoff.js";
 import {runCanvasCli} from "../canvas-cli.js";
 
 test("handoff CLI shares established authenticated API, streams full/incremental ZIP and never overwrites",async t=>{
@@ -101,4 +101,26 @@ test("handoff CLI shares established authenticated API, streams full/incremental
     await assert.rejects(episodeHandoff(api,{episodeId:"ep",zipFile:bad,revision:hash}),/EEXIST/);
     assert.equal(fs.readFileSync(bad,"utf8"),"do not overwrite");
     assert.equal(fs.readdirSync(root).some(file=>file.startsWith(".canvas-handoff-")),false,"temporary output always removed");
+});
+
+
+test("folder handoff uses explicit reviewed revision and shares atomic ZIP publication",async t=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),"folder-handoff-cli-")),file=path.join(root,"delivery.zip");
+    const requests:any[]=[];const revision="c".repeat(64),zip=Buffer.alloc(22);zip.writeUInt32LE(0x06054b50,0);
+    const server=createServer(async(req,res)=>{
+        assert.equal(req.headers.authorization,"Bearer test-key");
+        const chunks:Buffer[]=[];for await(const c of req)chunks.push(c);
+        const body=JSON.parse(Buffer.concat(chunks).toString());requests.push({url:req.url,body});
+        if(req.url==="/folder-projects/session/delivery-preview"){res.setHeader("content-type","application/json");res.end(JSON.stringify({ok:true,preview:{revision}}));return;}
+        assert.equal(req.url,"/folder-projects/session/delivery-export");assert.deepEqual(body,{episodeId:"ep",revision,allowHistorical:true});
+        res.setHeader("content-type","application/zip");res.end(zip);
+    });server.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(()=>{server.closeAllConnections();server.close();fs.rmSync(root,{recursive:true,force:true});});
+    const api=new BackendClient("http://127.0.0.1:"+(server.address() as any).port,"test-key");
+    await assert.rejects(folderHandoff(api,"session",{episodeId:"ep",zipFile:file}),/requires --revision/);
+    await folderHandoff(api,"session",{episodeId:"ep",preview:true});
+    await folderHandoff(api,"session",{episodeId:"ep",zipFile:file,revision,allowHistorical:true});
+    assert.deepEqual(fs.readFileSync(file),zip);
+    await assert.rejects(folderHandoff(api,"session",{episodeId:"ep",zipFile:file,revision}),/already exists/);
+    assert.equal(requests.length,2);
 });

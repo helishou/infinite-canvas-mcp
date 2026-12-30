@@ -126,8 +126,9 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     assert.equal(canvas.revision, 24, "Repeated selection of this tier is idempotent");
     assert.deepEqual(calls, ["prerun", "generation", "save-resolution", "prerun", "generation", "save-resolution", "prerun", "generation"]);
     for (const [i, submission] of submissions.entries()) {
-        const { skipCompleted, forceRegenerate, params, expectedPlanHash } = submission.command;
-        assert.deepEqual(JSON.parse(JSON.stringify({ skipCompleted, forceRegenerate, params })), checks[i].execution);
+        const { skipCompleted, forceRegenerate, params, expectedPlanHash, manualSavedInput } = submission.command;
+        assert.equal(manualSavedInput, true, "explicit Studio action must keep the manual execution intent");
+        assert.deepEqual(JSON.parse(JSON.stringify({ skipCompleted, forceRegenerate, params, manualSavedInput })), checks[i].execution);
         assert.equal(expectedPlanHash, checks[i].planHash);
     }
     console.log("Chromium: same-parameter reuse, persisted changed resolution before prerun, and exact opt-in re-shoot after confirmation passed.");

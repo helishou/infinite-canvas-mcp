@@ -1,4 +1,8 @@
+import { FolderDeliveryPanel } from "./delivery-panel";
+import { FolderReferencePanel } from "./reference-panel";
 import { FolderExecutionPanel } from "./execution-panel";
+import { SegmentEditorSplit } from "../drama-studio/studio-segment-editor-layout";
+import { folderShotField, folderShotFields, patchFolderShotField, type FolderShotField } from "./shot-fields";
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Tag } from "antd";
 import { FolderOpen, RefreshCw, Save, FileText, Film, Image } from "lucide-react";
@@ -10,6 +14,8 @@ import { openFolder, refreshFolder, saveFolder, folderMedia, type FolderSnapshot
 
 const draftStore=localforage.createInstance({name:"infinite-canvas",storeName:"folder_authoring_drafts_v2"});
 const recentKey="folder-project:recent";
+const resumeKey=(backend:string)=>recentKey+":opened:"+backend;
+const previousFolder=(backend:string):{directory:string;id:string}|null=>{try{const value=JSON.parse(localStorage.getItem(resumeKey(backend))??"null");return value&&typeof value.directory==="string"&&typeof value.id==="string"?value:null;}catch{return null;}};
 const recent=()=>{try{return localStorage.getItem(recentKey)??"";}catch{return "";}};
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 const draftKey=(directory:string,id:string)=>JSON.stringify([getBackendUrl(),getCanvasDraftSessionId(),directory,id]);
@@ -20,6 +26,7 @@ export default function FolderProjectPage(){
     const [directory,setDirectory]=useState(recent),[openedDirectory,setOpenedDirectory]=useState(""),[title,setTitle]=useState("");
     const [snapshot,setSnapshot]=useState<FolderSnapshot|null>(null),[drafts,setDrafts]=useState<Record<string,FolderDraft>>({});
     const [episode,setEpisode]=useState(""),[file,setFile]=useState(""),[clip,setClip]=useState("");
+    const [ratio,setRatio]=useState(65);
     const [busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
     const [readError,setReadError]=useState("");
     const [conflict,setConflict]=useState<FolderConflict|null>(null);
@@ -49,7 +56,17 @@ export default function FolderProjectPage(){
             if(!("unchanged" in next)){
                 accept(next);setNotice(label("externalChanged"));
             }
-        }catch(e){if(!signal?.aborted&&epoch.current===run)setReadError(errorText(e));}
+        }catch(e){
+            if(signal?.aborted||epoch.current!==run||busyRef.current)return;
+            if(e instanceof BackendApiError&&e.details.code==="FOLDER_SESSION_EXPIRED"){
+                try{
+                    const next=await openFolder(s.directory);
+                    if(signal?.aborted||epoch.current!==run||busyRef.current||openedBackend.current!==getBackendUrl())return;
+                    if(next.project.id!==s.project.id||next.directory!==s.directory)throw Error(label("identityChanged"));
+                    epoch.current++;accept(next);setReadError("");setNotice(label("reconnected"));
+                }catch(reopenError){if(!signal?.aborted&&epoch.current===run)setReadError(errorText(reopenError));}
+            }else setReadError(errorText(e));
+        }
     };
     useEffect(()=>{
         if(!snapshot?.sessionId)return;
@@ -63,29 +80,36 @@ export default function FolderProjectPage(){
         const protect=(e:BeforeUnloadEvent)=>{if(Object.keys(draftRef.current).length){e.preventDefault();e.returnValue="";}};
         window.addEventListener("beforeunload",protect);return()=>window.removeEventListener("beforeunload",protect);
     },[]);
-    const open=async(init=false)=>{
-        if(!directory.trim()||busyRef.current)return;
+    const open=async(init=false,restore?:{directory:string;id:string})=>{
+        const requested=restore?.directory??directory.trim();
+        if(!requested||busyRef.current)return;
         busyRef.current=true;setBusy(true);setError("");setNotice("");epoch.current++;
         try{
             await initializeCanvasDraftSession();
             await draftWrite.current;
-            const next=await openFolder(directory.trim(),init?title.trim():undefined);
+            const backend=getBackendUrl(),next=await openFolder(requested,init?title.trim():undefined);
+            if(backend!==getBackendUrl())throw Error(label("reopen"));
+            if(restore&&(next.project.id!==restore.id||next.directory!==restore.directory))throw Error(label("identityChanged"));
             const key=draftKey(next.directory,next.project.id);
             const saved=await draftStore.getItem<Record<string,FolderDraft>>(key);
+            if(backend!==getBackendUrl())throw Error(label("reopen"));
             storageKey.current=key;openedBackend.current=getBackendUrl();draftRef.current=saved??{};setDrafts(saved??{});
-            setOpenedDirectory(next.directory);setDirectory(next.directory);try{localStorage.setItem(recentKey,next.directory);}catch{}
+            setOpenedDirectory(next.directory);setDirectory(next.directory);try{localStorage.setItem(recentKey,next.directory);localStorage.setItem(resumeKey(backend),JSON.stringify({directory:next.directory,id:next.project.id}));}catch{}
             setFile("");setClip("");setConflict(null);setReadError("");accept(next);setCreate(false);
         }catch(e){setError(errorText(e));}
         finally{busyRef.current=false;setBusy(false);}
     };
+    useEffect(()=>{const saved=previousFolder(getBackendUrl());if(saved?.directory&&saved?.id)void open(false,saved);},[]);
     const source=snapshot?.files.find(row=>row.file===file),draft=drafts[file],text=draft?.text??source?.text??"";
-    const edit=(value:string)=>{
+    const editFile=(target:string,value:string)=>{
+        const source=current.current?.files.find(row=>row.file===target),draft=draftRef.current[target];
         if(!source&&!draft)return;
         const next={...draftRef.current};
-        if(value===source?.text)delete next[file];
-        else next[file]={file,baseline:draft?.baseline??source!.text,baselineHash:draft?.baselineHash??source!.sha256,text:value};
+        if(value===source?.text)delete next[target];
+        else next[target]={file:target,baseline:draft?.baseline??source!.text,baselineHash:draft?.baselineHash??source!.sha256,text:value};
         updateDrafts(next);
     };
+    const edit=(value:string)=>editFile(file,value);
     const save=async(override?:FolderDraft)=>{
         const s=current.current,d=override??draftRef.current[file];
         if(!s||!d||busyRef.current)return;
@@ -109,9 +133,25 @@ export default function FolderProjectPage(){
     const video=selected&&snapshot?folderMedia(snapshot,selected.file):undefined;
     const visibleFiles=snapshot?.files.filter(row=>row.file==="project.json"||row.file.startsWith("story/")||row.file.startsWith("assets/")||row.file.startsWith("episodes/"+episode+"/"))??[];
     const selectClip=(id:string)=>{setClip(id);setFile("episodes/"+episode+"/prompts/"+id+".md");};
-    return <main className="min-h-full bg-background p-4 text-foreground sm:p-6" data-testid="folder-project-page">
+    const sceneFile=currentClip?"episodes/"+episode+"/scenes/"+currentClip.sceneId+".json":"";
+    const sceneDraft=drafts[sceneFile];
+    const sceneSource=snapshot?.files.find(row=>row.file===sceneFile);
+    let shotRows=ep?.sceneRecords[currentClip?.sceneId??""]?.shots??[];
+    let validScene=true;
+    if(sceneDraft)try{
+        const raw=JSON.parse(sceneDraft.text);
+        if(!Array.isArray(raw.shots)||!raw.shots.every((row:unknown)=>row&&typeof row==="object"&&typeof (row as {id?:unknown}).id==="string"))throw Error("Invalid shots");
+        shotRows=raw.shots;
+    }catch{validScene=false;}
+    const editShot=(id:string,field:FolderShotField,value:string)=>{
+        if(!sceneSource||!validScene||busyRef.current)return;
+        const next=patchFolderShotField(draftRef.current[sceneFile]?.text??sceneSource.text,id,field,value);
+        if(next!==null)editFile(sceneFile,next);
+    };
+    return <main className="min-h-full bg-background p-4 text-foreground sm:p-6" data-testid="folder-project-page" data-drama-studio="folder-shell">
         <header className="mb-4 flex flex-wrap items-center gap-2">
-            <FolderOpen className="size-5 text-primary"/><h1 className="text-xl font-semibold">{label("entry")}</h1>
+            <FolderOpen className="size-5 text-primary"/><h1 className="text-xl font-semibold">{label("studioEntry")}</h1>
+            <a className="text-sm text-primary hover:underline" href="/drama-studio">{label("databaseEntry")}</a>
             <Tag>{label("fileAuthority")}</Tag>
             <span className="ml-auto text-sm text-muted-foreground">{label("explicitExecution")}</span>
         </header>
@@ -129,8 +169,9 @@ export default function FolderProjectPage(){
                 <Tag color={Object.keys(drafts).length?"orange":"green"}>{label(Object.keys(drafts).length?"unsaved":"saved")} {Object.keys(drafts).length||""}</Tag>
                 <Select aria-label={label("episode")} value={episode||undefined} style={{minWidth:160}} options={snapshot.project.episodes.map(id=>({value:id,label:snapshot.episodes[id].title}))}
                     onChange={id=>{setEpisode(id);setClip("");setFile("episodes/"+id+"/script.md");}}/>
+                {ep&&<FolderDeliveryPanel key={JSON.stringify([snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
             </div>
-            <div className="grid gap-3 xl:grid-cols-[minmax(190px,1fr)_minmax(370px,2.4fr)_minmax(260px,1.3fr)]">
+            <div className="grid gap-3 lg:grid-cols-[minmax(170px,220px)_minmax(0,1fr)]">
                 <aside className="max-h-[76vh] overflow-auto rounded-lg border border-border bg-card p-3">
                     <h3 className="mb-2 font-semibold">{label("files")}</h3>
                     {visibleFiles.map(row=><button type="button" key={row.file} title={row.file} onClick={()=>setFile(row.file)}
@@ -138,14 +179,20 @@ export default function FolderProjectPage(){
                         <FileText className="size-3 shrink-0"/><span>{row.file.startsWith("episodes/"+episode+"/")?row.file.slice(("episodes/"+episode+"/").length):row.file}</span>{drafts[row.file]&&<span className="text-orange-500">●</span>}</button>)}
                     {Object.values(drafts).filter(d=>!snapshot.files.some(f=>f.file===d.file)).map(d=><button key={d.file} className="block break-all rounded p-2 text-left text-xs text-orange-500" onClick={()=>setFile(d.file)}>{d.file} · {label("removed")}</button>)}
                 </aside>
-                <section className="min-w-0 space-y-3">
+                <div className="min-w-0 rounded-lg border border-border bg-card"><SegmentEditorSplit ratio={ratio} onRatioChange={setRatio} tabs={<div className="flex flex-wrap gap-2 items-center">{label("storyboard")} {clips.map((c,i)=><Button key={c.id} type={currentClip?.id===c.id?"primary":"default"} onClick={()=>selectClip(c.id)}>{i+1}</Button>)}</div>} main={<section className="min-w-0 space-y-3">
                     {ep&&<div className="rounded-lg border border-border bg-card p-3">
-                        <h3 className="mb-3 font-semibold">{label("storyboard")}</h3>
-                        <div className="flex flex-wrap gap-2">{clips.map((c,i)=><Button key={c.id} type={currentClip?.id===c.id?"primary":"default"} onClick={()=>selectClip(c.id)}>{i+1}</Button>)}</div>
                         {currentClip&&<div className="mt-2 divide-y divide-border">{currentClip.shotIds.map(id=>{
-                            const shot=ep.sceneRecords[currentClip.sceneId]?.shots.find(s=>s.id===id);
-                            return shot?<div key={id} className="py-2 text-sm"><span className="mr-2 font-medium">{shot.duration}s</span>{shot.visual??String(shot.action??shot.id)}</div>:null;
-                        })}<Button size="small" onClick={()=>setFile("episodes/"+episode+"/scenes/"+currentClip.sceneId+".json")}>{label("editScene")}</Button></div>}
+                            const shot=shotRows.find(s=>s.id===id);
+                            return shot?<div key={id} className="py-3 space-y-2 text-sm" data-folder-shot={id}><div className="flex justify-between"><span className="font-medium">{label("shot")} {currentClip.shotIds.indexOf(id)+1}</span><span>{shot.duration}s</span></div>
+                                {folderShotFields.map(field=>{
+                                    const {value,editable}=folderShotField(shot,field);
+                                    const disabled=!validScene||busy||!sceneSource||!editable;
+                                    return <label key={field} className="block"><span className="text-xs text-muted-foreground">{label(field)}</span>
+                                        <Input.TextArea aria-label={label(field)+" "+id} value={value} autoSize={{minRows:1,maxRows:5}} disabled={disabled} onChange={e=>editShot(id,field,e.target.value)}/>
+                                    </label>;
+                                })}
+                            </div>:null;
+                        })}<div className="flex flex-wrap gap-2"><Button size="small" onClick={()=>setFile(sceneFile)}>{label("editScene")}</Button><Button size="small" type="primary" disabled={!sceneDraft||!validScene||busy} onClick={()=>void save(draftRef.current[sceneFile])}>{label("saveShots")}</Button></div></div>}
                     </div>}
                     <div className="rounded-lg border border-border bg-card p-3">
                         <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -155,13 +202,13 @@ export default function FolderProjectPage(){
                         </div>
                         {file&&(source||draft)?<Input.TextArea aria-label={label("editor")} value={text} onChange={e=>edit(e.target.value)} onKeyDown={e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"&&!e.nativeEvent.isComposing){e.preventDefault();void save();}}} disabled={busy} autoSize={{minRows:15,maxRows:30}} className="font-mono text-sm"/>:<div className="p-8 text-center text-muted-foreground">{label("chooseFile")}</div>}
                     </div>
-                </section>
-                <aside className="min-w-0 space-y-3">
+                </section>} side={<aside className="min-w-0 space-y-3">
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Film className="size-4"/>{label("selectedVideo")}</h3>
                         {video?<video key={video} controls preload="metadata" className="w-full rounded bg-black" src={video}/>:<div className="py-6 text-center text-sm text-muted-foreground">{label("noVideo")}</div>}
                         {video&&<p className="mt-1 text-xs text-muted-foreground">{label("selectionDetails")}</p>}
                     </div>
+                    {currentClip&&<FolderReferencePanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.sceneId])} snapshot={snapshot} episodeId={episode} sceneId={currentClip.sceneId} enabled={!busy&&!readError&&!Object.keys(drafts).length} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     {currentClip&&<FolderExecutionPanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.id])} snapshot={snapshot} episodeId={episode} clipId={currentClip.id}
                         hasDraft={Object.keys(drafts).length>0} selected={!!video} enabled={!busy&&!readError} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     <div className="rounded-lg border border-border bg-card p-3">
@@ -170,7 +217,7 @@ export default function FolderProjectPage(){
                         {refs?.issues.map((i,n)=><p key={n} className="text-xs text-red-500">{i.message}</p>)}
                         {refs?.warnings.map((w,n)=><p key={n} className="text-xs text-orange-500">{w}</p>)}
                     </div>
-                </aside>
+                </aside>}/></div>
             </div>
         </div>:<div className="rounded-lg border border-border bg-card p-8 text-center text-muted-foreground">{label("intro")}</div>}
         <Modal open={create} title={label("new")} onCancel={()=>setCreate(false)} onOk={()=>void open(true)} okButtonProps={{disabled:!title.trim()||busy}} confirmLoading={busy}>

@@ -26,7 +26,6 @@ const PelicanBikePage = lazy(() => import("@/pages/pelican-bike"));
 const LocalAnalyticsPage = lazy(() => import("@/pages/local-analytics"));
 const SkillsPage = lazy(() => import("@/pages/skills"));
 const RulesPage = lazy(() => import("@/pages/rules"));
-const FolderProjectPage = lazy(() => import("@/pages/folder-project"));
 const DramaStudioPage = lazy(() => import("@/pages/drama-studio"));
 const NewDramaPage = lazy(() => import("@/pages/drama/new-drama-page"));
 
@@ -83,7 +82,7 @@ function HomeModeRedirect({ mode }: { mode: "image" | "video" }) {
 export const appRoutes = [
     { path: "/", element: lazyPage(HomePage) },
     { path: "/projects", element: lazyPage(ProjectsPage) },
-    { path: "/folder-project", element: lazyPage(FolderProjectPage) },
+    { path: "/folder-project", element: <Navigate to="/drama-studio?source=folder" replace /> },
     { path: "/drama-studio", element: lazyPage(DramaStudioPage) },
     { path: "/drama-studio/new", element: lazyPage(NewDramaPage) },
     { path: "/production", element: lazyPage(ProductionAliasRedirect) },

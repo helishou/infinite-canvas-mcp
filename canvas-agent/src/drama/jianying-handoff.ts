@@ -132,3 +132,17 @@ export async function episodeHandoff(api:HandoffApi,input:HandoffInput) {
         throw error;
     }
 }
+
+
+/** Folder and SQLite delivery use the same checked atomic download path. */
+export async function folderHandoff(api:HandoffApi,sessionId:string,input:{episodeId:string;preview?:boolean;zipFile?:string;revision?:string;allowHistorical?:boolean}){
+    if(!input.episodeId||!sessionId||Boolean(input.preview)===Boolean(input.zipFile))throw Error("Choose exactly one of --preview or --zip FILE");
+    const base="/folder-projects/"+encodeURIComponent(sessionId)+"/delivery-";
+    if(input.preview){
+        if(input.revision||input.allowHistorical)throw Error("Preview does not accept export flags");
+        return api.post(base+"preview",{episodeId:input.episodeId});
+    }
+    if(!input.revision||!/^[a-f0-9]{64}$/.test(input.revision))throw Error("Export requires --revision from a reviewed folder delivery preview");
+    const output=validateOutput(input.zipFile!);
+    return downloadHandoff(api,base+"export",{episodeId:input.episodeId,revision:input.revision,allowHistorical:input.allowHistorical===true},output);
+}

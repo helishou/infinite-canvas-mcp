@@ -34,6 +34,7 @@ import {
     ListChecks,
     ScrollText,
     Film,
+    FolderOpen,
     Scissors,
     Sparkles,
     Wand2,
@@ -62,7 +63,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
 import { requireStudioLiveClip, studioLiveClipIndex } from "./studio-live-clips";
 import { Dropdown, Modal, Popover, Tooltip, type MenuProps } from "antd";
-import { dramaWorkbenchPath, migrateSeriesLocation } from "@/pages/drama/workbench-entry";
+import { dramaWorkbenchPath, folderWorkbenchPath, isFolderWorkbench, migrateSeriesLocation } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
 import { loadStudioSettings, saveStudioVoiceProfiles, type StudioVoiceProfile, type StudioProductionSettings } from "./studio-settings-store";
@@ -477,9 +478,13 @@ function EmptyState({
     );
 }
 
+const FolderStudio = lazy(() => import("@/pages/folder-project"));
+
 export default function DramaStudioPage() {
     const location = useLocation();
-    const migrated = migrateSeriesLocation(new URLSearchParams(location.search));
+    const search = new URLSearchParams(location.search);
+    if (isFolderWorkbench(search)) return <Suspense fallback={null}><FolderStudio /></Suspense>;
+    const migrated = migrateSeriesLocation(search);
     if (migrated) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
     return <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>;
 }
@@ -2956,6 +2961,11 @@ function DramaStudioInner() {
                             className="flex size-10 shrink-0 items-center justify-center gap-1 rounded-md border border-border text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8 2xl:w-auto 2xl:px-2"
                         >
                             <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
+                        </button>
+                        <button type="button" title={t("folderProject.open")} aria-label={t("folderProject.open")}
+                            onClick={() => navigate(folderWorkbenchPath())}
+                            className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground md:size-8">
+                            <FolderOpen className="size-4" />
                         </button>
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
