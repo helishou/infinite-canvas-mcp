@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -120,8 +121,8 @@ test("JianyingZipWriter 流式写入的 ZIP 含草稿/SRT/媒体/manifest 且字
     };
     const plan = makeJianyingExportPlan({
         preview,
-        segments: [{ shotIds: ["s1"], resultStorageKey: "media/one.mp4", title: "第一段",
-            media: { storageKey: "media/one.mp4", filePath: videoPath, bytes: video.length, sha256: "sha", mimeType: "video/mp4" } }],
+        segments: [{ id: "seg1", shotIds: ["s1"], resultStorageKey: "media/one.mp4", title: "第一段",
+            media: { storageKey: "media/one.mp4", filePath: videoPath, bytes: video.length, sha256: createHash("sha256").update(video).digest("hex"), mimeType: "video/mp4" } }],
         source, sourceHash: "src-hash", title: "第 1 集",
     });
     assert.equal(plan.draft.stats.clips, 1);
@@ -147,6 +148,14 @@ test("JianyingZipWriter 流式写入的 ZIP 含草稿/SRT/媒体/manifest 且字
     assert.equal(manifest.contract, "jianying-export-v1");
     assert.equal(manifest.revision, preview.revision);
     assert.equal(manifest.draft.captions, 1);
+    assert.equal(manifest.media[0].targetId,"seg1");
+    assert.deepEqual(manifest.media[0].shotIds,["s1"]);
+    assert.equal(manifest.media[0].sha256,createHash("sha256").update(video).digest("hex"));
+    assert.equal(manifest.media[0].archiveVerified,true);
+    // Same-size replacement must not yield a successful ZIP or false manifest.
+    fs.writeFileSync(videoPath,Buffer.alloc(video.length,1));
+    const corruptWriter = new JianyingZipWriter(() => true);
+    await assert.rejects(writeJianyingExport(plan,corruptWriter), /归档内容发生变化/);
     fs.rmSync(root, { recursive: true, force: true });
 });
 

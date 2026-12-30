@@ -11,6 +11,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import os from "node:os";
 import path from "node:path";
 
@@ -168,6 +169,10 @@ export function importJianyingDraftLocal(plan: JianyingExportPlan, options: Jian
                 throw new JianyingLocalImportError(
                     `段素材「${item.fileName}」复制后大小与归档记录不一致（${size} ≠ ${item.bytes}）；归档文件可能刚被改写，请重新检查后再导入`,
                     "JIANYING_LOCAL_MEDIA_CHANGED");
+            }
+            if (/^[a-f0-9]{64}$/i.test(item.sha256) && selectedVideoArchiveDigest({filePath:destFile,sha256:item.sha256.toLowerCase()}) !== item.sha256.toLowerCase()) {
+                throw new JianyingLocalImportError(
+                    `段素材「${item.fileName}」复制后摘要与归档记录不一致；请重新检查后再导入`, "JIANYING_LOCAL_MEDIA_CHANGED");
             }
             mediaBytes += size;
         }

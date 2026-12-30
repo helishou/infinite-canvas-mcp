@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clipAuditScript, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "./clip-dialogue-audit.js";
+import { clipAuditScript, clipAuditActions, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "./clip-dialogue-audit.js";
 import type { ClipTranscript } from "../runtime/subtitle-transcribe.js";
 
 const at = (shotId: string, localFrame: number) => ({ shotId, localFrame });
@@ -193,4 +193,73 @@ test("a whole planned line plus substantial weak unmatched speech is inconclusiv
     assert.deepEqual(report.unmatchedSpeech, []);
     assert.equal(report.status, "inconclusive");
     assert.match(report.note, /置信度不足/);
+});
+
+test("audio evidence tiers do not confuse planned silence, absent audio and uncertain ASR with human listening", () => {
+    const planned=script(u("short","跪"));
+    const unchecked=compareClipDialogue(planned);
+    assert.equal(unchecked.assessment.state,"not_checked");
+    assert.equal(unchecked.issues[0].certainty,"insufficient");
+    assert.deepEqual([unchecked.issues[0].start,unchecked.issues[0].end],[null,null]);
+    const absent=compareClipDialogue(planned,{...tr(),audioTrack:"absent"});
+    assert.equal(absent.assessment.state,"verified_no_audio");
+    assert.equal(absent.assessment.source,"ffprobe");
+    assert.equal(absent.issues[0].kind,"missing_audio");
+    assert.equal(absent.issues[0].certainty,"confirmed");
+    assert.deepEqual([absent.issues[0].start,absent.issues[0].end],[0,4]);
+    assert.equal(absent.assessment.humanListening,false);
+    const silent=compareClipDialogue([],tr());
+    assert.equal(silent.assessment.state,"no_dialogue_detected");
+    assert.equal(silent.assessment.humanListening,false);
+    const uncertain=compareClipDialogue(planned,tr());
+    assert.equal(uncertain.assessment.state,"insufficient");
+    assert.ok(uncertain.issues.every(i=>i.certainty==="insufficient"));
+});
+
+test("short one-character line is matched once; separate high-confidence repetition is a candidate, shared word is insufficient", () => {
+    const planned=script(u("short","跪。"));
+    const first=compareClipDialogue(planned,tr(w("跪",.12,.26)));
+    assert.equal(first.assessment.state,"asr_matched");
+    assert.deepEqual(first.issues,[]);
+    const repeated=compareClipDialogue(planned,tr(w("跪",.12,.26),w("跪",2.6,2.77)));
+    assert.equal(repeated.assessment.state,"asr_review");
+    assert.deepEqual(repeated.issues.map(i=>[i.kind,i.certainty,i.start,i.end]),[["repeated_speech","suspected",2.6,2.77]]);
+    const ambiguous=compareClipDialogue(planned,tr(w("跪跪",.12,.5)));
+    assert.equal(ambiguous.assessment.state,"insufficient");
+    assert.deepEqual(ambiguous.unmatchedSpeech,[]);
+    assert.deepEqual(ambiguous.issues.map(i=>[i.kind,i.certainty,i.start,i.end]),[["uncertain_speech","insufficient",.12,.5]]);
+});
+
+test("literal action-readout candidates include exact local time; do not mislabel fuzzy homophones or another shot", ()=>{
+    const source=src(u("short","剑修？"));
+    Object.assign(source.shots[0],{action:"固定。她轻笑出声。"});
+    Object.assign(source.shots[1],{visual:"环形气浪以她为心炸开"});
+    const actions=clipAuditActions(source,"ab");
+    assert.deepEqual(actions.map(a=>[a.shotId,a.start,a.end]),[["a",0,2],["b",2,4]]);
+    const planned=clipAuditScript(source,"ab")!;
+    const report=compareClipDialogue(planned,tr(w("剑修",.1,.3),w("固定",.4,.8),w("她轻笑出声",1.6,1.99),w("环形气浪以她为心炸开",3,3.9)),{actions});
+    assert.deepEqual(report.issues.map(i=>[i.kind,i.certainty,i.start,i.end]),[
+        ["action_readout","suspected",.4,.8],["action_readout","suspected",1.6,1.99],["action_readout","suspected",3,3.9]]);
+    const wrong=compareClipDialogue(planned,tr(w("剑修",.1,.3),w("他亲笑出声",1,1.8),w("固定",3.1,3.8)),{actions});
+    assert.deepEqual(wrong.issues.map(i=>i.kind),["extra_speech","extra_speech"]);
+    const final=finalDialoguePlan(source,[{targetId:"ab",duration:4},{targetId:"c",duration:4}])!;
+    assert.deepEqual(final.actions.map(a=>[a.shotId,a.start,a.end]),actions.map(a=>[a.shotId,a.start,a.end]));
+});
+
+test("issue windows stay on actual Clip clock and do not invent timing for invalid recognition", ()=>{
+    const planned=script(u("1","等我回来",at("b",0),at("b",50)));
+    const tail=compareClipDialogue(planned,tr(w("等我",3.5,4.08)));
+    assert.equal(tail.issues[0].kind,"truncation");
+    assert.deepEqual([tail.issues[0].start,tail.issues[0].end],[3.5,4]);
+    const invalid=compareClipDialogue(planned,tr(w("等我",-1,1)));
+    assert.equal(invalid.assessment.state,"insufficient");
+    assert.ok(invalid.issues.every(i=>i.certainty==="insufficient"));
+    const malformed=compareClipDialogue(planned,tr(w("等我回来",0,1,Number.NaN)));
+    assert.equal(malformed.assessment.state,"insufficient");
+});
+
+test("short unaligned interjection remains a timestamped uncertainty without accusing repetition",()=>{
+    const report=compareClipDialogue(script(u("one","跪")),tr(w("跪",.1,.3),w("啊",2.6,2.74)));
+    assert.equal(report.assessment.state,"insufficient");
+    assert.deepEqual(report.issues.map(i=>[i.kind,i.start,i.end]),[["uncertain_speech",2.6,2.74]]);
 });

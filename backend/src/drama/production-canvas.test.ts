@@ -4063,6 +4063,41 @@ test("cutpoint decisions bind to the currently selected adjacent takes without t
     assert.deepEqual(f.episode.get("ep").draft.director!.workflow.finalCutpointReviews, [{ left, right: replacement, decision: "revise" }]);
 });
 
+test("cutpoint evidence rejects same-key media changes after viewing and only binds explicit exact evidence", async t => {
+    const f=fixture(t), projectId=ensureProductionCanvas(f.db,"episode","ep").project.id;
+    const d=director(); d.artifacts=[];
+    await save(f.episode,"ep",d);
+    const runner=new EpisodeProductionRunner(f.episode,f.stores,{} as CanvasGenerationService);
+    const ready=await runner.prepareTargets("ep",f.episode.get("ep").revision,["segment:seg1","segment:seg2"],"exact-cutpoint-fixture");
+    const sides=["seg1","seg2"].map(id=>{
+        const clip=ready.draft.clipGroups.find(group=>group.id===id)!;
+        const filePath=path.join(f.directory,id+".mp4");
+        const storageKey="video:"+id;
+        fs.writeFileSync(filePath,Buffer.from("fixture-"+id));
+        f.db.upsertMediaFile({storageKey,filePath,mimeType:"video/mp4",bytes:fs.statSync(filePath).size,width:16,height:16,durationMs:5000,createdAt:new Date().toISOString()});
+        return {targetId:id,nodeId:clip.nodeId!,segmentId:clip.segmentId!,storageKey,generationLogId:""};
+    });
+    f.db.applyCanvasProjectOperations(projectId,f.db.getCanvasProjectRevision(projectId)!,sides.map(side=>({
+        type:"update_h3_segment",nodeId:side.nodeId,segmentId:side.segmentId,
+        patch:{status:"success",resultStorageKey:side.storageKey,results:[{storageKey:side.storageKey}]},
+    })),{runtimeWrite:true});
+    const {auditDirectorPrompts}=await import("./director-prompt-audit.js");
+    const read=()=>auditDirectorPrompts(f.episode,"ep").continuity[0];
+    const old=read(); assert.ok(old?.basis);
+    const op={type:"set_final_cutpoint_review",left:sides[0],right:sides[1],decision:"usable"};
+    const write=(operationId:string,basis?:string)=>Promise.resolve().then(()=>f.episode.edit("ep",{operationId,ops:[{...op,...(basis?{expectedEvidenceBasis:basis}:{})}]}));
+    await write("legacy-cutpoint");
+    assert.equal(read().status,"not_checked");
+    await write("exact-cutpoint",old.basis!);
+    assert.equal(read().status,"reviewed_usable");
+    fs.writeFileSync(path.join(f.directory,"seg2.mp4"),Buffer.from("changed-seg2"));
+    assert.equal(read().status,"not_checked");
+    await assert.rejects(write("stale-cutpoint",old.basis!), (e:any)=>e.diagnostics?.some((item:any)=>item.code==="CUTPOINT_INPUT_CHANGED"));
+    const current=read(); assert.ok(current.basis);
+    await write("new-cutpoint",current.basis!);
+    assert.equal(read().status,"reviewed_usable");
+});
+
 test("formal MCP prompt save rejects verified wearer/picture conflicts atomically and stores corrected editable prose", async t => {
     const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     const d = director();

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { projectWriterDialogue } from "@basketikun/canvas-agent/drama/segment-writer";
 import type { ClipTranscript } from "../runtime/subtitle-transcribe.js";
 import { sourceClipTiming } from "./clip-timing.js";
@@ -84,12 +85,50 @@ export function finalDialoguePlan(source: Row, manifest: readonly { targetId: st
         return {...line, expectedStart:shift(line.expectedStart,startOffset), expectedEnd:shift(line.expectedEnd,endOffset),
             shotStart:shift(line.shotStart,startOffset)!, shotEnd:shift(line.shotEnd,startOffset)!};
     });
-    return {plan, discrepancies, duration:actual, windows};
+    const actions = windows.flatMap(window=>clipAuditActions(source,window.targetId).map(action=>({
+        ...action,start:shift(action.start,window.start)!,end:shift(action.end,window.start)!,
+    })));
+    return {plan, discrepancies, duration:actual, windows, actions};
 }
 
 const tokens = (text: string) => text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{M}\p{N}])+/gu) ?? [];
 type Atom = { token: string; word: string; ordinal: number; start: number; end: number; observedEnd: number; confidence: number };
 type DialogueReviewCue = { kind: "intra_line_gap"; start: number; end: number };
+export type DialogueActionContext = { shotId: string; start: number; end: number; text: string };
+/** Use only the authored visual/action track, not generated prompt or subtitles. */
+export function clipAuditActions(source: Row, targetId: string): DialogueActionContext[] {
+    const group = rows(source.segments).find(s => s.id === targetId);
+    if (!Array.isArray(group?.shot_ids)) return [];
+    const timing = sourceClipTiming(source, { id: targetId, shotIds: group.shot_ids });
+    let cursor = 0;
+    return (timing?.shots ?? []).flatMap(({id,sourceShot,duration}) => {
+        const start = cursor;
+        cursor += duration;
+        const texts = [...new Set([sourceShot.action, sourceShot.visual, sourceShot.description]
+            .filter((value): value is string => typeof value === "string" && Boolean(value.trim())))];
+        return texts.map(text => ({shotId:id,start,end:cursor,text}));
+    });
+}
+export type DialogueIssueKind = "missing_audio" | "omission" | "truncation" | "timing" | "gap" | "extra_speech" | "repeated_speech" | "action_readout" | "uncertain_speech";
+export type DialogueListeningDecision = "confirmed" | "false_positive" | "uncertain";
+export type DialogueIssue = {
+    id: string; kind: DialogueIssueKind; certainty: "confirmed" | "suspected" | "insufficient";
+    start: number | null; end: number | null; lineId?: string; text?: string; expectedText?: string; message: string;
+    reviewed?: { decision: DialogueListeningDecision; reviewedAt: string; source: "human_listening_review" };
+};
+export type DialogueAssessment = {
+    state: "not_checked" | "insufficient" | "asr_review" | "asr_matched" | "no_dialogue_detected" | "verified_no_audio";
+    humanListening: boolean;
+    listenedIssueCount: number;
+    allIssuesReviewed: boolean;
+    source: "none" | "asr" | "ffprobe";
+};
+export const DIALOGUE_AUDIT_RULE_VERSION = 2;
+const issueHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0,32);
+function makeDialogueIssue(value: Omit<DialogueIssue,"id"|"reviewed">): DialogueIssue {
+    return { id: issueHash([DIALOGUE_AUDIT_RULE_VERSION,value]), ...value };
+}
+
 // A review threshold, not an acoustic silence detector. Only whole, reliable text matches reach here.
 const REVIEW_GAP_SEC = 2;
 function intraLineCues(slice: Atom[]): DialogueReviewCue[] {
@@ -108,7 +147,7 @@ const within = (x: number, lo: number, hi: number) => Math.max(0, lo - x, x - hi
 const reliable = (a: Atom[]) => a.length > 0 && a.every(x => x.confidence >= 0.35) && a.reduce((s, x) => s + x.confidence, 0) / a.length >= 0.6;
 
 /** Confident unmatched words are listening cues, never proof of an extra spoken line. */
-function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>, minConfidence = 0.75, minWords = 2) {
+function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>, repeatedShort: ReadonlySet<string>, minConfidence = 0.75, minWords = 2) {
     const claimedOrdinals = new Set([...claims].map(index => axis[index].ordinal));
     const cues: { start: number; end: number; text: string }[] = [];
     let run: Atom[] = [];
@@ -116,7 +155,12 @@ function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>, minConfi
         if (run.length) {
             const first = run[0], end = Math.max(...run.map(w => w.end));
             // Ignore weak single interjections / likely ASR fragments.
-            if (end - first.start >= 0.3 && (run.length >= minWords
+            const singleRepeat = run.length === 1 && first.confidence >= 0.9
+                && repeatedShort.has(tokens(first.word).join(""))
+                && ![...claims].some(i => first.start < axis[i].end && first.end > axis[i].start);
+            // A high-confidence independent repetition of a matched one-word line
+            // is worth listening to even when the entire spoken line is one character.
+            if (end - first.start >= (singleRepeat ? 0.08 : 0.3) && (singleRepeat || run.length >= minWords
                 || (first.confidence >= 0.85 && tokens(first.word).length >= 2))) {
                 cues.push({ start: first.start, end, text: run.map(w => w.word).join(" ").trim() });
             }
@@ -139,19 +183,24 @@ function unmatchedSpeechCues(axis: Atom[], claims: ReadonlySet<number>, minConfi
     return cues;
 }
 
-export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?: ClipTranscript) {
+export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?: ClipTranscript, options: {actions?: readonly DialogueActionContext[]} = {}) {
     const words = transcript?.words ?? [];
     const duration = transcript?.durationSeconds ?? 0;
     // All tokens from a Whisper word share its observed span. Never interpolate character timestamps.
     let observedEnd = 0;
+    let invalidWord = false;
     const axis: Atom[] = words.flatMap((w, ordinal) => {
-        if (typeof w.word !== "string" || !Number.isFinite(w.start) || !Number.isFinite(w.end)
-            || !(w.start >= 0 && w.end > w.start && w.end <= duration + 0.15)) return [];
+        if (!w || typeof w.word !== "string" || !Number.isFinite(w.start) || !Number.isFinite(w.end)
+            || !(w.start >= 0 && w.end > w.start && w.end <= duration + 0.15)) {
+            invalidWord = true; return [];
+        }
         observedEnd = Math.max(observedEnd, w.end);
         return tokens(w.word).map(token => ({ token, ordinal, word: w.word, start: w.start, end: w.end, observedEnd, confidence: w.probability }));
     });
-    const uncertain = !axis.length || !(duration > 0) || (transcript?.noSpeechProbability ?? 1) > 0.5
-        || axis.some((a, i) => i > 0 && a.start < axis[i - 1].start);
+    const uncertain = invalidWord || !axis.length || !Number.isFinite(duration) || !(duration > 0)
+        || !Number.isFinite(transcript?.noSpeechProbability) || (transcript?.noSpeechProbability ?? 1) < 0 || (transcript?.noSpeechProbability ?? 1) > 0.5
+        || axis.some((a, i) => !Number.isFinite(a.confidence) || a.confidence < 0 || a.confidence > 1 || i > 0 && a.start < axis[i - 1].start);
+    const absentAudio = transcript?.audioTrack === "absent" && Number.isFinite(duration) && duration > 0;
     const claims = new Set<number>();
     const lines = script.map(l => ({ ...l,
         status: "inconclusive" as Status, heardStart: null as number | null, heardEnd: null as number | null, heardText: "", reviewCues: [] as DialogueReviewCue[], message: "" }));
@@ -180,7 +229,7 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
     }
     for (const [i, s] of script.entries()) {
         const l = lines[i], m = assigned.get(i);
-        if (transcript?.audioTrack === "absent" && duration > 0) {
+        if (absentAudio) {
             if (!s.crossBoundary) { l.status = "suspected_omission"; l.message = "归档视频没有音频流，无法包含计划台词"; }
             else l.message = "归档视频没有音频流，但台词跨 Clip，需核对邻段";
             continue;
@@ -232,24 +281,33 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
             expected.has(word.token) && word.end >= from - 0.5 && word.start <= to + 0.75);
         for (const { index } of overlapping) ambiguousClaims.add(index);
     }
-    const unmatchedSpeech = !uncertain && noCrossBoundary
-        ? allMatched ? unmatchedSpeechCues(axis, claims)
-            : unmatchedSpeechCues(axis, ambiguousClaims, 0.45, 2)
+    const repeatedShort = new Set(lines.filter(line=>["matched","timing_mismatch"].includes(line.status))
+        .map(line=>tokens(line.text)).filter(value=>value.length===1).map(value=>value[0]!));
+    const unmatchedSpeech = !absentAudio && !uncertain && noCrossBoundary
+        ? allMatched ? unmatchedSpeechCues(axis, claims, repeatedShort)
+            : unmatchedSpeechCues(axis, ambiguousClaims, repeatedShort, 0.45, 2)
         : [];
     // A complete text match does not clear substantial residual, low-confidence speech.
     // Keep it review-only (inconclusive) without creating a paid repair evidence token.
     // Words sharing one ASR time span with a matched token stay ambiguous.
     const claimedOrdinals = new Set([...claims].map(index => axis[index].ordinal));
-    const unclaimedSpeech = axis.some(word => !claimedOrdinals.has(word.ordinal) && word.end - word.start >= 0.3 && word.confidence >= 0.35);
-    const uncertainResidual = allMatched && !unmatchedSpeech.length && unclaimedSpeech;
+    // A word that includes both matched and residual characters must be reviewed
+    // as a whole word. Character timestamps cannot be invented to isolate a syllable.
+    const overlappingResidual = [...new Map(axis.flatMap((word,index) =>
+        !claims.has(index) && claimedOrdinals.has(word.ordinal) && word.confidence >= 0.35
+            ? [[word.ordinal,word] as const] : [])).values()];
+    const substantialResidual=(word:Atom)=>word.end-word.start>=0.3&&word.confidence>=0.35
+        || word.end-word.start>=0.08&&word.confidence>=0.85;
+    const unclaimedSpeech = axis.some(word => !claimedOrdinals.has(word.ordinal) && substantialResidual(word));
+    const uncertainResidual = !absentAudio && allMatched && (overlappingResidual.length > 0 || !unmatchedSpeech.length && unclaimedSpeech);
     // A silent plan is never evidence of a silent output. A confident unexpected utterance
     // is a review cue, not a proof of a generated extra line. Only a valid recognition
     // result with no word/text evidence, or a confirmed absent audio stream, can clear it.
     const validNoSpeech = Boolean(transcript && Number.isFinite(duration) && duration > 0
-        && (transcript.audioTrack === "absent" || (words.length === 0 && !transcript.text?.trim()
-            && Number.isFinite(transcript.noSpeechProbability))));
+        && (absentAudio || (words.length === 0 && !transcript.text?.trim()
+            && Number.isFinite(transcript.noSpeechProbability) && transcript.noSpeechProbability >= 0 && transcript.noSpeechProbability <= 1)));
     const silenceNote = !lines.length
-        ? transcript?.audioTrack === "absent" ? "本段无计划台词，且归档视频经探测没有音频流。"
+        ? absentAudio ? "本段无计划台词，且归档视频经探测没有音频流。"
             : unmatchedSpeech.length ? "本段没有计划台词，但转录发现未安排的人声候选，请按时间回听。"
             : validNoSpeech ? "本段没有计划台词，ASR 未识别到人声；不等同于确认原声完全静音。"
             : "本段没有计划台词，但缺少足够的原声识别证据，需回听核对。"
@@ -258,7 +316,74 @@ export function compareClipDialogue(script: ClipDialoguePlanLine[], transcript?:
         : !lines.length ? validNoSpeech ? "no_dialogue" : "inconclusive"
         : lines.some(l => l.status === "inconclusive") || uncertainResidual ? "inconclusive" : "matched";
     const residualNote = uncertainResidual && lines.length ? "另有置信度不足的未对齐转录内容，请回听原声。" : "";
-    return { status, lines, note: silenceNote + residualNote + note, unmatchedSpeech };
+    const assessment:DialogueAssessment = {
+        state: absentAudio ? "verified_no_audio" : !transcript ? "not_checked" : status === "review" ? "asr_review"
+            : status === "matched" ? "asr_matched" : status === "no_dialogue" ? "no_dialogue_detected" : "insufficient",
+        source: absentAudio ? "ffprobe" : transcript ? "asr" : "none",
+        humanListening:false,listenedIssueCount:0,allIssuesReviewed:false,
+    };
+    const issues:DialogueIssue[]=[];
+    const event = (value:Omit<DialogueIssue,"id"|"reviewed">) => issues.push(makeDialogueIssue(value));
+    const range = (start:number|null,end:number|null):[number|null,number|null] => {
+        if (start === null || end === null || !Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(duration) || duration <= 0) return [null,null];
+        const a=Math.max(0,start), b=Math.min(duration,end);
+        return b>a && a<duration ? [a,b] : [null,null];
+    };
+    const timed = (kind:DialogueIssueKind,certainty:DialogueIssue["certainty"],s:number|null,e:number|null,message:string,extra:Partial<Pick<DialogueIssue,"lineId"|"text"|"expectedText">>={})=>{
+        const [start,end]=range(s,e);event({kind,certainty,start,end,message,...extra});
+    };
+    if(absentAudio && lines.length) timed("missing_audio","confirmed",0,duration,
+        "FFprobe 确认视频没有音轨；计划对白需核对，跨段台词仍需邻段证据。");
+    for (const line of lines) {
+        const expectedFrom=line.expectedStart??line.shotStart, expectedTo=line.expectedEnd??line.shotEnd;
+        const common={lineId:line.id,expectedText:line.text,...(line.heardText?{text:line.heardText}:{})};
+        if (line.status==="suspected_omission" && !absentAudio)
+            timed("omission","suspected",expectedFrom,expectedTo,line.message,common);
+        if (line.status==="suspected_truncation")
+            timed("truncation","suspected",line.heardStart,duration,line.message,common);
+        if (line.status==="timing_mismatch")
+            timed("timing","suspected",line.heardStart,line.heardEnd,line.message,common);
+        if (line.status==="inconclusive")
+            timed("uncertain_speech","insufficient",line.heardStart??expectedFrom,line.heardEnd??expectedTo,line.message,common);
+        for(const cue of line.reviewCues)
+            timed("gap","suspected",cue.start,cue.end,"ASR 匹配到整句，但相邻词间隔较长；需回听，不等同于声学断句。",common);
+    }
+    const normalized = (text:string)=>tokens(text).join("\u0000");
+    const plannedTokens=new Set(script.map(line=>normalized(line.text)));
+    for(const cue of unmatchedSpeech) {
+        const heard=normalized(cue.text);
+        const repeated=heard && plannedTokens.has(heard) && lines.find(line=>["matched","timing_mismatch"].includes(line.status) && normalized(line.text)===heard);
+        // Compare token boundaries and exact authored terms only, not fuzzy
+        // homophones. The result is a candidate for listening, never attribution.
+        const clause = repeated ? undefined : (options.actions??[]).filter(action=>cue.end>=action.start-0.5 && cue.start<=action.end+0.5)
+            .flatMap(action=>action.text.split(/[，。；！？、：\n,.!?;:]+/u).filter(Boolean))
+            .find(text => {
+                const candidate=normalized(text);
+                if(!heard || plannedTokens.has(heard))return false;
+                if(candidate===heard)return tokens(cue.text).length>=2;
+                return tokens(cue.text).length>=4 && ("\u0000"+candidate+"\u0000").includes("\u0000"+heard+"\u0000");
+            });
+        timed(repeated?"repeated_speech":clause?"action_readout":"extra_speech","suspected",cue.start,cue.end,
+            repeated?"疑似计划台词被额外朗读；重复候选需回听确认。":clause?"未对齐的识别内容与正式动作/画面描述字面重合；需回听确认是否误读。":"存在未对齐的语音候选，请回听，不等同于确认额外朗读。",
+            {text:cue.text,...(repeated?{expectedText:repeated.text,lineId:repeated.id}:clause?{expectedText:clause.slice(0,300)}:{})});
+    }
+    if (!uncertain && !absentAudio && noCrossBoundary) for (const word of overlappingResidual)
+        timed("uncertain_speech","insufficient",word.start,word.end,"同一 ASR 词同时包含已匹配与未匹配字符，无法定位独立语音；请回听整词。",{text:word.word});
+    if (!uncertain && uncertainResidual && !overlappingResidual.length) {
+        const residual = [...new Map(axis.filter(word=>!claimedOrdinals.has(word.ordinal)&&substantialResidual(word)).map(word=>[word.ordinal,word])).values()];
+        for(const word of residual)timed("uncertain_speech","insufficient",word.start,word.end,"低置信未对齐内容，不能据此确认漏读或多读。",{text:word.word});
+    }
+    if(!lines.length && status==="inconclusive" && !issues.length)
+        timed("uncertain_speech","insufficient",0,duration,"缺少可信的转录证据，请回听原声。");
+    return { status, lines, note: silenceNote + residualNote + note, unmatchedSpeech, assessment, issues };
+}
+
+export function restrictDialogueAssessment(report: ReturnType<typeof compareClipDialogue>) {
+    // Source/assembly mismatch is review scope, not a new ASR problem. Preserve
+    // the measured cues while avoiding a quality pass on the wrong authored clock.
+    if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+    if (report.assessment.state !== "verified_no_audio" && report.assessment.state !== "not_checked") report.assessment.state = "insufficient";
+    return report;
 }
 
 /** Localise only explicit ASR issues or measured assembly discrepancies to the
@@ -278,6 +403,6 @@ export function finalDialogueRepairTargets(timing: NonNullable<ReturnType<typeof
         range(line.heardStart, line.heardEnd);
         for (const cue of line.reviewCues) range(cue.start,cue.end);
     }
-    for (const cue of report.unmatchedSpeech) range(cue.start,cue.end);
+    for (const issue of report.issues) range(issue.start,issue.end);
     return timing.windows.filter(window=>ids.has(window.targetId)).map(window=>window.targetId);
 }

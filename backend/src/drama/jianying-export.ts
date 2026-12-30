@@ -584,7 +584,8 @@ export function buildJianyingCaptions(
 // 导出计划与流式 ZIP
 // ---------------------------------------------------------------------------
 
-export type JianyingExportMedia = { path: string; filePath: string; bytes: number; fileName: string; sha256: string; storageKey: string };
+export type JianyingExportMedia = { path: string; filePath: string; bytes: number; fileName: string; sha256: string; storageKey: string;
+    targetId?: string; shotIds?: string[]; durationMs?: number; durationEstimated?: boolean; stale?: boolean };
 
 export type JianyingExportPlan = {
     preview: DramaJianyingDraftPreview;
@@ -602,7 +603,7 @@ export type JianyingExportPlan = {
 /** 把一集的可导出媒体读成占位符已替换的草稿 + 字幕计划；不写 ZIP、不访问用户本机草稿目录。 */
 export function makeJianyingExportPlan(input: {
     preview: DramaJianyingDraftPreview;
-    segments: Array<{ shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; mimeType?: string | null; width?: number | null; height?: number | null } | null }>;
+    segments: Array<{ id?: string; shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; mimeType?: string | null; width?: number | null; height?: number | null } | null }>;
     source: unknown;
     sourceHash: string;
     title: string;
@@ -653,7 +654,8 @@ export function makeJianyingExportPlan(input: {
             if (endUs > startUs) spans.set(shotId, { startUs: cursorUs + startUs, durationUs: endUs - startUs });
         }
         media.push({ path: `jianying/${name}/${JIANYING_MATERIALS_DIR}/${fileName}`, filePath: m.filePath, bytes: m.bytes,
-            fileName, sha256: String(m.sha256 || ""), storageKey });
+            fileName, sha256: String(m.sha256 || ""), storageKey, targetId: segInput.id,
+            shotIds: [...segInput.shotIds], durationMs: seg.durationMs, durationEstimated: seg.durationEstimated, stale: seg.stale });
         cursorUs += durationUs;
     });
 
@@ -724,14 +726,25 @@ export class JianyingZipWriter {
         for (const waiter of waiters) waiter();
     }
 
-    async addFile(path: string, filePath: string) {
+    async addFile(path: string, filePath: string, expected?: { bytes: number; sha256: string }) {
         const file = new ZipPassThrough(path);
         this.archive.add(file);
+        const hash = crypto.createHash("sha256");
+        let bytes = 0;
         for await (const chunk of createReadStream(filePath)) {
+            hash.update(chunk as Buffer); bytes += (chunk as Buffer).length;
             if (this.paused) await new Promise<void>(resolve => this.drainWaiters.push(resolve));
             file.push(Uint8Array.from(chunk as Buffer), false);
         }
+        const actual = hash.digest("hex");
+        if (expected && (bytes !== expected.bytes || /^[a-f0-9]{64}$/i.test(expected.sha256) && actual !== expected.sha256.toLowerCase())) {
+            this.terminate();
+            // The route handles the streaming failure. Never issue a successful ZIP manifest.
+            await this.done.catch(() => undefined);
+            throw new JianyingExportBlockedError("导出期间选片归档内容发生变化", "JIANYING_MEDIA_CHANGED");
+        }
         file.push(new Uint8Array(0), true);
+        return actual;
     }
 
     async end() {
@@ -751,7 +764,8 @@ export async function writeJianyingExport(plan: JianyingExportPlan, writer: Jian
         writer.addText(`jianying/${plan.draft.name}/${fileName}`, content);
     }
     for (const [path, content] of Object.entries(plan.subtitleFiles)) writer.addText(path, content);
-    for (const item of plan.media) await writer.addFile(item.path, item.filePath);
+    const exportedDigests = new Map<string, string>();
+    for (const item of plan.media) exportedDigests.set(item.path, await writer.addFile(item.path, item.filePath, item));
     const manifest = {
         contract: "jianying-export-v1",
         revision: plan.preview.revision,
@@ -765,7 +779,11 @@ export async function writeJianyingExport(plan: JianyingExportPlan, writer: Jian
             missingSegments: plan.preview.missingSegments, staleSegments: plan.preview.staleSegments,
             captionCount: plan.preview.captionCount, mediaBytes: plan.preview.mediaBytes,
         },
-        media: plan.media.map(item => ({ path: item.path, storageKey: item.storageKey, sha256: item.sha256, bytes: item.bytes })),
+        media: plan.media.map(item => ({ path: item.path, storageKey: item.storageKey, sha256: exportedDigests.get(item.path),
+            archivedSha256: /^[a-f0-9]{64}$/i.test(item.sha256) ? item.sha256 : null,
+            archiveVerified: /^[a-f0-9]{64}$/i.test(item.sha256) && exportedDigests.get(item.path) === item.sha256.toLowerCase(),
+            bytes: item.bytes, targetId: item.targetId, shotIds: item.shotIds, durationMs: item.durationMs,
+            durationEstimated: item.durationEstimated, inputOutdated: item.stale })),
         subtitles: { captionCount: plan.captionCount, calibrated: plan.calibrationApplied },
         warnings: [...plan.warnings, ...plan.preview.warnings],
     };

@@ -2,7 +2,9 @@ import { useRef,useState } from "react";
 import { App, Input, Modal, Popconfirm } from "antd";
 import {useConfigStore} from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
-import { backendMediaUrl, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, fetchDirectorVisualRepairDraft, saveDirectorVisualRepairEdit, type DirectorPromptReport,type DirectorVisualDecision,type DirectorReviewImage } from "@/services/backend-api";
+import { backendMediaUrl, backendVideoPosterUrl, fetchStudioSubmissionReceipt, saveDirectorVisualReview, inspectDirectorVideo, repairDirectorVisualSegment, fetchDirectorVisualRepairDraft, saveDirectorVisualRepairEdit, type DirectorPromptReport,type DirectorVisualDecision,type DirectorReviewImage, type StudioSubmissionReceipt } from "@/services/backend-api";
+import { StudioSubmissionDetail } from "./studio-submission-detail";
+import { useQuery } from "@tanstack/react-query";
 const purposeText:Record<string,string>={identity:"身份/面容",body:"体型",clothing:"服装",wardrobe:"服装",environment:"环境",scene:"场景",motion:"动作",composition:"构图",prop:"道具",expression:"表情",
     character_identity:"身份参考",character_turnaround:"形体参考",motion_reference:"动作参考",blocking:"构图参考",keyframe:"关键帧",storyboard:"分镜图",style:"风格",palette:"色彩"};
 const comparisonText={same:"相同",different:"不同",unavailable:"无法核实"};
@@ -16,7 +18,7 @@ function ReviewImages({images}:{images:DirectorReviewImage[]}){
             {ref.purpose?.length?ref.purpose.map(p=>purposeText[p]||p).join("、"):purposeText[ref.role]||ref.role}</p>
     </figure>)}</div>;
 }
-export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,onRepairQueued}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onEditSaved?:()=>void;onRepairQueued?:()=>void}){
+export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,onRepairQueued,onLocateSample}:{episodeId:string;dramaId?:string|null;clip:DirectorPromptReport["clips"][number];onSaved:()=>void;onEditSaved?:()=>void;onRepairQueued?:()=>void;onLocateSample?:(milliseconds:number)=>void}){
     const {message}=App.useApp();
     const [note,setNote]=useState("");
     const [saving,setSaving]=useState(false);
@@ -31,9 +33,17 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
     const pending=useRef<{operationId:string;key:string}|undefined>(undefined);
     const decisionLabel={consistent:"抽样观察一致",needs_repair:"需局部返修",uncertain:"无法确定","not_reviewed":"未审核"};
     const basis=clip.reviewBasis;
+    const mediaOnly=clip.reviewScope?.level==="media_only";
+    const video=clip.selectedVideo;
+    const [compareOpen,setCompareOpen]=useState(false);
+    const comparison=useQuery({queryKey:["studio-visual-submission-review",episodeId,clip.targetId,basis,video?.storageKey,video?.sha256,video?.generationLogId,video?.selectedGenerationLogId,video?.reviewSelectionId],enabled:compareOpen&&!!video,refetchOnWindowFocus:false,retry:false,
+        queryFn:({signal})=>fetchStudioSubmissionReceipt(episodeId,clip.targetId,signal)});
+    const raw=comparison.data;
+    const receipt:StudioSubmissionReceipt|null=raw&&raw.targetId===clip.targetId&&(!video||raw.storageKey===video.storageKey&&((raw.selectedGenerationLogId!==undefined?raw.selectedGenerationLogId:raw.generationLogId)||"")===((video.selectedGenerationLogId!==undefined?video.selectedGenerationLogId:video.generationLogId)||"")&&(!raw.sha256||raw.sha256===video.sha256))?raw:null;
+    const compareError=comparison.error?.message||(raw&&!receipt?"所读原任务已不对应此选片，请刷新质量证据。":"");
     const submission=clip.selectedVideo?.submissionEvidence;
     const save=async(decision:DirectorVisualDecision)=>{
-        if(!basis||!note.trim()||saving)return;
+        if(!basis||!note.trim()||saving||mediaOnly&&decision==="consistent")return;
         const key=JSON.stringify([basis,decision,note.trim()]);
         if(!pending.current||pending.current.key!==key)pending.current={key,operationId:nanoid()};
         setSaving(true);
@@ -79,6 +89,11 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
         finally{setRepairing(false);}
     };
     return <div className="mt-2 space-y-2 rounded border border-border p-2 text-xs" data-studio-visual-review>
+        {clip.reviewScope&&<p className="text-muted-foreground">{clip.reviewScope.level==="current_references"?"可对照当前已核实参考":mediaOnly?"仅有本段视频抽样依据，无法核实人物/服装等参考一致性":"缺少可绑定抽样证据"}{clip.reviewScope.reason?" · "+clip.reviewScope.reason:""}</p>}
+        <StudioVisualSamples clip={clip} onLocateSample={onLocateSample}/>
+        {video&&<button type="button" onClick={()=>setCompareOpen(true)} className="rounded border border-border px-2 py-1">对照当前正文 / 原任务正文</button>}
+        <StudioSubmissionDetail open={compareOpen} onClose={()=>setCompareOpen(false)} loading={comparison.isFetching}
+            error={compareError} preview={null} receipt={comparison.isFetching?null:receipt} onCopy={()=>{}} />
         <p>人工抽样审核：{decisionLabel[clip.visualReview]}</p>
         {clip.visualReceipt&&<p className="break-words text-muted-foreground">{clip.visualReceipt.note}</p>}
         {clip.repairEdit&&<p className="text-muted-foreground">已保存定向返修 · {clip.repairEdit.note}（原选片已保留）</p>}
@@ -98,12 +113,19 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
                 {submission.orderedImageComparison==="different"&&<p className="text-amber-600 dark:text-amber-300">图序可能包含尾帧、合成分镜或后续换图；有差异不代表生成错误。</p>}
                 {submission.images.length?<ReviewImages images={submission.images}/>:<p className="text-muted-foreground">没有已记录参考图</p>}</>:<p className="text-muted-foreground">缺少可确认的原始提交回执。</p>}
         </details>}
-        {basis?<details><summary className="cursor-pointer">对照当前真实参考图，并记录观察</summary>
+        {basis?<details><summary className="cursor-pointer">{mediaOnly?"查看抽样画面并记录问题":"对照当前真实参考图，并记录观察"}</summary>
             <ReviewImages images={clip.reviewReferences||[]}/>
-            <p className="my-2 text-muted-foreground">下方观察对照当前创作目标；如原始输入不同，请先核对上面的原始记录。仅保存人工抽样观察，不自动确认成片、改稿或生成。</p>
+            <p className="my-2 text-muted-foreground">{mediaOnly?"本次只有抽样画面证据，可以记录问题或注明不确定；不能确认角色/参考图一致。":"下方观察对照当前创作目标；如原始输入不同，请先核对上面的原始记录。"}仅保存人工抽样观察，不自动确认成片、改稿或生成。</p>
             {clip.modelObservation&&<div className="rounded border border-border p-2 space-y-1">
                 <p>模型抽样观察 · {clip.modelObservation.model} · {({consistent_in_samples:"抽样未见明显冲突",possible_mismatch:"可能不一致",uncertain:"无法确定"} as Record<string,string>)[clip.modelObservation.observation.verdict]||"未知"}</p>
-                {clip.modelObservation.observation.observations.map((item,i)=><p key={i}>抽样 {item.sampleIndex+1} · {item.referenceIndex==null?"无指定图":`图 ${item.referenceIndex}`}：{item.note}</p>)}
+                {clip.modelObservation.observation.observations.map((item,i)=>{
+                    const ms=clip.modelObservation?.sampleTimesMs?.[item.sampleIndex];
+                    const reference=clip.modelObservation?.referenceEvidence?.find(e=>e.referenceIndex===item.referenceIndex);
+                    return <div key={i}>
+                        <p>抽样 {item.sampleIndex+1}{ms==null?"":` · 请求位置 ${(ms/1000).toFixed(2)}s`} · {item.referenceIndex==null?"无指定图":`图 ${item.referenceIndex}`}{reference?`（${reference.source==="historical"?"原任务":reference.source==="current"?"当前":"原任务及当前"}）`:""}：{item.note}</p>
+                        {ms!=null&&onLocateSample&&<button type="button" className="underline underline-offset-2" onClick={()=>onLocateSample(ms)}>定位本段时间点</button>}
+                    </div>;
+                })}
                 {clip.modelObservation.observation.limitations.map((item,i)=><p key={i} className="text-muted-foreground">{item}</p>)}
             </div>}
             {!clip.modelObservation&&<Popconfirm title="调用当前视觉文本模型分析本段？" description={`将本段参考图与抽样帧发送给当前模型 ${model||"未选择"}，可能使用模型额度；不会生成或修改视频。`} onConfirm={()=>void inspect()}>
@@ -111,7 +133,26 @@ export function StudioVisualReview({episodeId,dramaId,clip,onSaved,onEditSaved,o
             </Popconfirm>}
 
             <Input.TextArea rows={2} value={note} maxLength={2000} onChange={e=>setNote(e.target.value)} placeholder="描述实际观察依据与问题" />
-            <div className="mt-2 flex flex-wrap gap-2">{(["consistent","needs_repair","uncertain"] as const).map(decision=><button key={decision} type="button" className="rounded border border-border px-2 py-1 disabled:opacity-50" disabled={saving||!note.trim()} onClick={()=>void save(decision)}>{decisionLabel[decision]}</button>)}</div>
+            <div className="mt-2 flex flex-wrap gap-2">{(["consistent","needs_repair","uncertain"] as const).map(decision=><button key={decision} type="button" className="rounded border border-border px-2 py-1 disabled:opacity-50" disabled={saving||!note.trim()||mediaOnly&&decision==="consistent"} onClick={()=>void save(decision)}>{decisionLabel[decision]}</button>)}</div>
         </details>:<p className="text-muted-foreground">当前选片或参考图未取得可绑定的归档证据，暂不能记录一致性判断。</p>}
     </div>;
+}
+
+/** Shared archived-video sampling surface for shot and final review. The displayed times are requests, not proof of a full-frame review. */
+function StudioVisualSamples({clip,onLocateSample}:{clip:DirectorPromptReport["clips"][number];onLocateSample?:(milliseconds:number)=>void}){
+    const video=clip.selectedVideo;
+    const [open,setOpen]=useState(false);
+    if(!video?.sha256||!video.sampleTimesMs.length)return null;
+    const media=video.sha256;
+    return <details className="rounded border border-border p-2" onToggle={e=>setOpen(e.currentTarget.open)}>
+        <summary className="cursor-pointer">查看实际归档视频抽样 · {video.sampleTimesMs.length} 帧</summary>
+        <p className="mt-1 text-muted-foreground">按媒体首尾及正式镜头附近请求取样，不能代替逐帧审核。{video.submitted?.model?` · ${video.submitted.model}`:""}</p>
+        {open&&<div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {video.sampleTimesMs.map(ms=><figure key={ms}>
+                <img loading="lazy" className="aspect-video w-full rounded bg-black object-contain" alt={`请求时间 ${(ms/1000).toFixed(2)} 秒预览`}
+                    src={backendVideoPosterUrl(video.storageKey,ms/1000)+`&reviewSha256=${media}`} />
+                <figcaption className="text-muted-foreground">{onLocateSample?<button type="button" className="underline" onClick={()=>onLocateSample(ms)}>{(ms/1000).toFixed(2)}s · 定位</button>:`${(ms/1000).toFixed(2)}s`}</figcaption>
+            </figure>)}
+        </div>}
+    </details>;
 }

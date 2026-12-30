@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { nanoid } from "nanoid";
 import { App, Button, Modal } from "antd";
 import { AudioLines } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -24,11 +25,25 @@ type AuditLine = PlanLine & {
     message: string;
 };
 
-type AuditReport = {
+export type DialogueAuditAssessment = {
+    state: "not_checked" | "insufficient" | "asr_review" | "asr_matched" | "no_dialogue_detected" | "verified_no_audio";
+    humanListening: boolean;
+    source: "none" | "asr" | "ffprobe";
+    listenedIssueCount?:number; allIssuesReviewed?:boolean;
+};
+export type DialogueAuditIssue = {
+    id?:string; reviewed?: {decision:"confirmed"|"false_positive"|"uncertain";reviewedAt:string;source?:"human_listening_review"};
+    kind: "missing_audio" | "omission" | "truncation" | "timing" | "gap" | "extra_speech" | "repeated_speech" | "action_readout" | "uncertain_speech";
+    certainty: "confirmed" | "suspected" | "insufficient";
+    start: number | null; end: number | null; lineId?: string; text?: string; expectedText?: string; message: string;
+};
+export type AuditReport = {
     status: "matched" | "review" | "inconclusive" | "no_dialogue";
     lines: AuditLine[];
     note: string;
     unmatchedSpeech?: (TimeWindow & { text: string })[];
+    assessment?: DialogueAuditAssessment;
+    issues?: DialogueAuditIssue[];
 };
 
 type AuditResponse = {
@@ -38,6 +53,7 @@ type AuditResponse = {
     taskId?: string;
     storageKey?: string;
     generationLogId?: string;
+    verifiedSha256?:string;
     sourceHash?: string;
     revision?: number;
     plan?: PlanLine[];
@@ -54,6 +70,39 @@ const lineLabels: Record<AuditLine["status"], string> = {
 const reportLabels: Record<AuditReport["status"], string> = {
     matched: "dialogueAudit.matched", review: "dialogueAudit.review", inconclusive: "dialogueAudit.inconclusive", no_dialogue: "dialogueAudit.noDialogue",
 };
+/** Return only a measured replay window. Never invent a timestamp for missing evidence. */
+export function dialogueIssueWindow(issue: DialogueAuditIssue): TimeWindow | undefined {
+    return issue.start != null && issue.end != null && Number.isFinite(issue.start) && Number.isFinite(issue.end) && issue.start >= 0 && issue.end > issue.start
+        ? {start: issue.start, end: issue.end} : undefined;
+}
+export function DialogueIssueList({report, onListen, disabled, onReview}: {report?:AuditReport; onListen:(window:TimeWindow)=>void;disabled?:boolean;onReview?:(issue:DialogueAuditIssue,decision:NonNullable<DialogueAuditIssue["reviewed"]>["decision"])=>void}) {
+    const {t}=useTranslation();
+    if (!report) return null;
+    if (report.issues == null) return <>{report.unmatchedSpeech?.map((cue,i)=><div key={i} className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+        <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech",{start:cue.start.toFixed(2),end:cue.end.toFixed(2)})}：{cue.text}</p>
+        <Button size="small" disabled={disabled} onClick={()=>onListen(cue)}>{t("dialogueAudit.listenGap")}</Button>
+    </div>)}</>;
+    return <div className="space-y-1" data-studio-dialogue-issues>
+        {report.assessment&&<p className="text-xs text-muted-foreground">{t("qualityReview.audio."+report.assessment.state)} · {t(report.assessment.humanListening?"qualityReview.someHumanListening":"qualityReview.notHumanListening")}</p>}
+        {report.issues.map((issue,i)=>{
+            const window=dialogueIssueWindow(issue);
+            return <div key={i} className="flex items-start justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
+                <div className="min-w-0 break-words"><p>{t("qualityReview.certainty."+issue.certainty)} · {t("qualityReview.issue."+issue.kind)}{window&&` · ${window.start.toFixed(2)}–${window.end.toFixed(2)}s`}</p>
+                    <p className="text-muted-foreground">{issue.message}</p>
+                    {issue.expectedText&&<p>{t("qualityReview.expected")}: {issue.expectedText}</p>}
+                    {issue.text&&<p>{t("qualityReview.observed")}: {issue.text}</p>}
+                    {issue.reviewed&&<p>{t("qualityReview.reviewRecorded")}: {t("qualityReview.reviewDecision."+issue.reviewed.decision)}</p>}
+                    {onReview&&issue.id&&window&&<div className="mt-1 flex flex-wrap gap-1">
+                        {(["confirmed","false_positive","uncertain"] as const).map(decision=><Button key={decision} size="small" disabled={disabled} onClick={()=>onReview(issue,decision)}
+                            aria-pressed={issue.reviewed?.decision===decision}>{t("qualityReview.reviewDecision."+decision)}</Button>)}
+                    </div>}
+
+                </div>
+                {window&&<Button size="small" disabled={disabled} onClick={()=>onListen(window)}>{t("dialogueAudit.listen")}</Button>}
+            </div>;
+        })}
+    </div>;
+}
 const fmtTime = (time: number | null) => time == null ? "—" : `${time.toFixed(1)} 秒`;
 // A source hash identifies the actual dialogue. Workflow-only edits can advance
 // the production revision without invalidating playback evidence.
@@ -94,6 +143,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
     const [report, setReport] = useState<AuditReport>();
     const [playbackError, setPlaybackError] = useState("");
     const [archiveBlocked, setArchiveBlocked] = useState(false);
+    const [verifiedSha,setVerifiedSha]=useState<string>();
     const [error, setError] = useState("");
     const clipKey = keyFor(episodeId, clip, sourceHash, revision);
     const changed = Boolean(opened && clipKey !== openedKey);
@@ -116,6 +166,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
         setOpened(undefined);
         setOpenedKey(null);
         setArchiveBlocked(false);
+        setVerifiedSha(undefined);
         clearPlayback();
         setPlaybackError("");
         setPlan(undefined);
@@ -130,6 +181,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
         setOpened(clip);
         setOpenedKey(clipKey);
         setArchiveBlocked(false);
+        setVerifiedSha(undefined);
         clearPlayback();
         setPlaybackError("");
         setPlan(undefined);
@@ -153,6 +205,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                 }
                 const blocked = ["archive_missing", "archive_changed"].includes(result.reason || "");
                 setArchiveBlocked(blocked);
+                setVerifiedSha(!blocked&&result.state==="ready"?result.verifiedSha256:undefined);
                 if (blocked) {
                     video.current?.pause();
                     clearPlayback();
@@ -257,7 +310,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                         <Button size="small" disabled={!clip} onClick={() => void start()}>{t("dialogueAudit.recheckCurrent")}</Button>
                     </div>
                     : <div className="space-y-3">
-                        {!archiveBlocked && <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
+                        {!archiveBlocked && <video key={verifiedSha||opened.storageKey} ref={video} src={backendMediaUrl(opened.storageKey)+(verifiedSha?`&reviewSha256=${verifiedSha}`:"")} controls playsInline preload="metadata"
                             className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
                              onPlay={event => watchPlayback(event.currentTarget)}
                              onTimeUpdate={event => enforcePlaybackEnd(event.currentTarget)}
@@ -278,12 +331,7 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
                                 <div className="text-sm font-semibold">{t(report ? reportLabels[report.status] : displayLines.length ? "dialogueAudit.planned" : "dialogueAudit.noDialogue")}</div>
                                 {report?.note ? <p className="text-xs text-muted-foreground">{report.note}</p> : null}
                                 {report?.status === "no_dialogue" ? <p className="text-xs text-muted-foreground">{t("dialogueAudit.noDialogueCaveat")}</p> : null}
-                                {report?.unmatchedSpeech?.map((cue, index) => (
-                                    <div key={index} className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
-                                        <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}：{cue.text}</p>
-                                        <Button size="small" onClick={() => listen(cue)}>{t("dialogueAudit.listenGap")}</Button>
-                                    </div>
-                                ))}
+                                <DialogueIssueList report={report} onListen={listen} disabled={archiveBlocked} />
                                 <ol className="max-h-72 space-y-1.5 overflow-y-auto">
                                     {displayLines.map((line, index) => {
                                         const window = dialogueLineWindow(line);
@@ -324,10 +372,10 @@ function StudioSingleDialogueAudit({ episodeId, clip, pausePreview, sourceHash, 
 }
 
 export type EpisodeSegmentAudit = {
-    targetId: string; storageKey: string; generationLogId?: string;
+    targetId: string; storageKey: string; generationLogId?: string; verifiedSha256?:string;reviewBasis?:string;
     plan: PlanLine[]; report?: AuditReport; segmentNumber?: number; reason?: string; affectedTargetIds?: string[]; repairEvidence?: {taskId:string;evidenceToken:string};
 };
-type EpisodeAuditResponse = {
+export type EpisodeAuditResponse = {
     canStart?: boolean;
     ok: true;
     state: "pending" | "ready" | "unavailable";
@@ -370,6 +418,9 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     const pendingListen = useRef<TimeWindow | null>(null);
     const [opened, setOpened] = useState(false);
     const [receiptRevision, setReceiptRevision] = useState<number>();
+    const [receiptTask,setReceiptTask]=useState<string>();
+    const [reviewing,setReviewing]=useState(false);
+    const reviewingRef=useRef(false);
     const liveRevision = useRef(revision); liveRevision.current = revision;
     const repairCurrent = revision != null && receiptRevision === revision;
     const [mode, setMode] = useState<"segments" | "final">("segments");
@@ -486,6 +537,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         setTechnical(undefined);
         setOpenedKey(scopeKey(nextMode));
         setReceiptRevision(undefined);
+        setReceiptTask(undefined);
         setSegments([]);
         video.current?.pause();
         clearPlayback();
@@ -512,6 +564,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                     return false;
                 }
                 setReceiptRevision(result.revision);
+                setReceiptTask(result.taskId);
                 setState(result.state);
                 setMessage(result.message || "");
                 setTotal(result.total ?? clips.length);
@@ -561,6 +614,27 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         }
     }
 
+    async function reviewIssue(segment:EpisodeSegmentAudit,issue:DialogueAuditIssue,decision:NonNullable<DialogueAuditIssue["reviewed"]>["decision"]){
+        if(changed||!repairCurrent||mode!=="segments"||state!=="ready"||!receiptTask||!segment.reviewBasis||!issue.id||reviewingRef.current)return;
+        const scope=liveScope.current,rev=liveRevision.current;
+        const taskId=receiptTask;
+        const path=`/drama/episodes/${encodeURIComponent(episodeId)}`;
+        reviewingRef.current=true;setReviewing(true);
+        try {
+            await request("POST",`${path}/clips/${encodeURIComponent(segment.targetId)}/dialogue-audit/review`,
+                {taskId,reviewBasis:segment.reviewBasis,issueId:issue.id,decision,operationId:nanoid()});
+            // Read the original audit receipt. A listening mark must never create a generation or transcription task.
+            const updated=await request<EpisodeAuditResponse>("GET",`${path}/dialogue-audit?${new URLSearchParams({taskId})}`);
+            if(liveScope.current!==scope||liveRevision.current!==rev||updated.taskId!==taskId||!dialogueSourceMatches(sourceHash,revision,updated))return;
+            if(updated.segments.some(seg=>seg.report&&!clips.some(clip=>clip.targetId===seg.targetId&&clip.storageKey===seg.storageKey&&(clip.generationLogId||"")===(seg.generationLogId||""))))return;
+            setSegments(updated.segments);setReceiptRevision(updated.revision);
+            toast.success(t("qualityReview.reviewRecorded"));
+            window.dispatchEvent(new CustomEvent("studio-quality-review-marked",{detail:episodeId}));
+        } catch(error) {
+            toast.error(error instanceof Error?error.message:t("qualityReview.reviewFailed"));
+        } finally {reviewingRef.current=false;setReviewing(false);}
+    }
+
     function confirmRepair(segment: EpisodeSegmentAudit) {
         const evidence=segment.repairEvidence;
         if (!dramaId || changed || !repairCurrent || state!=="ready" || mode!=="segments" || !evidence || repairing.current.has(segment.targetId)) return;
@@ -591,6 +665,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
     const noDialogueCount = segments.filter(item => dialogueAuditRowState(item) === "no_dialogue").length;
     const unverifiedCount = Math.max(0, total - matchedCount - issueCount - noDialogueCount);
     const shown = changed ? [] : onlyIssues ? segments.filter(item => ["review", "unverified"].includes(dialogueAuditRowState(item))) : segments;
+    const activeDigest=segments.find(seg=>seg.storageKey===activeKey)?.verifiedSha256;
     const blockedKeys = new Set(segments.filter(seg => ["archive_changed", "archive_missing"].includes(seg.reason || "")).map(seg=>seg.storageKey));
     const healthyClips = clips.filter(clip => !blockedKeys.has(clip.storageKey));
     const canCheckHealthy = !changed && mode === "segments" && state === "unavailable" && healthyClips.length > 0 && healthyClips.length < clips.length;
@@ -633,7 +708,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                 ) : null}
                 {!changed && activeKey ? (
                     <div className="mb-3">
-                        <video key={activeKey} ref={video} src={backendMediaUrl(activeKey)} controls playsInline preload="metadata"
+                        <video key={activeKey+":"+(activeDigest||"")} ref={video} src={backendMediaUrl(activeKey)+(activeDigest?`&reviewSha256=${activeDigest}`:"")} controls playsInline preload="metadata"
                             className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label={t("dialogueAudit.player")}
                             onLoadedMetadata={() => {
                                 const pending = pendingListen.current;
@@ -669,12 +744,10 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
                                                     <Button key={id} size="small" className="shrink-0" onClick={() => {close();onLocateSegment(id);}}>定位{labelOf(id)}</Button>) : null}
                                         </div>
                                     </div>
-                                    {report?.unmatchedSpeech?.map((cue, cueIndex) => (
-                                        <div key={cueIndex} className="mb-1 flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 text-xs">
-                                            <p className="min-w-0 break-words">{t("dialogueAudit.unmatchedSpeech", { start: cue.start.toFixed(2), end: cue.end.toFixed(2) })}：{cue.text}</p>
-                                            <Button size="small" onClick={() => listen(cue, segment.storageKey)}>{t("dialogueAudit.listenGap")}</Button>
-                                        </div>
-                                    ))}
+                                    <DialogueIssueList report={report} onListen={window=>listen(window,segment.storageKey)}
+                                        disabled={reviewing||!segment.storageKey||["archive_missing","archive_changed","not_requested"].includes(segment.reason||"")}
+                                        onReview={!changed&&repairCurrent&&mode==="segments"&&state==="ready"&&receiptTask&&segment.reviewBasis
+                                            ?(issue,decision)=>modal.confirm({title:t("qualityReview.reviewDecision."+decision),content:t("qualityReview.reviewAfterListening"),okText:t("qualityReview.reviewRecorded"),onOk:()=>reviewIssue(segment,issue,decision)}):undefined} />
                                     <ul className="space-y-1">
                                         {(report?.lines ?? segment.plan.map(line => ({ ...line, status: undefined, heardStart: null, heardEnd: null,
                                             heardText: "", reviewCues: undefined, message: "" }))).map((line, lineIndex) => {

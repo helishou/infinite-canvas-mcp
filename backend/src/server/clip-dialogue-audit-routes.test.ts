@@ -91,6 +91,10 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     assert.equal(result.sourceHash, "draft-A");
     assert.equal(result.report.status, "matched");
     assert.equal(result.report.lines[0].id, "u");
+    assert.equal(result.verifiedSha256,fixtureSha);
+    assert.equal(result.taskId,next.taskId);
+    assert.match(result.reviewBasis,/^[a-f0-9]{64}$/);
+    assert.equal(result.report.assessment.humanListening,false);
     installed = false;
     assert.equal((await (await post(mediaKey)).json()).state, "ready", "reuse an existing successful local transcript without probing Whisper");
     writeFileSync(video, "replace"); // equal byte length, unchanged DB metadata
@@ -134,7 +138,22 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     assert.equal(unexpected.report.lines.length, 0);
     assert.deepEqual(unexpected.report.unmatchedSpeech, [{start:0.1,end:1,text:"出发"}]);
     assert.equal(invocations, beforeReopen);
+    const humanReview=(body:unknown)=>fetch(base+"/review",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    const decision={taskId:unexpected.taskId,reviewBasis:unexpected.reviewBasis,issueId:unexpected.report.issues[0].id,decision:"confirmed",operationId:"listen-single"};
+    assert.equal((await humanReview({...decision,reviewBasis:result.reviewBasis})).status,409);
+    const saved=await (await humanReview(decision)).json();
+    assert.equal(saved.receipt.source,"human_listening_review");
+    const reviewed=await (await post(mediaKey)).json();
+    assert.equal(reviewed.report.issues[0].certainty,"suspected","ASR certainty stays separate from the operator's decision");
+    assert.equal(reviewed.report.issues[0].reviewed.decision,"confirmed");
+    assert.equal(reviewed.report.assessment.humanListening,true);
+    assert.equal(reviewed.report.assessment.listenedIssueCount,1);
+    assert.equal(reviewed.report.assessment.allIssuesReviewed,true);
+    assert.equal((await (await humanReview(decision)).json()).replayed,true);
+    assert.equal((await humanReview({...decision,decision:"false_positive"})).status,409);
+    assert.equal(invocations,beforeReopen,"human listening cannot create another ASR job");
     db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(draft);
+    assert.equal((await humanReview(decision)).status,409,"old review cannot attach to changed formal words");
     db.db.prepare("UPDATE canvas_nodes SET node_json=json_set(node_json,'$.metadata.segments[0].resultStorageKey','video:replacement') WHERE node_id='h3'").run();
     assert.equal((await get(next.taskId)).status, 409, "a late result must never appear against another selected take");
     assert.equal(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep'").get()?.draft_json, draft);
@@ -209,6 +228,9 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.equal(done.state, "ready");
     assert.equal(done.segments.length, 2);
     assert.equal(done.segments[0].report.status, "matched");
+    assert.equal(done.segments[0].verifiedSha256,fixtureSha);
+    assert.match(done.segments[0].reviewBasis,/^[0-9a-f]{64}$/);
+    assert.equal(done.segments[0].report.assessment.state,"asr_matched");
     assert.equal(done.segments[1].report.status, "inconclusive", "no-speech clips stay inconclusive instead of accusing an omission");
     assert.equal(done.segments[0].repairEvidence,undefined);
     assert.equal(done.segments[1].repairEvidence,undefined,"inconclusive alone cannot authorize paid generation");
@@ -236,6 +258,30 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     assert.deepEqual(repairs,[["clip-2"]],"only the selected formal Clip is submitted");
     assert.equal(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id='ep'").get()!.draft_json,originalDraft);
     assert.equal(invocations,1,"repair does not re-run ASR");
+    const mark=(body:unknown)=>fetch(root+"/drama/episodes/ep/clips/clip-2/dialogue-audit/review",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    const segment=issue.segments[1];
+    const decisions=segment.report.issues.filter((item:any)=>item.certainty!=="insufficient").map((item:any,i:number)=>({
+        taskId:pending.taskId,reviewBasis:segment.reviewBasis,issueId:item.id,decision:"false_positive",operationId:"listen-episode-"+i,
+    }));
+    assert.ok(decisions.length);
+    assert.equal((await mark({...decisions[0],issueId:"0".repeat(32)})).status,409);
+    writeFileSync(path.join(dir,"mock-1.mp4"),"replace");
+    assert.equal((await mark(decisions[0])).status,409);
+    writeFileSync(path.join(dir,"mock-1.mp4"),"fixture");
+    // A same target/media from another episode scope is not a valid transcript receipt.
+    const foreignId=pending.taskId.replace(/(clip-audit-episode-v3-)[a-f0-9]{32}/,"$1"+"f".repeat(32));
+    const task=stores.tasks.get(pending.taskId)!;
+    stores.tasks.create(foreignId,"subtitle-transcribe",task.input,task.params);
+    stores.tasks.update(foreignId,{status:"succeeded",result:task.result});
+    assert.equal((await mark({...decisions[0],taskId:foreignId})).status,409);
+    for(const decision of decisions)assert.equal((await mark(decision)).status,200);
+    const listened=await (await get(pending.taskId)).json();
+    assert.equal(listened.segments[1].report.assessment.humanListening,true);
+    assert.equal(listened.segments[1].report.assessment.listenedIssueCount,decisions.length);
+    assert.equal(listened.segments[1].repairEvidence,undefined,"false positives do not grant repair evidence");
+    assert.equal((await repair()).status,400,"a previous paid repair token cannot survive the newly recorded listening decisions");
+    assert.deepEqual(repairs,[["clip-2"]],"recording a listening decision is never a paid repair operation");
+    assert.equal(invocations,1);
     stores.tasks.update(pending.taskId,{result:{transcripts:[
         {storageKey:keys[0],mediaSha256:fixtureSha,durationSeconds:2,words:[{word:"出发",start:0.1,end:1,probability:0.99}],noSpeechProbability:0.02},
         {storageKey:keys[1],mediaSha256:fixtureSha,durationSeconds:2,words:[],noSpeechProbability:0.9}
@@ -245,6 +291,8 @@ test("episode dialogue audit starts one batch transcription for all archived tak
     const corrupt = await (await get(pending.taskId)).json();
     assert.equal(corrupt.segments[0].reason, "archive_changed");
     assert.equal(corrupt.segments[0].report, undefined);
+    assert.equal(corrupt.segments[0].verifiedSha256,undefined);
+    assert.equal(corrupt.segments[1].report.assessment.humanListening,false,"changed transcript cannot inherit old decisions");
     assert.equal(corrupt.segments[1].report.status, "inconclusive");
     assert.equal(corrupt.completed, 1);
     writeFileSync(path.join(dir,"mock-0.mp4"),"fixture");

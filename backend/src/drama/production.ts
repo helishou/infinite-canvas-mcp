@@ -122,6 +122,8 @@ import { continuityTargetBlockers, ProductionContinuityReports } from "./continu
 import { auditContinuityFactBindings } from "./continuity-binding.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { currentCutpointBasis } from "./episode-quality-continuity.js";
+import { selectedClipProvenance } from "./selected-clip-provenance.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
 import { productionClipModes, productionModeFromH3TaskMode, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
@@ -4501,9 +4503,27 @@ export class EpisodeProductionService {
                                 message: "切点顺序或视频版本已变更，请刷新后复核当前版本",
                             }]);
                         const { left, right, decision } = applied;
+                        const verifiedSide = (side: typeof left) => {
+                            const media = this.db.getMediaFile(side.storageKey);
+                            const sha256 = media?.mimeType.startsWith("video/") ? selectedVideoArchiveDigest(media) : null;
+                            const durationMs = Number(media?.durationMs || 0);
+                            const target=targets.get(side.targetId);
+                            if (!target || !canvasId) return null;
+                            const provenance=selectedClipProvenance(this.db,{episodeId,projectId:canvasId,targetId:side.targetId,nodeId:side.nodeId,segmentId:side.segmentId,clip:target.clip});
+                            return provenance.eligible && sha256 && Number.isFinite(durationMs) && durationMs > 0 ? { ...side, sha256, durationMs,
+                                ...(provenance.takeVersion ? {takeVersion:provenance.takeVersion,takeSha256:provenance.takeSha256}: {}) } : null;
+                        };
+                        const leftMedia = verifiedSide(left), rightMedia = verifiedSide(right);
+                        const liveBasis = leftMedia && rightMedia ? currentCutpointBasis(director, leftMedia, rightMedia) : undefined;
+                        if (applied.expectedEvidenceBasis && applied.expectedEvidenceBasis !== liveBasis) throw new ProductionValidationError([{
+                            code: "CUTPOINT_INPUT_CHANGED", severity: "error", path: `request.ops.${index}`,
+                            message: "切点媒体或导演意图已变化，请重新查看实际片段后复核",
+                        }]);
+                        // Legacy clients may record an observation, but cannot claim exact media evidence.
+                        const evidenceBasis = applied.expectedEvidenceBasis ? liveBasis : undefined;
                         director.workflow.finalCutpointReviews = [
                             ...(director.workflow.finalCutpointReviews ?? []).filter(row => row.left.targetId !== left.targetId || row.right.targetId !== right.targetId),
-                            { left, right, decision },
+                            { left, right, decision, ...(evidenceBasis ? { evidenceBasis } : {}) },
                         ];
                     } else if (applied.type === "review_director_asset") {
                         const asset = draft.director?.assets[applied.assetId];

@@ -775,18 +775,30 @@ export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: Abo
 export type DirectorVisualDecision = "consistent" | "needs_repair" | "uncertain";
 export type DirectorReviewImage = {id:string;ordinal:number;role:string;usage?:string;purpose?:string[];label:string;storageKey:string;sha256:string|null;verified:string|null};
 export type DirectorSubmissionEvidence = {basis:"recorded_submission"|"historical_log";authoredPromptComparison:"same"|"different"|"unavailable";orderedImageComparison:"same"|"different"|"unavailable";images:DirectorReviewImage[]};
+export type DirectorReviewScope = { level:"current_references"|"media_only"|"unavailable"; reason?:string; historicalInputs:"recorded"|"legacy"|"unavailable"; verifiedHistoricalReferences:number; verifiedCurrentReferences:number };
+export type DirectorTakeLineage={kind:"audio_repair"|"manual_edit";sourceStorageKey:string;sourceSha256:string;operationId:string;sourceArchiveVerified:boolean};
+export type DirectorReviewProvenance = { state:"local_verified"|"inherited_verified"|"adopted_verified"|"recoverable"|"unverified"|"rejected"; reason?:string; eligible:boolean; takeVersion?:number; takeSha256?:string; inherited?:{sourceEpisodeId:string;sourceProjectId:string;sourceNodeId:string;sourceSegmentId:string;sourceTargetId:string;sourceVersion:number;sourceTaskId:string;sha256:string;operationId:string} };
+export type DirectorContinuityEdge = { storageKey:string; sha256:string; sampleTimesMs:number[] };
+export type DirectorContinuityReport = {
+    leftTargetId:string; rightTargetId:string; leftClipNumber:number; rightClipNumber:number;
+    status:"not_checked"|"insufficient"|"reviewed_usable"|"reviewed_revise"|"reviewed_undecided";
+    basis?:string|null; transition?:string; crossScene?:boolean; reason?:string; legacyReview?:"usable"|"revise"|"undecided"|null; plannedBoundary?:unknown; left?:DirectorContinuityEdge|null; right?:DirectorContinuityEdge|null;
+};
 export type DirectorPromptReport = {
     episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
     mediaSubmitted: false; semanticVerified: false;
+    continuity?: DirectorContinuityReport[];
+    nextEpisodeContinuity?: {leftEpisodeId:string;rightEpisodeId:string;leftTargetId:string;rightTargetId:string|null;status:"not_checked"|"insufficient";left?:DirectorContinuityEdge|null;right?:DirectorContinuityEdge|null;transition?:string;crossScene?:boolean;reason?:string}|null;
     clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
         promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
         semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
-        reviewBasis?:string|null;modelObservation?:{model:string;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
+        reviewScope?: DirectorReviewScope;
+        reviewBasis?:string|null;modelObservation?:{model:string;sampleTimesMs?:number[];referenceEvidence?:Array<{referenceIndex:number;source:"current"|"historical"|"both"}>;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
         repairEdit?:{operationId:string;reviewBasis:string;note:string}|null;
         reviewReferences?:DirectorReviewImage[];
         references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
         issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
-        selectedVideo: { storageKey: string; state: string; sha256: string | null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; submissionEvidence?:DirectorSubmissionEvidence|null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null; reviewSelectionId?:string|null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; selectedGenerationLogId?:string|null; provenance?:DirectorReviewProvenance|null; takeLineage?:DirectorTakeLineage|null; submissionEvidence?:DirectorSubmissionEvidence|null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
 };
 export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
     return request<{ ok: true } & DirectorPromptReport>("GET",
@@ -808,10 +820,10 @@ export function saveDirectorVisualReview(episodeId:string,input:{targetId:string
     return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-review"),directorVisualReviewInput.parse(input));
 }
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
-export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean};
+export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean;verified?:boolean};
 export type StudioSubmissionPreview = {ok:boolean;mediaSubmitted:false;images:StudioSubmissionImage[];compiledPrompt:string;authoredPrompt:string;warnings?:DialogueAwareWarning[];tailFrameConstraint?:"soft_reference"|"none";
     submissionPreview:{basis:"planned";model:string;workflow:null;engine:null;routeTarget:string;taskMode:string;duration:number;width:number|null;height:number|null;resolution:string|null;requiresMaterialization:boolean;referenceInputs:StudioSubmissionReference[]}};
-export type StudioSubmissionReceipt = {basis:"unavailable"|"recorded_submission"|"historical_log";reason?:string;targetId:string;storageKey?:string;generationLogId?:string;taskId?:string|null;authoredPrompt?:string|null;compiledPrompt?:string|null;providerPrompt?:string|null;model?:string|null;workflow?:string|null;route?:Record<string,string>;parameters?:Record<string,unknown>;referenceInputs?:StudioSubmissionReference[];providerRouteRecorded?:boolean};
+export type StudioSubmissionReceipt = {basis:"unavailable"|"recorded_submission"|"historical_log";reason?:string;targetId:string;storageKey?:string|null;sha256?:string|null;generationLogId?:string|null;selectedGenerationLogId?:string|null;provenance?:DirectorReviewProvenance|null;takeLineage?:DirectorTakeLineage|null;taskId?:string|null;currentPrompt?:string|null;authoredPrompt?:string|null;compiledPrompt?:string|null;providerPrompt?:string|null;model?:string|null;workflow?:string|null;route?:Record<string,string>;parameters?:Record<string,unknown>;referenceInputs?:StudioSubmissionReference[];providerRouteRecorded?:boolean};
 export function fetchStudioSubmissionReceipt(episodeId:string,targetId:string,signal:AbortSignal) {
     return request<{ok:true}&StudioSubmissionReceipt>("GET",`${productionPath(episodeId)}/segment-submission-receipt?targetId=${encodeURIComponent(targetId)}`,undefined,{signal});
 }

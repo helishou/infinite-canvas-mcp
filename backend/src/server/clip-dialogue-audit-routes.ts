@@ -7,7 +7,8 @@ import type { Request, Response, Router } from "express";
 import type { BackendDatabase } from "../db.js";
 import type { EpisodeProductionService } from "../drama/production.js";
 import { segmentExecutionTargets } from "../drama/segment-execution.js";
-import { clipAuditScript, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets } from "../drama/clip-dialogue-audit.js";
+import { clipAuditScript, clipAuditActions, compareClipDialogue, finalDialoguePlan, finalDialogueRepairTargets,
+    restrictDialogueAssessment, DIALOGUE_AUDIT_RULE_VERSION, type DialogueListeningDecision, type DialogueIssue } from "../drama/clip-dialogue-audit.js";
 import { automaticDialogueAuditEnabled, canStartAutomaticDialogueAudit } from "../drama/pipeline/auto-dialogue-audit.js";
 import type { JobRow, PipelineRow } from "../drama/pipeline-store.js";
 import { archivedDurationSeconds, clipDurationMatches, finalTechnicalProof, sequenceConcatMatches } from "../drama/final-compose-guards.js";
@@ -45,12 +46,62 @@ function deterministicAutomaticAuditId(renderTaskId: string, prefix: string) {
     return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
 
+type AuditSelection = { targetId: string; storageKey: string; generationLogId: string };
+type AuditEntry = AuditSelection & { segmentNumber: number; plan: NonNullable<ReturnType<typeof clipAuditScript>>; reason: string; sha256?: string; outdated?: boolean };
+type FormalGroup = { id: string; shot_ids: string[] };
+function archivedAuditVideo(db:BackendDatabase,key:string) {
+    const media=key?db.getMediaFile(key):undefined;
+    if(!media?.mimeType?.startsWith("video/")||!media.sha256)return;
+    const file=statSync(media.filePath,{throwIfNoEntry:false});
+    return file?.isFile()&&file.size>0&&file.size===media.bytes?media:undefined;
+}
+function auditSelection(targets:ReturnType<typeof segmentExecutionTargets>,id:string):AuditSelection {
+    const clip=targets.get(id)?.clip;
+    return {targetId:id,storageKey:String(clip?.resultStorageKey||""),
+        generationLogId:String(clip?selectedH3Take(clip)?.generationLogId||clip.generationLogId||"":"")};
+}
+/** Identical scope calculation for batch transcript queries, listening receipts
+ * and paid-repair evidence. A shared media key/target id is not episode ownership. */
+function segmentAuditEntries(db:BackendDatabase,source:Record<string,any>|undefined,targets:ReturnType<typeof segmentExecutionTargets>,requested:unknown) {
+    const formal:FormalGroup[]=Array.isArray(source?.segments)?source.segments:[];
+    if(!Array.isArray(requested))return;
+    const selected=new Map<string,AuditSelection>();
+    for(const item of requested){
+        if(!item||typeof item.targetId!=="string"||!formal.some(g=>g.id===item.targetId)||selected.has(item.targetId))return;
+        const live=auditSelection(targets,item.targetId);
+        if(item.storageKey!==live.storageKey||(item.generationLogId??"")!==live.generationLogId)return;
+        selected.set(item.targetId,live);
+    }
+    const frozen=formal.filter(g=>selected.has(g.id)).map(g=>selected.get(g.id)!);
+    const entries:AuditEntry[]=formal.map((g,i)=>{
+        const live=auditSelection(targets,g.id);
+        const plan=clipAuditScript(source!,g.id);
+        const media=archivedAuditVideo(db,live.storageKey);
+        const reason=!live.storageKey?"missing_selection":!media?"archive_missing":!selected.has(g.id)?"not_requested":!plan?"no_plan"
+            :plan.length&&plan.every(line=>line.crossBoundary)?"cross_boundary":"";
+        return {...live,segmentNumber:i+1,plan:plan??[],reason,sha256:media?.sha256||undefined,outdated:targets.get(g.id)?.clip.inputOutdated===true};
+    });
+    return {frozen,entries};
+}
+const auditTaskScope=(episodeId:string,frozen:AuditSelection[],entries:AuditEntry[],finalMode=false)=>
+    (finalMode?"clip-audit-final-v2-":"clip-audit-episode-v3-")+digest([episodeId,frozen,
+        entries.map(entry=>[entry.targetId,entry.storageKey,entry.generationLogId,entry.sha256,entry.reason])])+"-";
+const matchingAuditTaskId=(id:string,scope:string)=>id.startsWith(scope)&&/^[0-9a-f]{32}-[0-9a-f-]{36}$/.test(id.slice(scope.length));
+function ownsSegmentAudit(db:BackendDatabase,episodeId:string,source:Record<string,any>,targets:ReturnType<typeof segmentExecutionTargets>,targetId:string,task:NonNullable<ReturnType<BackendDatabase["getTask"]>>) {
+    if(task.params.dialogueAuditMode!=="segments")return false;
+    const snapshot=segmentAuditEntries(db,source,targets,task.params.dialogueAuditSelection);
+    if(!snapshot||!snapshot.entries.some(entry=>entry.targetId===targetId&&!entry.reason)
+        ||!matchingAuditTaskId(task.id,auditTaskScope(episodeId,snapshot.frozen,snapshot.entries)))return false;
+    const eligible=snapshot.entries.filter(entry=>!entry.reason),keys=[...new Set(eligible.map(entry=>entry.storageKey))];
+    const hashes=Object.fromEntries(keys.map(key=>[key,eligible.find(e=>e.storageKey===key)!.sha256!]));
+    return JSON.stringify(task.input.storageKeys)===JSON.stringify(keys)&&JSON.stringify(task.input.expectedMediaSha256)===JSON.stringify(hashes);
+}
+
 /** Only a concrete observed anomaly supports a paid, user-confirmed repair.
  * Stale input, incomplete ASR or uncertain silence remain review-only. */
 function hasDialogueRepairEvidence(report: ReturnType<typeof compareClipDialogue>) {
-    return report.status === "review" && (report.unmatchedSpeech.length > 0
-        || report.lines.some(line => ["suspected_omission","suspected_truncation","timing_mismatch"].includes(line.status)
-            || line.reviewCues.length > 0));
+    return report.status === "review" && report.issues.some(issue=>issue.certainty!=="insufficient"
+        && (!issue.reviewed || issue.reviewed.decision==="confirmed"));
 }
 
 type RepairEvidence = { taskId: string; evidenceToken: string };
@@ -64,25 +115,26 @@ export async function prepareDialogueRepair(db: BackendDatabase, dramaId: string
         const row = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
         if (!episode?.canvasId || episode.dramaId !== dramaId || !row || row.archived_at) throw stale();
         const director = decodeStoredJson<Record<string,any>>(row.draft_json).director;
-        const target = segmentExecutionTargets(readOrderedNodes(db.db,episode.canvasId),{kind:"episode",id:episodeId},{targetIds:new Set([targetId])}).get(targetId);
+        const targets = segmentExecutionTargets(readOrderedNodes(db.db,episode.canvasId),{kind:"episode",id:episodeId});
+        const target = targets.get(targetId);
         const key = String(target?.clip.resultStorageKey || "");
         const logId = String(target ? selectedH3Take(target.clip)?.generationLogId || target.clip.generationLogId || "" : "");
         const media = db.getMediaFile(key);
         const task = db.getTask(evidence.taskId);
-        const selected = task?.params?.dialogueAuditSelection;
         const plan = director?.source && clipAuditScript(director.source,targetId);
         if (!target || !plan || !media?.sha256 || !media.mimeType.startsWith("video/") || target.clip.inputOutdated === true || !task
-            || task.kind !== "subtitle-transcribe" || task.status !== "succeeded" || task.params.dialogueAuditMode !== "segments"
-            || !task.id.startsWith("clip-audit-episode-v3-") || !Array.isArray(selected)
-            || selected.filter(item=>item.targetId===targetId).length!==1
-            || !selected.some(item=>item.targetId===targetId && item.storageKey===key && item.generationLogId===logId)
-            || !Array.isArray(task.input.storageKeys) || !task.input.storageKeys.includes(key)
-            || (task.input.expectedMediaSha256 as Record<string,string> | undefined)?.[key]!==media.sha256) throw stale();
+            || task.kind !== "subtitle-transcribe" || task.status !== "succeeded"
+            || !ownsSegmentAudit(db,episodeId,director.source,targets,targetId,task)) throw stale();
         const transcript: ClipTranscript | undefined = Array.isArray(task.result?.transcripts)
             ? task.result.transcripts.find(item=>item?.storageKey===key && item.mediaSha256===media.sha256 && Array.isArray(item.words)
                 && Number.isFinite(item.durationSeconds) && item.durationSeconds>0) : undefined;
-        if (!transcript || !hasDialogueRepairEvidence(compareClipDialogue(plan,transcript))) throw stale();
-        const token = dialogueRepairToken(episodeId,targetId,target.nodeId,target.segmentId,row.revision,logId,key,media.sha256,plan,target.clip,task.id,transcript);
+        if (!transcript) throw stale();
+        const actions=clipAuditActions(director.source,targetId);
+        const report=compareClipDialogue(plan,transcript,{actions});
+        const basis=dialogueReviewBasis(episodeId,targetId,target.nodeId,target.segmentId,target.clip,media.sha256,task.id,plan,actions,transcript);
+        applyListeningReviews(db,episodeId,targetId,basis,report);
+        if (!hasDialogueRepairEvidence(report)) throw stale();
+        const token = dialogueRepairToken(episodeId,targetId,target.nodeId,target.segmentId,row.revision,logId,key,media.sha256,plan,target.clip,task.id,transcript,basis,report.issues.map(issue=>[issue.id,issue.reviewed]));
         const stamp = archiveStamp(media);
         if (token!==evidence.evidenceToken || !stamp) throw stale();
         return {media, stamp, draft:row.draft_json};
@@ -100,6 +152,32 @@ export async function prepareDialogueRepair(db: BackendDatabase, dramaId: string
     return guard;
 }
 function dialogueRepairToken(...fields: unknown[]) { return createHash("sha256").update(JSON.stringify(fields)).digest("hex"); }
+const listeningScope=(episodeId:string,targetId:string)=>"dialogue-listening:"+episodeId+":"+targetId;
+const listeningPointer=(episodeId:string,targetId:string,basis:string,issueId:string)=>
+    "dialogue-listening-current:"+dialogueRepairToken(episodeId,targetId,basis,issueId);
+const selectedIdentity=(clip:Record<string,unknown>)=>{
+    const take=selectedH3Take(clip);
+    return [clip.resultStorageKey,take?.generationLogId??clip.generationLogId??"",take?.taskId??null,
+        take?.source??null,take?.adoptedVersion??null,take?.sha256??null];
+};
+function dialogueReviewBasis(episodeId:string,targetId:string,nodeId:string,segmentId:string,clip:Record<string,unknown>,sha256:string,taskId:string,
+    plan:unknown,actions:unknown,transcript:ClipTranscript) {
+    return dialogueRepairToken(DIALOGUE_AUDIT_RULE_VERSION,episodeId,targetId,nodeId,segmentId,selectedIdentity(clip),sha256,taskId,plan,actions,transcript);
+}
+const decisions = new Set<DialogueListeningDecision>(["confirmed","false_positive","uncertain"]);
+type ListeningReceipt = NonNullable<DialogueIssue["reviewed"]> & {basis:string;issueId:string;operationId:string};
+function applyListeningReviews(db:BackendDatabase,episodeId:string,targetId:string,basis:string,report:ReturnType<typeof compareClipDialogue>) {
+    for(const issue of report.issues){
+        const raw=db.getOperationReceipt(listeningPointer(episodeId,targetId,basis,issue.id),listeningScope(episodeId,targetId),basis)?.receipt as ListeningReceipt|undefined;
+        if(raw?.basis===basis&&raw.issueId===issue.id&&raw.source==="human_listening_review"&&decisions.has(raw.decision)&&typeof raw.reviewedAt==="string")
+            issue.reviewed={decision:raw.decision,reviewedAt:raw.reviewedAt,source:raw.source};
+    }
+    report.assessment.listenedIssueCount=report.issues.filter(issue=>issue.reviewed).length;
+    report.assessment.humanListening=report.assessment.listenedIssueCount>0;
+    report.assessment.allIssuesReviewed=report.issues.length>0&&report.assessment.listenedIssueCount===report.issues.length;
+    return report;
+}
+
 
 /** Explicit review of the adopted take. GET is always read-only; only POST can start local ASR.
  * No path to the movie generator, subtitle edits, external inference or model downloads. */
@@ -139,17 +217,23 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 const current = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId},{targetIds:new Set([targetId])}).get(targetId);
                 const saved = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
                 return current?.clip.resultStorageKey === key && String(selectedH3Take(current.clip)?.generationLogId || current.clip.generationLogId || "") === generationLogId
+                    && JSON.stringify(selectedIdentity(current.clip))===JSON.stringify(selectedIdentity(target.clip))
                     && saved?.revision === row?.revision && sameStoredDraft(saved?.draft_json, row?.draft_json) && archiveIdentity(db.getMediaFile(key)) === archiveIdentity(media);
             };
-            const ready = async (transcript?: ClipTranscript) => {
-                if (transcript && !await archiveMatches(media)) return unavailable(archiveChanged, "archive_changed");
+            const ready = async (transcript?: ClipTranscript, completedTaskId?:string) => {
+                const stamp=transcript?archiveStamp(media):undefined;
+                if (transcript && (!stamp || !await archiveMatches(media) || archiveStamp(media)!==stamp)) return unavailable(archiveChanged, "archive_changed");
                 if (!stillCurrent()) return stale();
-                const report = compareClipDialogue(script, transcript);
+                const actions=clipAuditActions(director.source,targetId);
+                const report = compareClipDialogue(script, transcript,{actions});
                 if (target.clip.inputOutdated === true) {
                     report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
-                    if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+                    restrictDialogueAssessment(report);
                 }
-                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", ...context, report });
+                const reviewBasis=transcript&&completedTaskId?dialogueReviewBasis(episodeId,targetId,target.nodeId,target.segmentId,target.clip,media.sha256!,completedTaskId,script,actions,transcript):undefined;
+                if(reviewBasis)applyListeningReviews(db,episodeId,targetId,reviewBasis,report);
+                return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", ...context, report,
+                    ...(reviewBasis?{reviewBasis,verifiedSha256:media.sha256,taskId:completedTaskId}:{}) });
             };
             if (script.length && script.every(line => line.crossBoundary)) return await ready();
             // Old receipts did not bind the exact bytes consumed by the ASR worker.
@@ -184,7 +268,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             if (task.status === "succeeded") {
                 const transcripts = task.result?.transcripts;
                 const transcript: ClipTranscript | undefined = Array.isArray(transcripts) ? transcripts.find(t => t?.storageKey === key) : undefined;
-                return transcript && transcript.mediaSha256 === media.sha256 && Array.isArray(transcript.words) && Number.isFinite(transcript.durationSeconds) && transcript.durationSeconds > 0 ? await ready(transcript) : unavailable("转录任务未返回本段词级证据");
+                return transcript && transcript.mediaSha256 === media.sha256 && Array.isArray(transcript.words) && Number.isFinite(transcript.durationSeconds) && transcript.durationSeconds > 0 ? await ready(transcript,task.id) : unavailable("转录任务未返回本段词级证据");
             }
             if (task.status === "queued" || task.status === "running") {
                 if (!transcriber.isExecuting(task.id)) return unavailable("本地转录已中断，请点击核对以恢复同一任务");
@@ -227,39 +311,17 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             if (taskId && (!pollTask || pollTask.kind !== "subtitle-transcribe")) return stale();
             const savedSelection = pollTask?.params?.dialogueAuditSelection;
             if (taskId && !Array.isArray(savedSelection)) return stale();
-            type Selection = { targetId: string; storageKey: string; generationLogId: string };
-            const take = (id: string): Selection => {
-                const clip = allTargets.get(id)?.clip;
-                return { targetId: id, storageKey: String(clip?.resultStorageKey || ""),
-                    generationLogId: String(clip ? selectedH3Take(clip)?.generationLogId || clip.generationLogId || "" : "") };
-            };
-            const requested = start && input?.entries !== undefined ? input.entries : savedSelection ?? formal.map(g => take(g.id));
-            if (!Array.isArray(requested)) return stale();
-            const selected = new Map<string, Selection>();
-            for (const item of requested) {
-                if (!item || typeof item.targetId !== "string" || !formal.some(g => g.id === item.targetId) || selected.has(item.targetId)) return stale();
-                const live = take(item.targetId);
-                if (item.storageKey !== live.storageKey || (item.generationLogId ?? "") !== live.generationLogId) return stale();
-                selected.set(item.targetId, live);
-            }
-            const frozen = formal.filter(g => selected.has(g.id)).map(g => selected.get(g.id)!);
-            const archive = (key: string) => {
-                const media = key ? db.getMediaFile(key) : undefined;
-                if (!media?.mimeType?.startsWith("video/") || !media.sha256) return;
-                const file = statSync(media.filePath, { throwIfNoEntry: false });
-                return file?.isFile() && file.size > 0 && file.size === media.bytes ? media : undefined;
-            };
-            type Entry = Selection & { segmentNumber: number; plan: NonNullable<ReturnType<typeof clipAuditScript>>; reason: string; sha256?: string; outdated?: boolean };
-            let entries: Entry[] = formal.map((g, i) => {
-                const live = take(g.id);
-                const plan = clipAuditScript(source, g.id);
-                const media = archive(live.storageKey);
-                const reason = !live.storageKey ? "missing_selection" : !media ? "archive_missing"
-                    : !selected.has(g.id) ? "not_requested" : !plan ? "no_plan"
-                    : plan.length && plan.every(line => line.crossBoundary) ? "cross_boundary" : "";
-                return { ...live, segmentNumber: i + 1, plan: plan ?? [], reason, sha256: media?.sha256 || undefined,
-                    outdated: allTargets.get(g.id)?.clip.inputOutdated === true };
-            });
+            const take=(id:string)=>auditSelection(allTargets,id);
+            const requested=start&&input?.entries!==undefined?input.entries:savedSelection??formal.map(g=>take(g.id));
+            const snapshot=segmentAuditEntries(db,source,allTargets,requested);
+            if(!snapshot)return stale();
+            const {frozen}=snapshot;
+            let entries=snapshot.entries;
+            const exactSelection=new Map(frozen.flatMap(item=>{
+                const clip=allTargets.get(item.targetId)?.clip;
+                return clip?[[item.targetId,JSON.stringify(selectedIdentity(clip))] as const]:[];
+            }));
+            const archive=(key:string)=>archivedAuditVideo(db,key);
             const final = director?.workflow?.finalResource;
             let finalTiming: ReturnType<typeof finalDialoguePlan>;
             const context = { sourceHash: director?.sourceHash, revision: row?.revision, mode: finalMode ? "final" : "segments" };
@@ -306,8 +368,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             });
             if (taskId && pollTask?.params?.dialogueAuditMode !== context.mode) return stale();
             if (!eligible.length) return taskId ? stale() : unavailable("没有可核对的已归档成片与正式镜头分组");
-            const scope = (finalMode ? "clip-audit-final-v2-" : "clip-audit-episode-v3-") + digest([episodeId, frozen,
-                entries.map(entry => [entry.targetId, entry.storageKey, entry.generationLogId, entry.sha256, entry.reason])]) + "-";
+            const scope=auditTaskScope(episodeId,frozen,entries,finalMode);
             const keys = [...new Set(eligible.map(entry => entry.storageKey))];
             const expectedMediaSha256 = Object.fromEntries(keys.map(key => [key, eligible.find(e => e.storageKey === key)!.sha256!]));
             const stillCurrent = () => {
@@ -318,7 +379,8 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 const live = segmentExecutionTargets(now?.canvasId ? readOrderedNodes(db.db, now.canvasId) : undefined, {kind:"episode",id:episodeId});
                 return frozen.every(item => {
                     const clip = live.get(item.targetId)?.clip;
-                    return String(clip?.resultStorageKey || "") === item.storageKey && String(clip ? selectedH3Take(clip)?.generationLogId || clip.generationLogId || "" : "") === item.generationLogId;
+                    return String(clip?.resultStorageKey || "") === item.storageKey && String(clip ? selectedH3Take(clip)?.generationLogId || clip.generationLogId || "" : "") === item.generationLogId
+                        && (clip?JSON.stringify(selectedIdentity(clip)):undefined)===exactSelection.get(item.targetId);
                 }) && keys.every(key => db.getMediaFile(key)?.sha256 === expectedMediaSha256[key]);
             };
             const verifyArchives = async () => {
@@ -356,7 +418,8 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                         && Number.isFinite(item.durationSeconds) && item.durationSeconds > 0);
                     if (!transcript) return { ...entry, reason: "missing_transcript" };
                     completed++;
-                    const report = compareClipDialogue(entry.plan, transcript);
+                    const actions=finalMode?finalTiming!.actions:clipAuditActions(source,entry.targetId);
+                    const report = compareClipDialogue(entry.plan, transcript,{actions});
                     if (finalMode) {
                         const plannedDuration = finalTiming!.duration;
                         const mediaDuration = archive(entry.storageKey)?.durationMs;
@@ -369,18 +432,20 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                         if (durationWarning || finalTiming!.discrepancies.length) {
                             if (durationWarning) report.note += " 实际时长与记录或计划不符，时间窗比对仅供复听，不能证明成片时序正确。";
                             // Preserve actual ASR cues but avoid reporting a timing pass when the clocks cannot be reconciled.
-                            if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+                            restrictDialogueAssessment(report);
                         }
                     }
                     else if (entries.find(item => item.targetId === entry.targetId)?.outdated) {
                         report.note = "该成片的生成输入已过期；以下比较采用当前制作稿。" + report.note;
-                        if (report.status === "matched" || report.status === "no_dialogue") report.status = "review";
+                        restrictDialogueAssessment(report);
                     }
                     const current = allTargets.get(entry.targetId);
-                    const repairEvidence = !finalMode && completedTaskId && current && !entries.find(item=>item.targetId===entry.targetId)?.outdated
+                    const reviewBasis=!finalMode&&completedTaskId&&current?dialogueReviewBasis(episodeId,entry.targetId,current.nodeId,current.segmentId,current.clip,transcript.mediaSha256!,completedTaskId,entry.plan,actions,transcript):undefined;
+                    if(reviewBasis)applyListeningReviews(db,episodeId,entry.targetId,reviewBasis,report);
+                    const repairEvidence = !finalMode && completedTaskId && current && reviewBasis && !entries.find(item=>item.targetId===entry.targetId)?.outdated
                         && !row?.archived_at && hasDialogueRepairEvidence(report)
-                        ? {taskId:completedTaskId,evidenceToken:dialogueRepairToken(episodeId,entry.targetId,current.nodeId,current.segmentId,row?.revision,entry.generationLogId,entry.storageKey,transcript.mediaSha256,entry.plan,current.clip,completedTaskId,transcript)} : undefined;
-                    return { ...entry, report, repairEvidence, ...(finalMode && report.status === "review" || finalMode && report.status === "inconclusive"
+                        ? {taskId:completedTaskId,evidenceToken:dialogueRepairToken(episodeId,entry.targetId,current.nodeId,current.segmentId,row?.revision,entry.generationLogId,entry.storageKey,transcript.mediaSha256,entry.plan,current.clip,completedTaskId,transcript,reviewBasis,report.issues.map(issue=>[issue.id,issue.reviewed]))} : undefined;
+                    return { ...entry, report, verifiedSha256:transcript.mediaSha256, reviewBasis, repairEvidence, ...(finalMode && report.status === "review" || finalMode && report.status === "inconclusive"
                         ? { affectedTargetIds: finalDialogueRepairTargets(finalTiming!,report) } : {}) };
                 });
                 return res.json({ ok: true, state: "ready", message: invalid.size ? archiveChanged : finalMode ? "已核对整集 MP4 原声" : "已返回分段核对结果", ...context,
@@ -449,6 +514,80 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
             return res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "无法核对成片对白" });
         }
     };
+    // The explicit operator declares the issue was listened to; we never claim
+    // that playback or ASR alone proves the human heard it. No inference here.
+    const saveReview=async(req:Request,res:Response)=>{
+        const episodeId=String(req.params.episodeId),targetId=String(req.params.targetId);
+        const {taskId,reviewBasis,issueId,decision,operationId}=req.body??{};
+        if(typeof taskId!=="string"||taskId.length>240||typeof reviewBasis!=="string"||!(/^[a-f0-9]{64}$/).test(reviewBasis)
+            ||typeof issueId!=="string"||!(/^[a-f0-9]{32}$/).test(issueId)||!decisions.has(decision)
+            ||typeof operationId!=="string"||!operationId.trim()||operationId.length>200)
+            return res.status(400).json({ok:false,error:"需要有效的核对任务、证据、问题及人工回听结论"});
+        const db=service.storageDatabase();
+        const stale=()=>res.status(409).json({ok:false,error:"所选成片或对白审核证据已变化，请重新核对"});
+        const read=()=>{
+            const episode=db.getDramaEpisode(episodeId);
+            const row=db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episodeId);
+            if(!episode?.canvasId||!row||row.archived_at)return;
+            const source=decodeStoredJson<Record<string,any>>(row.draft_json).director?.source;
+            const plan=source&&clipAuditScript(source,targetId);
+            const targets=segmentExecutionTargets(readOrderedNodes(db.db,episode.canvasId),{kind:"episode",id:episodeId});
+            const target=targets.get(targetId);
+            if(!target||!plan)return;
+            const key=String(target.clip.resultStorageKey||""), media=db.getMediaFile(key);
+            const task=db.getTask(taskId);
+            if(!media?.sha256||!media.mimeType.startsWith("video/")||!task||task.kind!=="subtitle-transcribe"||task.status!=="succeeded"
+                ||!Array.isArray(task.input.storageKeys)||!task.input.storageKeys.includes(key)
+                ||(task.input.expectedMediaSha256 as Record<string,string>|undefined)?.[key]!==media.sha256)return;
+            const singleScope="clip-audit-v3-"+digest([episodeId,targetId,key,media.sha256])+"-";
+            if(matchingAuditTaskId(taskId,singleScope)){
+                if(task.input.storageKeys.length!==1||task.input.storageKeys[0]!==key)return;
+            }else if(!ownsSegmentAudit(db,episodeId,source,targets,targetId,task))return;
+            const transcript:ClipTranscript|undefined=Array.isArray(task.result?.transcripts)?task.result.transcripts.find(item=>item?.storageKey===key&&item.mediaSha256===media.sha256&&Array.isArray(item.words)&&Number.isFinite(item.durationSeconds)&&item.durationSeconds>0):undefined;
+            if(!transcript)return;
+            const actions=clipAuditActions(source,targetId);
+            const basis=dialogueReviewBasis(episodeId,targetId,target.nodeId,target.segmentId,target.clip,media.sha256,task.id,plan,actions,transcript);
+            if(basis!==reviewBasis)return;
+            const report=compareClipDialogue(plan,transcript,{actions});
+            const issue=report.issues.find(item=>item.id===issueId);
+            const stamp=archiveStamp(media);
+            if(!issue||issue.start===null||issue.end===null||!stamp)return;
+            return {basis,media,stamp,reviewedIssue:issue,canvasId:episode.canvasId,draft:row.draft_json};
+        };
+        try{
+            const before=read();
+            if(!before||!await archiveMatches(before.media))return stale();
+            db.db.exec("BEGIN IMMEDIATE");
+            try{
+                const live=read();
+                if(!live||before.canvasId!==live.canvasId||!sameStoredDraft(before.draft,live.draft)
+                    ||archiveIdentity(before.media)!==archiveIdentity(live.media)||before.stamp!==live.stamp){
+                    db.db.exec("ROLLBACK");return stale();
+                }
+                const scope=listeningScope(episodeId,targetId);
+                const op="dialogue-listening-op:"+dialogueRepairToken(episodeId,operationId);
+                const requestHash=dialogueRepairToken(targetId,taskId,reviewBasis,issueId,decision);
+                // operation IDs are episode-scoped; a target switch must not
+                // overwrite another Clip's immutable operation evidence.
+                const existingScope=db.db.prepare("SELECT scope FROM drama_operation_receipts WHERE operation_id=?").get(op)?.scope;
+                const previous=db.getOperationReceiptHash(op,scope);
+                if(existingScope&&existingScope!==scope||previous&&previous!==requestHash){
+                    db.db.exec("ROLLBACK");return res.status(409).json({ok:false,error:"人工回听操作 ID 已用于其他内容"});
+                }
+                if(previous){
+                    const receipt=db.getOperationReceipt(op,scope,requestHash)?.receipt;
+                    db.db.exec("COMMIT");return res.json({ok:true,receipt,replayed:true});
+                }
+                const receipt:ListeningReceipt={basis:live.basis,issueId,decision,operationId,reviewedAt:new Date().toISOString(),source:"human_listening_review"};
+                db.putOperationReceipt(op,scope,requestHash,{receipt});
+                db.putOperationReceipt(listeningPointer(episodeId,targetId,live.basis,issueId),scope,live.basis,{receipt});
+                db.db.exec("COMMIT");return res.json({ok:true,receipt,replayed:false});
+            }catch(error){if(db.db.isTransaction)db.db.exec("ROLLBACK");throw error;}
+        }catch(error){
+            return res.status(500).json({ok:false,error:error instanceof Error?error.message:"无法保存人工回听意见"});
+        }
+    };
+    router.post("/drama/episodes/:episodeId/clips/:targetId/dialogue-audit/review",saveReview);
     const url = "/drama/episodes/:episodeId/clips/:targetId/dialogue-audit";
     router.post(url, run);
     router.get(url, run);

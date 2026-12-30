@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -52,7 +53,7 @@ function makeFixture(base: string, root: string, title = "第 1 集") {
     const plan = makeJianyingExportPlan({
         preview, draftRoot: root,
         segments: [{ shotIds: ["s1"], resultStorageKey: "media/one.mp4", title: "第一段",
-            media: { storageKey: "media/one.mp4", filePath: videoPath, bytes: video.length, sha256: "sha", mimeType: "video/mp4" } }],
+            media: { storageKey: "media/one.mp4", filePath: videoPath, bytes: video.length, sha256: createHash("sha256").update(video).digest("hex"), mimeType: "video/mp4" } }],
         source, sourceHash: "src-hash", title,
     });
     return { plan, video };
@@ -198,4 +199,16 @@ test("一键导入：草稿目录未填写（占位符）直接拒绝", () => {
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }
+});
+test("一键导入：同大小归档被换字节时保留草稿和索引，不注册错误版本", t => {
+    const {base,root}=makeDraftRoot("jianying-digest-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan,video}=makeFixture(base,root);
+    const backupRoot=path.join(base,"backups");
+    const first=importJianyingDraftLocal(plan,{cover:false,backupRoot});
+    const index=fs.readFileSync(path.join(root,"root_meta_info.json"));
+    fs.writeFileSync(plan.media[0].filePath,Buffer.alloc(video.length,1));
+    assert.throws(()=>importJianyingDraftLocal(plan,{cover:false,backupRoot}), (error:unknown)=> error instanceof JianyingLocalImportError && error.code==="JIANYING_LOCAL_MEDIA_CHANGED");
+    assert.deepEqual(fs.readFileSync(path.join(root,"root_meta_info.json")),index);
+    assert.deepEqual(fs.readFileSync(path.join(first.folder,"materials",plan.media[0].fileName)),video);
 });

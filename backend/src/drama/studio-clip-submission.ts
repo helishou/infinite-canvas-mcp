@@ -1,4 +1,4 @@
-import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { clipDialogueWarnings, dialogueRepeatWarnings } from "./clip-dialogue-window.js";
 import { formalClipScheduleIssue, writerQualityWarnings } from "@basketikun/canvas-agent/drama/segment-writer";
 import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
@@ -13,6 +13,8 @@ import { segmentExecutionTargets } from "./segment-execution.js";
 import { h3VideoSettings } from "../canvas/h3-video-request.js";
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import fs from "node:fs";
+import { resolveDirectorReviewSource } from "./director-review-source.js";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
 
 /** Resolve one editor draft against the same owned, derived Clip that a new H3 run would read.
@@ -98,12 +100,14 @@ export function selectedStudioSubmission(service:EpisodeProductionService,episod
         const projectId=service.episodeInfo(episodeId).canvasId;
         const project=projectId?db.getCanvasProject(projectId):null;
         const target=segmentExecutionTargets(project?.nodes,service.ownerIdentity(episodeId),{targetIds:new Set([targetId])}).get(targetId);
-        const take=target?selectedH3Take(target.clip):undefined;
         const key=target?.clip.resultStorageKey;
-        const logId=take?.generationLogId||(!Array.isArray(target?.clip.results)||target.clip.results.length===0?target?.clip.generationLogId:undefined);
-        const log=typeof logId==="string"?db.getGenerationLog(logId):null;
-        if(!target||!key||!log||log.projectId!==projectId||log.nodeId!==target.nodeId||log.segmentId!==target.segmentId||log.status!=="success"||!log.outputs.some(out=>out.storageKey===key))
-            return {basis:"unavailable" as const,targetId,reason:"当前选片缺少可确认的原始提交回执"};
+        const currentPrompt=target?String(target.clip.prompt||""):null;
+        const selected=target&&projectId&&key?resolveDirectorReviewSource(db,{episodeId,projectId,targetId,nodeId:target.nodeId,segmentId:target.segmentId,clip:target.clip}):null;
+        const log=selected?.log;
+        const common={targetId,currentPrompt,storageKey:key?String(key):null,sha256:key?selectedVideoArchiveDigest(db.getMediaFile(String(key))):null,
+            generationLogId:log?.id??null,selectedGenerationLogId:selected?.selectedGenerationLogId??null,provenance:selected?.provenance??null,takeLineage:selected?.takeLineage??null};
+        if(!log)
+            return {basis:"unavailable" as const,...common,reason:"当前选片缺少可确认的原始提交回执"};
         const submission=recordOf(log.params.submission),provider=recordOf(log.params.providerSubmission),route=recordOf(log.params.executionRoute);
         const actual=Array.isArray(submission.actualReferences)?submission.actualReferences:null;
         const refs=(actual||log.references||[]).map(value=>recordOf(value));
@@ -115,11 +119,12 @@ export function selectedStudioSubmission(service:EpisodeProductionService,episod
             const media=storageKey?db.getMediaFile(storageKey):null;
             return {ordinal:counts[mediaType],mediaType,label:String(ref.label||ref.name||ref.id||""),storageKey,
                 role:String(ref.role||""),usage:String(ref.usage||""),sha256:typeof ref.sha256==="string"?ref.sha256:null,
-                materialized:!!media?.filePath&&fs.existsSync(media.filePath)};
+                materialized:!!media?.filePath&&fs.existsSync(media.filePath),
+                verified:typeof ref.sha256==="string"&&!!media?.filePath&&selectedVideoArchiveDigest(media)===ref.sha256.toLowerCase()};
         });
         // Allowlist route fields, no endpoint URLs or credentials.
         const routeInfo=Object.fromEntries(["requestedModel","workflowId","workflowName","engine","driver","model","reason","strategy"].flatMap(key=>typeof route[key]==="string"?[[key,route[key]]]:[]));
-        return {basis:actual?"recorded_submission" as const:"historical_log" as const,targetId,storageKey:String(key),generationLogId:log.id,taskId:log.runtimeTaskId||null,
+        return {basis:actual?"recorded_submission" as const:"historical_log" as const,...common,taskId:log.runtimeTaskId||null,
             authoredPrompt:typeof submission.authoredPrompt==="string"?submission.authoredPrompt:null,
             compiledPrompt:typeof submission.compiledPrompt==="string"?submission.compiledPrompt:log.prompt||null,
             providerPrompt:typeof provider.prompt==="string"?provider.prompt:null,

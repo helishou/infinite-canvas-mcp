@@ -150,6 +150,7 @@ const finalCutpointReviewSchema = z.object({
     left: finalCutpointSideSchema,
     right: finalCutpointSideSchema,
     decision: z.enum(["usable", "revise", "undecided"]),
+    evidenceBasis: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 export const directorWorkflowSchema = z.object({
     finalCutpointReviews: z.array(finalCutpointReviewSchema).optional(),
@@ -1009,7 +1010,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("reorder_director_scenes"), ids: z.array(id).min(1) }).strict(),
     z.object({ type: z.literal("adopt_director_fields"), targetId: id, nodeId: id, segmentId: id.optional(), canvasRevision: z.number().int().nonnegative(), fields: z.array(id).min(1) }).strict(),
     z.object({ type: z.literal("adopt_director_clip_style"), targetId: id, nodeId: id, segmentId: id, canvasRevision: z.number().int().nonnegative(), styleTemplateId: z.string().nullable() }).strict(),
-    finalCutpointReviewSchema.extend({ type: z.literal("set_final_cutpoint_review") }),
+    finalCutpointReviewSchema.omit({ evidenceBasis: true }).extend({ type: z.literal("set_final_cutpoint_review"), expectedEvidenceBasis: hash.optional() }),
     z.object({ type: z.literal("set_director_workflow"), patch: directorWorkflowSchema.partial() }).strict(),
     /**
      * 段级参考图顺序/启停真值。写入 director.source.segments[].referenceOverrides，

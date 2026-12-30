@@ -10,7 +10,7 @@ export type CutpointDecision = typeof CUTPOINT_DECISIONS[number];
 export type CutpointTakeIdentity = {
     targetId: string; nodeId: string; segmentId: string; storageKey: string; generationLogId: string;
 };
-export type CutpointReview = { left: CutpointTakeIdentity; right: CutpointTakeIdentity; decision: CutpointDecision };
+export type CutpointReview = { left: CutpointTakeIdentity; right: CutpointTakeIdentity; decision: CutpointDecision; expectedEvidenceBasis?:string };
 
 export function cutpointTakeIdentity(targetId: string, video: CutVideo | undefined): CutpointTakeIdentity | undefined {
     if (!targetId || !video?.nodeId || !video.id || !video.storageKey) return undefined;

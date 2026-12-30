@@ -38,6 +38,7 @@ import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
 import { StudioVisualReview } from "./studio-visual-review";
+import { StudioQualityReview, type QualityCue, type QualitySlot } from "./studio-quality-review";
 import { StudioTakeComparison } from "./studio-take-comparison";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
@@ -4297,17 +4298,6 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 <button type="button" className="ml-auto underline" onClick={() => { setDirectorAuditOpen(false); const index = cards.findIndex(card => card.id === clip.targetId); if (index >= 0) guardPromptDiscard(() => openPromptSegment(index)); }}>查看本段</button>
                             </div>
                             <p className="mt-1 text-xs text-muted-foreground">参考图 {clip.references.length} · {clip.selectedVideo ? "有已选视频" : "暂无已选视频"} · 语义未审核</p>
-                            {clip.selectedVideo?.sha256 && clip.selectedVideo.sampleTimesMs.length > 0 && <details className="mt-2 rounded border border-border p-2">
-                                <summary className="cursor-pointer text-xs">查看实际归档视频抽样 · {clip.selectedVideo.sampleTimesMs.length} 帧</summary>
-                                <p className="mt-1 text-[11px] text-muted-foreground">按本段正式镜头中点及媒体首尾附近取样；时间为请求位置，不能代替逐帧审核。{clip.selectedVideo.submitted?.model ? ` · ${clip.selectedVideo.submitted.model}` : ""}</p>
-                                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                                    {clip.selectedVideo.sampleTimesMs.map(ms => <figure key={ms}>
-                                        <img loading="lazy" className="aspect-video w-full rounded bg-black object-contain" alt={`请求时间 ${(ms / 1000).toFixed(2)} 秒预览`}
-                                            src={backendVideoPosterUrl(clip.selectedVideo!.storageKey, ms / 1000) + `&reviewSha256=${clip.selectedVideo!.sha256}`} />
-                                        <figcaption className="text-[10px] text-muted-foreground">{(ms / 1000).toFixed(2)}s</figcaption>
-                                    </figure>)}
-                                </div>
-                            </details>}
                             <StudioVisualReview key={clip.reviewBasis||clip.targetId} episodeId={ep.id} dramaId={dramaId} clip={clip} onSaved={()=>void directorAudit.refetch()} onEditSaved={onChanged} onRepairQueued={()=>{setDirectorAuditOpen(false);onChanged?.();}} />
                             {clip.issues.map((issue,i) => <p key={i} className={cn("mt-1 text-xs",issue.severity === "error" ? "text-red-500" : "text-amber-600 dark:text-amber-300")}>{issue.message}</p>)}
                         </div>)}
@@ -5848,6 +5838,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     // 本集失败横幅已移到 index 集标题行中间空位行内渲染，FinalPanel 不再接收/渲染 failure，避免同页双条。
 }) {
     const { t } = useTranslation();
+    const queryClient=useQueryClient();
     const source = useMemo(() => sourceOf(production), [production]);
     const segments = useMemo(() => rows(source.segments), [source]);
     const finalResource = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.finalResource as { storageKey?: string; at?: string; stale?: boolean } | undefined;
@@ -5859,6 +5850,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const clips = useMemo(() => slots.filter((clip): clip is StudioClipMedia => Boolean(clip)), [slots]);
     const [selectedSegmentId, setSelectedSegmentId] = useState("");
     const [previewCurrentSegments, setPreviewCurrentSegments] = useState(false);
+    const [qualityMedia,setQualityMedia]=useState<QualityCue|null>(null);
     const [cutpointSelection, setCutpointSelection] = useState<CutpointSelection | null>(null);
     const segmentId = useCallback((i: number) => str(segments[i]?.id || slots[i]?.id), [segments, slots]);
     const pickedClip = slots.findIndex((clip, i) => playablePreviewClip(clip) && segmentId(i) === selectedSegmentId);
@@ -5874,7 +5866,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const finalUsesOldInput = !finalStale && finalInputSummary.assembly === "selection_matched" && finalInputSummary.outdated > 0;
     // Keep the saved full cut playable after its inputs go stale. Segment review is a separate,
     // explicit mode because comments must stay attached to the currently selected segment video.
-    const previewFinal = hasArchivedFinal && (!finalStale || !previewCurrentSegments);
+    const previewFinal = hasArchivedFinal && !previewCurrentSegments;
     const previewFinalIsStale = previewFinal && finalStale;
     const videoRef = useRef<HTMLVideoElement>(null);
     // 视频播放器的进度按片源隔离；跨段 seek 只在目标片源 metadata 到齐之后执行。
@@ -5887,6 +5879,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const cutpointReviews = production?.draft?.director?.workflow.finalCutpointReviews;
     const saveCutpointReview = async (review: CutpointReview) => {
         await commitProductionOps(ep.id, [{ type: "set_final_cutpoint_review", ...review }]);
+        void queryClient.invalidateQueries({queryKey:["studio-quality-visual",ep.id]});
         // The action has committed even if the follow-up read is temporarily unavailable.
         try { await onChanged?.(); } catch { /* regular production polling also refreshes the record */ }
     };
@@ -5990,8 +5983,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const inheritedCount = slots.filter(clip => clip?.provenance?.state === "inherited_verified").length;
     const composeReady = hasVideoEverywhere && !provenanceIssues.length;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
-    const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);
-    const playerKey = previewFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview) : "";
+    const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia, sha?:string) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}:${clip.generationLogId||""}:${clip.reviewOutputSha256||clip.takeSha256||""}:${sha?"review:"+sha:"preview"}`, [segmentId]);
+    const qualityMediaSha=qualityMedia&&clipPreview&&qualityMedia.targetId===segmentId(activeClip)&&qualityMedia.storageKey===clipPreview.storageKey
+        &&(qualityMedia.generationLogId||"")===(clipPreview.generationLogId||"")
+        &&(!clipPreview.reviewOutputSha256||clipPreview.reviewOutputSha256===qualityMedia.sha256)&&(!clipPreview.takeSha256||clipPreview.takeSha256===qualityMedia.sha256)?qualityMedia.sha256:undefined;
+    const playerKey = previewFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview,qualityMediaSha) : "";
+    const previewDigest=qualityMediaSha;
     const { time: previewTime, duration: previewDuration } = previewPosition.key === playerKey ? previewPosition : { time: 0, duration: 0 };
     const [playerState, setPlayerState] = useState<{ key: string; buffering: boolean; error: string }>({ key: "", buffering: false, error: "" });
     const playerView = playerState.key === playerKey ? playerState : { key: playerKey, buffering: false, error: "" };
@@ -6158,10 +6155,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         // or review a new shot against a stale assembled file.
         const seekInFinal = previewFinal && !previewFinalIsStale;
         if (!seekInFinal && (!shot.clipKey || !targetClip)) return;
-        const key = seekInFinal ? playerKey : clipPlayerKey(shot.segmentIndex, targetClip!);
+        const key = seekInFinal ? playerKey : clipPlayerKey(shot.segmentIndex, targetClip!,shot.segmentIndex===activeClip?qualityMediaSha:undefined);
         if (!key) return;
         const samePlayer = key === playerKey;
         const resume = !samePlayer && ((videoRef.current && !videoRef.current.paused) || pendingSeekRef.current?.resume === true);
+        if(!samePlayer)setQualityMedia(null);
         pendingSeekRef.current = {
             key, resume: Boolean(resume), seconds: seekInFinal ? shot.start : shot.clipStart,
             duration: seekInFinal ? previewTimeline.totalSec : shot.clipDuration,
@@ -6170,7 +6168,30 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         if (previewFinalIsStale) setPreviewCurrentSegments(true);
         if (samePlayer && videoRef.current) syncPreviewTime(videoRef.current, key);
         else setSelectedSegmentId(segmentId(shot.segmentIndex));
-    }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime]);
+    }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime,activeClip,qualityMediaSha]);
+    const qualitySlots=useMemo<QualitySlot[]>(()=>segments.map((seg,index)=>{
+        const clip=slots[index];
+        const selected=clip&&clip.selectedStorageKey===clip.storageKey?clip:undefined;
+        return {targetId:str(seg.id),storageKey:selected?.storageKey,generationLogId:selected?.generationLogId,
+            sha256:selected?.reviewOutputSha256||selected?.takeSha256,playable:playablePreviewClip(selected),outdated:selected?.inputOutdated};
+    }),[segments,slots]);
+    const locateQualityEvidence=useCallback((cue:QualityCue)=>{
+        const indexes=segments.map((seg,index)=>str(seg.id)===cue.targetId?index:-1).filter(i=>i>=0);
+        if(indexes.length!==1)return false;
+        const index=indexes[0],target=slots[index];
+        if(!target||!playablePreviewClip(target)||target.selectedStorageKey!==cue.storageKey||target.storageKey!==cue.storageKey
+            ||(target.generationLogId||"")!==(cue.generationLogId||"")||(target.reviewOutputSha256&&target.reviewOutputSha256!==cue.sha256)
+            ||(target.takeSha256&&target.takeSha256!==cue.sha256)||!/^[a-f0-9]{64}$/.test(cue.sha256)||!Number.isFinite(cue.seconds)||cue.seconds<0)return false;
+        const key=clipPlayerKey(index,target,cue.sha256);
+        videoRef.current?.pause();
+        pendingSeekRef.current={key,seconds:cue.seconds,duration:0,resume:false};
+        setQualityMedia(cue);
+        setSelectedSegmentId(segmentId(index));
+        setPreviewCurrentSegments(true);
+        setFollowActiveShot(true);
+        if(key===playerKey&&videoRef.current)syncPreviewTime(videoRef.current,key);
+        return true;
+    },[segments,slots,clipPlayerKey,playerKey,segmentId,syncPreviewTime]);
     const timelineActive = previewFinal ? activeShot?.segmentIndex ?? -1 : activeClip;
     const activeSpan = previewTimeline.segments.find(span => span.segmentIndex === timelineActive);
     const timelineProgress = previewFinal
@@ -6309,8 +6330,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 <video
                                     key={playerKey}
                                     ref={videoRef}
-                                    src={backendMediaUrl(clipPreview.storageKey)}
-                                    poster={backendVideoPosterUrl(clipPreview.storageKey)}
+                                    src={backendMediaUrl(clipPreview.storageKey)+(previewDigest?`&reviewSha256=${previewDigest}`:"")}
+                                    poster={backendVideoPosterUrl(clipPreview.storageKey)+(previewDigest?`&reviewSha256=${previewDigest}`:"")}
                                     controls
                                     playsInline
                                     preload="metadata"
@@ -6423,9 +6444,9 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {rendering ? "正在重新合成成片…" : t("studioLayout.finalReviewByClip")}
                             </p>
                         ) : null}
-                        {hasArchivedFinal && finalStale ? (
+                        {hasArchivedFinal && (finalStale||previewCurrentSegments) ? (
                             <button type="button" data-studio-preview-source-toggle
-                                onClick={() => setPreviewCurrentSegments((current) => !current)}
+                                onClick={() => {pendingSeekRef.current=null;setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
                                 className="mt-2 inline-flex items-center rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>
@@ -6453,7 +6474,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             </button>
                         )}
                     </div>
-                    <StudioCutpointReview projectId={ep.canvasId} source={source} slots={slots} shots={cutpointShots} revision={production?.revision}
+                    <StudioQualityReview key={ep.id} scope={{episodeId:ep.id,sourceHash:production?.draft?.director?.sourceHash,revision:production?.revision}}
+                        dramaId={dramaId} slots={qualitySlots} finalKey={!finalStale?finalResource?.storageKey:undefined} onChanged={onChanged}
+                        onLocate={locateQualityEvidence} onLocateSegment={onLocateSegment} onCompare={openCutpoint}/>
+                    <StudioCutpointReview projectId={ep.canvasId} episodeId={ep.id} source={source} slots={slots} shots={cutpointShots} revision={production?.revision}
                         boundaries={(production?.draft?.director as Record<string, unknown> | undefined)?.boundaries}
                         selected={cutpointSelection} currentSegment={dialogueIndex} onSelect={openCutpoint} onClose={() => setCutpointSelection(null)}
                         reviews={cutpointReviews} onSaveReview={saveCutpointReview} />

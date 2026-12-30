@@ -4,7 +4,8 @@ import { backendMediaUrl, type StudioSubmissionPreview, type StudioSubmissionRec
 function ReferenceList({references}:{references:StudioSubmissionReference[]}) {
     return <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-studio-submission-references>
         {references.map((ref,i)=><div key={i} className="min-w-0 rounded-md border border-border p-2 text-xs">
-            {ref.storageKey&&ref.materialized&&ref.mediaType==="image"?<a href={backendMediaUrl(ref.storageKey)} target="_blank" rel="noreferrer"><img className="aspect-video w-full rounded object-contain bg-black/10" src={backendMediaUrl(ref.storageKey)} alt={ref.label}/></a>
+            {ref.storageKey&&ref.materialized&&ref.mediaType==="image"?ref.verified===false?<div className="py-3 text-muted-foreground">历史图片未核实，不能用当前文件代替</div>:
+                <a href={backendMediaUrl(ref.storageKey)+(ref.verified&&ref.sha256?`&reviewSha256=${ref.sha256}`:"")} target="_blank" rel="noreferrer"><img className="aspect-video w-full rounded object-contain bg-black/10" src={backendMediaUrl(ref.storageKey)+(ref.verified&&ref.sha256?`&reviewSha256=${ref.sha256}`:"")} alt={ref.label}/></a>
                 :ref.storageKey&&ref.materialized?<a className="block py-3 underline" href={backendMediaUrl(ref.storageKey)} target="_blank" rel="noreferrer">查看{ref.mediaType==="audio"?"音频":ref.mediaType==="video"?"视频":"素材"}</a>:<div className="py-3 text-muted-foreground">提交时生成 / 暂无归档</div>}
             <p className="mt-1 break-words">{ref.mediaType==="image"?"图":ref.mediaType==="audio"?"音频":ref.mediaType==="video"?"视频":"素材"} {ref.ordinal} · {ref.label}</p>
             <p className="text-muted-foreground break-words">{ref.role||""}{ref.sha256?" · "+ref.sha256.slice(0,12):""}</p>
@@ -29,6 +30,8 @@ export function StudioSubmissionDetail({open,onClose,loading,error,preview,recei
                 <Prompt label="原始编辑正文" content={preview.authoredPrompt}/><Prompt label="预计提交正文" content={preview.compiledPrompt}/>
             </>}
             {receipt&&<><hr className="border-border"/><strong className="text-sm">当前选片 · 原始任务</strong>
+                {receipt.takeLineage&&<p className="text-xs text-muted-foreground">{receipt.takeLineage.kind==="audio_repair"?"修音派生":"人工剪辑派生"} · {receipt.takeLineage.sourceArchiveVerified?"源归档已核实":"源归档未核实"}</p>}
+                {receipt.currentPrompt!==undefined&&<Prompt label="当前正式正文" content={receipt.currentPrompt}/>}
                 {receipt.basis==="unavailable"?<p className="text-xs text-muted-foreground">{receipt.reason}</p>:<>
                     <p className="text-xs break-words">{receipt.model||"模型未记录"} · {receipt.route?.workflowName||receipt.workflow||"工作流未记录"} · {receipt.route?.engine||"引擎未记录"}</p>
                     <p className="text-xs text-muted-foreground">{receipt.parameters?.width != null&&receipt.parameters?.height != null?String(receipt.parameters.width)+" × "+String(receipt.parameters.height):String(receipt.parameters?.resolution??"尺寸未记录")} · {receipt.parameters?.duration!=null?String(receipt.parameters.duration)+" 秒":"时长未记录"}</p>
