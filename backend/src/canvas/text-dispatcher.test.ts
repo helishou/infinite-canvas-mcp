@@ -474,3 +474,46 @@ test("text model identity and credentials cannot fall back to a different config
     assert.equal(resolveTextProvider(config, "b::same").apiKey, "");
     assert.equal(resolveTextProvider(config, "a::same").apiKey, "a-key");
 });
+
+
+test("无画布节点的相同拆镜输入在途去重，不重复提交上游模型", async () => {
+    const db = new BackendDatabase(":memory:");
+    try {
+        const stores = createStores(db);
+        stores.settings.set("ai.config", { channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] });
+        let calls = 0;
+        const dispatcher = new CanvasTextDispatcher({ url: "http://unused" } as any, stores, undefined, 60_000);
+        dispatcher.setHermesRunner(async () => {
+            calls++;
+            return new Promise<string>(() => {}); // 故意挂起，模拟上游不返回
+        });
+        const input = { model: "hermes::test", prompt: "相同拆镜批次 1" };
+        const first = dispatcher.start(input);
+        const second = dispatcher.start(input);
+        assert.equal(second.taskId, first.taskId);
+        assert.equal(calls, 0); // 异步 execute 尚未进入 runner
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(calls, 1);
+        dispatcher.cancel(first.taskId);
+    } finally { db.close(); }
+});
+
+test("Hermes 无产出看门狗终止挂起文本任务并给出可操作诊断", async () => {
+    const db = new BackendDatabase(":memory:");
+    try {
+        const stores = createStores(db);
+        stores.settings.set("ai.config", { channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] });
+        let aborted = false;
+        const dispatcher = new CanvasTextDispatcher({ url: "http://unused" } as any, stores, undefined, 60);
+        dispatcher.setHermesRunner(async ({ signal }) => new Promise<string>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); }, { once: true });
+        }));
+        const started = dispatcher.start({ model: "hermes::test", prompt: "挂起批次" });
+        const deadline = Date.now() + 3000;
+        while (stores.tasks.get(started.taskId)?.status === "running" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+        const task = stores.tasks.get(started.taskId);
+        assert.equal(task?.status, "failed");
+        assert.match(task?.error || "", /HERMES_TEXT_TASK_STALLED/);
+        assert.equal(aborted, true);
+    } finally { db.close(); }
+});

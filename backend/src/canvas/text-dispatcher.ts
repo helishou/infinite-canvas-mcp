@@ -122,6 +122,7 @@ export class CanvasTextDispatcher {
         private readonly config: ResolvedConfig,
         private readonly stores: Stores,
         private readonly requestText: TextRequest = requestOpenAiText,
+        private readonly stallMs = Math.max(60_000, Number(process.env.CANVAS_TEXT_STALL_MS) || 5 * 60_000),
     ) {}
 
     /**
@@ -278,11 +279,25 @@ export class CanvasTextDispatcher {
         const count = Math.max(1, Math.min(4, Math.floor(Number(input.count || 1))));
         const recovering = task.status === "running";
         const contents: string[] = recovering ? arrayRecords(task.result?.texts).map(item => String(item.content)) : [];
+        // Hermes 渠道偶发 ACP 会话有心跳但始终不产出正文，runHermesPooled 的 agent.lastActivityAt
+        // 看门狗不会触发；按任务级「无产出」上限兜底，终止原任务并留下可操作诊断，不自动重跑。
+        const stallMs = this.stallMs;
+        const withStallGuard = <T>(pending: Promise<T>): Promise<T> => {
+            if (provider.kind !== "hermes") return pending;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            return Promise.race([pending, new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    controller.abort();
+                    reject(new Error(`HERMES_TEXT_TASK_STALLED: Hermes 文本任务 ${Math.round(stallMs / 1000)} 秒未产出文本，已终止原任务（未自动重跑，可安全重试）`));
+                }, stallMs);
+                timer.unref?.();
+            })]).finally(() => { if (timer) clearTimeout(timer); });
+        };
         for (let index = contents.length; index < count; index++) {
             if (controller.signal.aborted) return;
-            const content = provider.kind === "hermes"
-                ? (await this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, count === 1 ? task.id : `${task.id}:part:${index + 1}`, recovering)).trim()
-                : (await this.requestText(provider, input.prompt, imageDataUrls, controller.signal)).trim();
+            const content = (provider.kind === "hermes"
+                ? await withStallGuard(this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, count === 1 ? task.id : `${task.id}:part:${index + 1}`, recovering))
+                : await this.requestText(provider, input.prompt, imageDataUrls, controller.signal)).trim();
             if (controller.signal.aborted) return; // 提供方可能忽略 AbortSignal；迟到结果不能把 cancelled 改回 succeeded。
             if (!content) throw new Error("文本模型返回了空内容");
             contents.push(content);
@@ -403,10 +418,28 @@ export class CanvasTextDispatcher {
     }
 
     private findActiveTask(input: CanvasTextGenerationInput) {
-        if (!input.projectId || !input.nodeId) return null;
-        for (const status of ["running", "queued"] as const) {
-            const active = this.stores.tasks.list({ kind: "canvas-text", status, projectId: input.projectId, limit: 500 })
-                .find((task) => String((task.input as CanvasTextGenerationInput).nodeId || "") === input.nodeId);
+        const statuses = ["running", "queued"] as const;
+        if (input.projectId || input.nodeId) {
+            for (const status of statuses) {
+                const active = this.stores.tasks.list({ kind: "canvas-text", status, projectId: input.projectId, limit: 500 })
+                    .find((task) => String((task.input as CanvasTextGenerationInput).nodeId || "") === input.nodeId);
+                if (active) return active;
+            }
+        }
+        // 管线拆镜等无画布节点的文本任务没有 (projectId,nodeId) 去重键；
+        // 相同 prompt+model 的在途任务必须复用，避免超时重试堆叠重复调用上游模型。
+        const fingerprint = crypto.createHash("sha256")
+            .update(JSON.stringify([input.prompt, input.model, input.params?.reasoningEffort || "", input.count || 1]))
+            .digest("hex");
+        for (const status of statuses) {
+            const active = this.stores.tasks.list({ kind: "canvas-text", status, limit: 500 })
+                .find((task) => {
+                    const candidate = task.input as CanvasTextGenerationInput;
+                    return candidate.projectId === input.projectId && candidate.nodeId === input.nodeId
+                        && crypto.createHash("sha256")
+                            .update(JSON.stringify([candidate.prompt, candidate.model, candidate.params?.reasoningEffort || "", candidate.count || 1]))
+                            .digest("hex") === fingerprint;
+                });
             if (active) return active;
         }
         return null;

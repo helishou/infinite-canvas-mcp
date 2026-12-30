@@ -149,6 +149,8 @@ export const TASK_TIMEOUT_MS = 60 * 60 * 1000;
 // 又不能像旧值 90 分钟那样让卡死作业占着阶段闸门一小时半。阶段卡死由 STAGE_STALL_MS 兜住，
 // 这里只负责「进程挂了、没人收尾」的遗留行，取 45 分钟。
 const STALE_JOB_TTL_MS = 45 * 60 * 1000;
+/** 进程重启后的无任务号僵尸作业：内存执行 Promise 已随旧进程消失，无需等 45 分钟。 */
+const STARTUP_ZOMBIE_TTL_MS = 60 * 1000;
 const TASK_POLL_MS = 1200;
 const DEFAULT_POOL_LIMIT = 4;
 
@@ -408,11 +410,17 @@ export function buildSceneSeedsFromStoryboard(
     const knownNames = new Set([...regRows, ...planRows]
         .map(row => normalizeName(textOf(row?.name || row?.asset_name || row?.location)))
         .filter(Boolean));
+    // sceneName 缺失时不得把内部稳定 ID 当自然语言名称写进 scene_registry/画面指令。
+    const internalIdName = /^(?:entity(?:-scene)?|env|scene|asset|share(?:d)?)-[a-z0-9-]+$/i;
+    const scriptNames = new Map(rowsOf(source?.script_scenes)
+        .filter(row => textOf(row?.scene_id) && textOf(row?.scene_name || row?.title))
+        .map(row => [textOf(row.scene_id), textOf(row.scene_name || row.title)]));
     const seen = new Set<string>();
     const seenNames = new Set<string>();
     return (Array.isArray(scenes) ? scenes : []).flatMap(scene => {
         const entityId = textOf(scene?.environmentId).trim();
-        const name = textOf(scene?.sceneName).trim() || entityId;
+        const rawName = textOf(scene?.sceneName).trim() || scriptNames.get(entityId) || "";
+        const name = internalIdName.test(rawName) ? "" : rawName;
         const key = normalizeName(name);
         if (!entityId || !name || !key || knownIds.has(entityId) || knownNames.has(key) || seen.has(entityId) || seenNames.has(key)) return [];
         seen.add(entityId);
@@ -1693,7 +1701,11 @@ export class DramaPipeline {
                         try { await this.reconcileExistingFinals(pipeline.drama_id); }
                         catch (error) { this.store.log(pipeline.drama_id, `已有合成结果对账延后：${errText(error)}`, "warn"); }
                         if (!renew()) continue;
-                        const recovered = this.store.recoverStaleRunning(pipeline.drama_id, STALE_JOB_TTL_MS, new Set(this.runTokens.keys()));
+                        const locallyRunning = new Set(this.runTokens.keys());
+                        const startupRecovered = this.store.recoverStaleRunning(pipeline.drama_id, STARTUP_ZOMBIE_TTL_MS, locallyRunning);
+                        if (startupRecovered) this.store.log(pipeline.drama_id, `启动对账回收 ${startupRecovered} 个无任务凭证的僵尸作业重新排队`, "warn");
+                        if (!renew()) continue;
+                        const recovered = this.store.recoverStaleRunning(pipeline.drama_id, STALE_JOB_TTL_MS, locallyRunning);
                         if (recovered) this.store.log(pipeline.drama_id, `回收 ${recovered} 个超时僵尸作业重新排队`, "warn");
                         this.startupRecovered.add(pipeline.drama_id);
                     }

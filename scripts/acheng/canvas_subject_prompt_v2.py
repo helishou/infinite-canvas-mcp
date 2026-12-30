@@ -1011,6 +1011,21 @@ def adapt_production(production, *, draft=False):
                                                "text": part, "language": str(utterance.get("language") or ("Chinese" if any("\u4e00" <= char <= "\u9fff" for char in part) else "English")),
                                                "delivery": str(utterance.get("delivery") or "natural, intelligible delivery"),
                                                "voiceover": bool(utterance.get("voiceover")), "start": int(ref["localStartFrame"]), "end": int(ref["localEndFrame"])})
+            if not rows(shot.get("utterance_refs")):
+                # 旧形状台词（shot.dialogues 直写、无 utterance_refs）：原样进入编译。
+                # 台词权威仍在源稿这些行上；_source_map_inputs 同条件补 SourceMap 映射。
+                for line in rows(shot.get("dialogues")):
+                    spoken = str(line.get("text") or "")
+                    if not spoken.strip():
+                        continue
+                    speaker = str(line.get("speaker") or line.get("speaker_name") or line.get("speakerName") or "")
+                    next_shot["dialogues"].append({"utterance_id": "", "_shot_id": shot_id, "source_text": spoken,
+                                                    "source_start": 0, "source_end": len(spoken),
+                                                    "character_id": speaker, "speaker_name": speaker or "旁白", "speaker_id": "",
+                                                    "text": spoken, "language": str(line.get("language") or ("Chinese" if any("一" <= char <= "鿿" for char in spoken) else "English")),
+                                                    "delivery": str(line.get("delivery") or "natural, intelligible delivery"),
+                                                    "voiceover": bool(line.get("voiceover")), "start": 0,
+                                                    "end": int(shot.get("duration_frames") or 0)})
             selected_fact_ids = _used_continuity_fact_ids(shot, ledger_facts_by_id)
             next_shot["_canvas_v2_events"] = [event for event in rows((source.get("ledger") or {}).get("events"))
                                                if str(event.get("shot_id")) == shot_id and str(event.get("fact_id")) in selected_fact_ids]
@@ -1075,6 +1090,15 @@ def _source_map_inputs(source, segment, shot_ids, windows, subject_uses):
                        "sourceStart": utf16_length(text[:start]), "sourceEnd": utf16_length(text[:end]), "needle": text[start:end]}
             if mapping["needle"]:
                 mappings.append(mapping)
+        if not rows(shot.get("utterance_refs")):
+            # 旧形状台词行没有 utterance 身份：映射直接指回 shot.dialogues 原文，
+            # 反向同步按原文唯一命中回写（production-edit/prompt.ts）。
+            for line in rows(shot.get("dialogues")):
+                spoken = str(line.get("text") or "")
+                if not spoken.strip():
+                    continue
+                mappings.append({"sourceKind": "shot", "sourceId": shot_id, "field": "dialogues", "sourceValue": spoken,
+                                 "sourceStart": 0, "sourceEnd": utf16_length(spoken), "needle": spoken})
     return {"segmentId": str(segment.get("id")), "sourceHash": str(source.get("_canvas_subject_source_hash") or ""), "entries": mappings}
 
 

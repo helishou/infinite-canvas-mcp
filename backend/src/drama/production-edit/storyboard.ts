@@ -222,20 +222,23 @@ export function alignStoryboardSceneAssets(
         const reg = registryRows.find(row => asText(row.id) === sceneId);
         const sceneShots = shots.filter(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId) === sceneId);
         const designed = (sceneShots.map(shot => asText(shot.imagePrompt || shot.visual || shot.action)).find(Boolean) || "").slice(0, 600);
-        const sceneName = asText(md.sceneName || reg?.name || node?.title) || sceneId;
+        // 没有自然语言场景名时不得把内部稳定 ID（entity-scene-*/env-*）写进 scene_registry.name/画面指令。
+        const scriptNames = asRows(source.script_scenes).find(row => asText(row.id) === sceneId || asText(row.scene_id) === sceneId);
+        const rawSceneName = asText(md.sceneName || reg?.name || node?.title || scriptNames?.scene_name || scriptNames?.title);
+        const sceneName = /^(?:entity(?:-scene)?|env|scene|asset|shared)-[a-z0-9-]+$/i.test(rawSceneName) ? "" : rawSceneName;
         const existingPlan = planRows.find(row => asText(row.kind || row.asset_kind).toLowerCase() === "scene" && asText(row.entity_id || row.entityId) === sceneId);
         const assetId = asText(existingPlan?.id || existingPlan?.asset_id) || `asset-scene-${shortHash(sceneId)}`;
         sceneAssetByEntity.set(sceneId, assetId);
 
-        if (!existingPlan) {
+        if (sceneName && !existingPlan) {
             planRows.push({
                 id: assetId, kind: "scene", entity_id: sceneId, asset_name: sceneName,
                 description: designed, purpose: designed, depends_on: [],
                 status: imageStorageKey(md) ? "ready" : "planned",
             });
         }
-        if (!reg) registryRows.push({ id: sceneId, name: sceneName, location: sceneName, ...(designed ? { description: designed } : {}) });
-        else if (!asText(reg.description) && designed) reg.description = designed;
+        if (sceneName && !reg) registryRows.push({ id: sceneId, name: sceneName, location: sceneName, ...(designed ? { description: designed } : {}) });
+        else if (reg && !asText(reg.description) && designed) reg.description = designed;
 
         if (!subjectRows.some(row => asText(row.kind).toLowerCase() === "scene" && asText(asRecord(row.entityRef).id) === sceneId)) {
             const subjectId = sceneId;
@@ -253,7 +256,7 @@ export function alignStoryboardSceneAssets(
             });
         }
         const key = imageStorageKey(md);
-        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "generated" };
     }
 
     for (const shot of shots) {
@@ -278,7 +281,7 @@ export function alignStoryboardSceneAssets(
             sharedByProject.set(sourceProjectId, nodes);
         }
         const key = imageStorageKey(asRecord(nodes.find(node => asText(node.id) === sourceNodeId)?.metadata));
-        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "ready" };
+        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "generated" };
     }
 
     // Directly authored rows explicitly specify who is visible, voice-only,

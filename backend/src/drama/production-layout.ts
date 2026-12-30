@@ -320,9 +320,27 @@ export function compileProductionLayout({ canvasId, owner, production, project, 
             if (owner.kind==="canvas" && owner.id===canvasId) for(const n of nodes)
                 if(n.metadata?.sharedLibraryAssetId===id && !n.metadata?.sharedAssetReference && !n.metadata?.sharedAssetOrigin) add(n.id);
         }
-        if (matches.size > 1) throw Object.assign(new Error(`制作实体存在冲突的正式来源，请选择共享来源；未改动原节点（${entity.kind}:${entity.entityId}；资产 ${targets.join(", ")}；节点 ${[...matches].join(", ")}）`),
-            { code: "SHARED_SOURCE_CONFLICT", details: { canvasId, kind: entity.kind, entityId: entity.entityId, assetIds: targets, nodeIds: [...matches] } });
-        const nodeId = [...matches][0] || entityNodeId(owner, entity.kind, entity.entityId);
+        // 共享资产画布可能同时保留权威库源节点（sharedLibraryAssetId + 真实媒体）和
+        // 历史布局投影节点（productionLayoutUnitId/productionAssetId + 空 characterImages）。
+        // 二者指向同一 canonical 资产时选权威库源；真正多来源冲突仍然拒绝。
+        const candidates = [...matches].map(id => nodeById.get(id)!);
+        // 权威库源由 sharedLibraryAssetId + 真实媒体标识；布局同步会给被选中的节点盖
+        // productionLayoutUnitId/productionEntity，所以不能用「没有 layoutUnit」判断权威性。
+        const canonical = candidates.filter(node => {
+            const meta = node.metadata || {};
+            return !meta.productionAssetId && !meta.sharedAssetReference && !meta.sharedAssetOrigin
+                && targets.some(t => meta.sharedLibraryAssetId === t || meta.characterAssetId === t);
+        });
+        const layoutUnit = `entity:${entity.kind}:${entity.entityId}`;
+        const projections = candidates.filter(node => !node.metadata?.sharedLibraryAssetId && (
+            node.metadata?.productionLayoutUnitId === layoutUnit
+            || (node.metadata?.productionAssetId && targets.includes(String(node.metadata.productionAssetId)))));
+        const nodeId = matches.size === 0 ? entityNodeId(owner, entity.kind, entity.entityId)
+            : matches.size === 1 ? [...matches][0]
+            : canonical.length === 1 && canonical.length + projections.length === matches.size
+                ? canonical[0].id
+                : (() => { throw Object.assign(new Error(`制作实体存在冲突的正式来源，请选择共享来源；未改动原节点（${entity.kind}:${entity.entityId}；资产 ${targets.join(", ")}；节点 ${[...matches].join(", ")}）`),
+                    { code: "SHARED_SOURCE_CONFLICT", details: { canvasId, kind: entity.kind, entityId: entity.entityId, assetIds: targets, nodeIds: [...matches] } }); })();
         const position = { x: -1260, y: 280 + index * 580 };
         const linkedAssetIds = targets;
         createUnit(`entity:${entity.kind}:${entity.entityId}`, "asset", [`entity:${entity.kind}:${entity.entityId}`,

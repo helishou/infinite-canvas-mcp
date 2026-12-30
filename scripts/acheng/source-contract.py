@@ -485,7 +485,7 @@ def validate_prompt_source_maps(artifacts):
             if start < last_end:
                 fail("SourceMap output spans overlap.")
             last_end = end
-            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "text"):
+            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "dialogues", "text"):
                 fail("SourceMap entry points to an unsupported source kind or field.")
     return issues
 

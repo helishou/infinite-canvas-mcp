@@ -66,6 +66,18 @@ test("分镜阶段设计的场景登记为 scene_registry 与 asset_plan，场�
     ], { scene_registry: [seeds[0].registry], asset_plan: [seeds[0].plan] }, hash).length, 0);
 });
 
+test("sceneName 缺失或为内部 ID 时不把稳定标识写进 scene_registry.name", () => {
+    const hash = (value: string) => `h${value.length}`;
+    const seeds = buildSceneSeedsFromStoryboard([
+        { sceneName: "", environmentId: "entity-scene-1m67vw3", beats: [{ imagePrompt: "冷青晨光" }] },
+        { sceneName: "env-1gmjbod", environmentId: "env-1gmjbod", beats: [] },
+        { sceneName: "沉金海窟长阶", environmentId: "env-1cvv54p", beats: [] },
+    ], { script_scenes: [{ id: "occ-1", scene_id: "env-1gmjbod", scene_name: "长阶尽头" }], scene_registry: [], asset_plan: [] }, hash);
+    assert.equal(seeds.length, 1);
+    assert.equal(seeds[0].registry.name, "沉金海窟长阶");
+    assert.equal(seeds[0].registry.id, "env-1cvv54p");
+});
+
 test("多个剧本场次且无匹配时保持原值，交给后端校验明确拒绝而不瞎猜", () => {
     const many = [...scenes, { id: "script-2", environmentId: "第二章", title: "第二章" }];
     const shot = { id: "SH1", scene_id: "entity-scene-vv474z" };
