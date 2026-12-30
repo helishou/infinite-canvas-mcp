@@ -16,22 +16,42 @@ const str = (v: unknown) => String(v ?? "");
 const key = (p: Row) => str(p.id || p.asset_id);
 const isScene = (p: Row) => (p.kind || p.asset_kind) === "scene";
 
-export function currentShotSceneName(source: Row, shot: Row, shotInputs: Row = {}) {
-    const plans = rows(source.asset_plan).filter(isScene);
-    const subjects = rows(source.subject_registry);
-    const formal = rows(shot.subject_usages).flatMap(usage => {
-        const subject = subjects.find(s => s.id === usage.subjectId && s.kind === "scene" && s.entityRef?.kind === "scene");
-        if (!subject) return [];
-        const ids = resolveSubjectPictureBindingIds(subject, usage).bindingIds;
-        const assets = rows(subject.pictureBindings).filter(b => ids.includes(b.id)).map(b => plans.find(p => key(p) === b.assetId)).filter(Boolean) as Row[];
-        return assets.length ? assets.map(p => str(p.asset_name || p.name || p.id)) : [str(rows(source.scene_registry).find(r => r.id === subject.entityRef.id)?.name || subject.entityRef.id)];
-    });
-    if (formal.length) return [...new Set(formal)].join(" / ");
-    const id = str(shotInputs[str(shot.id)]?.sceneAssetId);
-    const plan = plans.find(p => key(p) === id || p.entity_id === id);
-    if (plan) return str(plan.asset_name || plan.name || plan.id);
-    if (id) return str(rows(source.scene_registry).find(s => s.id === id)?.name || id);
-    return "";
+/** Read a production snapshot once. Formal scene usages still take precedence over
+ * legacy shotInputs; use the same first-match and binding-order semantics. */
+export function shotSceneNameResolver(source: Row, shotInputs: Row = {}, subjects = rows(source.subject_registry), scenes = rows(source.scene_registry)) {
+    const plansByAsset = new Map<string, Row>();
+    const plansByLegacyId = new Map<string, Row>();
+    for (const plan of rows(source.asset_plan).filter(isScene)) {
+        const assetId = key(plan);
+        if (!plansByAsset.has(assetId)) plansByAsset.set(assetId, plan);
+        if (!plansByLegacyId.has(assetId)) plansByLegacyId.set(assetId, plan);
+        const entityId = plan.entity_id;
+        if (typeof entityId === "string" && !plansByLegacyId.has(entityId)) plansByLegacyId.set(entityId, plan);
+    }
+    const sceneSubjects = new Map<unknown, Row>();
+    for (const subject of subjects) {
+        if (subject.kind === "scene" && subject.entityRef?.kind === "scene" && !sceneSubjects.has(subject.id)) {
+            sceneSubjects.set(subject.id, subject);
+        }
+    }
+    const sceneById = new Map<unknown, Row>();
+    for (const scene of scenes) if (!sceneById.has(scene.id)) sceneById.set(scene.id, scene);
+    const planName = (plan: Row) => str(plan.asset_name || plan.name || plan.id);
+
+    return (shot: Row): string => {
+        const formal = rows(shot.subject_usages).flatMap(usage => {
+            const subject = sceneSubjects.get(usage.subjectId);
+            if (!subject) return [];
+            const ids = new Set(resolveSubjectPictureBindingIds(subject, usage).bindingIds);
+            const assets = rows(subject.pictureBindings).filter(b => ids.has(b.id)).map(b => plansByAsset.get(b.assetId)).filter(Boolean) as Row[];
+            return assets.length ? assets.map(planName) : [str(sceneById.get(subject.entityRef.id)?.name || subject.entityRef.id)];
+        });
+        if (formal.length) return [...new Set(formal)].join(" / ");
+        const id = str(shotInputs[str(shot.id)]?.sceneAssetId);
+        const plan = plansByLegacyId.get(id);
+        if (plan) return planName(plan);
+        return id ? str(sceneById.get(id)?.name || id) : "";
+    };
 }
 
 export function sceneReferenceChoices(production: EpisodeProduction | undefined, nodes: CanvasNodeData[]) {
@@ -83,8 +103,13 @@ export function StudioSceneReference({ ep, dramaId, segmentId, shotId, shotIds, 
     if (!targets.length || targets.some(id => !memberIds.includes(id))) return null;
     const choices = sceneReferenceChoices(production, rows(canvas?.nodes) as CanvasNodeData[]);
     if (!choices.length) return null;
-    const active = rows(source.shots).filter(s => targets.includes(str(s.id)));
-    const names = [...new Set(active.map(s => currentShotSceneName(source, s, director?.shotInputs || {}) || str(rows(source.scene_registry).find(r => r.id === s.scene_id)?.name || s.scene_id)))].filter(Boolean);
+    const names = hideCurrent ? [] : (() => {
+        const active = rows(source.shots).filter(s => targets.includes(str(s.id)));
+        const scenes = rows(source.scene_registry);
+        const sceneName = shotSceneNameResolver(source, director?.shotInputs || {}, undefined, scenes);
+        const narrativeScenes = new Map(scenes.map(s => [s.id, s.name]));
+        return [...new Set(active.map(s => sceneName(s) || str(narrativeScenes.get(s.scene_id) || s.scene_id)))].filter(Boolean);
+    })();
     const busy = saving || Boolean(disabled) || segment.locked === true;
     const label = shotId ? "换本镜场景" : "换整段场景";
     async function save(value: string) {

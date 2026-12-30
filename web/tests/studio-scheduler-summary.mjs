@@ -54,12 +54,19 @@ export async function checkSchedulerSummary(page, origin, theme) {
     await page.setViewportSize({width:1366,height:840});
     // Select an unfinished third episode so first two rows use their authoritative clip summary.
     await page.goto(origin+"/tests/studio-refresh.html?dramaId=demo&episodeId=ep2&theme="+theme);
-    const rail=page.locator("#studio-episodes"), blocker=rail.locator("[data-studio-current-blocker]");
+    const rail=page.locator("#studio-episodes"), blocker=page.locator("[data-studio-current-blocker]"), status=page.locator("[data-studio-capsule]");
     await rail.getByText("成片已生成",{exact:true}).waitFor();
     await rail.getByText(/工作流待核验.*62\/62/).first().waitFor();
     await rail.getByText(/等待继续制作.*39\/64/).first().waitFor();
     await rail.getByText(/等待准备素材/).first().waitFor();
+    await status.locator("[data-studio-blocker-count]").waitFor();
+    assert.equal(await rail.locator("[data-studio-current-blocker]").count(),0,"blocking details do not take any space in the episode rail");
+    assert.equal(await blocker.isVisible(),false,"details require a click");
+    const list = rail.locator("[data-studio-status-grid]");
+    const beforeHeight = await list.evaluate(el => el.clientHeight);
+    await status.click();
     await blocker.getByText(/第 2 集/).waitFor();
+    assert.equal(await list.evaluate(el => el.clientHeight),beforeHeight,"opening details must not shrink or move the episode list");
     const before = refreshed;
     const read = page.waitForResponse(res=>res.request().method()==="GET"&&new URL(res.url()).pathname.endsWith("/pipeline/status"));
     await blocker.getByRole("button",{name:"刷新核验状态"}).click();
@@ -69,6 +76,8 @@ export async function checkSchedulerSummary(page, origin, theme) {
     await page.locator("[data-studio-queue-panel]").waitFor();
     assert.deepEqual(writes,[],"read-only status and detail actions never submit generation");
     await page.locator("[data-studio-queue-toggle]").click();
+    await blocker.waitFor({state:"hidden"});
+    await status.click();
     await blocker.getByRole("button",{name:"继续整剧"}).click();
     const modal=page.getByRole("dialog");
     await modal.getByText(/可能派发尚未完成/).waitFor();

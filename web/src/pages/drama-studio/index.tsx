@@ -649,6 +649,7 @@ function DramaStudioInner() {
 
     const { t } = useTranslation();
     const [controlsOpen, setControlsOpen] = useState(false);
+    const [progressDetailsOpen, setProgressDetailsOpen] = useState(false);
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
     const sharedAssetCanvasId = currentFolder?.sharedAssetCanvasId || null;
@@ -2962,7 +2963,7 @@ function DramaStudioInner() {
                             onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
                         />
                         <button type="button" aria-controls="studio-progress-controls studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
-                            onClick={() => setControlsOpen(open => !open)}
+                            onClick={() => { setProgressDetailsOpen(false); setControlsOpen(open => !open); }}
                             className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
                             {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
                         </button>
@@ -2974,9 +2975,39 @@ function DramaStudioInner() {
                                 <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
                             ) : (
                                 <>
-                                    <Popover trigger={["click"]} content={<div className="max-w-64 text-xs">{paused ? pauseExplanation : progress.description}</div>}>
-                                    <button type="button" aria-label={`${progress.label} · ${t("studioLayout.statusDetails")}`}
+                                    <Popover trigger={["click"]} open={progressDetailsOpen} onOpenChange={setProgressDetailsOpen}
+                                        content={<div className="w-[min(280px,calc(100vw-40px))] text-xs">
+                                            <div>{paused ? pauseExplanation : progress.description}</div>
+                                            {studioBlocker ? (
+                                                <section data-studio-current-blocker className="mt-2 border-t border-border pt-2 text-xs" aria-label="当前阻塞">
+                                                    <div className="flex items-center justify-between gap-1">
+                                                        <span className="font-medium">当前阻塞 · 第 {studioBlocker.episode.no} 集</span>
+                                                        <span className="text-[10px] text-muted-foreground">{studioBlocker.count} 集待处理</span>
+                                                    </div>
+                                                    <div className="mt-1 truncate font-medium" title={studioBlocker.status.text}>{studioBlocker.status.text}</div>
+                                                    {studioBlocker.status.detail ? <p className="mt-0.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground" title={studioBlocker.status.detail}>{studioBlocker.status.detail}</p> : null}
+                                                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                                        <button type="button" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                                            onClick={() => {
+                                                                setProgressDetailsOpen(false);
+                                                                const ep = studioBlocker.episode.id, action = studioBlocker.status.action;
+                                                                if (action === "assets") openAssetsFor(ep);
+                                                                else if (action === "final") openEpisodeWorkspace(ep, "clips");
+                                                                else if (action === "shots" || action === "review") openEpisodeWorkspace(ep, "shots");
+                                                                else { setQueueFilter("all"); setQueueFocusEpisode(ep); setQueueOpen(true); }
+                                                            }}>查看详情</button>
+                                                        {studioBlocker.status.tone === "review" ? <button type="button" title="只刷新核验与成片状态，不提交生成" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                                            onClick={() => void Promise.allSettled([readPipeline(), refreshAll()])}>刷新核验状态</button> : null}
+                                                        {pipeline?.activeScope?.kind === "episode" || paused ? <button type="button" disabled={cannotToggle}
+                                                            className="rounded border border-primary/40 px-2 py-1 min-h-9 lg:min-h-0 text-[11px] text-primary disabled:opacity-40"
+                                                            onClick={() => { setProgressDetailsOpen(false); confirmWholeDrama(); }}>继续整剧</button> : null}
+                                                    </div>
+                                                </section>
+                                            ) : null}
+                                        </div>}>
+                                    <button type="button" aria-label={`${progress.label} · ${t("studioLayout.statusDetails")}${studioBlocker ? ` · ${studioBlocker.count} 集待处理` : ""}`}
                                         data-studio-capsule={progress.state}
+                                        aria-expanded={progressDetailsOpen}
                                         className={cn(
                                             "inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px]",
                                             progress.state === "failed" ? "text-rose-500"
@@ -2984,10 +3015,11 @@ function DramaStudioInner() {
                                                 : ["active", "done"].includes(progress.state) ? "text-emerald-600 dark:text-emerald-400"
                                                 : "text-muted-foreground",
                                         )}
-                                        title={paused ? pauseExplanation : progress.description}
+                                        title={studioBlocker ? `第 ${studioBlocker.episode.no} 集 · ${studioBlocker.status.text} · 点击查看状态详情` : paused ? pauseExplanation : progress.description}
                                     >
                                         <span className={cn("size-2 rounded-full bg-current", progress.state === "active" && "animate-pulse")} />
                                         {progress.label}
+                                        {studioBlocker && <span data-studio-blocker-count className="rounded-full bg-amber-500/15 px-1 font-semibold tabular-nums text-amber-700 dark:text-amber-400">{studioBlocker.count}</span>}
                                     </button></Popover>
                                     <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
                                         <span className="hidden h-1.5 w-16 min-[1700px]:block overflow-hidden rounded-full bg-muted">
@@ -3254,31 +3286,6 @@ function DramaStudioInner() {
                         ) : null}
                     </div>
 
-                    {studioBlocker ? (
-                        <section data-studio-current-blocker className="shrink-0 border-t border-border px-2.5 py-2 text-xs" aria-label="当前阻塞">
-                            <div className="flex items-center justify-between gap-1">
-                                <span className="font-medium">当前阻塞 · 第 {studioBlocker.episode.no} 集</span>
-                                <span className="text-[10px] text-muted-foreground">{studioBlocker.count} 集待处理</span>
-                            </div>
-                            <div className="mt-1 truncate font-medium" title={studioBlocker.status.text}>{studioBlocker.status.text}</div>
-                            {studioBlocker.status.detail ? <p className="mt-0.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground" title={studioBlocker.status.detail}>{studioBlocker.status.detail}</p> : null}
-                            <div className="mt-1.5 flex flex-wrap gap-1.5">
-                                <button type="button" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
-                                    onClick={() => {
-                                        const ep = studioBlocker.episode.id, action = studioBlocker.status.action;
-                                        if (action === "assets") openAssetsFor(ep);
-                                        else if (action === "final") openEpisodeWorkspace(ep, "clips");
-                                        else if (action === "shots" || action === "review") openEpisodeWorkspace(ep, "shots");
-                                        else { setQueueFilter("all"); setQueueFocusEpisode(ep); setQueueOpen(true); }
-                                    }}>查看详情</button>
-                                {studioBlocker.status.tone === "review" ? <button type="button" title="只刷新核验与成片状态，不提交生成" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
-                                    onClick={() => void Promise.allSettled([readPipeline(), refreshAll()])}>刷新核验状态</button> : null}
-                                {pipeline?.activeScope?.kind === "episode" || paused ? <button type="button" disabled={cannotToggle}
-                                    className="rounded border border-primary/40 px-2 py-1 min-h-9 lg:min-h-0 text-[11px] text-primary disabled:opacity-40"
-                                    onClick={confirmWholeDrama}>继续整剧</button> : null}
-                            </div>
-                        </section>
-                    ) : null}
                     <div className="shrink-0 space-y-1.5 border-t border-border p-2 max-lg:[&>button]:h-10">
                         {studioInfo.excludedCount > 0 ? (
                             <button

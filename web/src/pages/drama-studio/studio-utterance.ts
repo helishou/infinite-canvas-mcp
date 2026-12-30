@@ -25,9 +25,9 @@ export type SpeakerRegistry = {
     utterancesByStartShot: Map<string, StudioRow[]>;
 };
 
-export function speakerRegistryOf(source: StudioSource): SpeakerRegistry {
+export function speakerRegistryOf(source: StudioSource, subjects = studioRows(source.subject_registry)): SpeakerRegistry {
     const subjectById = new Map<string, StudioRow>();
-    for (const s of studioRows(source.subject_registry)) {
+    for (const s of subjects) {
         const id = studioStr(s.id);
         if (id) subjectById.set(id, s);
     }

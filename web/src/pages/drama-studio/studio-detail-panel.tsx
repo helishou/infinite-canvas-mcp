@@ -27,7 +27,7 @@ import { isSubjectPromptAssembly, readEpisodeStoryBeats, type ProductionOperatio
 import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
-import { StudioSceneReference, currentShotSceneName } from "./studio-scene-reference";
+import { StudioSceneReference, shotSceneNameResolver } from "./studio-scene-reference";
 import { StudioScriptReviewPanel } from "./studio-script-review-panel";
 import type { ScriptReviewTarget } from "./studio-script-review";
 import { StudioShotStoryboardFrame } from "./studio-shot-storyboard";
@@ -2356,13 +2356,13 @@ function BoardThumb({ storageKey, url, label, dim, firstFrame }: {
 /** 段卡片镜头预览：画面描述与台词分成两栏真值。
  *  影策 storyboard.tsx:163-172 单镜卡片是「画面描述一行 + 台词一行」，不是二选一；
  *  之前只有台词时把画面描述吞掉了，卡片就只剩台词。 */
-function shotPreview(sh: Row, lines: ShotUtteranceLine[], no: number) {
+function shotPreview(sh: Row, lines: ShotUtteranceLine[], no: number, effectiveSceneName: string) {
     const first = lines[0];
     const dialogue = String(first?.text || "").trim();
     const speaker = dialogue ? String(first?.speaker || "旁白") : "";
     const action = str(sh.visual || sh.action || sh.imagePrompt || "");
     return {
-        shot: sh, lines,
+        shot: sh, lines, effectiveSceneName,
         no,
         speaker,
         action: action || "未描述画面",
@@ -2397,9 +2397,12 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         if (group) group.push(sh);
         else shotsBySegment.set(str(sh.segment_id), [sh]);
     }
-    const speakers = speakerRegistryOf(source);
+    const subjects = rows(source.subject_registry);
+    const scenes = rows(source.scene_registry);
+    const speakers = speakerRegistryOf(source, subjects);
+    const effectiveSceneName = shotSceneNameResolver(source, (director.shotInputs || {}) as Row, subjects, scenes);
     const sceneName = new Map<string, string>();
-    for (const sc of rows(source.scene_registry)) if (str(sc.id)) sceneName.set(str(sc.id), sceneDisplayName(str(sc.name || sc.heading || sc.title)));
+    for (const sc of scenes) if (str(sc.id)) sceneName.set(str(sc.id), sceneDisplayName(str(sc.name || sc.heading || sc.title)));
     for (const sc of rows(source.script_scenes)) {
         const id = str(sc.scene_id || sc.id);
         const name = sceneDisplayName(str(sc.scene_name || sc.heading || sc.title));
@@ -2416,7 +2419,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const segShots = ids.map(id => shotById.get(id)).filter(Boolean) as Row[];
         const shotsList = segShots.length ? segShots : shotsBySegment.get(segId) || [];
         // 与卡片一起派生，预览和段编辑器复用同一份对白；输入提示词、切换选区不再扫描源稿。
-        const shotViews = shotsList.map(sh => shotPreview(sh, utterancesOfShot(source, sh, speakers), numberByShot.get(sh)!));
+        const shotViews = shotsList.map(sh => shotPreview(sh, utterancesOfShot(source, sh, speakers), numberByShot.get(sh)!, effectiveSceneName(sh)));
         const sec = shotsList.reduce((s, sh) => s + shotSec(sh), 0);
         const art = h3ByTarget.get(segId);
         const clip = clipByTarget.get(segId);
@@ -2589,7 +2592,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 的 .drama-sg-model 显示 segment.videoModel.label；本地默认模型名就是 engine-local::H3 展开流）。
         // 影策没有额外的「逐镜明细」入口，本地也不做（别的入口只会和段弹窗重复）。
         const first = shotsList[0];
-        const effectiveScenes = [...new Set(shotsList.map(sh => currentShotSceneName(source, sh, (director.shotInputs || {}) as Row) || sceneName.get(str(sh.scene_id)) || "").filter(Boolean))];
+        const effectiveScenes = [...new Set(shotViews.map(view => view.effectiveSceneName || sceneName.get(str(view.shot.scene_id)) || "").filter(Boolean))];
         const scene = effectiveScenes.join(" / ");
         const shotTitle = str(first?.title || "");
         const title = [scene, shotTitle].filter(Boolean).join(" / ") || str(seg.summary || seg.title || `第 ${idx + 1} 段`);
@@ -5007,13 +5010,13 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             {/* 影策段弹窗里「本段镜头」不单独限高：整列跟随弹窗滚动（.drama-sdx-main overflow-y-auto），
                                 这里再加 max-h + 内滚动会出现“框内滚动条 + 内容被裁”的双滚动。 */}
                             <div className="space-y-2 rounded-[8px] border border-border p-2.5" data-studio-seg-shot-cards>
-                                {c.shotViews.map(({ shot: sh, lines }, si) => {
+                                {c.shotViews.map(({ shot: sh, lines, effectiveSceneName }, si) => {
                                     const frames = Number(sh?.duration_frames || sh?.durationMs || 0);
                                     const startFrame = c.shots.slice(0, si).reduce((sum: number, prev: any) => sum + Number(prev?.duration_frames || prev?.durationMs || 0), 0);
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
                                     const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
-                                    const scene = currentShotSceneName(editorSource, sh, production?.draft.director?.shotInputs || {}) || str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
+                                    const scene = effectiveSceneName || str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
                                     const framing = str(cam.framing);
                                     const editing = Boolean(shotId) && editingShotId === shotId;
                                     const shotView: ScreenplayShot = {
