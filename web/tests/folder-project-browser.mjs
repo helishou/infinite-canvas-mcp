@@ -19,11 +19,30 @@ put(base+"/episode.json",{id:"ep",title:"第六集",scenes:["sc"]});put(base+"/s
 const backend=spawn(process.execPath,["--import","tsx","--input-type=module","-e",`
 import express from "express";
 import {registerFolderProjectRoutes} from "./src/server/folder-project-routes.ts";
+import {FolderExecutionService} from "./src/server/folder-execution-service.ts";
+import {BackendDatabase} from "./src/db.ts";
+import {createStores} from "./src/stores/index.ts";
+import {CanvasVideoDispatcher} from "./src/canvas/video-dispatcher.ts";
+import {CanvasGenerationService} from "./src/canvas/generation-service.ts";
+import {BackendEventBus} from "./src/events.ts";
+import {once} from "node:events";
 const app=express();app.use(express.json());
 app.use((req,res,next)=>{res.setHeader("Access-Control-Allow-Origin",req.headers.origin||"*");res.setHeader("Access-Control-Allow-Headers","Content-Type");res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");if(req.method==="OPTIONS")return res.sendStatus(204);next()});
-registerFolderProjectRoutes(app,{token:"fixture"});
+const engine=express();engine.use(express.json({limit:"2mb"}));
+const rev="v1:"+"a".repeat(64),mp4=Buffer.from(process.env.FOLDER_TEST_VIDEO,"base64");
+let sent=0;
+engine.get("/v1/models/:name",(req,res)=>res.json({id:"fixed",capability:"video",workflow_revision:rev,execution_only:{allowed:true,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}}));
+engine.post("/v1/videos/pinned",(req,res)=>{sent++;res.status(202).json({id:"job-"+sent,workflow_revision:rev});});
+engine.get("/v1/videos/:id",(req,res)=>res.json({id:req.params.id,status:"succeeded",progress:1,media:[{url:engineUrl+"/output.webm",mime_type:"video/webm",filename:"output.webm"}]}));
+engine.get("/output.webm",(req,res)=>res.type("video/webm").send(mp4));
+const eng=engine.listen(0,"127.0.0.1");await once(eng,"listening");const engineUrl="http://127.0.0.1:"+eng.address().port;
+const db=new BackendDatabase(":memory:"),stores=createStores(db);
+stores.settings.set("ai.config",{channels:[{id:"fixture",kind:"api",baseUrl:engineUrl,models:[{name:"fixed",capability:"video"}]}]});
+const dispatcher=new CanvasVideoDispatcher(stores,{},{}),generation=new CanvasGenerationService({},stores,new BackendEventBus(),undefined,dispatcher);
+registerFolderProjectRoutes(app,{token:"fixture"},new FolderExecutionService(stores,generation,task=>dispatcher.reclaim(task.id)));
+app.get("/fixture-count",(_,res)=>res.json({sent}));
 const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().port));
-`],{cwd:path.resolve(import.meta.dirname,"../../backend"),env:{...process.env,INFINITE_CANVAS_DATA_DIR:tmp},stdio:["ignore","pipe","inherit"]});
+`],{cwd:path.resolve(import.meta.dirname,"../../backend"),env:{...process.env,INFINITE_CANVAS_DATA_DIR:tmp,INFINITE_CANVAS_MEDIA_DIR:path.join(tmp,"archive"),FOLDER_TEST_VIDEO:fs.readFileSync(path.join(import.meta.dirname,"folder-project-video.webm.base64"),"utf8")},stdio:["ignore","pipe","inherit"]});
 let server,browser;
 try{
     const port=await new Promise((resolve,reject)=>{backend.stdout.on("data",b=>{const m=String(b).match(/PORT:(\d+)/);if(m)resolve(m[1]);});backend.once("exit",code=>reject(Error("Backend exited "+code)));});
@@ -75,6 +94,29 @@ try{
     await page.getByRole("button",{name:"1",exact:true}).click();
     assert.match(await editor.inputValue(),/刷新后恢复草稿/);
     assert.match(fs.readFileSync(path.join(root,prompt),"utf8"),/本地修改/);
+    // Saved draft and explicit, single-Clip run through the actual Backend + simulated engine.
+    await page.getByRole("button",{name:"保存文件",exact:true}).click();
+    await page.getByText("已保存",{exact:true}).first().waitFor();
+    const section=page.getByTestId("folder-execution");
+    await section.getByLabel("选择固定视频模型").click();
+    await page.getByText("fixed",{exact:true}).last().click();
+    await section.getByLabel("尺寸（可选）").fill("864x480");
+    await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
+    const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();
+    assert.match(await modal.innerText(),/刷新后恢复草稿/);
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,0);
+    await modal.getByRole("button",{name:"生成此段",exact:true}).click();
+    await modal.waitFor({state:"hidden"});
+    const capture=section.getByRole("button",{name:"归档到工程",exact:true});await capture.waitFor({timeout:20000});
+    await capture.click();
+    await section.getByText("已核验原任务",{exact:true}).waitFor();
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8")),{});
+    await section.getByRole("button",{name:"预览版本",exact:true}).click();
+    const player=page.getByRole("dialog",{name:"预览版本"});await player.waitFor();assert.equal(await player.locator("video").count(),1);await player.locator("video").evaluate(v=>{v.muted=true;return v.play();});await page.waitForFunction(()=>Array.from(document.querySelectorAll("video")).some(v=>v.duration>0&&v.currentTime>0));await player.getByRole("button",{name:"Close"}).click();
+    await section.getByRole("button",{name:"设为当前",exact:true}).click();
+    await section.getByText("当前选片",{exact:true}).waitFor();
+    assert.ok(JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8")).c.takeId);
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
     assert.deepEqual(errors,[]);
-    console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution and draft restoration",process.argv.includes("--dark")?"dark":"light");
+    console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");
 }finally{await browser?.close();await server?.close();if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}

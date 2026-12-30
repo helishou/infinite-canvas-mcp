@@ -1,0 +1,204 @@
+import fs from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { z } from "zod";
+import type { Stores } from "../stores/types.js";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import type { RuntimeTask } from "../db.js";
+import { CanvasEngineClient } from "../canvas/engine-client.js";
+import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/workflow-revision-pin.js";
+import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
+import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
+import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
+import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
+import { selectFolderVideo, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
+
+const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const sha=z.string().regex(/^[a-f0-9]{64}$/);
+const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
+export const folderPreviewInput=choice;
+export const folderRunInput=choice.extend({attemptId:z.string().uuid(),expectedHash:sha}).strict();
+export const folderTargetInput=z.object({episodeId:identity,clipId:identity}).strict();
+export const folderAttemptInput=folderTargetInput.extend({attemptId:z.string().uuid()}).strict();
+export const folderAdoptInput=folderTargetInput.extend({takeId:z.string().uuid(),selectionHash:sha}).strict();
+const imageMime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp"};
+
+const taskIdOf=(scope:string,id:string)=>"folder-video-"+folderExecutionHash([scope,id]);
+const record=(value:unknown):Record<string,unknown>=>value&&typeof value==="object"&&!Array.isArray(value)?value as Record<string,unknown>:{};
+const digest=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
+function fresh(p:FolderProject){const next=readFolderProject(p.root,{includeSourceFiles:true});if(next.project.id!==p.project.id)throw Error("Project identity changed; reopen");return next;}
+
+export class FolderExecutionService {
+    private readonly instanceId:string;
+    private readonly hashCache=new Map<string,{stat:string;value:string}>();
+    private historyDigest(project:FolderProject,file:string){
+        const key=project.root+"/"+file,st=fs.statSync(resolveFolderPath(project.root,file));
+        const signature=[st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs].join(":");
+        const cached=this.hashCache.get(key);
+        if(cached?.stat===signature)return cached.value;
+        const value=hashFolderFile(project.root,file),after=fs.statSync(resolveFolderPath(project.root,file));
+        if(signature!==[after.dev,after.ino,after.size,after.mtimeMs,after.ctimeMs].join(":"))throw Error("Take media changed while reading");
+        this.hashCache.set(key,{stat:signature,value});return value;
+    }
+    constructor(private readonly stores:Stores,private readonly generation:Pick<CanvasGenerationService,"start">,
+        private readonly reclaimTask?:(task:RuntimeTask)=>Promise<RuntimeTask>|RuntimeTask){
+        const key="folder.execution.instanceId",found=stores.settings.get(key);
+        this.instanceId=typeof found==="string"&&found?found:randomUUID();
+        if(found!==this.instanceId)stores.settings.set(key,this.instanceId);
+    }
+    private scopeOf(p:FolderProject){return folderExecutionHash([this.instanceId,p.root,p.project.id]);}
+    models(){
+        const config=this.stores.settings.get("ai.config");
+        return configuredModelCatalog(config,{capability:"video"}).filter(m=>resolveVideoEngineTarget(config,m.id)&&!resolveModelScript(config,m.id));
+    }
+    private target(model:string){
+        const config=this.stores.settings.get("ai.config"),identity=resolveConfiguredModelIdentity(config,model);
+        if(identity.status!=="resolved"||identity.id!==model||identity.model.capability!=="video"||resolveModelScript(config,model))throw Error("Choose a configured video model with a fixed engine workflow");
+        const target=resolveVideoEngineTarget(config,model);
+        if(!target)throw Error("Model has no verified execution engine");
+        return {config,target,routeHash:folderExecutionHash([target.channelId,normalizeWorkflowEngineUrl(target.baseUrl),target.model])};
+    }
+    async preview(project:FolderProject,request:z.infer<typeof choice>){
+        const clip=folderClipInput(project,request.episodeId,request.clipId),{config,target,routeHash}=this.target(request.model);
+        if(clip.references.some(r=>!imageMime[path.extname(r.file).toLowerCase()]))throw Error("Folder reference must be PNG, JPEG or WebP");
+        const check=checkVideoPromptLength(config,request.model,clip.compiledPrompt);
+        if(!check.ok)throw Error("Prompt exceeds the configured model limit");
+        const cap=videoCapabilitiesOf(config,request.model);
+        if(cap.maxVideoSeconds&&clip.seconds>cap.maxVideoSeconds)throw Error("Clip exceeds configured model duration");
+        const info=await new CanvasEngineClient(target.baseUrl,target.token).modelInfo(target.model,{referenceCount:clip.references.length,executionOnly:true});
+        if(!info.executionOnlyAllowed||info.dynamicRouting||!info.workflowRevision||info.capability&&info.capability!=="video")throw Error("Engine did not attest a fixed video workflow revision");
+        if(info.driver!=="tela"&&clip.references.length>info.mediaInputs.images.length)throw Error("Workflow cannot accept all ordered reference images");
+        if(info.imageInput.counts.length&&!info.imageInput.counts.includes(clip.references.length))throw Error("Workflow does not support this number of references");
+        const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash});
+        return {input,inputHash:folderExecutionHash(input)};
+    }
+    private ownedTask(p:FolderProject,a:FolderAttempt){
+        if(a.taskId!==taskIdOf(a.scope,a.id)||a.scope!==this.scopeOf(p))return null;
+        const task=this.stores.tasks.get(a.taskId);
+        if(!task)return null;
+        const meta=record(task.input.folderExecution);
+        if(task.kind!=="canvas-video"||task.input.executionOnly!==true||task.input.projectId||task.input.nodeId||meta.scope!==a.scope||meta.attemptId!==a.id||meta.inputHash!==a.inputHash||
+            task.input.prompt!==a.input.clip.compiledPrompt||task.input.model!==a.input.model||String(task.input.seconds)!==String(a.input.clip.seconds)||task.input.size!==a.input.size||
+            record(task.input.workflowRevisionPin).revision!==a.input.workflowRevision||folderExecutionHash([a.input.channelId,record(task.input.workflowRevisionPin).baseUrl,record(task.input.workflowRevisionPin).engineModel])!==a.input.routeHash)throw Error("Task receipt belongs to different inputs");
+        const refs=Array.isArray(task.input.references)?task.input.references.map(record):[];
+        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(a.input.clip.references.map(r=>r.sha256)))throw Error("Task reference receipt mismatch");
+        return task;
+    }
+    private status(p:FolderProject,a:FolderAttempt,captured=false){
+        const task=this.ownedTask(p,a);
+        if(!task)return {status:a.scope!==this.scopeOf(p)?"relocated":this.stores.tasks.getTombstone(a.taskId)?"pruned":"registered",progress:0,pending:a.scope===this.scopeOf(p)&&!captured,canReclaim:false};
+        const pending=videoSubmissionNeedsReconciliation(task,this.stores.tasks.events(task.id));
+        return {status:task.status,progress:task.progress,error:task.error,pending,canReclaim:(pending||archivedVideoReceipt(task))&&!!this.reclaimTask};
+    }
+    history(project:FolderProject,episodeId:string,clipId:string){
+        const history=readFolderHistory(project,episodeId,clipId);
+        let current:string|undefined;
+        try{current=folderExecutionHash(folderClipInput(project,episodeId,clipId));}catch{/* source invalid, retain history */}
+        const selection=project.episodes[episodeId].selections[clipId];
+        return {selectionHash:project.inputHashes["episodes/"+episodeId+"/selections.json"],
+            attempts:history.attempts.map(a=>({...a,...this.status(project,a,history.takes.some(t=>t.attemptId===a.id))})),
+            takes:history.takes.map(t=>{
+                let available=false,verified=false;
+                try{available=this.historyDigest(project,t.file)===t.sha256;}catch{/* missing/corrupt archive */}
+                const attempt=history.attempts.find(a=>a.id===t.attemptId);
+                // The portable file is evidence of a previous capture, not a
+                // signature. Verify against the original task when available.
+                if(t.source==="execution"&&attempt){
+                    try{const task=this.ownedTask(project,attempt);if(task){const e=this.executionEvidence(attempt,task);verified=e.engineTaskId===t.engineTaskId&&e.requestId===t.requestId&&e.media.sha256===t.sha256&&folderExecutionHash(e.actualReferences)===folderExecutionHash(t.actualReferences);}}catch{/* retain historical media */}
+                }
+                const selected=Boolean(selection&&(selection.takeId===t.id||(!selection.takeId&&project.inputHashes[selection.file]===t.sha256&&t.source==="local"))&&project.inputHashes[selection.file]===t.sha256);
+                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip):null};
+            })};
+    }
+    async run(project:FolderProject,request:z.infer<typeof folderRunInput>){
+        // The exact journal entry exists before task admission. Same operation
+        // id after dropped HTTP response observes the original receipt only.
+        const scope=this.scopeOf(project),taskId=taskIdOf(scope,request.attemptId);
+        let p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId);
+        let existing=history.attempts.find(a=>a.id===request.attemptId);
+        const checkExisting=()=>{
+            if(!existing)return null;
+            if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash)throw Error("Attempt ID already used by different inputs");
+            return this.ownedTask(p,existing);
+        };
+        if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
+        if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
+        const plan=await this.preview(p,request);
+        if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
+        p=fresh(p);
+        if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
+        if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
+        history=readFolderHistory(p,request.episodeId,request.clipId);
+        existing=history.attempts.find(a=>a.id===request.attemptId);
+        if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
+        for(const a of history.attempts){
+            if(a.id===request.attemptId)continue;
+            const status=this.status(p,a,history.takes.some(t=>t.attemptId===a.id));
+            if((status.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id))||status.pending||["queued","running","awaiting_confirmation"].includes(status.status))throw Error("Original Clip task still requires reconciliation: "+a.taskId);
+        }
+        if(this.stores.tasks.get(taskId))throw Error("Task identity already occupied");
+        const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),...plan};
+        // Keep the old visible result and its original bytes. A generation
+        // attempt never automatically selects or overwrites an old result.
+        preserveFolderSelection(p,request.episodeId,request.clipId);
+        const refs=plan.input.clip.references.map(r=>{
+            const bytes=fs.readFileSync(resolveFolderPath(p.root,r.file));
+            if(digest(bytes)!==r.sha256)throw new FolderEditConflict([r.file]);
+            const mimeType=imageMime[path.extname(r.file).toLowerCase()];
+            const archived=this.stores.media.store(bytes,{name:path.basename(r.file),mimeType,category:"input",storageKey:"image:folder-"+r.sha256,preserveExisting:true});
+            if(archived.sha256!==r.sha256||!archived.mimeType.startsWith("image/"))throw Error("Reference archive mismatch");
+            return {id:"picture-"+r.picture,name:r.name,storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:r.sha256};
+        });
+        const target=this.target(request.model).target;
+        appendFolderHistory(p,attempt);
+        const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
+            seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
+            folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
+        if(result.taskId!==taskId||!this.ownedTask(p,attempt))throw Error("Executor returned a different task; check original receipt");
+        return {attempt,...this.status(p,attempt)};
+    }
+    async reclaim(project:FolderProject,request:z.infer<typeof folderAttemptInput>){
+        const a=readFolderHistory(project,request.episodeId,request.clipId).attempts.find(a=>a.id===request.attemptId);
+        const task=a&&this.ownedTask(project,a);
+        if(!a||!task||!this.reclaimTask||!(videoSubmissionNeedsReconciliation(task,this.stores.tasks.events(task.id))||archivedVideoReceipt(task)))throw Error("No original task eligible for reconciliation");
+        await this.reclaimTask(task);
+        return {attempt:a,...this.status(project,a)};
+    }
+    private executionEvidence(attempt:FolderAttempt,task:RuntimeTask){
+        if(task.status!=="succeeded")throw Error("Task has not produced a successful archived video");
+        const events=this.stores.tasks.events(task.id);
+        const accepted=events.findLast(e=>e.type==="engine_submitted"),request=accepted&&events.findLast(e=>e.type==="engine_video_request"&&e.id<accepted.id&&e.payload.requestId===accepted.payload.requestId);
+        if(!accepted||!request||typeof accepted.payload.engineTaskId!=="string"||typeof request.payload.requestId!=="string"||accepted.payload.workflowRevision!==attempt.input.workflowRevision||
+            request.payload.workflowRevision!==attempt.input.workflowRevision||request.payload.model!==attempt.input.engineModel||request.payload.channelId!==attempt.input.channelId||
+            folderExecutionHash([request.payload.channelId,request.payload.baseUrl,request.payload.model])!==attempt.input.routeHash)throw Error("Original engine receipt does not verify the pinned workflow");
+        const diagnostic=events.findLast(e=>e.type==="engine_reference_fingerprints"&&e.id<request.id&&e.payload.requestId===request.payload.requestId);
+        const refs=Array.isArray(diagnostic?.payload.references)?diagnostic.payload.references.map(record):[];
+        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(attempt.input.clip.references.map(r=>r.sha256))||refs.some(r=>typeof r.slot!=="string"))throw Error("Actual engine reference order or digest is unverified");
+        const mediaRows=Array.isArray(task.result?.media)?task.result.media.map(record).filter(m=>typeof m.storageKey==="string"&&String(m.mimeType).startsWith("video/")):[];
+        if(mediaRows.length!==1)throw Error("Original task has no unique archived video");
+        const media=this.stores.media.meta(String(mediaRows[0].storageKey));
+        if(!media||!media.sha256||!["video/mp4","video/webm"].includes(media.mimeType))throw Error("Original video archive missing digest or unsupported format");
+        return {media,engineTaskId:accepted.payload.engineTaskId,requestId:request.payload.requestId,actualReferences:refs.map(r=>({slot:String(r.slot),sha256:String(r.sha256)}))};
+    }
+    capture(project:FolderProject,request:z.infer<typeof folderAttemptInput>){
+        const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),a=history.attempts.find(a=>a.id===request.attemptId);
+        if(!a)throw Error("Unknown attempt");
+        const previous=history.takes.find(t=>t.attemptId===a.id);
+        if(previous){if(hashFolderFile(p.root,previous.file)!==previous.sha256)throw Error("Archived take has changed");return previous;}
+        const task=this.ownedTask(p,a);
+        if(!task)throw Error("Original task unavailable in this folder's Backend");
+        const {media,engineTaskId,requestId,actualReferences}=this.executionEvidence(a,task);
+        const file=importFolderVideo(p.root,media.filePath,media.sha256!,media.mimeType==="video/webm"?"webm":"mp4");
+        const take:FolderTake={version:1,kind:"take",id:a.id,projectId:p.project.id,episodeId:request.episodeId,clipId:request.clipId,createdAt:task.updatedAt,file,sha256:media.sha256!,source:"execution",attemptId:a.id,taskId:a.taskId,inputHash:a.inputHash,engineTaskId,requestId,actualReferences};
+        appendFolderHistory(p,take);return take;
+    }
+    adopt(project:FolderProject,request:z.infer<typeof folderAdoptInput>){
+        const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),take=history.takes.find(t=>t.id===request.takeId);
+        if(!take||hashFolderFile(p.root,take.file)!==take.sha256)throw Error("Take media unavailable or changed");
+        if(p.inputHashes["episodes/"+request.episodeId+"/selections.json"]!==request.selectionHash&&p.episodes[request.episodeId].selections[request.clipId]?.takeId!==take.id)throw new FolderEditConflict(["selections.json"]);
+        preserveFolderSelection(p,request.episodeId,request.clipId);
+        return selectFolderVideo(p.root,request.episodeId,request.clipId,{file:take.file,sha256:take.sha256,takeId:take.id},request.selectionHash,p.project.id);
+    }
+    localTake(project:FolderProject,request:z.infer<typeof folderTargetInput>){return preserveFolderSelection(fresh(project),request.episodeId,request.clipId);}
+}

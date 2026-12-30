@@ -1,3 +1,4 @@
+import { FolderExecutionPanel } from "./execution-panel";
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Tag } from "antd";
 import { FolderOpen, RefreshCw, Save, FileText, Film, Image } from "lucide-react";
@@ -112,7 +113,7 @@ export default function FolderProjectPage(){
         <header className="mb-4 flex flex-wrap items-center gap-2">
             <FolderOpen className="size-5 text-primary"/><h1 className="text-xl font-semibold">{label("entry")}</h1>
             <Tag>{label("fileAuthority")}</Tag>
-            <span className="ml-auto text-sm text-muted-foreground">{label("editOnly")}</span>
+            <span className="ml-auto text-sm text-muted-foreground">{label("explicitExecution")}</span>
         </header>
         <div className="mb-3 flex flex-wrap gap-2">
             <Input aria-label={label("directory")} placeholder={label("directory")} value={directory} onChange={e=>setDirectory(e.target.value)} className="!min-w-60 !flex-1" disabled={busy}/>
@@ -159,8 +160,10 @@ export default function FolderProjectPage(){
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Film className="size-4"/>{label("selectedVideo")}</h3>
                         {video?<video key={video} controls preload="metadata" className="w-full rounded bg-black" src={video}/>:<div className="py-6 text-center text-sm text-muted-foreground">{label("noVideo")}</div>}
-                        {video&&<p className="mt-1 text-xs text-muted-foreground">{label("unverifiedHistory")}</p>}
+                        {video&&<p className="mt-1 text-xs text-muted-foreground">{label("selectionDetails")}</p>}
                     </div>
+                    {currentClip&&<FolderExecutionPanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.id])} snapshot={snapshot} episodeId={episode} clipId={currentClip.id}
+                        hasDraft={Object.keys(drafts).length>0} selected={!!video} enabled={!busy&&!readError} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Image className="size-4"/>{label("refs")}</h3>
                         <div className="grid grid-cols-2 gap-2">{refs?.references.map(r=><div key={r.picture} className="min-w-0"><img className="aspect-video w-full rounded bg-muted object-contain" src={folderMedia(snapshot,r.file)} alt={r.name}/><p className="truncate text-xs">{r.picture} · {r.name} · {r.lookId}</p></div>)}</div>

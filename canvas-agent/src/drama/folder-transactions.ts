@@ -204,3 +204,28 @@ export function createFolderEditPlan(root:string,inputPaths:readonly string[],ch
     return buildFolderEditPlan(hashes,changes);
 }
 export {hashFolderFile};
+
+/** Select a verified local video through the existing single-file writer.
+ * Selections may introduce/remove media dependencies, unlike a normal text
+ * edit. Revalidate the actual prestate under the same lock and verify every
+ * prospective dependency, including the selected digest, before replacing it. */
+export function selectFolderVideo(root:string,episodeId:string,clipId:string,selection:{file:string;sha256:string;takeId?:string},expectedSelectionHash:string,expectedProjectId:string){
+    if(!hex(expectedSelectionHash)||!hex(selection.sha256))throw Error("Invalid selection basis");
+    const relative="episodes/"+episodeId+"/selections.json";
+    if(!isEditableFolderSource(relative)||!/^media\/videos\//.test(selection.file))throw Error("Invalid selection target");
+    return withFolderLock(root,"selection:"+clipId,()=>{
+        const project=readFolderProject(root,{includeSourceFiles:true});
+        if(project.project.id!==expectedProjectId||!Object.hasOwn(project.episodes,episodeId)||!Object.hasOwn(project.episodes[episodeId].prompts,clipId))throw Error("Selection target no longer exists");
+        const old=project.episodes[episodeId].selections[clipId];
+        if(old?.file===selection.file&&old.sha256===selection.sha256&&old.takeId===selection.takeId)return {writes:0};
+        if(project.inputHashes[relative]!==expectedSelectionHash)throw new FolderEditConflict([relative]);
+        const next=JSON.stringify({...project.episodes[episodeId].selections,[clipId]:selection},null,2)+"\n";
+        const prospective=readFolderProject(root,{textOverrides:{[relative]:next}});
+        for(const [file,digest] of Object.entries(project.inputHashes)){
+            if(file!==relative&&Object.hasOwn(prospective.inputHashes,file)&&prospective.inputHashes[file]!==digest)throw new FolderEditConflict([file]);
+        }
+        if(prospective.inputHashes[selection.file]!==selection.sha256)throw Error("Selected media changed");
+        replaceFolderSource(root,{path:relative,beforeSha256:expectedSelectionHash,after:next});
+        return {writes:1};
+    });
+}

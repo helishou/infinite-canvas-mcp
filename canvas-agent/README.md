@@ -53,9 +53,9 @@ npx -y @basketikun/canvas-agent
 仓库开发：仅修改 Agent 或 Web 时，可在根目录分别启动 `corepack pnpm run start:backend` 与 `corepack pnpm run dev:web`。需要一起调试执行引擎时，先确认能检出私有 comfyui2api 子模块，再使用 `corepack pnpm run dev`。不需要单独运行本包的兼容 CLI。
 
 
-## Folder-first creative projects (M0–M3 pilot)
+## Folder-first creative projects (M0–M4 pilot)
 
-New portable folders are authored directly in ordinary files. This is opt-in. Open the independent **Folder project** entry on the homepage to directly edit the selected local folder; existing SQLite dramas remain unchanged. Offline commands never connect to Backend, MCP or an inference provider.
+New portable folders are authored directly in ordinary files. This is opt-in. Open the independent **Folder project** entry on the homepage to directly edit the selected local folder; existing SQLite dramas remain unchanged. Offline commands never connect to Backend, MCP or an inference provider. Explicit `canvas folder preview/run/history/capture/adopt` commands use only the authenticated local Backend. The existing executor owns the actual task; selecting a take does not regenerate.
 
 ```sh
 canvas project init ./show --id show --title "My show"

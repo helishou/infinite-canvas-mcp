@@ -3,6 +3,7 @@ import { createBackendClient } from "./runtime/comfy-client.js";
 import { executeProductionTool } from "./drama/production-tools.js";
 import { inspectEpisode,checkoutEpisode,checkoutProject,diffEpisode,applyEpisode } from "./drama/episode-workspace.js";
 import { realpathSync,readFileSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 import { directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairEditInput,directorVisualRepairPath } from "./drama/director-review-api.js";
 import { episodeFinalInputSummary } from "./drama/clip-freshness.js";
@@ -15,7 +16,7 @@ import { runFolderCli } from "./drama/folder-cli.js";
 import { previewEpisodeReferenceBatch,applyEpisodeReferenceBatch } from "./drama/episode-reference-batch.js";
 import { episodeHandoff } from "./drama/jianying-handoff.js";
 
-const usage = "canvas project init DIR --title TITLE [--id ID] | canvas project validate DIR --offline | canvas refs usage DIR --asset ID | canvas refs preview DIR --asset ID --look ID [--episode ID] | canvas refs apply DIR --plan FILE --edit-only | canvas refs compile DIR --episode ID --clip ID | canvas refs episode-preview --episode ID --subject ID --from KEY --to KEY | canvas refs episode-apply --plan FILE --edit-only | canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode handoff --episode ID (--preview | --history | --zip FILE | --out FILE|DIR) [--compare MANIFEST | --baseline ID] [--revision HASH] [--allow-stale] [--allow-incomplete] [--no-captions] [--include-storyboard] [--include-review-report] [--include-final-preview] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas project init DIR --title TITLE [--id ID] | canvas project validate DIR --offline | canvas folder models DIR | canvas folder preview DIR --episode ID --clip ID --model ID [--size WxH] | canvas folder run DIR --episode ID --clip ID --model ID [--size WxH] --attempt-id UUID --basis HASH --execution-only | canvas folder history DIR --episode ID --clip ID | canvas folder capture|reclaim DIR --episode ID --clip ID --attempt-id UUID | canvas folder adopt DIR --episode ID --clip ID --take ID --basis HASH | canvas folder record-local DIR --episode ID --clip ID | canvas refs usage DIR --asset ID | canvas refs preview DIR --asset ID --look ID [--episode ID] | canvas refs apply DIR --plan FILE --edit-only | canvas refs compile DIR --episode ID --clip ID | canvas refs episode-preview --episode ID --subject ID --from KEY --to KEY | canvas refs episode-apply --plan FILE --edit-only | canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode handoff --episode ID (--preview | --history | --zip FILE | --out FILE|DIR) [--compare MANIFEST | --baseline ID] [--revision HASH] [--allow-stale] [--allow-incomplete] [--no-captions] [--include-storyboard] [--include-review-report] [--include-final-preview] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -38,6 +39,29 @@ export async function runCanvasCli(args:string[]) {
         return runFolderCli(position,flags);
     }
     const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
+    if(position[0]==="folder"){
+        const command=position[1];
+        const targetFlags=["--episode","--clip"];
+        const flagsByCommand:Record<string,string[]>={models:[],history:targetFlags,preview:[...targetFlags,"--model","--size"],
+            run:[...targetFlags,"--model","--size","--attempt-id","--basis","--execution-only"],
+            capture:[...targetFlags,"--attempt-id"],reclaim:[...targetFlags,"--attempt-id"],
+            adopt:[...targetFlags,"--take","--basis"],"record-local":targetFlags};
+        if(!Object.hasOwn(flagsByCommand,command))throw Error(usage);
+        allowed(flagsByCommand[command],3);
+        const backend=new URL(api.backendUrl);
+        if(!["127.0.0.1","localhost","[::1]"].includes(backend.hostname)||!["http:","https:"].includes(backend.protocol))throw Error("Folder execution requires the local Backend");
+        const target=command==="models"?undefined:{episodeId:flag("--episode"),clipId:flag("--clip")};
+        let input:Record<string,unknown>|undefined=target;
+        if(command==="preview"||command==="run")input={...target,model:flag("--model"),...(flags["--size"]?{size:flag("--size")}:{})};
+        if(command==="run"){if(flags["--execution-only"]!==true)throw Error("Explicit --execution-only is required");input={...input,attemptId:flag("--attempt-id"),expectedHash:flag("--basis")};}
+        if(command==="capture"||command==="reclaim")input={...target,attemptId:flag("--attempt-id")};
+        if(command==="adopt")input={...target,takeId:flag("--take"),selectionHash:flag("--basis")};
+        const opened=await api.post<{sessionId:string}>("/folder-projects/open",{directory:resolvePath(position[2])});
+        const base="/folder-projects/"+encodeURIComponent(opened.sessionId)+"/";
+        if(command==="models")return api.get(base+"models");
+        if(command==="history")return api.get(base+"history?"+new URLSearchParams(target!));
+        return api.post(base+(command==="record-local"?"local-take":command),input);
+    }
     if(position[0]==="refs"&&position[1]==="episode-preview"){
         allowed(["--episode","--subject","--from","--to"],2);
         return previewEpisodeReferenceBatch(api,{episodeId:flag("--episode"),subjectId:flag("--subject"),fromStorageKey:flag("--from"),toStorageKey:flag("--to")});

@@ -213,6 +213,7 @@ async function startBackendHttpServer() {
     devReloadMiddleware: devReload?.middleware,
     events: runtime.events,
     stores: runtime.stores,
+    folderGeneration: canvasGeneration,
     renameEpisodeTitle: (episodeId, oldTitle, newTitle) => episodeProduction.renameEpisodeSceneTitle(episodeId, oldTitle, newTitle),
     resolveH3Confirmation: () => {
       throw new Error("H3 生成已迁移到执行引擎");

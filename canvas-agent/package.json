@@ -16,6 +16,7 @@
         "./drama/compilation-scope": "./dist/drama/compilation-scope.js",
         "./drama/asset-card-contract": "./dist/drama/asset-card-contract.js",
         "./drama/segment-execution-targets": "./dist/drama/segment-execution-targets.js",
+        "./drama/folder-execution": "./dist/drama/folder-execution.js",
         "./drama/folder-source-merge": "./dist/drama/folder-source-merge.js",
         "./drama/folder-project": "./dist/drama/folder-project.js",
         "./drama/folder-references": "./dist/drama/folder-references.js",

@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Folder execution M4: explicitly run one reviewed fixed-workflow Clip, recover its original task, capture verified portable video and switch takes without overwriting source or triggering another generation. Existing database projects remain unchanged.
 - Folder authoring M3: open a real local folder, refresh external source edits, merge independent shot fields, retain both sides of actual conflicts, preserve the last valid view and reload unsaved drafts. Preview resolved assets and selected media; legacy database projects are untouched and no generation is triggered.
 
 - Folder-first M0–M2 pilot: edit scripts, shots, semantic prompts and selection intent offline in a separate folder. Verify one source change for 23 of 26 Clips, pinned/offscreen/unrelated uses retained, no media writes, replay no-op. Existing SQLite episode CLI supports one preview and one edit-only scoped look transaction; stale bases roll back the entire batch. Studio folder authority, migration and multi-file recovery remain future work.

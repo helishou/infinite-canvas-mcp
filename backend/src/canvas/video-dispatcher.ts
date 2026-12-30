@@ -234,6 +234,7 @@ export class CanvasVideoDispatcher {
     }
 
     retry(task: RuntimeTask) {
+        if (task.input.folderExecution) throw new Error("Folder project: open the original folder and authorize a new attempt");
         if (task.kind !== "canvas-video") throw new Error(`任务类型 ${task.kind} 不是画布视频任务`);
         const events = this.stores.tasks.events(task.id);
         if (videoSubmissionNeedsReconciliation(task, events) || (!archivedVideoReceipt(task) && this.engineReceipt(task, events)?.incomplete)

@@ -7,6 +7,9 @@ import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile
 import { validateFolderReferences } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
+import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
+import { FolderExecutionService, folderPreviewInput, folderRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
+import { readFolderHistory, preserveFolderSelection } from "@basketikun/canvas-agent/drama/folder-execution";
 import { isLocalConnection } from "./connection-routes.js";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
@@ -20,7 +23,7 @@ type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean}) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     app.use(base,(req,res,next)=>{
@@ -105,18 +108,57 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const merged=result.text!;
             // Never allow an edit to silently turn this open folder into a different project.
             if(input.file==="project.json"&&JSON.parse(merged).id!==s.projectId)throw Error("Project identity is immutable in an open session");
+            if(/\/selections\.json$/.test(input.file)){
+                const id=input.file.split("/")[1],old=p.episodes[id]?.selections??{},next=folderSelectionsSchema.parse(JSON.parse(merged));
+                for(const [clipId,selection] of Object.entries(old)){
+                    if(JSON.stringify(selection)!==JSON.stringify(next?.[clipId])){
+                        if(next?.[clipId]?.takeId)throw Error("Use the take adoption action to change a historical selection");
+                        preserveFolderSelection(p,id,clipId);
+                    }
+                }
+                for(const [clipId,value] of Object.entries(next??{}))if(!Object.hasOwn(old,clipId)&&(value as {takeId?:string})?.takeId)throw Error("Use the take adoption action to select a historical take");
+            }
             const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}]);
             const receipt=applyFolderEditPlan(s.root,plan);
             const next=load(s);
             res.json({ok:true,...snapshot(s,next),receipt,merged:merged!==input.text});
         }catch(error){handle(res,error);}
     });
+    // Explicit production actions. The editor/poll/save paths never create a task.
+    if(execution){
+        app.get(base+"/:sessionId/models",(req,res)=>{
+            try{sessionOf(req);res.json({ok:true,models:execution.models()});}catch(error){handle(res,error);}
+        });
+        app.get(base+"/:sessionId/history",(req,res)=>{
+            try{const target=folderTargetInput.parse({episodeId:req.query.episodeId,clipId:req.query.clipId});res.json({ok:true,...execution.history(load(sessionOf(req)),target.episodeId,target.clipId)});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/preview",async(req,res)=>{
+            try{res.json({ok:true,...await execution.preview(load(sessionOf(req),true),folderPreviewInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/run",async(req,res)=>{
+            try{res.status(201).json({ok:true,...await execution.run(load(sessionOf(req),true),folderRunInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/reclaim",async(req,res)=>{
+            try{res.json({ok:true,...await execution.reclaim(load(sessionOf(req),true),folderAttemptInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/capture",(req,res)=>{
+            try{res.json({ok:true,take:execution.capture(load(sessionOf(req),true),folderAttemptInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/local-take",(req,res)=>{
+            try{res.json({ok:true,take:execution.localTake(load(sessionOf(req),true),folderTargetInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/adopt",(req,res)=>{
+            try{const s=sessionOf(req),receipt=execution.adopt(load(s,true),folderAdoptInput.parse(req.body));res.json({ok:true,...snapshot(s,load(s)),receipt});}catch(error){handle(res,error);}
+        });
+    }
     app.get(base+"/:sessionId/media",(req,res)=>{
         try{
             const s=sessionOf(req),file=key.parse(req.query.file),expected=key.parse(req.query.sha256),p=load(s);
             const view=snapshot(s,p);
             const row=view.media.find(m=>m.file===file&&m.sha256===expected && /^(assets|media)\//.test(m.file));
-            if(!row)return res.status(404).json({ok:false,error:"Media unavailable or changed"});
+            const historyTarget=folderTargetInput.safeParse({episodeId:req.query.episodeId,clipId:req.query.clipId});
+            const historical=!row&&historyTarget.success&&readFolderHistory(p,historyTarget.data.episodeId,historyTarget.data.clipId).takes.some(t=>t.file===file&&t.sha256===expected)&&hashFolderFile(s.root,file)===expected;
+            if(!row&&!historical)return res.status(404).json({ok:false,error:"Media unavailable or changed"});
             const absolute=resolveFolderPath(s.root,file);
             res.type(mime[path.extname(file).toLowerCase()]).setHeader("Content-Security-Policy","default-src 'none'; sandbox");
             res.sendFile(absolute,{dotfiles:"deny",acceptRanges:true},error=>{if(error&&!res.headersSent)res.status(404).end();});

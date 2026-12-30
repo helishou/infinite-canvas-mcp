@@ -1,0 +1,145 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+import { hashFolderFile, resolveFolderPath, type FolderProject } from "./folder-project.js";
+import { compileFolderPrompt } from "./folder-references.js";
+import { canonicalProduction } from "./production-canonical.js";
+import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
+
+const id=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const uuid=z.string().uuid();
+const sha=z.string().regex(/^[a-f0-9]{64}$/);
+const file=z.string().regex(/^media\/videos\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|webm)$/i);
+export const folderExecutionHash=(value:unknown)=>createHash("sha256").update(canonicalProduction(value)).digest("hex");
+const pictureSchema=z.object({picture:z.number().int().positive(),assetId:id,lookId:id,purpose:z.string(),role:z.string(),file:z.string(),sha256:sha,name:z.string(),kind:z.string(),shotIds:z.array(id)}).strict();
+const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z.string(),compiledPrompt:z.string(),shots:z.array(z.record(z.string(),z.unknown())),seconds:z.number().positive().max(15),references:z.array(pictureSchema),warnings:z.array(z.string())}).strict();
+export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha}).strict();
+export type FolderExecutionInput=z.infer<typeof folderExecutionInputSchema>;
+const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema}).strict();
+const takeSchema=z.object({version:z.literal(1),kind:z.literal("take"),id:uuid,projectId:id,episodeId:id,clipId:id,createdAt:z.string(),file,sha256:sha,source:z.enum(["local","execution"]),taskId:z.string().optional(),attemptId:uuid.optional(),inputHash:sha.optional(),engineTaskId:z.string().optional(),requestId:z.string().optional(),actualReferences:z.array(z.object({sha256:sha,slot:z.string()}).strict()).optional()}).strict().superRefine((v,ctx)=>{
+    if(v.source==="execution"&&(!v.taskId||!v.attemptId||!v.inputHash||!v.engineTaskId||!v.requestId||!v.actualReferences))ctx.addIssue({code:"custom",message:"Execution take requires exact task evidence"});
+    if(v.source==="local"&&(v.taskId||v.attemptId||v.inputHash||v.engineTaskId||v.requestId||v.actualReferences))ctx.addIssue({code:"custom",message:"Local media cannot claim execution evidence"});
+});
+export type FolderAttempt=z.infer<typeof attemptSchema>;
+export type FolderTake=z.infer<typeof takeSchema>;
+export type FolderHistoryRecord=FolderAttempt|FolderTake;
+
+export function folderClipInput(project:FolderProject,episodeId:string,clipId:string){
+    const ep=Object.hasOwn(project.episodes,episodeId)?project.episodes[episodeId]:undefined;
+    const scene=ep&&Object.values(ep.sceneRecords).find(s=>s.clips.some(c=>c.id===clipId));
+    const clip=scene?.clips.find(c=>c.id===clipId);
+    if(!ep||!scene||!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
+    const compiled=compileFolderPrompt(project,episodeId,clipId);
+    if(!compiled.compiledPrompt.trim())throw Error("Clip prompt is empty");
+    // A legacy numbered tag is preserved by the authoring compiler but cannot
+    // reference an absent picture in an actual execution request.
+    mapH3PromptOutsideDialogue(compiled.compiledPrompt,part=>{
+        for(const match of part.matchAll(/<Picture\s*(\d+)>/giu))if(Number(match[1])<1||Number(match[1])>compiled.references.length)throw Error("Prompt refers to an absent Picture "+match[1]);
+        return part;
+    });
+    const shots=clip.shotIds.map(s=>scene.shots.find(row=>row.id===s)!);
+    return clipInputSchema.parse({episodeId,clipId,sceneId:scene.id,sourcePrompt:ep.prompts[clipId],compiledPrompt:compiled.compiledPrompt,shots,seconds:shots.reduce((sum,s)=>sum+s.duration,0),references:compiled.references,warnings:compiled.warnings});
+}
+
+function historyDir(root:string,episodeId:string,clipId:string,create=false){
+    id.parse(episodeId);id.parse(clipId);
+    let dir=path.resolve(root);
+    for(const [index,part] of ["",".canvas","history",episodeId,clipId].entries()){
+        if(part)dir=path.join(dir,part);
+        let stat=fs.lstatSync(dir,{throwIfNoEntry:false});
+        if(!stat&&create&&index>=3){try{fs.mkdirSync(dir,{mode:0o700});}catch(e){if((e as NodeJS.ErrnoException).code!=="EEXIST")throw e;}stat=fs.lstatSync(dir);}
+        if(!stat)return undefined;
+        if(!stat.isDirectory()||stat.isSymbolicLink())throw Error("Unsafe folder history directory");
+    }
+    return dir;
+}
+export function readFolderHistory(project:FolderProject,episodeId:string,clipId:string){
+    // History is also available when an edited prompt no longer compiles.
+    const ep=Object.hasOwn(project.episodes,episodeId)?project.episodes[episodeId]:undefined;
+    if(!ep||!Object.hasOwn(ep.prompts,clipId))throw Error("Unknown folder Clip");
+    const dir=historyDir(project.root,episodeId,clipId);
+    const attempts:FolderAttempt[]=[],takes:FolderTake[]=[];
+    if(!dir)return {attempts,takes};
+    for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+        const match=/^(attempt|take)-([a-f0-9-]{36})\.json$/.exec(entry.name);
+        if(!match)continue;
+        if(!entry.isFile()||entry.isSymbolicLink())throw Error("Unsafe folder history entry");
+        const relative=".canvas/history/"+episodeId+"/"+clipId+"/"+entry.name;
+        const raw=JSON.parse(fs.readFileSync(resolveFolderPath(project.root,relative),"utf8"));
+        if(match[1]==="attempt"){
+            const row=attemptSchema.parse(raw);
+            if(row.id!==match[2]||row.projectId!==project.project.id||row.input.clip.episodeId!==episodeId||row.input.clip.clipId!==clipId||folderExecutionHash(row.input)!==row.inputHash)throw Error("Folder attempt identity or digest mismatch");
+            attempts.push(row);
+        }else{
+            const row=takeSchema.parse(raw);
+            if(row.id!==match[2]||row.projectId!==project.project.id||row.episodeId!==episodeId||row.clipId!==clipId)throw Error("Folder take identity mismatch");
+            takes.push(row);
+        }
+    }
+    for(const take of takes)if(take.source==="execution"){
+        const attempt=attempts.find(a=>a.id===take.attemptId);
+        if(!attempt||attempt.taskId!==take.taskId||attempt.inputHash!==take.inputHash)throw Error("Folder take has no matching attempt");
+    }
+    const order=(a:FolderHistoryRecord,b:FolderHistoryRecord)=>b.createdAt.localeCompare(a.createdAt)||a.id.localeCompare(b.id);
+    return {attempts:attempts.sort(order),takes:takes.sort(order)};
+}
+function fsyncDir(dir:string){if(process.platform==="win32")return;const fd=fs.openSync(dir,"r");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
+/** Publish only a complete new file, never replace a receipt or video. */
+function publishNew(temp:string,dest:string){
+    try{fs.linkSync(temp,dest);fsyncDir(path.dirname(dest));return true;}
+    catch(e){if((e as NodeJS.ErrnoException).code==="EEXIST")return false;throw e;}
+}
+export function appendFolderHistory(project:FolderProject,record:FolderHistoryRecord){
+    const row=record.kind==="attempt"?attemptSchema.parse(record):takeSchema.parse(record),ep=row.kind==="attempt"?row.input.clip.episodeId:row.episodeId,clip=row.kind==="attempt"?row.input.clip.clipId:row.clipId;
+    if(row.projectId!==project.project.id)throw Error("Folder history project mismatch");
+    readFolderHistory(project,ep,clip);
+    const dir=historyDir(project.root,ep,clip,true)!;
+    const dest=path.join(dir,row.kind+"-"+row.id+".json"),temp=path.join(dir,"."+randomUUID()+".tmp");
+    try{
+        const fd=fs.openSync(temp,"wx",0o600);
+        try{fs.writeFileSync(fd,JSON.stringify(row,null,2)+"\n");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        if(!publishNew(temp,dest)){
+            const old=JSON.parse(fs.readFileSync(resolveFolderPath(project.root,".canvas/history/"+ep+"/"+clip+"/"+path.basename(dest)),"utf8"));
+            if(canonicalProduction(old)!==canonicalProduction(row))throw Error("Folder history identity already used");
+        }
+    }finally{if(fs.existsSync(temp))fs.unlinkSync(temp);}
+    return row;
+}
+/** Immutable bytes in the portable media directory. A crashed copy never
+ * publishes partial media, and replay reuses the exact digest. */
+export function importFolderVideo(root:string,source:string,expectedSha256:string,extension:"mp4"|"webm"){
+    sha.parse(expectedSha256);
+    const rootStat=fs.lstatSync(root);if(!rootStat.isDirectory()||rootStat.isSymbolicLink())throw Error("Unsafe folder media root");
+    const relative="media/videos/"+expectedSha256+"."+extension,absolute=path.join(root,relative);
+    for(const part of ["media","media/videos"]){const s=fs.lstatSync(path.join(root,part));if(!s.isDirectory()||s.isSymbolicLink())throw Error("Unsafe folder media directory");}
+    if(fs.lstatSync(absolute,{throwIfNoEntry:false})){
+        if(hashFolderFile(root,relative)!==expectedSha256)throw Error("Existing archive media digest mismatch");
+        return relative;
+    }
+    const temp=path.join(root,"media/videos/."+randomUUID()+".tmp"),tempRel="media/videos/"+path.basename(temp);
+    try{
+        fs.copyFileSync(source,temp,fs.constants.COPYFILE_EXCL);
+        if(hashFolderFile(root,tempRel)!==expectedSha256)throw Error("Source video changed before portable archive");
+        const fd=fs.openSync(temp,"r");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        publishNew(temp,absolute);
+        if(hashFolderFile(root,relative)!==expectedSha256)throw Error("Portable video digest mismatch");
+        return relative;
+    }finally{if(fs.existsSync(temp))fs.unlinkSync(temp);}
+}
+export function preserveFolderSelection(project:FolderProject,episodeId:string,clipId:string):FolderTake|undefined {
+    const old=project.episodes[episodeId]?.selections[clipId];
+    if(!old)return;
+    const digest=hashFolderFile(project.root,old.file);
+    if(old.sha256&&old.sha256!==digest)throw Error("Selected video digest changed");
+    const history=readFolderHistory(project,episodeId,clipId);
+    const known=history.takes.find(t=>t.file===old.file&&t.sha256===digest);
+    if(known)return known;
+    const extension=path.extname(old.file).toLowerCase();
+    if(![".mp4",".webm"].includes(extension))throw Error("Selected video needs MP4 or WebM format");
+    const copied=importFolderVideo(project.root,resolveFolderPath(project.root,old.file),digest,extension.slice(1) as "mp4"|"webm");
+    const previous=history.takes.find(t=>t.file===copied&&t.sha256===digest);
+    if(previous)return previous;
+    const take:FolderTake={version:1,kind:"take",id:randomUUID(),projectId:project.project.id,episodeId,clipId,createdAt:new Date().toISOString(),file:copied,sha256:digest,source:"local"};
+    appendFolderHistory(project,take);return take;
+}
