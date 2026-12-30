@@ -6,6 +6,7 @@ import { h3PreviousClip, h3SourceMediaProblem, h3SourceMediaWarning } from "../c
  * 不创建任务、不预留积分、不改 draft_json / canvas / media_files，带模型也不做计价试算。
  */
 import fs from "node:fs";
+import { agentEpisodeHeld } from "../drama/execution-only.js";
 import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
 import { videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { h3VideoSettings } from "../canvas/h3-video-request.js";
@@ -36,7 +37,7 @@ const explicitTargetsSchema = z.array(z.object({
     segmentId: z.string().min(1),
 }).strict()).min(1).max(200);
 type PrerunTarget = z.infer<typeof explicitTargetsSchema>[number];
-const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true, executionOnly: true }).strict();
+const batchExecutionSchema = canvasGenerationCommandSchema.pick({ skipCompleted: true, forceRegenerate: true, params: true, executionOnly: true, manualSavedInput: true }).strict();
 type PrerunOptions = { model?: string; includeAll?: boolean; executionOnly?: boolean; targets?: PrerunTarget[]; execution?: z.infer<typeof batchExecutionSchema> };
 
 const clipKey = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
@@ -102,6 +103,9 @@ async function buildVideoPrerunReport(
     const canvasId = text(info.canvasId);
     if (!canvasId) throw new Error("PRERUN_CANVAS_MISSING: 本集尚未绑定画布，无法体检");
     const db = service.storageDatabase();
+    if (options.execution?.manualSavedInput === true && agentEpisodeHeld(db.db, episodeId)) {
+        options = { ...options, execution: { ...options.execution, executionOnly: true } };
+    }
     const stores = createStores(db);
     const planner = new H3RunPlanner(stores);
     const derived = planner.projectWithDerivedStoryboard(canvasId);
@@ -321,7 +325,7 @@ async function buildVideoPrerunReport(
         report.next = report.ok ? "未发现已检查项目的阻断项；执行实例和必需节点仍需单独核验" : "请修正各段列出的失败项，或恢复目标引擎连接后重新体检";
     }
     if (skipped > 0) report.notes.push(`${skipped} 段已有成功结果，按 skipCompleted 口径跳过体检`);
-    return report.ok && execution ? { ...report, planHash: execution.planHash } : report;
+    return report.ok && execution ? { ...report, planHash: execution.planHash, ...(options.execution?.executionOnly === true ? { executionOnly: true } : {}) } : report;
 }
 
 /** Fresh scheduler intents use the same read-only projection as Studio. An exact

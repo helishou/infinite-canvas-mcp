@@ -192,7 +192,8 @@ export type BackendTaskLivePreview = {
 
 /** 所有画布生成来源共用的任务提交客户端。 */
 export async function startCanvasGeneration(input: CanvasGenerationCommand, signal?: AbortSignal) {
-    const result = await request<{ ok: boolean } & CanvasGenerationStartResult>("POST", CANVAS_GENERATION_PATH, input, { signal });
+    const command = input.operation === "h3-run" ? { ...input, manualSavedInput: true as const } : input;
+    const result = await request<{ ok: boolean } & CanvasGenerationStartResult>("POST", CANVAS_GENERATION_PATH, command, { signal });
     try {
         const [{ useProductionWorkspaceStore }, { useProductionFollowStore }] = await Promise.all([import("@/stores/use-production-workspace-store"), import("@/stores/use-production-follow-store")]);
         const context = useProductionWorkspaceStore.getState().context;
@@ -217,10 +218,10 @@ export type { CanvasGenerationBatchOutcome, CanvasGenerationBatchResult } from "
  */
 export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: CanvasGenerationBatchTarget[], signal?: AbortSignal) {
     // 常量来自共享契约 dist：开发环境偶发拿到旧 dist 时它是 undefined，退化成字面路径也不会发错地址。
-    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH, { command: input, targets }, { signal });
+    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH, { command: { ...input, manualSavedInput: true }, targets }, { signal });
 }
 export function previewH3Generation(input: CanvasGenerationCommand) {
-    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', H3_EXECUTION_PREVIEW_PATH, input);
+    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', H3_EXECUTION_PREVIEW_PATH, { ...input, manualSavedInput: true });
 }
 
 export type CanvasLoopPrepareResult = { runId: string; outputGroupId: string; slotNodeIds: string[]; totalRounds: number };
@@ -1056,6 +1057,7 @@ export type VideoPrerunItem = {
 export type VideoPrerunReport = {
     /** Identity of the exact successful batch execution preflight. */
     planHash?: string;
+    executionOnly?: boolean;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -1067,7 +1069,7 @@ export type VideoPrerunReport = {
     next: string;
 };
 export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }>;
-    execution?: Pick<CanvasGenerationCommand, "skipCompleted" | "forceRegenerate" | "params"> } = {}, signal?: AbortSignal) {
+    execution?: Pick<CanvasGenerationCommand, "skipCompleted" | "forceRegenerate" | "params" | "manualSavedInput" | "executionOnly"> } = {}, signal?: AbortSignal) {
     return request<VideoPrerunReport>(
         "POST",
         `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`,
@@ -1802,7 +1804,7 @@ export function fetchDramaEpisodeRunProgress(dramaId: string, episodeId: string,
 }
 
 export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[], options?: { signal?: AbortSignal }) {
-    return callPipeline(dramaId, "generate_segments", { episodeId, segmentIds }, options)<{ ok: boolean; requested: number; created: number; reused: number }>();
+    return callPipeline(dramaId, "generate_segments", { episodeId, segmentIds, manualSavedInput: true }, options)<{ ok: boolean; requested: number; created: number; reused: number; blocked?: Array<{ code: string; message: string }> }>();
 }
 export function releaseDramaPipelineMedia(dramaId: string, target: "assets" | "episodes" | "all" = "all") {
     return callPipeline(dramaId, "release", { target })<{ ok: boolean }>();

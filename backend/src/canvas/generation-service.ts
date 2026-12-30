@@ -61,6 +61,7 @@ function assertH3BatchTargets(command: CanvasGenerationCommand, project: CanvasP
 
 export class CanvasGenerationService {
     private productionObserver?: {
+        resolveExecutionMode?(command: CanvasGenerationCommand): CanvasGenerationCommand;
         prepare(command: CanvasGenerationCommand): { command: CanvasGenerationCommand; context?: unknown; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown> };
         submitted(taskId: string, context: unknown): void;
     };
@@ -186,7 +187,8 @@ export class CanvasGenerationService {
 
     previewH3(command: CanvasGenerationCommand) {
         if (!this.h3) throw new Error("H3 执行器未初始化");
-        return this.h3.preview(command as Parameters<CanvasH3Runner["preview"]>[0]);
+        const resolved = this.productionObserver?.resolveExecutionMode?.(command) ?? command;
+        return this.h3.preview(resolved as Parameters<CanvasH3Runner["preview"]>[0]);
     }
 
     private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, requireMatchingOutput = false, expectedWorkflowRevisions?: WorkflowRevisionPins) {

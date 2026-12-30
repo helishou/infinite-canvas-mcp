@@ -103,3 +103,14 @@ test("重检前制作段和精确画布目标必须仍是原批准对象，更�
         return mkReport(["ok", "ok", "ok"]);
     }, () => controller.signal.throwIfAborted()), /aborted/i);
 });
+
+test("Agent 主导集的精确体检保留执行模式和最终范围哈希", async () => {
+    const result = await reviewStudioBatchPrerun(ep, targets, async incoming => {
+        const subset = targets.filter(target => incoming.some(row => batchPrerunTargetKey(row) === batchPrerunTargetKey(target)));
+        return { ...mkReport(subset.map(target => target.targetId === "seg-b" ? "error" : "ok"), subset),
+            executionOnly: true, ...(subset.length === 2 ? { planHash: "a".repeat(64) } : {}) };
+    }, noop);
+    assert.equal(result.report.executionOnly, true);
+    assert.equal(result.planHash, "a".repeat(64));
+    assert.deepEqual(result.eligible.map(target => target.targetId), ["seg-a", "seg-c"]);
+});

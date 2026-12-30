@@ -1959,14 +1959,15 @@ export class DramaPipeline {
         }
     }
 
-    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string; editOperationId?: string }): Promise<Record<string, unknown>> {
+    async generateSegments(dramaId: string, episodeId: string, segmentIds: readonly string[], delivery?: EpisodeVideoRequest, validateStandalone?: () => void, standaloneReceipt?: { operationId: string; basis: string; editOperationId?: string }, manualSavedInput = false): Promise<Record<string, unknown>> {
         const hash = createHash("sha256").update(JSON.stringify([dramaId, episodeId, delivery?.model, delivery?.resolution, delivery?.aspectRatio, delivery?.forceRegenerate, ...(delivery?.executionOnly === true ? [true] : [])])).digest("hex");
         if (standaloneReceipt && (delivery || !validateStandalone || segmentIds.length !== 1)) throw new Error("返修回执必须绑定单段及审核依据");
         const standaloneHash = standaloneReceipt && createHash("sha256").update(JSON.stringify([dramaId, episodeId, segmentIds, standaloneReceipt.basis])).digest("hex");
         const replay = delivery ? this.store.episodeReceipt(delivery.operationId, hash) :
             standaloneReceipt && this.store.episodeReceipt(standaloneReceipt.operationId, standaloneHash!, "pipeline.segment-repair");
         if (replay) return replay;
-        const strict = delivery?.executionOnly === true;
+        const held = this.store.agentEpisodeHeld(episodeId);
+        const strict = delivery?.executionOnly === true || (!delivery && manualSavedInput && held);
         const blocked = (blockers: ExecutionBlocker[]) => ({ ready: false, executionOnly: true, episodeId, blocked: blockers, submitted: [], textCalls: 0 });
         if (this.store.agentEpisodeHeld(episodeId) && !strict) return blocked([{targetId:episodeId,code:"EXECUTION_ONLY_MODE_REQUIRED",message:"本集由 Agent 持有创作权，请明确使用执行模式或重新开始自动制作",action:"deliver_execution_only"}]);
         if (strict) {
@@ -1975,8 +1976,8 @@ export class DramaPipeline {
             if (blockers.length) return blocked(blockers);
             if (!this.segmentQueueReader?.readPromptInputs) return blocked([{targetId:episodeId,code:"EXECUTION_ONLY_INPUT_UNVERIFIED",message:"当前后端不能核验作者的正式输入",action:"upgrade_backend"}]);
         }
-        const owner = delivery && this.store.episodeOwner(dramaId, episodeId);
-        if (delivery && !owner?.canvas_id) throw new Error("该集不属于本剧目或没有绑定画布");
+        const owner = (delivery || strict) ? this.store.episodeOwner(dramaId, episodeId) : undefined;
+        if ((delivery || strict) && !owner?.canvas_id) throw new Error("该集不属于本剧目或没有绑定画布");
         const initialPipeline = this.store.get(dramaId);
         const wasPaused = initialPipeline?.status === "paused" || this.isPaused(dramaId);
         // Capture duplicate intent before the first await, including asynchronous production reads.
@@ -1991,6 +1992,7 @@ export class DramaPipeline {
             if (strict) return blocked([{targetId:episodeId,code:"STORYBOARD_MISSING",message:"本集尚无正式拆镜段",action:"author_storyboard"}]);
             throw new Error("GENERATE_SEGMENTS_NO_SEGMENTS: 本集还没有拆镜段");
         }
+        if (strict && !delivery && production.archivedAt) throw new Error("已归档分集不能生成");
         if (delivery) {
             if (production.archivedAt) throw new Error("已归档分集不能生成");
             segmentIds = segments.map((s: { id: string }) => s.id);
@@ -2022,7 +2024,7 @@ export class DramaPipeline {
                 String(segment?.id || "") === id || String((segment as any).targetId || "") === id);
             if (index >= 0) wanted.add(index);
         }
-        if (!wanted.size) throw new Error("GENERATE_SEGMENTS_NO_INDEX: 没有找到匹配的段");
+        if (!wanted.size || (strict && wanted.size !== segmentIds.length)) throw new Error("GENERATE_SEGMENTS_NO_INDEX: 没有找到唯一匹配的段");
         const prepared: Array<{ index: number; segmentId: string; canvasSegmentId: string; cancelled?: { row: JobRow; taskId: string }; standaloneReviewFingerprint?: string }> = [];
         let project: Record<string, any> | undefined;
         let inputs: PromptInputs | undefined;
@@ -2048,7 +2050,7 @@ export class DramaPipeline {
                 inputs ??= this.segmentQueueReader.readPromptInputs(episodeId,undefined,strict);
                 const input = inputs.get(segmentId);
                 if (strict) {
-                    if (!input?.clipId || !input.nodeId || !input.contentFingerprint || !input.executionFingerprint) {
+                    if (!input?.clipId || !input.nodeId || !input.contentFingerprint || !input.executionFingerprint || input.projectId !== owner?.canvas_id) {
                         blockers.push({targetId:segmentId,code:"EXECUTION_ONLY_INPUT_UNVERIFIED",message:"缺少唯一正式 Clip 或内容指纹",action:"sync_storyboard"}); continue;
                     }
                     if (input.issue || input.activeWriter || input.promptStatus === "stale") {
@@ -2089,11 +2091,11 @@ export class DramaPipeline {
         }
         if (strict && blockers.length) return blocked(blockers);
         const executionParams: Record<string,unknown> = {};
-        if (strict && delivery) {
-            if (delivery.model) Object.assign(executionParams,{selectedVideoModel:delivery.model,selectedVideoModelEnabled:true});
-            if (delivery.resolution) Object.assign(executionParams,await this.prepareVideoResolution(episodeId,dramaId,{videoResolution:delivery.resolution,videoAspectRatio:delivery.aspectRatio}));
+        if (strict) {
+            if (delivery?.model) Object.assign(executionParams,{selectedVideoModel:delivery.model,selectedVideoModelEnabled:true});
+            if (delivery?.resolution) Object.assign(executionParams,await this.prepareVideoResolution(episodeId,dramaId,{videoResolution:delivery.resolution,videoAspectRatio:delivery.aspectRatio}));
             const report = await this.request("POST", `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`, {
-                targets:preflightTargets, execution:{skipCompleted:!delivery.forceRegenerate,forceRegenerate:delivery.forceRegenerate,params:executionParams,executionOnly:true}
+                targets:preflightTargets, execution:{skipCompleted:delivery ? !delivery.forceRegenerate : false,forceRegenerate:delivery?.forceRegenerate ?? true,params:executionParams,executionOnly:true}
             });
             if (report?.ok !== true) return blocked((Array.isArray(report?.items) ? report.items.filter((item:any)=>item.status==="error") : []).map((item:any)=>({
                 targetId:item.targetId || item.segmentId || episodeId,code:item.engineCheck?.blockerCode || "EXECUTION_ONLY_PRERUN_FAILED",
@@ -2200,7 +2202,14 @@ export class DramaPipeline {
             const manualPauseRevision = current?.status === "paused" ? current.revision : undefined;
             // Preflight all requested targets before changing any job. Re-read rows
             // after I/O; active jobs are reused only for the same stable identity.
-            const freshInputs = standaloneReview || standaloneReceipt ? this.segmentQueueReader?.readPromptInputs?.(episodeId) : undefined;
+            const freshInputs = strict || standaloneReview || standaloneReceipt ? this.segmentQueueReader?.readPromptInputs?.(episodeId, undefined, strict) : undefined;
+            if (this.store.agentEpisodeHeld(episodeId) !== held) throw new Error("EXECUTION_ONLY_INPUT_CHANGED: 核验期间创作权已变化");
+            if (strict) {
+                const pending = this.store.creativeJobBlockers(episodeId);
+                if (pending.length) throw new Error(pending.map(item => item.code + ": " + item.message).join("；"));
+                if (prepared.some(target => freshInputs?.get(target.segmentId)?.executionFingerprint !== fingerprints[target.segmentId] || freshInputs?.get(target.segmentId)?.issue))
+                    throw new Error("EXECUTION_ONLY_INPUT_CHANGED: 核验期间正式输入已变化");
+            }
             for (const target of prepared) {
                 if (target.standaloneReviewFingerprint && freshInputs?.get(target.segmentId)?.contentFingerprint !== target.standaloneReviewFingerprint)
                     throw new ReviewConflict("REVIEW_CONTENT_CHANGED", "本段内容已变化，请重新核对");
@@ -2243,6 +2252,14 @@ export class DramaPipeline {
                     && (!before || before.status === "queued" || before.status === "running"
                         || before.id !== now.id || before.updated_at !== now.updated_at)) { reused++; continue; }
                 const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true, false, undefined, new Date().toISOString(), manualPauseRevision, standaloneReceipt ? target.standaloneReviewFingerprint : undefined, standaloneReceipt, standaloneRepairBatchId);
+                if (strict && outcome !== "running") {
+                    const id = now?.id ?? `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(target.segmentId)}`;
+                    if (this.store.job(id)?.status !== "queued") throw new Error("存在尚未恢复的段任务");
+                    // A selected manual run is not a whole-episode delivery: no render scope,
+                    // no new operationId, no implicit generation of other segments.
+                    this.store.setJobRecovery(id, { episodeRun: { executionOnly: true, forceRegenerate: true,
+                        canvasId: freshInputs!.get(target.segmentId)!.projectId, sourceHash: production.draft?.director?.sourceHash, fingerprints, params: executionParams } });
+                }
                 if (now && outcome !== "running") {
                     const accepted = this.store.job(now.id);
                     if (accepted?.status === "queued" && !this.store.jobPayload(accepted).retryAfter) this.retryAt.delete(now.id);
@@ -2253,13 +2270,13 @@ export class DramaPipeline {
             }
             this.store.log(dramaId, `手动逐段生成：请求 ${wanted.size} 段，新建/复活 ${created}、复用 ${reused}${manualSkippedRunning ? `（其中 running 跳过 ${manualSkippedRunning}）` : ""}`, "info", episodeId);
             this.wake(dramaId);
-            return { requested: wanted.size, created, reused, ...(manualSkippedRunning ? { skippedRunning: manualSkippedRunning } : {}) };
+            return { requested: wanted.size, created, reused, ...(strict ? { ready: true, executionOnly: true, textCalls: 0 } : {}), ...(manualSkippedRunning ? { skippedRunning: manualSkippedRunning } : {}) };
         };
         // A repair receipt and its scheduler mutations share the same transaction.
         // Replaying after an HTTP disconnect or restart cannot create another take.
         return standaloneReceipt
             ? this.store.admitEpisode(standaloneReceipt.operationId, standaloneHash!, admitStandalone, "pipeline.segment-repair")
-            : prepared.length > 1 ? this.store.reviewTransaction(admitStandalone) : admitStandalone();
+            : strict || prepared.length > 1 ? this.store.reviewTransaction(admitStandalone) : admitStandalone();
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,
@@ -2671,7 +2688,7 @@ export class DramaPipeline {
             this.events.publish({ type: "final-recomposed", entityId: job.episode_id, payload: { episodeId: job.episode_id, taskId: row.task_id } });
         }
         const plan = payload.episodeRun as EpisodeVideoRequest | undefined;
-        if (!plan) return;
+        if (!plan?.operationId) return;
         if (!row || (row.status !== "failed" && !(row.kind === "render" && row.status === "succeeded"))) return;
         this.events.publish({ type: row.status === "failed" ? "production.run.blocked" : "production.run.completed",
             entityId: job.episode_id, operationId: plan.operationId,
@@ -5397,6 +5414,10 @@ export class DramaPipeline {
             }
             if (group && typeof payload.standaloneRepairFingerprint === "string")
                 throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 本段属于潜空间连续组，单段返修不能隐式重跑邻段；请先明确连续组范围");
+            if (groupMembers && strict) {
+                const boundary = groupMembers.findIndex(member => !executionPlan?.fingerprints?.[member.targetId]);
+                if (boundary >= 0) groupMembers = boundary <= 1 ? undefined : groupMembers.slice(0, boundary);
+            }
             if (groupMembers && !plan) {
                 const rows = this.store.listJobs(dramaId);
                 const scope = dispatchScope(rows.filter(row => row.kind === "render"), row => this.store.jobPayload(row));

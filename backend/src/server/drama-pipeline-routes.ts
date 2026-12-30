@@ -205,7 +205,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const evidence=parsed.data.dialogueRepair;
             if (evidence && (!db || parsed.data.segmentIds.length!==1)) throw new Error("对白返修仅允许一个明确且可验证的片段");
             const guard=evidence && db ? await prepareDialogueRepair(db,dramaId,parsed.data.episodeId,parsed.data.segmentIds[0],evidence) : undefined;
-            const result = await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard);
+            const result = await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard,undefined,parsed.data.manualSavedInput === true);
             res.json({ ok: result.ready !== false, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });

@@ -1136,3 +1136,49 @@ test("execution-only HTTP delivery blocks missing author inputs, fences old work
         assert.equal(videoJobs(restart).length,3);
     } finally {restart.close();}
 });
+
+test("Studio selected Generate HTTP admits only authored strict target and preserves paused drama", async t => {
+    const f=fixture({status:"paused"});
+    const {default:express}=await import("express");
+    const {once}=await import("node:events");
+    const {registerDramaPipelineRoutes}=await import("../server/drama-pipeline-routes.js");
+    const {pipelineRoute}=await import("@basketikun/canvas-agent/drama/pipeline-api");
+    const db=new DatabaseSync(f.file); db.exec("CREATE TABLE runtime_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL)"); db.close();
+    f.store.holdAgentEpisode(EPISODE);
+    stubProduction(f.pipeline);
+    const baseRequest=(f.pipeline as any).request, calls: Array<[string,string,any]>=[];
+    let missing=true;
+    (f.pipeline as any).segmentQueueReader={readPromptInputs:()=>new Map(segments.map(row=>[row.id,{
+        projectId:"canvas-1",nodeId:"node-1",clipId:"canvas-"+row.id,contentFingerprint:"content:"+row.id,executionFingerprint:"strict:"+row.id,
+        activeWriter:false,issue:missing&&row.id==="seg-b"?{code:"SEGMENT_PROMPT_EMPTY",message:"Missing authored prompt"}:null
+    }]))};
+    (f.pipeline as any).request=async(method:string,url:string,body:any)=>{
+        calls.push([method,url,body]);return url.endsWith("/prerun")?{ok:true,items:[]}:baseRequest(method,url,body);
+    };
+    const app=express();app.use(express.json());registerDramaPipelineRoutes(app,f.pipeline);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));f.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+pipelineRoute("generate_segments",DRAMA);
+    const submit=async(body:any)=>(await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json() as any;
+    assert.equal((await submit({episodeId:EPISODE,segmentIds:["seg-b"]})).blocked[0].code,"EXECUTION_ONLY_MODE_REQUIRED");
+    const selected={episodeId:EPISODE,segmentIds:["seg-b"],manualSavedInput:true};
+    assert.equal((await submit(selected)).blocked[0].code,"SEGMENT_PROMPT_EMPTY");
+    assert.equal(videoJobs(f.store).length,0);
+    missing=false;
+    const accepted=await submit(selected);assert.equal(accepted.ok,true,JSON.stringify(accepted));assert.equal(accepted.executionOnly,true);
+    assert.equal(accepted.textCalls,0);assert.equal(accepted.created,1);
+    assert.deepEqual(calls.filter(([,url])=>url.endsWith("/prerun")).map(([, ,body])=>body), [{
+        targets:[{nodeId:"node-1",segmentId:"canvas-seg-b"}],
+        execution:{skipCompleted:false,forceRegenerate:true,params:{},executionOnly:true},
+    }]);
+    const restart=new PipelineStore(f.file);try {
+        const rows=videoJobs(restart);assert.equal(rows.length,1);
+        assert.equal(restart.get(DRAMA)?.status,"paused");
+        const payload=restart.jobPayload(rows[0]);
+        assert.equal(payload.segmentId,"seg-b");assert.equal(payload.episodeRun.executionOnly,true);
+        assert.deepEqual(payload.episodeRun.fingerprints,{"seg-b":"strict:seg-b"});
+        assert.equal(payload.episodeRun.operationId,undefined);
+        assert.equal(restart.scopedRenders(DRAMA).length,0);
+        assert.equal(restart.claimById(rows[0].id)?.id,rows[0].id);
+    } finally {restart.close();}
+});

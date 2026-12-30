@@ -1568,6 +1568,7 @@ function DramaStudioInner() {
             // AbortSignal.timeout 触发 TimeoutError（name=TimeoutError），catch 里转成可读文案仍只弹一次。
             const GENERATE_SEGMENTS_TIMEOUT_MS = 60_000;
             const result = await generateDramaPipelineSegments(dramaId, episodeId, [segmentId], { signal: AbortSignal.timeout(GENERATE_SEGMENTS_TIMEOUT_MS) });
+            if (!result.ok) throw new Error(result.blocked?.map(item => item.code + ": " + item.message).join("；") || "本段未通过纯执行检查");
             message.success(result.created ? "已提交本段视频生成，可在队列中查看进度" : "该段已在队列中");
             await Promise.allSettled([refreshAll(), readPipeline()]);
         } catch (error) {

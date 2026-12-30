@@ -789,3 +789,58 @@ test('F17 real canvas execution produces the exact newly selected prior video as
     assert.ok(captured.includes(f.stores.media.meta(first.clientTaskId!)!.filePath));
     assert.deepEqual(second.references?.map(row => row.storageKey), [tail.storageKey]);
 });
+
+test('Studio manual saved-input HTTP preview and exact batch dispatch share the authoritative strict author mode', async t => {
+    const f=fixture(t), runner=new CanvasH3Runner(f.stores,f.events);
+    const {holdAgentEpisode}=await import('./execution-only.js');
+    const {default:express}=await import('express');
+    const {once}=await import('node:events');
+    const {registerDramaPrerunRoutes}=await import('../server/drama-prerun-routes.js');
+    const {studioSegmentQueueReader}=await import('../server/drama-production-routes.js');
+    const {registerCanvasGenerationRoutes}=await import('../server/canvas-generation-routes.js');
+    const app=express();app.use(express.json());
+    f.stores.projects.applyOperations('canvas',undefined,[{type:'update_node',id:'h3',metadata:{generationMode:'video'},patch:{type:'minimax-h3:video'}}] as any,{runtimeWrite:true});
+    const queries: string[]=[];
+    const engine=express();engine.get('/v1/models/:model',(req,res)=>{
+        queries.push(String(req.query.executionOnly||''));
+        res.json({id:req.params.model,capability:'video',media_inputs:{images:['i1'],videos:[],audios:[]},execution_only:{allowed:true,textCalls:0}});
+    });
+    const engineServer=engine.listen(0,'127.0.0.1');await once(engineServer,'listening');
+    t.after(()=>{engineServer.closeAllConnections();engineServer.close();});
+    f.stores.settings.set('ai.config',{channels:[{id:'engine-local',kind:'api',baseUrl:`http://127.0.0.1:${(engineServer.address() as any).port}`}]});
+    f.stores.projects.applyOperations('canvas',undefined,[{type:'update_h3_segment',nodeId:'h3',segmentId:'clip',patch:{
+        prompt:h3Prompt('An authored film shot'),selectedVideoModel:'engine-local::H3 展开流',selectedVideoModelEnabled:true,
+    }}]);
+    const generation=new GenerationService({} as never,f.stores,f.events,undefined,undefined,runner);
+    generation.observeProduction(new NativeProductionGeneration(f.db,f.stores,f.service,f.service,f.events,studioSegmentQueueReader(f.service).readPromptInputs));
+    registerDramaPrerunRoutes(app,f.service);registerCanvasGenerationRoutes(app,generation);
+    const server=app.listen(0,'127.0.0.1');await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const base=`http://127.0.0.1:${(server.address() as any).port}`;
+    const post=async(path:string,body:any)=>{const response=await fetch(base+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json() as any};};
+    const target={nodeId:'h3',segmentId:'clip'},targets=[target];
+    const execution={skipCompleted:false,forceRegenerate:true,manualSavedInput:true};
+    const command={mode:'video',operation:'h3-run',projectId:'canvas',...execution};
+    const preview=()=>post('/drama/episodes/ep/prerun',{targets,execution});
+    const unheld=await preview();
+    assert.equal(unheld.body.ok,true,JSON.stringify(unheld.body));assert.equal(unheld.body.executionOnly,undefined);
+    holdAgentEpisode(f.db.db,'ep');
+    const held=await preview();
+    assert.equal(held.body.ok,true,JSON.stringify(held.body));assert.equal(held.body.executionOnly,true);
+    assert.notEqual(held.body.planHash,unheld.body.planHash);assert.ok(queries.includes('1'));
+    const {manualSavedInput,...old}=command;
+    const oldRequest=await post('/canvas/generation/batch',{command:{...old,expectedPlanHash:unheld.body.planHash},targets});
+    assert.equal(oldRequest.status,400);assert.match(oldRequest.body.failures[0].error,/EXECUTION_ONLY_MODE_REQUIRED/);
+    const stale=await post('/canvas/generation/batch',{command:{...command,expectedPlanHash:unheld.body.planHash},targets});
+    assert.equal(stale.status,400);assert.equal(stale.body.failures[0].code,'STALE_H3_PREVIEW');
+    // Native H3 single-run preview uses the same persisted authority.
+    const {H3_EXECUTION_PREVIEW_PATH}=await import('@basketikun/canvas-agent/generation-api');
+    const actualPreview=await post(H3_EXECUTION_PREVIEW_PATH,{...command,...target});
+    assert.equal(actualPreview.body.ready,true,JSON.stringify(actualPreview.body));
+    t.mock.method(runner as any,'execute',async()=>{});
+    const admitted=await post('/canvas/generation/batch',{command:{...command,executionOnly:true,expectedPlanHash:held.body.planHash,idempotencyKey:'manual-strict-actual'},targets});
+    assert.equal(admitted.status,201,JSON.stringify(admitted.body));
+    const task=f.stores.tasks.get('manual-strict-actual')!;
+    assert.equal(task.input.executionOnly,true);
+    assert.deepEqual((task.input.runPlan as any).plans.map(({nodeId,segmentId}:any)=>({nodeId,segmentId})),targets);
+});

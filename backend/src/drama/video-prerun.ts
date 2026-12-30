@@ -126,6 +126,7 @@ export type PrerunItem = {
 export type PrerunReport = {
     /** Exact batch execution identity, issued only for a successful Studio preflight. */
     planHash?: string;
+    executionOnly?: boolean;
     ok: boolean;
     failed: number;
     warnings: number;

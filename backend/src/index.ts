@@ -766,7 +766,7 @@ async function startBackendHttpServer() {
   const canvasProductionRunner = new EpisodeProductionRunner(canvasProduction, runtime.stores, canvasGeneration);
   registerDramaProductionRoutes(app, canvasProduction, canvasProductionRunner, "/canvas/projects/:episodeId/production", runtime.events, productionAgents,
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
-  const nativeProductionGeneration = new NativeProductionGeneration(runtime.db, runtime.stores, episodeProduction, canvasProduction, runtime.events);
+  const nativeProductionGeneration = new NativeProductionGeneration(runtime.db, runtime.stores, episodeProduction, canvasProduction, runtime.events, studioSegmentQueueReader(episodeProduction).readPromptInputs);
   nativeProductionGeneration.start();
   canvasGeneration.observeProduction(nativeProductionGeneration);
   new SharedAssetCoordinator(runtime.db).start();

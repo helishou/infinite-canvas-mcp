@@ -3117,7 +3117,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
             || (approval && approval.scope !== batchScope)) return void message.warning("所选段或设置已变化，请重新体检");
         const resolution = batchVideoResolution ? batchResolutionParam(batchVideoResolution) : null;
         if (batchVideoResolution && !resolution) return void message.error("分辨率档位无法解析，请重新选择");
-        const execution = { ...batchGenerationFlags(force), ...(resolution ? { params: { resolution: resolution.resolution } } : {}) };
+        const execution = { manualSavedInput: true as const, ...batchGenerationFlags(force), ...(resolution ? { params: { resolution: resolution.resolution } } : {}) };
 
         const controller = new AbortController();
         batchAbortRef.current = controller;
@@ -3204,7 +3204,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
             const batchTaskId = `studio-h3-batch-${nanoid()}`;
             const result = await startCanvasGenerationBatch({
                 mode: "video", operation: "h3-run", projectId: ep.canvasId, ...execution, idempotencyKey: batchTaskId,
-                expectedPlanHash: review.planHash,
+                expectedPlanHash: review.planHash, ...(review.report.executionOnly ? { executionOnly: true } : {}),
             }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal).catch(error => {
                 // The batch route reports explicit per-target rejections with HTTP 400.
                 if (error instanceof BackendApiError && error.status === 400 && Array.isArray(error.details.failures)) {

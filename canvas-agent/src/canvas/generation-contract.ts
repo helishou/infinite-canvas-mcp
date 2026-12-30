@@ -89,6 +89,8 @@ export const canvasGenerationCommandSchema = z
     mode: z.enum(["text", "image", "video", "audio"]),
     operation: z.enum(["generate", "h3-run"]).optional(),
     executionOnly: z.boolean().optional(),
+    /** Explicit UI intent to execute already-saved H3 inputs; server resolves author ownership. */
+    manualSavedInput: z.literal(true).optional(),
     projectId: z.string().optional(),
     nodeId: z.string().optional(),
     /** 生成结果节点与参考配置节点分离时，指定本次生成的源节点。 */
