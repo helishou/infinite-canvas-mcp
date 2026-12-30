@@ -1,0 +1,19 @@
+subject_definitions:
+<Picture 1> is the obsidian high cliff edge overlooking the cloud sea in cool water light
+<Picture 2> is Lu Chen, the young adult swordsman in a black robe, clean unwounded skin, calm restrained bearing; his face, dark hair and costume strictly follow this identity reference.
+<Picture 3> is Mu Li, the adult silver-blue-haired dragon demon in an ice-blue robe and dark sheer stockings, blue-white scale tail; her face, hair and costume strictly follow this identity reference.
+summary:
+[Ref2VA] Instead of scolding her, Lu Chen tosses his spare ice-blue silk shawl to Mu Li.
+retention_analysis:
+<Picture 1>: partially_preserved — keep the same spatial layout, architecture and cold-cyan light of the obsidian high cliff edge overlooking the cloud sea in cool water light.
+<Picture 2>: identity_preserved — preserve Lu Chen's face, black robe and clean unwounded skin exactly as in the reference.
+<Picture 3>: identity_preserved — preserve Mu Li's face, silver-blue hair, ice-blue robe, dark sheer stockings and blue-white tail exactly as in the reference.
+detailed_description:
+Two-shot on the high cliff edge, Lu Chen untying a spare ice-blue gauze shawl from his waist and tossing it across the wind, Mu Li catching it with both hands, fingers pausing on the cool fabric.
+Lu Chen throws the shawl into her arms and tells her to put it on so the wind does not chill her at the edge; Mu Li catches it, her fingertips lingering a moment on the cool, faintly ink-scented silk, then drapes it over her shoulders as her gaze drifts past the cloud sea.
+Spoken lines, delivered in character with precise lip sync and only the scripted lines:
+<d>[Chinese] 披上。站风口别冻着。</d>
+overall_soundscape:
+Soft silk unfolding in the wind, a low mild male line, a quiet breath.
+non_diegetic_music:
+N/A

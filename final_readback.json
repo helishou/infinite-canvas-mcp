@@ -1,0 +1,266 @@
+[
+ {
+  "segmentId": "clip-rok3469o3osn",
+  "shots": 1,
+  "shotIds": [
+   "shot-j2ywc19fs2x9"
+  ],
+  "promptLen": 3410,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-uan060alkm25",
+  "shots": 1,
+  "shotIds": [
+   "shot-1nu6blwieyxy"
+  ],
+  "promptLen": 3657,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-2x6jwn19k5tl",
+  "shots": 1,
+  "shotIds": [
+   "shot-1y8lmqa1xlv4"
+  ],
+  "promptLen": 3538,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "慕璃"
+   ],
+   [
+    "<Picture 3>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-1ag9qa9o5k4i",
+  "shots": 1,
+  "shotIds": [
+   "shot-1optg1i1rh7c"
+  ],
+  "promptLen": 3630,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-1mvq3re1eaip",
+  "shots": 1,
+  "shotIds": [
+   "shot-1hma5ji1mkwt"
+  ],
+  "promptLen": 3647,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-1wfqzfj1ulcu",
+  "shots": 2,
+  "shotIds": [
+   "shot-su2uclwa9w2j",
+   "shot-ljhd6jkzsfde"
+  ],
+  "promptLen": 4529,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ],
+   [
+    "<Picture 3>",
+    "character_identity",
+    "慕璃"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-1gmriu91gcd0",
+  "shots": 1,
+  "shotIds": [
+   "shot-inz4412inol6"
+  ],
+  "promptLen": 3008,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-ak1s6i16v48l",
+  "shots": 1,
+  "shotIds": [
+   "shot-10sphonhtpd0"
+  ],
+  "promptLen": 3892,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "慕璃"
+   ],
+   [
+    "<Picture 3>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-e8vwasjhh411",
+  "shots": 1,
+  "shotIds": [
+   "shot-xrapgk1hpxs4"
+  ],
+  "promptLen": 3015,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "慕璃"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-rjlpnbtqnjzi",
+  "shots": 2,
+  "shotIds": [
+   "shot-1tyglabu3pf8",
+   "shot-evy4lg1poroo"
+  ],
+  "promptLen": 4099,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ],
+   [
+    "<Picture 3>",
+    "character_identity",
+    "慕璃"
+   ]
+  ],
+  "diag": null
+ },
+ {
+  "segmentId": "clip-ihk8e31vdcxc",
+  "shots": 1,
+  "shotIds": [
+   "shot-1lmea69obc9r"
+  ],
+  "promptLen": 3249,
+  "exactMatch": true,
+  "refs": [
+   [
+    "<Picture 1>",
+    "scene",
+    "悬空长阶尽头"
+   ],
+   [
+    "<Picture 2>",
+    "character_identity",
+    "陆沉"
+   ]
+  ],
+  "diag": null
+ }
+]
