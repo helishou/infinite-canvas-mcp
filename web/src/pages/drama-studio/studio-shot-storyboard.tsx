@@ -76,7 +76,7 @@ export function StudioShotStoryboardFrame({ ep, dramaId, segmentId, shotId, shot
     }
 
     return <section data-studio-shot-storyboard={shotId} aria-busy={saving || undefined} className="mt-2 flex min-w-0 items-start gap-2 border-t border-border pt-2 text-xs">
-        <button type="button" data-studio-shot-storyboard-thumb
+        {storageKey && <button type="button" data-studio-shot-storyboard-thumb
             disabled={!storageKey || !onPreview}
             title={storageKey ? "查看分镜图" : "未绑定分镜图"}
             aria-label={storageKey ? caption : "未绑定分镜图"}
@@ -85,13 +85,13 @@ export function StudioShotStoryboardFrame({ ep, dramaId, segmentId, shotId, shot
             {storageKey
                 ? <img src={backendThumbUrl(storageKey, 320)} alt={caption} className="size-full object-cover" />
                 : <span className="flex size-full items-center justify-center text-[10px] text-muted-foreground">未绑定</span>}
-        </button>
-        <div className="grid min-w-0 flex-1 gap-1">
+        </button>}
+        <div className={storageKey ? "grid min-w-0 flex-1 gap-1" : "flex min-w-0 flex-1 flex-wrap items-center gap-2"}>
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <span className="font-medium text-muted-foreground">分镜图</span>
+                <span className="font-medium text-muted-foreground">分镜图{!storageKey && " · 未绑定"}</span>
                 {state && !enabled ? <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600" title="当前分镜图模式为「跳过」，这张图不会参与生成">不参与生成（分镜图模式：跳过）</span> : null}
             </div>
-            <div className="flex min-w-0 items-center gap-1">
+            <div className="flex min-w-[130px] flex-1 items-center gap-1">
                 <Select<string> size="small" className="min-w-0 flex-1" aria-label={state ? "更换分镜图" : "绑定分镜图"}
                     placeholder={state ? "更换分镜图" : "选择画布图片绑定"}
                     disabled={busy || !choices.length} showSearch optionFilterProp="label"

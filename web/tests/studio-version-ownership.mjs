@@ -23,7 +23,7 @@ const log = (id, time) => ({
 export async function checkStudioVersionOwnership(page, origin, theme) {
     const mediaFixture = color => execFileSync("ffmpeg", ["-v","error","-f","lavfi","-i",`color=c=${color}:s=160x90:r=4:d=2`,"-threads","1","-c:v","libvpx","-f","webm","pipe:1"]);
     const videoCurrent=mediaFixture("darkcyan"), videoOther=mediaFixture("darkorange");
-    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[], repairEdits=[], repairQueues=[];
+    const reads = [], previews = [], restores = [], receiptReads = [], visualWrites = [], visualInspections=[], repairEdits=[], repairQueues=[], manualWrites=[], manualGenerations=[];
     const restoredPrompt = "Saved H3 prompt for the selected take.";
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
@@ -70,11 +70,26 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         if (url.pathname.endsWith("/segment-video-models")) return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
         if (url.pathname === "/drama/episodes/ep0" || url.pathname === "/canvas/projects/canvas0") {
             reads.push(url.pathname);
-            return route.fulfill({ json: { ok: true, canvas: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length }, project: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length } } });
+            return route.fulfill({ json: { ok: true, canvas: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length + manualWrites.length }, project: { id: "canvas0", nodes: fixtureNodes, revision: 7 + restores.length + manualWrites.length } } });
         }
         if (url.pathname === "/drama/episodes/ep0/production") {
             reads.push(url.pathname);
             return route.fulfill({ json: { ok: true, production: { episodeId: "ep0", revision: 1 + restores.length, draft: { director: { source } } } } });
+        }
+        if (url.pathname === "/canvas/projects/canvas0/ops" && route.request().method() === "POST") {
+            const body = route.request().postDataJSON();
+            const op = (body.operations || body.ops)[0];
+            assert.equal(op.type, "update_h3_segment");
+            assert.equal(op.nodeId, "node-A2");
+            assert.equal(op.segmentId, "same-local-id");
+            assert.equal(op.patch.promptCustom, true);
+            manualWrites.push(op.patch.prompt);
+            secondClip.prompt = op.patch.prompt;
+            return route.fulfill({json:{ok:true,project:{id:"canvas0",nodes:fixtureNodes,revision:7+restores.length+manualWrites.length},operationResults:[{ok:true,updatedSegmentIds:["same-local-id"]}]}});
+        }
+        if (url.pathname.endsWith("/pipeline/segments/generate")) {
+            manualGenerations.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true,created:1}});
         }
         if (url.pathname === "/drama/episodes/ep0/production/segment-submission-preview") {
             previews.push(route.request().postDataJSON());
@@ -145,6 +160,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         page.setDefaultTimeout(120_000);
         await page.getByRole("button", { name: "分镜", exact: true }).click();
         await page.getByRole("button", { name: "打开第 2 段", exact: true }).click();
+        await page.locator("[data-studio-history-toggle]").click();
         const row = page.locator('[data-studio-version="log-A2-later"]');
         await row.getByRole("button", { name: "设为当前", exact: true }).click();
         await page.locator(".ant-popconfirm").getByRole("button", { name: "设为当前", exact: true }).click();
@@ -199,6 +215,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
 
     const open = async (n, id) => {
         await page.getByRole("button", { name: "打开第 " + n + " 段" }).click();
+        await page.locator("[data-studio-history-toggle]").click();
         const version = page.locator('[data-studio-version="log-' + id + '"]');
         await version.getByText("当前", { exact: true }).waitFor();
         return version;
@@ -220,6 +237,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await later.getByRole("button", { name: "设为当前" }).waitFor();
     assert.equal(await later.getByText("当前", { exact: true }).count(), 0);
     const readsBeforeComparison = reads.slice();
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
     const editor = page.locator("[data-studio-seg-prompt-input]");
     await editor.fill(draft);
     await later.locator("[data-studio-version-preview]").click();
@@ -237,8 +255,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await comparison.getByText("Later archived authored", {exact:true}).waitFor();
     await toggle.click();
     assert.equal(await comparison.count(),0);
-    await page.getByRole("dialog").last().getByRole("button",{name:"关闭",exact:true}).click();
-    await page.locator("[data-studio-version-preview-modal]").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"返回版本列表",exact:true}).click();
+    await page.locator("[data-studio-inline-history-preview]").waitFor({state:"hidden"});
     assert.equal(restores.length,0,"comparison cannot select or save");
     assert.equal(receiptReads.length,0,"reuse existing history receipts without additional reads");
     await second.getByText("当前",{exact:true}).waitFor();
@@ -255,8 +273,8 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     assert.match(await comparison.locator("video").nth(0).getAttribute("src"),/A2/);
     assert.match(await comparison.locator("video").nth(1).getAttribute("src"),/historical-distinct/);
     await comparison.getByText("5.2 秒",{exact:true}).waitFor();
-    await page.getByRole("dialog").last().getByRole("button",{name:"关闭",exact:true}).click();
-    await page.locator("[data-studio-version-preview-modal]").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"返回版本列表",exact:true}).click();
+    await page.locator("[data-studio-inline-history-preview]").waitFor({state:"hidden"});
     assert.equal(restores.length,0);
     assert.deepEqual(reads,readsBeforeComparison,"comparison reuses the open history and does not refetch episode or history");
     assert.ok(await editor.evaluate(el => (el.value || el.textContent)?.includes("Draft")), "compare preserves unsaved prompt");
@@ -297,9 +315,51 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         nodeId: "node-A2", generationLogId: "log-A2-later", storageKey: currentKey("A2"), canvasRevision: 7 }]);
     await page.waitForFunction(text => document.querySelector("[data-studio-seg-prompt-input]")?.textContent === text
         || document.querySelector("[data-studio-seg-prompt-input]")?.value === text, restoredPrompt);
+    const savedBody = await editor.innerText();
+    const recoveryDraft = savedBody + "\n保留临时草稿";
+    await editor.fill(recoveryDraft);
+    await page.locator('[data-studio-editor-tab="shots"]').click();
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
+    assert.equal(await editor.innerText(), recoveryDraft);
+    await page.locator("[data-studio-seg-prev]").click();
+    await page.locator("[data-studio-seg-next]").click();
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
+    await editor.waitFor();
+    assert.equal(await editor.innerText(), recoveryDraft, "draft survives switching stable segments");
+    assert.equal(restores.length,1,"browsing does not save or select");
+    const complete = [
+        "subject_definitions:\n<Subject 1> is river in <Picture 1>",
+        "summary:\n[Ref2VA] River.",
+        "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+        "detailed_description:\n[Shot 1] 0.0-2.0s River flows.",
+        "overall_soundscape:\nWater",
+        "non_diegetic_music:\nN/A",
+    ].join("\n");
+    await editor.fill(complete);
+    await page.locator("[data-studio-seg-save]").click();
+    await page.waitForFunction(()=>document.querySelector("[data-studio-editor-footer] [role=status]")?.textContent==="已保存");
+    assert.deepEqual(manualWrites,[complete],"save button submits just the exact authored prompt once");
+    assert.equal(manualGenerations.length,0,"save does not submit media");
+    const modal = page.locator("[data-studio-editor-layout]");
+    const divider = modal.locator("[data-studio-editor-divider]");
+    await divider.focus();
+    await divider.press("Home");
+    assert.equal(await divider.getAttribute("aria-valuenow"),"35");
+    await divider.press("End");
+    assert.equal(await divider.getAttribute("aria-valuenow"),"85");
+    await page.setViewportSize({width:1440,height:900});
+    await divider.focus();
+    await divider.press("ArrowLeft");
+    assert.equal(await divider.getAttribute("aria-valuenow"),"80");
+    assert.equal(await editor.innerText(), complete);
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await divider.isVisible(),false);
+    const narrow = await modal.evaluate(el => ({width: el.clientWidth, scroll: el.scrollWidth, exceeding: [...el.querySelectorAll("*")].filter(child => child.getBoundingClientRect().right > el.getBoundingClientRect().right + 2 && child.getBoundingClientRect().width > 0 && !child.closest("[data-studio-ref-bar]")).slice(0,12).map(child=>({tag:child.tagName,cls:String(child.className),right:child.getBoundingClientRect().right}))}));
+    assert.ok(narrow.scroll <= narrow.width + 1, "narrow editor overflow: " + JSON.stringify(narrow));
+    await page.setViewportSize({width:1440,height:900});
     await page.locator("[data-studio-seg-next]").click();
     await page.locator("[data-studio-seg-refine]").click();
     await page.locator(".ant-message-notice-title").getByText("本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定", { exact: true }).waitFor();
     assert.ok(await page.locator("[data-studio-seg-refine]").isVisible(), "refine must not leave the ambiguous Clip editor");
-    console.log("Studio preview and explicit visual review receipts, one confirmed formal selection, refreshed current badge and take prompt verified.");
+    console.log("Studio history, inline comparison, restored draft, explicit single save with no generation, keyboard resize and narrow layout passed.");
 }

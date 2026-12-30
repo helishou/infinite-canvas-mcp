@@ -10,6 +10,7 @@ export async function checkSchedulerSummary(page, origin, theme) {
     const base = { executing:0, dispatchable:0, waitingResource:0, waitingUpstream:0, waitingInput:0, needsVerification:0, outsideScope:0, waitingRetry:0, paused:0, restoring:0, failed:0, awaitingReview:0 };
     const states = [base,{...base,needsVerification:40},{...base,outsideScope:25},{...base,outsideScope:1}];
     let refreshed=0;
+    let paused=false;
     const writes=[];
     const verification = { id:"old-workflow", jobId:"old-workflow", stage:"segment_video", kind:"segment_video", episodeId:"ep1", segmentId:"S1",
         status:"failed", waitKind:"verification", waitReason:"旧成片工作流待核验；保留原片并自动对账" };
@@ -19,11 +20,21 @@ export async function checkSchedulerSummary(page, origin, theme) {
         const req=route.request(), path = new URL(req.url()).pathname;
         if (path.endsWith("/pipeline/resume")) {
             writes.push(req.postDataJSON());
+            paused=false;
+            return route.fulfill({json:{ok:true}});
+        }
+        if (path.endsWith("/pipeline/pause")) {
+            writes.push("pause");
+            paused=true;
+            return route.fulfill({json:{ok:true}});
+        }
+        if (req.method()==="POST" && path.endsWith("/pipeline/start")) {
+            writes.push("unexpected-start");
             return route.fulfill({json:{ok:true}});
         }
         if (path.endsWith("/pipeline/status")) {
             refreshed++;
-            return route.fulfill({json:{ok:true,pipelineState:"running",pipeline:{drama_id:"demo",status:"running",review_mode:"auto",media_mode:"auto",revision:1},
+            return route.fulfill({json:{ok:true,pipelineState:paused?"paused":"running",pause:{paused},pipeline:{drama_id:"demo",status:paused?"paused":"running",review_mode:"auto",media_mode:"auto",revision:1},
                 activeScope:{kind:"episode",episodeIds:["ep1"],operationIds:[]}, episodeExecution:Object.fromEntries(episodes.map((ep,i)=>[ep.id,states[i]])),
                 jobs:[assets],segmentJobs:[verification],jobCounts:{failed:1,historicalVerificationFailures:1,queued:1,running:0,succeeded:0}}});
         }
@@ -32,11 +43,11 @@ export async function checkSchedulerSummary(page, origin, theme) {
         if (match) {
             const i=Number(match[1]), total=count[i], segments=Array.from({length:total},(_,n)=>({id:"S"+(n+1),shot_ids:["Q"+(n+1)]}));
             if (path.endsWith("/clip-videos/current")) return route.fulfill({json:{ok:true,promptReady:[60,62,39,0][i],
-                clipVideos:segments.slice(0,i<2?total:0).map((seg,n)=>({clipId:seg.id,storageKey:"video:"+seg.id,outputState:i===0||n<22?"current":"unverified",durationMs:1000}))}});
+                clipVideos:segments.slice(0,i<2?total:0).map((seg,n)=>({clipId:seg.id,storageKey:"video:"+seg.id,outputState:i===0&&n===0?"outdated":i===0||n<22?"current":"unverified",inputOutdated:i===0&&n===0,durationMs:1000}))}});
             if (path.endsWith("/production")) return route.fulfill({json:{ok:true,production:{episodeId:"ep"+i,revision:1,draft:{director:{source:{fps_num:24,fps_den:1,
                 segments,shots:segments.map((seg,n)=>({id:seg.shot_ids[0],duration_frames:24,action:"试验镜头"+n}))},
                 workflow:i===0?{finalResource:{storageKey:"video:final"}}:{}}}}}});
-            return route.fulfill({json:{ok:true,canvas:{id:"canvas"+i,revision:1,nodes:[]}}});
+            return route.fulfill({json:{ok:true,canvas:{id:"canvas"+i,revision:1,nodes:i===0?[{ id:"h3", type:"minimax-h3:video",metadata:{productionOwner:{kind:"episode",id:"ep0"},segments:segments.map((seg,n)=>({id:"P"+n,productionClipProjection:{targetId:seg.id},prompt:"试验",duration:1,resultStorageKey:"video:"+seg.id,inputOutdated:n===0}))}}]:[]}}});
         }
         return route.fallback();
     });
@@ -66,5 +77,26 @@ export async function checkSchedulerSummary(page, origin, theme) {
     await modal.getByRole("button",{name:"继续整剧"}).click();
     await resumed;
     assert.deepEqual(writes,[{scope:"drama"}]);
-    console.log(theme, "four-episode scheduler summary, read-only refresh and details, explicit scope resume");
+    // Menu entry must use the current authorization scope, not silently restart the whole pipeline.
+    await page.getByRole("button",{name:"暂停",exact:true}).click();
+    await page.getByRole("button",{name:"继续制作",exact:true}).waitFor();
+    const more=page.locator("[data-studio-more-actions]");
+    await more.click();
+    await page.getByRole("menuitem",{name:"继续制作（当前授权 1 集）"}).click();
+    await page.getByRole("button",{name:"暂停",exact:true}).waitFor();
+    assert.deepEqual(writes,[{scope:"drama"},"pause",{scope:"current"}]);
+    // The rail announces input changes independently from existing final. The header jumps to the changed-only board.
+    await rail.getByText("1 段输入变化",{exact:true}).waitFor();
+    await rail.getByText("成片已生成",{exact:true}).click();
+    const changed=page.locator("[data-studio-episode-header]").getByRole("button",{name:"查看 1 段输入变化"});
+    await changed.waitFor();
+    await changed.click();
+    await page.waitForURL(/episodeId=ep0.*workspace=shots.*studioFilter=outdated/);
+    await page.locator("[data-studio-segment-filter]").waitFor();
+    assert.equal(await page.locator("[data-segment]").count(),1);
+    assert.equal(await page.locator("[data-segment]").first().getAttribute("data-segment"),"S1");
+    await page.locator('[data-studio-workspace="story"]').click();
+    assert.equal(new URL(page.url()).searchParams.has("studioFilter"),false);
+    assert.deepEqual(writes,[{scope:"drama"},"pause",{scope:"current"}],"viewing and filtering are read-only");
+    console.log(theme, "four-episode scheduler summary, independent input changes, safe scope resume and read-only navigation");
 }

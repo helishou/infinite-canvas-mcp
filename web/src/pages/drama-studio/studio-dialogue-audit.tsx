@@ -390,6 +390,13 @@ export type EpisodeAuditResponse = {
     technical?: {state:"recorded"|"legacy"|"inconsistent"|"verified";width?:number;height?:number;durationMs?:number;hasAudio?:boolean};
 };
 
+/** Both final review and the dedicated dialogue audit record exactly the
+ * existing listened-issue receipt, never request another transcription. */
+export function recordDialogueListeningReview(episodeId:string,targetId:string,taskId:string,reviewBasis:string,issueId:string,decision:NonNullable<DialogueAuditIssue["reviewed"]>["decision"]) {
+    return request("POST",`/drama/episodes/${encodeURIComponent(episodeId)}/clips/${encodeURIComponent(targetId)}/dialogue-audit/review`,
+        {taskId,reviewBasis,issueId,decision,operationId:nanoid()});
+}
+
 /** Distinguish actual dialogue issues from unverified or intentionally silent rows. */
 export function dialogueAuditRowState(segment: EpisodeSegmentAudit) {
     if (segment.reason || !segment.report) return "unverified";
@@ -621,8 +628,7 @@ export function StudioEpisodeDialogueAudit({ episodeId, clips, pausePreview, sou
         const path=`/drama/episodes/${encodeURIComponent(episodeId)}`;
         reviewingRef.current=true;setReviewing(true);
         try {
-            await request("POST",`${path}/clips/${encodeURIComponent(segment.targetId)}/dialogue-audit/review`,
-                {taskId,reviewBasis:segment.reviewBasis,issueId:issue.id,decision,operationId:nanoid()});
+            await recordDialogueListeningReview(episodeId,segment.targetId,taskId,segment.reviewBasis,issue.id,decision);
             // Read the original audit receipt. A listening mark must never create a generation or transcription task.
             const updated=await request<EpisodeAuditResponse>("GET",`${path}/dialogue-audit?${new URLSearchParams({taskId})}`);
             if(liveScope.current!==scope||liveRevision.current!==rev||updated.taskId!==taskId||!dialogueSourceMatches(sourceHash,revision,updated))return;

@@ -897,6 +897,7 @@ export type ComparePromptChange = { id: string; fromHash: string; toHash: string
 /** 逐clip成片真值：storageKey/durationMs 都来自 clip_video_versions（画布段结果 + media_files）。 */
 export type ClipVideoTruth = {
     outputState?: SelectedClipOutputState;
+    inputOutdated?: boolean;
     clipId: string; segmentId: string; title: string; storageKey: string; durationMs: number | null;
     /** 前端统一派生按 targetId 对齐制作稿段；后端 clipId 即制作稿 segment id，在读取侧补齐。 */
     targetId?: string;

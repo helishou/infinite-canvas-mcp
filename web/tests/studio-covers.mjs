@@ -159,7 +159,7 @@ export async function checkStudioCovers(page, origin, theme) {
     }
     // Simulate the backend publishing a replacement while keeping the mounted board/card.
     replacementKey = "video:clip1-new";
-    await page.locator("[data-studio-segment-reference-policy] summary").click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
     const refreshedCanvas = page.waitForResponse(res => new URL(res.url()).pathname === "/drama/episodes/ep0");
     await page.getByRole("button", { name: "刷新参考图与音色真值" }).click();
     assert.equal((await refreshedCanvas).status(), 200);

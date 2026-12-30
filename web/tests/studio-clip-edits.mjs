@@ -105,11 +105,12 @@ export async function checkStudioClipEdits(page, origin) {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     await page.locator("[data-studio-open-segment-title]").first().click();
     const policy = page.locator("[data-studio-segment-reference-policy]");
-    await policy.locator("summary").click();
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
     const remove = policy.locator("[data-studio-ref-remove]");
     const editor = page.locator("[data-studio-prompt-editor-wrap] [contenteditable=true]");
     const draft = "保留未保存的分镜正文 <Picture 1>";
     await editor.fill(draft);
+    await page.locator('[data-studio-editor-tab="references"]').click();
     await policy.locator("[data-studio-ref-replace]").click();
     const picker = page.locator("[data-studio-ref-manage-modal]");
     await page.locator('[data-studio-ref-manage-item="image:b"]').click();
@@ -126,7 +127,7 @@ export async function checkStudioClipEdits(page, origin) {
     await remove.click();
     await remove.waitFor({ state: "hidden" });
     assert.equal(clip.referenceBindings.length, 0);
-    assert.equal(await editor.innerText(), draft);
+    assert.equal(await editor.textContent(), draft);
     assert.equal(clip.prompt, "现场原文 <Picture 1>");
     assert.equal(promptWrites, 0, "editing references must never save the dirty prompt");
     await page.locator("[data-studio-seg-manage-refs]").click();
@@ -142,7 +143,7 @@ export async function checkStudioClipEdits(page, origin) {
     await policy.locator("[data-studio-refs-restore-auto]").click();
     await row("c").locator('[data-studio-ref-toggle][aria-pressed="true"]').waitFor();
     assert.equal(source.segments[0].referenceOverrides.mode, "auto");
-    assert.equal(clip.referenceBindings.length, 2); assert.equal(await editor.innerText(), draft);
+    assert.equal(clip.referenceBindings.length, 2); assert.equal(await editor.textContent(), draft);
     assert.equal(promptWrites, 0);
     await editor.fill("保留我的编辑"); clip.prompt = "另一位作者的正文"; canvasRevision++;
     await editor.press("Control+Enter");
@@ -157,11 +158,11 @@ export async function checkStudioClipEdits(page, origin) {
     const complete = "subject_definitions:\n一人\n\nsummary:\n缓步\n\nretention_analysis:\nN/A\n\ndetailed_description:\n[Shot 1] 缓步\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A";
     await conflict.getByRole("button").click();
     await editor.fill(complete);
-    const observedDraft = await editor.innerText();
+    const observedDraft = await editor.textContent();
     const post = () => page.waitForResponse(res => new URL(res.url()).pathname === "/canvas/projects/canvas0/ops");
     const [rejected] = await Promise.all([post(), editor.press("Control+Enter")]);
     assert.equal(rejected.status(), 409);
-    assert.equal(clip.prompt, "提交前一刻的版本"); assert.equal(await editor.innerText(), observedDraft);
+    assert.equal(clip.prompt, "提交前一刻的版本"); assert.equal(await editor.textContent(), observedDraft);
     await conflict.waitFor();
     await conflict.getByRole("button").click();
     const [ack] = await Promise.all([post(), editor.press("Control+Enter")]);
@@ -201,7 +202,7 @@ export async function checkStudioClipEdits(page, origin) {
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await policy.locator("summary").click();
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
     const look = policy.locator("[data-studio-ref-look]");
     await look.selectOption("same::muli::image:blue");
     await page.getByText("本段参考已同步，请核对当前造型后再选一次。", { exact: true }).waitFor();

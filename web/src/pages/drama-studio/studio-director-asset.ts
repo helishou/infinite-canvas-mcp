@@ -14,6 +14,7 @@ export function studioNavigationParams(query: URLSearchParams) {
     const params = new URLSearchParams(query);
     params.delete("target");
     params.delete("runId");
+    params.delete("studioFilter");
     return params;
 }
 

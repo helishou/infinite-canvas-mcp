@@ -332,7 +332,10 @@ export function reasonClassOf(detail: string): string {
 /** 对齐影策 groupInbox：按「kind + 原因类」分组，同因折叠成一张卡并保留逐项 chip。 */
 export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
     const guidance = (item: StudioInboxItem) => {
+        if (item.observationOnly) return inboxRecoveryAdvice(item)!;
         if (item.retryBlocked) return item.retryBlocked;
+        const advice = inboxRecoveryAdvice(item);
+        if (advice) return advice;
         if (item.logOnly && item.kind === "segment_failed") return item.segmentStep === "prompt"
             ? "没有可重试的旧作业。可打开本段，核对已有正文后再选择撰写；将按当前输入发起新任务。"
             : "没有可重试的旧作业。先查看本段队列与已有成片，确认旧任务已结束，再用当前输入生成。";
@@ -350,7 +353,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
         const reasonClass = reasonClassOf(item.detail);
         // 日志派生项与真作业失败同 kind+同因不得同卡：前者不可重排、后者可重排，
         // 混卡会让「全部重试 N 项」冒充日志项已被重排（2026-12-12 第4集 5 条预设下线日志实证）。
-        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${item.segmentStep || ""}|${reasonClass}`;
+        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${item.segmentStep || ""}|${item.observationOnly ? "observation" : "execution"}|${reasonClass}`;
         const existing = groups.get(key);
         if (existing) { existing.items.push(item); continue; }
         const reason = reasonClass === "EPISODE_GONE"
@@ -358,7 +361,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
             : reasonClass === "TAIL_CHAIN_BROKEN"
                 ? "尾帧链断裂：上一段没有成功成片，本段无法截取其尾帧作为首帧。先重试链上最早的失败段，后续段会自动恢复。"
                 : reasonClass === "COMFYUI_UNAVAILABLE"
-                    ? "ComfyUI 连接或任务状态查询失败：请确认本地 ComfyUI（127.0.0.1:8188）已启动且可访问，再重试。"
+                    ? "ComfyUI 连接或任务状态查询失败：请先核对原任务与引擎连接状态。"
                     : item.detail;
         groups.set(key, {
             key, kind, severity: kind === "stage_gap" ? "warning" : "error",
@@ -374,7 +377,9 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
             : group.kind === "segment_failed" ? "剧情段视频生成失败"
                 : group.kind === "stage_gap" ? "阶段缺口" : "改编拆镜失败";
         // 日志派生组只报历史失败数，不冒充可重排的改编拆镜失败；真作业组标题才与按钮集合同口径。
-        group.title = group.items[0]?.logOnly
+        group.title = group.items[0]?.observationOnly
+            ? `${group.items.length} 项原任务待核对`
+            : group.items[0]?.logOnly
             ? group.kind === "segment_failed"
                 ? `${group.items.length} 项历史${group.items[0].segmentStep === "prompt" ? "提示词撰写" : "视频生成"}失败`
                 : `${group.items.length} 项历史生成日志失败（不可重试）`
@@ -383,4 +388,39 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
                 : `${group.items.length} 项${label}`;
     }
     return [...groups.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+}
+
+/** UI can only claim that a selected video differs from current inputs when
+ * the producer's exact current target has affirmative outdated evidence. A
+ * missing response or a duplicated ID is not evidence to fix another Clip. */
+export function countInboxChangedInputs(
+    targets: ReadonlySet<string>,
+    rows: readonly { targetId?: string; storageKey: string; inputOutdated?: boolean; outputState?: string }[] | undefined,
+): number | undefined {
+    if (!rows) return undefined;
+    const byTarget = new Map<string, boolean | null>();
+    for (const row of rows) {
+        if (row.targetId && targets.has(row.targetId)) {
+            byTarget.set(row.targetId, byTarget.has(row.targetId) ? null
+                : row.storageKey.startsWith("video:") && (row.inputOutdated === true || row.outputState === "outdated"));
+        }
+    }
+    return [...byTarget.values()].filter(value => value === true).length;
+}
+
+export type InboxSection = "decision" | "generation" | "review";
+export function inboxSectionOf(group: InboxGroup): InboxSection {
+    if (group.key.startsWith("quality:")) return "review";
+    return group.kind === "review" || group.kind === "stage_gap" ? "decision" : "generation";
+}
+
+/** Keep a suspected connection/observation problem distinct from an actual
+ * failed submission; recovery labels must never suggest a duplicate request. */
+export function inboxRecoveryAdvice(item: StudioInboxItem): string | undefined {
+    if (item.observationOnly) return "原任务状态待核对，先查看现有结果；连接恢复不代表应重新生成。";
+    if (/CHARACTER_SHARED_SOURCE_AMBIGUOUS|SHARED_SOURCE_CONFLICT|SHARED_SOURCE_AMBIGUOUS/.test(item.detail))
+        return "共享资产来源存在歧义，请先核对正式来源。";
+    if (/上一段尚未成功收片|无法截取最新尾帧/.test(item.detail))
+        return "先处理本段依赖的上一段，保留已有成片。";
+    return undefined;
 }

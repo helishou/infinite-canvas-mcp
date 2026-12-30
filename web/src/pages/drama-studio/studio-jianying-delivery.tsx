@@ -68,14 +68,24 @@ export function StudioJianyingDelivery({episodeId,title,input,disabled,refreshKe
         {loading?<p className="text-muted-foreground">读取交付历史…</p>:history.length===0?<p className="text-muted-foreground">暂无本集正式交付记录，可先导出 ZIP 或新建剪映草稿。</p>:<>
             <label className="flex flex-wrap items-center gap-2">上次交付
                 <select className="min-w-0 max-w-full rounded border border-border bg-background px-2 py-1" aria-label="上次交付" disabled={saving||disabled} value={baseline} onChange={e=>setBaseline(e.target.value)}>
-                    {history.map(row=><option key={row.deliveryId} value={row.deliveryId}>{row.details?.name||({zip:"完整 ZIP",local_import:"本机草稿",incremental:"返修素材"}[row.mode])} · r{row.productionRevision} · {new Date(row.completedAt).toLocaleString()} · {row.clips}段</option>)}
+                    {history.map(row=><option key={row.deliveryId} value={row.deliveryId}>{row.details?.name||({zip:"完整 ZIP",local_import:"本机草稿",incremental:"返修素材"}[row.mode])} · {new Date(row.completedAt).toLocaleString()} · {row.clips}段</option>)}
                 </select>
             </label>
             <button type="button" className={button} disabled={!baseline||disabled||saving} onClick={()=>void compare()}>{saving&&!comparison?"核对中…":"查看本次变化"}</button>
-            <p className="text-[11px] text-muted-foreground">记录仅代表服务端完成交付，不代表剪辑师已采用。</p>
+            <details className="text-[11px] text-muted-foreground"><summary className="cursor-pointer">交付记录详情</summary>
+                {history.filter(row=>row.deliveryId===baseline).map(row=><p key={row.deliveryId}>制作稿 r{row.productionRevision} · {row.deliveryId}</p>)}
+                <p>记录仅代表服务端完成交付，不代表剪辑师已采用。</p>
+            </details>
         </>}
         {comparison&&<div className="space-y-2" data-studio-jianying-difference>
-            <div className="flex flex-wrap gap-x-3 gap-y-1"><span>视频替换 {comparison.summary.replacedClips}</span><span>新增 {comparison.summary.newClips}</span><span>仅字幕变化 {comparison.summary.subtitleOnlyClips}</span><span>未变化 {comparison.summary.unchangedClips}</span><span>移除建议 {comparison.summary.removedClips}</span><span>不可用 {comparison.summary.unavailableClips}</span><span>实际新增文件 {comparison.summary.newVideoFiles}</span><span>{(comparison.addedMediaBytes/1024/1024).toFixed(2)} MiB</span></div>
+            <div className="rounded-md bg-muted/40 p-2">
+                <strong className="text-xs">本次要交付的变化</strong>
+                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1"><span>视频替换 {comparison.summary.replacedClips}</span><span>新增 {comparison.summary.newClips}</span><span>仅字幕变化 {comparison.summary.subtitleOnlyClips}</span><span>未变化 {comparison.summary.unchangedClips}</span>
+                    {comparison.summary.removedClips>0&&<span>移除建议 {comparison.summary.removedClips}</span>}
+                    {comparison.summary.unavailableClips>0&&<span className="text-amber-600">不可用 {comparison.summary.unavailableClips}</span>}
+                </div>
+                <p className="mt-1 text-[11px] text-muted-foreground">实际新增文件 {comparison.summary.newVideoFiles} · {(comparison.addedMediaBytes/1024/1024).toFixed(2)} MiB</p>
+            </div>
             <details open><summary className="cursor-pointer">替换及时间线清单</summary><ul className="max-h-48 overflow-y-auto pl-3 text-[11px]">
                 {comparison.changes.filter(row=>row.kind!=="unchanged"||row.reordered||row.subtitleChanged||row.inputOutdated||!!row.timelineShiftMs).map(row=><li key={row.targetId} className="py-1">
                     第 {row.current?.order??row.previous?.order??"?"} 段 · {kindLabel[row.kind]}{row.subtitleChanged?" · 字幕变化":""}{row.reordered?" · 顺序变化":""}{row.inputOutdated?" · 当前输入已变":""}{row.durationDeltaMs?(" · 时长 "+(row.durationDeltaMs>0?"+":"")+(row.durationDeltaMs/1000).toFixed(3)+"s"):""}

@@ -58,6 +58,7 @@ jobs:
           node tests/studio-refresh.mjs --final-covers --dark
           node tests/studio-refresh.mjs --final
           node ../scripts/test-jianying-delivery-browser.mjs
+          node ../scripts/test-studio-quality-review-browser.mjs
           node tests/studio-dialogue-playback.mjs
           node tests/canvas-historical-shared-node.mjs
           node tests/studio-refresh.mjs --settings

@@ -45,7 +45,7 @@ import {
     type ProductionBatch,
     type BackendGenerationLog,
 } from "@/services/backend-api";
-import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
+import { countInboxChangedInputs, deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { waitForStudioPromptTask } from "./studio-prompt-task";
@@ -153,6 +153,10 @@ export type StudioEpisode = {
     videoReady?: number;
     videoReview?: number;
     videoSyncPending?: number;
+    /** 当前已选视频的创作输入发生变化，独立于合成和质量状态。 */
+    inputOutdatedCount?: number;
+    /** 当前制作稿段顺序，仅用于以段号呈现已确认的稳定 ID。 */
+    segmentNumbers?: Readonly<Record<string, number>>;
     /** 该集已写好真实提示词的段数（制作稿 segments[].prompt 非空）；无数据源时缺省。 */
     promptReady?: number;
     /** 当前选片未被已归档成片包含，需重新合成；与段输入过时独立。 */
@@ -605,6 +609,8 @@ function deriveEpisode(
         jobs: { failed: logStat.failed, succeeded: logStat.succeeded, running: logStat.running },
         videoReady: truth.outputCounts ? truth.outputCounts.current : readyCount, videoReview: truth.outputCounts ? truth.outputCounts.review : countStudioOutputs(truth, "unverified"),
         videoSyncPending: truth.outputCounts?.pending,
+        inputOutdatedCount: countInboxChangedInputs(truth.currentSegmentIds ?? new Set(), truth.clips),
+        segmentNumbers: truth.currentSegmentIds ? Object.fromEntries([...truth.currentSegmentIds].map((id, index) => [id, index + 1])) : undefined,
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
         episodeFinalStorageKey: ep.finalResource,

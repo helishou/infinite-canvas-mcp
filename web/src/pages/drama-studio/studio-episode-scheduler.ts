@@ -101,3 +101,42 @@ export function currentStudioBlocker(episodes: readonly StudioEpisode[], statuse
         ?? candidates.find(item => item.status.detail && item.status.tone === "pending");
     return first ? { ...first, count: candidates.length } : undefined;
 }
+
+
+/** Single presentation projection for rail, grid and header. Historical selected media
+ * and changes to current inputs are separate from the composition and execution states. */
+export function episodeDisplayStatus(ep: StudioEpisode, observed?: EpisodeSchedulerStatus, hint?: { reviewing?: boolean; rendering?: boolean; failed?: boolean; awaitingMedia?: boolean }): EpisodeSchedulerStatus & { changedCount?: number } {
+    const total = ep.segmentCount;
+    const ready = validCount(ep.videoReady, total) ? ep.videoReady : undefined;
+    const changed = validCount(ep.inputOutdatedCount, total) ? ep.inputOutdatedCount : undefined;
+    let status = observed;
+    if (!status) {
+        if (ep.archived) status = { text: "已归档 · 视为已完成", tone: "done" };
+        else if (ep.error || hint?.failed) status = { text: "需要处理", tone: "failed" };
+        else if (hint?.rendering) status = { text: "合成成片", tone: "working" };
+        else if (ep.episodeFinalStorageKey && ep.finalStale === false) status = { text: "成片已生成", tone: "done", action: "final" };
+        else if (ep.episodeFinalStorageKey && ep.finalStale) status = { text: "已修改 · 待重新合成", tone: "pending", action: "final" };
+        else if (hint?.awaitingMedia) status = { text: "等待媒体放行", tone: "ready", action: "assets" };
+        else if (hint?.reviewing) status = { text: "等待审阅", tone: "review" };
+        else if (total > 0 && ready === total) status = { text: "视频已齐 · 等待合成", tone: "pending", action: "final" };
+        else if (ep.jobs?.running > 0) status = { text: "制作中", tone: "working", action: "queue" };
+        else if (validCount(ep.videoReview,total) && ep.videoReview > 0) status = { text: `${ep.videoReview} 段视频待核实`, tone: "review", action: "shots" };
+        else if (total > 0 && validCount(ep.promptReady,total) && ep.promptReady < total) status = { text: `提示词 ${ep.promptReady}/${total} · 待继续`, tone: "pending", action: "shots" };
+        else if (total > 0 && validCount(ready,total)) status = { text: `视频 ${ready}/${total} · 待生成`, tone: "pending", action: "shots" };
+        else if (total > 0) status = { text: `${total} 段 · 状态待核对`, tone: "pending", action: "shots" };
+        else if (ep.shotCount > 0) status = { text: `${ep.shotCount} 镜 · 待生成画面`, tone: "pending" };
+        else status = { text: "尚未制作分镜", tone: "pending" };
+    }
+    if (!changed || ep.archived) return status;
+    return {
+        ...status,
+        changedCount: changed,
+        detail: [status.detail, `${changed} 段现有视频为修改前版本，输入变化不等于成片过期或需要重新生成。`].filter(Boolean).join(" "),
+    };
+}
+
+/** Explicit imported episode admissions; never use an empty selection as a whole-drama fallback. */
+export function studioMediaAdmissionTargets(episodes: readonly StudioEpisode[]) {
+    return episodes.filter(ep => !ep.archived && !ep.error && ep.status === "待生成"
+        && !ep.episodeFinalStorageKey && ep.publishedVersion === 0 && (ep.shotCount > 0 || ep.segmentCount > 0));
+}

@@ -49,6 +49,7 @@ try{
     await vite.listen();
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const page=await browser.newPage({viewport:{width:1440,height:980}}),errors=[],requests=[];
+    let marked=false;
     page.on("pageerror",e=>{errors.push(e.message);console.error("PAGE",e.message);});
     const base="http://127.0.0.1:"+vite.httpServer.address().port;
     await page.addInitScript(base=>sessionStorage.setItem("backend-connection",JSON.stringify({url:base,token:"fixture"})),base);
@@ -56,10 +57,21 @@ try{
     await page.route(url=>url.pathname.startsWith("/drama/episodes/"),async route=>{
         const req=route.request(),url=new URL(req.url());
         requests.push({method:req.method(),path:url.pathname});
+        if(url.pathname.endsWith("/dialogue-audit/review")){
+            assert.equal(req.method(),"POST");
+            assert.deepEqual(Object.keys(req.postDataJSON()).sort(),["decision","issueId","operationId","reviewBasis","taskId"]);
+            const receipt=req.postDataJSON();
+            assert.match(url.pathname,/clips\/s2\//);
+            assert.equal(receipt.taskId,"audit-task");
+            assert.equal(receipt.reviewBasis,sha);
+            assert.equal(receipt.issueId,"issue-1");
+            assert.equal(receipt.decision,"false_positive");
+            marked=true;return route.fulfill({json:{ok:true}});
+        }
         if(url.pathname.endsWith("director-prompt-audit"))return route.fulfill({json:{ok:true,episodeId:"ep",sourceHash:"hash",productionRevision:4,canvasRevision:4,mediaSubmitted:false,semanticVerified:false,clips:[clip("s1","video:one","g1",1,"consistent","media_only"),clip("s2","video:two","g2",2,"not_reviewed","current_references")],continuity:[{leftTargetId:"s1",rightTargetId:"s2",leftClipNumber:1,rightClipNumber:2,status:"not_checked",legacyReview:"usable",left:{storageKey:"video:one",sha256:sha,sampleTimesMs:[5000]},right:{storageKey:"video:two",sha256:sha,sampleTimesMs:[100]}}]}});
         if(url.pathname.endsWith("segment-submission-receipt"))return route.fulfill({json:{ok:true,basis:"recorded_submission",targetId:"s1",storageKey:"video:one",generationLogId:"g1",sha256:sha,currentPrompt:"当前正文 fixture",authoredPrompt:"历史正文 fixture",referenceInputs:[]}});
         if(url.pathname.endsWith("final-dialogue-audit"))return route.fulfill({json:{ok:true,sourceHash:"hash",revision:4,state:"unavailable",message:"fixture",technical:{state:"verified",width:320,height:180,durationMs:6000},segments:[{targetId:"__final__",storageKey:"video:final",plan:[]}]}});
-        if(url.pathname.endsWith("dialogue-audit"))return route.fulfill({json:{ok:true,sourceHash:"hash",revision:4,state:"ready",message:"fixture",segments:[{targetId:"s2",storageKey:"video:two",generationLogId:"g2",verifiedSha256:sha,plan:[],report:{status:"review",note:"",lines:[],assessment:{state:"asr_review",source:"asr",humanListening:false},issues:[{kind:"action_readout",certainty:"suspected",start:2.25,end:3.5,text:"动作说明",message:"候选疑点"}]}}]}});
+        if(url.pathname.endsWith("dialogue-audit"))return route.fulfill({json:{ok:true,sourceHash:"hash",revision:4,state:"ready",taskId:"audit-task",message:"fixture",segments:[{targetId:"s2",storageKey:"video:two",generationLogId:"g2",verifiedSha256:sha,reviewBasis:sha,plan:[],report:{status:"review",note:"",lines:[],assessment:{state:"asr_review",source:"asr",humanListening:marked},issues:[{id:"issue-1",kind:"action_readout",certainty:"suspected",start:2.25,end:3.5,text:"动作说明",message:"候选疑点",...(marked?{reviewed:{decision:"false_positive",reviewedAt:"2026-12-30T10:00:00Z"}}:{})}]}}]}});
         return route.fulfill({status:404,body:"fixture"});
     });
     await page.route(url=>url.pathname.startsWith("/media/"),async route=>{
@@ -84,6 +96,11 @@ try{
     await page.waitForFunction(()=>{const el=document.querySelector('video[data-studio-video="clip"]');return el&&Math.abs(el.currentTime-2.25)<0.02;});
     assert.match(await player.getAttribute("src"),/reviewSha256=/);
     assert.equal(await player.evaluate(el=>el.paused),true);
+    await two.getByRole("button",{name:"识别误报",exact:true}).click();
+    await page.getByRole("button",{name:"人工回听标记",exact:true}).click();
+    await two.getByText("人工回听标记: 识别误报",{exact:true}).waitFor();
+    assert.equal(requests.filter(r=>r.method==="POST").length,1,"only human review receipt is posted");
+
     await one.getByRole("button",{name:"抽样对照 / 定向返修"}).click();
     await one.getByRole("button",{name:"对照当前正文 / 原任务正文"}).click();
     await page.getByText("当前正文 fixture",{exact:true}).waitFor();
@@ -94,7 +111,7 @@ try{
     await page.locator("#switch").click();
     await page.waitForFunction(()=>!document.querySelector('[data-studio-quality-segment="s2"] [data-studio-quality-issue]'));
     assert.equal(await two.getByRole("button",{name:"定位到实际时间点"}).count(),0);
-    assert.equal(requests.filter(r=>r.method!=="GET").length,0);
+    assert.equal(requests.filter(r=>r.method!=="GET").length,1);
     assert.deepEqual(errors,[]);
     console.log("PASS: actual Studio final entry, evidence-only GET, media-only / missing distinction, real segment seek, prompt comparison and stale selection rejection");
 }finally{

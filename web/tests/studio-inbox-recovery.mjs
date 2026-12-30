@@ -76,6 +76,13 @@ try {
         await inbox.locator("[data-studio-inbox-summary]").getByText(/2 项历史日志不可重试/).waitFor();
         assert.equal(await retryAll.isDisabled(), true, "historical logs are not jobs");
         assert.equal(await inbox.locator("[data-studio-logonly-hint]").count(), 2, "both historical failures are labelled");
+        const generation = inbox.locator('[data-studio-inbox-section="generation"]');
+        assert.equal(await generation.locator("article").count(), 2);
+        await inbox.getByRole("button",{name:/^生成异常 ·/}).click();
+        assert.equal(await inbox.locator('[data-studio-inbox-section="decision"]').count(),0);
+        assert.equal(await generation.locator("article").count(),2);
+        await inbox.getByRole("button",{name:/^全部事项 ·/}).click();
+
 
         const writePrompt = inbox.getByRole("button", { name: "去本段撰写提示词", exact: true });
         await writePrompt.click();

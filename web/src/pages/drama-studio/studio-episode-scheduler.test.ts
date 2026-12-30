@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { authoritativeEpisodeOutputs, currentStudioBlocker, episodeSchedulerLabel } from "./studio-episode-scheduler";
+import { authoritativeEpisodeOutputs, currentStudioBlocker, episodeSchedulerLabel, episodeDisplayStatus, studioMediaAdmissionTargets } from "./studio-episode-scheduler";
 import type { StudioEpisode } from "./use-studio-data";
 import type { DramaPipelineStatus } from "@/services/backend-api";
 
@@ -69,4 +69,38 @@ test("backend summary is authoritative; locally changed or duplicate take stays 
     assert.deepEqual(authoritativeEpisodeOutputs(ids,evidence,live),{current:0,review:1,pending:2});
     assert.deepEqual(authoritativeEpisodeOutputs(ids,undefined,live),{current:undefined,review:undefined,pending:3});
     assert.deepEqual(authoritativeEpisodeOutputs(ids,[...evidence,evidence[0]]),{current:0,review:1,pending:1});
+});
+
+test("rail/header status separates immutable selected final composition and changed inputs", () => {
+    const oldPublished = episode({ segmentCount:0, videoReady:0, videoReview:0, publishedVersion:3, status:"已完成" });
+    assert.equal(episodeDisplayStatus(oldPublished).text, "尚未制作分镜");
+    assert.notEqual(episodeDisplayStatus(oldPublished).tone,"done");
+    const assembled = episode({ segmentCount:14, publishedVersion:3, videoReady:10, videoReview:0, episodeFinalStorageKey:"video:final", finalStale:false, inputOutdatedCount:4 });
+    const display = episodeDisplayStatus(assembled, episodeSchedulerLabel(assembled,state));
+    assert.equal(display.tone,"done");
+    assert.equal(display.text,"成片已生成");
+    assert.equal(display.changedCount,4);
+    assert.match(display.detail || "", /修改前版本/);
+    assert.equal(episodeDisplayStatus({...assembled,finalStale:true}).text,"已修改 · 待重新合成");
+    assert.equal(episodeDisplayStatus({...assembled,inputOutdatedCount:15}).changedCount,undefined);
+    assert.equal(episodeDisplayStatus({...assembled,archived:true}).changedCount,undefined);
+});
+test("no runtime job means waiting, not a failed or running generation", () => {
+    const blank = episode({ segmentCount:0, shotCount:0, videoReady:0, videoReview:0, status:"需要处理", jobs:{running:0,failed:0,succeeded:0} });
+    assert.equal(episodeDisplayStatus(blank).tone,"pending");
+    assert.equal(episodeDisplayStatus({...blank,error:"failed"}).tone,"failed");
+    assert.equal(episodeDisplayStatus({...blank, jobs:{running:1,failed:0,succeeded:0}}).tone,"working");
+    assert.equal(episodeDisplayStatus(blank,undefined,{failed:true}).tone,"failed");
+    assert.equal(episodeDisplayStatus(blank,undefined,{awaitingMedia:true}).text,"等待媒体放行");
+    const clips=episode({segmentCount:1,shotCount:1,promptReady:1,videoReady:0,videoReview:0,status:"待生成"});
+    assert.equal(episodeDisplayStatus(clips).tone,"pending");
+});
+test("global media confirmation displays same explicit target IDs that it submits; old or failed clips are not admitted", () => {
+    const pending = episode({ id:"A",status:"待生成",shotCount:2,segmentCount:1,publishedVersion:0 });
+    const beforeSegments = {...pending,id:"B",segmentCount:0};
+    const rows=[pending,beforeSegments,{...pending,id:"C",archived:true},{...pending,id:"D",publishedVersion:1},
+        {...pending,id:"E",error:"generation failed"},{...pending,id:"F",episodeFinalStorageKey:"video:old"},
+        {...pending,id:"G",shotCount:0,segmentCount:0}];
+    assert.deepEqual(studioMediaAdmissionTargets(rows).map(ep => ep.id),["A","B"]);
+    assert.deepEqual(studioMediaAdmissionTargets(rows.slice(2)),[]);
 });

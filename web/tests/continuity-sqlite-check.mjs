@@ -143,7 +143,7 @@ try {
     const tabs = entryPage.locator("[data-studio-episode-header] [data-studio-workspace]");
     const entry = tabs.filter({ hasText: "连续性账本" });
     await entry.waitFor();
-    assert.deepEqual(await tabs.allTextContents(), ["剧本", "连续性账本", "分镜", "成片"]);
+    assert.deepEqual(await tabs.allTextContents(), ["剧本", "连续性账本", "分镜", "审片与交付"]);
     await entry.click();
     await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
     assert.equal(await entry.getAttribute("aria-pressed"), "true");
@@ -155,7 +155,8 @@ try {
     await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
     await tabs.filter({ hasText: "分镜" }).click();
     await entryPage.locator("[data-studio-segment-shots] button").last().dblclick();
-    await entryPage.locator('[data-studio-shot-id="SH03"] [data-studio-shot-continuity]').click();
+    await entryPage.locator('[data-studio-shot-id="SH03"] [data-studio-shot-more]').click();
+    await entryPage.getByRole("menuitem", {name:"本镜连续性"}).click();
     await entryPage.locator('[data-continuity-shot-id="SH03"].is-selected').waitFor();
     assert.equal(new URL(entryPage.url()).searchParams.get("target"), "shot:SH03");
     assert.match(await entryPage.locator('[data-continuity-shot-id="SH01"]').innerText(), /镜头 1/);

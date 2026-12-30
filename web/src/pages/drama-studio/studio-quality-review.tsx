@@ -1,8 +1,9 @@
-import { useEffect,useMemo,useState } from "react";
+import { useEffect,useMemo,useRef,useState } from "react";
+import { App } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { backendVideoPosterUrl, fetchDirectorPromptAudit, request, type DirectorPromptReport } from "@/services/backend-api";
-import { dialogueIssueWindow, dialogueSourceMatches, type EpisodeAuditResponse, type EpisodeSegmentAudit, type DialogueAuditIssue } from "./studio-dialogue-audit";
+import { dialogueIssueWindow, dialogueSourceMatches, recordDialogueListeningReview, type EpisodeAuditResponse, type EpisodeSegmentAudit, type DialogueAuditIssue } from "./studio-dialogue-audit";
 import { StudioVisualReview } from "./studio-visual-review";
 
 export type QualitySlot = {
@@ -94,11 +95,17 @@ export function StudioQualityReview({scope,dramaId,slots,finalKey,onLocate,onLoc
     onLocate:(cue:QualityCue)=>boolean; onLocateSegment?: (targetId:string)=>void; onCompare:(index:number)=>void; onChanged?:()=>void;
 }) {
     const {t}=useTranslation();
+    const {modal,message}=App.useApp();
+    const [reviewing,setReviewing]=useState(false);
+    const reviewingRef=useRef(false);
     const [opened,setOpened]=useState(false);
     const [expandedTarget,setExpandedTarget]=useState("");
     const [showAll,setShowAll]=useState(false);
     const [seekError,setSeekError]=useState("");
     const scopeKey=[scope.episodeId,scope.sourceHash,scope.revision,slots.map(s=>[s.targetId,s.storageKey,s.generationLogId,s.sha256,s.playable,s.outdated])];
+    const liveScope=JSON.stringify(scopeKey);
+    const latestScope=useRef(liveScope);latestScope.current=liveScope;
+    useEffect(()=>{latestScope.current=liveScope;return ()=>{latestScope.current="";};},[liveScope]);
     const opts={enabled:opened,refetchOnWindowFocus:false,retry:false,staleTime:60_000} as const;
     const visual=useQuery({...opts,queryKey:["studio-quality-visual",...scopeKey],queryFn:({signal})=>fetchDirectorPromptAudit(scope.episodeId,undefined,signal)});
     const audio=useQuery({...opts,queryKey:["studio-quality-audio",...scopeKey],queryFn:({signal})=>request<EpisodeAuditResponse>("GET",`/drama/episodes/${encodeURIComponent(scope.episodeId)}/dialogue-audit`,undefined,{signal})});
@@ -118,6 +125,23 @@ export function StudioQualityReview({scope,dramaId,slots,finalKey,onLocate,onLoc
     },[opened,scope.episodeId,audio.refetch]);
     const refresh=()=>{void visual.refetch();void audio.refetch();if(finalKey)void final.refetch();};
     const seek=(cue:QualityCue|undefined)=>setSeekError(!cue||!onLocate(cue)?t("qualityReview.seekUnavailable"):"");
+    const confirmListeningDecision=(slot:QualitySlot,row:EpisodeSegmentAudit,issue:DialogueAuditIssue,decision:NonNullable<DialogueAuditIssue["reviewed"]>["decision"])=>{
+        if(reviewingRef.current||!voice?.taskId||voice.state!=="ready"||scope.revision==null||voice.revision!==scope.revision||!row.reviewBasis||!issue.id||!dialogueIssueWindow(issue)||!qualityCue(slot,row.verifiedSha256,issue.start!))return;
+        const authorizedScope=liveScope;
+        const taskId=voice.taskId,basis=row.reviewBasis,issueId=issue.id;
+        modal.confirm({title:t("qualityReview.reviewDecision."+decision),content:t("qualityReview.reviewAfterListening"),okText:t("qualityReview.reviewRecorded"),
+            onOk:async()=>{
+                if(latestScope.current!==authorizedScope||reviewingRef.current){message.warning(t("qualityReview.seekUnavailable"));return;}
+                reviewingRef.current=true;setReviewing(true);
+                try{
+                    await recordDialogueListeningReview(scope.episodeId,row.targetId,taskId,basis,issueId,decision);
+                    if(latestScope.current===authorizedScope)message.success(t("qualityReview.reviewRecorded"));
+                    window.dispatchEvent(new CustomEvent("studio-quality-review-marked",{detail:scope.episodeId}));
+                }catch(e){message.error((e as Error).message||t("qualityReview.reviewFailed"));}
+                finally{reviewingRef.current=false;setReviewing(false);}
+            }
+        });
+    };
     const problems=reviewed.filter(r=>r.visualState==="review"||r.audioState==="review"||r.clip?.issues.some(i=>i.severity==="error")).length;
     const visible=showAll?reviewed:reviewed.filter(r=>r.visualState!=="observed"||r.audioState!=="observed"||r.archiveState!=="verified"||r.clip?.issues.length);
     return <section className="rounded-lg border border-border bg-card/50 p-3 text-xs space-y-2" data-studio-quality-review>
@@ -153,8 +177,11 @@ export function StudioQualityReview({scope,dramaId,slots,finalKey,onLocate,onLoc
                         <span className={tone(visualState)} data-studio-quality-visual={visualState}>{t("qualityReview.visual")}: {t("qualityReview.state."+visualState)}</span>
                         <span className={tone(audioState)} data-studio-quality-audio={audioState}>{t("qualityReview.dialogue")}: {t("qualityReview.state."+audioState)}</span>
                     </div>
-                    {video?.provenance&&<p className="text-muted-foreground">{t("qualityReview.provenance")}: {t("qualityReview.provenanceState."+video.provenance.state)}{video.provenance.reason?" · "+video.provenance.reason:""}</p>}
-                    {video?.takeLineage&&<p className="text-muted-foreground">{t("qualityReview.lineage."+video.takeLineage.kind)} · {t(video.takeLineage.sourceArchiveVerified?"qualityReview.originalArchiveVerified":"qualityReview.originalArchiveUnverified")}</p>}
+                    {(video?.provenance||video?.takeLineage)&&<details className="text-muted-foreground">
+                        <summary className="cursor-pointer">{t("qualityReview.provenance")}{video?.provenance?": "+t("qualityReview.provenanceState."+video.provenance.state):""}</summary>
+                        {video?.provenance?.reason&&<p>{video.provenance.reason}</p>}
+                        {video?.takeLineage&&<p>{t("qualityReview.lineage."+video.takeLineage.kind)} · {t(video.takeLineage.sourceArchiveVerified?"qualityReview.originalArchiveVerified":"qualityReview.originalArchiveUnverified")}</p>}
+                    </details>}
                     {clip?.reviewScope&&clip.reviewScope.level!=="current_references"&&<p className="text-muted-foreground">{t("qualityReview.scopeLevel."+clip.reviewScope.level)} {clip.reviewScope.reason||""}</p>}
                     {clip?.visualReceipt?.note&&<p className="break-words">{clip.visualReceipt.note}</p>}
                     {clip?.issues.map((issue,i)=><p key={i} className={issue.severity==="error"?"text-red-500":"text-muted-foreground"}>{issue.message}</p>)}
@@ -176,7 +203,12 @@ export function StudioQualityReview({scope,dramaId,slots,finalKey,onLocate,onLoc
                             {issue.expectedText&&<p>{t("qualityReview.expected")}: {issue.expectedText}</p>}
                             {issue.text&&<p>{t("qualityReview.observed")}: {issue.text}</p>}
                             {issue.reviewed&&<p>{t("qualityReview.reviewRecorded")}: {t("qualityReview.reviewDecision."+issue.reviewed.decision)}</p>}
-                            {cue?<button type="button" className={buttonClass} onClick={()=>seek(cue)}>{t("qualityReview.locate")}</button>:<p className="text-muted-foreground">{t("qualityReview.noTime")}</p>}
+                            {cue?<div className="flex flex-wrap gap-1">
+                                <button type="button" className={buttonClass} onClick={()=>seek(cue)}>{t("qualityReview.locate")}</button>
+                                {audioRow&&voice?.state==="ready"&&voice.taskId&&scope.revision!=null&&voice.revision===scope.revision&&audioRow.reviewBasis&&issue.id&&
+                                    (["confirmed","false_positive","uncertain"] as const).map(decision=><button key={decision} type="button" className={buttonClass}
+                                        disabled={reviewing||busy} aria-pressed={issue.reviewed?.decision===decision} onClick={()=>confirmListeningDecision(slot,audioRow,issue,decision)}>{t("qualityReview.reviewDecision."+decision)}</button>)}
+                            </div>:<p className="text-muted-foreground">{t("qualityReview.noTime")}</p>}
                         </div>;
                     })}
                     {clip&&<><button type="button" className={buttonClass} aria-expanded={expandedTarget===slot.targetId} onClick={()=>setExpandedTarget(s=>s===slot.targetId?"":slot.targetId)}>{t("qualityReview.visualDetails")}</button>

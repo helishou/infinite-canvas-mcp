@@ -144,6 +144,7 @@ export async function checkStudioMedia(page, origin, theme) {
     stillsOnly(revisit);
     await page.locator("[data-studio-segment-cover]").first().click();
     await page.waitForFunction(() => document.querySelector("[data-studio-seg-player]")?.readyState >= 2);
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
     const chips = page.locator("[data-studio-ref-chip]");
     await chips.first().waitFor();
     assert.ok(!reads.some(r => r.key.startsWith("video:motion-") || r.kind === "audio"));

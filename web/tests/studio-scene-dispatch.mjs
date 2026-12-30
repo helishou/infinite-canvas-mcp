@@ -388,6 +388,8 @@ try {
     assert.equal(stale.status, 409);
     await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
     console.log("Studio 1080p selection saves to the real H3 width/height fields and survives a reload; neighboring Clip stays at 480.");
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
+    await page.locator('summary').filter({hasText:"高级参数与生成依据"}).click();
     const assets = page.locator("[data-studio-segment-assets]");
     await assets.waitFor();
     for (const [i, { collapsed, sheet }] of cases.entries()) {
