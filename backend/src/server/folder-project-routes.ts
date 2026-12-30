@@ -10,6 +10,7 @@ import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection } from "@basketikun/canvas-agent/drama/folder-execution";
+import { FolderMigrationService } from "../drama/folder-migration.js";
 import { isLocalConnection } from "./connection-routes.js";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
@@ -23,7 +24,7 @@ type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     app.use(base,(req,res,next)=>{
@@ -76,6 +77,18 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         if(!s)throw Error("Folder session expired; reopen the project directory");
         return s;
     };
+    if(migration){
+        const migrationSource=z.object({dramaId:key,episodeIds:z.array(key).min(1).optional()}).strict();
+        app.post(base+"/migration/preview",(req,res)=>{
+            try{const input=migrationSource.parse(req.body);res.json({ok:true,...migration.preview(input.dramaId,input.episodeIds)});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/migration/copy",(req,res)=>{
+            try{const input=migrationSource.extend({directory:key,expectedHash:z.string().regex(/^[a-f0-9]{64}$/)}).parse(req.body);res.json({ok:true,...migration.copy(input.dramaId,input.episodeIds,input.expectedHash,directory(input.directory,true))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/migration/verify",(req,res)=>{
+            try{const input=z.object({directory:key}).strict().parse(req.body);res.json({ok:true,...migration.verify(directory(input.directory))});}catch(error){handle(res,error);}
+        });
+    }
     app.post(base+"/open",(req,res)=>{
         try{
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);

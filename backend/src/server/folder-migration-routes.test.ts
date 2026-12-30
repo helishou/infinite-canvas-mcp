@@ -1,0 +1,76 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {createHash} from "node:crypto";
+import {once} from "node:events";
+import express from "express";
+import {BackendDatabase} from "../db.js";
+import {FolderMigrationService} from "../drama/folder-migration.js";
+import {EpisodeProductionService} from "../drama/production.js";
+import {directorHash,withoutDirectorProjection} from "../drama/director.js";
+import {emptyEpisodeProduction} from "@basketikun/canvas-agent/drama/production-contract";
+import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
+import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
+import {resolveFolderReferences} from "@basketikun/canvas-agent/drama/folder-references";
+import {registerFolderProjectRoutes} from "./folder-project-routes.js";
+
+test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes without writing source, reject stale/bad/occupied copies and verify rollback",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-migration-")),db=new BackendDatabase(path.join(tmp,"db.sqlite")),now="2026-01-01T00:00:00.000Z";
+    t.after(()=>{db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+    db.upsertCanvasFolder({id:"show",name:"Fixture",description:"世界观",outline:"大纲",isDrama:true,createdAt:now});
+    const files:Record<string,{sha256:string;path:string}>={};
+    for(const [key,filename,mimeType,bytes] of [
+        ["image:hero","hero.png","image/png",Buffer.from("image-bytes")],
+        ["video:current","current.mp4","video/mp4",Buffer.from("current video")],
+        ["video:older","older.mp4","video/mp4",Buffer.from("older video")],
+        ["video:final","final.mp4","video/mp4",Buffer.from("final video")]
+    ] as const){
+        const filePath=path.join(tmp,filename),sha256=createHash("sha256").update(bytes).digest("hex");fs.writeFileSync(filePath,bytes);
+        db.upsertMediaFile({storageKey:key,filePath,mimeType,bytes:bytes.length,width:64,height:64,durationMs:mimeType.startsWith("video")?4000:null,createdAt:now,sha256});files[key]={sha256,path:filePath};
+    }
+    const subject={id:"hero",kind:"character",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"character",id:"hero"},pictureBindings:[{id:"portrait",assetId:"asset-hero",sourceNode:{projectId:"canvas",nodeId:"portrait"},selection:{mode:"latest_success"},provides:["identity"],defaultFor:["identity"],retain:[],exclude:[],applicableState:{}}]};
+    const source={version:2,prompt_assembly:{version:2},fps_num:24,fps_den:1,background_music_enabled:false,ledger:{contract_version:2,facts:[],timelines:[{id:"main",start_frame:0}],initial:[],events:[],requirements:[],coverage:[]},
+        script_scenes:[{id:"scene",scene_id:"room",scene_name:"Room",text:"Original"}],asset_plan:[{id:"asset-hero",kind:"character"}],character_registry:[{id:"hero",name:"Hero"}],scene_registry:[],subject_registry:[subject],
+        shots:[{id:"shot",source_scene_id:"scene",scene_id:"room",timeline_id:"main",story_order:0,duration_frames:96,visual:"Actor enters.",camera:{framing:"MS"},subject_usages:[{subjectId:"hero",presentation:"visible",pictureBindingIds:["portrait"],referencePurpose:["identity"],continuityFactIds:[],stateRequirements:[]}],keyframes:[],utterance_refs:[]}],
+        segments:[{id:"target",timeline_id:"main",shot_ids:["shot"],mode:"Ref2VA"}],utterances:[]};
+    const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{finalResource:{storageKey:"video:final",at:now,stale:false}},boundaries:[],assets:{},shotInputs:{}} as any;
+    db.createCanvasProject({id:"canvas",title:"Fixture",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",productionSceneId:"scene",segments:[{id:"physical",duration:4,taskMode:"ref2va",productionClipProjection:{targetId:"target"},prompt:"The actor <Picture 1> enters.",resultStorageKey:"video:current",status:"success",inputOutdated:true,results:[{storageKey:"video:current"}],
+        referenceBindings:[{id:"reference",assetId:"asset-hero",subjectId:"hero",pictureBindingId:"portrait",picturePurpose:["identity"],storageKey:"image:hero",role:"character_identity",usage:"reference",mediaType:"image",enabled:true,label:"Hero",tags:[],mediaBinding:"fixed_archive"}]}]}}],connections:[]});
+    db.upsertDramaEpisode({id:"ep",dramaId:"show",episodeNumber:6,title:"Episode",synopsis:" synopsis ",sourceText:"原文全文",canvasId:"canvas",createdAt:now,updatedAt:now});
+    db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_version,updated_at) VALUES(?,?,?,?,?)").run("ep",9,JSON.stringify(withoutDirectorProjection(draft)),0,now);
+    db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,source,kind,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run("ep",2,"target","physical","Old","video:older","take","video",files["video:older"].sha256,now,now);
+    db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,source,kind,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run("ep",1,"removed-target","removed-physical","Removed clip","video:older","take","video",files["video:older"].sha256,now,now);
+    const snapshot=()=>({ep:db.getDramaEpisode("ep"),canvas:db.getCanvasProject("canvas"),prod:db.db.prepare("SELECT * FROM episode_productions WHERE episode_id='ep'").get(),takes:db.db.prepare("SELECT * FROM clip_video_versions").all(),tasks:db.listTasks(),media:db.listMediaFiles()});
+    const before=snapshot(),migration=new FolderMigrationService(db,new EpisodeProductionService(db,undefined,tmp));
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,migration);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port;
+    const call=async(action:string,body:unknown,token="test")=>{const r=await fetch(url+"/folder-projects/migration/"+action,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const sourceRequest={dramaId:"show",episodeIds:["ep"]},preview=await call("preview",sourceRequest);assert.equal(preview.status,200,JSON.stringify(preview.data));assert.deepEqual(preview.data.blocking,[]);
+    assert.deepEqual(snapshot(),before);assert.equal((await call("preview",sourceRequest,"bad")).status,403);
+    const destination=path.join(tmp,"portable"),request={...sourceRequest,expectedHash:preview.data.planHash,directory:destination};
+    assert.equal((await call("copy",{...request,expectedHash:"0".repeat(64)})).status,400);assert.equal(fs.existsSync(destination),false);
+    const copied=await call("copy",request);assert.equal(copied.status,200,JSON.stringify(copied.data));assert.deepEqual(snapshot(),before);
+    const folder=readFolderProject(destination),ep=folder.episodes.ep;
+    assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 1> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
+    assert.equal(resolveFolderReferences(folder)[0].references[0].sha256,files["image:hero"].sha256);
+    assert.equal(hashFolderFile(destination,ep.selections.target.file),files["video:current"].sha256);
+    const historyBackup=JSON.parse(fs.readFileSync(path.join(destination,".canvas/migration/ep/all-video-versions.json"),"utf8"));
+    assert.ok(historyBackup.some((v:any)=>v.clip_id==="removed-target"&&v.sha256===files["video:older"].sha256));
+    const historical=readFolderHistory(folder,"ep","target");assert.equal(historical.takes.length,2);assert.ok(historical.takes.every(t=>t.source==="local"&&t.legacy));assert.equal(historical.takes.find(t=>t.legacy?.type==="take")?.sha256,files["video:older"].sha256);
+    assert.equal((await call("copy",request)).status,400);assert.deepEqual(snapshot(),before);
+    const verified=await call("verify",{directory:destination});assert.equal(verified.data.originalMatches,true);assert.equal(verified.data.folderMatches,true);
+    fs.writeFileSync(path.join(destination,"episodes/ep/prompts/target.md"),"Changed in folder");
+    const changed=await call("verify",{directory:destination});assert.equal(changed.data.originalMatches,true);assert.equal(changed.data.folderMatches,false);assert.deepEqual(changed.data.changedFiles,["episodes/ep/prompts/target.md"]);
+    const child=await import("node:child_process"),util=await import("node:util");const cli=await util.promisify(child.execFile)(process.execPath,[path.resolve(import.meta.dirname,"../../../canvas-agent/dist/canvas-cli.js"),"folder","migrate-verify",destination],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"test"}});
+    assert.equal(JSON.parse(cli.stdout).originalStillAvailable,true);assert.deepEqual(snapshot(),before);
+    fs.writeFileSync(path.join(destination,"episodes/ep/episode.json"),"invalid JSON");
+    const invalid=await call("verify",{directory:destination});assert.equal(invalid.status,200);assert.equal(invalid.data.folderValid,false);assert.ok(invalid.data.changedFiles.includes("episodes/ep/episode.json"));
+    const receiptPath=path.join(destination,"migration.json"),receipt=JSON.parse(fs.readFileSync(receiptPath,"utf8"));
+    fs.writeFileSync(receiptPath,JSON.stringify({...receipt,files:{}}));
+    assert.equal((await call("verify",{directory:destination})).status,400);
+    fs.writeFileSync(files["image:hero"].path,"tampered img");
+    const blocked=await call("preview",sourceRequest);assert.equal(blocked.status,200);assert.ok(blocked.data.blocking.length>0);
+});

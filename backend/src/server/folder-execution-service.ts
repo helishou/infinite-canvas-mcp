@@ -108,7 +108,7 @@ export class FolderExecutionService {
                     try{const task=this.ownedTask(project,attempt);if(task){const e=this.executionEvidence(attempt,task);verified=e.engineTaskId===t.engineTaskId&&e.requestId===t.requestId&&e.media.sha256===t.sha256&&folderExecutionHash(e.actualReferences)===folderExecutionHash(t.actualReferences);}}catch{/* retain historical media */}
                 }
                 const selected=Boolean(selection&&(selection.takeId===t.id||(!selection.takeId&&project.inputHashes[selection.file]===t.sha256&&t.source==="local"))&&project.inputHashes[selection.file]===t.sha256);
-                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip):null};
+                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
     async run(project:FolderProject,request:z.infer<typeof folderRunInput>){

@@ -12,6 +12,7 @@ import type { CanvasRealtimeHub } from "./canvas/realtime-hub.js";
 import type { H3ConfirmationAction } from "./canvas/h3-runner.js";
 import { isLocalConnection, registerConnectionRoutes } from "./server/connection-routes.js";
 import { effectiveClientAddress, isLanAuthBypassed } from "./server/lan-access-policy.js";
+import { FolderMigrationService } from "./drama/folder-migration.js";
 import { FolderExecutionService } from "./server/folder-execution-service.js";
 import type { CanvasGenerationService } from "./canvas/generation-service.js";
 import { registerFolderProjectRoutes } from "./server/folder-project-routes.js";
@@ -266,7 +267,7 @@ export function startServer(
     });
   });
   registerConnectionRoutes(app, config, stores.settings);
-  registerFolderProjectRoutes(app, config, deps.folderGeneration ? new FolderExecutionService(stores,deps.folderGeneration,deps.reclaimTask) : undefined);
+  registerFolderProjectRoutes(app, config, deps.folderGeneration ? new FolderExecutionService(stores,deps.folderGeneration,deps.reclaimTask) : undefined, new FolderMigrationService(db));
   registerLocalModelProxyRoutes(app);
   registerCameraLibraryRoutes(app);
   registerAchengSkillsRoutes(app);

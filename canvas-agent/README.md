@@ -145,3 +145,7 @@ canvas run resume --episode <stable-episode-id> --run-id <stable-run-id>
 ```
 
 Watch uses Backend event notifications and rechecks the original durable batch, with no periodic status polling. Watch reconnects on transient transport failures (bounded backoff), then reads the original durable receipt. If the operation was replaced or authentication failed, it stops rather than following a different run. Retain the same run ID if restarting the CLI; the CLI need not remain open. Render explicitly requests existing selected-media composition through the same Backend service. It does not regenerate missing Clips or widen a paused drama. The project command returns project summary, shared identity catalog and the first episode page. The review command reads static director diagnostics and explicitly unreviewed semantic/visual evidence. Submission reads the exact current selected take receipt, not the last attempt. Pause and resume address the original batch and do not alter whole-drama authorization. No media is copied into the workspace. The initial version does not edit storyboard or asset JSON, do automatic semantic review, or start whole-drama work.
+
+### 文件工程迁移试点
+
+使用本机 Backend 的 `canvas folder migrate-preview`、`migrate-copy`、`migrate-verify`，仅把通过验证的旧分集复制到新目录，原数据库不变。命令、适用条件和限制见[文件工程 M5](../docs/folder-first-project.md#m5-legacy-database-copy-and-verification)。
