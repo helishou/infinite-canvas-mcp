@@ -1,3 +1,4 @@
+export { setSegmentSceneReference } from "./scene-reference.js";
 import { rows as clipRows } from "../clip-storyboard.js";
 import crypto from "node:crypto";
 

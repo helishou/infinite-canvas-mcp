@@ -988,7 +988,7 @@ export function preflightStudioAssetCreate(episodeId: string, command: { expecte
     const { expectedRevision, operationId, ops } = command;
     return request<{ ok: boolean; preflight: { diagnostics?: unknown[] } }>("POST", productionPath(episodeId) + PRODUCTION_PREFLIGHT_SUFFIX, { action: "edit", request: { expectedRevision, operationId, ops } });
 }
-export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_EDIT_SUFFIX, { operationId, expectedRevision, ops }); }
+export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid(), editOnly = false) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_EDIT_SUFFIX, { operationId, expectedRevision, ops, ...(editOnly ? { editOnly: true } : {}) }); }
 // ── 段视频后处理重跑（对齐影策 ReprocessDramaSegmentVideo，本地不调模型不扣费）──────────
 /** GET 只读预览：前端据此决定「重新处理视频」按钮是否可用；不产生任何写入。 */
 export type SegmentVideoReprocessPreview = {

@@ -4766,7 +4766,7 @@ export class EpisodeProductionService {
             || canvasPreparation || sceneRuntime || input.adoptions || input.adoptCompiledPrompts?.length || overwriteCompiledPromptTargets?.size
             || input.ops.some(op => ![
                 "initialize_director_from_demand", "set_director_brief", "patch_director_source", "patch_shot_inputs",
-                "set_director_scene_environment", "replace_director_scene_storyboard", "rebuild_director_scene_storyboard",
+                "set_director_scene_environment", "set_segment_scene_reference", "replace_director_scene_storyboard", "rebuild_director_scene_storyboard",
                 "set_director_clip_prompt", "set_director_shot_utterances", "create_manual_director_asset", "upsert_director_subject",
                 "set_episode_story_beats", "set_director_story_beats", "set_director_production",
             ].includes(op.type))))
@@ -4803,6 +4803,7 @@ export class EpisodeProductionService {
         const shotDependencyFreeEdit = input.ops.length > 0 && input.ops.every(operation => operation.type === "set_director_shot_utterances"
             || operation.type === "patch_director_source" && operation.entity === "shot"
                 && !["subject_usages", "keyframes", "reference_requirements"].some(field => Object.hasOwn(operation.patch, field)));
+        if (input.ops.some(op => op.type === "set_segment_scene_reference") && input.expectedRevision === undefined) throw new Error("SCENE_REFERENCE_REVISION_REQUIRED: 请读取当前制作稿 revision 后更换场景");
         const shotProjectionIds = (() => {
             if (!input.ops.length) return undefined;
             const ids = new Set<string>();
@@ -4810,6 +4811,7 @@ export class EpisodeProductionService {
             for (const operation of input.ops) {
                 if (operation.type === "patch_director_source" && operation.entity === "shot" && operation.id) ids.add(operation.id);
                 else if (operation.type === "set_director_shot_keyframes" || operation.type === "set_director_shot_utterances") ids.add(operation.shotId);
+                else if (operation.type === "set_segment_scene_reference") operation.shotIds.forEach(id => ids.add(id));
                 else if (operation.type === "upsert_director_subject") hasSubjectBindingEdit = true;
                 else return undefined;
             }
@@ -4850,7 +4852,7 @@ export class EpisodeProductionService {
         let validatedDirectorFingerprint: string | null | undefined;
         const mutate = (record: ProductionRecord) => {
             // An explicit delete baseline protects the confirmed shot membership, even before canvas materialization.
-            const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip");
+            const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip" || op.type === "set_segment_scene_reference");
             if ((input.orchestrationIntentHash || guardedClipDelete) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
@@ -4904,6 +4906,10 @@ export class EpisodeProductionService {
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
                     overwriteCompiledPromptTargets: adoptedPromptTargets, forceBoundaryTargets, measure,
                 }));
+                for (const op of input.ops) if (op.type === "set_segment_scene_reference") {
+                    clipSync.targets?.add(op.segmentId);
+                    clipSync.pending.add(op.segmentId);
+                }
                 // Look edits already carry the complete structured selection. Project it
                 // inside this transaction rather than waiting for a Prompt compiler.
                 for (const op of input.ops) if (op.type === "set_segment_subject_look" || op.type === "set_segment_subject_replacement"
@@ -5386,7 +5392,7 @@ export class EpisodeProductionService {
             // caller cursor or a mutation's captured revision.
             next.revision = current.revision + 1;
             if (this.ownerKind === "episode") {
-                invalidateEpisodePrompts(this.db, episodeId, current.draft.director?.source, next.draft.director?.source);
+                invalidateEpisodePrompts(this.db, episodeId, current.draft.director?.source, next.draft.director?.source, current.draft.director?.shotInputs, next.draft.director?.shotInputs);
                 if (current.draft.director?.sourceHash !== next.draft.director?.sourceHash) {
                     pruneUnboundClipVideoModels(this.db, episodeId, candidateSource?.segments);
                 }

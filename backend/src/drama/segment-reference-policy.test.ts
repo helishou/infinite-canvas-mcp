@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -67,7 +67,7 @@ function fixture(t: test.TestContext) {
     // These tests verify the editor and projection without an external compiler runtime.
     const service = new EpisodeProductionService(db, undefined, dir, false, () => {});
     t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
-    return { db, service };
+    return { db, service, dir };
 }
 
 async function seed(t: test.TestContext) {
@@ -1059,4 +1059,69 @@ test("one official MCP batch can bind the frame and author its final shot body w
     }] });
     assert.ok(f.clip().prompt.includes("Hold the wide shot."));
     assert.ok(!f.clip().prompt.includes(sentence));
+});
+
+test("explicit scene replacement preserves occurrence, other shots, manual references and historical output", async t => {
+    const { db, service, dir } = fixture(t);
+    const director = seededDirector(), source = director.source as Record<string, any>;
+    source.scene_registry = [{ id:"SC_A",name:"旧房间" },{ id:"SC_B",name:"新庭院" }];
+    source.asset_plan = ["A","B"].map(s=>({ id:"asset-"+s,kind:"scene",asset_name:s==="A"?"旧房间":"新庭院",entity_id:"SC_"+s,version:"v1",depends_on:[] }));
+    source.subject_registry = ["A","B"].map(s=>({
+        id:"sub-"+s,kind:"scene",entityRef:{ownerKind:"episode",ownerId:"episode",kind:"scene",id:"SC_"+s},
+        pictureBindings:[{id:"pic-"+s,assetId:"asset-"+s,sourceNode:{projectId:"canvas",nodeId:"node-"+s},selection:{mode:"node_selection"},provides:["environment"],retain:[],exclude:[],applicableState:{},defaultFor:["environment"]}],
+    }));
+    const usage = {subjectId:"sub-A",presentation:"state_context",referencePurpose:["environment"],pictureBindingMode:"explicit",pictureBindingIds:["pic-A"],continuityFactIds:[],stateRequirements:[]};
+    source.shots[0] = {...source.shots[0], source_scene_id:"SC_A", dialogues:[{speaker:"甲",text:"原对白"}],subject_usages:[usage]};
+    source.shots.push({...structuredClone(source.shots[0]),id:"S2",story_order:1});
+    source.shots.push({...structuredClone(source.shots[0]),id:"S3",story_order:2});
+    source.segments[0].shot_ids=["S1","S2"];
+    source.segments.push({id:"seg-2",mode:"Ref2VA",shot_ids:["S3"]});
+    director.shotInputs={S1:{keyframePolicy:"none",assetIds:[],sceneAssetId:"asset-A"},S2:{keyframePolicy:"none",assetIds:[],sceneAssetId:"asset-A"},S3:{keyframePolicy:"none",assetIds:[],sceneAssetId:"asset-A"}};
+    for (const name of ["A","B"]) {
+        const storageKey="image:scene-"+name;
+        const filePath=join(dir,name+".png"), bytes=Buffer.from("fixture-"+name);
+        writeFileSync(filePath,bytes);
+        db.upsertMediaFile({storageKey,filePath,mimeType:"image/png",bytes:bytes.length,width:8,height:8,durationMs:null,createdAt:new Date().toISOString()});
+        db.applyCanvasProjectOperations("canvas", undefined,[{type:"add_node",id:"node-"+name,nodeType:"scene",title:name,metadata:{productionEntity:{ownerKind:"episode",ownerId:"episode",kind:"scene",entityId:"SC_"+name},productionAssetId:"asset-"+name,sceneImage:{storageKey,url:"/media/"+name},storageKey}}],{runtimeWrite:true});
+    }
+    const seeded=await service.edit("episode",{operationId:"seed-scenes",expectedRevision:0,ops:[{type:"set_director_production", director}]});
+    let current=service.get("episode");
+    const target=current.draft.clipGroups.find(g=>g.id==="seg-1")!;
+    assert.ok(target.nodeId && target.segmentId,JSON.stringify(current.draft.clipGroups));
+    const scene = (db.getCanvasProject("canvas")!.nodes as any[]).find(n=>n.id==="node-A");
+    assert.ok(scene);
+    const oldBinding={id:"legacy-scene",assetId:"asset-A",sourceNodeId:"node-A",storageKey:"image:scene-A",mediaType:"image",role:"scene",enabled:true,usage:"reference",label:"<Picture 1>"};
+    const other={id:"manual-prop",storageKey:"image:prop",mediaType:"image",role:"prop",enabled:true,usage:"reference",label:"<Picture 2>"};
+    const anchor={id:"tail",storageKey:"image:scene-A",mediaType:"image",role:"scene",enabled:true,usage:"last_frame",label:"tail"};
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:target.nodeId!,segmentId:target.segmentId!,patch:{referenceBindings:[oldBinding,other,anchor],referenceOrder:[oldBinding.id,other.id,anchor.id],prompt:"场景 <Picture 1>，道具 <Picture 2>。",resultStorageKey:"video:keep",status:"success",results:[{storageKey:"video:keep"}]}}],{runtimeWrite:true});
+    const clip=()=>((db.getCanvasProject("canvas")!.nodes as any[]).find(n=>n.id===target.nodeId).metadata.segments as any[]).find(s=>s.id===target.segmentId);
+    const op={type:"set_segment_scene_reference",segmentId:"seg-1",shotIds:["S1"],assetId:"asset-B",pictureBindingId:"pic-B"};
+    const saved=await service.edit("episode",{operationId:"switch-one",expectedRevision:current.revision,ops:[op]});
+    const after=saved.draft.director!;
+    assert.deepEqual((after.source.shots as any[])[0].dialogues,source.shots[0].dialogues);
+    assert.equal((after.source.shots as any[])[0].source_scene_id,"SC_A");
+    assert.equal(after.shotInputs.S1.sceneAssetId,"asset-B");
+    assert.equal(after.shotInputs.S2.sceneAssetId,"asset-A");
+    assert.equal(after.shotInputs.S3.sceneAssetId,"asset-A");
+    assert.deepEqual((after.source.shots as any[])[0].subject_usages.map((u:any)=>u.subjectId),["sub-B"]);
+    assert.deepEqual(clip().referenceBindings.filter((r:any)=>r.role==="scene" && r.usage==="reference").map((r:any)=>r.assetId).sort(),["asset-A","asset-B"]);
+    await assert.rejects(async()=>await service.edit("episode",{operationId:"stale-scene",expectedRevision:current.revision,ops:[op]}),/revision|版本|冲突/i);
+    current=service.get("episode");
+    const all=await service.edit("episode",{operationId:"switch-entire-clip",expectedRevision:current.revision,ops:[{...op,shotIds:["S1","S2"]}]});
+    assert.equal(all.draft.director!.shotInputs.S2.sceneAssetId,"asset-B");
+    assert.equal(all.draft.director!.shotInputs.S3.sceneAssetId,"asset-A");
+    assert.deepEqual(clip().referenceBindings.filter((r:any)=>r.role==="scene" && r.usage==="reference").map((r:any)=>r.assetId),["asset-B"]);
+    assert.ok(clip().referenceBindings.some((r:any)=>r.id==="manual-prop"));
+    assert.ok(clip().referenceBindings.some((r:any)=>r.id==="tail"));
+    assert.equal(clip().resultStorageKey,"video:keep");
+    assert.equal(clip().inputOutdated,true);
+    assert.match(clip().prompt,/场景/);
+    assert.ok(clip().productionClipProjection.referencePromptBaseline,"旧场景引用需要确认，不能移花接木");
+    assert.equal(db.getDramaEpisode("episode")?.canvasId,"canvas");
+    await assert.rejects(async()=>await service.edit("episode",{operationId:"scope-mismatch",expectedRevision:all.revision,ops:[{...op,shotIds:["S3"]}]}),/SCENE_REFERENCE_SCOPE/);
+    assert.equal(service.get("episode").revision,all.revision);
+    const runner = new EpisodeProductionRunner(service, createStores(db), {} as CanvasGenerationService);
+    await runner.prepareTargets("episode", all.revision, ["segment:seg-1"], "prepare-changed-scene", undefined, {directClipSync:true});
+    assert.deepEqual(clip().referenceBindings.filter((r:any)=>r.role==="scene" && r.usage==="reference").map((r:any)=>r.assetId),["asset-B"],"preparing must not restore the prior environment");
+    assert.equal(clip().resultStorageKey,"video:keep");
 });

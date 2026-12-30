@@ -50,6 +50,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "patch_shot_inputs": return shots.patchShotInputs(draft, op);
         case "update_shot_dialogue": return shots.updateShotDialogue(draft, op);
 
+        case "set_segment_scene_reference": return scenes.setSegmentSceneReference(draft, op, ctx);
         case "set_director_scene_environment": return scenes.setSceneEnvironment(draft, op);
         case "split_director_scene": return scenes.splitScene(draft, op);
         case "reorder_director_scenes": return scenes.reorderDirectorScenes(draft, op);

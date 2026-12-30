@@ -28,9 +28,10 @@ function changedIds(previous: Row[], current: ReadonlyMap<string, Row>) {
  * the serial tail starts after the LAST directly changed segment. Keep this pure
  * so standalone canvases and unrelated owners cannot update an episode queue.
  */
-export function planPromptInvalidation(before: Source, after: Source) {
+export function planPromptInvalidation(before: Source, after: Source, beforeInputs: DirectorProduction["shotInputs"] = {}, afterInputs: DirectorProduction["shotInputs"] = {}) {
     const shots = index(rows(after.shots));
     const changedShots = changedIds(rows(before.shots), shots);
+    for (const id of shots.keys()) if (beforeInputs[id]?.sceneAssetId !== afterInputs[id]?.sceneAssetId) changedShots.add(id);
     const changedUtterances = changedIds(rows(before.utterances), index(rows(after.utterances)));
     for (const [id, shot] of shots) {
         if (Array.isArray(shot.utterance_refs) && shot.utterance_refs.some(ref => {
@@ -59,9 +60,9 @@ export function planPromptInvalidation(before: Source, after: Source) {
 }
 
 /** Called only inside the episode production write transaction. */
-export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string, before?: Source, after?: Source) {
+export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string, before?: Source, after?: Source, beforeInputs?: DirectorProduction["shotInputs"], afterInputs?: DirectorProduction["shotInputs"]) {
     if (!before || !after) return;
-    const { segmentIds, direct } = planPromptInvalidation(before, after);
+    const { segmentIds, direct } = planPromptInvalidation(before, after, beforeInputs, afterInputs);
     const live = new Set(segmentIds);
     const deleted = rows(before.segments).map(segment => String(segment.id || "")).filter(id => id && !live.has(id));
     if (!direct.length && !deleted.length) return;

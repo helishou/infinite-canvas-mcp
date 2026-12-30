@@ -145,6 +145,7 @@ export async function checkStudioClipEdits(page, origin) {
     assert.equal(source.segments[0].referenceOverrides.mode, "auto");
     assert.equal(clip.referenceBindings.length, 2); assert.equal(await editor.textContent(), draft);
     assert.equal(promptWrites, 0);
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
     await editor.fill("保留我的编辑"); clip.prompt = "另一位作者的正文"; canvasRevision++;
     await editor.press("Control+Enter");
     const conflict = page.locator("[data-studio-prompt-conflict]");
@@ -189,7 +190,7 @@ export async function checkStudioClipEdits(page, origin) {
     const missing = complete.replace("[Shot 1] 缓步", "[Shot 1] 看向 <Picture 9> 的石桥");
     await editor.fill(missing);
     await page.locator("[data-studio-prompt-invalid-ref]").waitFor();
-    const [missingAck] = await Promise.all([post(), page.locator("[data-studio-prompt-foot]").click()]);
+    const [missingAck] = await Promise.all([post(), page.locator("[data-studio-seg-save]").click()]);
     assert.equal(missingAck.status(), 200);
     await page.locator("[data-studio-prompt-dirty]").waitFor({ state: "hidden" });
     assert.equal(clip.prompt, missing);
@@ -202,7 +203,7 @@ export async function checkStudioClipEdits(page, origin) {
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await page.locator('[data-studio-editor-tab="prompt"]').click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
     const look = policy.locator("[data-studio-ref-look]");
     await look.selectOption("same::muli::image:blue");
     await page.getByText("本段参考已同步，请核对当前造型后再选一次。", { exact: true }).waitFor();

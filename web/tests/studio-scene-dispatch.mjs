@@ -164,7 +164,8 @@ try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-    const page = await browser.newPage({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
+    const context = await browser.newContext({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
+    const page = await context.newPage();
     const errors = [], copies = [];
     let resolutionWrites = 0;
     await page.addInitScript(() => {
@@ -259,7 +260,8 @@ try {
     assert.deepEqual(await mediaKeys(thumbs), expected);
     assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4"]);
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
+    await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
     await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
     assert.deepEqual((await page.locator("[data-studio-ref-badge]").allTextContents()).sort(), ["参考图 1", "参考图 2", "参考图 3", "参考图 4"]);
     assert.deepEqual(await page.locator("[data-studio-ref-chip]").evaluateAll(tags => tags.map(t => t.dataset.studioRefChip)), ["1", "2", "3", "4"]);
@@ -270,7 +272,7 @@ try {
     assert.ok(await page.locator('[data-studio-ref-toggle="scene-a"]').isEnabled());
     await page.unroute(detailPath, currentClip);
     const checkH3 = async (clip, keys) => {
-        const h3Page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+        const h3Page = await page.context().newPage();
         await h3Page.addInitScript(clip => { window.fixtureClip = clip; }, clip);
         await h3Page.route("**/*", async route => {
             const url = new URL(route.request().url());
@@ -296,7 +298,8 @@ try {
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
+    await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
     await characterGroup.locator("[data-studio-ref-h3]").first().waitFor();
     assert.ok(await characterGroup.locator('[data-studio-ref-toggle="plain-a"]').isEnabled());
     assert.ok(await characterGroup.locator('[data-studio-ref-card="plain-a"] [data-studio-ref-move-down]').isEnabled());
@@ -502,7 +505,8 @@ try {
         await page.getByRole("button", { name: "分镜", exact: true }).click();
         await thumbs.nth(3).waitFor();
         await page.locator("[data-studio-open-segment-title]").first().click();
-        await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+        await page.locator('[data-studio-editor-tab="references"]').click();
+        await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
         await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
     };
     const checkEdit = async (selector, enabled) => {

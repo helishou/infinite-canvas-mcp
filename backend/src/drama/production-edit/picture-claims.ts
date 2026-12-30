@@ -8,6 +8,7 @@ const explicitIds = (usage: Record<string, any>) => Array.isArray(usage.pictureB
 export function changedSubjectPictureClaims(before: Source | undefined, after: Source, ops: readonly ProductionOperation[]) {
     const claims = new Set<string>(), shotIds = new Set<string>();
     for (const op of ops) {
+        if (op.type === "set_segment_scene_reference") for (const shotId of op.shotIds) shotIds.add(shotId);
         if (op.type === "patch_director_source" && op.entity === "shot" && op.id && Object.hasOwn(op.patch, "subject_usages")) shotIds.add(op.id);
         if (op.type === "replace_director_clip_storyboard" || op.type === "replace_director_scene_storyboard") {
             for (const shot of op.shots) if (shot.id && Object.hasOwn(shot, "subject_usages")) shotIds.add(String(shot.id));

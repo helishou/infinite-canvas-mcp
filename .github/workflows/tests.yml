@@ -75,6 +75,7 @@ jobs:
           node tests/agent-panel-activity.mjs
           node tests/agent-skill-demand-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
+          node tests/studio-scene-reference.mjs
           node tests/continuity-workbench-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/continuity-sqlite-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-shot-references.mjs

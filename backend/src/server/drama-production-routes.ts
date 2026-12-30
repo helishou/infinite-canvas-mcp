@@ -1290,7 +1290,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const serviceStartedAt = performance.now();
             const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
             // A replay restores the committed outcome without scheduling new work.
-            if (!editOnly && req.body?.editOnly !== true && !production.replayed && reopenWork) {
+            if (!editOnly && req.body?.editOnly !== true && !req.body?.ops?.every((op: { type?: string }) => op.type === "set_segment_scene_reference") && !production.replayed && reopenWork) {
                 try {
                     const owner = service.ownerIdentity(req.params.episodeId);
                     if (owner.kind === "episode" && owner.id === production.episodeId) reopenWork(owner.id);

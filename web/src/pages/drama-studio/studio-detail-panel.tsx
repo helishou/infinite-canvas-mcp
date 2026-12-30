@@ -27,6 +27,7 @@ import { isSubjectPromptAssembly, readEpisodeStoryBeats, type ProductionOperatio
 import { canEditStudioReference, confirmedStudioSlot, studioAppendPicturesOp, studioDisabledReferenceIds, studioEditFailure, studioReferencePolicyOp, studioReferenceSlotOp, type StudioArchivedPicture, type StudioReferenceEditBase } from "./studio-clip-edit";
 import { StudioPromptConflict } from "./studio-segment-prompt-writeback";
 import { StudioShotReferences } from "./studio-shot-references";
+import { StudioSceneReference, currentShotSceneName } from "./studio-scene-reference";
 import { StudioScriptReviewPanel } from "./studio-script-review-panel";
 import type { ScriptReviewTarget } from "./studio-script-review";
 import { StudioShotStoryboardFrame } from "./studio-shot-storyboard";
@@ -1965,6 +1966,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                                     )}
                                                     onDone={() => setSelectedShot(null)}
                                                 />
+                                                <StudioSceneReference ep={ep} dramaId={dramaId} shotId={shot.id} disabled={savingShot} onChanged={onChanged} />
                                                 <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shot.id} disabled={savingShot} />
                                                 {/* 对齐影策 ScriptView：选中镜头展开后的 4 个操作中的 3 个（前插/后插/删除），写回真实 production op。 */}
                                                 <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2" data-studio-shot-actions>
@@ -2587,7 +2589,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 的 .drama-sg-model 显示 segment.videoModel.label；本地默认模型名就是 engine-local::H3 展开流）。
         // 影策没有额外的「逐镜明细」入口，本地也不做（别的入口只会和段弹窗重复）。
         const first = shotsList[0];
-        const scene = sceneName.get(str(first?.scene_id)) || "";
+        const effectiveScenes = [...new Set(shotsList.map(sh => currentShotSceneName(source, sh, (director.shotInputs || {}) as Row) || sceneName.get(str(sh.scene_id)) || "").filter(Boolean))];
+        const scene = effectiveScenes.join(" / ");
         const shotTitle = str(first?.title || "");
         const title = [scene, shotTitle].filter(Boolean).join(" / ") || str(seg.summary || seg.title || `第 ${idx + 1} 段`);
         // Same formal pair as preflight/dispatch, even when Clips are in different H3 nodes.
@@ -5000,6 +5003,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 <span className="text-[11px] font-semibold text-foreground">本段镜头</span>
                                 <span className="text-[11px] text-muted-foreground">改动镜头后本段提示词与视频需要重新生成</span>
                             </div>
+                            <StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} disabled={savingShot} onChanged={onChanged} />
                             {/* 影策段弹窗里「本段镜头」不单独限高：整列跟随弹窗滚动（.drama-sdx-main overflow-y-auto），
                                 这里再加 max-h + 内滚动会出现“框内滚动条 + 内容被裁”的双滚动。 */}
                             <div className="space-y-2 rounded-[8px] border border-border p-2.5" data-studio-seg-shot-cards>
@@ -5009,7 +5013,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
                                     const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
-                                    const scene = str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
+                                    const scene = currentShotSceneName(editorSource, sh, production?.draft.director?.shotInputs || {}) || str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
                                     const framing = str(cam.framing);
                                     const editing = Boolean(shotId) && editingShotId === shotId;
                                     const shotView: ScreenplayShot = {
@@ -5067,7 +5071,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                 {fields.map(([label, value]) => (
                                                     <div key={label} className="grid grid-cols-[40px_minmax(0,1fr)] gap-2">
                                                         <span className="text-muted-foreground">{label}</span>
-                                                        <span className="min-w-0 break-words">{highlightAssetNames(String(value), castNames)}</span>
+                                                        <span className="min-w-0 break-words">{label === "场景" && shotId && isSubjectPromptAssembly(editorSource) ? <>{highlightAssetNames(String(value), castNames)}<StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} shotId={shotId} disabled={savingShot} onChanged={onChanged} hideCurrent /></> : highlightAssetNames(String(value), castNames)}</span>
                                                     </div>
                                                 ))}
                                             </div>
