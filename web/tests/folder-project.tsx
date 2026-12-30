@@ -1,0 +1,10 @@
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { App, ConfigProvider } from "antd";
+import FolderProjectPage from "../src/pages/folder-project";
+import {getAntThemeConfig} from "../src/lib/app-theme";
+import "../src/i18n";
+import "../src/styles/globals.css";
+const dark=new URLSearchParams(location.search).get("theme")==="dark";
+document.documentElement.classList.toggle("dark",dark);
+createRoot(document.getElementById("root")!).render(<StrictMode><ConfigProvider theme={getAntThemeConfig(dark)}><App><FolderProjectPage/></App></ConfigProvider></StrictMode>);

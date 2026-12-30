@@ -25,7 +25,8 @@ const safeRelative=(value:unknown):value is string=>typeof value==="string"&&val
 
 // Only the source text consumed by the current folder format is editable here.
 // In particular, neither media nor a historical receipt can be replaced via a plan.
-const editable=(relative:string)=>relative==="project.json"||
+export const isEditableFolderSource=(relative:string)=>relative==="project.json"||
+    (relative.startsWith("story/")&&relative.toLowerCase().endsWith(".md")&&safeRelative(relative))||
     /^assets\/(characters|scenes|props)\/[A-Za-z0-9][A-Za-z0-9_-]*\/asset\.json$/.test(relative)||
     /^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/(episode\.json|script\.md|selections\.json|(scenes\/[A-Za-z0-9][A-Za-z0-9_-]*\.json)|(prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md))$/.test(relative);
 
@@ -58,7 +59,7 @@ export function buildFolderEditPlan(inputs:Readonly<Record<string,string>>,chang
     if(!Array.isArray(changes))throw new Error("Invalid folder changes");
     const seen=new Set<string>(),next:FolderFileChange[]=[];
     for(const change of changes){
-        if(!change||!safeRelative(change.path)||!editable(change.path)||seen.has(change.path)||
+        if(!change||!safeRelative(change.path)||!isEditableFolderSource(change.path)||seen.has(change.path)||
             !Object.hasOwn(snapshot,change.path)||typeof change.after!=="string"||
             Buffer.from(change.after,"utf8").toString("utf8")!==change.after)
             throw new Error("Invalid, duplicate, or noneditable source file: "+change?.path);

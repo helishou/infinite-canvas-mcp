@@ -1,6 +1,6 @@
-# Folder-first creative project (format 1, M0–M2)
+# Folder-first creative project (format 1, M0–M3 authoring pilot)
 
-This is an opt-in offline authoring format. It does not replace the database authority of existing dramas. No backend, queue, worker, inference or archive upload is invoked. Existing project checkout remains unchanged. The next stage (M3) must establish a single authority per project before Studio may read/write the folder; M4/M5 deal with execution evidence, portability of full archived media, migration and rollback.
+This is an opt-in offline authoring format. It does not replace the database authority of existing dramas. The offline CLI invokes no Backend, queue, worker, inference or archive upload. Existing project checkout remains unchanged. M3 provides an independent local visual **Folder project** entry, with the folder as its only creative authority; M4/M5 deal with execution evidence, portability of full archived media, migration and rollback.
 
 ## Layout
 
@@ -76,7 +76,7 @@ canvas refs compile ./show --episode episode-stable --clip clip-stable
 
 Add `--episode episode-stable` to preview for a new episode-scoped character override. The preview identifies changes, untouched targets, missing images and actual source file. A complete current dependency hash set (including media bytes) and the exact prospective content bind the plan. Changed source, dependency, newly discovered asset or altered plan must be previewed again; a forged plan must not expand the authorized edit. Reapply of the exact poststate is read-only. Subsequent edits use a fresh preview of the same directory, not a checkout. The single-file writer flushes the temporary file then atomically replaces the existing source; cooperating writers have an exclusive lock. Windows directory fsync and simultaneous writes by unrelated raw editors are not proven; do not edit concurrently during apply. After interruption verify that no original process still holds the project lock before removing the stale `.canvas/transactions/edit.lock`; retry the exact plan to determine original/committed state. Multi-file atomic plan apply is explicitly unsupported; no partial writes are performed. Ordinary direct text editing remains possible.
 
-The initial integrity check hashes declared media (including selected videos) in chunks; byte volume matters. No large real-media benchmark or Windows native client acceptance is claimed. Ordinary file copy can relocate this format with its referenced media, but the tool does not yet implement packaging/import from legacy DB, auto-reload, conflict merge across raw editors, or generation.
+The initial integrity check hashes declared media (including selected videos) in chunks; byte volume matters. No large real-media benchmark or Windows native client acceptance is claimed. Ordinary file copy can relocate this format with its referenced media, but the tool does not yet implement packaging/import from legacy DB or generation.
 
 ## Existing database mode bridge
 
@@ -90,3 +90,14 @@ Uses the existing production checkout (one HTTP read) and edit-only production o
 ## M0 isolated acceptance
 
 The repository's 26-Clip fixture includes 23 default followers, one pinned look, one offscreen-only use, and one unrelated character. Folder edit uses one creative-source replacement, no second write on exact replay, zero Backend/MCP/model requests and leaves selected media unchanged. The equivalent legacy test uses one formal checkout and one edit-only HTTP transaction for 23 scoped look changes, then checks exact replay and rejection of a stale batch, with zero tasks. Synthetic bytes and test SQLite are used, not a real show or a live engine. Measure real project wall time, token usage and archive volume before switching authority.
+
+
+## M3 local visual authoring
+
+Open **Folder project** on the homepage, enter the complete absolute path of an existing format-1 project on the computer where Backend runs, and click Open. For a new empty project give an unused directory (existing parent) and title; it uses the same initializer as the CLI. Existing database dramas are still opened using their existing entries. The two types do not mirror or synchronize to one another.
+
+The file workbench reads the exact source, displays stable episode/Clip/shot structure, previews ordered resolved references and plays a locally carried selected video. It edits existing project, story Markdown, asset manifests, episode manifests, scene JSON, prompt and selection files. New episode/asset structures can still be authored with a text editor/CLI and then reloaded; no full visual storyboard builder or generation scheduling for folder projects is implied. Media is served only from a declared local image/video/audio file within the opened root; the route requires the local authenticated backend and does not expose arbitrary downloads or accept remote/forwarded requests. File links are not permitted.
+
+While the page is visible, it periodically checks actual text hashes and stat-versioned media hashes. Clean files update without reloading the page or resetting an unchanged clip player. Unsaved drafts retain their original basis. A save merges distinct JSON fields or existing ID-addressed shot rows using the shared three-way merge, and uses a verified single-file atomic edit. Same-field or competing structural changes retain both texts; explicitly choose the remote or local text after reviewing the conflict. Markdown simultaneous edits to the same file are conservatively treated as conflicts. The page retains its last valid snapshot when the project is broken or disk is unavailable; fixes can be reloaded. Drafts are isolated by the existing window owner and directory/project identity in browser storage; reopen the same folder to resume after refresh. Backend process restart requires reopening. If a raw editor races in the last filesystem rename window, the existing M2 limitation still applies. Multiple source-file writes are not a single atomic operation in this release.
+
+The M3 view is edit-only: no enqueue, publication, provider call, cross-project migration, or generation on open, refresh, save or conflict resolution. A locally selected video with no generation history is displayed as unverified provenance. Directory relocation and client acceptance on Windows remain to be tested.

@@ -12,6 +12,8 @@
 | 视口等纯视图状态、渲染副本 | 客户端 | 按现有策略缓存 |
 | 光标、选区、拖动预览 presence | `/canvas/realtime` WS 内存通道 | 不写项目 JSON/SQLite，不增加 revision |
 
+**文件工程例外（独立 format-1 试点）**：通过首页文件工程入口打开的本机目录以其受 schema 校验的文本文件为创作权威；Backend 仅提供本机读取、三方合并与原子单文件写入，不创建 SQLite 镜像或调度。未保存草稿仍是用户数据。现有数据库剧目、任务、媒体历史与执行授权不受此模式影响；未完成迁移与执行协议前禁止混合权威。
+
 已有画布持久编辑统一走 ops。外部入口 `/canvas/projects/:id/ops` 携带稳定 operationId、expectedRevision 与 source.clientId/kind/label；Backend 内部复用 `stores.projects.applyOperations`，不必回环 HTTP。SQLite 事务完成幂等与 revision 后，广播同一份 delta。不得直接写库、整图覆盖或独立补造记录来绕过该链。
 
 内置节点默认尺寸由 `@basketikun/canvas-agent` 的共享节点规格给出：浏览器、Backend 与 MCP 创建同类型节点得到同一大小，不各自写死兜底值。插件节点类型只在浏览器注册尺寸，其他入口按共享兜底尺寸处理；发给 Backend 的 `add_node` 带显式尺寸与坐标，不依赖 Backend 猜测。

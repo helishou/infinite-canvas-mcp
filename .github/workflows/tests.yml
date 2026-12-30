@@ -52,6 +52,8 @@ jobs:
       - name: Verify Studio previews and canvas drag release
         working-directory: web
         run: |
+          node tests/folder-project-browser.mjs
+          node tests/folder-project-browser.mjs --dark
           node tests/studio-refresh.mjs --covers
           node tests/studio-refresh.mjs --covers --dark
           node tests/studio-refresh.mjs --final-covers

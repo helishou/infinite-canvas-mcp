@@ -53,6 +53,8 @@ export type FolderProject = {
     assets:Record<string,FolderAsset>;
     episodes:Record<string,FolderEpisode>;
     inputHashes:Record<string,string>;
+    /** Exact decoded authoring sources, captured together with their input hashes. */
+    sourceFiles?:Record<string,string>;
 };
 export type FolderIssue = {code:string;path:string;message:string};
 export class FolderValidationError extends Error {
@@ -91,8 +93,11 @@ export function hashFolderFile(root:string,relative:string):string {
     const absolute=resolveFolderPath(root,relative);
     const fd=fs.openSync(absolute,"r");
     try{
-        const hasher=createHash("sha256"),buffer=Buffer.allocUnsafe(256*1024);
+        const before=fs.fstatSync(fd),hasher=createHash("sha256"),buffer=Buffer.allocUnsafe(256*1024);
         for(let read;(read=fs.readSync(fd,buffer,0,buffer.length,null))>0;)hasher.update(buffer.subarray(0,read));
+        const after=fs.fstatSync(fd),live=fs.statSync(resolveFolderPath(root,relative));
+        const basis=(stat:fs.Stats)=>[stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(":");
+        if(basis(before)!==basis(after)||basis(after)!==basis(live))fail("MEDIA_CHANGED",relative,"Media changed while hashing; retry the read");
         return hasher.digest("hex");
     }finally{fs.closeSync(fd);}
 }
@@ -104,15 +109,20 @@ function unique(ids:string[],file:string) {
     const seen=new Set<string>();
     for(const id of ids){const key=id.toLowerCase();if(seen.has(key))fail("DUPLICATE_ID",file,"Duplicate or differing-case identity: "+id);seen.add(key);}
 }
-export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>}):FolderProject {
+export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string}):FolderProject {
     root=rootPath(root);
+    const sourceFiles=map<string>();
     const inputHashes=map<string>(),overrides=new Set(Object.keys(options?.textOverrides??{}));
     const readText=(relative:string)=>{
         const file=resolveFolderPath(root,relative);
         const overridden=overrides.delete(relative);
         const bytes=overridden?Buffer.from(options!.textOverrides![relative],"utf8"):fs.readFileSync(file);
         inputHashes[relative]=sha(bytes);
-        try{return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
+        try{
+            const text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);
+            if(options?.includeSourceFiles)sourceFiles[relative]=text;
+            return text;
+        }
         catch{return fail("INVALID_UTF8",relative,"Expected UTF-8 text");}
     };
     const parse=<T>(relative:string,schema:z.ZodType<T>):T=>{
@@ -124,10 +134,23 @@ export function readFolderProject(root:string,options?:{textOverrides?:Readonly<
         return result.data;
     };
     const media=(relative:string)=>{
-        if(!Object.hasOwn(inputHashes,relative))inputHashes[relative]=hashFolderFile(root,relative);
+        if(!Object.hasOwn(inputHashes,relative))inputHashes[relative]=(options?.mediaHash??hashFolderFile)(root,relative);
         return inputHashes[relative];
     };
     const project=parse("project.json",folderProjectSchema);
+    // Story docs are part of the same portable authoring root, not a
+    // second database or generic arbitrary file browser. Read Markdown only.
+    const storyRoot=resolveEntry(root,"story",true);
+    const visitStory=(directory:string,relative:string)=>{
+        for(const entry of fs.readdirSync(directory,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+            const name=relative+"/"+entry.name;
+            if(entry.isSymbolicLink())fail("UNSAFE_PATH",name,"Symbolic links are not supported");
+            if(entry.isDirectory())visitStory(resolveEntry(root,name,true),name);
+            else if(entry.isFile()&&entry.name.toLowerCase().endsWith(".md"))readText(name);
+        }
+    };
+    visitStory(storyRoot,"story");
+
     unique(project.episodes,"project.json");
     const assets=map<FolderAsset>(),episodes=map<FolderEpisode>();
     const ids:string[]=[];
@@ -205,7 +228,7 @@ export function readFolderProject(root:string,options?:{textOverrides?:Readonly<
         episodes[id]={...episode,script,sceneRecords,prompts,selections};
     }
     if(overrides.size)fail("INVALID_OVERRIDE",[...overrides][0],"Override does not name a consumed editable text file");
-    return {root,project,assets,episodes,inputHashes};
+    return {root,project,assets,episodes,inputHashes,...(options?.includeSourceFiles?{sourceFiles}:{})};
 }
 export function validateFolderProject(root:string):{valid:boolean;issues:FolderIssue[]} {
     try{readFolderProject(root);return {valid:true,issues:[]};}

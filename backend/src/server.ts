@@ -12,6 +12,7 @@ import type { CanvasRealtimeHub } from "./canvas/realtime-hub.js";
 import type { H3ConfirmationAction } from "./canvas/h3-runner.js";
 import { isLocalConnection, registerConnectionRoutes } from "./server/connection-routes.js";
 import { effectiveClientAddress, isLanAuthBypassed } from "./server/lan-access-policy.js";
+import { registerFolderProjectRoutes } from "./server/folder-project-routes.js";
 import { registerLocalModelProxyRoutes } from "./server/local-model-proxy.js";
 import { registerMcpObservabilityRoutes } from "./server/mcp-observability-routes.js";
 import { registerMcpExportRoutes, type McpSnapshotExports } from "./server/mcp-export-routes.js";
@@ -262,6 +263,7 @@ export function startServer(
     });
   });
   registerConnectionRoutes(app, config, stores.settings);
+  registerFolderProjectRoutes(app, config);
   registerLocalModelProxyRoutes(app);
   registerCameraLibraryRoutes(app);
   registerAchengSkillsRoutes(app);

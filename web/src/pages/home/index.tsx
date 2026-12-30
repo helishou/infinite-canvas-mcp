@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App, Button, Drawer, Empty, Input, Modal, Popconfirm, Progress, Skeleton, Tag } from "antd";
-import { ArrowRight, Clapperboard, ImagePlus, LayoutGrid, Pencil, RefreshCw, Trash2, Workflow, Sparkles } from "lucide-react";
+import { ArrowRight, Clapperboard, FolderOpen, ImagePlus, LayoutGrid, Pencil, RefreshCw, Trash2, Workflow, Sparkles } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { nanoid } from "nanoid";
@@ -406,8 +406,8 @@ function HomeWorkbench() {
     );
 
     const creationActions = (
-        <section className={hasWork ? "flex flex-wrap items-center gap-2" : "mb-5 grid gap-3 sm:grid-cols-2"} aria-label={t("productionCanvas.entryTitle")}>
-            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }].map(({ path, title, description, icon: Icon }) => (
+        <section className={hasWork ? "flex flex-wrap items-center gap-2" : "mb-5 grid gap-3 sm:grid-cols-3"} aria-label={t("productionCanvas.entryTitle")}>
+            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }, { path: "/folder-project", title: "folderEntry", description: "folderEntryHint", icon: FolderOpen }].map(({ path, title, description, icon: Icon }) => (
                 <Link
                     key={path}
                     to={path}

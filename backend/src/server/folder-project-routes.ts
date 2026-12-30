@@ -1,0 +1,125 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import type { Express, Request, Response } from "express";
+import { z } from "zod";
+import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, FolderValidationError } from "@basketikun/canvas-agent/drama/folder-project";
+import { validateFolderReferences } from "@basketikun/canvas-agent/drama/folder-references";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
+import { isLocalConnection } from "./connection-routes.js";
+
+const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
+const key=z.string().min(1);
+const openInput=z.object({directory:key,title:key.optional()}).strict();
+const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string()}).strict();
+const mime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".wav":"audio/wav",".mp3":"audio/mpeg"};
+type Loaded=ReturnType<typeof readFolderProject>;
+type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>};
+
+/** Separate local authoring workspace: no SQLite mirror, no pipeline, no
+ * arbitrary file read/write endpoint. The explicit local open is the scope;
+ * all subsequent paths must be consumed by the validated folder manifest. */
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean}) {
+    const sessions=new Map<string,Session>();
+    const base="/folder-projects";
+    app.use(base,(req,res,next)=>{
+        const token=req.headers.authorization?.replace(/^Bearer\s+/i,"")??req.query.token;
+        if(config.requireNetworkToken||!isLocalConnection(req)||typeof token!=="string"||!config.token||token!==config.token||
+            req.headers["x-forwarded-for"]||req.headers.forwarded){
+            res.status(403).json({ok:false,code:"FOLDER_LOCAL_ONLY",error:"Folder projects require the authenticated local Backend."});return;
+        }
+        res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");next();
+    });
+    const handle=(res:Response,error:unknown)=>{
+        if(error instanceof FolderEditConflict)return res.status(409).json({ok:false,code:"FOLDER_EDIT_CONFLICT",paths:error.paths,error:error.message});
+        if(error instanceof FolderValidationError)return res.status(422).json({ok:false,code:"FOLDER_INVALID",issues:error.issues,error:error.message});
+        return res.status(400).json({ok:false,error:error instanceof Error?error.message:String(error)});
+    };
+    const directory=(value:string,creating=false)=>{
+        if(!path.isAbsolute(value)||value.startsWith("\\\\")||value.startsWith("//"))throw Error("Choose an absolute local directory");
+        const absolute=path.resolve(value),check=creating?path.dirname(absolute):absolute;
+        if(fs.realpathSync(check)!==check)throw Error("Linked or redirected project roots are not supported");
+        return absolute;
+    };
+    const load=(session:Session,fresh=false)=>{
+        directory(session.root);
+        const p=readFolderProject(session.root,{includeSourceFiles:true,mediaHash:fresh?undefined:(root,file)=>{
+            const absolute=resolveFolderPath(root,file),st=fs.statSync(absolute);
+            const signature=JSON.stringify([st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs]);
+            const cached=session.cachedMedia.get(file);
+            if(cached?.stat===signature)return cached.digest;
+            const digest=hashFolderFile(root,file),after=fs.statSync(resolveFolderPath(root,file));
+            if(signature!==JSON.stringify([after.dev,after.ino,after.size,after.mtimeMs,after.ctimeMs]))throw Error("Media changed during read: "+file);
+            session.cachedMedia.set(file,{stat:signature,digest});return digest;
+        }});
+        if(p.project.id!==session.projectId)throw Error("Project identity changed; reopen explicitly");
+        return p;
+    };
+    const snapshot=(session:Session,p:Loaded)=>{
+        const refs=validateFolderReferences(p);
+        const media=new Set<string>();
+        for(const row of refs)for(const r of row.references)media.add(r.file);
+        for(const asset of Object.values(p.assets))for(const look of Object.values(asset.looks))
+            for(const f of [look.portrait,look.fullbody,look.main])if(f)media.add("assets/"+({character:"characters",scene:"scenes",prop:"props"} as const)[asset.kind]+"/"+asset.id+"/"+f);
+        for(const ep of Object.values(p.episodes))for(const selection of Object.values(ep.selections))media.add(selection.file);
+        return {sessionId:session.token,directory:session.root,project:p.project,assets:p.assets,episodes:p.episodes,references:refs,
+            files:Object.entries(p.sourceFiles??{}).filter(([file])=>isEditableFolderSource(file)).map(([file,text])=>({file,text,sha256:p.inputHashes[file]})),
+            media:[...media].filter(file=>/^(assets|media)\//.test(file)&&mime[path.extname(file).toLowerCase()]&&Object.hasOwn(p.inputHashes,file)).map(file=>({file,sha256:p.inputHashes[file]})),
+            revision:hash(JSON.stringify(Object.entries(p.inputHashes).sort(([a],[b])=>a.localeCompare(b)))),mediaSubmitted:false};
+    };
+    const sessionOf=(req:Request)=>{
+        const s=sessions.get(String(req.params.sessionId));
+        if(!s)throw Error("Folder session expired; reopen the project directory");
+        return s;
+    };
+    app.post(base+"/open",(req,res)=>{
+        try{
+            const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
+            if(input.title)initFolderProject(root,{title:input.title});
+            const p=readFolderProject(root,{includeSourceFiles:true});
+            const existing=[...sessions.values()].find(s=>s.root===root&&s.projectId===p.project.id);
+            // One session per root per Backend process, with source always read on demand.
+            const s=existing??{root,projectId:p.project.id,token:randomUUID(),cachedMedia:new Map()};
+            sessions.set(s.token,s);
+            res.json({ok:true,...snapshot(s,p)});
+        }catch(error){handle(res,error);}
+    });
+    app.get(base+"/:sessionId",(req,res)=>{
+        try{
+            const s=sessionOf(req),p=load(s),revision=hash(JSON.stringify(Object.entries(p.inputHashes).sort(([a],[b])=>a.localeCompare(b))));
+            if(req.query.revision===revision)return res.json({ok:true,unchanged:true,revision});
+            res.json({ok:true,...snapshot(s,p)});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/save",(req,res)=>{
+        try{
+            const s=sessionOf(req),input=saveInput.parse(req.body),p=load(s,true);
+            if(!isEditableFolderSource(input.file)||!Object.hasOwn(p.sourceFiles??{},input.file))
+                throw Error("File is not an editable source in this project");
+            if(hash(input.baseline)!==input.baselineHash)throw Error("Invalid edit baseline digest");
+            const current=p.sourceFiles![input.file];
+            const result=mergeFolderSource(input.file,input.baseline,input.text,current);
+            if(result.conflicts.length)return res.status(409).json({ok:false,code:"FOLDER_MERGE_CONFLICT",error:"Conflicting source edits",file:input.file,
+                baseline:input.baseline,local:input.text,remote:current,remoteHash:p.inputHashes[input.file],conflicts:result.conflicts});
+            const merged=result.text!;
+            // Never allow an edit to silently turn this open folder into a different project.
+            if(input.file==="project.json"&&JSON.parse(merged).id!==s.projectId)throw Error("Project identity is immutable in an open session");
+            const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}]);
+            const receipt=applyFolderEditPlan(s.root,plan);
+            const next=load(s);
+            res.json({ok:true,...snapshot(s,next),receipt,merged:merged!==input.text});
+        }catch(error){handle(res,error);}
+    });
+    app.get(base+"/:sessionId/media",(req,res)=>{
+        try{
+            const s=sessionOf(req),file=key.parse(req.query.file),expected=key.parse(req.query.sha256),p=load(s);
+            const view=snapshot(s,p);
+            const row=view.media.find(m=>m.file===file&&m.sha256===expected && /^(assets|media)\//.test(m.file));
+            if(!row)return res.status(404).json({ok:false,error:"Media unavailable or changed"});
+            const absolute=resolveFolderPath(s.root,file);
+            res.type(mime[path.extname(file).toLowerCase()]).setHeader("Content-Security-Policy","default-src 'none'; sandbox");
+            res.sendFile(absolute,{dotfiles:"deny",acceptRanges:true},error=>{if(error&&!res.headersSent)res.status(404).end();});
+        }catch(error){handle(res,error);}
+    });
+}
