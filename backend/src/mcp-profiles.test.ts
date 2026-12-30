@@ -19,6 +19,14 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
     app.get("/canvas/projects/:id", (_req, res) => res.json({ project: { id: "p", revision: 1, nodes: [{ id: "n", type: "image", title: "Fixture", metadata: { storageKey: "image:fixture" } }], connections: [] } }));
     app.post("/mcp/observability/events", (req, res) => { events.push(req.body); res.json({ ok: true }); });
     app.post("/canvas/generation", (_req, res) => { writes++; res.json({ ok: true }); });
+    let handoffReads=0;
+    app.get("/drama/episodes/ep/production/jianying/deliveries",(_req,res)=>{handoffReads++;res.json({ok:true,deliveries:[{deliveryId:"x",episodeId:"ep"}]});});
+    app.post("/drama/episodes/ep/production/jianying/delivery-preview",(req,res)=>{
+        handoffReads++; assert.equal(req.body.baselineId,"x");
+        res.json({ok:true,revision:"hash",manifest:{episodeId:"ep",captions:[{text:"LONG".repeat(10000)}]},
+            summary:{replacedClips:1},preview:{totalSegments:2,captionCount:1,subtitleReport:{sourceLines:1,lines:[{text:"LONG".repeat(10000)}]}},
+            changes:[{targetId:"s1",kind:"unchanged"},{targetId:"s2",kind:"video_replaced",durationDeltaMs:100,previous:{private:"hidden"}}]});
+    });
     app.post("/canvas/image-ops", (req, res) => res.json({ ok: true, op: "colors", echoed: req.body.op, colors: [{ hex: "#0000ff", rgb: { r: 0, g: 0, b: 255 }, ratio: 1 }] }));
     const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -45,7 +53,7 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(!names.has("production_diagnose_clips"));
         assert.ok(!names.has("production_compile"));
         assert.ok(!names.has("production_apply_compilation"));
-        const expectedCounts = { full: 169, canvas: 89, h3: 84, production: 110, diagnostics: 55 } as const;
+        const expectedCounts = { full: 170, canvas: 89, h3: 84, production: 111, diagnostics: 55 } as const;
         assert.equal(tools.length, expectedCounts[profile], `${profile} catalog size`);
         for (const name of ["drama_pipeline_status", "drama_get_script_review"]) assert.ok(names.has(name), `${profile} missing ${name}`);
         for (const name of ["drama_pipeline_control", "drama_resolve_script_review"]) {
@@ -63,6 +71,17 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         const read = await client.callTool({ name: "canvas_get_state", arguments: { projectId: "p", nodeIds: ["n"], projection: "media" } });
         assert.notEqual(read.isError, true);
         assert.equal(JSON.parse((read.content as any)[0].text).nodes[0].media.storageKey, "image:fixture", "old remote Backend fallback must still project locally");
+        if(profile==="production"){
+            const history=await client.callTool({name:"production_handoff",arguments:{kind:"episode",id:"ep",action:"history"}});
+            assert.notEqual(history.isError,true);
+            const comparison=await client.callTool({name:"production_handoff",arguments:{kind:"episode",id:"ep",action:"preview",baselineId:"x"}});
+            assert.notEqual(comparison.isError,true);
+            const compact=JSON.parse((comparison.content as any)[0].text);
+            assert.equal(compact.episodeId,"ep");assert.equal(compact.changes.length,1);
+            assert.equal(compact.changes[0].targetId,"s2");assert.equal(compact.preview.subtitleReport.sourceLines,1);
+            assert.ok(JSON.stringify(compact).length<1500,"preview must not return long source or manifest");
+            assert.equal(handoffReads,2);assert.equal(writes,0);
+        }
         const bytes = Buffer.byteLength(JSON.stringify(tools));
         const cold = { calls: 2, bytes: bytes + Buffer.byteLength(JSON.stringify(read)), elapsedMs: Math.round(performance.now() - started) };
         const warmStart = performance.now();

@@ -10,7 +10,7 @@ import { createStores } from "../../stores/index.js";
 import { recordTake } from "../clip-video-versions.js";
 import { assertFinalArchiveIdentity, finalClipManifest, finalTechnicalProof, sequenceConcatMatches, verifyFinalArchive } from "../final-compose-guards.js";
 import { resolveCurrentFinalSelection, resolveSelectedFinalSelection, type SelectedRenderClip } from "../final-composer.js";
-import { productionSubtitleTracks } from "../jianying-export.js";
+import { selectedFinalSubtitleSrt } from "../jianying-subtitles.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import type { EpisodeProductionService } from "../production.js";
 import { isLegacyTaskObservationError } from "./execution.js";
@@ -217,8 +217,8 @@ export function renderCommit(db: BackendDatabase, production: EpisodeProductionS
         };
         const videos = verify(current);
         const source = current.draft.director?.source || current.published?.director?.source || {};
-        const subtitleSrt = productionSubtitleTracks(source).map(track => track.srt).filter(Boolean).join("\n");
         const selected = input.clips as SelectedRenderClip[];
+        const subtitleSrt = selectedFinalSubtitleSrt(source,selected);
         const manifest = finalClipManifest(selected);
         const proof = finalTechnicalProof(task,db.getMediaFile(storageKey));
         if (payload.episodeRun && (!proof

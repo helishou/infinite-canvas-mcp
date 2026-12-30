@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import express from "express";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -30,7 +31,7 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     fs.writeFileSync(videoPath, video);
     const storageKey = "video:11111111-0000-4000-8000-000000000001";
     db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/webm", bytes: video.length,
-        width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
+        width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: createHash("sha256").update(video).digest("hex") });
 
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{
         id: "h3-node", type: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 300, height: 200,
@@ -148,11 +149,68 @@ test("POST /prod/jianying/export：409 防篡改 / allow 放行 / ZIP 含草稿�
     assert.equal(manifest.preview.availableSegments, 1);
     assert.equal(manifest.subtitles.captionCount, 1);
 
+    assert.ok(manifest.delivery?.deliveryId,"full export carries exact delivery manifest");
+    const baselineId=manifest.delivery.deliveryId;
+    const history=await (await fetch(`${base}/deliveries`)).json() as any;
+    assert.equal(history.deliveries.length,1,"successful stream only");
+    assert.equal(history.deliveries[0].deliveryId,baselineId);
+    assert.equal(history.deliveries[0].mode,"zip");
+    const read=await (await fetch(`${base}/deliveries/${baselineId}`)).json() as any;
+    assert.deepEqual(read.manifest,manifest.delivery);
+    const postJson=(route:string,body:unknown)=>fetch(`${base}/${route}`,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    const opts={draftRoot:"C:/Jianying",captions:true,allowIncomplete:true,allowStale:true,baselineId};
+    const before=await (await postJson("delivery-preview",opts)).json() as any;
+    assert.equal(before.summary.newVideoFiles,0);
+    assert.equal(before.manifest.episodeId,"ep");
+    assert.equal(before.preview.draftRoot,undefined);
+    assert.ok(!JSON.stringify(before).includes(root),"preview must not expose absolute server file paths");
+    assert.equal((await (await fetch(`${base}/deliveries`)).json() as any).deliveries.length,1,"preview does not record delivery");
+
+    // Same target adopts changed bytes; exactly one new original file is transferred.
+    const newVideo=Buffer.from("NEW-video-bytes");
+    fs.writeFileSync(videoPath,newVideo);
+    db.upsertMediaFile({...db.getMediaFile(storageKey)!,bytes:newVideo.length,sha256:createHash("sha256").update(newVideo).digest("hex")});
+    const staleRevision=await postJson("delivery-incremental",{...opts,deliveryRevision:before.revision});
+    assert.equal(staleRevision.status,409);
+    const now=await (await postJson("delivery-preview",opts)).json() as any;
+    assert.equal(now.summary.newVideoFiles,1);
+    assert.equal(now.summary.replacedClips,1);
+    assert.equal(now.summary.removedClips,0);
+    const increment=await postJson("delivery-incremental",{...opts,deliveryRevision:now.revision});
+    assert.equal(increment.status,200);
+    const incrementFiles=unzipSync(new Uint8Array(await increment.arrayBuffer()));
+    const newMaterials=Object.keys(incrementFiles).filter(key=>key.startsWith("materials/"));
+    assert.equal(newMaterials.length,1);
+    assert.deepEqual(incrementFiles[newMaterials[0]],Uint8Array.from(newVideo));
+    const incManifest=JSON.parse(Buffer.from(incrementFiles["manifest.json"]).toString());
+    assert.equal(incManifest.baselineId,baselineId);
+    assert.equal((await (await fetch(`${base}/deliveries`)).json() as any).deliveries.length,2);
+    assert.equal((await postJson("delivery-preview",{...opts,baselineId:undefined,baseline:{...incManifest,episodeId:"other"}})).status,400);
+
+    // Optional package content is explicitly requested and uses exact evidence.
+    const packageOpts={...opts,baselineId:undefined,mode:"zip",includeStoryboard:true,includeReviewReport:true,includeFinalPreview:true};
+    const packagePreview=await (await postJson("delivery-preview",packageOpts)).json() as any;
+    assert.ok(packagePreview.packagePlan.files.some((item:any)=>item.path==="制作资料/分镜表.csv"));
+    assert.equal(packagePreview.packagePlan.media.length,0,"no matching verified final receipt");
+    const packaged=await post({...packageOpts,mode:undefined,deliveryRevision:packagePreview.revision});
+    assert.equal(packaged.status,200);
+    const packageFiles=unzipSync(new Uint8Array(await packaged.arrayBuffer()));
+    assert.ok(packageFiles["制作资料/分镜表.csv"]);
+    assert.ok(packageFiles["制作资料/剧本.md"]);
+    assert.ok(packageFiles["审片报告/质量证据.json"]);
+    assert.ok(packageFiles["package-manifest.json"]);
+    assert.ok(!Object.keys(packageFiles).some(key=>key.startsWith("预览成片/")));
+
+    fs.writeFileSync(videoPath,video);
+    db.upsertMediaFile({...db.getMediaFile(storageKey)!,bytes:video.length,sha256:createHash("sha256").update(video).digest("hex")});
+
     // 4) 本机路径走表单 POST（不走 GET query，避免访问日志记录本机路径）。
     const formRes = await post(new URLSearchParams({ draftRoot: "C:/Jianying", captions: "true", revision: preview.revision,
         allowIncomplete: "true", allowStale: "true" }).toString(), true);
     assert.equal(formRes.status, 200);
     assert.match(formRes.headers.get("content-type") || "", /application\/zip/);
+    await formRes.arrayBuffer();
 
     // No recognized container in the archive metadata or path; never dispatch or name this an MP4.
     const unknownPath = path.join(root, "archive.bin");

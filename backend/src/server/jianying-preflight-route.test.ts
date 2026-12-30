@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import express from "express";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -30,7 +31,7 @@ test("POST /prod/jianying/preflight 用画布 H3 段真实结果做三分类，s
     const videoBytes = fs.statSync(videoPath).size;
     const storageKey = "media/real-clip.mp4";
     db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/mp4", bytes: videoBytes,
-        width: 1280, height: 720, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
+        width: 1280, height: 720, durationMs: 5000, createdAt: new Date().toISOString(), sha256: createHash("sha256").update(fs.readFileSync(videoPath)).digest("hex") });
 
     // 画布 H3 段：seg1 有结果且 inputOutdated=true（旧版本），seg2 没有结果。
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{

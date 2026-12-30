@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import express from "express";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -34,7 +35,7 @@ test("POST /prod/jianying/import：409 / 放行 / 直写剪映草稿目录并登
     fs.writeFileSync(videoPath, video);
     const storageKey = "video:11111111-0000-4000-8000-000000000001";
     db.upsertMediaFile({ storageKey, filePath: videoPath, mimeType: "video/webm", bytes: video.length,
-        width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: "sha-fixture" });
+        width: 1080, height: 1920, durationMs: 5000, createdAt: new Date().toISOString(), sha256: createHash("sha256").update(video).digest("hex") });
 
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{
         id: "h3-node", type: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 300, height: 200,
@@ -120,11 +121,26 @@ test("POST /prod/jianying/import：409 / 放行 / 直写剪映草稿目录并登
     assert.equal(imported.status, 200);
     const body = await imported.json() as { ok: boolean; result: {
         name: string; folder: string; draftId: string; clips: number; captions: number;
-        mediaBytes: number; cover: boolean; registered: boolean; replacedExisting: boolean; warnings: string[];
+        mediaBytes: number; cover: boolean; registered: boolean; replacedExisting: boolean; deliveryVersion:number; deliveryId:string; manifest:{deliveryId:string}; warnings: string[];
     } };
     assert.equal(body.ok, true);
     const result = body.result;
-    assert.equal(result.name, "第 1 集-剪映草稿");
+    assert.equal(result.name, "第 1 集-剪映草稿-交付01");
+    assert.equal(result.deliveryVersion,1);
+    assert.ok(result.deliveryId);
+    assert.equal(result.manifest.deliveryId,result.deliveryId);
+    const historyResponse=await fetch(`${base}/deliveries`);
+    assert.equal(historyResponse.status,200);
+    const history=await historyResponse.json() as {deliveries:Array<{deliveryId:string;mode:string;status:string;details:{name:string;draftId:string;deliveryVersion:number}}>};
+    const delivery=history.deliveries.find(row=>row.deliveryId===result.deliveryId)!;
+    assert.equal(delivery.mode,"local_import");
+    assert.equal(delivery.status,"exported");
+    assert.equal(delivery.details.name,result.name);
+    assert.equal(delivery.details.draftId,result.draftId);
+    assert.equal(delivery.details.deliveryVersion,1);
+    const saved=await fetch(`${base}/deliveries/${result.deliveryId}`);
+    assert.equal(saved.status,200);
+    assert.deepEqual((await saved.json() as {manifest:unknown}).manifest,result.manifest);
     assert.equal(result.folder, path.join(draftRoot, result.name));
     assert.equal(result.clips, 1, "只导出可用的 seg1");
     assert.equal(result.captions, 1);
@@ -163,11 +179,16 @@ test("POST /prod/jianying/import：409 / 放行 / 直写剪映草稿目录并登
     const formRes = await post(new URLSearchParams({ draftRoot, captions: "true", revision: preview.revision,
         allowIncomplete: "true", allowStale: "true" }).toString(), true);
     assert.equal(formRes.status, 200);
-    const formBody = await formRes.json() as { result: { replacedExisting: boolean; backupFolder?: string } };
-    assert.equal(formBody.result.replacedExisting, true, "同集重复导入会备份并替换同名草稿");
-    assert.ok(formBody.result.backupFolder && fs.existsSync(formBody.result.backupFolder), "旧草稿有备份");
-    const reIndex = JSON.parse(fs.readFileSync(path.join(draftRoot, "root_meta_info.json"), "utf8"));
-    assert.equal(reIndex.all_draft_store.filter((item: any) => item.draft_fold_path === folder).length, 1, "索引里同一草稿只留一条");
+    const formBody = await formRes.json() as { result: { replacedExisting: boolean; name:string; folder:string; draftId:string; deliveryVersion:number }};
+    assert.equal(formBody.result.replacedExisting,false,"同集重复导入不得替换已有精剪草稿");
+    assert.equal(formBody.result.deliveryVersion,2);
+    assert.notEqual(formBody.result.folder,folder);
+    assert.notEqual(formBody.result.draftId,result.draftId);
+    assert.equal(formBody.result.name,"第 1 集-剪映草稿-交付02");
+    assert.deepEqual(fs.readFileSync(path.join(folder,"materials",exportedFile)),video);
+    assert.deepEqual(fs.readFileSync(path.join(formBody.result.folder,"materials",exportedFile)),video);
+    const reIndex = JSON.parse(fs.readFileSync(path.join(draftRoot,"root_meta_info.json"),"utf8"));
+    assert.deepEqual(reIndex.all_draft_store.slice(1),index.all_draft_store,"已有草稿索引原样保留");
 
     // 6) 本机路径不存在 ⇒ 可读错误码（不是 500），也不写任何文件。
     //    revision 指纹包含草稿目录，所以先对这个路径跑一次预检拿到它自己的 revision。

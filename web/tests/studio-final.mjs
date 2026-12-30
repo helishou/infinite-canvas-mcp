@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -22,6 +23,7 @@ export async function checkStudioFinal(page, origin, theme) {
     const workflow = {};
     let revision = 1, sourceHash = "draft-A", receiptHash;
     const auditRequests = [], cutpointReads = [], cutpointSaves = [];
+    let cutpointProofAvailable=false;
     const concat = [], deletes = [];
     let confirmFinal;
     const finalConfirmed = new Promise(resolve => { confirmFinal = resolve; });
@@ -50,6 +52,27 @@ export async function checkStudioFinal(page, origin, theme) {
     };
     select("C", "third", { canvasRevision: canvasRevision - 1 });
     const segments = [clip("C", 4, "third"), clip("OLD", 7, "legacy"), clip("A", 2, "first")];
+    // Synthetic endpoint reproduces the current exact-evidence contract, using
+    // actual decoded fixture bytes and current selected segment identities.
+    const sha256 = createHash("sha256").update(media).digest("hex");
+    const currentCutpointSide = target => {
+        const clip = segments.find(item => item.productionClipProjection.targetId === target.id);
+        if (!clip?.resultStorageKey || target.state?.selectedVideo?.state !== "current" ||
+            target.state.selectedVideo.storageKey !== clip.resultStorageKey) return null;
+        return {targetId:target.id,nodeId:"h3",segmentId:clip.id,storageKey:clip.resultStorageKey,
+            generationLogId:clip.generationLogId||"",sha256,durationMs:5000};
+    };
+    const edges = () => source.segments.slice(1).map((target,i)=>{
+        const previous=source.segments[i],left=currentCutpointSide(previous),right=currentCutpointSide(target);
+        const basis=cutpointProofAvailable&&left&&right ? createHash("sha256")
+            .update(JSON.stringify([sourceHash,left,right,previous.shot_ids,target.shot_ids])).digest("hex"):null;
+        const saved=workflow.finalCutpointReviews?.find(item=>item.left.targetId===previous.id&&item.right.targetId===target.id);
+        return {leftTargetId:previous.id,rightTargetId:target.id,leftClipNumber:i+1,rightClipNumber:i+2,basis,
+            left:basis?{storageKey:left.storageKey,sha256:left.sha256,sampleTimesMs:[4500,4900]}:null,
+            right:basis?{storageKey:right.storageKey,sha256:right.sha256,sampleTimesMs:[0,500]}:null,
+            status:!basis?"insufficient":saved?.evidenceBasis===basis?"reviewed_"+saved.decision:"not_checked",
+            legacyReview:saved&&saved.evidenceBasis!==basis?saved.decision:null};
+    });
     await page.route("**/*", async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
         if (path === "/drama/episodes/ep0") return route.fulfill({ json: {
@@ -65,12 +88,17 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === production) return route.fulfill({ json: { ok: true, production: {
             episodeId: "ep0", revision, draft: { director: { source, sourceHash, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
         } } });
+        if (path === production + "/director-prompt-audit") {
+            assert.equal(request.method(),"GET");
+            return route.fulfill({json:{ok:true,episodeId:"ep0",productionRevision:revision,canvasRevision,
+                sourceHash,mediaSubmitted:false,semanticVerified:false,clips:[],continuity:edges()}});
+        }
         if (path === "/drama/episodes/ep0/dialogue-audit") {
             const key = request.method() === "POST" ? request.postDataJSON().entries.find(e => e.targetId === "A").storageKey : "video:first";
             assert.equal(key, "video:first");
             auditRequests.push(request.method());
             return route.fulfill({ json: {
-                ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, total: 3, completed: 1, eligible: 1, segments: [{ targetId: "A", storageKey: key, plan: [], message: "已按当前制作稿核对",
+                ok: true, state: "ready", sourceHash: receiptHash ?? sourceHash, revision, total: 3, completed: 1, eligible: 1, segments: [{ targetId: "A", storageKey: key, verifiedSha256:sha256, reviewBasis:sha256, plan: [], message: "已按当前制作稿核对",
                 repairEvidence: {taskId: "audit-fixture", evidenceToken: "revision-" + revision},
                 report: { status: "review", note: "", lines: [{ id: "u1", text: source.utterances[0].text, status: "matched",
                     expectedStart: 0, expectedEnd: 3.5, heardStart: 0, heardEnd: 3.5, heardText: "", message: "",
@@ -89,8 +117,12 @@ export async function checkStudioFinal(page, origin, theme) {
             }
             if (op.type === "set_final_cutpoint_review") {
                 cutpointSaves.push(op);
-                const { left, right, decision } = op;
-                workflow.finalCutpointReviews = [{ left, right, decision }];
+                const { left, right, decision,expectedEvidenceBasis } = op;
+                const edge=edges().find(item=>item.leftTargetId===left.targetId&&item.rightTargetId===right.targetId);
+                if (!edge?.basis || edge.basis!==expectedEvidenceBasis)
+                    return route.fulfill({status:409,json:{ok:false,error:"切点媒体或导演意图已变化"}});
+                workflow.finalCutpointReviews = [{ left, right, decision,evidenceBasis:edge.basis }];
+                revision++;
                 return route.fulfill({ json: { ok: true } });
             }
             assert.equal(op.type, "set_director_workflow");
@@ -143,6 +175,13 @@ export async function checkStudioFinal(page, origin, theme) {
             availableSegments: 1, missingSegments: 0, staleSegments: 0, durationMs: 2000, mediaBytes: 8, captionCount: 0,
             warnings: [], segments: [{ index: 0, title: "推门", included: true, stale: false, durationMs: 2000 }] } } });
     });
+    await page.route("**/jianying/delivery-preview*", route => {
+        const {draftRoot,captions,revision:checkedRevision}=route.request().postDataJSON();
+        if(checkedRevision!==undefined)assert.equal(checkedRevision,"checked-options");
+        return route.fulfill({json:{ok:true,revision:"a".repeat(64),preflightRevision:"checked-options",
+            manifest:{episodeId:"ep0"},preview:{draftRoot,captionCount:captions===false?0:1}}});
+    });
+    await page.route("**/jianying/deliveries*", route=>route.fulfill({json:{ok:true,deliveries:[]}}));
     await page.route("**/jianying/export*", async route => {
         requestedExports.push(route.request().postDataJSON());
         await waitingExport;
@@ -291,14 +330,23 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.equal(await review.getByRole("combobox").inputValue(), "1", "global review follows the active Clip");
     assert.equal(await mainVideo.evaluate(video => video.paused), true, "opening review pauses the main player");
     await page.keyboard.press("Escape");
+    const firstProof=page.waitForResponse(r=>new URL(r.url()).pathname===production+"/director-prompt-audit");
     await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
+    await firstProof;
     assert.equal(await review.getByRole("combobox").inputValue(), "0", "timeline opens its exact boundary");
     assert.deepEqual(await review.locator("[data-cut-version]").allTextContents(), ["采用版本 · first", "采用版本 · second"]);
-    assert.equal(cutpointReads.length, 0, "opening playback review does not fetch diagnostics");
+    assert.equal(cutpointReads.length, 0, "opening playback review does not fetch diagnostic frames");
+    assert.equal(await review.getByRole("button",{name:"可用",exact:true}).isDisabled(),true,"missing exact media proof must disable review");
+    assert.deepEqual(cutpointSaves,[]);
+    await page.keyboard.press("Escape");
+    cutpointProofAvailable=true;
+    await page.reload();
+    await panel.getByText("已核对 3/3 段",{exact:true}).waitFor();
+    await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
     await review.getByRole("button", {name:"可用", exact:true}).click();
     await review.getByRole("button", {name:"可用", exact:true, pressed:true}).waitFor();
     assert.deepEqual(cutpointSaves.at(-1), {
-        type:"set_final_cutpoint_review", decision:"usable",
+        type:"set_final_cutpoint_review", decision:"usable", expectedEvidenceBasis:edges()[0].basis,
         left:{targetId:"A",nodeId:"h3",segmentId:"clip-A",storageKey:"video:first",generationLogId:""},
         right:{targetId:"B",nodeId:"h3",segmentId:"clip-B",storageKey:"video:second",generationLogId:""},
     });
@@ -390,13 +438,24 @@ export async function checkStudioFinal(page, origin, theme) {
     const visibleAuditVideo = '[role="dialog"]:not([aria-hidden="true"]) video';
     await page.waitForFunction(selector => Array.from(document.querySelectorAll(selector))
         .some(video => video.getClientRects().length > 0 && video.readyState >= 1), visibleAuditVideo, { timeout: 10_000 });
-    await auditVideo.evaluate(v => v.addEventListener("seeked", () => {
-        v.pause(); v.dataset.auditSeek = String(v.currentTime);
-    }, { once: true }));
+    await auditVideo.evaluate(v => {
+        // Check the exact requested seek independently of decoded playback
+        // advancement on a low-frame-rate fixture (8fps). Keep native seek.
+        const descriptor=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"currentTime");
+        Object.defineProperty(v,"currentTime",{
+            configurable:true,get(){return descriptor.get.call(this);},
+            set(value){this.dataset.auditSeekRequested=String(value);descriptor.set.call(this,value);}
+        });
+        v.addEventListener("seeked", () => {
+            v.pause(); v.dataset.auditSeek = String(v.currentTime);
+        }, { once: true });
+    });
     await dialog.getByRole("button", { name: "复听此处" }).click();
     await dialog.locator("video[data-audit-seek]").waitFor({ timeout: 10_000 });
     const actualSeek = await auditVideo.evaluate(v => Number(v.dataset.auditSeek));
-    assert.ok(Math.abs(actualSeek - 0.55) < 0.12, `review the gap with pre-roll, not the beginning of its line (observed ${actualSeek})`);
+    const requestedSeek=await auditVideo.evaluate(v=>Number(v.dataset.auditSeekRequested));
+    assert.ok(Math.abs(requestedSeek-0.55)<0.001,"exact 0.25 second pre-roll on the measured gap");
+    assert.ok(actualSeek>=0.42&&actualSeek<0.8,`decoded replay starts within the expected pre-roll, not at the beginning of the line (observed ${actualSeek})`);
     // A workflow-only revision must preserve a valid report, with zero audit reads or writes.
     const previousStatus = await panel.locator("[data-studio-final-status]").textContent();
     revision++;
@@ -459,6 +518,11 @@ export async function checkStudioFinal(page, origin, theme) {
     await panel.locator("[data-studio-final-stale]").waitFor();
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first-v2", 0);
+    await panel.locator('[data-studio-cutpoint-boundary="0"]').click();
+    await review.getByRole("button",{name:"可用",exact:true,pressed:false}).waitFor();
+    assert.notEqual(edges()[0].basis,workflow.finalCutpointReviews[0].evidenceBasis);
+    assert.equal(await review.getByRole("button",{name:"可用",exact:true}).getAttribute("aria-pressed"),"false","replacement take cannot retain previous cutpoint approval");
+    await page.keyboard.press("Escape");
     const historical = panel.locator("[data-studio-download-final]");
     assert.equal(await historical.isEnabled(), true);
     assert.equal(workflow.finalResource.storageKey, oldFinal);
@@ -474,11 +538,21 @@ export async function checkStudioFinal(page, origin, theme) {
     workflow.finalResource = { storageKey: "video:final-v2", at: "2025-02-03T10:04:00Z" };
     revision++;
     await notifyClipChange();
-    await expectShot(1, "video:final-v2", 0);
+    // Stage11 preserves an explicitly opened segment review even when a fresh
+    // full assembly exists. Returning to the full result is explicit, too.
+    await expectShot(1,"video:first-v2",0);
+    await panel.locator("[data-studio-preview-source-toggle]").click();
+    await expectShot(1,"video:final-v2",0);
     workflow.finalResource.stale = true;
     revision++;
     await notifyClipChange();
-    await expectShot(1, "video:first-v2", 0);
+    await panel.locator("[data-studio-final-stale]").waitFor();
+    // Historical full playback is intentionally not synchronized to the
+    // current shot timeline. Check source and visible stale HUD, not active shot.
+    assert.match(decodeURIComponent(await mainVideo.evaluate(el=>el.currentSrc)),/video:final-v2/);
+    assert.match(await panel.locator("[data-studio-preview-shot]").textContent(),/旧版画面/);
+    await row(1).locator("[data-studio-preview-action]").click();
+    await expectShot(1,"video:first-v2",0);
     assert.equal(concat.length, concatsBefore);
     assert.equal(auditRequests.length, auditsBefore);
     await page.locator('[data-studio-workspace="story"]').click();

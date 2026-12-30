@@ -161,6 +161,7 @@ export const productionToolSchemas = {
     production_sync_clips: identity,
     production_get_run: runRead,
     production_export_markdown: identity.extend({ stage, version: z.number().int().min(1).optional() }),
+    production_handoff: identity.extend({ action:z.enum(["history","preview"]), baselineId:z.string().optional(), captions:z.boolean().optional() }),
 };
 export type ProductionToolName = keyof typeof productionToolSchemas;
 export const productionToolNames = Object.keys(productionToolSchemas) as ProductionToolName[];
@@ -195,6 +196,7 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_sync_clips: "同步 kind/id 当前发布 Clip 输入，不提交媒体；相同输入、绑定和顺序不推进版本。",
     production_get_run: "读取 kind/id 指定发布版本的制作运行。默认返回状态、目标和任务摘要；传 view: \"full\" 读取完整运行参数与执行快照。",
     production_export_markdown: "按 kind/id/stage 导出指定或当前发布版本的制作文档。",
+    production_handoff: "分集剪映交付历史/预检（只读）；按 baselineId 核对增量，下载用 canvas episode handoff。",
 };
 
 export function productionToolRequest(name: ProductionToolName, raw: unknown) {
@@ -206,6 +208,11 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
     const get = (path: string) => ({ method: "GET" as const, path });
     const post = (path: string, body: unknown) => ({ method: "POST" as const, path, body });
     switch (name) {
+        case "production_handoff": {
+            if(kind!=="episode") throw new Error("剪映交付仅支持稳定分集 ID");
+            if(input.action==="history") return get(base+"/jianying/deliveries");
+            return post(base+"/jianying/delivery-preview",{...(input.baselineId?{baselineId:input.baselineId}:{}),...(input.captions!==undefined?{captions:input.captions}:{})});
+        }
         case "production_get": return get(base + productionReadQuery({ ...input, ...(input.view === "numbering" ? { pageSize: input.pageSize || 20 } : {}) }));
         case "production_get_source": return get(base + productionReadQuery({ ...input, view: "source" }));
         case "production_get_artifact_index": return get(base + productionReadQuery({ ...input, view: "artifact_index" }));
@@ -607,6 +614,16 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
         : await callWithRetry(() => api.post(request.path, storyboardIntentHash
             ? { ...(request.body as Record<string, unknown>), orchestrationIntentHash: storyboardIntentHash }
             : request.body));
+    if(name==="production_handoff"&&(raw as Record<string,unknown>)?.action==="preview"){
+        const value=result as Record<string,any>;
+        const preflight=value.preview||{};
+        return {ok:value.ok,revision:value.revision,preflightRevision:value.preflightRevision,summary:value.summary,
+            subtitleChanged:value.subtitleChanged,addedMediaBytes:value.addedMediaBytes,warnings:value.warnings,
+            ...(value.manifest?{episodeId:value.manifest.episodeId}:{}),
+            preview:{totalSegments:preflight.totalSegments,availableSegments:preflight.availableSegments,missingSegments:preflight.missingSegments,staleSegments:preflight.staleSegments,captionCount:preflight.captionCount,mediaBytes:preflight.mediaBytes,
+                ...(preflight.subtitleReport?{subtitleReport:Object.fromEntries(Object.entries(preflight.subtitleReport).filter(([key])=>key!=="lines"))}:{})},
+            changes:Array.isArray(value.changes)?value.changes.filter((row:any)=>row.kind!=="unchanged"||row.subtitleChanged||row.reordered||row.inputOutdated).map((row:any)=>({targetId:row.targetId,kind:row.kind,material:row.material,durationDeltaMs:row.durationDeltaMs,reordered:row.reordered,subtitleChanged:row.subtitleChanged,warnings:row.warnings})):[]};
+    }
     if (name === "production_preflight") {
         const input = productionToolSchemas.production_preflight.parse(raw);
         return projectPreflight(result, { ...input, action: input.action, request: input.request });

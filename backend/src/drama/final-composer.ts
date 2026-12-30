@@ -12,6 +12,7 @@ import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/
  * recomposeIfStale(episodeId)。首次出齐及已选视频变化时合成；生成参数的新鲜度不决定拼接资格。
  */
 import { commandFingerprint } from "../canvas/collaboration.js";
+import { selectedFinalSubtitleSrt } from "./jianying-subtitles.js";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase, CanvasProject } from "../db.js";
 import { archivedDurationSeconds, clipAddress, finalClipManifest, currentFinalClipAddresses, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal, verifyFinalArchive, assertFinalArchiveIdentity, type RenderClipInput } from "./final-compose-guards.js";
@@ -369,10 +370,14 @@ export class FinalComposer {
             const archiveIdentity = await verifyFinalArchive(db, storageKey);
             const at = this.now();
             const operationId = `final-recompose-${episodeId}-${commandFingerprint([task.id, production.revision, final?.at, final?.storageKey, at]).slice(0, 24)}`;
-            const liveRevision = service.get(episodeId).revision;
+            const liveProduction = service.get(episodeId);
+            const liveRevision = liveProduction.revision;
+            const subtitleSource=(liveProduction.draft as RenderRecord|undefined)?.director?.source
+                ||(liveProduction.published as RenderRecord|undefined)?.director?.source;
+            const subtitleSrt=selectedFinalSubtitleSrt(subtitleSource,clips);
             await service.edit(episodeId, {
                 operationId, expectedRevision: liveRevision,
-                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, clipManifest: finalClipManifest(clips), ...(proof ? {durationSec:proof.durationMs/1000,technicalVerification:proof} : {}) } } }],
+                ops: [{ type: "set_director_workflow", patch: { finalResource: { storageKey, taskId: task.id, at, stale: false, subtitleSrt, clipManifest: finalClipManifest(clips), ...(proof ? {durationSec:proof.durationMs/1000,technicalVerification:proof} : {}) } } }],
             }, undefined, false, (_next, previous) => {
                 const liveFinal = productionFinal(previous.draft);
                 const current = resolveSelectedFinalSelection(episodeId, previous, db.getCanvasProject(canvasId), db);
@@ -386,7 +391,7 @@ export class FinalComposer {
                 if (commandFingerprint(finalTechnicalProof(this.deps.tasks.get(task.id), db.getMediaFile(storageKey)) ?? null) !== commandFingerprint(proof ?? null))
                     throw new FinalInputsChanged();
                 assertFinalArchiveIdentity(db, storageKey, archiveIdentity);
-                writeArchivedFinal(db, episodeId, storageKey, task.id);
+                writeArchivedFinal(db, episodeId, storageKey, task.id,subtitleSrt);
             });
             this.deps.events?.publish({
                 type: "final-recomposed",

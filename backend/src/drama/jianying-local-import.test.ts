@@ -66,8 +66,9 @@ test("一键导入：草稿文件 + materials 直接落进剪映目录，并登�
     const backupRoot = path.join(base, "backups");
 
     const result = importJianyingDraftLocal(plan, { cover: false, backupRoot });
-    assert.equal(result.name, plan.draft.name);
-    assert.equal(result.folder, path.join(root, plan.draft.name));
+    assert.equal(result.name, plan.draft.name + "-交付01");
+    assert.equal(result.deliveryVersion, 1);
+    assert.equal(result.folder, path.join(root, result.name));
     assert.equal(result.clips, 1);
     assert.equal(result.captions, 1);
     assert.equal(result.mediaBytes, video.length);
@@ -76,7 +77,7 @@ test("一键导入：草稿文件 + materials 直接落进剪映目录，并登�
     assert.equal(result.cover, false);
     assert.ok(result.warnings.includes("部分视频与草稿画幅不同，导入后请核对画面构图"), "预检警告随结果带出");
 
-    const folder = path.join(root, plan.draft.name);
+    const folder = result.folder;
     // 直接落盘不需要 ZIP 专用文件（手动解压说明 / 占位符替换脚本）。
     for (const file of ["draft_content.json", "draft_info.json", "draft_meta_info.json", "台词字幕.srt"]) {
         assert.ok(fs.existsSync(path.join(folder, file)), `缺少 ${file}`);
@@ -87,6 +88,10 @@ test("一键导入：草稿文件 + materials 直接落进剪映目录，并登�
     const content = JSON.parse(fs.readFileSync(path.join(folder, "draft_content.json"), "utf8"));
     const mediaName = plan.media[0].fileName;
     assert.equal(content.materials.videos.length, 1);
+    assert.equal(content.name, result.name);
+    assert.equal(content.id, result.draftId);
+    assert.equal(result.mediaSha256ByFileName[mediaName], plan.media[0].sha256);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder,"draft_info.json"),"utf8")),content);
     assert.equal(content.materials.videos[0].path, path.join(folder, "materials", mediaName),
         "草稿里的素材路径直接指向剪映目录里的文件");
     assert.deepEqual(fs.readFileSync(path.join(folder, "materials", mediaName)), video, "素材逐字节复制");
@@ -100,7 +105,7 @@ test("一键导入：草稿文件 + materials 直接落进剪映目录，并登�
     assert.equal(index.root_path, root);
     assert.equal(index.all_draft_store.length, 2);
     const entry = index.all_draft_store[0];
-    assert.equal(entry.draft_name, plan.draft.name);
+    assert.equal(entry.draft_name, result.name);
     assert.equal(entry.draft_fold_path, folder);
     assert.equal(entry.draft_id, meta.draft_id);
     assert.equal(entry.draft_json_file, path.join(folder, "draft_content.json"));
@@ -113,30 +118,127 @@ test("一键导入：草稿文件 + materials 直接落进剪映目录，并登�
         "索引覆盖前留了备份");
 });
 
-test("一键导入：同一集再导入会备份并替换同名草稿，索引里只留一条", t => {
+test("一键导入：同一集再次导入创建独立新版，精剪工程、字幕、媒体及索引原样保留", t => {
     const { base, root } = makeDraftRoot("jianying-reimport-");
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const backupRoot = path.join(base, "backups");
     const first = makeFixture(base, root);
     const firstResult = importJianyingDraftLocal(first.plan, { cover: false, backupRoot });
-    assert.equal(firstResult.replacedExisting, false);
+    const oldContentFile=path.join(firstResult.folder,"draft_content.json");
+    const oldContent=JSON.parse(fs.readFileSync(oldContentFile,"utf8"));
+    oldContent.tracks[0].segments[0].volume=0.25;
+    oldContent.keyframes.videos.push({manualEdit:true});
+    fs.writeFileSync(oldContentFile,JSON.stringify(oldContent));
+    fs.writeFileSync(path.join(firstResult.folder,"用户改动.txt"),"keep me");
+    const oldBytes=fs.readFileSync(oldContentFile);
+    const oldIndex=JSON.parse(fs.readFileSync(path.join(root,"root_meta_info.json"),"utf8"));
 
-    // 在旧草稿里留一个「用户改动」文件，验证重导入后它被移进了备份。
-    fs.writeFileSync(path.join(firstResult.folder, "用户改动.txt"), "keep me", "utf8");
-    const second = makeFixture(base, root, "第 1 集");
-    const secondResult = importJianyingDraftLocal(second.plan, { cover: false, backupRoot, now: new Date(2026, 11, 25, 1, 2, 3) });
-    assert.equal(secondResult.replacedExisting, true);
-    assert.ok(secondResult.backupFolder, "旧草稿有备份路径");
-    assert.equal(fs.existsSync(path.join(secondResult.backupFolder!, "用户改动.txt")), true, "旧草稿完整保留在备份里");
-    assert.equal(fs.existsSync(path.join(secondResult.folder, "用户改动.txt")), false, "新草稿目录只含本次导出的文件");
+    // Reuse exactly the same generated plan: no mutation, no reused draft ID.
+    const originalPlan=JSON.stringify(first.plan);
+    const secondResult = importJianyingDraftLocal(first.plan, { cover: false, backupRoot, now: new Date(2026, 11, 25, 1, 2, 3) });
+    assert.equal(JSON.stringify(first.plan),originalPlan);
+    assert.equal(secondResult.name, first.plan.draft.name+"-交付02");
+    assert.equal(secondResult.deliveryVersion,2);
+    assert.equal(secondResult.replacedExisting, false);
+    assert.equal(secondResult.backupFolder,undefined);
+    assert.notEqual(firstResult.draftId,secondResult.draftId);
+    assert.notEqual(firstResult.folder,secondResult.folder);
+    assert.equal(fs.readFileSync(path.join(firstResult.folder,"用户改动.txt"),"utf8"),"keep me");
+    assert.deepEqual(fs.readFileSync(oldContentFile),oldBytes);
+    assert.equal(fs.existsSync(path.join(secondResult.folder,"用户改动.txt")),false);
+    const index = JSON.parse(fs.readFileSync(path.join(root,"root_meta_info.json"),"utf8"));
+    assert.deepEqual(index.all_draft_store.slice(1),oldIndex.all_draft_store);
+    const meta=JSON.parse(fs.readFileSync(path.join(secondResult.folder,"draft_meta_info.json"),"utf8"));
+    const content=JSON.parse(fs.readFileSync(path.join(secondResult.folder,"draft_content.json"),"utf8"));
+    assert.equal(meta.draft_id,secondResult.draftId);
+    assert.equal(content.id,secondResult.draftId);
+    assert.equal(index.all_draft_store[0].draft_id,secondResult.draftId);
+    assert.equal(content.materials.videos[0].path,path.join(secondResult.folder,"materials",first.plan.media[0].fileName));
+    assert.deepEqual(fs.readFileSync(content.materials.videos[0].path),first.video);
+    assert.deepEqual(fs.readFileSync(path.join(firstResult.folder,"materials",first.plan.media[0].fileName)),first.video);
+    assert.equal(fs.readdirSync(backupRoot).filter(name=>name.endsWith(".bak")).length,2);
+});
 
-    const index = JSON.parse(fs.readFileSync(path.join(root, "root_meta_info.json"), "utf8"));
-    const entries = index.all_draft_store.filter((item: any) => item.draft_fold_path === secondResult.folder);
-    assert.equal(entries.length, 1, "同一文件夹只登记一条");
-    const meta = JSON.parse(fs.readFileSync(path.join(secondResult.folder, "draft_meta_info.json"), "utf8"));
-    assert.equal(entries[0].draft_id, meta.draft_id, "索引里的 draft_id 与草稿文件一致");
-    assert.equal(entries[0].draft_id, secondResult.draftId);
-    assert.equal(index.all_draft_store.filter((item: any) => item.draft_name === "旧草稿").length, 1);
+test("一键导入：旧同名精剪/孤儿目录/滞后索引里的交付版本均不得覆盖", t=>{
+    const {base,root}=makeDraftRoot("jianying-collision-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan}=makeFixture(base,root);
+    for(const name of [plan.draft.name,plan.draft.name+"-交付03"]){
+        fs.mkdirSync(path.join(root,name));
+        fs.writeFileSync(path.join(root,name,"用户精剪.txt"),"keep");
+    }
+    const indexFile=path.join(root,"root_meta_info.json");
+    const index=JSON.parse(fs.readFileSync(indexFile,"utf8"));
+    index.all_draft_store.push({draft_fold_path:path.join(root,plan.draft.name+"-交付07").replace(/\\/g,"/"),draft_id:"STALE"});
+    fs.writeFileSync(indexFile,JSON.stringify(index));
+    const result=importJianyingDraftLocal(plan,{cover:false,backupRoot:path.join(base,"backups")});
+    assert.equal(result.deliveryVersion,8);
+    assert.equal(fs.readFileSync(path.join(root,plan.draft.name,"用户精剪.txt"),"utf8"),"keep");
+    assert.equal(fs.readFileSync(path.join(root,plan.draft.name+"-交付03","用户精剪.txt"),"utf8"),"keep");
+    assert.deepEqual(JSON.parse(fs.readFileSync(indexFile,"utf8")).all_draft_store.slice(1),index.all_draft_store);
+});
+
+test("一键导入：并发请求独占保护；索引被剪映刷新时保留外部更改并回滚仅新目录",t=>{
+    const {base,root}=makeDraftRoot("jianying-concurrent-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan}=makeFixture(base,root);
+    const backupRoot=path.join(base,"backups");
+    const original=importJianyingDraftLocal(plan,{cover:false,backupRoot});
+    const indexFile=path.join(root,"root_meta_info.json");
+    const index=JSON.parse(fs.readFileSync(indexFile,"utf8"));
+    const externalIndex=JSON.stringify({...index,addedWhileImporting:true});
+    assert.throws(()=>importJianyingDraftLocal(plan,{backupRoot,renderCover:()=>{
+        assert.throws(()=>importJianyingDraftLocal(plan,{cover:false,backupRoot}),(e:unknown)=>e instanceof JianyingLocalImportError&&e.code==="JIANYING_LOCAL_BUSY");
+        fs.writeFileSync(indexFile,externalIndex);
+        return false;
+    }}),(e:unknown)=>e instanceof JianyingLocalImportError&&e.code==="JIANYING_LOCAL_INDEX_CHANGED");
+    assert.equal(fs.readFileSync(indexFile,"utf8"),externalIndex);
+    assert.equal(fs.existsSync(original.folder),true);
+    assert.deepEqual(fs.readdirSync(root).sort(),[original.name,"root_meta_info.json"].sort());
+    const retried=importJianyingDraftLocal(plan,{cover:false,backupRoot});
+    assert.equal(retried.deliveryVersion,2,"失败后重新导入可直接重试");
+});
+
+test("一键导入：索引备份失败不登记新草稿，也不影响旧精剪",t=>{
+    const {base,root}=makeDraftRoot("jianying-backup-fail-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan}=makeFixture(base,root);
+    const original=importJianyingDraftLocal(plan,{cover:false,backupRoot:path.join(base,"backups")});
+    const badBackup=path.join(base,"not-dir");fs.writeFileSync(badBackup,"data");
+    const indexFile=path.join(root,"root_meta_info.json");
+    const before=fs.readFileSync(indexFile);
+    assert.throws(()=>importJianyingDraftLocal(plan,{cover:false,backupRoot:badBackup}),JianyingLocalImportError);
+    assert.deepEqual(fs.readFileSync(indexFile),before);
+    assert.deepEqual(fs.readdirSync(root).sort(),[original.name,"root_meta_info.json"].sort());
+});
+
+test("一键导入：封面读取已复制素材，登记前发现同大小篡改即退出，不触碰原归档",t=>{
+    const {base,root}=makeDraftRoot("jianying-cover-mutated-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan,video}=makeFixture(base,root);
+    const indexBefore=fs.readFileSync(path.join(root,"root_meta_info.json"));
+    assert.throws(()=>importJianyingDraftLocal(plan,{backupRoot:path.join(base,"backups"),renderCover:(copied)=>{
+        assert.notEqual(copied,plan.media[0].filePath);
+        fs.writeFileSync(copied,Buffer.alloc(video.length,4));
+        return false;
+    }}),(e:unknown)=>e instanceof JianyingLocalImportError&&e.code==="JIANYING_LOCAL_MEDIA_CHANGED");
+    assert.deepEqual(fs.readFileSync(plan.media[0].filePath),video);
+    assert.deepEqual(fs.readFileSync(path.join(root,"root_meta_info.json")),indexBefore);
+    assert.deepEqual(fs.readdirSync(root),["root_meta_info.json"]);
+});
+
+test("一键导入：遗留或无法确认身份的导入锁不自动删除或抢占",t=>{
+    const {base,root}=makeDraftRoot("jianying-stale-lock-");
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const {plan}=makeFixture(base,root);
+    const index=fs.readFileSync(path.join(root,"root_meta_info.json"));
+    const lock=path.join(root,".infinite-canvas-jianying-import.lock");
+    fs.writeFileSync(lock,"unknown owner");
+    assert.throws(()=>importJianyingDraftLocal(plan,{cover:false,backupRoot:path.join(base,"backups")}),
+        (e:unknown)=>e instanceof JianyingLocalImportError&&e.code==="JIANYING_LOCAL_BUSY");
+    assert.equal(fs.readFileSync(lock,"utf8"),"unknown owner");
+    assert.deepEqual(fs.readFileSync(path.join(root,"root_meta_info.json")),index);
+    assert.deepEqual(fs.readdirSync(root).sort(),[".infinite-canvas-jianying-import.lock","root_meta_info.json"]);
 });
 
 test("一键导入：生成封面时写 draft_cover.jpg，meta 与索引都指向它", t => {

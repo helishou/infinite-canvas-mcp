@@ -58,8 +58,8 @@ const cases: Record<string, { input?: Record<string, unknown>; method: string; s
         suffix: "/ops",
     },
 };
-test("29 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
-    assert.equal(productionToolNames.length, 29);
+test("30 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
+    assert.equal(productionToolNames.length, 30);
     for (const name of productionToolNames) for (const kind of ["episode", "canvas"] as const) {
         if (!cases[name]) { assert.throws(() => productionToolRequest(name, { kind, id: "x" })); continue; }
         const c = cases[name], raw = { kind, id: "same:id", ...c.input };
@@ -82,6 +82,11 @@ test("29 unified contracts route same IDs by explicit owner and reject mixed ide
             else assert.deepEqual(request.body, c.input);
         }
     }
+});
+test("handoff MCP uses the same episode-only delivery APIs and never generates",()=>{
+    assert.deepEqual(productionToolRequest("production_handoff",{kind:"episode",id:"ep/1",action:"history"}),{method:"GET",path:"/drama/episodes/ep%2F1/production/jianying/deliveries"});
+    assert.deepEqual(productionToolRequest("production_handoff",{kind:"episode",id:"ep/1",action:"preview",baselineId:"delivery-X",captions:false}),{method:"POST",path:"/drama/episodes/ep%2F1/production/jianying/delivery-preview",body:{baselineId:"delivery-X",captions:false}});
+    assert.throws(()=>productionToolRequest("production_handoff",{kind:"canvas",id:"ep",action:"preview"}),/稳定分集/);
 });
 test("production_audit_lines / production_patch_lines routing guards and schema checks", () => {
     assert.equal(isProductionTool("production_audit_lines"), true);

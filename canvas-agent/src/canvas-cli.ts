@@ -9,15 +9,16 @@ import { episodeFinalInputSummary } from "./drama/clip-freshness.js";
 import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
+import { episodeHandoff } from "./drama/jianying-handoff.js";
 
-const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode handoff --episode ID (--preview | --history | --zip FILE | --out FILE|DIR) [--compare MANIFEST | --baseline ID] [--revision HASH] [--allow-stale] [--allow-incomplete] [--no-captions] [--include-storyboard] [--include-review-report] [--include-final-preview] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
         const v=args[i];
         if(!v.startsWith("--")){position.push(v);continue;}
         if(Object.hasOwn(flags,v))throw new Error("Repeated flag: "+v);
-        if(v==="--edit-only" || v==="--agent-authored" || v==="--execution-only")flags[v]=true;
+        if(["--edit-only","--agent-authored","--execution-only","--preview","--history","--allow-stale","--allow-incomplete","--no-captions","--include-storyboard","--include-review-report","--include-final-preview"].includes(v))flags[v]=true;
         else {const value=args[++i];if(!value||value.startsWith("--"))throw new Error("Missing "+v);flags[v]=value;}
     }
     return {position,flags};
@@ -100,6 +101,14 @@ export async function runCanvasCli(args:string[]) {
             allowed(["--drama","--episode","--operation-id"],2);
             const input={dramaId:flag("--drama"),episodeId:owner().id,operationId:flags["--operation-id"]?flag("--operation-id"):undefined};
             return position[1]==="progress"?readDeliveryProgress(api,input):watchDelivery(api,input,receipt=>console.log(JSON.stringify(receipt)));
+        }
+        if(position[1]==="handoff"){
+            allowed(["--episode","--preview","--history","--compare","--baseline","--zip","--out","--revision","--allow-stale","--allow-incomplete","--no-captions","--include-storyboard","--include-review-report","--include-final-preview"],2);
+            const optional=(key:string)=>flags[key]===undefined?undefined:flag(key);
+            return episodeHandoff(api,{episodeId:owner().id,preview:flags["--preview"]===true,history:flags["--history"]===true,
+                compareFile:optional("--compare"),baselineId:optional("--baseline"),zipFile:optional("--zip"),outFile:optional("--out"),revision:optional("--revision"),
+                allowStale:flags["--allow-stale"]===true,allowIncomplete:flags["--allow-incomplete"]===true,captions:flags["--no-captions"]!==true,
+                includeStoryboard:flags["--include-storyboard"]===true,includeReviewReport:flags["--include-review-report"]===true,includeFinalPreview:flags["--include-final-preview"]===true});
         }
         if(position[1]==="render"){
             allowed(["--episode"],2);

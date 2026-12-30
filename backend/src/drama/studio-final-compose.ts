@@ -6,6 +6,7 @@ import { selectedClipProvenance, type InheritedClipEvidence } from "./selected-c
 import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { commandFingerprint } from "../canvas/collaboration.js";
+import { selectedFinalSubtitleSrt } from "./jianying-subtitles.js";
 import { probeMedia } from "../engine-contract/media-tools.js";
 import type { BackendDatabase } from "../db.js";
 import { archivedDurationSeconds, clipDurationMatches, finalClipManifest, episodeFinalMatches, finalTechnicalProof, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
@@ -118,7 +119,8 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
     const selectedClips = validateManualSelection(db, episodeId, current, input);
     if (!isDeepStrictEqual(originalSelection, selectedClips)) changed();
     const proof = input.taskId ? finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)) : undefined;
-    const finalResource = { storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(selectedClips), ...(input.taskId ? { taskId: input.taskId } : {}), ...(proof ? {technicalVerification:proof,durationSec:proof.durationMs/1000} : {}) };
+    const subtitleSrt=selectedFinalSubtitleSrt(current.draft.director?.source,selectedClips);
+    const finalResource = { subtitleSrt, storageKey: input.storageKey, at: new Date().toISOString(), stale: false, clipManifest: finalClipManifest(selectedClips), ...(input.taskId ? { taskId: input.taskId } : {}), ...(proof ? {technicalVerification:proof,durationSec:proof.durationMs/1000} : {}) };
     await service.edit(episodeId, {
         operationId, orchestrationIntentHash: intent, expectedRevision: current.revision,
         ops: [{ type: "set_director_workflow", patch: { finalResource } }],
@@ -126,7 +128,7 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
         if (!isDeepStrictEqual(validateManualSelection(db, episodeId, previous, input), selectedClips)) changed();
         for (const [key, receipt] of archives) if (!isDeepStrictEqual(archiveIdentity(db, key), receipt)) changed();
         if (input.taskId && !isDeepStrictEqual(finalTechnicalProof(db.getTask(input.taskId),db.getMediaFile(input.storageKey)),proof)) changed();
-        writeArchivedFinal(db, episodeId, input.storageKey, input.taskId);
+        writeArchivedFinal(db, episodeId, input.storageKey, input.taskId,subtitleSrt);
     });
     return { storageKey: input.storageKey };
 }

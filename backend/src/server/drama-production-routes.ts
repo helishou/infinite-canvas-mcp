@@ -9,6 +9,7 @@ import { EpisodeProductionService, ProductionConflictError, type ProductionRecor
 import { importWorkAssets } from "../drama/import-work-assets.js";
 import { JianyingRevisionConflictError, JianyingZipWriter, writeJianyingExport, type SubtitleCalibration } from "../drama/jianying-export.js";
 import { JianyingLocalImportError } from "../drama/jianying-local-import.js";
+import { jianyingIncrementalFileName, writeJianyingIncrementalDelivery } from "../drama/jianying-delivery.js";
 import { PRODUCTION_OWNER_ROUTES, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX, PRODUCTION_PREFLIGHT_SUFFIX, PRODUCTION_RECEIPT_SUFFIX } from "@basketikun/canvas-agent/drama/production-owner";
 import { productionRestoreSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
@@ -1001,7 +1002,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     router.post<Record<string, string>>(`${base}/jianying/preflight`, (req, res) => {
         try {
-            const input = z.object({ draftRoot: z.string().max(4096).optional(), captions: z.boolean().optional() })
+            const input = z.object({ draftRoot: z.string().max(4096).optional(), captions: z.boolean().optional(), calibration:z.any().optional() })
                 .strict().parse(req.body ?? {});
             res.json({ ok: true, preview: service.previewJianyingDraft(req.params.episodeId, input) });
         } catch (error) { handle(res, error); }
@@ -1020,7 +1021,75 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         width: z.coerce.number().int().min(16).max(7680).optional(),
         height: z.coerce.number().int().min(16).max(7680).optional(),
         calibration: z.any().optional(),
+        deliveryRevision:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        includeStoryboard:jianyingBool,
+        includeReviewReport:jianyingBool,
+        includeFinalPreview:jianyingBool,
     }).strict();
+    const deliveryInput=jianyingExportInput.extend({
+        baselineId:z.string().max(100).optional(),
+        baseline:z.unknown().optional(),
+        mode:z.enum(["zip","local_import","incremental"]).optional(),
+    });
+    const asDeliveryError=(res:express.Response,error:unknown)=>{
+        if(error instanceof JianyingRevisionConflictError)return void res.status(409).json({ok:false,code:error.code,error:error.message,expected:error.expected,current:error.current});
+        handle(res,error);
+    };
+    router.get<Record<string,string>>(`${base}/jianying/deliveries`,(req,res)=>{
+        try{res.json({ok:true,deliveries:service.jianyingDeliveryHistory(req.params.episodeId)});}catch(error){handle(res,error);}
+    });
+    router.get<Record<string,string>>(`${base}/jianying/deliveries/:deliveryId`,(req,res)=>{
+        try{
+            const manifest=service.jianyingDeliveryManifest(req.params.episodeId,req.params.deliveryId);
+            if(!manifest)return void res.status(404).json({ok:false,code:"JIANYING_DELIVERY_NOT_FOUND",error:"找不到本集对应的交付清单"});
+            res.json({ok:true,manifest});
+        }catch(error){handle(res,error);}
+    });
+    router.post<Record<string,string>>(`${base}/jianying/delivery-preview`,(req,res)=>{
+        try{
+            const input=deliveryInput.parse(req.body??{});
+            const {plan,manifest,changes,summary,revision,subtitleChanged,addedMediaBytes,warnings,packagePlan}=service.prepareJianyingHandoff(req.params.episodeId,input,true);
+            const {draftRoot:_,...preview}=plan.preview;
+            res.json({ok:true,manifest,changes,summary,revision,deliveryRevision:revision,preflightRevision:preview.revision,subtitleChanged,addedMediaBytes,warnings,preview,preflight:preview,packagePlan});
+        }catch(error){asDeliveryError(res,error);}
+    });
+    const streamDelivery=async (res:express.Response,delivery:ReturnType<EpisodeProductionService["prepareJianyingHandoff"]>,incremental:boolean)=>{
+        const fileName=incremental?jianyingIncrementalFileName(delivery):delivery.plan.fileName;
+        res.status(200);
+        res.setHeader("Content-Type","application/zip");
+        res.setHeader("Content-Disposition", `attachment; filename="jianying-draft.zip"; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+        res.setHeader("Cache-Control","no-store");
+        res.setHeader("X-Delivery-Id",delivery.manifest.deliveryId);
+        const writer=new JianyingZipWriter(chunk=>res.write(chunk));
+        // Disconnect releases backpressure waiters. A failed or abandoned stream
+        // must never leave a successful delivery receipt.
+        const onClose=()=>{if(!res.writableFinished){writer.resume();writer.terminate();}};
+        res.once("close",onClose);
+        res.on("drain",()=>writer.resume());
+        try{
+            if(incremental)await writeJianyingIncrementalDelivery(delivery,writer);
+            else{
+                for(const [path,content] of Object.entries(delivery.extraFiles))writer.addText(path,content);
+                for(const item of delivery.extraMedia)await writer.addFile(item.path,item.filePath,item);
+                if(delivery.packagePlan.options.some(Boolean))writer.addText("package-manifest.json",JSON.stringify(delivery.packagePlan,null,2)+"\n");
+                await writeJianyingExport(delivery.plan,writer,delivery.manifest);
+            }
+            // Backend completion only: successful socket finish, not a claim
+            // that the editor has opened/adopted the media.
+            res.once("finish",()=>{
+                try{service.recordJianyingHandoff(delivery.manifest);}
+                catch(error){logger.warn("剪映交付已发送，保存历史回执失败",{deliveryId:delivery.manifest.deliveryId,error:String(error)});}
+            });
+            res.end();
+        }catch(error){writer.terminate();writer.resume();await writer.end().catch(()=>undefined);throw error;}
+    };
+    router.post<Record<string,string>>(`${base}/jianying/delivery-incremental`,async(req,res)=>{
+        try{
+            const input=deliveryInput.extend({deliveryRevision:z.string().regex(/^[a-f0-9]{64}$/)}).parse(req.body??{});
+            const delivery=service.prepareJianyingHandoff(req.params.episodeId,{...input,mode:"incremental"});
+            await streamDelivery(res,delivery,true);
+        }catch(error){if(!res.headersSent)return asDeliveryError(res,error);res.destroy();}
+    });
     router.post<Record<string, string>>(
         `${base}/jianying/export`,
         express.urlencoded({ extended: false }),
@@ -1028,6 +1097,11 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             try {
                 const input = jianyingExportInput.parse(req.body ?? {});
                 // 准备阶段（含 409 / 放行判定）先完成，失败时还能返回 JSON；之后再设置 ZIP 响应头。
+                if(service.ownerIdentity(req.params.episodeId).kind==="episode"){
+                    const delivery=service.prepareJianyingHandoff(req.params.episodeId,{...input,mode:"zip"});
+                    await streamDelivery(res,delivery,false);
+                    return;
+                }
                 const plan = service.prepareJianyingExport(req.params.episodeId, {
                     ...input,
                     calibration: (input.calibration as SubtitleCalibration | undefined) ?? null,

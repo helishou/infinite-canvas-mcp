@@ -14,8 +14,11 @@ import fs from "node:fs";
 import { createReadStream } from "node:fs";
 import { Zip, ZipPassThrough } from "fflate";
 
-import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
-import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
+import { productionSourceFps } from "@basketikun/canvas-agent/drama/production-subtitles";
+import { planJianyingSubtitles, subtitleIssueCsv, type SubtitleCalibration, type JianyingSubtitleReport } from "./jianying-subtitles.js";
+export { productionSourceFps, DEFAULT_SUBTITLE_FPS, productionSubtitleTracks, cuesToSrt, srtTimestamp,
+    type SubtitleCue, type SubtitleTrack } from "@basketikun/canvas-agent/drama/production-subtitles";
+export { buildJianyingCaptions, type ShotClipSpan, type SubtitleCalibration, type JianyingSubtitleReport } from "./jianying-subtitles.js";
 import { jianyingVideoSuffix, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
 
 // ---------------------------------------------------------------------------
@@ -433,159 +436,11 @@ console.log("下一步：把 " + here + " 整个文件夹复制到剪映草稿�
 }
 
 // ---------------------------------------------------------------------------
-// 字幕时间窗（移植自 web/src/lib/production-subtitles.ts）
-// ---------------------------------------------------------------------------
-
-type Row = Record<string, any>;
-const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Row[] : [];
-
-export type SubtitleCue = {
-    index: number;
-    timelineId: string;
-    shotId: string;
-    utteranceId: string;
-    speaker: string;
-    startFrame: number;
-    endFrame: number;
-    startSeconds: number;
-    endSeconds: number;
-    text: string;
-};
-export type SubtitleTrack = { timelineId: string; fps: number; cues: SubtitleCue[]; srt: string };
-export type SubtitleCalibration = {
-    version: number;
-    sourceHash: string;
-    tracks: Array<{ timelineId: string; cues: Array<{ text: string; startSeconds: number; endSeconds: number }> }>;
-    [key: string]: unknown;
-};
-
-/** 无帧率记录时的兜底；真实制作稿都写 fps_num/fps_den。 */
-export const DEFAULT_SUBTITLE_FPS = 24;
-
-export function productionSourceFps(source: unknown) {
-    const src = source && typeof source === "object" ? source as Row : {};
-    const numerator = Number(src.fps_num), denominator = Number(src.fps_den ?? 1);
-    return Number.isFinite(numerator) && numerator > 0 && Number.isFinite(denominator) && denominator > 0 ? numerator / denominator : DEFAULT_SUBTITLE_FPS;
-}
-
-export function srtTimestamp(seconds: number) {
-    const total = Math.max(0, Math.round(seconds * 1000));
-    const milliseconds = total % 1000, whole = Math.floor(total / 1000);
-    return `${String(Math.floor(whole / 3600)).padStart(2, "0")}:${String(Math.floor(whole / 60) % 60).padStart(2, "0")}:${String(whole % 60).padStart(2, "0")},${String(milliseconds).padStart(3, "0")}`;
-}
-
-export function cuesToSrt(cues: readonly Pick<SubtitleCue, "text" | "startSeconds" | "endSeconds">[]) {
-    if (!cues.length) return "";
-    return `${cues.map((cue, index) => `${index + 1}\n${srtTimestamp(cue.startSeconds)} --> ${srtTimestamp(cue.endSeconds)}\n${cue.text}\n`).join("\n")}\n`;
-}
-
-function subjectDisplayName(source: Row, subjectId: string): string {
-    const subjects = rows(source.subject_registry).concat(rows(source.subjects));
-    const found = subjects.find(item => String(item.id) === subjectId);
-    return String(found?.name || found?.label || subjectId || "");
-}
-
-/**
- * 台词字幕是制作稿既有台词的投影：每个 Shot 的 utterance_refs 窗口按 subjectShotWindows
- * 放到权威 Shot 时间线上，cue 文本是 ref 自身的切片。只支持 Subject Prompt Assembly v2。
- */
-export function productionSubtitleTracks(source: unknown): SubtitleTrack[] {
-    const src = source && typeof source === "object" ? source as Row : {};
-    if (!isSubjectPromptAssembly(src)) return [];
-    const fps = productionSourceFps(src);
-    const utterances = new Map(rows(src.utterances).map(utterance => [String(utterance.id), utterance]));
-    const windows = subjectShotWindows(src);
-    const timelineOrder = new Map(rows(src.ledger?.timelines).map((timeline, index) => [String(timeline.id), index]));
-    const cues: SubtitleCue[] = [];
-    for (const shot of rows(src.shots)) {
-        const window = windows.get(String(shot.id));
-        if (!window) continue;
-        for (const ref of rows(shot.utterance_refs)) {
-            const utterance = utterances.get(String(ref.utteranceId));
-            if (!utterance) continue;
-            const characters = Array.from(String(utterance.text ?? ""));
-            const textStart = Math.max(0, Math.min(characters.length, Number(ref.textStart ?? 0)));
-            const textEnd = Math.max(textStart, Math.min(characters.length, Number(ref.textEnd ?? characters.length)));
-            const text = characters.slice(textStart, textEnd).join("").trim();
-            if (!text) continue;
-            const startFrame = window.startFrame + Math.max(0, Number(ref.localStartFrame ?? 0));
-            const endFrame = Math.min(window.endFrame, window.startFrame + Number(ref.localEndFrame ?? 0));
-            if (!(endFrame > startFrame)) continue;
-            cues.push({
-                index: 0, timelineId: window.timelineId, shotId: String(shot.id), utteranceId: String(utterance.id),
-                speaker: String(utterance.speakerName || "").trim() || (utterance.speakerSubjectId ? subjectDisplayName(src, String(utterance.speakerSubjectId)) : ""),
-                startFrame, endFrame, startSeconds: startFrame / fps, endSeconds: endFrame / fps, text,
-            });
-        }
-    }
-    cues.sort((left, right) => (timelineOrder.get(left.timelineId) ?? Number.MAX_SAFE_INTEGER) - (timelineOrder.get(right.timelineId) ?? Number.MAX_SAFE_INTEGER)
-        || left.startFrame - right.startFrame || left.endFrame - right.endFrame || left.speaker.localeCompare(right.speaker));
-    const byTimeline = new Map<string, SubtitleCue[]>();
-    for (const cue of cues) byTimeline.set(cue.timelineId, [...(byTimeline.get(cue.timelineId) || []), cue]);
-    return [...byTimeline].map(([timelineId, timelineCues]) => {
-        const reindexed = timelineCues.map((cue, index) => ({ ...cue, index: index + 1 }));
-        return { timelineId, fps, cues: reindexed, srt: cuesToSrt(reindexed) };
-    });
-}
-
-/** calibration 是交付层叠加：sourceHash 不一致时绝不静默改时间线。 */
-export function effectiveCalibration(calibration: SubtitleCalibration | null | undefined, sourceHash: string): SubtitleCalibration | null {
-    if (!calibration || calibration.version !== 1 || calibration.sourceHash !== sourceHash) return null;
-    return calibration;
-}
-
-export type ShotClipSpan = { startUs: number; durationUs: number };
-
-/**
- * 把台词 cue 投影到剪映草稿的「拼接后」时间线。
- * 未校准：用 subjectShotWindows 把绝对帧窗减成段内局部帧，再叠加该段 clip 在草稿里的起点。
- * 已校准：cue 的秒数即为成片时间线（影策实际音频口径），直接映射并裁到成片总长。
- * 只投影被纳入（included）的段，跳过段的镜头不产生字幕。
- */
-export function buildJianyingCaptions(
-    source: unknown,
-    spans: Map<string, ShotClipSpan>,
-    calibration: SubtitleCalibration | null,
-    totalUs: number,
-): JianyingCaption[] {
-    const fps = productionSourceFps(source);
-    const captions: JianyingCaption[] = [];
-    if (calibration?.tracks?.length) {
-        for (const track of calibration.tracks) {
-            for (const cue of track.cues || []) {
-                const text = String(cue.text ?? "").trim();
-                const startUs = Math.round(Number(cue.startSeconds) * 1_000_000);
-                const endUs = Math.round(Number(cue.endSeconds) * 1_000_000);
-                const clipped = Math.min(endUs, totalUs) - startUs;
-                if (text && startUs >= 0 && clipped > 0) captions.push({ text, startUs, durationUs: clipped });
-            }
-        }
-        return captions.sort((a, b) => a.startUs - b.startUs);
-    }
-    const windows = subjectShotWindows(source && typeof source === "object" ? source as Row : {});
-    for (const track of productionSubtitleTracks(source)) {
-        for (const cue of track.cues) {
-            const span = spans.get(cue.shotId);
-            const window = windows.get(cue.shotId);
-            if (!span || !window) continue;
-            const origin = window.startFrame;
-            const localStart = Math.max(0, cue.startFrame - origin);
-            const localEnd = Math.max(0, cue.endFrame - origin);
-            const startUs = span.startUs + Math.round(localStart / fps * 1_000_000);
-            const endUs = Math.min(span.startUs + span.durationUs, span.startUs + Math.round(localEnd / fps * 1_000_000));
-            const durationUs = endUs - startUs;
-            if (durationUs > 0 && startUs >= 0 && startUs < totalUs) captions.push({ text: cue.text, startUs, durationUs });
-        }
-    }
-    return captions.sort((a, b) => a.startUs - b.startUs);
-}
-
-// ---------------------------------------------------------------------------
 // 导出计划与流式 ZIP
 // ---------------------------------------------------------------------------
 
 export type JianyingExportMedia = { path: string; filePath: string; bytes: number; fileName: string; sha256: string; storageKey: string;
-    targetId?: string; shotIds?: string[]; durationMs?: number; durationEstimated?: boolean; stale?: boolean };
+    targetId?: string; shotIds?: string[]; durationMs?: number; durationEstimated?: boolean; stale?: boolean; archivedSha256?: string | null };
 
 export type JianyingExportPlan = {
     preview: DramaJianyingDraftPreview;
@@ -595,6 +450,9 @@ export type JianyingExportPlan = {
     subtitleFiles: Record<string, string>;
     media: JianyingExportMedia[];
     captionCount: number;
+    captions?: JianyingCaption[];
+    subtitleByClip?: Record<string,JianyingCaption[]>;
+    subtitleReport?: JianyingSubtitleReport;
     calibrationApplied: boolean;
     warnings: string[];
     fileName: string;
@@ -603,7 +461,7 @@ export type JianyingExportPlan = {
 /** 把一集的可导出媒体读成占位符已替换的草稿 + 字幕计划；不写 ZIP、不访问用户本机草稿目录。 */
 export function makeJianyingExportPlan(input: {
     preview: DramaJianyingDraftPreview;
-    segments: Array<{ id?: string; shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; storageKey: string; mimeType?: string | null; width?: number | null; height?: number | null } | null }>;
+    segments: Array<{ id?: string; shotIds: string[]; resultStorageKey: string; title: string; media: { filePath: string; bytes: number; sha256?: string | null; archivedSha256?:string|null; storageKey: string; mimeType?: string | null; width?: number | null; height?: number | null } | null }>;
     source: unknown;
     sourceHash: string;
     title: string;
@@ -618,11 +476,8 @@ export function makeJianyingExportPlan(input: {
     const warnings: string[] = [];
     const fps = productionSourceFps(source);
     const clips: JianyingClip[] = [];
-    const windows = subjectShotWindows(source && typeof source === "object" ? source as Row : {});
-    const spans = new Map<string, ShotClipSpan>();
     const media: JianyingExportMedia[] = [];
     const indexDigits = Math.max(3, String(preview.segments.length).length);
-    let cursorUs = 0;
 
     preview.segments.forEach((seg, index) => {
         if (!seg.included) return;
@@ -643,29 +498,17 @@ export function makeJianyingExportPlan(input: {
             ...(m?.width ? { width: m.width } : {}),
             ...(m?.height ? { height: m.height } : {}),
         });
-        let offsetFrames = 0;
-        for (const id of segInput?.shotIds || []) {
-            const shotId = String(id), window = windows.get(shotId);
-            const frames = window ? window.endFrame - window.startFrame : 0;
-            if (!Number.isSafeInteger(frames) || frames <= 0) continue;
-            const startUs = Math.round(offsetFrames / fps * 1_000_000);
-            offsetFrames += frames;
-            const endUs = Math.min(durationUs, Math.round(offsetFrames / fps * 1_000_000));
-            if (endUs > startUs) spans.set(shotId, { startUs: cursorUs + startUs, durationUs: endUs - startUs });
-        }
         media.push({ path: `jianying/${name}/${JIANYING_MATERIALS_DIR}/${fileName}`, filePath: m.filePath, bytes: m.bytes,
-            fileName, sha256: String(m.sha256 || ""), storageKey, targetId: segInput.id,
+            fileName, sha256: String(m.sha256 || ""), archivedSha256:m.archivedSha256, storageKey, targetId: segInput.id,
             shotIds: [...segInput.shotIds], durationMs: seg.durationMs, durationEstimated: seg.durationEstimated, stale: seg.stale });
-        cursorUs += durationUs;
     });
 
     if (!clips.length) throw new JianyingExportBlockedError("没有可导出的视频段，请先生成或修复素材", "JIANYING_NO_SEGMENTS");
 
-    const availableCalibration = input.captions === false ? null : effectiveCalibration(input.calibration, input.sourceHash);
-    // 校准坐标来自未删段的成片；没有逐镜标识时不能用它给跳段后的草稿配字幕。
-    const calibration = preview.missingSegments ? null : availableCalibration;
-    if (availableCalibration && !calibration) warnings.push("草稿跳过了缺失片段，已按剪辑后的镜头顺序重新排台词时间");
-    const captions = input.captions === false ? [] : buildJianyingCaptions(source, spans, calibration, cursorUs);
+    const subtitles=planJianyingSubtitles(source,segments,preview.segments,{captions:input.captions,
+        sourceHash:input.sourceHash,calibration:input.calibration});
+    const captions=subtitles.captions;
+    warnings.push(...subtitles.warnings);
     const draft = buildJianyingDraft({
         name,
         width: input.width && input.height ? input.width : preview.canvas?.width ?? 1920,
@@ -680,10 +523,14 @@ export function makeJianyingExportPlan(input: {
 
     // 备用 SRT 和草稿字幕来自同一个剪辑时间轴，均排除被跳过的段。
     const subtitleFiles: Record<string, string> = draft.srt ? { "subtitles/main.srt": draft.srt } : {};
-    const calibrationApplied = Boolean(calibration?.tracks?.length);
+    if (input.captions!==false) {
+        subtitleFiles["subtitles/report.json"]=JSON.stringify(subtitles.report,null,2)+"\n";
+        if (subtitles.report.unresolvedLines||subtitles.report.excludedLines) subtitleFiles["subtitles/待核对台词.csv"]=subtitleIssueCsv(subtitles.report);
+    }
+    const calibrationApplied=subtitles.report.calibration==="applied";
 
     const fileName = `${safeDraftName(input.title || "剪映草稿", "draft", 80)}-剪映草稿-r${preview.availableSegments}-${preview.revision.slice(0, 8)}.zip`;
-    return { preview, name: draft.name, draft, subtitleFiles, media, captionCount: captions.length, calibrationApplied, warnings, fileName };
+    return { preview, name: draft.name, draft, subtitleFiles, media, captionCount: draft.stats.captions, captions, subtitleByClip:subtitles.byClip, ...(input.captions!==false?{subtitleReport:subtitles.report}:{}), calibrationApplied, warnings, fileName };
 }
 
 /** fflate 流式 ZIP 写入器：每个 chunk 直接交给 res.write，媒体按文件流逐段 push。 */
@@ -693,10 +540,15 @@ export class JianyingZipWriter {
     private resolveDone: () => void = () => undefined;
     private rejectDone: (error: Error) => void = () => undefined;
     private paused = false;
+    private aborted = false;
+    private activeStream?: ReturnType<typeof createReadStream>;
     private drainWaiters: Array<() => void> = [];
 
     constructor(private readonly write: (chunk: Uint8Array) => boolean | void) {
         this.done = new Promise<void>((resolve, reject) => { this.resolveDone = resolve; this.rejectDone = reject; });
+        // The socket may close while a media stream is paused. Install a
+        // rejection handler now; end() still observes the original rejection.
+        void this.done.catch(()=>undefined);
         this.archive = new Zip((error, chunk, final) => {
             if (error) { this.rejectDone(error); return; }
             if (chunk?.length) {
@@ -710,6 +562,7 @@ export class JianyingZipWriter {
     }
 
     addBytes(path: string, data: Uint8Array) {
+        this.assertActive();
         const file = new ZipPassThrough(path);
         this.archive.add(file);
         file.push(data, true);
@@ -726,15 +579,27 @@ export class JianyingZipWriter {
         for (const waiter of waiters) waiter();
     }
 
+    private assertActive() { if(this.aborted)throw new Error("ZIP 写入已终止"); }
     async addFile(path: string, filePath: string, expected?: { bytes: number; sha256: string }) {
+        this.assertActive();
         const file = new ZipPassThrough(path);
         this.archive.add(file);
         const hash = crypto.createHash("sha256");
         let bytes = 0;
-        for await (const chunk of createReadStream(filePath)) {
-            hash.update(chunk as Buffer); bytes += (chunk as Buffer).length;
-            if (this.paused) await new Promise<void>(resolve => this.drainWaiters.push(resolve));
-            file.push(Uint8Array.from(chunk as Buffer), false);
+        const stream=this.activeStream=createReadStream(filePath);
+        try {
+            for await (const chunk of stream) {
+                hash.update(chunk as Buffer); bytes += (chunk as Buffer).length;
+                if (this.paused) await new Promise<void>(resolve => this.drainWaiters.push(resolve));
+                this.assertActive();
+                file.push(Uint8Array.from(chunk as Buffer), false);
+            }
+            this.assertActive();
+        } catch(error) {
+            this.assertActive();
+            throw error;
+        } finally {
+            if(this.activeStream===stream)this.activeStream=undefined;
         }
         const actual = hash.digest("hex");
         if (expected && (bytes !== expected.bytes || /^[a-f0-9]{64}$/i.test(expected.sha256) && actual !== expected.sha256.toLowerCase())) {
@@ -748,18 +613,22 @@ export class JianyingZipWriter {
     }
 
     async end() {
-        this.archive.end();
+        if(!this.aborted)this.archive.end();
         await this.done;
     }
 
     terminate() {
+        if(this.aborted)return;
+        this.aborted=true;
+        this.resume();
+        this.activeStream?.destroy();
         this.archive.terminate();
         this.rejectDone(new Error("ZIP 写入已终止"));
     }
 }
 
 /** 把完整导出计划写进 ZIP：草稿文件 → 字幕 → 媒体流 → manifest。 */
-export async function writeJianyingExport(plan: JianyingExportPlan, writer: JianyingZipWriter) {
+export async function writeJianyingExport(plan: JianyingExportPlan, writer: JianyingZipWriter, deliveryManifest?: unknown) {
     for (const [fileName, content] of Object.entries(plan.draft.files)) {
         writer.addText(`jianying/${plan.draft.name}/${fileName}`, content);
     }
@@ -779,15 +648,20 @@ export async function writeJianyingExport(plan: JianyingExportPlan, writer: Jian
             missingSegments: plan.preview.missingSegments, staleSegments: plan.preview.staleSegments,
             captionCount: plan.preview.captionCount, mediaBytes: plan.preview.mediaBytes,
         },
-        media: plan.media.map(item => ({ path: item.path, storageKey: item.storageKey, sha256: exportedDigests.get(item.path),
-            archivedSha256: /^[a-f0-9]{64}$/i.test(item.sha256) ? item.sha256 : null,
-            archiveVerified: /^[a-f0-9]{64}$/i.test(item.sha256) && exportedDigests.get(item.path) === item.sha256.toLowerCase(),
+        media: plan.media.map(item => {
+            const archived=item.archivedSha256===undefined?item.sha256:item.archivedSha256;
+            return { path: item.path, storageKey: item.storageKey, sha256: exportedDigests.get(item.path),
+            archivedSha256: archived&&/^[a-f0-9]{64}$/i.test(archived) ? archived : null,
+            archiveVerified: !!archived&&/^[a-f0-9]{64}$/i.test(archived) && exportedDigests.get(item.path) === archived.toLowerCase(),
             bytes: item.bytes, targetId: item.targetId, shotIds: item.shotIds, durationMs: item.durationMs,
-            durationEstimated: item.durationEstimated, inputOutdated: item.stale })),
-        subtitles: { captionCount: plan.captionCount, calibrated: plan.calibrationApplied },
+            durationEstimated: item.durationEstimated, inputOutdated: item.stale }; }),
+        subtitles: { captionCount: plan.captionCount, calibrated: plan.calibrationApplied,
+            ...(plan.subtitleReport?{report:plan.subtitleReport}:{}) },
+        ...(deliveryManifest!==undefined?{delivery:deliveryManifest}:{}),
         warnings: [...plan.warnings, ...plan.preview.warnings],
     };
     writer.addText("manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+    if (deliveryManifest!==undefined) writer.addText("delivery-manifest.json",JSON.stringify(deliveryManifest,null,2)+"\n");
     writer.addText("README.txt", [
         plan.draft.name,
         `revision ${plan.preview.revision}`,

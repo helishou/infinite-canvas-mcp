@@ -75,11 +75,11 @@ export function episodeFinalMatches(db: Pick<BackendDatabase, "db">, episodeId: 
     return row?.canvas_id === canvasId && (row.final_resource || previousDraftKey) === previousKey;
 }
 
-export function writeArchivedFinal(db: Pick<BackendDatabase, "db" | "getMediaFile" | "setEpisodeFinalResource">, episodeId: string, storageKey: string, taskId?: string) {
+export function writeArchivedFinal(db: Pick<BackendDatabase, "db" | "getMediaFile" | "setEpisodeFinalResource">, episodeId: string, storageKey: string, taskId?: string, subtitleSrt?:string) {
     const media = db.getMediaFile(storageKey);
     const file = media && statSync(media.filePath, { throwIfNoEntry: false });
     if (!file?.isFile() || !media?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== media.bytes) throw new Error("成片未完整归档，已保留当前版本");
-    db.setEpisodeFinalResource(episodeId, { storageKey, stale: false });
+    db.setEpisodeFinalResource(episodeId, { storageKey, stale: false, ...(subtitleSrt!==undefined?{subtitleSrt}:{}) });
     recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey, taskId });
 }
 

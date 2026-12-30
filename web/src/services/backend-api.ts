@@ -1121,17 +1121,46 @@ export type DramaJianyingDraftPreview = {
     durationMs: number; mediaBytes: number; captionCount: number;
     canvas?: { width: number; height: number };
     segments: DramaJianyingSegmentPreview[]; warnings: string[];
+    subtitleReport?: JianyingSubtitleReport;
 };
+export type JianyingSubtitleReport = {
+    sourceLines:number; matchedLines:number; timedLines:number; unresolvedLines:number; excludedLines:number; crossShotLines:number;
+    cueCount:number; calibratedCues:number; calibration:"none"|"applied"|"rejected"; calibrationReason?:string;
+    lines:Array<{id:string;shotId:string;speaker:string;text:string;status:"timed"|"partial"|"unresolved"|"excluded";reason?:string;targetIds:string[]}>;
+};
+export type JianyingDeliveryHistory = {deliveryId:string;episodeId:string;productionRevision:number;createdAt:string;completedAt:string;mode:"zip"|"local_import"|"incremental";clips:number;captions:number;mediaBytes:number;status:"exported";details?:{name?:string;deliveryVersion?:number}};
+export type JianyingDeliveryClip = {targetId:string;order:number;storageKey:string;sha256:string;durationMs:number;filename:string;inputOutdated:boolean};
+export type JianyingDeliveryChange = {
+    targetId:string;kind:"added"|"removed"|"unavailable"|"video_replaced"|"unchanged";
+    previous:JianyingDeliveryClip|null;current:JianyingDeliveryClip|null;durationDeltaMs:number|null;reordered:boolean;timelineShiftMs:number|null;
+    subtitleChanged:boolean;localSubtitleChanged:boolean;inputOutdated:boolean;material:"new"|"reuse"|"none";mappedTargetIds:string[];warnings:string[];
+};
+export type JianyingDeliveryPreview={manifest:{deliveryId:string;episodeId:string;productionRevision:number};revision:string;changes:JianyingDeliveryChange[];subtitleChanged:boolean;addedMediaBytes:number;warnings:string[];
+    summary:{newClips:number;removedClips:number;unavailableClips:number;replacedClips:number;unchangedClips:number;subtitleOnlyClips:number;reorderedClips:number;newVideoFiles:number}};
+export type JianyingDeliveryInput=JianyingExportInput&{baselineId?:string;baseline?:unknown;deliveryRevision?:string;mode?:"zip"|"local_import"|"incremental"};
+export function fetchJianyingDeliveryHistory(target:ProductionTarget){
+    return request<{ok:boolean;deliveries:JianyingDeliveryHistory[]}>("GET",`${productionPath(target)}/jianying/deliveries`);
+}
+export function previewJianyingDelivery(target:ProductionTarget,input:JianyingDeliveryInput){
+    return request<JianyingDeliveryPreview & {ok:boolean;preflightRevision:string;preview:DramaJianyingDraftPreview}>("POST",`${productionPath(target)}/jianying/delivery-preview`,input);
+}
+export function exportJianyingIncremental(target:ProductionTarget,input:JianyingDeliveryInput) {
+    return downloadJianyingZip(target,input,"delivery-incremental");
+}
 export function previewJianyingDraft(target: ProductionTarget, input: { draftRoot?: string; captions?: boolean } = {}) {
     return request<{ ok: boolean; preview: DramaJianyingDraftPreview }>("POST", `${productionPath(target)}/jianying/preflight`, input);
 }
 export type JianyingExportInput = {
     draftRoot?: string; captions?: boolean; revision?: string;
     allowIncomplete?: boolean; allowStale?: boolean; width?: number; height?: number;
+    includeStoryboard?:boolean;includeReviewReport?:boolean;includeFinalPreview?:boolean;
 };
 /** 真导出：草稿在服务端构建并流式返回 ZIP；revision 由 preflight 返回，下载时后端现场复核（不一致 409）。 */
-export async function exportJianyingDraft(target: ProductionTarget, input: JianyingExportInput = {}): Promise<Blob> {
-    const path = `${productionPath(target)}/jianying/export`;
+export async function exportJianyingDraft(target: ProductionTarget, input: JianyingDeliveryInput = {}): Promise<Blob> {
+    return downloadJianyingZip(target,input,"export");
+}
+async function downloadJianyingZip(target:ProductionTarget,input:JianyingDeliveryInput,operation:"export"|"delivery-incremental"):Promise<Blob>{
+    const path = `${productionPath(target)}/jianying/${operation}`;
     const token = getBackendTokenShared();
     const backendUrl = getBackendUrl().replace(/\/$/, "");
     const url = `${backendUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
@@ -1152,10 +1181,10 @@ export async function exportJianyingDraft(target: ProductionTarget, input: Jiany
 export type JianyingLocalImportResult = {
     name: string; folder: string; draftId: string; clips: number; captions: number;
     durationUs: number; mediaBytes: number; cover: boolean; registered: boolean;
-    replacedExisting: boolean; backupFolder?: string; warnings: string[];
+    replacedExisting: boolean; backupFolder?: string; warnings: string[]; deliveryVersion?:number;
 };
 /** 一键导入剪映：后端直接把草稿写进本机剪映草稿目录并登记本地草稿列表；需 Backend 与剪映在同一台电脑。 */
-export function importJianyingDraftLocal(target: ProductionTarget, input: JianyingExportInput = {}) {
+export function importJianyingDraftLocal(target: ProductionTarget, input: JianyingDeliveryInput = {}) {
     return request<{ ok: boolean; result: JianyingLocalImportResult }>("POST", `${productionPath(target)}/jianying/import`, input);
 }
 export type ProductionContinuity = { owner: { kind: "canvas" | "episode" | "scene"; id: string }; snapshot: "draft" | "published"; revision: number; publishedVersion: number; sourceHash?: string | null; runtime?: Record<string, unknown> | null; status: "missing" | "unchecked" | "diagnosticOnly" | "stale" | "blocked" | "unresolved" | "passed" | "partial"; coverageStatus: string; semanticDiscovery: "not_performed"; checkedAt: string | null; diagnostics: { total: number; blocked: number; unresolved: number }; items: unknown[]; total: number; nextCursor: string | null; report?: Record<string, any> };

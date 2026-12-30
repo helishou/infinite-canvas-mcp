@@ -19,7 +19,7 @@ import {
     type RecoveryPlan,
 } from "./director-source-migration.js";
 import { classifyDirectorStorageRow } from "./director-storage-inspection.js";
-import { readRawProject } from "../stores/canvas-project-storage.js";
+import { readRawProject, withProjectRead } from "../stores/canvas-project-storage.js";
 export { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
@@ -116,6 +116,11 @@ import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { mediaReadable, planJianyingDraftPreview, JIANYING_ARCHIVE_MAX_BYTES, type JianyingPreflightSegmentInput, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
 import { JianyingRevisionConflictError, JianyingExportBlockedError, makeJianyingExportPlan, type JianyingExportPlan, type SubtitleCalibration } from "./jianying-export.js";
 import { importJianyingDraftLocal, type JianyingLocalImportResult } from "./jianying-local-import.js";
+import { prepareJianyingDelivery, recordJianyingDelivery, getJianyingDelivery, listJianyingDeliveries, type JianyingDeliveryMode, type JianyingDeliveryManifest, type JianyingDeliveryComparison } from "./jianying-delivery.js";
+import { auditDirectorPrompts } from "./director-prompt-audit.js";
+import { finalTechnicalProof, finalClipManifest, sequenceConcatMatches } from "./final-compose-guards.js";
+import { resolveSelectedFinalSelection } from "./final-composer.js";
+import { jianyingVideoSuffix } from "./jianying-preflight.js";
 import { productionSceneCreationOperations } from "./production-scene-nodes.js";
 import { listArchivedDirectorScenes } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
@@ -175,6 +180,15 @@ function isLocalClipSourcePatch(op: ProductionOperation, shotIds: ReadonlySet<st
             .some(field => Object.hasOwn(op.patch, field));
 }
 
+type JianyingHandoffInput = {
+    draftRoot?:string; captions?:boolean; revision?:string;
+    allowIncomplete?:boolean; allowStale?:boolean; width?:number; height?:number;
+    calibration?:SubtitleCalibration|null;
+    baselineId?:string; baseline?:unknown; mode?:JianyingDeliveryMode; deliveryRevision?:string;
+    includeStoryboard?:boolean; includeReviewReport?:boolean; includeFinalPreview?:boolean;
+};
+type JianyingPackageMedia = { path:string; filePath:string; bytes:number; sha256:string };
+type JianyingHandoff = JianyingDeliveryComparison & {extraFiles:Record<string,string>;extraMedia:JianyingPackageMedia[];packagePlan:{files:Array<{path:string;bytes:number;sha256:string}>;media:Array<Omit<JianyingPackageMedia,"filePath">>;options:boolean[]}};
 export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
 export type DirectorStorageMigrationOptions = { expectedCanvasRevision?: number | null };
 export type DirectorStorageRecoveryDocument = RecoveryPlan;
@@ -6447,8 +6461,8 @@ export class EpisodeProductionService {
      * 真预检（对齐影策 planDramaJianyingDraft）的共用计划：只读制作稿 + 画布 H3 段 +
      * media_files 元数据 + 首字节。revision 是交付内容指纹，供下载端复核。
      */
-    private jianyingPlan(id: string, input: { draftRoot?: string; captions?: boolean }) {
-        const current = this.get(id);
+    private jianyingPlan(id: string, input: { draftRoot?: string; captions?: boolean; calibration?:SubtitleCalibration|null }) {
+        const current = this.getForRead(id);
         const draft = current.draft;
         const director = draft.director;
         const source = director ? record(director.source) : {};
@@ -6500,12 +6514,27 @@ export class EpisodeProductionService {
             const shotFrames = shotIds.reduce((sum, shotId) => sum + Number(shotById.get(shotId)?.duration_frames || 0), 0);
             const estimatedDurationMs = clipDurationMs > 0 ? clipDurationMs : shotFrames / fps * 1000;
             const media = resultStorageKey ? this.db.getMediaFile(resultStorageKey) : null;
+            // Exact producing/inherited/adopted selection evidence is shared with
+            // composition. Preserve compatible old user imports, but never allow
+            // foreign logs without durable proof. Oversized media is rejected by
+            // the existing limit before any whole-file digest scan.
+            let provenanceBlocked:string|undefined;
+            if (this.ownerKind==="episode"&&canvasId&&clip&&media&&media.bytes<=JIANYING_ARCHIVE_MAX_BYTES && resultStorageKey) {
+                const provenance=selectedClipProvenance(this.db,{episodeId:id,projectId:canvasId,targetId:segId,
+                    nodeId:target?.nodeId??String(legacyNode?.id??""),segmentId:target?.segmentId??String(clip.id??""),clip});
+                if(!provenance.eligible)provenanceBlocked=provenance.reason??"unverified";
+            }
+            const readable=Boolean(media&&mediaReadable(media.filePath,media.bytes));
+            const actualDigest=media&&readable&&media.bytes<=JIANYING_ARCHIVE_MAX_BYTES&&!provenanceBlocked
+                ? selectedVideoArchiveDigest(media):null;
+            if(media&&readable&&media.bytes<=JIANYING_ARCHIVE_MAX_BYTES&&!actualDigest&&!provenanceBlocked)
+                provenanceBlocked="archive_invalid";
             const title = String(authored?.title || shots.map(shot => shot.title).filter(Boolean).join(" / ") || `第 ${position + 1} 段`);
             return {
-                id: segId, title, shotIds, estimatedDurationMs, resultStorageKey, stale, ambiguousResult,
+                id: segId, title, shotIds, estimatedDurationMs, resultStorageKey, stale, ambiguousResult, provenanceBlocked,
                 media: media ? { storageKey: media.storageKey, filePath: media.filePath, mimeType: media.mimeType,
-                    bytes: media.bytes, durationMs: media.durationMs, sha256: media.sha256, width: media.width, height: media.height } : null,
-                readable: Boolean(media && mediaReadable(media.filePath, media.bytes)),
+                    bytes: media.bytes, durationMs: media.durationMs, sha256: actualDigest||media.sha256, archivedSha256:media.sha256||null, width: media.width, height: media.height } : null,
+                readable,
             };
         });
 
@@ -6514,38 +6543,41 @@ export class EpisodeProductionService {
             sourceHash: String(director?.sourceHash || ""),
             productionRevision: current.revision,
             draftRoot: input.draftRoot,
-            captions: input.captions,
+            captions: input.captions!==false,
             segments,
             source: director ? director.source : undefined,
             aspectRatio: draft.settings?.videoAspectRatio,
+            calibration: input.calibration,
         });
-        return { preview, segments, draft, source, director };
+        return { preview, segments, draft, source, director, current };
     }
 
-    previewJianyingDraft(id: string, input: { draftRoot?: string; captions?: boolean } = {}): DramaJianyingDraftPreview {
-        return this.jianyingPlan(id, input).preview;
+    previewJianyingDraft(id: string, input: { draftRoot?: string; captions?: boolean;calibration?:SubtitleCalibration|null } = {}): DramaJianyingDraftPreview {
+        const linked=this.linked(id); if(linked)return linked.service.previewJianyingDraft(linked.id,input);
+        return withProjectRead(this.db.db,()=>this.jianyingPlan(id,input).preview);
     }
 
     /**
      * 真导出准备（对齐影策 PrepareDramaJianyingDraft）：重跑 plan，用 revision 做 409 防篡改，
      * 按 allowIncomplete / allowStale 放行，再装配草稿文件 + 字幕计划。不写 ZIP、不写用户本机草稿目录。
      */
-    prepareJianyingExport(id: string, input: {
-        draftRoot?: string; captions?: boolean; revision?: string;
-        allowIncomplete?: boolean; allowStale?: boolean; width?: number; height?: number;
-        calibration?: SubtitleCalibration | null;
-    }): JianyingExportPlan {
-        const { preview, segments, source, director } = this.jianyingPlan(id, { draftRoot: input.draftRoot, captions: input.captions });
+    prepareJianyingExport(id:string,input:JianyingHandoffInput):JianyingExportPlan {
+        const linked=this.linked(id);if(linked)return linked.service.prepareJianyingExport(linked.id,input);
+        return withProjectRead(this.db.db,()=>this.prepareJianyingPlan(id,input).plan);
+    }
+
+    private prepareJianyingPlan(id:string,input:JianyingHandoffInput,previewOnly=false) {
+        const { preview, segments, source, director,current } = this.jianyingPlan(id, { draftRoot: input.draftRoot, captions: input.captions!==false,calibration:input.calibration });
         // 影策 :201-203：下载时 revision 与现场重算的交付指纹不一致 ⇒ 409，拒绝导出。
         if (typeof input.revision === "string" && input.revision && input.revision !== preview.revision) {
             throw new JianyingRevisionConflictError(input.revision, preview.revision);
         }
-        if (preview.missingSegments > 0 && input.allowIncomplete !== true) {
+        if (!previewOnly && preview.missingSegments > 0 && input.allowIncomplete !== true) {
             throw new JianyingExportBlockedError(
                 `预检发现 ${preview.missingSegments} 个不可导出段；请确认跳过后重试（allowIncomplete=true）`,
                 "JIANYING_INCOMPLETE_BLOCKED", { missingSegments: preview.missingSegments });
         }
-        if (preview.staleSegments > 0 && input.allowStale !== true) {
+        if (!previewOnly && preview.staleSegments > 0 && input.allowStale !== true) {
             throw new JianyingExportBlockedError(
                 `预检发现 ${preview.staleSegments} 个旧版本段；请确认使用后重试（allowStale=true）`,
                 "JIANYING_STALE_BLOCKED", { staleSegments: preview.staleSegments });
@@ -6557,24 +6589,127 @@ export class EpisodeProductionService {
                 "JIANYING_ARCHIVE_TOO_LARGE", { mediaBytes: preview.mediaBytes, limit: JIANYING_ARCHIVE_MAX_BYTES });
         }
         const title = String((this.db.getDramaEpisode(id) as { title?: string } | null)?.title || `episode-${id}`);
-        return makeJianyingExportPlan({
+        const plan=makeJianyingExportPlan({
             preview, segments, source, sourceHash: String(director?.sourceHash || ""), title,
-            draftRoot: input.draftRoot, captions: input.captions, width: input.width, height: input.height, calibration: input.calibration,
+            draftRoot: input.draftRoot, captions: input.captions!==false, width: input.width, height: input.height, calibration: input.calibration,
         });
+        return {plan,sourceTargetIds:segments.map(s=>s.id),current};
+    }
+
+    /** The standalone canvas route is allowed to export a legacy full package,
+     * but an episode delivery has stable history ownership. Linked canvases
+     * always resolve to the canonical episode ID before preparing/recording. */
+    prepareJianyingHandoff(id:string,input:JianyingHandoffInput,previewOnly=false):JianyingHandoff {
+        const linked=this.linked(id);if(linked)return linked.service.prepareJianyingHandoff(linked.id,input,previewOnly);
+        if(this.ownerKind!=="episode")throw new JianyingExportBlockedError("增量交付仅支持正式分集","JIANYING_DELIVERY_INVALID");
+        return withProjectRead(this.db.db,()=>{
+            const {plan,sourceTargetIds,current}=this.prepareJianyingPlan(id,input,previewOnly);
+            if(input.baseline!=null&&input.baselineId)throw new JianyingExportBlockedError("上次交付只可选择一种清单来源","JIANYING_DELIVERY_INVALID");
+            const baseline=input.baselineId?getJianyingDelivery(this.db,id,input.baselineId):input.baseline;
+            if(input.baselineId&&!baseline)throw new JianyingExportBlockedError("找不到本集对应的交付清单","JIANYING_DELIVERY_NOT_FOUND");
+            const mode=input.mode??(baseline?"incremental":"zip");
+            if(mode!=="zip"&&(input.includeStoryboard||input.includeReviewReport||input.includeFinalPreview))
+                throw new JianyingExportBlockedError("附加制作报告仅支持完整 ZIP","JIANYING_DELIVERY_INVALID");
+            const delivery=prepareJianyingDelivery(plan,{episodeId:id,productionRevision:current.revision,sourceTargetIds,
+                captions:input.captions!==false,baseline,mode});
+            const extraFiles:Record<string,string>={},extraMedia:JianyingPackageMedia[]=[];
+            if (input.includeStoryboard) {
+                const value=(v:unknown)=>String(v??"").replace(/"/g,'""');
+                const csvCell=(v:unknown)=>{const text=value(v);return '"'+(/^[=+\-@\t\r]/.test(text)?"'":"")+text+'"';};
+                const groups=new Map(current.draft.clipGroups.flatMap(group=>group.shotIds.map(shotId=>[shotId,group.id] as const)));
+                const rows=[["镜头 ID","剧情段 ID","镜头标题","画面","机位","计划时长秒"],...current.draft.shots.map(shot=>
+                    [shot.id,groups.get(shot.id),shot.title,shot.visual,shot.camera,shot.duration])];
+                extraFiles["制作资料/分镜表.csv"]="\uFEFF"+rows.map(row=>row.map(csvCell).join(",")).join("\r\n")+"\r\n";
+                extraFiles["制作资料/剧本.md"]=["# "+plan.name,"",...current.draft.scenes.flatMap(scene=>[
+                    "## "+(scene.heading||scene.id),"",...scene.blocks.flatMap(block=>[(block.kind==="dialogue"?"**"+(block.speaker||"人物")+"**":"动作"),block.text,""])] )].join("\n");
+            }
+            if (input.includeReviewReport) {
+                const reportHeader = {scope:"current_selected_media",episodeId:id,productionRevision:current.revision,
+                    note:"只读已存证据。抽样观察不是整段动作验收，未回听的对白不能标记通过；未调用审片或语音模型。"};
+                try {
+                    const audit=auditDirectorPrompts(this,id,delivery.manifest.clips.map(clip=>clip.targetId));
+                    const byTarget=new Map(delivery.manifest.clips.map(clip=>[clip.targetId,clip]));
+                    const clips=audit.clips.map(clip=>{
+                        const selected=byTarget.get(clip.targetId),matches=!!selected&&clip.selectedVideo?.sha256===selected.sha256&&clip.selectedVideo?.storageKey===selected.storageKey;
+                        return {targetId:clip.targetId,shotIds:clip.shotIds,sha256:selected?.sha256,reviewScope:matches?clip.reviewScope:null,
+                            visualReview:matches?clip.visualReview:"not_reviewed",visualReceipt:matches?clip.visualReceipt:null,
+                            modelObservation:matches?clip.modelObservation:null,technicalIssues:clip.issues,
+                            dialogueStatus:"not_included",note:"对白回听证据请在对应片段核对，本报告不调用语音模型"};
+                    });
+                    const continuity=audit.continuity.filter(edge=>byTarget.get(edge.leftTargetId)?.sha256===edge.left?.sha256&&byTarget.get(edge.rightTargetId)?.sha256===edge.right?.sha256);
+                    extraFiles["审片报告/质量证据.json"]=JSON.stringify({...reportHeader,clips,continuity},null,2)+"\n";
+                } catch {
+                    extraFiles["审片报告/质量证据.json"]=JSON.stringify({...reportHeader,clips:delivery.manifest.clips.map(clip=>({targetId:clip.targetId,sha256:clip.sha256,visualReview:"not_reviewed",dialogueStatus:"not_included"})),reason:"当前审片证据不可读取"},null,2)+"\n";
+                    delivery.warnings.push("未能读取当前审片证据，仅导出未核对标记");
+                }
+            }
+            if (input.includeFinalPreview) {
+                try {
+                    const episode=this.db.getDramaEpisode(id);
+                    const final=current.draft.director?.workflow.finalResource as Record<string,any>|undefined;
+                    const key=String(final?.storageKey||"");
+                    const media=key?this.db.getMediaFile(key):null;
+                    const selection=resolveSelectedFinalSelection(id,current,episode?.canvasId?this.db.getCanvasProject(episode.canvasId):null,this.db);
+                    const exact=selection.clips.length===delivery.manifest.clips.length&&selection.clips.every((clip,i)=>{
+                        const item=delivery.manifest.clips[i];return clip.targetId===item.targetId&&clip.storageKey===item.storageKey&&Math.round(clip.duration*1000)===item.durationMs;
+                    });
+                    const task=final?.taskId?this.db.getTask(String(final.taskId)):null;
+                    const proof=finalTechnicalProof(task,media);
+                    const digest=media&&media.sha256&&media.bytes<=JIANYING_ARCHIVE_MAX_BYTES?selectedVideoArchiveDigest(media):null;
+                    if(!key||!final||!media||!digest||!proof||selection.reason||!exact||final.stale===true
+                        || (episode?.finalResource&&episode.finalResource!==key)
+                        || JSON.stringify(finalClipManifest(selection.clips))!==JSON.stringify(final.clipManifest)
+                        || !sequenceConcatMatches(task,key,selection.clips)
+                        || !mediaReadable(media.filePath,media.bytes)||!jianyingVideoSuffix(media))
+                        throw new Error("成片未通过交付证据校验");
+                    if(plan.preview.mediaBytes+media.bytes>JIANYING_ARCHIVE_MAX_BYTES)throw new Error("完整包超过大小上限");
+                    extraMedia.push({path:"预览成片/episode."+jianyingVideoSuffix(media),filePath:media.filePath,bytes:media.bytes,sha256:digest});
+                }catch {
+                    delivery.warnings.push("所选整集预览未取得匹配现行选片的完整成片证据或超出包体限制，本包未附预览成片");
+                }
+            }
+            // Bind optional extras to the same preview revision. Include their
+            // exact bytes only in the explicit full ZIP mode.
+            const packagePlan={ files:Object.entries(extraFiles).map(([path,text])=>({path,bytes:Buffer.byteLength(text),sha256:crypto.createHash("sha256").update(text).digest("hex")})),
+                media:extraMedia.map(({filePath:_,...item})=>item), options:[!!input.includeStoryboard,!!input.includeReviewReport,!!input.includeFinalPreview] };
+            if(packagePlan.options.some(Boolean)) {
+                delivery.revision=crypto.createHash("sha256").update(JSON.stringify([delivery.revision,packagePlan])).digest("hex");
+            }
+            if(input.deliveryRevision&&input.deliveryRevision!==delivery.revision)throw new JianyingRevisionConflictError(input.deliveryRevision,delivery.revision);
+            return {...delivery,extraFiles,extraMedia,packagePlan};
+        });
+    }
+    jianyingDeliveryHistory(id:string) {
+        const owner=this.ownerIdentity(id);
+        if(owner.kind!=="episode")return [];
+        this.episodeInfo(id);
+        return listJianyingDeliveries(this.db,owner.id);
+    }
+    jianyingDeliveryManifest(id:string,deliveryId:string) {
+        const owner=this.ownerIdentity(id);
+        if(owner.kind!=="episode")return null;
+        this.episodeInfo(id);
+        return getJianyingDelivery(this.db,owner.id,deliveryId);
+    }
+    recordJianyingHandoff(manifest:JianyingDeliveryManifest,details?:{name?:string;draftId?:string;deliveryVersion?:number}) {
+        return recordJianyingDelivery(this.db,manifest,manifest.mode,details);
     }
 
     /**
      * 一键导入剪映：与 ZIP 导出共用同一套准备闸门（预检 / revision 409 / 放行项 / 8GB 上限 / 素材可读性），
      * 之后直接把草稿文件 + materials + 封面写进本机剪映草稿目录，并登记 root_meta_info.json，
-     * 重新打开剪映即可在本地草稿列表看到（需要 Backend 与剪映在同一台电脑）。旧同名草稿先备份再替换。
+     * 重新打开剪映即可在本地草稿列表看到（需要 Backend 与剪映在同一台电脑）。每次创建独立版本，旧精剪草稿保留。
      */
-    importJianyingDraftLocal(id: string, input: {
-        draftRoot?: string; captions?: boolean; revision?: string;
-        allowIncomplete?: boolean; allowStale?: boolean; width?: number; height?: number;
-        calibration?: SubtitleCalibration | null;
-    }): JianyingLocalImportResult {
-        const plan = this.prepareJianyingExport(id, input);
-        return importJianyingDraftLocal(plan, { backupRoot: this.jianyingImportBackupRoot() });
+    importJianyingDraftLocal(id: string, input:JianyingHandoffInput): JianyingLocalImportResult & {deliveryId?:string;manifest?:JianyingDeliveryManifest} {
+        const linked=this.linked(id);if(linked)return linked.service.importJianyingDraftLocal(linked.id,input);
+        if(this.ownerKind!=="episode")return importJianyingDraftLocal(this.prepareJianyingExport(id,input),{backupRoot:this.jianyingImportBackupRoot()});
+        if(input.baselineId||input.baseline!=null)throw new JianyingExportBlockedError("新建草稿不能使用增量清单","JIANYING_DELIVERY_INVALID");
+        const delivery=this.prepareJianyingHandoff(id,{...input,mode:"local_import"});
+        const result=importJianyingDraftLocal(delivery.plan,{backupRoot:this.jianyingImportBackupRoot()});
+        if(!result.registered)throw new JianyingExportBlockedError("草稿尚未登记，不记录成功交付","JIANYING_DELIVERY_INVALID");
+        this.recordJianyingHandoff(delivery.manifest,{name:result.name,draftId:result.draftId,
+            deliveryVersion:(result as JianyingLocalImportResult & {deliveryVersion?:number}).deliveryVersion});
+        return {...result,deliveryId:delivery.manifest.deliveryId,manifest:delivery.manifest};
     }
 
     /** 一键导入的旧草稿 / 剪映索引备份目录：放数据目录，不污染剪映草稿目录本身。 */
