@@ -10,6 +10,9 @@ export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
             const t = db.getTaskTombstone(id);
             return t ? { taskId: t.taskId, terminalStatus: t.terminalStatus, prunedAt: t.prunedAt } : null;
         },
+        folderAdmission: id=>db.folderAdmission(id),
+        reserveFolderAdmission: (...args)=>db.reserveFolderAdmission(...args),
+        closeFolderAdmission: (...args)=>db.closeFolderAdmission(...args),
         list: (filter) => db.listTasks(filter),
         listParkedVideoReviewIds: (afterId, limit) => db.listParkedVideoReviewIds(afterId, limit),
         modelUsage: () => db.listCanvasTaskModelUsage(),

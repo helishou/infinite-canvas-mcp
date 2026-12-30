@@ -194,6 +194,9 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         app.post(base+"/:sessionId/run",async(req,res)=>{
             try{res.status(201).json({ok:true,...await execution.run(load(sessionOf(req),true),folderRunInput.parse(req.body))});}catch(error){handle(res,error);}
         });
+        app.post(base+"/:sessionId/close-unsubmitted",(req,res)=>{
+            try{res.json({ok:true,...execution.closeUnsubmitted(load(sessionOf(req),true),folderAttemptInput.parse(req.body)),mediaSubmitted:false});}catch(error){handle(res,error);}
+        });
         app.post(base+"/:sessionId/reclaim",async(req,res)=>{
             try{res.json({ok:true,...await execution.reclaim(load(sessionOf(req),true),folderAttemptInput.parse(req.body))});}catch(error){handle(res,error);}
         });

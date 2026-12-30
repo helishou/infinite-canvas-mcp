@@ -1015,3 +1015,24 @@ CREATE TABLE IF NOT EXISTS director_source_migrations (
 );
 CREATE INDEX IF NOT EXISTS idx_director_source_migrations_owner ON director_source_migrations(owner_kind, owner_id, created_at);
 `;
+
+
+/** Local folder attempt admission fence. Append-only identities survive task
+ * pruning; SQL triggers serialize close vs task creation even across processes. */
+export const FOLDER_ADMISSION_DDL = `
+CREATE TABLE IF NOT EXISTS folder_execution_admissions (
+    task_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('reserved','admitted','closed')),
+    created_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE TRIGGER IF NOT EXISTS folder_admission_closed_guard BEFORE INSERT ON tasks
+WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='closed')
+BEGIN SELECT RAISE(ABORT,'folder attempt closed before admission'); END;
+CREATE TRIGGER IF NOT EXISTS folder_admission_mark AFTER INSERT ON tasks
+WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='reserved')
+BEGIN UPDATE folder_execution_admissions SET state='admitted' WHERE task_id=NEW.id; END;
+`;

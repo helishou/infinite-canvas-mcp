@@ -27,7 +27,7 @@ export const folderMedia=(snapshot:FolderSnapshot,file:string)=>{
 export type FolderTarget={episodeId:string;clipId:string};
 export type FolderPreviewRequest=FolderTarget&{model:string;size?:string};
 export type FolderExecutionPreview={inputHash:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
-export type FolderAttempt=FolderExecutionPreview&{id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canReclaim:boolean;error?:string};
+export type FolderAttempt=FolderExecutionPreview&{id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canCloseUnsubmitted?:boolean;canReclaim:boolean;error?:string};
 export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
 export type FolderHistory={selectionHash:string;attempts:FolderAttempt[];takes:FolderTake[]};
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
@@ -35,6 +35,7 @@ export const folderModels=(sessionId:string)=>request<{models:{id:string;name:st
 export const folderHistory=(sessionId:string,target:FolderTarget,signal?:AbortSignal)=>request<FolderHistory>("GET",route(sessionId,"history")+"?"+new URLSearchParams(target),undefined,{signal});
 export const previewFolderRun=(sessionId:string,input:FolderPreviewRequest)=>request<FolderExecutionPreview>("POST",route(sessionId,"preview"),input);
 export const submitFolderRun=(sessionId:string,input:FolderPreviewRequest&{attemptId:string;expectedHash:string})=>request<{attempt:FolderAttempt;status:string}>("POST",route(sessionId,"run"),input);
+export const closeFolderUnsubmitted=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"close-unsubmitted"),{...target,attemptId});
 export const reclaimFolderRun=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"reclaim"),{...target,attemptId});
 export const captureFolderTake=(sessionId:string,target:FolderTarget,attemptId:string)=>request<{take:FolderTake}>("POST",route(sessionId,"capture"),{...target,attemptId});
 export const recordFolderLocalTake=(sessionId:string,target:FolderTarget)=>request<unknown>("POST",route(sessionId,"local-take"),target);

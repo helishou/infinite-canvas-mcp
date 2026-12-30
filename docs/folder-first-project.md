@@ -161,3 +161,6 @@ Jianying delivery builds the existing portable ZIP draft from the complete episo
 ## M10 convergence boundary
 
 The legacy folder URL is a compatibility redirect to Studio; existing database workspaces and historical data remain available. Do not retire formal database services, old task receipts, or compatibility adapters while existing database dramas depend on them. Remove only demonstrably redundant entries after production acceptance, not the alternate authority itself. Native Windows tests and a real independent project migration/controlled trial are still required before describing production parity as complete.
+
+
+A new folder attempt reserves its identity in the original Backend before the portable journal is written. If interrupted before task admission, the same unchanged request can resume. If the authored input has since changed, use `canvas folder close-unsubmitted DIR --episode EP --clip CLIP --attempt-id UUID` (or the matching Studio action). The original executor closes only its exact durable reserved identity and atomically fences future admission; admitted, pruned, relocated, or pre-upgrade unknown records remain subject to original-receipt reconciliation. The old attempt and all selections remain in history; a new generation requires separate explicit review.

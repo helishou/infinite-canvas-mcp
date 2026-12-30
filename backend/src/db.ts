@@ -4,7 +4,7 @@ import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, create
 import { SHARED_PROJECTION_OUTBOX_DDL } from "./canvas/shared-projection-outbox-schema.js";
 import { isSharedKind, resolveExactSharedIdentity } from "./drama/shared-identity.js";
 import { SHARED_IDENTITY_DDL } from "./drama/shared-identity-schema.js";
-import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, EPISODE_STRUCTURE_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
+import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, EPISODE_STRUCTURE_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL, FOLDER_ADMISSION_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
 import { markSegmentInputChanged, markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
@@ -236,6 +236,7 @@ export class BackendDatabase {
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
         this.db.exec(H3_TAIL_FRAME_DDL);
         this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
+        this.db.exec(FOLDER_ADMISSION_DDL);
         this.ensureDirectorSourceMigrationsPrimaryKey();
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
@@ -3100,6 +3101,41 @@ export class BackendDatabase {
             "VALUES (?, ?, ?, ?, ?, ?, ?) " +
             "ON CONFLICT(task_id) DO UPDATE SET terminal_status = excluded.terminal_status, pruned_at = excluded.pruned_at, policy_version = excluded.policy_version"
         ).run(taskId, kind, terminalStatus, createdAt, terminalAt, new Date().toISOString(), policyVersion);
+    }
+
+    /** New folder attempt reservation precedes the portable history write.
+     * Only a matching row in the original database can establish non-admission. */
+    folderAdmission(taskId: string) {
+        const row = this.db.prepare("SELECT scope,attempt_id,input_hash,state,closed_at FROM folder_execution_admissions WHERE task_id=?").get(taskId);
+        return row ? {scope:String(row.scope),attemptId:String(row.attempt_id),inputHash:String(row.input_hash),
+            state:String(row.state) as "reserved"|"admitted"|"closed",closedAt:row.closed_at?String(row.closed_at):null} : null;
+    }
+
+    reserveFolderAdmission(taskId: string, scope: string, attemptId: string, inputHash: string) {
+        // Atomic INSERT...SELECT, and never reserve a previously admitted/pruned ID.
+        this.db.prepare(`INSERT INTO folder_execution_admissions(task_id,scope,attempt_id,input_hash,state,created_at)
+            SELECT ?,?,?,?,'reserved',?
+            WHERE NOT EXISTS(SELECT 1 FROM tasks WHERE id=?)
+              AND NOT EXISTS(SELECT 1 FROM task_history_tombstones WHERE task_id=?)
+            ON CONFLICT(task_id) DO NOTHING`).run(taskId,scope,attemptId,inputHash,new Date().toISOString(),taskId,taskId);
+        const row=this.folderAdmission(taskId);
+        if(!row||row.scope!==scope||row.attemptId!==attemptId||row.inputHash!==inputHash||row.state!=="reserved")
+            throw Error("Folder task admission is already used, closed or not provable: "+taskId);
+        return row;
+    }
+
+    closeFolderAdmission(taskId: string, scope: string, attemptId: string, inputHash: string) {
+        // The same SQLite writer lock serializes this UPDATE with the task
+        // INSERT trigger. A task ever admitted retains its state after pruning.
+        this.db.prepare(`UPDATE folder_execution_admissions SET state='closed',closed_at=?
+            WHERE task_id=? AND scope=? AND attempt_id=? AND input_hash=? AND state='reserved'
+              AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=?)
+              AND NOT EXISTS(SELECT 1 FROM task_history_tombstones WHERE task_id=?)`)
+            .run(new Date().toISOString(),taskId,scope,attemptId,inputHash,taskId,taskId);
+        const row=this.folderAdmission(taskId);
+        if(row?.state!=="closed"||row.scope!==scope||row.attemptId!==attemptId||row.inputHash!==inputHash)
+            throw Error("Original executor cannot prove non-admission; reconcile the original receipt");
+        return row;
     }
 
     // ── tasks ─────────────────────────────────────────────────────────────

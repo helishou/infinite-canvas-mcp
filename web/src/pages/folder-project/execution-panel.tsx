@@ -2,7 +2,7 @@ import {useCallback,useEffect,useRef,useState} from "react";
 import {Alert,Button,Input,Modal,Select,Tag} from "antd";
 import {useTranslation} from "react-i18next";
 import {cancelBackendTask,getBackendUrl} from "@/services/backend-api";
-import {folderModels,folderHistory,previewFolderRun,submitFolderRun,captureFolderTake,reclaimFolderRun,recordFolderLocalTake,adoptFolderTake,folderHistoryMedia,type FolderSnapshot,type FolderPreviewRequest,type FolderExecutionPreview,type FolderHistory,type FolderAttempt,type FolderTake} from "@/services/folder-project-api";
+import {folderModels,folderHistory,previewFolderRun,submitFolderRun,captureFolderTake,closeFolderUnsubmitted,reclaimFolderRun,recordFolderLocalTake,adoptFolderTake,folderHistoryMedia,type FolderSnapshot,type FolderPreviewRequest,type FolderExecutionPreview,type FolderHistory,type FolderAttempt,type FolderTake} from "@/services/folder-project-api";
 
 const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selected,accept,enabled}:{snapshot:FolderSnapshot;episodeId:string;clipId:string;hasDraft:boolean;selected:boolean;accept:(next:FolderSnapshot)=>void;enabled:boolean}){
@@ -64,6 +64,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
                 <div className="flex flex-wrap gap-1">
                     {a.status==="registered"&&<Button size="small" disabled={!enabled||busy||hasDraft} onClick={()=>resume(a)}>{label("resumeAttempt")}</Button>}
                     {["queued","running","awaiting_confirmation"].includes(a.status)&&<Button size="small" danger disabled={!enabled||busy} onClick={()=>act(async()=>{await cancelBackendTask(a.taskId);})}>{label("cancelRun")}</Button>}
+                    {a.canCloseUnsubmitted&&<Button size="small" disabled={!enabled||busy} onClick={()=>act(async()=>{await closeFolderUnsubmitted(snapshot.sessionId,target,a.id);})}>{label("closeUnsubmitted")}</Button>}
                     {a.canReclaim&&<Button size="small" disabled={!enabled||busy} onClick={()=>act(async()=>{await reclaimFolderRun(snapshot.sessionId,target,a.id);})}>{label("reconcile")}</Button>}
                     {a.status==="succeeded"&&!captured&&<Button size="small" disabled={!enabled||busy} onClick={()=>act(async()=>{await captureFolderTake(snapshot.sessionId,target,a.id);})}>{label("captureTake")}</Button>}
                 </div>

@@ -85,11 +85,23 @@ export class FolderExecutionService {
         if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(a.input.clip.references.map(r=>r.sha256)))throw Error("Task reference receipt mismatch");
         return task;
     }
+    private admission(p:FolderProject,a:FolderAttempt){
+        if(a.scope!==this.scopeOf(p)||a.taskId!==taskIdOf(a.scope,a.id))return null;
+        const row=this.stores.tasks.folderAdmission(a.taskId);
+        if(row&&(row.scope!==a.scope||row.attemptId!==a.id||row.inputHash!==a.inputHash))throw Error("Folder admission receipt mismatch");
+        return row;
+    }
     private status(p:FolderProject,a:FolderAttempt,captured=false){
         const task=this.ownedTask(p,a);
-        if(!task)return {status:a.scope!==this.scopeOf(p)?"relocated":this.stores.tasks.getTombstone(a.taskId)?"pruned":"registered",progress:0,pending:a.scope===this.scopeOf(p)&&!captured,canReclaim:false};
+        if(!task){
+            const row=this.admission(p,a),pruned=this.stores.tasks.getTombstone(a.taskId);
+            const closed=row?.state==="closed"&&!pruned;
+            const registered=a.scope===this.scopeOf(p)&&!pruned&&!closed&&row?.state!=="admitted";
+            return {status:a.scope!==this.scopeOf(p)?"relocated":closed?"closed_unsubmitted":pruned?"pruned":row?.state==="admitted"?"admitted_missing":"registered",
+                progress:0,pending:a.scope===this.scopeOf(p)&&!captured&&!closed,canReclaim:false,canCloseUnsubmitted:registered&&!captured&&row?.state==="reserved"};
+        }
         const pending=videoSubmissionNeedsReconciliation(task,this.stores.tasks.events(task.id));
-        return {status:task.status,progress:task.progress,error:task.error,pending,canReclaim:(pending||archivedVideoReceipt(task))&&!!this.reclaimTask};
+        return {status:task.status,progress:task.progress,error:task.error,pending,canCloseUnsubmitted:false,canReclaim:(pending||archivedVideoReceipt(task))&&!!this.reclaimTask};
     }
     history(project:FolderProject,episodeId:string,clipId:string){
         const history=readFolderHistory(project,episodeId,clipId);
@@ -120,7 +132,10 @@ export class FolderExecutionService {
         const checkExisting=()=>{
             if(!existing)return null;
             if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash)throw Error("Attempt ID already used by different inputs");
-            return this.ownedTask(p,existing);
+            const task=this.ownedTask(p,existing);
+            if(!task&&this.admission(p,existing)?.state==="closed")throw Error("Original attempt was closed before admission; review a new attempt");
+            if(!task&&this.admission(p,existing)?.state==="admitted")throw Error("Original admitted task is unavailable; reconcile its receipt");
+            return task;
         };
         if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
         if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
@@ -151,12 +166,22 @@ export class FolderExecutionService {
             return {id:"picture-"+r.picture,name:r.name,storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:r.sha256};
         });
         const target=this.target(request.model).target;
+        // Only attempts which were reserved before writing their immutable
+        // journal can later establish non-admission. A pre-upgrade journal
+        // without a receipt may resume unchanged but cannot be closed by absence.
+        if(!existing||this.admission(p,attempt))this.stores.tasks.reserveFolderAdmission(taskId,scope,attempt.id,attempt.inputHash);
         appendFolderHistory(p,attempt);
         const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
             seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
             folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
         if(result.taskId!==taskId||!this.ownedTask(p,attempt))throw Error("Executor returned a different task; check original receipt");
         return {attempt,...this.status(p,attempt)};
+    }
+    closeUnsubmitted(project:FolderProject,request:z.infer<typeof folderAttemptInput>){
+        const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),a=history.attempts.find(a=>a.id===request.attemptId);
+        if(!a||history.takes.some(t=>t.attemptId===a.id)||this.ownedTask(p,a)||!this.admission(p,a))throw Error("Original executor cannot prove non-admission; reconcile the original receipt");
+        this.stores.tasks.closeFolderAdmission(a.taskId,a.scope,a.id,a.inputHash);
+        return {attempt:a,...this.status(p,a)};
     }
     async reclaim(project:FolderProject,request:z.infer<typeof folderAttemptInput>){
         const a=readFolderHistory(project,request.episodeId,request.clipId).attempts.find(a=>a.id===request.attemptId);

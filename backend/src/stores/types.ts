@@ -123,7 +123,11 @@ export type Stores = {
     canvasFolders: CanvasFolderStore;
     assets: AssetStore;
     media: MediaStore;
-    tasks: TaskStore & { listParkedVideoReviewIds(afterId: string, limit: number): string[] };
+    tasks: TaskStore & { listParkedVideoReviewIds(afterId: string, limit: number): string[];
+        folderAdmission: import("../db.js").BackendDatabase["folderAdmission"];
+        reserveFolderAdmission: import("../db.js").BackendDatabase["reserveFolderAdmission"];
+        closeFolderAdmission: import("../db.js").BackendDatabase["closeFolderAdmission"];
+    };
     logs: GenerationLogStore;
     mcpObservability: McpObservabilityStore;
     settings: SettingStore;

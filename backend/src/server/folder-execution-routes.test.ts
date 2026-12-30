@@ -7,7 +7,7 @@ import {randomUUID} from "node:crypto";
 import {once} from "node:events";
 import express from "express";
 import {initFolderProject,readFolderProject} from "@basketikun/canvas-agent/drama/folder-project";
-import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
+import {readFolderHistory,appendFolderHistory,folderExecutionHash} from "@basketikun/canvas-agent/drama/folder-execution";
 
 const PNG=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==","base64");
 const MP4=Buffer.from("00000018667479706d703432000000006d70343269736f6d","hex");
@@ -30,7 +30,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     put("media/videos/original.mp4","old-video");put(base+"/selections.json",{c:{file:"media/videos/original.mp4"}});
     const requests:any[]=[];let workflowRevision=revision,allowExecution=true,hold=false,loseResponse=false;
     const engine=express();engine.use(express.json({limit:"2mb"}));
-    engine.get("/v1/models/:name",(_req,res)=>res.json({id:"fixed",capability:"video",workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}}));
+    engine.get("/v1/models/:name",(_req,res)=>res.json({id:"fixed",capability:"video",workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[0,1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}}));
     engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
     engine.get("/v1/videos/:id",(req,res)=>{res.json({id:req.params.id,status:hold?"running":"succeeded",progress:hold?0.5:1,media:hold?[]:[{url:engineUrl+"/media/output.mp4",mime_type:"video/mp4",filename:"output.mp4"}]});});
     engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(MP4));
@@ -38,11 +38,12 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     let db=new BackendDatabase(path.join(tmp,"runtime.sqlite")),stores=createStores(db);
     const model="fixture::fixed";
     stores.settings.set("ai.config",{channels:[{id:"fixture",kind:"api",apiFormat:"openai",baseUrl:engineUrl,models:[{name:"fixed",capability:"video"}]}]});
+    let failBeforeAdmission=false;
     let backend:ReturnType<typeof engine.listen>|undefined,dispatcher:InstanceType<typeof CanvasVideoDispatcher>,url:string,session:string;
     const setup=async()=>{
         dispatcher=new CanvasVideoDispatcher(stores,{} as never,{} as never);
         const gen=new CanvasGenerationService({} as never,stores,new BackendEventBus(),undefined,dispatcher);
-        const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},new FolderExecutionService(stores,gen,task=>dispatcher.reclaim(task.id)));
+        const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},new FolderExecutionService(stores,{start:async(...args:Parameters<typeof gen.start>)=>{if(failBeforeAdmission)throw Error("simulated interruption before task admission");return gen.start(...args);}},task=>dispatcher.reclaim(task.id)));
         backend=app.listen(0,"127.0.0.1");await once(backend,"listening");url="http://127.0.0.1:"+(backend.address() as any).port+"/folder-projects";
         const opened=await call("/open",{directory:root});assert.equal(opened.status,200,JSON.stringify(opened.data));session=opened.data.sessionId;
     };
@@ -104,15 +105,65 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const copy=path.join(tmp,"copy");fs.cpSync(root,copy,{recursive:true});const copied=await call("/open",{directory:copy});
     const copiedHistory=await call("/"+copied.data.sessionId+"/history?episodeId=ep&clipId=c");assert.equal(copiedHistory.data.takes.find((x:any)=>x.id===take.id).verified,false);
     assert.equal((await call("/"+copied.data.sessionId+"/run",initial)).status,400);assert.equal(requests.length,1);
+    // Crash between journal publication and task creation: unchanged input
+    // resumes exactly the same request, without discarding the sibling video.
+    const other={episodeId:"ep",clipId:"other"},otherPrompt=base+"/prompts/other.md";
+    const otherPlan=async()=>action("preview",{...other,model,size:"864x480"});
+    const otherHistory=()=>action("history?episodeId=ep&clipId=other");
+    const r1={...other,model,size:"864x480",attemptId:randomUUID(),expectedHash:(await otherPlan()).data.inputHash};
+    failBeforeAdmission=true;
+    assert.equal((await action("run",r1)).status,400);
+    const registered=(await otherHistory()).data.attempts[0];
+    assert.equal(registered.status,"registered");assert.equal(registered.canCloseUnsubmitted,true);
+    assert.equal(stores.tasks.get(registered.taskId),null);assert.equal(requests.length,1);
+    await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
+    failBeforeAdmission=false;
+    const recovered=await action("run",r1);assert.equal(recovered.status,201,JSON.stringify(recovered.data));assert.equal(recovered.data.attempt.taskId,registered.taskId);
+    for(let i=0;i<200&&stores.tasks.get(registered.taskId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(registered.taskId)?.status,"succeeded");assert.equal(requests.length,2);
+    assert.equal((await action("close-unsubmitted",{...other,attemptId:r1.attemptId})).status,400);
+    const r2={...r1,attemptId:randomUUID(),expectedHash:(await otherPlan()).data.inputHash};
+    failBeforeAdmission=true;assert.equal((await action("run",r2)).status,400);
+    failBeforeAdmission=false;
+    const reserved=(await otherHistory()).data.attempts.find((a:any)=>a.id===r2.attemptId);
+    put(otherPrompt,"Changed offline");
+    assert.equal((await action("run",r2)).status,409);
+    const newRequest={...r2,attemptId:randomUUID(),expectedHash:(await otherPlan()).data.inputHash};
+    assert.equal((await action("run",newRequest)).status,400);
+    const closed=await cli(["folder","close-unsubmitted",root,"--episode","ep","--clip","other","--attempt-id",r2.attemptId]);
+    assert.equal(closed.status,"closed_unsubmitted");assert.equal(closed.pending,false);
+    assert.equal((await action("close-unsubmitted",{...other,attemptId:r2.attemptId})).data.status,"closed_unsubmitted");
+    assert.equal((await action("run",r2)).status,400);
+    // SQLite itself fences an old delayed caller, including one from a
+    // separate Backend connection, before any upstream request can occur.
+    const concurrent=new BackendDatabase(path.join(tmp,"runtime.sqlite"));
+    try{assert.throws(()=>concurrent.createTask(reserved.taskId,"canvas-video",{},{}),/folder attempt closed/);}finally{concurrent.close();}
+    const r3=await action("run",newRequest);assert.equal(r3.status,201,JSON.stringify(r3.data));
+    for(let i=0;i<200&&stores.tasks.get(r3.data.attempt.taskId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(r3.data.attempt.taskId)?.status,"succeeded");assert.equal(requests.length,3);
+    assert.equal(readFolderProject(root).episodes.ep.selections.c.takeId,old.id);
+    assert.equal((await otherHistory()).data.attempts.find((a:any)=>a.id===r2.attemptId).status,"closed_unsubmitted");
+
     // A submission whose upstream response is lost must stay attached to the exact attempt.
     const nextPlan=await plan();const second={...initial,attemptId:randomUUID(),expectedHash:nextPlan.data.inputHash};
     loseResponse=true;const secondRun=await action("run",second);assert.equal(secondRun.status,201,JSON.stringify(secondRun.data));const pendingId=secondRun.data.attempt.taskId;
     for(let i=0;i<200&&stores.tasks.get(pendingId)?.status!=="failed";i++)await new Promise(r=>setTimeout(r,30));
-    assert.equal(stores.tasks.get(pendingId)?.status,"failed");assert.equal(requests.length,2);
+    assert.equal(stores.tasks.get(pendingId)?.status,"failed");assert.equal(requests.length,4);
     const pending=await history();assert.equal(pending.data.attempts.find((x:any)=>x.taskId===pendingId).pending,true);
     assert.equal((await action("run",{...second,attemptId:randomUUID()})).status,400);
     assert.equal((await action("run",second)).data.attempt.taskId,pendingId);
     await action("reclaim",{...target,attemptId:second.attemptId});
-    assert.equal(requests.length,2,"reconciliation and replay must not submit again");
+    assert.equal(requests.length,4,"reconciliation and replay must not submit again");
+    // Historical journal without the new reservation is not evidence of
+    // non-admission; neither a copied folder nor a pruned admitted job can close.
+    const legacyId=randomUUID(),legacyPlan=await otherPlan(),scope=reserved.scope;
+    const legacyTask="folder-video-"+folderExecutionHash([scope,legacyId]);
+    appendFolderHistory(readFolderProject(root),{version:1,kind:"attempt",projectId:"show",id:legacyId,scope,taskId:legacyTask,createdAt:new Date().toISOString(),input:legacyPlan.data.input,inputHash:legacyPlan.data.inputHash});
+    assert.equal((await action("close-unsubmitted",{...other,attemptId:legacyId})).status,400);
+    assert.equal((await otherHistory()).data.attempts.find((a:any)=>a.id===legacyId).canCloseUnsubmitted,false);
+    db.recordTaskTombstone(registered.taskId,"canvas-video","succeeded",registered.createdAt,new Date().toISOString(),1);
+    db.db.prepare("DELETE FROM tasks WHERE id=?").run(registered.taskId);
+    assert.equal((await action("close-unsubmitted",{...other,attemptId:r1.attemptId})).status,400);
+    assert.equal((await otherHistory()).data.attempts.find((a:any)=>a.id===r1.attemptId).status,"pruned");
 
 });
