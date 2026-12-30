@@ -1,5 +1,5 @@
 import { lookSubjectIndex, segmentLookBaselines } from "./shot-outfits.js";
-import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { clipInputHash, productionClipProjection } from "./clip-inputs.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -497,4 +497,96 @@ test("段级换造型后，本段造型图即身份图：readiness 不再报缺�
     const resolved = resolveSubjectPictureBindingIds((legacy.source.subject_registry as any[]).find(row => row.id === "P"), (legacy.source.shots as any[])[0].subject_usages[0]);
     assert.deepEqual(resolved.bindingIds, [look.id]);
     assert.deepEqual(resolved.issues, [], "旧的 clothing-only 造型绑定不再被身份校验拦下");
+});
+
+test("23 visible look changes use one HTTP edit-only transaction; stale scope, replay, overrides and history are protected", async t=>{
+    const express=(await import("express")).default;
+    const {once}=await import("node:events");
+    const {registerDramaProductionRoutes}=await import("../server/drama-production-routes.js");
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const service=fixture(t,false,(db,dir)=>{
+        for(const key of ["look-a","look-b"]){
+            const filePath=path.join(dir,key+".png"),bytes=Buffer.from("fixture "+key);
+            fs.writeFileSync(filePath,bytes);
+            db.upsertMediaFile({storageKey:"image:"+key,filePath,mimeType:"image/png",bytes:bytes.length,width:8,height:8,durationMs:null,createdAt:new Date().toISOString()});
+        }
+    });
+    const db=service.storageDatabase(),d=directorV2(),src=d.source as Record<string,any>;
+    const first=src.shots[0];src.shots=Array.from({length:26},(_,i)=>({...structuredClone(first),id:"S"+(i+1),story_order:i,
+        subject_usages:i===25?[]:[{...structuredClone(first.subject_usages[0]),presentation:i===24?"offscreen_voice":"visible",
+            pictureBindingIds:i===23?["P_PIN"]:["P_ID"],...(i===23?{pictureBindingMode:"explicit"}:{})}]}));
+    src.subject_registry[0].pictureBindings.push({...src.subject_registry[0].pictureBindings[0],id:"P_PIN",selection:{mode:"selected_result",resultId:"IMAGE_P:character-image:image:look-b"},provides:["identity","clothing"],defaultFor:[]});
+    src.segments=src.shots.map((s:any,i:number)=>({id:"C"+(i+1),shot_ids:[s.id],mode:i>=24?"T2VA":"Ref2VA"}));
+    src.asset_plan[0].shot_ids=src.shots.slice(0,25).map((s:any)=>s.id);
+    d.shotInputs=Object.fromEntries(src.shots.map((s:any)=>[s.id,{assetIds:[],keyframePolicy:"none"}]));
+    d.sourceHash=directorHash(src);
+    await service.edit("ep",{operationId:"seed-26",expectedRevision:service.get("ep").revision,ops:[{type:"set_director_production",director:d}]});
+    const stores=createStores(db),runner=new EpisodeProductionRunner(service,stores,{} as CanvasGenerationService);
+    await runner.prepareTargets("ep",service.get("ep").revision,src.segments.map((s:any)=>"segment:"+s.id),"prepare-26");
+    const project=db.getCanvasProject("CANVAS_EP")!,groups=service.get("ep").draft.clipGroups,group=groups[0];
+    // Simulate already prepared reference slots and a historical selected
+    // result, just as checkout sees them. The archive bytes above are real.
+    db.applyCanvasProjectOperations(project.id,Number(project.revision),groups.slice(0,24).map((g,i)=>({
+        type:"update_h3_segment",nodeId:g.nodeId!,segmentId:g.segmentId!,patch:{
+            taskMode:"ref2va",
+            referenceBindings:[{id:"ref-"+i,assetId:"fixture-ref-"+i,subjectId:"P",pictureBindingId:i===23?"P_PIN":"P_ID",sourceNodeId:"IMAGE_P",
+                storageKey:i===23?"image:look-b":"image:look-a",role:"character_identity",label:"<Picture 1>",enabled:true,
+                mediaType:"image",usage:"reference",tags:[],picturePurpose:["identity"]}],
+            ...(i===0?{prompt:h3Prompt("An ordinary window scene."),status:"success",resultStorageKey:"video:keep",results:[{storageKey:"video:keep"}]}:{})
+        }
+    })),{runtimeWrite:true,operationId:"historical-selection"});
+    const app=express();app.use(express.json({limit:"10mb"}));
+    const counts={get:0,post:0,reopened:0};app.use((req,_res,next)=>{if(req.method==="GET")counts.get++;else if(req.method==="POST")counts.post++;next();});
+    registerDramaProductionRoutes(app,service,runner,undefined,new BackendEventBus(),undefined,()=>{counts.reopened++;});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port;
+    const invoke=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[cli,...args],{
+        env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"},maxBuffer:4*1024*1024
+    })).stdout);
+    const arguments_=["refs","episode-preview","--episode","ep","--subject","P","--from","image:look-a","--to","image:look-b"];
+    const preview=await invoke(arguments_);
+    assert.equal(preview.affectedClips.length,23,JSON.stringify(preview.skipped));
+    assert.equal(preview.ops.length,23);assert.equal(counts.get,1);assert.equal(counts.post,0);
+    const file=path.join(os.tmpdir(),"look-plan-"+process.pid+"-"+Date.now()+".json");t.after(()=>fs.unlinkSync(file));fs.writeFileSync(file,JSON.stringify(preview));
+    // A caller cannot turn a current pinned look into a bulk default edit by
+    // submitting its exact checkout basis. Backend independently enforces scope.
+    const checkout=(await (await fetch(url+"/drama/episodes/ep/production?view=checkout")).json()).production;
+    const locked=checkout.clips.find((c:any)=>c.targetId==="C24");
+    const rejected=await fetch(url+"/drama/episodes/ep/production/ops",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({
+        operationId:"pinned-forged-batch",editOnly:true,ops:[{type:"set_segment_subject_look",segmentId:"C24",subjectId:"P",shotLooks:[{shotId:"S24",storageKey:"image:look-a"}]}],
+        workspaceClipBases:[{targetId:locked.targetId,nodeId:locked.nodeId,segmentId:locked.segmentId,basis:locked.promptBasis}]
+    })});
+    assert.equal(rejected.status,400,await rejected.text());
+    counts.get=1;counts.post=0;
+    const before=service.get("ep"),beforeSrc=structuredClone(before.draft.director!.source);
+    const result=await invoke(["refs","episode-apply","--plan",file,"--edit-only"]);
+    assert.equal(result.production.revision,before.revision+1);assert.equal(result.mediaSubmitted,false);
+    assert.equal(counts.post,1);assert.equal(counts.reopened,0);assert.equal(stores.tasks.list().length,0);
+    const after=service.get("ep"),next=after.draft.director!.source as Record<string,any>;
+    assert.equal(next.shots.slice(0,23).every((s:any)=>s.subject_usages[0].pictureBindingMode==="explicit"),true);
+    assert.deepEqual(next.shots.slice(23), (beforeSrc as any).shots.slice(23));
+    const updatedProject=db.getCanvasProject("CANVAS_EP")!;
+    const updated=(updatedProject.nodes as any[]).find(node=>node.id===group.nodeId).metadata.segments.find((s:any)=>s.id===group.segmentId);
+    assert.equal(updated.resultStorageKey,"video:keep");assert.equal(updated.inputOutdated,true);
+    for(const g of groups.slice(0,23)){
+        const clip=(updatedProject.nodes as any[]).find(node=>node.id===g.nodeId).metadata.segments.find((s:any)=>s.id===g.segmentId);
+        const uses=clip.productionClipProjection.shotOutfits;
+        assert.deepEqual(uses.map((o:any)=>o.storageKey),["image:look-b"],g.id);
+        assert.deepEqual(compileReferenceSubmission(updatedProject,clip).references.filter(r=>r.subjectId==="P").map(r=>r.storageKey),["image:look-b"],g.id);
+    }
+    const replay=await invoke(["refs","episode-apply","--plan",file,"--edit-only"]);
+    assert.equal(replay.production.replayed,true);assert.equal(service.get("ep").revision,after.revision);
+    assert.equal(counts.get,1);assert.equal(counts.post,2);assert.equal(stores.tasks.list().length,0);
+    // A different operation ID with the same now-stale multi-Clip bases must
+    // reject the entire batch and never touch the prior selected media.
+    const response=await fetch(url+"/drama/episodes/ep/production/ops",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({
+        operationId:"stale-batch",editOnly:true,ops:preview.ops,workspaceClipBases:preview.bases
+    })});
+    assert.equal(response.status,409,await response.text());
+    assert.equal(service.get("ep").revision,after.revision);
+    assert.deepEqual(service.get("ep").draft.director!.source,next);
+    assert.equal(counts.reopened,0);assert.equal(stores.tasks.list().length,0);
 });

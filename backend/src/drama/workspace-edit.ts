@@ -1,8 +1,9 @@
-import { workspaceShotTextFields, type ProductionEdit } from "@basketikun/canvas-agent/drama/production-contract";
+import { workspaceDefaultIdentityBinding, workspaceShotTextFields, type ProductionEdit } from "@basketikun/canvas-agent/drama/production-contract";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import type { BackendDatabase } from "../db.js";
 import type { ProductionRecord } from "./production.js";
 import { clipPromptBasis } from "./episode-checkout.js";
+import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { segmentExecutionIndex } from "./segment-execution.js";
 
 const rows=(value:unknown):Record<string,any>[]=>Array.isArray(value)?value:[];
@@ -15,7 +16,14 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
     const bases=new Map(input.workspaceClipBases!.map(base=>[base.targetId,base]));
     if(bases.size!==input.workspaceClipBases!.length)return reject("WORKSPACE_EDIT_SCOPE_INVALID","工作区基线重复");
     const targets=segmentExecutionIndex(project.nodes,owner,{targetIds:new Set(bases.keys())});
-    const segments=rows(source.segments),used=new Set<string>(),writtenShots=new Set<string>(),writtenPrompts=new Set<string>();
+    const segments=rows(source.segments),used=new Set<string>(),writtenShots=new Set<string>(),writtenPrompts=new Set<string>(),writtenLooks=new Set<string>();
+    const lookOps=input.ops.filter(op=>op.type==="set_segment_subject_look");
+    const lookBySegment=new Map<string, typeof lookOps>();
+    for(const op of lookOps){
+        const list=lookBySegment.get(op.segmentId)??[];list.push(op);lookBySegment.set(op.segmentId,list);
+    }
+    const shotsById=new Map(rows(source.shots).map(shot=>[String(shot.id),shot]));
+    const subjects=rows(source.subject_registry);
     let writingPrompts=false;
     for(const op of input.ops){
         if(op.type==="patch_director_source"&&op.entity==="shot"&&op.id){
@@ -30,6 +38,22 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
             const clips=segments.filter(segment=>Array.isArray(segment.shot_ids)&&segment.shot_ids.includes(op.id));
             if(clips.length!==1||!bases.has(String(clips[0].id)))return reject("WORKSPACE_EDIT_BASE_CHANGED","镜头所属 Clip 已变化，请重新导出",op.id);
             used.add(String(clips[0].id));
+        }else if(op.type==="set_segment_subject_look"&&op.shotLooks){
+            // Look batches are explicitly scoped to visible shots and the same
+            // checked initial Clip basis; never replace other pictures or a
+            // pinned/offscreen selection when a default look is being changed.
+            if(writingPrompts||!bases.has(op.segmentId))return reject("WORKSPACE_EDIT_SCOPE_INVALID","造型修改缺少原段基线",op.segmentId);
+            const group=segments.find(segment=>segment.id===op.segmentId);
+            if(!group||!Array.isArray(group.shot_ids))return reject("WORKSPACE_EDIT_BASE_CHANGED","造型所属段已变化",op.segmentId);
+            for(const edit of op.shotLooks){
+                const key=JSON.stringify([op.subjectId,edit.shotId]);
+                if(writtenLooks.has(key)||!group.shot_ids.includes(edit.shotId))
+                    return reject("WORKSPACE_EDIT_SCOPE_INVALID","造型修改重复或不属于对应段",edit.shotId);
+                if(!selectedVideoArchiveDigest(db.getMediaFile(edit.storageKey)))
+                    return reject("WORKSPACE_EDIT_BASE_CHANGED","新造型归档不可核实",edit.shotId);
+                writtenLooks.add(key);
+            }
+            used.add(op.segmentId);
         }else if(op.type==="set_director_clip_prompt"){
             writingPrompts=true;
             const matches=[...bases.values()].filter(base=>base.nodeId===op.nodeId&&base.segmentId===op.segmentId&&base.basis===op.expectedPromptBasis);
@@ -41,8 +65,19 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
     if(used.size!==bases.size)return reject("WORKSPACE_EDIT_SCOPE_INVALID","每个基线必须对应本次修改");
     for(const [id,base] of bases){
         const live=targets.byTarget.get(id);
-        if(!live||live.nodeId!==base.nodeId||live.segmentId!==base.segmentId||clipPromptBasis(source,id,project,live.nodeId,live.clip,db).basis!==base.basis)
+        if(!live||live.nodeId!==base.nodeId||live.segmentId!==base.segmentId)
             return reject("WORKSPACE_EDIT_BASE_CHANGED","本段分镜、正文或参考已变化；整批未提交，请重新核对",id);
+        const basis=clipPromptBasis(source,id,project,live.nodeId,live.clip,db);
+        if(basis.basis!==base.basis)return reject("WORKSPACE_EDIT_BASE_CHANGED","本段分镜、正文或参考已变化；整批未提交，请重新核对",id);
+        for(const op of lookBySegment.get(id)??[]){
+            const matches=subjects.filter(subject=>subject.id===op.subjectId&&subject.kind==="character");
+            if(matches.length!==1)return reject("WORKSPACE_EDIT_SCOPE_INVALID","批量造型须指定唯一正式人物主体",id);
+            for(const edit of op.shotLooks??[]){
+                const selected=workspaceDefaultIdentityBinding(matches[0],shotsById.get(edit.shotId));
+                if(!selected.bindingId||basis.references.filter(ref=>ref.subjectId===op.subjectId&&ref.pictureBindingId===selected.bindingId&&ref.role==="character_identity"&&ref.usage==="reference"&&ref.sha256).length!==1)
+                    return reject("WORKSPACE_EDIT_SCOPE_INVALID","仅允许批量替换已核实的可见默认人物图；保留独立造型及画外音",edit.shotId);
+            }
+        }
     }
     return used;
 }

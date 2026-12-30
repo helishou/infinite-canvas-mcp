@@ -1,0 +1,145 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { initFolderProject, readFolderProject, validateFolderProject, resolveFolderPath, hashFolderFile, folderAssetRelativePath } from "./folder-project.js";
+
+const digest=(content:Buffer|string)=>createHash("sha256").update(content).digest("hex");
+function fixture(t:test.TestContext) {
+    const parent=fs.mkdtempSync(path.join(os.tmpdir(),"folder-project-")),root=path.join(parent,"万妖姬录传");
+    t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));
+    initFolderProject(root,{id:"work-stable",title:"万妖姬录传"});
+    const write=(name:string,value:unknown)=>{
+        const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});
+        fs.writeFileSync(file,typeof value==="string"||Buffer.isBuffer(value)?value:JSON.stringify(value,null,2));
+    };
+    const character={id:"char-muli",name:"慕璃",kind:"character",defaultLook:"morning",looks:{
+        morning:{portrait:"looks/morning/肖像.png"},night:{portrait:"looks/night/肖像.png"},ceremony:{portrait:"looks/ceremony/肖像.png"},
+    }};
+    const episodeId="episode-stable-a",base="episodes/"+episodeId;
+    const scene={id:"scene-occurrence",shots:[
+        {id:"shot-a",duration:5,characters:[{assetId:"char-muli",presentation:"visible"}],scene:{assetId:"bedroom"},props:[{assetId:"dragon-scale"}],visual:"晨光",dialogue:["早上好"]},
+        {id:"shot-b",duration:10,characters:[{assetId:"char-muli",presentation:"offscreen"}],action:"画外音旁白"},
+    ],clips:[{id:"clip-a",shotIds:["shot-a","shot-b"]}]};
+    const setProject=(episodes:string[])=>write("project.json",{formatVersion:1,id:"work-stable",title:"万妖姬录传",episodes});
+    const addEpisode=(id:string,scenes:string[]=[])=>{
+        write("episodes/"+id+"/episode.json",{id,title:"分集",scenes});
+        write("episodes/"+id+"/script.md","剧本文本");
+        write("episodes/"+id+"/selections.json",{});
+    };
+    const fill=()=>{
+        setProject([episodeId]);
+        for(const [look,photo] of Object.entries(character.looks))write("assets/characters/char-muli/"+photo.portrait,"mock image "+look);
+        write("assets/characters/char-muli/asset.json",character);
+        write("assets/scenes/bedroom/asset.json",{id:"bedroom",kind:"scene",name:"卧室",defaultLook:"default",looks:{default:{main:"主图.png"}}});
+        write("assets/scenes/bedroom/主图.png","bedroom-image");
+        write("assets/props/dragon-scale/asset.json",{id:"dragon-scale",kind:"prop",name:"龙鳞",defaultLook:"default",looks:{default:{main:"main.png"}}});
+        write("assets/props/dragon-scale/main.png","dragon-scale-image");
+        addEpisode(episodeId,[scene.id]);
+        write(base+"/scenes/"+scene.id+".json",scene);
+        write(base+"/prompts/clip-a.md","{{character:char-muli.identity}} 出镜\n");
+        write("media/videos/clip-a.mp4",Buffer.from([255,0,42]));
+        write(base+"/selections.json",{"clip-a":{file:"media/videos/clip-a.mp4",sha256:digest(Buffer.from([255,0,42]))}});
+    };
+    return {root,parent,write,fill,character,scene,episodeId,base,setProject,addEpisode};
+}
+
+test("initialize an empty portable workspace; existing project never overwritten",t=>{
+    const f=fixture(t);
+    assert.deepEqual(validateFolderProject(f.root),{valid:true,issues:[]});
+    const project=readFolderProject(f.root);
+    assert.equal(project.project.id,"work-stable");
+    assert.deepEqual(project.project.episodes,[]);
+    const original=fs.readFileSync(path.join(f.root,"project.json"),"utf8");
+    assert.throws(()=>initFolderProject(f.root,{id:"other",title:"替换"}),/already exists/);
+    assert.equal(fs.readFileSync(path.join(f.root,"project.json"),"utf8"),original);
+});
+
+test("parse editable UTF-8 source, exact file digests, stable IDs and selected bytes offline; relocate whole folder",t=>{
+    const f=fixture(t);f.fill();
+    const p=readFolderProject(f.root),e=p.episodes[f.episodeId];
+    assert.equal(e.script,"剧本文本");
+    assert.equal(e.sceneRecords["scene-occurrence"].shots[0].visual,"晨光");
+    assert.deepEqual(e.sceneRecords["scene-occurrence"].shots[0].dialogue,["早上好"]);
+    assert.equal(e.prompts["clip-a"],"{{character:char-muli.identity}} 出镜\n");
+    assert.equal(folderAssetRelativePath(p.assets["char-muli"]),"assets/characters/char-muli");
+    assert.equal(p.inputHashes["media/videos/clip-a.mp4"],digest(Buffer.from([255,0,42])));
+    assert.equal(hashFolderFile(f.root,"media/videos/clip-a.mp4"),p.inputHashes["media/videos/clip-a.mp4"]);
+    f.write(f.base+"/prompts/clip-a.md","离线修改 Prompt");
+    f.write(f.base+"/script.md","离线修改剧本");
+    f.addEpisode("before-a");f.setProject(["before-a",f.episodeId]);
+    const moved=path.join(f.parent,"复制工程");
+    fs.cpSync(f.root,moved,{recursive:true});
+    const relocated=readFolderProject(moved);
+    assert.deepEqual(relocated.project.episodes,["before-a",f.episodeId]);
+    assert.equal(relocated.episodes[f.episodeId].script,"离线修改剧本");
+    assert.equal(relocated.episodes[f.episodeId].prompts["clip-a"],"离线修改 Prompt");
+    assert.equal(relocated.episodes[f.episodeId].selections["clip-a"].sha256,p.episodes[f.episodeId].selections["clip-a"].sha256);
+});
+
+test("explicit scene and characters must match typed assets and concrete look IDs",t=>{
+    const f=fixture(t);f.fill();
+    f.write(f.base+"/episode.json",{id:f.episodeId,title:"分集",scenes:[f.scene.id],defaults:{cast:{"char-muli":{lookId:"night"}}}});
+    assert.equal(validateFolderProject(f.root).valid,true);
+    f.write(f.base+"/episode.json",{id:f.episodeId,title:"分集",scenes:[f.scene.id],defaults:{cast:{"char-muli":{lookId:"unknown"}}}});
+    assert.equal(validateFolderProject(f.root).issues[0].code,"MISSING_LOOK");
+    f.write(f.base+"/episode.json",{id:f.episodeId,title:"分集",scenes:[f.scene.id]});
+    f.scene.shots[0].scene={assetId:"char-muli"};
+    f.write(f.base+"/scenes/"+f.scene.id+".json",f.scene);
+    assert.equal(validateFolderProject(f.root).issues[0].code,"ASSET_KIND_MISMATCH");
+});
+
+test("legacy selection remains untouched when image or archived media becomes unavailable",t=>{
+    const f=fixture(t);f.fill();
+    const selections=fs.readFileSync(path.join(f.root,f.base,"selections.json"));
+    fs.unlinkSync(path.join(f.root,"assets/scenes/bedroom/主图.png"));
+    const failure=validateFolderProject(f.root);
+    assert.equal(failure.issues[0].code,"MISSING_FILE");
+    assert.equal(failure.issues[0].path,"assets/scenes/bedroom/主图.png");
+    assert.deepEqual(fs.readFileSync(path.join(f.root,f.base,"selections.json")),selections);
+    f.write("assets/scenes/bedroom/主图.png","bedroom-image");
+    f.write("media/videos/clip-a.mp4",Buffer.from([1,2,3]));
+    assert.equal(validateFolderProject(f.root).issues[0].code,"MEDIA_HASH_MISMATCH");
+});
+
+test("reject unsafe path traversal, Windows path aliases, reserved names, links and corrupt JSON",t=>{
+    const f=fixture(t);f.fill();
+    for(const invalid of ["../secret.txt","/etc/passwd","C:\\test","assets/../project.json","assets/CON.txt","assets/project.json:stream","assets/trailing. "])
+        assert.throws(()=>resolveFolderPath(f.root,invalid),/portable relative path/);
+    fs.symlinkSync(path.join(f.root,f.base,"script.md"),path.join(f.root,"link.md"));
+    assert.throws(()=>resolveFolderPath(f.root,"link.md"),/Symbolic links/);
+    fs.symlinkSync(path.join(f.root,"assets"),path.join(f.root,"bad-dir"),"dir");
+    assert.throws(()=>resolveFolderPath(f.root,"bad-dir/characters/char-muli/asset.json"),/Symbolic links/);
+    f.write(f.base+"/episode.json","{broken-json");
+    assert.equal(validateFolderProject(f.root).issues[0].code,"INVALID_JSON");
+    assert.equal(fs.readFileSync(path.join(f.root,f.base,"episode.json"),"utf8"),"{broken-json");
+});
+
+test("IDs, clip membership and 15-second cap enforced on authored files",t=>{
+    const f=fixture(t);f.fill();
+    const file=f.base+"/scenes/"+f.scene.id+".json";
+    assert.equal(validateFolderProject(f.root).valid,true);
+    f.scene.shots[0].duration=6;f.write(file,f.scene);
+    assert.equal(validateFolderProject(f.root).issues[0].code,"CLIP_DURATION");
+    f.scene.shots[0].duration=5;f.scene.clips[0].shotIds=["shot-a","other"];
+    f.write(file,f.scene);assert.equal(validateFolderProject(f.root).issues[0].code,"UNKNOWN_SHOT");
+    f.scene.clips[0].shotIds=["shot-a","shot-a"];
+    f.write(file,f.scene);assert.equal(validateFolderProject(f.root).issues[0].code,"DUPLICATE_ID");
+    f.scene.clips[0].shotIds=["shot-a","shot-b"];
+    f.write(file,f.scene);f.setProject([f.episodeId,"EPISODE-STABLE-A"]);
+    assert.equal(validateFolderProject(f.root).issues[0].code,"DUPLICATE_ID");
+});
+
+test("prospective text override validates without modifying source or media",t=>{
+    const f=fixture(t);f.fill();
+    const file="assets/characters/char-muli/asset.json",original=fs.readFileSync(path.join(f.root,file),"utf8");
+    const next=JSON.stringify({...f.character,defaultLook:"night"});
+    const model=readFolderProject(f.root,{textOverrides:{[file]:next}});
+    assert.equal(model.assets["char-muli"].defaultLook,"night");
+    assert.equal(model.inputHashes[file],digest(next));
+    assert.equal(fs.readFileSync(path.join(f.root,file),"utf8"),original);
+    assert.throws(()=>readFolderProject(f.root,{textOverrides:{[file]:JSON.stringify({...f.character,defaultLook:"unknown"})}}),/Default look/);
+    assert.throws(()=>readFolderProject(f.root,{textOverrides:{"media/videos/clip-a.mp4":"malicious"}}),/consumed editable text file/);
+});

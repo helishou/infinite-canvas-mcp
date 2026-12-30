@@ -1,0 +1,226 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
+
+const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const portablePart = (part: string) => !!part && part !== "." && part !== ".." &&
+    !/[<>:"/\\|?*\u0000-\u001f]/.test(part) && !/[. ]$/.test(part) && !reserved.test(part);
+const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).refine(portablePart, "Unsafe identifier");
+const relativeFile = z.string().refine(value => value.split("/").every(portablePart), "Expected a portable relative path");
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const title = z.string().min(1);
+const castSchema = z.record(identifier, z.object({lookId:identifier}).passthrough());
+const assetRef = z.object({assetId:identifier,lookId:identifier.optional()}).passthrough();
+const lookSchema = z.object({
+    portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
+    description:z.string().optional(),
+}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.literal(1),id:identifier,title,episodes:z.array(identifier)}).passthrough();
+export const folderAssetSchema = z.object({
+    id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
+    looks:z.record(identifier,lookSchema),
+}).passthrough();
+export const folderShotSchema = z.object({
+    id:identifier,duration:z.number().finite().positive().max(15),
+    characters:z.array(assetRef.extend({presentation:z.enum(["visible","offscreen"])})),
+    scene:assetRef.optional(),props:z.array(assetRef).optional(),
+}).passthrough();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),cast:castSchema.optional()}).passthrough();
+export const folderSceneSchema = z.object({
+    id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
+}).passthrough();
+export const folderEpisodeSchema = z.object({
+    id:identifier,title,scenes:z.array(identifier),
+    defaults:z.object({cast:castSchema.optional()}).passthrough().optional(),
+}).passthrough();
+export const folderSelectionsSchema = z.record(identifier,z.object({file:relativeFile,sha256:digest.optional()}).passthrough());
+export type FolderProjectManifest = z.infer<typeof folderProjectSchema>;
+export type FolderAsset = z.infer<typeof folderAssetSchema>;
+export type FolderLook = z.infer<typeof lookSchema>;
+export type FolderShot = z.infer<typeof folderShotSchema>;
+export type FolderClip = z.infer<typeof folderClipSchema>;
+export type FolderScene = z.infer<typeof folderSceneSchema>;
+export type FolderEpisode = z.infer<typeof folderEpisodeSchema> & {
+    script:string;
+    sceneRecords:Record<string,FolderScene>;
+    prompts:Record<string,string>;
+    selections:z.infer<typeof folderSelectionsSchema>;
+};
+export type FolderProject = {
+    root:string;
+    project:FolderProjectManifest;
+    assets:Record<string,FolderAsset>;
+    episodes:Record<string,FolderEpisode>;
+    inputHashes:Record<string,string>;
+};
+export type FolderIssue = {code:string;path:string;message:string};
+export class FolderValidationError extends Error {
+    constructor(public readonly issues:FolderIssue[]) {
+        super(issues.map(i => i.path + ": " + i.message).join("\n"));
+        this.name = "FolderValidationError";
+    }
+}
+function fail(code:string,relative:string,message:string):never {
+    throw new FolderValidationError([{code,path:relative,message}]);
+}
+function rootPath(root:string) {
+    const absolute=path.resolve(root);
+    const st=fs.lstatSync(absolute,{throwIfNoEntry:false});
+    if(!st||!st.isDirectory()||st.isSymbolicLink())fail("INVALID_ROOT",".","Project root must be an existing non-symlink directory");
+    return absolute;
+}
+/** Existing regular files only. Reject links, traversal and Windows-incompatible paths at every component. */
+function resolveEntry(root:string,relative:string,directory:boolean) {
+    if(!relativeFile.safeParse(relative).success)fail("UNSAFE_PATH",relative,"Expected a portable relative path");
+    let current=rootPath(root);
+    const parts=relative.split("/");
+    for(const [i,part] of parts.entries()){
+        current=path.join(current,part);
+        const st=fs.lstatSync(current,{throwIfNoEntry:false});
+        if(!st)fail("MISSING_FILE",relative,"Required file or directory is missing");
+        if(st.isSymbolicLink())fail("UNSAFE_PATH",relative,"Symbolic links are not supported");
+        if((directory||i<parts.length-1)?!st.isDirectory():!st.isFile())fail("UNSAFE_PATH",relative,"Unexpected file type");
+    }
+    return current;
+}
+export const resolveFolderPath=(root:string,relative:string)=>resolveEntry(root,relative,false);
+const sha=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
+/** Stream large portable videos rather than retaining them in memory. */
+export function hashFolderFile(root:string,relative:string):string {
+    const absolute=resolveFolderPath(root,relative);
+    const fd=fs.openSync(absolute,"r");
+    try{
+        const hasher=createHash("sha256"),buffer=Buffer.allocUnsafe(256*1024);
+        for(let read;(read=fs.readSync(fd,buffer,0,buffer.length,null))>0;)hasher.update(buffer.subarray(0,read));
+        return hasher.digest("hex");
+    }finally{fs.closeSync(fd);}
+}
+const kinds={character:"characters",scene:"scenes",prop:"props"} as const;
+export const folderAssetRelativePath=(asset:Pick<FolderAsset,"kind"|"id">)=>"assets/"+kinds[asset.kind]+"/"+asset.id;
+const map=<T>():Record<string,T>=>Object.create(null);
+const own=<T>(values:Record<string,T>,key:string):T|undefined=>Object.hasOwn(values,key)?values[key]:undefined;
+function unique(ids:string[],file:string) {
+    const seen=new Set<string>();
+    for(const id of ids){const key=id.toLowerCase();if(seen.has(key))fail("DUPLICATE_ID",file,"Duplicate or differing-case identity: "+id);seen.add(key);}
+}
+export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>}):FolderProject {
+    root=rootPath(root);
+    const inputHashes=map<string>(),overrides=new Set(Object.keys(options?.textOverrides??{}));
+    const readText=(relative:string)=>{
+        const file=resolveFolderPath(root,relative);
+        const overridden=overrides.delete(relative);
+        const bytes=overridden?Buffer.from(options!.textOverrides![relative],"utf8"):fs.readFileSync(file);
+        inputHashes[relative]=sha(bytes);
+        try{return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
+        catch{return fail("INVALID_UTF8",relative,"Expected UTF-8 text");}
+    };
+    const parse=<T>(relative:string,schema:z.ZodType<T>):T=>{
+        const text=readText(relative);
+        let raw:unknown;
+        try{raw=JSON.parse(text);}catch{return fail("INVALID_JSON",relative,"Invalid JSON; correct the file without overwriting other project content");}
+        const result=schema.safeParse(raw);
+        if(!result.success)throw new FolderValidationError(result.error.issues.map(issue=>({code:"INVALID_SCHEMA",path:relative+(issue.path.length?"#"+issue.path.join("."):""),message:issue.message})));
+        return result.data;
+    };
+    const media=(relative:string)=>{
+        if(!Object.hasOwn(inputHashes,relative))inputHashes[relative]=hashFolderFile(root,relative);
+        return inputHashes[relative];
+    };
+    const project=parse("project.json",folderProjectSchema);
+    unique(project.episodes,"project.json");
+    const assets=map<FolderAsset>(),episodes=map<FolderEpisode>();
+    const ids:string[]=[];
+    for(const kind of ["character","scene","prop"] as const){
+        const base="assets/"+kinds[kind];
+        const dir=resolveEntry(root,base,true);
+        for(const item of fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+            if(item.isSymbolicLink())fail("UNSAFE_PATH",base+"/"+item.name,"Symbolic links are not supported");
+            if(!item.isDirectory())continue;
+            const file=base+"/"+item.name+"/asset.json";
+            if(!identifier.safeParse(item.name).success)fail("INVALID_ID",file,"Asset directory must be a stable ID");
+            const asset=parse(file,folderAssetSchema);
+            if(asset.id!==item.name||asset.kind!==kind)fail("IDENTITY_MISMATCH",file,"Asset identity or kind differs from its directory");
+            ids.push(asset.id);unique(ids,file);
+            unique(Object.keys(asset.looks),file);
+            if(!own(asset.looks,asset.defaultLook))fail("MISSING_LOOK",file,"Default look does not exist: "+asset.defaultLook);
+            for(const look of Object.values(asset.looks)){
+                for(const picture of [look.portrait,look.fullbody,look.main])if(picture)media(folderAssetRelativePath(asset)+"/"+picture);
+            }
+            assets[asset.id]=asset;
+        }
+    }
+    const verifyAsset=(id:string,file:string,kind?:FolderAsset["kind"],lookId?:string)=>{
+        const asset=own(assets,id);
+        if(!asset)fail("MISSING_ASSET",file,"Unknown asset: "+id);
+        if(kind&&asset.kind!==kind)fail("ASSET_KIND_MISMATCH",file,"Incorrect kind for asset: "+id);
+        if(lookId&&!own(asset.looks,lookId))fail("MISSING_LOOK",file,"Unknown look: "+id+"/"+lookId);
+        return asset;
+    };
+    const verifyCast=(cast:Record<string,{lookId:string}>|undefined,file:string)=>{
+        for(const [id,override] of Object.entries(cast??{}))verifyAsset(id,file,"character",override.lookId);
+    };
+    for(const id of project.episodes){
+        const base="episodes/"+id,manifestFile=base+"/episode.json";
+        const episode=parse(manifestFile,folderEpisodeSchema);
+        if(episode.id!==id)fail("IDENTITY_MISMATCH",manifestFile,"Episode directory must match its stable ID");
+        unique(episode.scenes,manifestFile);
+        verifyCast(episode.defaults?.cast,manifestFile);
+        const script=readText(base+"/script.md");
+        const sceneRecords=map<FolderScene>(),prompts=map<string>(),shotIds:string[]=[],clipIds:string[]=[];
+        for(const sceneId of episode.scenes){
+            const file=base+"/scenes/"+sceneId+".json",scene=parse(file,folderSceneSchema);
+            if(scene.id!==sceneId)fail("IDENTITY_MISMATCH",file,"Scene identity differs from its manifest");
+            verifyCast(scene.cast,file);
+            const shots=map<FolderShot>();
+            for(const shot of scene.shots){
+                shotIds.push(shot.id);unique(shotIds,file);shots[shot.id]=shot;
+                for(const ref of shot.characters)verifyAsset(ref.assetId,file,"character",ref.lookId);
+                if(shot.scene)verifyAsset(shot.scene.assetId,file,"scene",shot.scene.lookId);
+                for(const ref of shot.props??[])verifyAsset(ref.assetId,file,"prop",ref.lookId);
+            }
+            const used=new Set<string>();
+            for(const clip of scene.clips){
+                clipIds.push(clip.id);unique(clipIds,file);
+                verifyCast(clip.cast,file);unique(clip.shotIds,file);
+                let duration=0;
+                for(const shotId of clip.shotIds){
+                    const shot=own(shots,shotId);
+                    if(!shot)fail("UNKNOWN_SHOT",file,"Clip references a shot outside its scene: "+shotId);
+                    if(used.has(shotId))fail("DUPLICATE_SHOT_MEMBERSHIP",file,"Shot belongs to several Clips: "+shotId);
+                    used.add(shotId);duration+=shot.duration;
+                }
+                if(duration>15+1e-8)fail("CLIP_DURATION",file,"Clip exceeds 15 seconds: "+clip.id);
+                prompts[clip.id]=readText(base+"/prompts/"+clip.id+".md");
+            }
+            if(used.size!==scene.shots.length)fail("UNASSIGNED_SHOT",file,"Every authored shot must belong to a Clip");
+            sceneRecords[sceneId]=scene;
+        }
+        const selections=parse(base+"/selections.json",folderSelectionsSchema);
+        for(const [clipId,selection] of Object.entries(selections)){
+            if(!Object.hasOwn(prompts,clipId))fail("UNKNOWN_CLIP",base+"/selections.json","Selection points to an unknown Clip: "+clipId);
+            const hash=media(selection.file);
+            if(selection.sha256&&hash!==selection.sha256)fail("MEDIA_HASH_MISMATCH",selection.file,"Selected media does not match the recorded digest");
+        }
+        episodes[id]={...episode,script,sceneRecords,prompts,selections};
+    }
+    if(overrides.size)fail("INVALID_OVERRIDE",[...overrides][0],"Override does not name a consumed editable text file");
+    return {root,project,assets,episodes,inputHashes};
+}
+export function validateFolderProject(root:string):{valid:boolean;issues:FolderIssue[]} {
+    try{readFolderProject(root);return {valid:true,issues:[]};}
+    catch(err){return {valid:false,issues:err instanceof FolderValidationError?err.issues:[{code:"READ_FAILED",path:".",message:err instanceof Error?err.message:String(err)}]};}
+}
+export function initFolderProject(root:string,input:{id?:string;title:string}) {
+    const project=folderProjectSchema.parse({formatVersion:1,id:input.id??randomUUID(),title:input.title,episodes:[]});
+    const absolute=path.resolve(root);
+    if(fs.lstatSync(absolute,{throwIfNoEntry:false}))fail("ROOT_EXISTS",".","Project directory already exists; preserve its contents");
+    fs.mkdirSync(absolute,{mode:0o700});
+    const dirs=["story","assets/characters","assets/scenes","assets/props","episodes","media/videos","media/audio","media/previews","media/final","exports",".canvas/history",".canvas/transactions",".canvas/cache"];
+    for(const dir of dirs)fs.mkdirSync(path.join(absolute,dir),{recursive:true,mode:0o700});
+    const write=(name:string,value:string)=>fs.writeFileSync(path.join(absolute,name),value,{flag:"wx",mode:0o600});
+    write("README.md","# "+project.title+"\n\nFolder project (format 1). Edit story, assets and stable episode files offline. Validate before production. No generation is triggered by editing.\n");
+    // Publish the root manifest last so an interrupted initialization is never read as a complete project.
+    write("project.json",JSON.stringify(project,null,2)+"\n");
+    return {root:absolute,project};
+}

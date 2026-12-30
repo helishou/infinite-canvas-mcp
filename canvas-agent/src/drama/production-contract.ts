@@ -309,6 +309,24 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
     return { bindingIds: [...new Set(selected)], issues };
 }
 
+/** Scoped batch look changes are safe only for one visible, node-selected
+ * identity. A pinned look or an independent purpose must never disappear
+ * through the existing single-look setter. Shared by CLI preview and Backend
+ * pre-mutation checks (no reliance on a caller's preview). */
+export function workspaceDefaultIdentityBinding(subject: Record<string, any>, shot: Record<string, any> | undefined) {
+    const uses = (Array.isArray(shot?.subject_usages) ? shot!.subject_usages : []).filter((u: any) => u?.subjectId === subject.id);
+    if (!uses.length) return { reason: "unused" as const };
+    if (uses.length !== 1 || uses[0].presentation !== "visible") return { reason: "offscreen_or_ambiguous" as const };
+    const use = uses[0], resolution = resolveSubjectPictureBindingIds(subject, use);
+    const bindings = resolution.bindingIds.map(id => (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).find((b: any) => b.id === id));
+    const binding = bindings[0];
+    if (resolution.issues.length || bindings.length !== 1 || binding?.selection?.mode !== "node_selection"
+        || !pictureBindingPurposes(binding).includes("identity") || pictureBindingPurposes(binding).some(p => !["identity", "clothing", "wardrobe"].includes(p))
+        || Array.isArray(use.stateRequirements) && use.stateRequirements.length)
+        return { reason: "pinned_or_independent_purpose" as const };
+    return { bindingId: String(binding.id) };
+}
+
 /** Both legacy `wardrobe` and current `clothing` labels mean a Subject clothing reference. */
 export function isClothingPictureBinding(bindingValue: unknown) {
     const binding = bindingValue && typeof bindingValue === "object" && !Array.isArray(bindingValue)

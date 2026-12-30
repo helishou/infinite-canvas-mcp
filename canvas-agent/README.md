@@ -53,6 +53,30 @@ npx -y @basketikun/canvas-agent
 仓库开发：仅修改 Agent 或 Web 时，可在根目录分别启动 `corepack pnpm run start:backend` 与 `corepack pnpm run dev:web`。需要一起调试执行引擎时，先确认能检出私有 comfyui2api 子模块，再使用 `corepack pnpm run dev`。不需要单独运行本包的兼容 CLI。
 
 
+## Folder-first creative projects (M0–M2 pilot)
+
+New portable folders are authored directly in ordinary files. This is opt-in and does not migrate or open existing SQLite dramas in Studio yet. Offline commands never connect to Backend, MCP or an inference provider.
+
+```sh
+canvas project init ./show --id show --title "My show"
+canvas project validate ./show --offline
+canvas refs usage ./show --asset hero
+canvas refs preview ./show --asset hero --look night > look-plan.json
+canvas refs apply ./show --plan look-plan.json --edit-only
+canvas refs compile ./show --episode episode-stable --clip clip-stable
+```
+
+See [folder-first protocol and examples](../docs/folder-first-project.md). Stable episode, scene, shot and Clip IDs are independent of their display order/title. Changing the default look is a single source edit; pinned shot/Clip/scene/episode choices and offscreen voices are protected. Repeated application of the exact plan is a no-op. Raw numbered Picture tags must be reviewed when references change, and narrative consistency is not inferred or rewritten by this tool.
+
+Existing database productions can preview and apply a scoped visible-character look batch using the same exact per-Clip checkout bases and existing Backend transaction (no media tasks):
+
+```sh
+canvas refs episode-preview --episode <stable-episode-id> --subject <subject-id> --from <archive-key> --to <archive-key> > episode-look-plan.json
+canvas refs episode-apply --plan episode-look-plan.json --edit-only
+```
+
+Only a single verified node-selected identity per visible shot is eligible; explicitly pinned looks, ambiguous/independent purpose slots and unverified references are reported as skipped. The new image must already belong to the registered character and have verified archive bytes at commit. Reapplying the same plan uses its original operation ID. This operation creates an explicit per-shot selection in the existing database, not a persistent folder inheritance rule.
+
 ## Canvas episode workspace CLI
 
 After building the Canvas Agent package, use the installed `canvas` command (or `node canvas-agent/dist/canvas-cli.js` in a checkout). Uses the same Backend HTTP API and configured Backend token as the Agent.

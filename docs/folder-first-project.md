@@ -1,0 +1,92 @@
+# Folder-first creative project (format 1, M0–M2)
+
+This is an opt-in offline authoring format. It does not replace the database authority of existing dramas. No backend, queue, worker, inference or archive upload is invoked. Existing project checkout remains unchanged. The next stage (M3) must establish a single authority per project before Studio may read/write the folder; M4/M5 deal with execution evidence, portability of full archived media, migration and rollback.
+
+## Layout
+
+Create a new directory with `canvas project init ./show --id show --title "My show"`.
+Edit the named files directly in UTF-8. JSON is extensible for creative prose and additional metadata; the listed fields are validated. Use portable paths, no symlinks/absolute paths/parent traversal, and stable IDs made of ASCII letters, digits, underscores and hyphens. The order of IDs in lists is the display order, never the identity.
+
+```text
+project.json
+README.md
+story/                            # ordinary Markdown, freely editable
+assets/characters/hero/asset.json
+assets/characters/hero/day.png
+assets/characters/hero/night.png
+assets/scenes/room/asset.json
+assets/scenes/room/main.png
+episodes/episode-stable/episode.json
+episodes/episode-stable/script.md
+episodes/episode-stable/scenes/scene-stable.json
+episodes/episode-stable/prompts/clip-stable.md
+episodes/episode-stable/selections.json
+media/videos/selected.mp4          # optional
+exports/
+.canvas/{history,transactions,cache}/
+```
+
+`project.json`:
+```json
+{"formatVersion":1,"id":"show","title":"My show","episodes":["episode-stable"]}
+```
+
+`assets/characters/hero/asset.json`:
+```json
+{"id":"hero","name":"Hero","kind":"character","defaultLook":"day","looks":{"day":{"portrait":"day.png"},"night":{"portrait":"night.png"}}}
+```
+
+A look can declare `portrait`, `fullbody`, `main`, `description`. Image paths are relative to the asset directory. Scene and prop assets use `kind:"scene"` or `kind:"prop"` and their look's `main`. An optional image file, once declared, must exist. A visible reference without required media is a validation error; unreferenced empty draft looks are allowed.
+
+`assets/scenes/room/asset.json`:
+```json
+{"id":"room","name":"Room","kind":"scene","defaultLook":"main","looks":{"main":{"main":"main.png"}}}
+```
+
+`episodes/episode-stable/episode.json`:
+```json
+{"id":"episode-stable","title":"Episode 6","scenes":["scene-stable"]}
+```
+
+`episodes/episode-stable/scenes/scene-stable.json`:
+```json
+{"id":"scene-stable","shots":[{"id":"shot-stable","duration":5,"characters":[{"assetId":"hero","presentation":"visible"}],"scene":{"assetId":"room"},"visual":"Hero stands by the window."}],"clips":[{"id":"clip-stable","shotIds":["shot-stable"]}]}
+```
+
+Each authored shot belongs to one Clip in its scene; duration is seconds, per-Clip total <= 15s. Each scene and Clip ID is stable within an episode. Declare `presentation:"offscreen"` for voices without visual references. Use `props:[{"assetId":"prop-id"}]` for visible props. Keep actual dialogue/prose in the authored files. Scene, Clip, or episode cast rules can include `{"cast":{"hero":{"lookId":"night"}}}` (episode rules are under `defaults`). Shot asset uses optionally have `lookId`. Priority: shot > Clip > scene > episode > asset default. An explicit unknown look is rejected rather than substituted.
+
+`prompts/clip-stable.md`:
+```text
+{{character:hero.identity}} stands beside the window in {{scene:room}}.
+```
+
+The compiler returns text, the ordered Picture manifest and actual SHA-256 of reference bytes. It uses the existing shared Subject/Picture purpose and role resolver after looking up the folder hierarchy. `{{prop:prop-id}}`, `{{character:hero.body}}`, and `{{character:hero.identity@night}}` are supported when the actual binding exists. Tags inside H3 literal dialogue markers are unchanged. If an asset has more than one look in a Clip, unqualified ambiguous tags reject. Existing numeric Picture tags aren't silently remapped. Changing media reports affected prompts that need a human/Agent to check wardrobe and prose, not an asserted semantic contradiction.
+
+`selections.json` is initially `{}`. A selection is a local playback intent, e.g. `{"clip-stable":{"file":"media/videos/selected.mp4"}}`; optionally include the exact lowercase SHA-256. This does not prove historical upstream generation identity or publication. When a default changes, existing selections and bytes are retained.
+
+## Preview, apply, recover
+
+```sh
+canvas project validate ./show --offline
+canvas refs usage ./show --asset hero
+canvas refs preview ./show --asset hero --look night > look.json
+canvas refs apply ./show --plan look.json --edit-only
+canvas refs compile ./show --episode episode-stable --clip clip-stable
+```
+
+Add `--episode episode-stable` to preview for a new episode-scoped character override. The preview identifies changes, untouched targets, missing images and actual source file. A complete current dependency hash set (including media bytes) and the exact prospective content bind the plan. Changed source, dependency, newly discovered asset or altered plan must be previewed again; a forged plan must not expand the authorized edit. Reapply of the exact poststate is read-only. Subsequent edits use a fresh preview of the same directory, not a checkout. The single-file writer flushes the temporary file then atomically replaces the existing source; cooperating writers have an exclusive lock. Windows directory fsync and simultaneous writes by unrelated raw editors are not proven; do not edit concurrently during apply. After interruption verify that no original process still holds the project lock before removing the stale `.canvas/transactions/edit.lock`; retry the exact plan to determine original/committed state. Multi-file atomic plan apply is explicitly unsupported; no partial writes are performed. Ordinary direct text editing remains possible.
+
+The initial integrity check hashes declared media (including selected videos) in chunks; byte volume matters. No large real-media benchmark or Windows native client acceptance is claimed. Ordinary file copy can relocate this format with its referenced media, but the tool does not yet implement packaging/import from legacy DB, auto-reload, conflict merge across raw editors, or generation.
+
+## Existing database mode bridge
+
+```sh
+canvas refs episode-preview --episode ep-id --subject subject-id --from image:old --to image:new > ep-look.json
+canvas refs episode-apply --plan ep-look.json --edit-only
+```
+
+Uses the existing production checkout (one HTTP read) and edit-only production ops (one transaction). It targets visible shots with one verified current identity binding from the exact existing node-selected source. Fixed looks, offscreen uses, ambiguous/current unverified bindings or independent image-purpose sets are excluded. Only current episode IDs, physical Clip IDs, archive evidence and initial per-Clip bases are accepted. The existing writer verifies the new look in the exact character catalog; the transaction verifies the archived media bytes and rejects any stale Clip basis atomically. The same plan ID returns the original receipt when retried. This is a bridge for existing database projects; the old store still owns explicit Shot look selectors. It is not a second active write authority, nor a migration to folder inheritance.
+
+## M0 isolated acceptance
+
+The repository's 26-Clip fixture includes 23 default followers, one pinned look, one offscreen-only use, and one unrelated character. Folder edit uses one creative-source replacement, no second write on exact replay, zero Backend/MCP/model requests and leaves selected media unchanged. The equivalent legacy test uses one formal checkout and one edit-only HTTP transaction for 23 scoped look changes, then checks exact replay and rejection of a stale batch, with zero tasks. Synthetic bytes and test SQLite are used, not a real show or a live engine. Measure real project wall time, token usage and archive volume before switching authority.

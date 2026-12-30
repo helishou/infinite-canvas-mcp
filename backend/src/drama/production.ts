@@ -4783,8 +4783,11 @@ export class EpisodeProductionService {
             ? new Set([...(overwriteCompiledPromptTargets ?? []), ...input.adoptCompiledPrompts])
             : overwriteCompiledPromptTargets;
         if (input.workspaceClipBases && (input.editOnly !== true || input.adoptions || canvasPreparation || sceneRuntime || adoptedPromptTargets?.size
-            || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt"))))
-            throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区仅支持显式保存现有镜头文本及对应完整提示词"}]);
+            || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt" || op.type === "set_segment_subject_look" && op.shotLooks))))
+            throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区仅支持显式保存现有镜头文本、对应完整提示词及逐镜造型"}]);
+        if (input.workspaceClipBases && input.ops.some(op => op.type === "set_segment_subject_look")
+            && !input.ops.every(op => op.type === "set_segment_subject_look" && op.shotLooks))
+            throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区造型批量编辑必须独立提交；请核对新参考后再编辑正文"}]);
         const identityRepair = input.ops[0]?.type === "apply_director_identity_picture_suggestions" && input.ops.length === 1;
         const identityScopeIssue = identityPictureBatchScopeDiagnostic(input.ops, Boolean(input.adoptions || canvasPreparation));
         if (identityScopeIssue) throw new ProductionValidationError([identityScopeIssue]);
