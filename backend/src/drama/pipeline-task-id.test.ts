@@ -87,9 +87,12 @@ test("status 投影：running 作业 runtimeTaskId=task_id，queued/旧作业为
 });
 
 /** 只记录 markRunning 调用的假 store + 假 HTTP：覆盖 generateText / generateAssetReference 两条写回路径。 */
-function stubPipeline() {
+function stubPipeline(held = false) {
     const marks: Array<{ id: string; taskId: string | null }> = [];
+    let submissions = 0;
     const store = {
+        job: (id: string) => ({ id, episode_id: "ep-tid" }),
+        agentEpisodeHeld: (id: string) => held && id === "ep-tid",
         all: () => [],
         approvalTargets: () => [],
         log: () => {},
@@ -100,14 +103,14 @@ function stubPipeline() {
         resolveTextModel: () => "test-text-model",
     });
     (pipeline as any).request = async (method: string, url: string) => {
-        if (method === "POST" && url === "/canvas/generation") return { taskId: "task-1" };
+        if (method === "POST" && url === "/canvas/generation") { submissions++; return { taskId: "task-1" }; }
         if (method === "GET" && url.startsWith("/tasks/")) {
             return { task: { status: "succeeded", result: { texts: [{ content: "拆分结果" }], media: [{ storageKey: "image:asset" }] } } };
         }
         return {};
     };
     (pipeline as any).chargeGeneration = () => {};
-    return { pipeline, marks };
+    return { pipeline, marks, submissions: () => submissions };
 }
 
 test("generateText：带 jobId 写回 markRunning，不带 jobId 不写（手动重写无作业行）", async () => {
@@ -129,4 +132,11 @@ test("generateAssetReference：生图任务拿到 taskId 后写回 assets 作业
         "1k", "drama-1", "job-assets");
     assert.equal(key, "image:asset");
     assert.deepEqual(marks, [{ id: "job-assets", taskId: "task-1" }], "生图子任务写回 assets 作业");
+});
+
+test("generateText refuses Agent-held episode before submitting or marking a task", async () => {
+    const { pipeline, marks, submissions } = stubPipeline(true);
+    await assert.rejects((pipeline as any).generateText("提示词", undefined, "drama-1", "job-script"), /EXECUTION_ONLY_CREATIVE_CALL/);
+    assert.equal(submissions(), 0);
+    assert.deepEqual(marks, []);
 });

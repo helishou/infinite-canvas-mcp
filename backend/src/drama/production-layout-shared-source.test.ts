@@ -37,8 +37,10 @@ const projNode = {
     characterImages: [] },
 };
 
-test("共享画布权威库源与历史空布局投影并存时选权威库源", () => {
-  const plan = compile([libNode, projNode]);
+test("共享画布只在已有持久化身份凭证时归并历史投影", () => {
+  assert.throws(() => compile([libNode, projNode]), /制作实体存在冲突的正式来源/);
+  const plan = compile([libNode, { ...projNode, metadata: { ...projNode.metadata,
+    sharedAssetHistoricalAlias: { sourceProjectId: SHARED, sourceNodeId: LIB } } }]);
   const unit = plan.units.find(item => item.id === `entity:character:${ENTITY}`);
   assert.equal(unit?.members[0]?.nodeId, LIB);
 });

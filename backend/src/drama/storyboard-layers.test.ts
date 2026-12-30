@@ -498,3 +498,30 @@ test("opt-in semantic audit uses existing decision receipts and local shot patch
         assert.deepEqual(calls, ["decision", "expand", "audit", "expand-patched"]);
     } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test("changing storyboard model preserves prior paid receipt and restores it without another text call", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-receipt-history-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec(DRAMA_PIPELINE_DDL);
+    raw.exec("CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)");
+    raw.close();
+    const store = new PipelineStore(file);
+    try {
+        const pipeline = Object.create(DramaPipeline.prototype) as any;
+        pipeline.store = store;
+        let calls = 0;
+        const args = { input: { ...input, chapterBody: "一段正文" }, dramaId: "d", episodeId: "ep-history", allowExpand: false,
+            generateStoryboard: async () => { calls++; return JSON.stringify({ scenes: [{ sceneName: "山神庙", beats: [{ title: "镜", action: "刀客推门", shotSize: "中景", seconds: 3 }] }] }); } };
+        await pipeline.runLayeredStoryboard({ ...args, primaryModel: "model-a" });
+        const key = "storyboard.layers.receipt.ep-history";
+        const first = store.runtimeSetting<any>(key);
+        await pipeline.runLayeredStoryboard({ ...args, primaryModel: "model-b" });
+        assert.equal(calls, 2);
+        assert.deepEqual(store.runtimeSetting(`${key}.history.${first.digest}`), first);
+        await pipeline.runLayeredStoryboard({ ...args, primaryModel: "model-a" });
+        assert.equal(calls, 2, "原输入与模型完全一致，应从历史回执恢复，不能重复花费");
+        assert.deepEqual(store.runtimeSetting<any>(key).digest, first.digest);
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHash } from "node:crypto";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
 import { entityStorageMap } from "./reference-storage.js";
 import { alignStoryboardSceneAssets } from "./production-edit/storyboard.js";
@@ -77,7 +81,13 @@ test("分集缓存与共享节点不一致时以共享节点为准（UI 与提�
     assert.equal(derived.bindings.some((b) => String(b.storageKey).startsWith("image:char-shared")), true);
 });
 
-test("MCP 拆镜写入后段绑定补齐分镜设计的场景图与共享角色真图", () => {
+test("MCP 拆镜写入后段绑定补齐分镜设计的场景图与共享角色真图", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-assets-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "archive.png");
+    const bytes = Buffer.from("archived-test-image");
+    fs.writeFileSync(file, bytes);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
     const sceneId = "env-bedside";
     const charEntity = "CHAR_shared-canvas_library-AST-CHAR-MULI";
     const charAsset = "SHARED_shared-canvas_library-AST-CHAR-MULI";
@@ -110,11 +120,13 @@ test("MCP 拆镜写入后段绑定补齐分镜设计的场景图与共享角色�
     const ctx = {
         owner: { kind: "episode" as const, id: "episode-5" },
         canvasId: () => canvasId,
-        db: { getCanvasProject: (id: string) => id === canvasId ? canvas : id === sharedCanvasId ? sharedCanvas : null },
+        db: { getCanvasProject: (id: string) => id === canvasId ? canvas : id === sharedCanvasId ? sharedCanvas : null,
+            getMediaFile: (_key: string) => ({ filePath: file, sha256, mimeType: "image/png" }) },
     };
     alignStoryboardSceneAssets(director as any, { sceneId, shots: director.source.shots }, ctx as any);
     const scenePlan = director.source.asset_plan.find((row: Rec) => row.kind === "scene");
     assert.ok(scenePlan, "分镜设计的场景应登记为 asset_plan(kind=scene)");
+    for (const id of [scenePlan.id, charAsset]) assert.deepEqual(director.assets[id], { version: "v1", status: "generated", storageKey: id === charAsset ? "image:muli-true" : "image:scene-bedside", sha256 });
     assert.equal(director.shotInputs[shotId]?.sceneAssetId, scenePlan.id, "镜头输入应指向本场场景资产");
 
     // 读时占位：共享节点 + 分集场景节点的真图都进派生
@@ -125,4 +137,33 @@ test("MCP 拆镜写入后段绑定补齐分镜设计的场景图与共享角色�
     // 源稿直投：只靠补齐的 director.assets 也能派生同样两张真图
     const cached = deriveSegmentReferenceBindings(director.source, director, segId, [shotId], director.source.shots);
     assert.deepEqual(cached.bindings.map((binding) => binding.storageKey), ["image:scene-bedside", "image:muli-true"]);
+});
+
+
+test("storyboard bridge preserves current approved and pinned media, skips unreferenced/missing bytes and uses script scene names", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "storyboard-bridge-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "archive.png");
+    fs.writeFileSync(file, "valid bytes");
+    const sha256 = createHash("sha256").update("valid bytes").digest("hex");
+    const ids = ["char-1", "char-2", "char-3", "char-4", "char-5"];
+    const ref = (id: string) => ({ sourceProjectId: "shared", sourceNodeId: "node-" + id });
+    const plan = ids.map(id => ({ id, entity_id: "entity-" + id, kind: "character", sharedSource: ref(id) }));
+    const shots = [{ id: "shot", scene_id: "env-1cvv54p", characters: ids.slice(0,4).map(id => "entity-" + id), visual: "人物讨论" }];
+    const approved = { version: "v7", status: "approved", storageKey: "image:char-1", sha256, evidence: "confirmed" };
+    const pinned = { version: "v8", status: "approved", storageKey: "image:selected", sha256, evidence: "manual" };
+    const director: Rec = { source: { asset_plan: plan, script_scenes: [{ id: "env-1cvv54p", scene_name: "龙宫外廊" }], shots, scene_registry: [], subject_registry: [] }, assets: {
+        "char-1": approved, "char-2": pinned, "char-4": { version:"v3", status:"approved", storageKey:"image:char-4", sha256:"a".repeat(64), evidence:"old", generationTaskId:"old-job" },
+    }, shotInputs: {} };
+    const ctx = { owner: { kind: "episode", id: "episode" }, canvasId: () => "canvas", db: {
+        getCanvasProject: (id: string) => id === "shared" ? { nodes: ids.map(id => ({ id: "node-"+id, type: "character", metadata: { characterImages:[{storageKey:"image:"+id}] } })) } : { nodes:[] },
+        getMediaFile: (key:string) => key === "image:char-3" ? { filePath:path.join(dir,"missing.png"), mimeType:"image/png" } : { filePath:file, mimeType:"image/png", sha256 },
+    } };
+    alignStoryboardSceneAssets(director as any, { sceneId: "env-1cvv54p", shots }, ctx as any);
+    assert.equal(director.source.scene_registry[0].name, "龙宫外廊");
+    assert.deepEqual(director.assets["char-1"], approved);
+    assert.deepEqual(director.assets["char-2"], pinned);
+    assert.equal(director.assets["char-3"], undefined);
+    assert.equal(director.assets["char-5"], undefined);
+    assert.deepEqual(director.assets["char-4"], {version:"v3",status:"generated",storageKey:"image:char-4",sha256});
 });

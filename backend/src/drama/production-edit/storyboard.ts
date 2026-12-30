@@ -10,6 +10,7 @@ import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-f
 import { directorHash, projectDirector } from "../director.js";
 import { formalStoryboardTrack } from "../clip-inputs.js";
 import { imageStorageKey } from "../reference-storage.js";
+import { selectedVideoArchiveDigest } from "../../canvas/archived-media-digest.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
 import { segmentExecutionIndex } from "../segment-execution.js";
@@ -210,6 +211,26 @@ export function alignStoryboardSceneAssets(
         if (entityId && (String(entity.kind || "") === "scene" || node.type === "scene")) sceneNodes.set(entityId, node);
     }
     const shots = asRows(op.shots);
+    const scriptRows = asRows(source.script_scenes);
+    const readableSceneName = (value: unknown, sceneId: string) => {
+        const name = asText(value);
+        return name && name !== sceneId && !/^(?:entity(?:-scene)?|env|scene|asset|shared|script)-[a-z0-9-]+(?:#[0-9]+)?$/i.test(name) ? name : "";
+    };
+    const syncArchivedAsset = (assetId: string, plan: Record<string, any> | undefined, key: string) => {
+        if (!key) return false;
+        const old = asRecord(asRecord(director.assets)[assetId]);
+        // This bridge supplies missing projections, not a new media selection.
+        // Never change an existing selected result or a manually adopted image.
+        if (old.storageKey && old.storageKey !== key) return false;
+        const media = ctx.db.getMediaFile(key);
+        if (!media || (media.mimeType && !media.mimeType.toLowerCase().startsWith("image/"))) return false;
+        const digest = selectedVideoArchiveDigest(media);
+        if (!digest) return false;
+        if (old.storageKey === key && old.sha256 === digest && old.version && ["generated", "approved", "rejected"].includes(old.status)) return true;
+        const { evidence: _evidence, selectedResult: _selection, generationTaskId: _task, sha256: _sha, ...base } = old;
+        asRecord(director.assets)[assetId] = { ...base, version: asText(old.version || plan?.version) || "v1", storageKey: key, sha256: digest, status: "generated" };
+        return true;
+    };
     const planRows = asRows(source.asset_plan);
     const registryRows = asRows(source.scene_registry);
     const subjectRows = asRows(source.subject_registry);
@@ -222,11 +243,11 @@ export function alignStoryboardSceneAssets(
         const reg = registryRows.find(row => asText(row.id) === sceneId);
         const sceneShots = shots.filter(shot => asText(shot.scene_id || shot.source_scene_id || op.sceneId) === sceneId);
         const designed = (sceneShots.map(shot => asText(shot.imagePrompt || shot.visual || shot.action)).find(Boolean) || "").slice(0, 600);
-        // 没有自然语言场景名时不得把内部稳定 ID（entity-scene-*/env-*）写进 scene_registry.name/画面指令。
-        const scriptNames = asRows(source.script_scenes).find(row => asText(row.id) === sceneId || asText(row.scene_id) === sceneId);
-        const rawSceneName = asText(md.sceneName || reg?.name || node?.title || scriptNames?.scene_name || scriptNames?.title);
-        const sceneName = /^(?:entity(?:-scene)?|env|scene|asset|shared)-[a-z0-9-]+$/i.test(rawSceneName) ? "" : rawSceneName;
         const existingPlan = planRows.find(row => asText(row.kind || row.asset_kind).toLowerCase() === "scene" && asText(row.entity_id || row.entityId) === sceneId);
+        const script = scriptRows.find(row => asText(row.scene_id || row.id) === sceneId || asText(row.id) === op.sceneId);
+        const sceneName = [md.sceneName, reg?.name, existingPlan?.asset_name, existingPlan?.name, node?.title,
+            script?.scene_name, script?.heading, script?.title].map(value => readableSceneName(value, sceneId)).find(Boolean) || "";
+        if (!existingPlan && !sceneName) continue;
         const assetId = asText(existingPlan?.id || existingPlan?.asset_id) || `asset-scene-${shortHash(sceneId)}`;
         sceneAssetByEntity.set(sceneId, assetId);
 
@@ -234,7 +255,7 @@ export function alignStoryboardSceneAssets(
             planRows.push({
                 id: assetId, kind: "scene", entity_id: sceneId, asset_name: sceneName,
                 description: designed, purpose: designed, depends_on: [],
-                status: imageStorageKey(md) ? "ready" : "planned",
+                version: "v1", status: "planned",
             });
         }
         if (sceneName && !reg) registryRows.push({ id: sceneId, name: sceneName, location: sceneName, ...(designed ? { description: designed } : {}) });
@@ -256,7 +277,9 @@ export function alignStoryboardSceneAssets(
             });
         }
         const key = imageStorageKey(md);
-        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "generated" };
+        if (!asRecord(existingPlan?.sharedSource).sourceNodeId && syncArchivedAsset(assetId, existingPlan, key) && !existingPlan) {
+            planRows[planRows.length - 1].status = "ready";
+        }
     }
 
     for (const shot of shots) {
@@ -268,20 +291,38 @@ export function alignStoryboardSceneAssets(
     }
 
     // 共享源真图按稳定来源身份同步：分集实体节点是 write-through 引用，图在共享画布 canonical 节点上。
+    const relevant = new Set<string>(touchedSceneIds);
+    for (const shot of shots) {
+        const input = asRecord(director.shotInputs[asText(shot.id)]);
+        for (const value of [...(Array.isArray(shot.characters) ? shot.characters : []),
+            ...(Array.isArray(shot.props) ? shot.props : []), ...(Array.isArray(input.assetIds) ? input.assetIds : []), input.sceneAssetId]) {
+            const key = asText(typeof value === "object" && value ? value.id || value.character_id || value.asset_id : value);
+            if (key) relevant.add(key);
+        }
+        for (const usage of asRows(shot.subject_usages)) {
+            const subject = subjectRows.find(row => row.id === usage.subjectId);
+            if (!subject) continue;
+            relevant.add(asText(asRecord(subject.entityRef).id));
+            for (const binding of asRows(subject.pictureBindings)) relevant.add(asText(binding.assetId));
+        }
+    }
     const sharedByProject = new Map<string, Array<Record<string, any>>>();
     for (const plan of planRows) {
         const ref = asRecord(plan.sharedSource);
         const sourceProjectId = asText(ref.sourceProjectId);
         const sourceNodeId = asText(ref.sourceNodeId);
         const assetId = asText(plan.id || plan.asset_id);
-        if (!sourceProjectId || !sourceNodeId || !assetId) continue;
+        if (!sourceProjectId || !sourceNodeId || !assetId || (!relevant.has(assetId) && !relevant.has(asText(plan.entity_id || plan.entityId)))) continue;
         let nodes = sharedByProject.get(sourceProjectId);
         if (!nodes) {
             nodes = asRows(ctx.db.getCanvasProject(sourceProjectId)?.nodes);
             sharedByProject.set(sourceProjectId, nodes);
         }
-        const key = imageStorageKey(asRecord(nodes.find(node => asText(node.id) === sourceNodeId)?.metadata));
-        if (key) asRecord(director.assets)[assetId] = { ...asRecord(asRecord(director.assets)[assetId]), storageKey: key, status: "generated" };
+        const matches = nodes.filter(node => asText(node.id) === sourceNodeId);
+        const kind = asText(plan.kind || plan.asset_kind);
+        if (matches.length !== 1 || (matches[0].type && matches[0].type !== kind)) continue;
+        const key = imageStorageKey(asRecord(matches[0].metadata), kind);
+        syncArchivedAsset(assetId, plan, key);
     }
 
     // Directly authored rows explicitly specify who is visible, voice-only,

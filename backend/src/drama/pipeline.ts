@@ -419,8 +419,10 @@ export function buildSceneSeedsFromStoryboard(
     const seenNames = new Set<string>();
     return (Array.isArray(scenes) ? scenes : []).flatMap(scene => {
         const entityId = textOf(scene?.environmentId).trim();
-        const rawName = textOf(scene?.sceneName).trim() || scriptNames.get(entityId) || "";
-        const name = internalIdName.test(rawName) ? "" : rawName;
+        const supplied = textOf(scene?.sceneName).trim();
+        const name = !supplied || supplied === entityId || internalIdName.test(supplied)
+            ? (scriptNames.get(entityId) || "") : supplied;
+        if (name === entityId || internalIdName.test(name)) return [];
         const key = normalizeName(name);
         if (!entityId || !name || !key || knownIds.has(entityId) || knownNames.has(key) || seen.has(entityId) || seenNames.has(key)) return [];
         seen.add(entityId);
@@ -3645,7 +3647,11 @@ export class DramaPipeline {
         const addedEnvironments: Array<{ id: string; name: string }> = [];
         const nextScenes = planScenes.map((scene, index) => {
             const envId = String(scene.environmentId || scene.sceneKey || "").trim() || `env-${index}`;
-            const title = String(scene.sceneName || "").trim() || `场次 ${index + 1}`;
+            const canonicalEnv = environments.find(item => String(item.id) === rawEnvByGroup[index]);
+            const providedName = String(scene.sceneName || "").trim();
+            const rawId = rawEnvByGroup[index];
+            const title = providedName && providedName !== rawId && providedName !== envId
+                ? providedName : String(canonicalEnv?.name || "").trim() || `场次 ${index + 1}`;
             if (!knownEnvIds.has(envId)) {
                 knownEnvIds.add(envId);
                 addedEnvironments.push({ id: envId, name: title });
@@ -5911,10 +5917,18 @@ export class DramaPipeline {
         })).digest("hex").slice(0, 32);
         const receiptKey = `storyboard.layers.receipt.${episodeId}`;
         type Receipt = { digest: string; replies: DecisionReply[]; expansions: ExpansionItem[]; fullEpisodeReply?: boolean; semanticAudits?: Record<number, SemanticAuditReceipt>; expansionSourceHashes?: string[] };
-        const prior = this.store.runtimeSetting<Receipt>(receiptKey);
+        const latest = this.store.runtimeSetting<Receipt>(receiptKey);
+        // The latest pointer is kept for compatibility, but a different source/model
+        // must never erase the only recoverable copy of already paid batches.
+        const historicalKey = (hash: string) => `${receiptKey}.history.${hash}`;
+        if (latest?.digest && latest.digest !== digest) {
+            this.store.saveRuntimeSetting(historicalKey(latest.digest), latest);
+        }
+        const prior = latest?.digest === digest ? latest : this.store.runtimeSetting<Receipt>(historicalKey(digest));
         const receipt: Receipt = prior?.digest === digest
             ? { digest, replies: [...prior.replies], expansions: [...(prior.expansions || [])], fullEpisodeReply: prior.fullEpisodeReply, semanticAudits: { ...(prior.semanticAudits || {}) }, expansionSourceHashes: prior.expansionSourceHashes }
             : { digest, replies: [], expansions: [] };
+        if (prior?.digest === digest && latest?.digest !== digest) this.store.saveRuntimeSetting(receiptKey, receipt);
         const fallbacks = this.layeredSetting<string[]>("modelFallback", [])
             .filter((model): model is string => typeof model === "string" && Boolean(model.trim()));
         const timeoutMs = this.layeredSetting<number>("decisionTimeoutMs", 300_000);

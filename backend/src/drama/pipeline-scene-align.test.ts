@@ -73,9 +73,9 @@ test("sceneName 缺失或为内部 ID 时不把稳定标识写进 scene_registry
         { sceneName: "env-1gmjbod", environmentId: "env-1gmjbod", beats: [] },
         { sceneName: "沉金海窟长阶", environmentId: "env-1cvv54p", beats: [] },
     ], { script_scenes: [{ id: "occ-1", scene_id: "env-1gmjbod", scene_name: "长阶尽头" }], scene_registry: [], asset_plan: [] }, hash);
-    assert.equal(seeds.length, 1);
-    assert.equal(seeds[0].registry.name, "沉金海窟长阶");
-    assert.equal(seeds[0].registry.id, "env-1cvv54p");
+    assert.equal(seeds.length, 2);
+    assert.deepEqual(seeds.map(seed => seed.registry.name), ["长阶尽头", "沉金海窟长阶"]);
+    assert.deepEqual(seeds.map(seed => seed.registry.id), ["env-1gmjbod", "env-1cvv54p"]);
 });
 
 test("多个剧本场次且无匹配时保持原值，交给后端校验明确拒绝而不瞎猜", () => {
@@ -83,4 +83,13 @@ test("多个剧本场次且无匹配时保持原值，交给后端校验明确�
     const shot = { id: "SH1", scene_id: "entity-scene-vv474z" };
     const [aligned] = alignPlannedShotScenes([shot], many, environments);
     assert.equal(aligned, shot);
+});
+
+
+test("missing scene display name never leaks stable IDs into registered model prose", () => {
+    const seeds = buildSceneSeedsFromStoryboard([
+        {sceneName: "env-1cvv54p", environmentId: "env-1cvv54p"},
+        {environmentId: "entity-scene-1m67vw3"},
+    ], {scene_registry: [], asset_plan: []}, value => String(value.length) + value.slice(-1));
+    assert.deepEqual(seeds, [], "no authoritative name: do not fabricate a location");
 });
