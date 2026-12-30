@@ -5,11 +5,12 @@ import { hashFolderFile, resolveFolderPath, type FolderProject } from "@basketik
 import { probeMedia } from "../engine-contract/media-tools.js";
 import { JIANYING_ARCHIVE_MAX_BYTES, planJianyingDraftPreview, type JianyingPreflightSegmentInput } from "./jianying-preflight.js";
 import { makeJianyingExportPlan } from "./jianying-export.js";
+import { folderSubtitleSource } from "./folder-subtitles.js";
 
 export type FolderDeliveryRequest={episodeId:string;draftRoot?:string};
-type DeliverySegment=JianyingPreflightSegmentInput & {clipId:string;provenance:"verified-digest"|"unrecorded"|"unavailable";inputOutdated:boolean|null};
+type DeliverySegment=JianyingPreflightSegmentInput & {clipId:string;provenance:"verified-digest"|"unrecorded"|"unavailable";inputOutdated:boolean|null;timingInputVerified:boolean};
 
-/** Video-only handoff to the existing Jianying builder. No inference, timeline
+/** Verified-media handoff to the existing Jianying builder. No inference, timeline
  * rewriting, selection adoption, or database mirror. Never substitute planned
  * duration for unmeasured media, and distinguish old or unknown source inputs. */
 export async function previewFolderDelivery(project:FolderProject,request:FolderDeliveryRequest){
@@ -21,7 +22,7 @@ export async function previewFolderDelivery(project:FolderProject,request:Folder
         for(const clip of scene.clips){
             const selection=Object.hasOwn(ep.selections,clip.id)?ep.selections[clip.id]:undefined;
             const row:DeliverySegment={id:clip.id,clipId:clip.id,title:typeof clip.title==="string"?clip.title:"Clip "+(segments.length+1),
-                shotIds:clip.shotIds,estimatedDurationMs:0,resultStorageKey:"",stale:false,media:null,readable:false,provenance:"unavailable",inputOutdated:null};
+                shotIds:clip.shotIds,estimatedDurationMs:0,resultStorageKey:"",stale:false,media:null,readable:false,provenance:"unavailable",inputOutdated:null,timingInputVerified:false};
             if(selection){
                 row.resultStorageKey=selection.file;
                 try{
@@ -41,6 +42,10 @@ export async function previewFolderDelivery(project:FolderProject,request:Folder
                     row.inputOutdated=attempt?current!==folderExecutionHash(attempt.input.clip):
                         selectedTake?.legacy?.inputOutdated===true?true:selectedTake?.legacy?.folderBasis?current!==selectedTake.legacy.folderBasis:selectedTake?.legacy?.inputOutdated??null;
                     row.stale=row.inputOutdated===true;
+                    // A migration's folderBasis describes the current snapshot,
+                    // not necessarily the historically submitted dialogue. Only
+                    // a matching frozen attempt establishes that relationship.
+                    row.timingInputVerified=Boolean(current&&attempt&&row.inputOutdated===false);
                     const measured=await probeMedia(filePath);
                     if(!measured?.durationMs||!measured.width||!measured.height)throw Error("Selected video duration or picture cannot be measured");
                     const after=fs.statSync(resolveFolderPath(project.root,selection.file));
@@ -53,9 +58,10 @@ export async function previewFolderDelivery(project:FolderProject,request:Folder
             segments.push(row);
         }
     }
-    const sourceHash=folderExecutionHash([ep.id,ep.scenes,segments.map(s=>[s.id,s.shotIds,s.inputOutdated,s.provenance,s.resultStorageKey,s.media?.sha256])]);
-    const preview=planJianyingDraftPreview({episodeId:ep.id,sourceHash,productionRevision:0,draftRoot:request.draftRoot,captions:false,segments});
-    return {preview,sourceHash,segments,title:ep.title,unknownInputs:segments.filter(r=>r.readable&&r.inputOutdated===null).length};
+    const source=folderSubtitleSource(ep,new Set(segments.filter(s=>s.readable&&s.timingInputVerified).map(s=>s.clipId)));
+    const sourceHash=folderExecutionHash([ep.id,ep.scenes,source,segments.map(s=>[s.id,s.shotIds,s.inputOutdated,s.provenance,s.resultStorageKey,s.media?.sha256])]);
+    const preview=planJianyingDraftPreview({episodeId:ep.id,sourceHash,productionRevision:0,draftRoot:request.draftRoot,captions:true,source,segments});
+    return {preview,sourceHash,source,segments,title:ep.title,unknownInputs:segments.filter(r=>r.readable&&r.inputOutdated===null).length};
 }
 export async function prepareFolderDelivery(project:FolderProject,request:FolderDeliveryRequest & {revision:string;allowHistorical:boolean}){
     const plan=await previewFolderDelivery(project,request);
@@ -63,8 +69,8 @@ export async function prepareFolderDelivery(project:FolderProject,request:Folder
     if(!plan.preview.totalSegments||plan.preview.missingSegments||plan.preview.mediaBytes>JIANYING_ARCHIVE_MAX_BYTES)
         throw Error("A complete measured episode within the archive size limit is required");
     if((plan.preview.staleSegments||plan.unknownInputs)&&!request.allowHistorical)throw Error("Historical or unknown-input selections require explicit review");
-    const draft=makeJianyingExportPlan({preview:plan.preview,segments:plan.segments,source:{},sourceHash:plan.sourceHash,title:plan.title,draftRoot:request.draftRoot,captions:false});
+    const draft=makeJianyingExportPlan({preview:plan.preview,segments:plan.segments,source:plan.source,sourceHash:plan.sourceHash,title:plan.title,draftRoot:request.draftRoot,captions:true});
     return {draft, evidence:{contract:"folder-delivery-v1",episodeId:request.episodeId,sourceHash:plan.sourceHash,
-        inputEvidence:plan.segments.map(s=>({clipId:s.clipId,provenance:s.provenance,inputOutdated:s.inputOutdated})),captions:"not-exported"}};
+        inputEvidence:plan.segments.map(s=>({clipId:s.clipId,provenance:s.provenance,inputOutdated:s.inputOutdated})),captions:draft.captionCount?"authored-timing-review-required":"none-verified",historicalSubtitlePolicy:"archive-only"}};
 
 }

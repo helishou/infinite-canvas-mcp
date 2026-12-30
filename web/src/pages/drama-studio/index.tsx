@@ -2748,6 +2748,7 @@ function DramaStudioInner() {
         : `更多操作：${pipelineLabel} / 工具`;
     const moreMenu: MenuProps = {
         items: [
+            { key: "open-folder-project", icon: <FolderOpen className="size-3.5" />, label: t("folderProject.open"), onClick: () => navigate(folderWorkbenchPath()) },
             ...(pipeline?.activeScope?.kind === "episode" ? [{
                 key: "resume-whole-drama", label: "继续整剧", disabled: cannotToggle,
                 onClick: confirmWholeDrama,
@@ -2961,11 +2962,6 @@ function DramaStudioInner() {
                             className="flex size-10 shrink-0 items-center justify-center gap-1 rounded-md border border-border text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8 2xl:w-auto 2xl:px-2"
                         >
                             <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
-                        </button>
-                        <button type="button" title={t("folderProject.open")} aria-label={t("folderProject.open")}
-                            onClick={() => navigate(folderWorkbenchPath())}
-                            className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground md:size-8">
-                            <FolderOpen className="size-4" />
                         </button>
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher

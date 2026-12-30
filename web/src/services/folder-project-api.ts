@@ -47,7 +47,7 @@ export type FolderReferencePlan={planId:string|null;affected:Array<{episodeId:st
 export const previewFolderReference=(sessionId:string,input:FolderReferenceRequest)=>request<FolderReferencePlan>("POST",route(sessionId,"reference-preview"),input);
 export const applyFolderReference=(sessionId:string,input:FolderReferenceRequest,planId:string)=>request<FolderSnapshot>("POST",route(sessionId,"reference-apply"),{request:input,planId});
 
-export type FolderDeliveryPreview={revision:string;totalSegments:number;availableSegments:number;missingSegments:number;staleSegments:number;durationMs:number;mediaBytes:number;warnings:string[];segments:Array<{index:number;title:string;included:boolean;durationMs:number;stale:boolean;reason?:string}>};
+export type FolderDeliveryPreview={revision:string;totalSegments:number;availableSegments:number;missingSegments:number;staleSegments:number;durationMs:number;mediaBytes:number;captionCount:number;subtitleReport?:{sourceLines:number;timedLines:number;unresolvedLines:number;excludedLines:number};warnings:string[];segments:Array<{index:number;title:string;included:boolean;durationMs:number;stale:boolean;reason?:string}>};
 export const previewFolderDelivery=(sessionId:string,episodeId:string)=>request<{preview:FolderDeliveryPreview;unknownInputs:number}>("POST",route(sessionId,"delivery-preview"),{episodeId});
 export async function exportFolderDelivery(sessionId:string,episodeId:string,revision:string,allowHistorical:boolean) {
     const url=getBackendUrl().replace(/\/$/,"")+route(sessionId,"delivery-export")+"?token="+encodeURIComponent(getBackendTokenShared());

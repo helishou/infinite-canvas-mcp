@@ -131,6 +131,10 @@ try {
         await press(confirm.getByRole("button",{name:"再看看"}));await confirm.waitFor({state:"hidden"});
         assert.ok(!writes.some(p=>p.endsWith("/pipeline/start")),"opening and dismissing generation never submits media");
         if(width===1600){
+            // File projects remain reachable without consuming the compact title row.
+            await press(header.locator("[data-studio-more-actions]"));
+            await page.getByRole("menuitem",{name:"打开工程",exact:true}).waitFor();
+            await page.keyboard.press("Escape");
             awaiting=true;await goto("B");
             await page.locator("[data-studio-capsule=ready]").waitFor();
             await audit();

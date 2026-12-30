@@ -41,7 +41,7 @@ export async function runCanvasCli(args:string[]) {
             return {projectMode:"folder",projectId:project.project.id,episodes:project.project.episodes,capabilities:{
                 batchSceneReplace:{supported:true,scope:"one narrative scene per atomic file transaction",preview:"refs scene-preview",apply:"refs scene-apply"},
                 batchCharacterLook:{supported:true,preview:"refs preview",apply:"refs apply"},referenceAudit:{supported:true,command:"refs audit DIR"},
-                offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",delivery:"folder handoff (video-only ZIP)",multiFileAtomicEdit:false,mediaSubmitted:false},operationIndex:"docs/agent-operations/index.md"};
+                offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",delivery:"folder handoff (measured video ZIP and verified authored timing captions)",multiFileAtomicEdit:false,mediaSubmitted:false},operationIndex:"docs/agent-operations/index.md"};
         }
         if(position.length!==1||Object.keys(flags).some(k=>k!=="--episode"))throw Error(usage);
         // This is a CLI capability catalog, not a test of a remote server.
@@ -50,7 +50,7 @@ export async function runCanvasCli(args:string[]) {
             batchCharacterLook:{supported:true,preview:"refs episode-preview",apply:"refs episode-apply"},referenceAudit:{supported:true,command:"refs audit"},
             offlineEdit:false,executionOnly:true,mediaSubmitted:false},
             folder:{batchSceneReplace:{supported:true,scope:"one narrative scene per atomic file transaction",preview:"refs scene-preview",apply:"refs scene-apply"},
-            batchCharacterLook:{supported:true,preview:"refs preview",apply:"refs apply"},referenceAudit:{supported:true,command:"refs audit DIR"},offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",delivery:"folder handoff (video-only ZIP)",multiFileAtomicEdit:false,mediaSubmitted:false}};
+            batchCharacterLook:{supported:true,preview:"refs preview",apply:"refs apply"},referenceAudit:{supported:true,command:"refs audit DIR"},offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",delivery:"folder handoff (measured video ZIP and verified authored timing captions)",multiFileAtomicEdit:false,mediaSubmitted:false}};
         if(!flags["--episode"])return {projectMode:"unspecified",modes,operationIndex:"docs/agent-operations/index.md"};
         const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
         const snapshot=await inspectEpisode(api,{kind:"episode",id:flag("--episode")});

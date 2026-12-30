@@ -5,6 +5,7 @@ import { initFolderProject, readFolderProject, hashFolderFile, resolveFolderPath
 import { resolveFolderReferences, type FolderClipReferences } from "@basketikun/canvas-agent/drama/folder-references";
 import { folderExecutionHash, folderClipInput, appendFolderHistory, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
 import { resolveSubjectPictureBindingIds, workspaceDefaultIdentityBinding } from "@basketikun/canvas-agent/drama/production-contract";
+import { resolveProductionSubtitles } from "@basketikun/canvas-agent/drama/production-subtitles";
 import type { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "./production.js";
 import { readEpisodeCheckout } from "./episode-checkout.js";
@@ -141,6 +142,7 @@ export class FolderMigrationService {
                 for(const [assetId,binding] of Object.entries(record.draft.director?.assets??{}))if(binding.storageKey)refMedia(binding.storageKey,binding.sha256,{episodeId,message:"Formal asset "+assetId});
                 for(const [assetId,binding] of Object.entries(record.published?.director?.assets??{}))if(binding.storageKey)refMedia(binding.storageKey,binding.sha256,{episodeId,message:"Published asset "+assetId});
                 const source=record.draft.director?.source,subjects=new Map(rows(source?.subject_registry).map(s=>[String(s.id),s]));
+                const formalUtterances=rows(source?.utterances),subtitleLines=resolveProductionSubtitles(source).lines;
                 const shotMap=new Map(snap.shots.map(s=>[String(s.id),s])),used=new Set<string>(),sceneMap=new Map<string,FolderScene>(),selections:Row=Object.create(null);
                 // Only the same proven node-selected default can become an
                 // inherited folder look. Other selections stay per-shot.
@@ -187,6 +189,13 @@ export class FolderMigrationService {
                         const raw=shot!,shotId=stable(String(raw.id));
                         if(used.has(shotId)){issues.push({...at,message:"Shot belongs to multiple Clips"});continue;}used.add(shotId);
                         const entry:FolderShot={...raw,id:shotId,duration:clip.shots[idx].duration,characters:[],scene:undefined,props:[],legacyShotId:raw.id};
+                        const ids=new Set(rows(raw.utterance_refs).map(r=>r.utteranceId));
+                        const utterances=formalUtterances.filter(u=>ids.has(u.id)||String(u.start?.shotId??u.shot_id??"")===String(raw.id));
+                        if(utterances.length)entry.subtitleUtterances=utterances.map(u=>{
+                            const lines=subtitleLines.filter(l=>l.utteranceId===u.id&&l.speaker);
+                            const names=[...new Set(lines.map(l=>l.speaker))];
+                            return {...u,...(!u.speakerName&&names.length===1?{speakerName:names[0]}:{})};
+                        });
                         for(const usage of rows(raw.subject_usages)){
                             const subject=subjects.get(String(usage.subjectId));
                             if(!subject||!["character","scene","prop"].includes(subject.kind)){issues.push({...at,message:"Unknown Subject identity"});continue;}
@@ -268,7 +277,7 @@ export class FolderMigrationService {
                     for(const ref of candidate.refs)delete ref.lookId;
                 }
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
-                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }

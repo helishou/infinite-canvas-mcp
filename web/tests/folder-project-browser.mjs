@@ -11,7 +11,7 @@ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-browser-")),root=path.joi
 initFolderProject(root,{id:"browser-test",title:"文件工程实测"});
 const put=(relative,value)=>{const f=path.join(root,relative);fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");};
 const base="episodes/ep",file=base+"/scenes/sc.json",prompt=base+"/prompts/c.md";
-const scene={id:"sc",shots:[{id:"sa",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"原镜头A"},{id:"sb",duration:4,characters:[],visual:"原镜头B"}],clips:[{id:"c",shotIds:["sa","sb"]}]};
+const scene={id:"sc",shots:[{id:"sa",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"原镜头A",dialogues:[{speaker:"主角",text:"你好"}],utterance_refs:[{utteranceId:"u1",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:2}],subtitleUtterances:[{id:"u1",speakerName:"主角",text:"你好",start:{shotId:"sa"}}]},{id:"sb",duration:4,characters:[],visual:"原镜头B"}],clips:[{id:"c",shotIds:["sa","sb"]}]};
 put("project.json",{formatVersion:1,id:"browser-test",title:"文件工程实测",episodes:["ep"]});
 put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"主角",defaultLook:"default",looks:{default:{portrait:"a.png"},night:{portrait:"b.png"}}});
 fs.writeFileSync(path.join(root,"assets/characters/hero/a.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==","base64"));
@@ -154,7 +154,7 @@ try{
     const archive=unzipSync(fs.readFileSync(zipPath));
     const manifest=JSON.parse(strFromU8(archive["manifest.json"]));
     assert.equal(manifest.media.length,1);assert.equal(manifest.media[0].archiveVerified,true);
-    assert.equal(manifest.media[0].durationEstimated,false);assert.equal(manifest.subtitles.captionCount,0);
+    assert.equal(manifest.media[0].durationEstimated,false);assert.equal(manifest.subtitles.captionCount,1);assert.match(strFromU8(archive["subtitles/main.srt"]),/你好/);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
     assert.deepEqual(errors,[]);
     console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");

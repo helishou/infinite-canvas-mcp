@@ -32,6 +32,7 @@ export const folderSceneSchema = z.object({
 }).passthrough();
 export const folderEpisodeSchema = z.object({
     id:identifier,title,scenes:z.array(identifier),
+    fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
     defaults:z.object({cast:castSchema.optional()}).passthrough().optional(),
 }).passthrough();
 export const folderSelectionsSchema = z.record(identifier,z.object({file:relativeFile,sha256:digest.optional(),takeId:z.string().uuid().optional()}).passthrough());

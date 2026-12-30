@@ -424,7 +424,7 @@ export default {
     },
     folderProject: {
         cancelRun: "取消当前任务",
-        delivery: "交付剪映", exportDelivery: "下载剪映草稿", deliveryHint: "按正式选片顺序和实测视频时长生成剪映草稿包；本次只交付视频，不重生或猜测字幕。", allowHistorical: "已核对历史选片或输入来源未知，允许交付这些视频",
+        delivery: "交付剪映", exportDelivery: "下载剪映草稿", deliveryHint: "按正式选片顺序和实测视频时长生成剪映草稿包；只有可核对当前输入的时间窗才生成原文字幕，未核实的对白列出待核对清单。", subtitleCount: "原文字幕条", subtitleUnresolved: "待核对对白", allowHistorical: "已核对历史选片或输入来源未知，允许交付这些视频",
         assetChanges: "批量资产改绑", assetChangeKind: "改绑类型", changeLook: "角色默认造型", changeScene: "本场环境替换", assetChoice: "选择资产", lookChoice: "选择造型", defaultLook: "默认", changeScope: "改绑范围", projectScope: "全剧", sceneScope: "仅修改当前叙事场次的环境引用，保留其正文与历史视频。", previewChange: "预览影响", applyChange: "应用改绑", saveBeforeEdit: "请先保存或处理草稿", affectedClips: "受影响段", reviewPrompts: "正文待复核", keptSelections: "保留选片",
         identityChanged: "原目录的工程身份已改变，请明确重新打开；原草稿仍保留。", reconnected: "后台已重连并读取原工程",
         studioEntry: "制作台 · 文件工程", databaseEntry: "数据库剧目", shot: "镜头", visual: "画面", action: "动作", framing: "景别", movement: "运镜", saveShots: "保存镜头修改",

@@ -45,6 +45,8 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     source.shots=Array.from({length:26},(_,i)=>({...structuredClone(first),id:i===0?"shot":"shot-"+(i+1),story_order:i,subject_usages:[
         roomUsage,...(i===25?[]:[{...first.subject_usages[0],presentation:i===24?"offscreen_voice":"visible",pictureBindingIds:i===23?["pinned"]:i===24?[]:["portrait"]}])
     ]}));
+    Object.assign(source.shots[0],{dialogues:[{speaker:"Hero",text:"你好"}],utterance_refs:[{utteranceId:"hello",role:"speaker",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:24}]});
+    (source.utterances as any[]).push({id:"hello",speakerSubjectId:"hero",text:"你好",start:{shotId:"shot",localFrame:0},end:{shotId:"shot",localFrame:24}});
     source.segments=source.shots.map((shot,i)=>({id:i===0?"target":"target-"+(i+1),timeline_id:"main",shot_ids:[shot.id],mode:"Ref2VA"}));
     const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{finalResource:{storageKey:"video:final",at:now,stale:false}},boundaries:[],assets:{},shotInputs:{}} as any;
     const segments=source.segments.map((segment,i)=>{
@@ -87,6 +89,9 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const copied=await call("copy",request);assert.equal(copied.status,200,JSON.stringify(copied.data));assert.deepEqual(snapshot(),before);
     const folder=readFolderProject(destination),ep=folder.episodes.ep;
     assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 2> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
+    assert.equal(ep.fps_num,24);assert.equal(ep.fps_den,1);
+    assert.deepEqual(ep.sceneRecords.scene.shots[0].subtitleUtterances,[{...source.utterances[0] as object,speakerName:"Hero"}]);
+    assert.deepEqual(ep.sceneRecords.scene.shots[0].utterance_refs,source.shots[0].utterance_refs);
     const originalRefs=resolveFolderReferences(folder);
     assert.equal(originalRefs.length,26);assert.equal(originalRefs[0].references[0].sha256,files["image:scene"].sha256);
     assert.equal(originalRefs[0].references[1].sha256,files["image:hero"].sha256);

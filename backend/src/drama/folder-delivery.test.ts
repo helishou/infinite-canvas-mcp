@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
 import { initFolderProject, readFolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { appendFolderHistory, folderClipInput, folderExecutionHash } from "@basketikun/canvas-agent/drama/folder-execution";
 import { previewFolderDelivery, prepareFolderDelivery } from "./folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "./jianying-export.js";
 const digest=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
@@ -45,6 +46,35 @@ test("folder delivery requires exact measured selection, explicit historical rev
     const verified=await previewFolderDelivery(read(),request);
     assert.notEqual(verified.preview.revision,preview.preview.revision);
     await assert.rejects(prepareFolderDelivery(read(),{...request,revision:preview.preview.revision,allowHistorical:true}),/changed/);
+    // Only a current authored dialogue and its exact selected-take input
+    // can produce subtitles. The historical SRT is never copied blindly.
+    const utterance={id:"u",text:"你好",speakerName:"老师",start:{shotId:"s"}};
+    const scene={id:"sc",shots:[{id:"s",duration:5,characters:[],dialogues:[{speaker:"老师",text:"你好"}],
+        utterance_refs:[{utteranceId:"u",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:2}],subtitleUtterances:[utterance]}],clips:[{id:"c",shotIds:["s"]}]};
+    put("episodes/ep/scenes/sc.json",scene);
+    put(".canvas/migration/ep/subtitles.srt","OLD SUBTITLE");
+    const id=randomUUID(),attemptId=randomUUID(),taskId="folder-video-"+"a".repeat(64);
+    // A fixture execution receipt is isolated and contains exact frozen inputs.
+    const input={clip:folderClipInput(read(),"ep","c"),model:"fixed",workflowRevision:"v1:"+"b".repeat(64),engineModel:"fixed",channelId:"test",routeHash:"c".repeat(64)};
+    const inputHash=folderExecutionHash(input);
+    appendFolderHistory(read(),{version:1,kind:"attempt",id:attemptId,projectId:"show",scope:"d".repeat(64),taskId,createdAt:"2026-01-01",inputHash,input});
+    appendFolderHistory(read(),{version:1,kind:"take",id,projectId:"show",episodeId:"ep",clipId:"c",createdAt:"2026-01-01",file:selected,sha256:digest(video),source:"execution",taskId,attemptId,inputHash,engineTaskId:"engine",requestId:"request",actualReferences:[]});
+    put("episodes/ep/selections.json",{c:{file:selected,sha256:digest(video),takeId:id}});
+    const current=await previewFolderDelivery(read(),request);
+    assert.equal(current.preview.captionCount,1);
+    assert.equal(current.preview.subtitleReport?.timedLines,1);
+    const withCaptions=await prepareFolderDelivery(read(),{...request,revision:current.preview.revision,allowHistorical:false});
+    assert.match(withCaptions.draft.subtitleFiles["subtitles/main.srt"],/你好/);
+    assert.doesNotMatch(withCaptions.draft.subtitleFiles["subtitles/main.srt"],/OLD SUBTITLE/);
+    put("episodes/ep/scenes/sc.json",{...scene,shots:[{...scene.shots[0],dialogues:[{speaker:"老师",text:"再见"}]}]});
+    const stale=await previewFolderDelivery(read(),request);
+    assert.equal(stale.preview.staleSegments,1);
+    assert.equal(stale.preview.captionCount,0);
+    assert.equal(stale.preview.subtitleReport?.unresolvedLines,1);
+    await assert.rejects(prepareFolderDelivery(read(),{...request,revision:current.preview.revision,allowHistorical:true}),/changed/);
+    const unresolved=await prepareFolderDelivery(read(),{...request,revision:stale.preview.revision,allowHistorical:true});
+    assert.equal(unresolved.draft.subtitleFiles["subtitles/main.srt"],undefined);
+    assert.match(unresolved.draft.subtitleFiles["subtitles/待核对台词.csv"],/再见/);
     put("episodes/ep/selections.json",{});
     const missing=await previewFolderDelivery(read(),request);assert.equal(missing.preview.missingSegments,1);
     await assert.rejects(prepareFolderDelivery(read(),{...request,revision:missing.preview.revision,allowHistorical:true}),/complete measured episode/);
