@@ -43,3 +43,5 @@
 ## 原理说明
 
 - [本地 Codex 连接画布原理](/zh-CN/docs/development/local-codex-canvas)
+
+- [Agent production operations / 正式工程操作索引](agent-operations/index.md) — official CLI paths for scoped inspection, asset editing, audit and recovery.

@@ -1023,7 +1023,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("initialize_director_from_demand") }).strict(),
     z.object({ type: z.literal("patch_director_source"), entity: z.enum(directorPatchSourceEntities), id: id.optional(), patch: directorPatchObjectSchema }).strict(),
     z.object({ type: z.literal("set_director_scene_environment"), sceneId: id, environmentId: id }).strict(),
-    z.object({ type: z.literal("set_segment_scene_reference"), segmentId: id, shotIds: z.array(id).min(1), assetId: id, pictureBindingId: id.optional() }).strict(),
+    z.object({ type: z.literal("set_segment_scene_reference"), segmentId: id, shotIds: z.array(id).min(1), assetId: id, pictureBindingId: id.optional(), sceneReferenceBasis: z.object({ storageKey: id, sha256: hash, choiceHash: hash, oldShotInputsHash: hash }).strict().optional() }).strict(),
     z.object({ type: z.literal("split_director_scene"), sourceSceneId: id, sourceScenePatch: directorScenePatchSchema.default({}), newScene: directorSceneOccurrenceSchema, shotIds: z.array(id).min(1), environmentSubjectId: id, environmentPictureBindingId: id }).strict(),
     z.object({ type: z.literal("merge_director_scenes"), sceneIds: z.array(id).min(2), targetSceneId: id, title: z.string().trim().min(1).optional() }).strict(),
     z.object({ type: z.literal("reorder_director_scenes"), ids: z.array(id).min(1) }).strict(),

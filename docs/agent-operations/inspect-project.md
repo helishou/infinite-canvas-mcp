@@ -1,0 +1,6 @@
+# 核对工程身份
+
+- 数据库剧目：`canvas project inspect --drama DRAMA_ID`；分集：`canvas episode inspect --episode EP_ID`。
+- 文件工程：`canvas capabilities DIR` 返回稳定项目和分集 ID；`canvas project validate DIR --offline` 核对当前有效源文件，无需启动 Backend。
+- 读取/编辑已存在目录，不重复 checkout。数据库归属与文件工程是不同权威，不将同一剧目的独立副本当成双向自动同步。
+- 若序号变化，从正式分集列表重新核对稳定 ID；不要把历史 Clip、投影 ID、叙事场次 ID 和环境素材 ID 混用。

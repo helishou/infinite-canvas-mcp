@@ -13,17 +13,19 @@ import { BackendClientError, type BackendClient } from "./runtime/backend-client
 import { FolderValidationError } from "./drama/folder-project.js";
 import { FolderEditConflict } from "./drama/folder-transactions.js";
 import { runFolderCli } from "./drama/folder-cli.js";
+import { applyEpisodeSceneReferenceBatch,previewEpisodeSceneReferenceBatch,auditEpisodeReferences } from "./drama/episode-scene-reference-batch.js";
+import { readFolderProject } from "./drama/folder-project.js";
 import { previewEpisodeReferenceBatch,applyEpisodeReferenceBatch } from "./drama/episode-reference-batch.js";
 import { episodeHandoff } from "./drama/jianying-handoff.js";
 
-const usage = "canvas project init DIR --title TITLE [--id ID] | canvas project validate DIR --offline | canvas folder migrate-preview DIR --drama ID [--episodes ID,...] | canvas folder migrate-copy DIR --drama ID [--episodes ID,...] --basis HASH | canvas folder migrate-verify DIR | canvas folder models DIR | canvas folder preview DIR --episode ID --clip ID --model ID [--size WxH] | canvas folder run DIR --episode ID --clip ID --model ID [--size WxH] --attempt-id UUID --basis HASH --execution-only | canvas folder history DIR --episode ID --clip ID | canvas folder capture|reclaim DIR --episode ID --clip ID --attempt-id UUID | canvas folder adopt DIR --episode ID --clip ID --take ID --basis HASH | canvas folder record-local DIR --episode ID --clip ID | canvas refs usage DIR --asset ID | canvas refs preview DIR --asset ID --look ID [--episode ID] | canvas refs apply DIR --plan FILE --edit-only | canvas refs compile DIR --episode ID --clip ID | canvas refs episode-preview --episode ID --subject ID --from KEY --to KEY | canvas refs episode-apply --plan FILE --edit-only | canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode handoff --episode ID (--preview | --history | --zip FILE | --out FILE|DIR) [--compare MANIFEST | --baseline ID] [--revision HASH] [--allow-stale] [--allow-incomplete] [--no-captions] [--include-storyboard] [--include-review-report] [--include-final-preview] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas capabilities [DIR | --episode ID] | canvas refs scene-preview DIR --episode ID --scene ID --asset ID [--look ID] [--clips ID,...] | canvas refs scene-apply DIR --plan FILE --edit-only | canvas refs episode-scene-preview --episode ID --asset ID [--binding ID] [--clips ID,...] | canvas refs episode-scene-apply --plan FILE --edit-only | canvas refs audit [DIR] --episode ID [--clips ID,...] [--details] | canvas project init DIR --title TITLE [--id ID] | canvas project validate DIR --offline | canvas folder migrate-preview DIR --drama ID [--episodes ID,...] | canvas folder migrate-copy DIR --drama ID [--episodes ID,...] --basis HASH | canvas folder migrate-verify DIR | canvas folder models DIR | canvas folder preview DIR --episode ID --clip ID --model ID [--size WxH] | canvas folder run DIR --episode ID --clip ID --model ID [--size WxH] --attempt-id UUID --basis HASH --execution-only | canvas folder history DIR --episode ID --clip ID | canvas folder capture|reclaim DIR --episode ID --clip ID --attempt-id UUID | canvas folder adopt DIR --episode ID --clip ID --take ID --basis HASH | canvas folder record-local DIR --episode ID --clip ID | canvas refs usage DIR --asset ID | canvas refs preview DIR --asset ID --look ID [--episode ID] | canvas refs apply DIR --plan FILE --edit-only | canvas refs compile DIR --episode ID --clip ID | canvas refs episode-preview --episode ID --subject ID --from KEY --to KEY | canvas refs episode-apply --plan FILE --edit-only | canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode handoff --episode ID (--preview | --history | --zip FILE | --out FILE|DIR) [--compare MANIFEST | --baseline ID] [--revision HASH] [--allow-stale] [--allow-incomplete] [--no-captions] [--include-storyboard] [--include-review-report] [--include-final-preview] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
         const v=args[i];
         if(!v.startsWith("--")){position.push(v);continue;}
         if(Object.hasOwn(flags,v))throw new Error("Repeated flag: "+v);
-        if(["--offline","--edit-only","--agent-authored","--execution-only","--preview","--history","--allow-stale","--allow-incomplete","--no-captions","--include-storyboard","--include-review-report","--include-final-preview"].includes(v))flags[v]=true;
+        if(["--offline","--edit-only","--details","--agent-authored","--execution-only","--preview","--history","--allow-stale","--allow-incomplete","--no-captions","--include-storyboard","--include-review-report","--include-final-preview"].includes(v))flags[v]=true;
         else {const value=args[++i];if(!value||value.startsWith("--"))throw new Error("Missing "+v);flags[v]=value;}
     }
     return {position,flags};
@@ -33,9 +35,31 @@ export async function runCanvasCli(args:string[]) {
     const {position,flags}=parse(args);
     const flag=(key:string)=>{const val=flags[key];if(typeof val!=="string"||!val.trim())throw new Error("Missing "+key);return val;};
     const allowed=(keys:string[],length:number)=>{if(position.length!==length||Object.keys(flags).some(key=>!keys.includes(key)))throw new Error(usage);};
+    if(position[0]==="capabilities"){
+        if(position.length===2&&!Object.keys(flags).length){
+            const project=readFolderProject(position[1]);
+            return {projectMode:"folder",projectId:project.project.id,episodes:project.project.episodes,capabilities:{
+                batchSceneReplace:{supported:true,scope:"one narrative scene per atomic file transaction",preview:"refs scene-preview",apply:"refs scene-apply"},
+                batchCharacterLook:{supported:true,preview:"refs preview",apply:"refs apply"},referenceAudit:{supported:true,command:"refs audit DIR"},
+                offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",multiFileAtomicEdit:false,mediaSubmitted:false},operationIndex:"docs/agent-operations/index.md"};
+        }
+        if(position.length!==1||Object.keys(flags).some(k=>k!=="--episode"))throw Error(usage);
+        // This is a CLI capability catalog, not a test of a remote server.
+        // No Backend request is made without an explicit episode.
+        const modes={database:{batchSceneReplace:{supported:true,scope:"one episode",preview:"refs episode-scene-preview",apply:"refs episode-scene-apply"},
+            batchCharacterLook:{supported:true,preview:"refs episode-preview",apply:"refs episode-apply"},referenceAudit:{supported:true,command:"refs audit"},
+            offlineEdit:false,executionOnly:true,mediaSubmitted:false},
+            folder:{batchSceneReplace:{supported:true,scope:"one narrative scene per atomic file transaction",preview:"refs scene-preview",apply:"refs scene-apply"},
+            batchCharacterLook:{supported:true,preview:"refs preview",apply:"refs apply"},referenceAudit:{supported:true,command:"refs audit DIR"},offlineEdit:true,executionOnly:"fixed-workflow single Clip on local Backend",multiFileAtomicEdit:false,mediaSubmitted:false}};
+        if(!flags["--episode"])return {projectMode:"unspecified",modes,operationIndex:"docs/agent-operations/index.md"};
+        const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
+        const snapshot=await inspectEpisode(api,{kind:"episode",id:flag("--episode")});
+        if(snapshot.owner.kind!=="episode"||snapshot.owner.id!==flag("--episode"))throw Error("Episode identity mismatch");
+        return {projectMode:"database",episodeId:snapshot.owner.id,capabilities:modes.database,operationIndex:"docs/agent-operations/index.md"};
+    }
     // Offline folder commands return before reading Backend configuration/token
     // or constructing an HTTP client. Existing checkout/apply remain unchanged.
-    if(position[0]==="refs"&&!["episode-preview","episode-apply"].includes(position[1])||position[0]==="project"&&["init","validate"].includes(position[1])){
+    if(position[0]==="refs"&&!["episode-preview","episode-apply","episode-scene-preview","episode-scene-apply"].includes(position[1])&&!(position[1]==="audit"&&position.length===2)||position[0]==="project"&&["init","validate"].includes(position[1])){
         return runFolderCli(position,flags);
     }
     const api=createBackendClient(process.env.INFINITE_CANVAS_BACKEND_URL || "http://127.0.0.1:"+(Number(process.env.INFINITE_CANVAS_BACKEND_PORT)||17370));
@@ -81,6 +105,20 @@ export async function runCanvasCli(args:string[]) {
         allowed(["--plan","--edit-only"],2);
         if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");
         return applyEpisodeReferenceBatch(api,JSON.parse(readFileSync(flag("--plan"),"utf8")));
+    }
+    if(position[0]==="refs"&&position[1]==="episode-scene-preview"){
+        allowed(["--episode","--asset","--binding","--clips"],2);
+        return previewEpisodeSceneReferenceBatch(api,flag("--episode"),{assetId:flag("--asset"),
+            ...(flags["--binding"]?{pictureBindingId:flag("--binding")}:{}) ,...(flags["--clips"]?{targetIds:flag("--clips").split(",")}:{})});
+    }
+    if(position[0]==="refs"&&position[1]==="episode-scene-apply"){
+        allowed(["--plan","--edit-only"],2);
+        if(flags["--edit-only"]!==true)throw Error("Explicit --edit-only is required");
+        return applyEpisodeSceneReferenceBatch(api,JSON.parse(readFileSync(flag("--plan"),"utf8")));
+    }
+    if(position[0]==="refs"&&position[1]==="audit"){
+        allowed(["--episode","--details","--clips"],2);
+        return auditEpisodeReferences(api,flag("--episode"),flags["--details"]===true,flags["--clips"]?flag("--clips").split(","):undefined);
     }
     const owner=()=>({kind:"episode" as const,id:flag("--episode")});
     if(position[0]==="media"&&position[1]==="fetch"){allowed(["--storage-key","--sha256","--out"],2);return fetchWorkspaceMedia(api,flag("--storage-key"),flag("--sha256"),flag("--out"));}

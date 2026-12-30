@@ -56,6 +56,18 @@ export function markSegmentInputChanged(db: DatabaseSync, episodeId: string, seg
         .run(next, now, episodeId, segmentId);
 }
 
+/** A verified structure-only reference reconciliation may keep an already
+ * current author-approved body current. It never promotes stale/failed/unknown
+ * text, completes a provider task or invents a new authored receipt. */
+export function preserveReadyPromptAfterReferenceRecheck(db: DatabaseSync, episodeId: string, segmentId: string, now = new Date().toISOString()): boolean {
+    const row = db.prepare("SELECT prompt_status,task_id FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?")
+        .get(episodeId,segmentId) as {prompt_status:string;task_id:string|null}|undefined;
+    if(row?.prompt_status!=="ready"||row.task_id)return false;
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_revision=prompt_revision+1, updated_at=? WHERE episode_id=? AND segment_id=?")
+        .run(now,episodeId,segmentId);
+    return true;
+}
+
 /**
  * 请求撰写：清 ready→待派发（queued），修订号+1，记 taskId（可空，派发回填）。
  * 返回新修订号供 CAS 比对。

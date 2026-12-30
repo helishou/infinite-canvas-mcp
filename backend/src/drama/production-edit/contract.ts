@@ -3,6 +3,7 @@ import { applyDirectorSourcePatch } from "@basketikun/canvas-agent/drama/product
 
 import { directorHash } from "../director.js";
 import type { BackendDatabase } from "../../db.js";
+import type { SceneBatchContext } from "../scene-reference-batch.js";
 import type { CanvasCommit } from "../../canvas/collaboration.js";
 
 export type Op<K extends ProductionOperation["type"]> = Extract<ProductionOperation, { type: K }>;
@@ -17,6 +18,7 @@ export interface EditContext {
     readonly db: BackendDatabase;
     readonly canvasCommits: CanvasCommit[];
     readonly sourceVersion: number;
+    readonly sceneReferenceBatch?: SceneBatchContext;
     readonly productionRevision: number;
     hasClipHistory(targetId: string): boolean;
     readonly allowMissingSourceEntityCreate: boolean;

@@ -1,3 +1,4 @@
+import { readEpisodeReferenceAudit } from "./episode-reference-audit.js";
 import { assertNoActiveCreativeJobs, agentEpisodeHeld, holdAgentEpisode } from "./execution-only.js";
 import { resolveVideoEngineTarget } from "../canvas/workflow-revision-pin.js";
 import { CanvasEngineClient } from "../canvas/engine-client.js";
@@ -25,6 +26,7 @@ import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubject
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
 import { captureCanvasInputs, canvasExecutionPlanHash, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
 import { validateWorkspaceEdit } from "./workspace-edit.js";
+import { finishSceneReferenceBatch, isWorkspaceSceneBatch, makeSceneBatchContext, resolveSceneReferenceChoice, type SceneBatchReceipt } from "./scene-reference-batch.js";
 import { clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
 import { ensurePictureTagsForBindings } from "./production-edit/prompt.js";
@@ -189,7 +191,7 @@ type JianyingHandoffInput = {
 };
 type JianyingPackageMedia = { path:string; filePath:string; bytes:number; sha256:string };
 type JianyingHandoff = JianyingDeliveryComparison & {extraFiles:Record<string,string>;extraMedia:JianyingPackageMedia[];packagePlan:{files:Array<{path:string;bytes:number;sha256:string}>;media:Array<Omit<JianyingPackageMedia,"filePath">>;options:boolean[]}};
-export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
+export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; sceneBatchReceipt?: SceneBatchReceipt; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
 export type DirectorStorageMigrationOptions = { expectedCanvasRevision?: number | null };
 export type DirectorStorageRecoveryDocument = RecoveryPlan;
 export type DirectorStorageRollbackResult =
@@ -2480,6 +2482,10 @@ export class EpisodeProductionService {
                 shotIds.add(operation.id);
                 continue;
             }
+            if (operation.type === "set_segment_scene_reference") {
+                for (const id of operation.shotIds) shotIds.add(id);
+                continue;
+            }
             if (operation.type === "set_director_shot_keyframes" || operation.type === "set_director_shot_utterances") {
                 shotIds.add(operation.shotId);
                 continue;
@@ -3345,90 +3351,8 @@ export class EpisodeProductionService {
      * 制作台侧检验（替代 draft→canvas 的绑定同步）：
      * 只读比对「源稿应绑的资产」与「画布 Clip 实际绑定」，把差异报给制作台，绝不改画布。
      */
-    referenceAudit(id: string, targets: string[] = []) {
-        const current = this.get(id), director = current.draft.director;
-        const canvasId = this.episodeInfo(id).canvasId;
-        const project = canvasId && this.db.getCanvasProject(canvasId);
-        if (!director || !project) return { ok: false, code: "NO_PRODUCTION_OR_CANVAS", clips: 0, issues: [] as Array<Record<string, string>> };
-        const source = director.source as Record<string, any>;
-        const shots = Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [];
-        const wanted = new Set(targets.map(target => String(target).replace(/^segment:/, "")));
-        const issues: Array<Record<string, string>> = [];
-        let clips = 0;
-        for (const group of current.draft.clipGroups) {
-            if (wanted.size && !wanted.has(group.id)) continue;
-            const node = (project.nodes as any[]).find(item => item.id === group.nodeId);
-            const segment = group.segmentId && node?.metadata?.segments?.find((clip: any) => clip.id === group.segmentId);
-            if (!segment) { issues.push({ clipId: group.id, code: "CLIP_NOT_ON_CANVAS", message: "制作稿有该段，画布上没有对应 Clip（结构未投影）" }); continue; }
-            clips++;
-            const derived = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds || [], shots);
-            // 单一数据源：审计的期望集同样过覆写投影。已删场景图不算缺绑，已换图以 additions 的新图为准。
-            const expectedHolder = applySegmentReferenceOverrides(
-                { referenceBindings: derived.bindings.map(binding => ({ ...binding })) }, source.segments, group.id);
-            const expected = new Map<string, Record<string, any>>(expectedHolder.referenceBindings
-                .map((binding: any) => [String(binding.assetId || binding.id || ""), binding] as [string, Record<string, any>]));
-            const actual = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : [])
-                .filter(binding => binding?.enabled !== false);
-            const actualByAsset = new Map(actual.map(binding => [String(binding.assetId || binding.id || ""), binding]));
-            // 角色组（多造型）绑定是正式字段 h3CharacterGroups 的派生视图：合成 assetId 不在源资产计划里，
-            // 但它合法地按镜头选了同一角色的另一套造型。按 subjectId/角色节点关联，并校验 storageKey
-            // 属于该角色节点 characterImages 目录，避免把合法造型误报为缺绑/未知资产。
-            const characterLooks = new Map<string, Set<string>>();
-            for (const node of (project.nodes as Array<Record<string, any>>)) {
-                if (String(node.type || "") !== "character") continue;
-                const meta = record(node.metadata);
-                const keys = (Array.isArray(meta.characterImages) ? meta.characterImages : [])
-                    .map((img: any) => String(record(img).storageKey || record(img).url || "")).filter(Boolean);
-                const top = String(meta.storageKey || "");
-                if (top) keys.push(top);
-                if (keys.length) characterLooks.set(String(node.id || ""), new Set(keys));
-            }
-            const groupBindings = actual.filter(binding => String(binding.groupId || "").trim());
-            const matchedExpected = new Set<string>();
-            // 找到源派生主图所属的角色节点：一个 character 节点的造型目录含该 storageKey 即归属该角色。
-            const nodeOwningKey = (key: string) => {
-                if (!key) return "";
-                for (const [nodeId, keys] of characterLooks) if (keys.has(key)) return nodeId;
-                return "";
-            };
-            for (const [assetId, binding] of expected) {
-                // 资产键在不同链路可能带实体后缀（asset-x vs asset-x-<hash>），媒体真值（storageKey）一致即视为已绑定。
-                let current = actualByAsset.get(assetId)
-                    || actual.find(item => binding.storageKey && String(item.storageKey || "") === String(binding.storageKey));
-                // 造型绑定：源派生主图与造型图属于同一角色节点、且造型图在该节点造型目录内，视为该角色的合法造型覆盖。
-                if (!current) {
-                    const ownerNode = nodeOwningKey(String(binding.storageKey || ""));
-                    const look = ownerNode && groupBindings.find(item => String(item.sourceNodeId || "") === ownerNode
-                        && characterLooks.get(ownerNode)?.has(String(item.storageKey || "")));
-                    if (look) { current = look; matchedExpected.add(assetId); }
-                }
-                if (!current) { issues.push({ clipId: group.id, assetId, code: "MISSING_BINDING", message: `画布未绑定 ${binding.label || assetId}（源稿已有可用参考图）` }); continue; }
-                const want = String(binding.storageKey || ""), have = String(current.storageKey || "");
-                if (!have) issues.push({ clipId: group.id, assetId, code: "EMPTY_MEDIA", message: `${binding.label || assetId} 绑定了但还没有可用媒体` });
-                else if (want && have !== want && !matchedExpected.has(assetId)) issues.push({ clipId: group.id, assetId, code: "STALE_MEDIA", message: `${binding.label || assetId} 画布绑的是旧图（画布 ${have.slice(0, 18)}…，源稿 ${want.slice(0, 18)}…）` });
-            }
-            for (const [assetId, binding] of actualByAsset) if (!expected.has(assetId)
-                && !matchedExpected.has(assetId)
-                && !String(binding.groupId || "").trim()
-                && ![...expected.values()].some(item => item.storageKey && String(item.storageKey) === String(binding.storageKey || ""))) {
-                issues.push({ clipId: group.id, assetId, code: "UNKNOWN_ASSET", message: `画布绑定了源稿资产计划之外的 ${binding.label || assetId}（手动参考，按画布执行）` });
-            }
-            const promptPictures = (String(segment.prompt || "").match(/<\s*Picture\s*\d+\s*>/gi) || []).length;
-            if (actual.length && !promptPictures) issues.push({ clipId: group.id, code: "PROMPT_MISSING_PICTURE", message: `段内有 ${actual.length} 张参考图，但提示词没有 <Picture N> 引用` });
-        }
-        const blocking = issues.filter(issue => ["CLIP_NOT_ON_CANVAS", "MISSING_BINDING", "EMPTY_MEDIA", "STALE_MEDIA"].includes(issue.code));
-        // 资产库 ↔ 共享画布：名称/描述/造型提示词漂移与共享节点缺失都必须在制作台可见，
-        // 否则「库里改了名、画布没变」或「画布节点被删、库里还挂着」只能靠用户自己发现。
-        for (const plan of clipRows(director.source?.asset_plan).filter(item => item.sharedSource)) {
-            const sharedProjectId = String(plan.sharedSource.sourceProjectId || ""), nodeId = String(plan.sharedSource.sourceNodeId || "");
-            const sharedProject = this.db.getCanvasProject(sharedProjectId);
-            const node = (sharedProject?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
-            if (!node) { issues.push({ clipId: "", assetId: String(plan.id || plan.asset_id || ""), code: "SHARED_NODE_MISSING", message: `资产 ${plan.asset_name || plan.id} 的共享节点已不存在（${nodeId}）` }); continue; }
-            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node);
-            const drift = [...Object.keys(diff.push), ...Object.keys(diff.pull)];
-            if (drift.length) issues.push({ clipId: "", assetId: String(plan.id || plan.asset_id || ""), code: "SHARED_METADATA_DRIFT", message: `资产 ${plan.asset_name || plan.id} 的 ${drift.join("/")} 在资产库与共享画布不一致${diff.conflict ? "（双方都改过，需人工确认）" : ""}` });
-        }
-        return { ok: blocking.length === 0, clips, issues };
+    referenceAudit(id: string, targets: string[] = [], detail = false) {
+        return readEpisodeReferenceAudit(this,id,targets,detail);
     }
 
     canvasExecution(id: string, targets: string[], expectedCanvasRevision?: number): CanvasExecutionSnapshot {
@@ -4293,7 +4217,17 @@ export class EpisodeProductionService {
         let priorClip: { project: Record<string, unknown>; clip: Record<string, unknown> } | undefined;
         const promptIndex = mixed && input.ops.at(-1)?.type === "set_director_clip_prompt" ? input.ops.length - 1 : -1;
         const owner = { kind: this.ownerKind, id: episodeId };
-        const workspaceTargets = input.workspaceClipBases ? validateWorkspaceEdit(this.db, record, owner, this.episodeInfo(episodeId).canvasId, input) : undefined;
+        const workspace = input.workspaceClipBases ? validateWorkspaceEdit(this.db, record, owner, this.episodeInfo(episodeId).canvasId, input) : undefined;
+        const workspaceTargets = workspace?.targets;
+        const sceneBatchOps = isWorkspaceSceneBatch(input) ? input.ops.filter(op=>op.type==="set_segment_scene_reference") : [];
+        const sceneBatch = sceneBatchOps.length && workspace && owner.kind==="episode" && record.draft.director
+            ? makeSceneBatchContext(workspace.project, owner as {kind:"episode";id:string}, sceneBatchOps, record.draft.director,
+                op => resolveSceneReferenceChoice(this, episodeId, record.draft.director!, op, workspace.project))
+            : undefined;
+        if(sceneBatch){
+            const occupied=this.targetOccupancy(episodeId,sceneBatchOps.map(op=>op.segmentId));
+            if(occupied.length)throw Error("CLIP_DELETE_TARGET_OCCUPIED: "+occupied.map(item=>item.targetId+":"+item.status).join("；"));
+        }
         if (addressed) {
             // Only a standalone ordinary reference edit carries a compare-and-swap value
             // for both its source policy and the visible Clip. Other edits retain the full fence.
@@ -4349,7 +4283,7 @@ export class EpisodeProductionService {
         const directPromptWrites = new Map<string, { prompt: string; sourceHash: string }>();
         const selectionDiagnostics: ProductionDiagnostic[] = [];
         const context: EditContext = {
-            db: this.db, owner, sourceVersion: record.publishedVersion,
+            db: this.db, owner, sourceVersion: record.publishedVersion, sceneReferenceBatch: sceneBatch,
             canvasCommits, sceneRuntime, overwriteCompiledPromptTargets, allowMissingSourceEntityCreate,
             ...(promptIndex >= 0 && addressed ? { supersededClipPromptTarget: addressed.segmentId,
                 ...(addressed.type === "replace_director_clip_storyboard" ? { storyboardPromptBase: priorClip?.clip } : {}) } : {}),
@@ -4580,6 +4514,9 @@ export class EpisodeProductionService {
             })));
         }
         flushDirectorProjection();
+        const sceneBatchReceipt=sceneBatch
+            ? measure("scene_reference_batch_projection",()=>finishSceneReferenceBatch(draft,sceneBatch,this.db,owner as {kind:"episode";id:string},canvasCommits,sceneBatchOps))
+            : undefined;
         // 成片逐镜修改意见（workflow.finalReviewNotes）是工单：本批 ops 成功对某镜写回正式
         // source 字段（patch_director_source entity=shot）即消费该镜意见；未落稿的镜头意见保留。
         // 意见 shotKey 可能带预览索引后缀（`${shotId}:${index}`），按前缀匹配。
@@ -4693,7 +4630,7 @@ export class EpisodeProductionService {
             const projectId = this.episodeInfo(episodeId).canvasId;
             if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true, previousDirector));
         }
-        return { draft, published, directPromptWrites, identityPicturePreview, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
+        return { draft, published, directPromptWrites, identityPicturePreview, sceneBatchReceipt, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
     }
 
     async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>, options?: DirectorStorageMigrationOptions): Promise<ProductionRecord & { replayed?: boolean }> {
@@ -4782,8 +4719,11 @@ export class EpisodeProductionService {
         const adoptedPromptTargets = input.adoptCompiledPrompts?.length
             ? new Set([...(overwriteCompiledPromptTargets ?? []), ...input.adoptCompiledPrompts])
             : overwriteCompiledPromptTargets;
+        const scopedSceneBatch=isWorkspaceSceneBatch(input);
+        if(input.ops.some(op=>op.type==="set_segment_scene_reference"&&op.sceneReferenceBasis)&&!scopedSceneBatch)
+            throw Error("SCENE_REFERENCE_BASIS_SCOPE: 场景批量基线必须与 editOnly workspace 批次一起提交");
         if (input.workspaceClipBases && (input.editOnly !== true || input.adoptions || canvasPreparation || sceneRuntime || adoptedPromptTargets?.size
-            || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt" || op.type === "set_segment_subject_look" && op.shotLooks))))
+            || input.ops.some(op => !(op.type === "patch_director_source" && op.entity === "shot" || op.type === "set_director_clip_prompt" || op.type === "set_segment_subject_look" && op.shotLooks || scopedSceneBatch))))
             throw new ProductionValidationError([{code:"WORKSPACE_EDIT_SCOPE_INVALID",path:"request.ops",severity:"error",message:"工作区仅支持显式保存现有镜头文本、对应完整提示词及逐镜造型"}]);
         if (input.workspaceClipBases && input.ops.some(op => op.type === "set_segment_subject_look")
             && !input.ops.every(op => op.type === "set_segment_subject_look" && op.shotLooks))
@@ -4853,9 +4793,16 @@ export class EpisodeProductionService {
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let pictureAdvisories: ProductionDiagnostic[] = [];
         let validatedDirectorFingerprint: string | null | undefined;
+        // Scoped scene edits carry their exact Clip and archive bases. Do not
+        // weaken source validation to a partial compiler hash: the validator
+        // also checks continuity and global source relationships. If an
+        // independent source write wins during validation, roll back our
+        // transaction and validate the newly merged candidate once.
+        const retryScopedSceneValidation = scopedSceneBatch && input.editOnly === true && !input.agentAuthored;
+
         const mutate = (record: ProductionRecord) => {
             // An explicit delete baseline protects the confirmed shot membership, even before canvas materialization.
-            const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip" || op.type === "set_segment_scene_reference");
+            const guardedClipDelete = input.expectedRevision != null && input.ops.some(op => op.type === "delete_director_clip" || op.type === "set_segment_scene_reference" && !scopedSceneBatch);
             if ((input.orchestrationIntentHash || guardedClipDelete) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
@@ -4878,7 +4825,7 @@ export class EpisodeProductionService {
                     packets.push(packet); adoptedTasks.push({ taskId: task.id, result: output });
                 }
             }
-            const { draft, published, directPromptWrites: written, pictureDiagnostics } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, adoptedPromptTargets);
+            const { draft, published, directPromptWrites: written, pictureDiagnostics, sceneBatchReceipt } = this.editedCandidate(episodeId, record, input, canvasCommits, sceneRuntime, onStage, adoptedPromptTargets);
             pictureAdvisories = pictureDiagnostics;
             for (const [targetId, prompt] of written) directPromptWrites.set(targetId, prompt);
             if (repartitionShotIds.size || membershipPatchTargets.size) {
@@ -4892,7 +4839,8 @@ export class EpisodeProductionService {
             }
             if (draft.director && adoptedPromptTargets?.size && draft.director.engine) this.checkEngine(draft.director.engine);
             else if (draft.director && !shouldValidateSource) this.checkDirector(draft.director);
-            if (validatedDirectorFingerprint !== undefined && (draft.director ? fingerprint(draft.director) : null) !== validatedDirectorFingerprint) throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试");
+            if (validatedDirectorFingerprint !== undefined && (draft.director ? fingerprint(draft.director) : null) !== validatedDirectorFingerprint)
+                throw Object.assign(new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试"), { code: "SOURCE_CHANGED_DURING_VALIDATION" });
             if (record.draft.director && draft.director) {
                 preserveH3ArtifactsAfterShotDurationOnlyEdit(record.draft.director, draft.director);
             }
@@ -4911,7 +4859,11 @@ export class EpisodeProductionService {
                 }));
                 for (const op of input.ops) if (op.type === "set_segment_scene_reference") {
                     clipSync.targets?.add(op.segmentId);
-                    clipSync.pending.add(op.segmentId);
+                    // A frozen workspace-scene batch has already written and verified
+                    // its complete target projection in the same transaction. Do not
+                    // register an asynchronous per-Clip refresh for that same edit.
+                    if (scopedSceneBatch) clipSync.pending.delete(op.segmentId);
+                    else clipSync.pending.add(op.segmentId);
                 }
                 // Look edits already carry the complete structured selection. Project it
                 // inside this transaction rather than waiting for a Prompt compiler.
@@ -4944,7 +4896,7 @@ export class EpisodeProductionService {
                 && fingerprint(record.draft.settings) === fingerprint(draft.settings)
                 && canonicalProduction(record.published ?? null) === canonicalProduction(published ?? null);
             if (noOpSubjectWrite) return record;
-            return { ...record, revision: record.revision + 1, draft, published, updatedAt: new Date().toISOString() };
+            return { ...record, revision: record.revision + 1, draft, published, ...(sceneBatchReceipt?{sceneBatchReceipt}:{}), updatedAt: new Date().toISOString() };
         };
         const commitOptions: Parameters<EpisodeProductionService["commitCore"]>[5] = {
             shotAddressOps: input.ops,
@@ -5017,7 +4969,7 @@ export class EpisodeProductionService {
             allowArchived: Boolean(archiveOp),
             // Segment history already writes its exact active Clip and source Shots atomically.
             // A second full projection can silently alter unrelated or newly verified inputs.
-            skipCanvasProjection: Boolean(archiveOp || identityRepair || canvasClipEdit && !(canvasClipEdit.type === "set_segment_reference_policy" && canvasClipEdit.mode === "auto") || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
+            skipCanvasProjection: Boolean(scopedSceneBatch || archiveOp || identityRepair || canvasClipEdit && !(canvasClipEdit.type === "set_segment_reference_policy" && canvasClipEdit.mode === "auto") || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
                 op.type === "set_final_cutpoint_review" || op.type === "select_director_result" && op.targetKind === "segment"
                 || op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };
@@ -5043,30 +4995,43 @@ export class EpisodeProductionService {
         if (!shouldValidateSource) return commitPrepared();
         if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
         const simulate = () => this.simulateEditedCandidate(episodeId, input, sceneRuntime, adoptedPromptTargets, commitOptions.beforeMutation);
-        let simulated: ReturnType<typeof simulate>;
-        const simulateStartedAt = performance.now();
-        try { simulated = simulate(); }
-        catch (error) {
+        const validateThenCommit = (retry = 0): ReturnType<typeof commitPrepared> | Promise<ReturnType<typeof commitPrepared>> => {
+            let simulated: ReturnType<typeof simulate>;
+            const simulateStartedAt = performance.now();
+            try { simulated = simulate(); }
+            catch (error) {
+                onStage?.("candidate_simulate", Math.round(performance.now() - simulateStartedAt));
+                if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
+                throw error;
+            }
             onStage?.("candidate_simulate", Math.round(performance.now() - simulateStartedAt));
-            if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
-            throw error;
-        }
-        onStage?.("candidate_simulate", Math.round(performance.now() - simulateStartedAt));
-        validatedDirectorFingerprint = simulated.draft.director ? fingerprint(simulated.draft.director) : null;
-        const validationStarted = performance.now();
-        const validation = simulated.draft.director
-            // 同一次校验同时产出阻塞项与非阻塞观察：阻塞项仍按原语义整批拒绝，
-            // 观察项随写回执返回，避免「先生成、再单独 check_continuity、再取消」。
-            ? this.sourceDiagnostics(simulated.draft.director, "edit", this.sourceShotValidationScope(input.ops)).then(diagnostics => {
-                const blocking = diagnostics.filter(item => diagnosticBlocksAction(item, "edit"));
-                if (blocking.length) throw new ProductionValidationError(blocking);
-                return diagnostics.filter(item => item.severity !== "error");
-            })
-            : Promise.resolve([] as ProductionDiagnostic[]);
-        return validation.catch(error => {
-            if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return [] as ProductionDiagnostic[];
-            throw error;
-        }).finally(() => onStage?.("acheng_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => commitPrepared(advisory));
+            validatedDirectorFingerprint = simulated.draft.director ? fingerprint(simulated.draft.director) : null;
+            const validationStarted = performance.now();
+            const validation = simulated.draft.director
+                ? this.sourceDiagnostics(simulated.draft.director, "edit", this.sourceShotValidationScope(input.ops)).then(diagnostics => {
+                    const blocking = diagnostics.filter(item => diagnosticBlocksAction(item, "edit"));
+                    if (blocking.length) throw new ProductionValidationError(blocking);
+                    return diagnostics.filter(item => item.severity !== "error");
+                })
+                : Promise.resolve([] as ProductionDiagnostic[]);
+            return validation.catch(error => {
+                if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return [] as ProductionDiagnostic[];
+                throw error;
+            }).finally(() => onStage?.("acheng_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => {
+                try { return commitPrepared(advisory); }
+                catch (error) {
+                    if (!retryScopedSceneValidation || retry !== 0 || (error as { code?: string }).code !== "SOURCE_CHANGED_DURING_VALIDATION") throw error;
+                    // commitCore has rolled back the failed candidate, including
+                    // its deferred canvas writes. Never publish those receipts.
+                    canvasCommits.length = 0;
+                    directPromptWrites.clear();
+                    pictureAdvisories = [];
+                    onStage?.("scoped_scene_validation_rebase", 0);
+                    return validateThenCommit(retry + 1);
+                }
+            });
+        };
+        return validateThenCommit();
     }
 
     async previewImpact(episodeId: string, stage: "script" | "shots" | "director"): Promise<ProductionImpact> {
@@ -5395,7 +5360,8 @@ export class EpisodeProductionService {
             // caller cursor or a mutation's captured revision.
             next.revision = current.revision + 1;
             if (this.ownerKind === "episode") {
-                invalidateEpisodePrompts(this.db, episodeId, current.draft.director?.source, next.draft.director?.source, current.draft.director?.shotInputs, next.draft.director?.shotInputs);
+                invalidateEpisodePrompts(this.db, episodeId, current.draft.director?.source, next.draft.director?.source, current.draft.director?.shotInputs, next.draft.director?.shotInputs,
+                    next.sceneBatchReceipt ? new Set(next.sceneBatchReceipt.clips.filter(clip => clip.promptValidation === "verified" && !clip.promptReviewRequired).map(clip => clip.targetId)) : undefined);
                 if (current.draft.director?.sourceHash !== next.draft.director?.sourceHash) {
                     pruneUnboundClipVideoModels(this.db, episodeId, candidateSource?.segments);
                 }

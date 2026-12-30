@@ -191,7 +191,12 @@ export function validateFolderReferences(project:FolderProject) {
     return resolveFolderReferences(project).map(clip=>{
         const source=project.episodes[clip.episodeId].prompts[clip.clipId];
         try{
-            const {warnings}=compileResolvedFolderPrompt(source,clip);
+            const {warnings,compiledPrompt}=compileResolvedFolderPrompt(source,clip);
+            mapH3PromptOutsideDialogue(compiledPrompt,part=>{
+                for(const tag of part.matchAll(/<Picture\s*(\d+)>/giu))
+                    if(Number(tag[1])<1||Number(tag[1])>clip.references.length)throw Error("Prompt refers to an absent Picture "+tag[1]);
+                return part;
+            });
             return {...clip,warnings};
         }catch(error){
             const message=error instanceof Error?error.message:String(error);
@@ -277,3 +282,64 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
 // plans/receipts without transferring the entire collection of reference rows.
 export const folderReferenceFingerprint=(project:FolderProject)=>createHash("sha256")
     .update(canonicalProduction(resolveFolderReferences(project))).digest("hex");
+
+export type FolderSceneRequest = {episodeId:string;sceneId:string;assetId:string;lookId?:string;targetIds?:string[]};
+/** Replace only the environment reference on the exact shots of one authored
+ * scene file. Explicit Clip IDs are checked against the episode and scene.
+ * This deliberately never changes narrative scene identity or Prompt text. */
+export function previewFolderScene(project:FolderProject,request:FolderSceneRequest){
+    const episode=own(project.episodes,request.episodeId),existing=own(episode?.sceneRecords,request.sceneId);
+    if(!episode||!existing)throw Error("Unknown episode or narrative scene");
+    const asset=own(project.assets,request.assetId);
+    if(!asset||asset.kind!=="scene")throw Error("Expected an exact scene asset");
+    if(request.lookId!==undefined&&!own(asset.looks,request.lookId))throw Error("Unknown scene look");
+    const targetIds=request.targetIds??existing.clips.map(clip=>clip.id);
+    if(!targetIds.length||new Set(targetIds).size!==targetIds.length||targetIds.some(id=>!existing.clips.some(clip=>clip.id===id)))
+        throw Error("Every target must be a unique stable Clip ID within the selected narrative scene; use separate plans for separate scene files");
+    const targets=new Set(targetIds),shotIds=new Set(existing.clips.filter(clip=>targets.has(clip.id)).flatMap(clip=>clip.shotIds));
+    const sourceFile="episodes/"+episode.id+"/scenes/"+existing.id+".json",sourceHash=own(project.inputHashes,sourceFile);
+    const sourceBytes=readFileSync(resolveFolderPath(project.root,sourceFile));
+    if(createHash("sha256").update(sourceBytes).digest("hex")!==sourceHash)throw Error("Scene source changed since preview read");
+    const originalSource=JSON.parse(sourceBytes.toString("utf8")) as FolderScene;
+    const changedShotIds:string[]=[];
+    const shots=originalSource.shots.map(shot=>{
+        if(!shotIds.has(shot.id))return shot;
+        const {assetId:_oldAsset,lookId:_oldLook,...metadata}=shot.scene??{};
+        const scene={...metadata,assetId:asset.id,...(request.lookId===undefined?{}:{lookId:request.lookId})};
+        if(canonicalProduction(shot.scene??null)===canonicalProduction(scene))return shot;
+        changedShotIds.push(shot.id);
+        return {...shot,scene};
+    });
+    const afterSource={...originalSource,shots};
+    const next={...project,episodes:{...project.episodes,[episode.id]:{...episode,sceneRecords:{...episode.sceneRecords,[existing.id]:afterSource}}}};
+    const before=resolveFolderReferences(project),after=resolveFolderReferences(next);
+    const affected:FolderLookPreview["affected"]=[],blockers:FolderLookPreview["blockers"]=[];
+    for(let i=0;i<before.length;i++){
+        const old=before[i],current=after[i];
+        if(old.episodeId!==episode.id||old.sceneId!==existing.id||!targets.has(old.clipId))continue;
+        const key={episodeId:old.episodeId,sceneId:old.sceneId,clipId:old.clipId};
+        const issues=current.issues.filter(issue=>issue.assetId===asset.id);
+        if(issues.length)blockers.push({...key,issues});
+        if(signature(old.references)===signature(current.references)&&!existing.clips.find(c=>c.id===old.clipId)?.shotIds.some(id=>changedShotIds.includes(id)))continue;
+        const promptReviewReasons=["Environment reference changed; verify authored scene descriptions against the new picture."];
+        try{
+            promptReviewReasons.push(...compileResolvedFolderPrompt(episode.prompts[old.clipId],current).warnings);
+        }catch(error){promptReviewReasons.push("Prompt reference blocked: "+(error instanceof Error?error.message:String(error)));}
+        affected.push({...key,before:old.references,after:current.references,promptReviewRequired:true,promptReviewReasons,
+            selectedMediaRetained:Object.hasOwn(episode.selections,old.clipId)});
+    }
+    const changes=changedShotIds.length?[{path:sourceFile,beforeSha256:sourceHash,after:JSON.stringify(afterSource,null,2)+"\n"}]:[];
+    const plan=blockers.length?null:buildFolderEditPlan(project.inputHashes,changes);
+    return {...request,targetIds,sourceFile,affected,changedShotIds,blockers,plan,mediaSubmitted:false as const};
+}
+
+export function auditFolderReferences(project:FolderProject,episodeId:string,detail=false,targetIds?:string[]){
+    const episode=own(project.episodes,episodeId);
+    if(!episode)throw Error("Unknown episode: "+episodeId);
+    const scoped=validateFolderReferences(project).filter(clip=>clip.episodeId===episodeId);
+    if(targetIds&&(!targetIds.length||new Set(targetIds).size!==targetIds.length||targetIds.some(id=>!scoped.some(clip=>clip.clipId===id))))throw Error("Unknown or duplicate stable Clip ID");
+    const clips=scoped.filter(clip=>!targetIds||targetIds.includes(clip.clipId));
+    const issues=clips.flatMap(clip=>clip.issues.map(issue=>({...issue,clipId:clip.clipId,sceneId:clip.sceneId})));
+    return {episodeId,ok:!issues.length,clips:clips.length,issues,summary:{formalClips:clips.length,formalShots:new Set(clips.flatMap(c=>episode.sceneRecords[c.sceneId].clips.find(row=>row.id===c.clipId)!.shotIds)).size,
+        resolvedClips:clips.filter(c=>!c.issues.length).length,promptReviewClips:clips.filter(c=>c.warnings.length>0).length,selectedClips:clips.filter(c=>Object.hasOwn(episode.selections,c.clipId)).length,issueCount:issues.length},...(detail?{details:clips}:{}),mediaSubmitted:false as const};
+}

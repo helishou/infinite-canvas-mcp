@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Batch scene replacement and reference audit: one database preview and one atomic apply for 23 targets, scoped coexistence with unrelated source edits, explicit author-review status, old selections retained, no media submission. Folder mode edits one scene file atomically; CLI capabilities and indexed operations expose both paths.
 - Folder migration M7 rehearsal: verify a migrated 26-Clip fixture keeps 23 inherited looks editable in one source file and retains the pinned, offscreen and unrelated Clips; actual production copies still require acceptance.
 - Folder M6: verify writable-handle flush, file-lock rejection and retry, Chinese paths, interrupted archive recovery, and actual Windows junction safety; existing route list includes the additive Folder project entry. Native Windows CI runs the isolated suite.
 - Folder migration M5 pilot: preview a paused database episode, copy only the verified representable subset to an unused local directory, compare exact reference identities and archived media hashes, retain original records, detect changed folder files and reopen the original without modifying it. Actual production/Windows migration remains unverified.

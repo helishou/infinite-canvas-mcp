@@ -296,6 +296,11 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         referenceSync: Array.isArray(job.application?.referenceSync) ? job.application.referenceSync.map((item: any) => ({ targetId: item.targetId, status: item.status, diagnostics: item.diagnostics })) : [],
         mediaSubmitted: false,
     }));
+    const sceneBatch = p.sceneBatchReceipt || result.sceneBatchReceipt;
+    const sceneBatchReceipt = sceneBatch && sceneBatch.sourceSaved === true && sceneBatch.projectionVerified === true && sceneBatch.mediaSubmitted === false
+        ? { ...pick(sceneBatch, ["sourceSaved","projectionVerified","mediaSubmitted","matched","changed","revalidated","needsAuthorReview"]),
+            clips: Array.isArray(sceneBatch.clips) ? sceneBatch.clips.map((row:any)=>pick(row, ["targetId","shotIds","assetId","pictureBindingId","storageKey","sha256","promptReviewRequired","promptValidation","selectedMediaRetained"])) : [] }
+        : undefined;
     const clipRefreshSummary = clipRefreshes.length ? {
         sourceSaved: true, targetCount: clipRefreshes.length, targetIds: clipRefreshes.map((job: any) => job.segmentId),
         ready: clipRefreshes.filter((job: any) => job.status === "succeeded").length,
@@ -329,6 +334,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         ...(Array.isArray(result.writeDiagnostics) && result.writeDiagnostics.length ? { writeDiagnostics: result.writeDiagnostics, writeDiagnosticCount: Number(result.writeDiagnosticCount || result.writeDiagnostics.length) } : {}),
         ...(clipRefreshes.length ? { sourceSaved: true, clipRefreshes, ...(clipRefreshes.length === 1 ? { clipRefresh: clipRefreshes[0] } : {}), mediaSubmitted: false } : {}),
         ...(clipRefreshSummary ? { clipRefreshSummary } : {}),
+        ...(sceneBatchReceipt ? { sceneBatchReceipt, sourceSaved: true, projectionVerified: true, mediaSubmitted: false } : {}),
         ...pick(input, ["operationId", "sceneId", "projectId", "episodeId"]),
         ...(p.targetIdentity ? { targetIdentity: pick(p.targetIdentity, ["kind", "id", "episodeId", "dramaId", "dramaName", "episodeNumber", "episodeTitle", "revision"]) } : {}),
         production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine, sourceValidator: p.draft?.director?.sourceValidator },

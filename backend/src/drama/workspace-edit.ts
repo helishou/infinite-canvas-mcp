@@ -17,6 +17,8 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
     if(bases.size!==input.workspaceClipBases!.length)return reject("WORKSPACE_EDIT_SCOPE_INVALID","工作区基线重复");
     const targets=segmentExecutionIndex(project.nodes,owner,{targetIds:new Set(bases.keys())});
     const segments=rows(source.segments),used=new Set<string>(),writtenShots=new Set<string>(),writtenPrompts=new Set<string>(),writtenLooks=new Set<string>();
+    const sceneOps=input.ops.filter(op=>op.type==="set_segment_scene_reference");
+    const sceneTargets=new Set<string>();
     const lookOps=input.ops.filter(op=>op.type==="set_segment_subject_look");
     const lookBySegment=new Map<string, typeof lookOps>();
     for(const op of lookOps){
@@ -54,6 +56,10 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
                 writtenLooks.add(key);
             }
             used.add(op.segmentId);
+        }else if(op.type==="set_segment_scene_reference"&&op.sceneReferenceBasis){
+            if(owner.kind!=="episode"||sceneOps.length!==input.ops.length||sceneTargets.has(op.segmentId)||!bases.has(op.segmentId)||!op.pictureBindingId)
+                return reject("WORKSPACE_EDIT_SCOPE_INVALID","场景批量编辑必须使用唯一正式段及已预览图片基线",op.segmentId);
+            sceneTargets.add(op.segmentId);used.add(op.segmentId);
         }else if(op.type==="set_director_clip_prompt"){
             writingPrompts=true;
             const matches=[...bases.values()].filter(base=>base.nodeId===op.nodeId&&base.segmentId===op.segmentId&&base.basis===op.expectedPromptBasis);
@@ -79,5 +85,5 @@ export function validateWorkspaceEdit(db:BackendDatabase,record:ProductionRecord
             }
         }
     }
-    return used;
+    return {targets:used,project};
 }

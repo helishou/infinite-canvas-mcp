@@ -49,6 +49,7 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
+import { previewSceneReferenceBatch, sceneReferenceBatchRequest } from "../drama/scene-reference-batch.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { inspectDirectorVideo } from "../drama/director-visual-inspection.js";
 import { auditDirectorPrompts, saveDirectorVisualReview, saveDirectorVisualRepairEdit, prepareEditedVisualRepair, prepareDirectorVisualRepair, readDirectorVisualRepairDraft } from "../drama/director-prompt-audit.js";
@@ -897,6 +898,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             res.json({ ok: true, production: publicProductionRecord(await runner.arrangeScene(req.params.episodeId, input.sceneId, input.expectedRevision, input.operationId)), mediaSubmitted: false });
         } catch (error) { handle(res, error); }
     });
+    if(base===PRODUCTION_OWNER_ROUTES.episode)router.post<Record<string,string>>(`${base}/scene-reference-batch/preview`,(req,res)=>{
+        try{res.json(previewSceneReferenceBatch(service,req.params.episodeId,sceneReferenceBatchRequest.parse(req.body)));}
+        catch(error){handle(res,error);}
+    });
     router.get<Record<string, string>>(`${base}`, (req, res) => {
         try {
             const query = productionReadSchema.parse({ ...req.query, view: req.query.view || "full", targetIds: typeof req.query.targetIds === "string" ? req.query.targetIds.split(",") : req.query.targetIds,
@@ -996,8 +1001,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const query = z.object({
                 targetIds: z.preprocess(value => typeof value === "string" ? value.split(",").filter(Boolean) : value,
                     z.array(z.string().max(200)).optional()),
+                detail: z.enum(["true","false"]).optional(),
             }).parse(req.query ?? {});
-            res.json({ ok: true, audit: service.referenceAudit(req.params.episodeId, query.targetIds || []) });
+            res.json({ ok: true, audit: service.referenceAudit(req.params.episodeId, query.targetIds || [], query.detail === "true") });
         } catch (error) { handle(res, error); }
     });
     router.post<Record<string, string>>(`${base}/jianying/preflight`, (req, res) => {

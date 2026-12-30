@@ -1,6 +1,6 @@
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../../db.js";
-import { markSegmentInputChanged } from "../../segment-prompt-events.js";
+import { markSegmentInputChanged, preserveReadyPromptAfterReferenceRecheck } from "../../segment-prompt-events.js";
 import { record } from "./contract.js";
 
 type Source = DirectorProduction["source"];
@@ -60,14 +60,17 @@ export function planPromptInvalidation(before: Source, after: Source, beforeInpu
 }
 
 /** Called only inside the episode production write transaction. */
-export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string, before?: Source, after?: Source, beforeInputs?: DirectorProduction["shotInputs"], afterInputs?: DirectorProduction["shotInputs"]) {
+export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string, before?: Source, after?: Source, beforeInputs?: DirectorProduction["shotInputs"], afterInputs?: DirectorProduction["shotInputs"], structurallyRevalidated?: ReadonlySet<string>) {
     if (!before || !after) return;
     const { segmentIds, direct } = planPromptInvalidation(before, after, beforeInputs, afterInputs);
     const live = new Set(segmentIds);
     const deleted = rows(before.segments).map(segment => String(segment.id || "")).filter(id => id && !live.has(id));
     if (!direct.length && !deleted.length) return;
     try {
-        for (const id of [...direct, ...deleted]) markSegmentInputChanged(db.db, episodeId, id);
+        for (const id of [...direct, ...deleted]) {
+            if(live.has(id)&&structurallyRevalidated?.has(id)&&preserveReadyPromptAfterReferenceRecheck(db.db,episodeId,id))continue;
+            markSegmentInputChanged(db.db, episodeId, id);
+        }
         // Do not cancel other segments just because they follow the edited one.
         // Actual video dependencies are reevaluated by QueueIndex.
     } catch (error) {

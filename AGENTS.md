@@ -22,6 +22,8 @@
 
 `canvas-agent/agent-instructions.md` 是产品内 Canvas Agent 的运行时提示词，不是本仓库开发约定。工程规则维护不得顺带改变它或覆盖用户运行工作空间的指令。
 
+普通成片制作和资产改绑任务优先进入 [Agent 正式工程操作索引](docs/agent-operations/index.md)，使用已有 CLI/批量事务；不重复研究源码或依赖临时脚本。
+
 ## 工程职责
 
 - `backend` 是业务数据与任务的权威：SQLite、媒体归档、ops 事务、任务执行、共享 HTTP MCP。

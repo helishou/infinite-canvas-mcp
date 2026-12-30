@@ -1,0 +1,16 @@
+# Agent 正式工程操作索引 / Production Agent operations
+
+先运行 `canvas capabilities` 获取当前安装 CLI 的操作目录。已知文件工程路径时使用 `canvas capabilities DIR`；已知稳定分集 ID 时使用 `canvas capabilities --episode ID` 核对数据库归属（Backend 需在线）。这不是远程版本探测；旧 Backend 缺新路由时应报告版本不匹配，不绕过正式入口。
+
+操作一律以实际稳定 ID 为准；分集/段序号只用于显示。普通编辑禁止直接修改 SQLite、重写内部投影、重发相同 Prompt、逐段 HTTP 循环或固定等待。先预览、核对受影响范围；一次提交同一计划，网络中断后原样重试。**编辑不授权生成。**
+
+| 意图 / Intent | 正式入口 |
+|--|--|
+| 查项目/分集归属与范围 | [inspect-project](inspect-project.md) |
+| 批量换场景 | [replace-scene](replace-scene.md) |
+| 切换角色造型、查看参考图使用范围 | [replace-look](replace-look.md) |
+| 参考一致性汇总 | [audit-references](audit-references.md) |
+| 修改正文与镜头 | [edit-prompt](edit-prompt.md) |
+| 生成与回捞 | [generate-video](generate-video.md) |
+
+角色替换、批量道具替换、跨多个文件的原子改绑及全剧自动合并尚无对应的高层批量命令，不能宣称完成。文件工程的具体角色/道具引用可在单个正式镜头文件中由 Agent 编辑；保持既有身份、按语义确认歧义、重新离线校验。需要多文件时逐个明确事务边界，保留历史媒体。

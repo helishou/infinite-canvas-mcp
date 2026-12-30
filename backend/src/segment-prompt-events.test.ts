@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { markSegmentInputChanged, markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange } from "./segment-prompt-events.js";
+import { markSegmentInputChanged, markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange, preserveReadyPromptAfterReferenceRecheck } from "./segment-prompt-events.js";
 function mem(t: any) {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE episode_segment_prompt_states (episode_id TEXT NOT NULL, segment_id TEXT NOT NULL, prompt_status TEXT NOT NULL DEFAULT 'none', prompt_error TEXT, prompt_revision INTEGER NOT NULL DEFAULT 0, input_hash TEXT NOT NULL DEFAULT '', task_id TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(episode_id,segment_id))");
@@ -39,4 +39,16 @@ test("input edit and manual save invalidate earlier write revision", () => {
   markSegmentInputChanged(db,"ep","s");
   assert.equal(completeSegmentPromptWrite(db,"ep","s",{expectedRevision:first,ok:true,taskId:"old"}), false);
   db.close();
+});
+
+test("verified structural repair preserves ready only, invalidates late results and never promotes stale or failed text",t=>{
+    const db=mem(t);
+    seed(db,"ready","ready",5);seed(db,"stale","stale",4);seed(db,"failed","failed",4);seed(db,"running","running",4);
+    assert.equal(preserveReadyPromptAfterReferenceRecheck(db,"ep","ready"),true);
+    assert.equal(get(db,"ready").prompt_status,"ready");
+    assert.equal(get(db,"ready").prompt_revision,6);
+    assert.equal(completeSegmentPromptWrite(db,"ep","ready",{expectedRevision:5,ok:false}),false);
+    for(const id of ["stale","failed","running","none"])assert.equal(preserveReadyPromptAfterReferenceRecheck(db,"ep",id),false);
+    assert.equal(get(db,"stale").prompt_status,"stale");
+    assert.equal(get(db,"failed").prompt_status,"failed");
 });

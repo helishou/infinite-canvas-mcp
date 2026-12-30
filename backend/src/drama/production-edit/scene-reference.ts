@@ -29,7 +29,7 @@ export function setSegmentSceneReference(draft: EpisodeProductionData, op: Op<"s
     if (!segment || selected.size !== op.shotIds.length || !membership.length || op.shotIds.some(id => !membership.includes(id)))
         throw new Error("SCENE_REFERENCE_SCOPE: 镜头不属于当前段，未保存");
     if (segment.locked) throw new Error("当前段已锁定，请解锁后换场景");
-    ctx.assertTargetsIdle("CLIP", [op.segmentId]);
+    if(!ctx.sceneReferenceBatch) ctx.assertTargetsIdle("CLIP", [op.segmentId]);
 
     const plans = rows(source.asset_plan).filter(isScene);
     const plan = plans.find(p => assetKey(p) === op.assetId);
@@ -57,14 +57,21 @@ export function setSegmentSceneReference(draft: EpisodeProductionData, op: Op<"s
     }
 
     const projectId = ctx.canvasId();
-    const project = projectId ? ctx.db.getCanvasProject(projectId) : undefined;
-    const anchor = project ? segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set([op.segmentId]) }).byTarget.get(op.segmentId) : undefined;
+    const project = ctx.sceneReferenceBatch?.project ?? (projectId ? ctx.db.getCanvasProject(projectId) : undefined);
+    const anchor = ctx.sceneReferenceBatch?.targets.get(op.segmentId) ?? (project ? segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set([op.segmentId]) }).byTarget.get(op.segmentId) : undefined);
     const existing = anchor?.clip as Row | undefined;
     const group = draft.clipGroups.find(g => g.id === op.segmentId);
     if (group?.nodeId && group.segmentId && !anchor) throw new Error("SCENE_REFERENCE_TARGET_UNBOUND: 请先恢复本段画布绑定");
     const shots = rows(source.shots);
     if (selected.size !== shots.filter(s => selected.has(str(s.id))).length) throw new Error("SCENE_REFERENCE_SCOPE: 目标镜头不存在或身份重复");
     const storageOverride = entityStorageMap(project?.nodes, source);
+    const archivedChoice=ctx.sceneReferenceBatch?.choices.get(JSON.stringify([op.assetId,op.pictureBindingId]));
+    if (ctx.sceneReferenceBatch && !archivedChoice) throw Error("SCENE_REFERENCE_BATCH_CHOICE_MISSING");
+    if(archivedChoice){
+        // Use exactly the resolver-verified archive. A local empty/stale shared
+        // projection cannot replace the canonical chosen scene in a batch.
+        storageOverride.set(op.assetId,archivedChoice.storageKey);
+    }
     const derive = () => deriveSegmentReferenceBindings(source, d, op.segmentId, membership, shots, storageOverride, true).bindings.filter(sceneRole);
     const oldDerived = derive();
     const originalSourceHash = d.sourceHash;
@@ -87,6 +94,8 @@ export function setSegmentSceneReference(draft: EpisodeProductionData, op: Op<"s
     const nextDerived = derive();
     const full = selected.size === membership.length;
     const targetDerived = nextDerived.filter(r => str(r.assetId) === op.assetId && (!op.pictureBindingId || r.pictureBindingId === op.pictureBindingId));
+    if(archivedChoice && (targetDerived.length!==1||!targetDerived[0].storageKey||targetDerived[0].storageKey!==archivedChoice.storageKey))
+        throw Error("SCENE_REFERENCE_PROJECTION_MISMATCH: 正式派生图片与归档选择不一致");
     if (!targetDerived.length) throw new Error("SCENE_REFERENCE_UNRESOLVED: 该场景没有可解析的正式环境图片绑定");
     const matches = (ref: Row, candidate: Row) => Boolean(
         ref.id === candidate.id || ref.pictureBindingId && ref.pictureBindingId === candidate.pictureBindingId && ref.subjectId === candidate.subjectId
@@ -107,7 +116,7 @@ export function setSegmentSceneReference(draft: EpisodeProductionData, op: Op<"s
     const order = (Array.isArray(policy.order) ? policy.order : []).map(String).filter((id: string) => !retiredIds.has(id));
     if (Object.keys(policy).length) segment.referenceOverrides = { ...policy, additions, excluded, disabled, order };
     refreshSource(d);
-    projectDirector(draft);
+    if(!ctx.sceneReferenceBatch)projectDirector(draft);
 
     if (!project || !anchor || !existing) return; // formal source can be prepared later
     const keep = oldRefs.filter(r => !isOld(r));
@@ -143,9 +152,12 @@ export function setSegmentSceneReference(draft: EpisodeProductionData, op: Op<"s
     const patch: Row = { referenceBindings: projected.referenceBindings, referenceOrder: projected.referenceOrder,
         ...(existing.resultStorageKey || existing.result ? { inputOutdated: true } : {}) };
     Object.assign(patch, referencePromptEditPatch(project, existing, { ...existing, ...patch }));
+    if(ctx.sceneReferenceBatch&&(originalSourceHash!==d.sourceHash||originalSceneInputs!==JSON.stringify(op.shotIds.map(id=>d.shotInputs[id]))))ctx.sceneReferenceBatch.changedSourceTargets.add(op.segmentId);
     if (originalSourceHash === d.sourceHash && originalSceneInputs === JSON.stringify(op.shotIds.map(id => d.shotInputs[id]))
         && JSON.stringify(existing.referenceBindings) === JSON.stringify(projected.referenceBindings) && JSON.stringify(existing.referenceOrder) === JSON.stringify(projected.referenceOrder)) return;
-    ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{ type: "update_h3_segment", nodeId: anchor.nodeId, segmentId: anchor.segmentId, patch }],
+    const command={ type: "update_h3_segment", nodeId: anchor.nodeId, segmentId: anchor.segmentId, patch } as const;
+    if(ctx.sceneReferenceBatch){ctx.sceneReferenceBatch.operations.push(command);return;}
+    ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [command],
         { operationId: crypto.randomUUID() + ":scene-reference", runtimeWrite: true, withinTransaction: true, deferredCommits: ctx.canvasCommits,
             source: { kind: "system", clientId: "production:scene-reference", label: "更换镜头场景参考" } });
 }

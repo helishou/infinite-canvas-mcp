@@ -57,3 +57,52 @@ test("offline CLI edits existing folder repeatedly without Backend credentials o
     await assert.rejects(apply,/Folder inputs changed/);
     assert.equal(requests,0);
 });
+
+test("scene batch changes 23 clips in one authored scene file; scoped audit reports semantics without Backend calls",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"scene batch-")),root=path.join(tmp,"万妖 工程");
+    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+    const cli=(args:string[])=>runCanvasCli(args) as Promise<any>;
+    const put=(name:string,value:unknown)=>{const f=path.join(root,name);fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");};
+    const read=(name:string)=>fs.readFileSync(path.join(root,name),"utf8");
+    const oldFetch=globalThis.fetch;let requests=0;
+    globalThis.fetch=async()=>{requests++;throw Error("Backend must not be contacted");};t.after(()=>{globalThis.fetch=oldFetch;});
+    await cli(["project","init",root,"--title","独立工程","--id","show"]);
+    assert.equal((await cli(["capabilities",root])).projectMode,"folder");
+    const base="episodes/ep",file=base+"/scenes/narrative.json";
+    put("project.json",{formatVersion:1,id:"show",title:"Show",episodes:["ep"]});
+    for(const id of ["old-room","new-room","other-room"]){
+        put("assets/scenes/"+id+"/asset.json",{id,kind:"scene",name:id,defaultLook:"main",looks:{main:{main:"image.png"},empty:{}}});
+        put("assets/scenes/"+id+"/image.png",id);
+    }
+    put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"Hero",defaultLook:"day",looks:{day:{portrait:"day.png"}}});
+    put("assets/characters/hero/day.png","hero image");
+    put("assets/props/scroll/asset.json",{id:"scroll",kind:"prop",name:"Scroll",defaultLook:"one",looks:{one:{main:"scroll.png"}}});
+    put("assets/props/scroll/scroll.png","scroll img");
+    put(base+"/episode.json",{id:"ep",title:"Episode",scenes:["narrative","other"]});put(base+"/script.md","Original");
+    const shots=Array.from({length:24},(_,i)=>({id:"shot-"+i,duration:4,scene:{assetId:"old-room",lookId:"main",notes:"retain"},characters:[{assetId:"hero",presentation:"visible"}],props:[{assetId:"scroll"}],dialogue:"原始台词"}));
+    put(file,{id:"narrative",custom:"keep",shots,clips:shots.map((s,i)=>({id:"clip-"+i,shotIds:[s.id]}))});
+    put(base+"/scenes/other.json",{id:"other",shots:[{id:"other-shot",duration:4,scene:{assetId:"other-room"},characters:[]}],clips:[{id:"other-clip",shotIds:["other-shot"]}]});
+    for(let i=0;i<24;i++)put(base+"/prompts/clip-"+i+".md",i===3?"{{scene:old-room}} {{character:hero}}":"<Picture 1> <Picture 2> <Picture 3>");
+    put(base+"/prompts/other-clip.md","<Picture 1>");put("media/videos/old.mp4","Original video");put(base+"/selections.json",{"clip-0":{file:"media/videos/old.mp4"}});
+    const target=Array.from({length:23},(_,i)=>"clip-"+i).join(",");
+    const preview=(extra:string[]=[])=>cli(["refs","scene-preview",root,"--episode","ep","--scene","narrative","--asset","new-room","--clips",target,...extra]);
+    const blocked=await preview(["--look","empty"]);assert.equal(blocked.plan,null);
+    const plan=await preview();assert.equal(plan.affected.length,23);assert.equal(plan.plan.changes.length,1);assert.equal(plan.changedShotIds.length,23);
+    assert.ok(plan.affected.find((c:any)=>c.clipId==="clip-3").promptReviewReasons.some((v:string)=>v.includes("Prompt reference blocked")));
+    await assert.rejects(()=>cli(["refs","scene-preview",root,"--episode","ep","--scene","narrative","--asset","new-room","--clips","clip-0,other-clip"]),/within the selected narrative scene/);
+    const planPath=path.join(tmp,"plan.json"),apply=()=>cli(["refs","scene-apply",root,"--plan",planPath,"--edit-only"]);
+    const forged=structuredClone(plan),changed=JSON.parse(forged.plan.changes[0].after);changed.shots[0].dialogue="forged";
+    forged.plan=buildFolderEditPlan(forged.plan.inputs,[{path:file,after:JSON.stringify(changed)}]);fs.writeFileSync(planPath,JSON.stringify(forged));
+    await assert.rejects(apply,/Folder inputs changed/);
+    fs.writeFileSync(planPath,JSON.stringify(plan));assert.equal((await apply()).writes,1);assert.equal((await apply()).writes,0);
+    const updated=JSON.parse(read(file));assert.equal(updated.custom,"keep");
+    assert.equal(updated.shots.filter((s:any)=>s.scene.assetId==="new-room").length,23);assert.deepEqual(updated.shots[23],shots[23]);
+    for(let i=0;i<23;i++){const s=updated.shots[i];assert.deepEqual(s.characters,shots[i].characters);assert.deepEqual(s.props,shots[i].props);assert.equal(s.dialogue,shots[i].dialogue);assert.equal(s.scene.notes,"retain");}
+    assert.equal(read(base+"/prompts/clip-3.md"),"{{scene:old-room}} {{character:hero}}");
+    assert.equal(read("media/videos/old.mp4"),"Original video");assert.equal(JSON.parse(read(base+"/selections.json"))["clip-0"].file,"media/videos/old.mp4");
+    const audit=await cli(["refs","audit",root,"--episode","ep"]);assert.equal(audit.summary.formalClips,25);assert.equal(audit.issues.length,1);assert.equal(audit.issues[0].clipId,"clip-3");assert.equal(audit.details,undefined);
+    const detail=await cli(["refs","audit",root,"--episode","ep","--clips","clip-0,other-clip","--details"]);assert.equal(detail.details.length,2);assert.equal(detail.ok,true);
+    put(base+"/prompts/clip-0.md","<Picture 99>");assert.equal((await cli(["refs","audit",root,"--episode","ep","--clips","clip-0"])).issues[0].code,"PROMPT_REFERENCE_INVALID");
+    await assert.rejects(apply,/Folder inputs changed/);
+    assert.equal(requests,0);
+});

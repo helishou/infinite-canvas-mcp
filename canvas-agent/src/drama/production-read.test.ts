@@ -250,3 +250,16 @@ test("live compact production read distinguishes physical canvas identity and re
     assert.equal(unbound.canvasId, null);
     assert.equal(unbound.canvasRevision, null);
 });
+
+test("scene batch receipt is compact and preserves the distinct projection and author-review results",()=>{
+    const receipt:any=productionWriteReceipt({ok:true,mediaSubmitted:false,mediaAuthorized:false,production:{...record(),sceneBatchReceipt:{
+        sourceSaved:true,projectionVerified:true,mediaSubmitted:false,matched:1,changed:1,revalidated:0,needsAuthorReview:1,
+        clips:[{targetId:"seg1",shotIds:["shot1"],assetId:"scene",pictureBindingId:"pic",storageKey:"image:scene",sha256:"a".repeat(64),
+            promptReviewRequired:true,promptValidation:"needs_author_review",selectedMediaRetained:true,secret:"not in receipt"}],
+        internal:"not in receipt"}}});
+    assert.equal(receipt.sceneBatchReceipt.needsAuthorReview,1);
+    assert.equal(receipt.sceneBatchReceipt.clips[0].selectedMediaRetained,true);
+    assert.equal(receipt.projectionVerified,true);
+    assert.equal(receipt.sceneBatchReceipt.clips[0].secret,undefined);
+    assert.equal(receipt.sceneBatchReceipt.internal,undefined);
+});

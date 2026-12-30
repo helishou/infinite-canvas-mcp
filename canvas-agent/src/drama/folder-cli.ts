@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { canonicalProduction } from "./production-canonical.js";
 import { folderAssetRelativePath, initFolderProject, readFolderProject, resolveFolderPath, FolderValidationError } from "./folder-project.js";
-import { compileFolderPrompt, folderReferenceUsage, previewFolderLook, validateFolderReferences } from "./folder-references.js";
+import { auditFolderReferences, compileFolderPrompt, folderReferenceUsage, previewFolderLook, previewFolderScene, validateFolderReferences } from "./folder-references.js";
 import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict } from "./folder-transactions.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
@@ -37,6 +37,25 @@ function applyReferencePreview(root:string,raw:unknown) {
     throw new FolderEditConflict([...new Set([...Object.keys(project.inputHashes),...Object.keys(plan.inputs)])]
         .filter(file=>project.inputHashes[file]!==plan.inputs[file]).concat(
             canonicalProduction(fresh.plan.changes)!==canonicalProduction(plan.changes)?[expectedPath]:[]));
+}
+
+function applyScenePreview(root:string,raw:any){
+    if(!raw||typeof raw!=="object"||!raw.plan||typeof raw.episodeId!=="string"||typeof raw.sceneId!=="string"||typeof raw.assetId!=="string"||
+        raw.lookId!==undefined&&typeof raw.lookId!=="string"||!Array.isArray(raw.targetIds)||raw.targetIds.some((id:unknown)=>typeof id!=="string"))
+        throw Error("Invalid or blocked scene preview");
+    const requested={episodeId:raw.episodeId,sceneId:raw.sceneId,assetId:raw.assetId,lookId:raw.lookId,targetIds:raw.targetIds as string[]};
+    const plan=buildFolderEditPlan(raw.plan.inputs,raw.plan.changes);
+    if(plan.id!==raw.plan.id||plan.changes.length!==raw.plan.changes.length)throw Error("Folder edit plan digest mismatch");
+    const project=readFolderProject(root),fresh=previewFolderScene(project,requested);
+    if(!fresh.plan)throw Error("Scene preview is blocked; resolve missing media first");
+    if(fresh.plan.id===plan.id)return applyFolderEditPlan(root,plan);
+    // Exact replay only: constrain change to the selected scene path and use
+    // the full poststate fingerprint check in the transaction writer.
+    if(plan.changes.length===1&&fresh.plan.changes.length===0&&plan.changes[0].path===fresh.sourceFile&&
+        readFileSync(resolveFolderPath(root,fresh.sourceFile),"utf8")===plan.changes[0].after)
+        return applyFolderEditPlan(root,plan);
+    throw new FolderEditConflict([...new Set([...Object.keys(project.inputHashes),...Object.keys(plan.inputs)])]
+        .filter(file=>project.inputHashes[file]!==plan.inputs[file]).concat(fresh.sourceFile));
 }
 
 export function runFolderCli(position:string[],flags:Record<string,string|boolean>) {
@@ -75,6 +94,20 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         allowed("--plan","--edit-only");
         if(flags["--edit-only"]!==true)throw new Error("Explicit --edit-only is required");
         return applyReferencePreview(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+    }
+    if(group==="refs"&&command==="scene-preview"){
+        allowed("--episode","--scene","--asset","--look","--clips");
+        return previewFolderScene(readFolderProject(root),{episodeId:flag("--episode")!,sceneId:flag("--scene")!,assetId:flag("--asset")!,
+            lookId:flag("--look",false),targetIds:flag("--clips",false)?.split(",")});
+    }
+    if(group==="refs"&&command==="scene-apply"){
+        allowed("--plan","--edit-only");
+        if(flags["--edit-only"]!==true)throw Error("Explicit --edit-only is required");
+        return applyScenePreview(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+    }
+    if(group==="refs"&&command==="audit"){
+        allowed("--episode","--details","--clips");
+        return auditFolderReferences(readFolderProject(root),flag("--episode")!,flags["--details"]===true,flag("--clips",false)?.split(","));
     }
     if(group==="refs"&&command==="compile"){
         allowed("--episode","--clip");
