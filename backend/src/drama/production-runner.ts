@@ -911,25 +911,35 @@ export class EpisodeProductionRunner {
                 while (start > 0 && segments[start - 1].motionContextEnabled === true && selected(start - 1)) start--;
                 while (end + 1 < segments.length && segments[end].motionContextEnabled === true && selected(end + 1)) end++;
                 const members = segments.slice(start, end + 1).map((segment: any) => snapshot.targets.find(item => item.nodeId === target.nodeId && item.segmentId === segment.id)!).filter(Boolean);
-                if (members[0] !== target) { await work(members[0]); if (failures.has(members[0].id)) throw new Error("前置连续组失败"); return; }
+                if (members[0]?.id !== target.id) { await work(members[0]); if (failures.has(members[0].id)) throw new Error("前置连续组失败"); return; }
                 chain.splice(0, chain.length, ...members);
             }
-            for (const member of chain) for (const dependency of member.dependencies) {
+            const taskId = stableId("canvas-production-task", run.runId!, ...chain.map(member => member.id));
+            // Recovery of an already accepted H3 parent follows its own immutable
+            // plan/receipt even when a later edit changed an upstream selection.
+            if (!this.stores.tasks.get(taskId)) for (const member of chain) for (const dependency of member.dependencies) {
+                // Motion-context members are dispatched as one H3 parent; it owns
+                // same-task continuation receipts and must not recursively await itself.
+                if (dependency.kind === "continuation" && chain.some(item => item.id === dependency.targetId)) continue;
                 const preceding = byId.get(dependency.targetId);
                 if (!preceding) throw new Error(`本批次依赖不存在：${dependency.targetId}`);
                 await work(preceding);
                 if (failures.has(preceding.id)) throw new Error(`前置目标失败：${preceding.id}`);
-                const submitted = run.submitted.find(item => item.id === preceding.id);
+                const submitted = (this.service.batchForRun(run.episodeId, run.runId!) || run).submitted.find(item => item.id === preceding.id);
                 const task = submitted && this.stores.tasks.get(submitted.taskId);
                 if (!task || task.status !== "succeeded") throw new Error(`前置任务未成功：${preceding.id}`);
-                const media = [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as Record<string, unknown>[] : [])];
-                const output = media.find(output => output.storageKey);
-                if (!output) throw new Error(`前置任务缺少归档结果：${task.id}`);
-                const latest = this.service.resolveCanvasDependency(run.episodeId, run.runId!, member.id, dependency.nodeId, task.id, String(output.storageKey));
+                let latest;
+                if (dependency.kind === "continuation") {
+                    latest = this.service.resolveCanvasContinuityDependency(run.episodeId, run.runId!, member.id, preceding.id, task.id);
+                } else {
+                    const media = [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as Record<string, unknown>[] : [])];
+                    const output = media.find(output => output.storageKey);
+                    if (!output) throw new Error(`前置任务缺少归档结果：${task.id}`);
+                    latest = this.service.resolveCanvasDependency(run.episodeId, run.runId!, member.id, dependency.nodeId, task.id, String(output.storageKey));
+                }
                 Object.assign(snapshot, latest);
                 Object.assign(member, snapshot.targets.find(item => item.id === member.id));
             }
-            const taskId = stableId("canvas-production-task", run.runId!, ...chain.map(member => member.id));
             const command = { ...target.command, ...(chain.length > 1 ? { endSegmentId: chain[chain.length - 1].segmentId, runFromCurrent: true } : {}), inputBasis: "canvas" as const, idempotencyKey: taskId,
                 params: { ...(target.segmentId ? {} : target.command.params), canvasInputHash: target.inputHash, canvasInputDefaults: snapshot.defaults, canvasFrozenInput: !target.segmentId } };
             const executeTask = async () => {
@@ -939,6 +949,15 @@ export class EpisodeProductionRunner {
                     // Recheck immediately before submission so a pause requested while
                     // queued cannot leak into the next Segment.
                     this.checkPause(run);
+                    // An earlier resolution may have waited behind another H3
+                    // job. Recheck the exact current selected receipt immediately
+                    // before handing the frozen input to generation.
+                    for (const member of chain) for (const dependency of (snapshot.targets.find(row => row.id === member.id)?.dependencies || [])) {
+                        if (dependency.kind !== "continuation" || chain.some(row => row.id === dependency.targetId)) continue;
+                        if (!dependency.taskId) throw new Error("前置 Clip 未完成冻结解析");
+                        const latest = this.service.resolveCanvasContinuityDependency(run.episodeId, run.runId!, member.id, dependency.targetId, dependency.taskId);
+                        Object.assign(snapshot, latest);
+                    }
                     // Already submitted tasks resume from their own plan. Older unsent batches
                     // predate system model capture; only run if the saved Clip, node or H3 defaults identify it.
                     for (const member of chain) {
@@ -972,7 +991,10 @@ export class EpisodeProductionRunner {
             if (done.has(target.id)) return Promise.resolve();
             const existing = inFlight.get(target.id);
             if (existing) return existing;
-            const execution = Promise.resolve().then(() => workTarget(target));
+            const execution = Promise.resolve().then(() => workTarget(target)).catch(error => {
+                if (!this.service.batchPauseRequested(run.episodeId, run.runId!)) { failures.set(target.id, (error as Error).message); done.add(target.id); }
+                throw error;
+            });
             inFlight.set(target.id, execution);
             return execution.finally(() => {
                 if (inFlight.get(target.id) === execution) inFlight.delete(target.id);
@@ -988,12 +1010,10 @@ export class EpisodeProductionRunner {
             }
         };
         // Run independent image targets together under the image provider's own
-        // queue/capacity control. H3 targets keep snapshot order and share one
-        // process-wide production lane across all run IDs.
+        // queue/capacity control. Ready H3 targets share the existing process-wide
+        // production lane across all run IDs; waiting dependencies never occupy it.
         const imageWork = Promise.all(snapshot.targets.filter(target => !target.segmentId).map(settleTarget));
-        const videoWork = (async () => {
-            for (const target of snapshot.targets.filter(target => target.segmentId)) await settleTarget(target);
-        })();
+        const videoWork = Promise.all(snapshot.targets.filter(target => target.segmentId).map(settleTarget));
         await Promise.all([imageWork, videoWork]);
         if (pauseError) throw pauseError;
         this.service.updateRun({ ...run, status: failures.size ? "failed" : "succeeded",

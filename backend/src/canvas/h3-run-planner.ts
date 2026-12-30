@@ -898,7 +898,9 @@ export class H3RunPlanner {
         const derived = { ...project, nodes };
         const requirements = this.stores.projects.getH3DraftRequirements?.(projectId, derived);
         const edges = requirements?.boundaries;
-        return { project: requirements && edges?.length ? { ...derived, h3BoundaryIndex: indexH3Boundaries(derived, edges, { id: requirements.ownerId, kind: requirements.ownerId === projectId ? "canvas" : "episode" }) } : derived, stale, missingTiming, scheduleIssues, dialogueWarnings };
+        // A production batch freezes formal boundary intent at acceptance. Never
+        // re-index a pruned snapshot against later editorial boundaries.
+        return { project: this.snapshot && project.h3BoundaryIndex ? derived : requirements && edges?.length ? { ...derived, h3BoundaryIndex: indexH3Boundaries(derived, edges, { id: requirements.ownerId, kind: requirements.ownerId === projectId ? "canvas" : "episode" }) } : derived, stale, missingTiming, scheduleIssues, dialogueWarnings };
     }
 
     planNode(node: Record<string, unknown>, input: H3RunInput): H3Plan[] {

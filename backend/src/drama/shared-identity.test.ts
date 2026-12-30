@@ -93,7 +93,7 @@ test("v54 additive upgrade does not classify old records; no writing or guessing
  folder(db);const a=sourceOf(db.upsertAsset(asset("old")))!;
  db.close();
  const old=new DatabaseSync(filename);
- old.exec("DROP TABLE shared_asset_entity_links;DROP TABLE shared_asset_aliases;DROP TABLE shared_asset_identities;UPDATE schema_migrations SET version=54 WHERE version=55");
+ old.exec("DROP TABLE shared_asset_entity_links;DROP TABLE shared_asset_aliases;DROP TABLE shared_asset_identities;DROP TABLE episode_structure_operations;DROP TABLE clip_media_inheritances;UPDATE schema_migrations SET version=54 WHERE version=56");
  const before=old.prepare("SELECT * FROM assets").all(),nodes=old.prepare("SELECT * FROM canvas_nodes").all();old.close();
  db=new BackendDatabase(filename);
  try{

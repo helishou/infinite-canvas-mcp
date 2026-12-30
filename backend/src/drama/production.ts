@@ -23,7 +23,7 @@ import { readRawProject } from "../stores/canvas-project-storage.js";
 export { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
-import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
+import { captureCanvasInputs, canvasExecutionPlanHash, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
 import { validateWorkspaceEdit } from "./workspace-edit.js";
 import { clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
@@ -78,12 +78,14 @@ import {
     type ProductionOperation,
 } from "@basketikun/canvas-agent/drama/production-contract";
 import { BASE_H3_NODE_METADATA, isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { createStores } from "../stores/index.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
 import { segmentLookBaselines } from "./shot-outfits.js";
 import { derivedStoryboardTracks, deriveStoryboardTrack } from "./storyboard-track.js";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
+import { findVerifiedInheritedClipCandidate } from "./clip-inheritance.js";
 import { auditProductionContinuity, auditAchengContinuity, bundledSourceValidatorIdentity, nativeContinuityRuntimeId, validateProductionSource, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
 import { promptWithoutOwnedStoryboardCues, authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
@@ -119,7 +121,7 @@ import { listArchivedDirectorScenes } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
 import { auditContinuityFactBindings } from "./continuity-binding.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
-import { archivedMediaDigest } from "../canvas/archived-media-digest.js";
+import { archivedMediaDigest, selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
 import { productionClipModes, productionModeFromH3TaskMode, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
@@ -2562,7 +2564,7 @@ export class EpisodeProductionService {
         try {
             const checked = this.readCanvasExecution(episodeId, ids, current);
             const ready = new Set(checked.targets.map(target => target.id));
-            const dependencyBlocked = new Map(checked.targets.filter(target => target.dependencies.length && data.director!.workflow.mediaProductionMode !== "automatic").map(target => [target.id, target.dependencies.map(dependency => dependency.targetId)]));
+            const dependencyBlocked = new Map(checked.targets.filter(target => target.dependencies.some(dep => dep.kind !== "continuation") && data.director!.workflow.mediaProductionMode !== "automatic").map(target => [target.id, target.dependencies.filter(dep => dep.kind !== "continuation").map(dependency => dependency.targetId)]));
             const targets = [...baseline.targets.filter(target => archivedKeyframeTargetIds.has(target.id)), ...ids.map(id => {
                 const previous = baseline.targets.find(target => target.id === id);
                 const mediaBlockers = productionMediaDependencyBlockers(previous);
@@ -2603,7 +2605,7 @@ export class EpisodeProductionService {
                 }
                 return { ...(previous || { id, targetId: id.slice(id.indexOf(":") + 1), kind: id.startsWith("segment:") ? "segment" as const : id.startsWith("frame:") ? "keyframe" as const : "asset" as const, title: id }),
                     status: targetReady ? baselineComplete ? "complete" as const : "ready" as const : blockers.length ? "blocked" as const : "ready" as const, blockers, diagnostics,
-                    warnings: [...new Set([...(previous?.warnings || []), ...stageGaps.warnings])],
+                    warnings: [...new Set([...(previous?.warnings || []), ...stageGaps.warnings, ...checked.warnings.filter(warning => warning.targetId === id && warning.code === "H3_CONTINUITY_WAITING").map(warning => warning.message)])],
                     notice: "使用当前已保存内容" };
             })];
             const next = targets.find(target => target.status === "ready") || targets.find(target => target.status === "blocked");
@@ -3423,7 +3425,7 @@ export class EpisodeProductionService {
         const project = canvasId && this.db.getCanvasProject(canvasId);
         if (!project) throw new Error("制作对象未关联可用画布");
         if (expectedCanvasRevision !== undefined && expectedCanvasRevision > Number(project.revision)) throw new Error("请求画布基线晚于当前画布版本");
-        const snapshot = captureCanvasInputs(project, current.draft, targets, this.db.h3ExecutionDefaults(targets), key => this.db.getMediaFile(key));
+        const snapshot = captureCanvasInputs(project, current.draft, targets, this.db.h3ExecutionDefaults(targets), key => this.db.getMediaFile(key), { kind: this.ownerKind, id });
         if (!this.isSharedAssetCanvas(id) && current.draft.director) {
             const plans = new Map((Array.isArray(current.draft.director.source.asset_plan) ? current.draft.director.source.asset_plan : []).map(item => [String(item.asset_id || item.id || ""), item]));
             for (const blocked of snapshot.blockedTargets) {
@@ -3487,16 +3489,16 @@ export class EpisodeProductionService {
         if (extra.length) {
             executionSnapshot.targets = executionSnapshot.targets.filter(target => !blocked.has(target.id));
             executionSnapshot.blockedTargets.push(...extra);
-            executionSnapshot.planHash = inputHash({ canvasRevision: executionSnapshot.canvasRevision, defaults: executionSnapshot.defaults, targets: executionSnapshot.targets, blockedTargets: executionSnapshot.blockedTargets });
+            executionSnapshot.planHash = canvasExecutionPlanHash(executionSnapshot);
         }
         if (input.executionOnly) {
             for (const target of executionSnapshot.targets) {
                 target.command.executionOnly = true;
-                if (target.dependencies.length) executionSnapshot.blockedTargets.push({targetId:target.id,code:"EXECUTION_ONLY_REFERENCE_MISSING",message:"执行模式仅使用已具备的精确参考；请先执行指定素材并显式绑定"});
+                if (target.dependencies.some(dep => dep.kind !== "continuation")) executionSnapshot.blockedTargets.push({targetId:target.id,code:"EXECUTION_ONLY_REFERENCE_MISSING",message:"执行模式仅使用已具备的精确参考；请先执行指定素材并显式绑定"});
             }
             const represented = new Set([...executionSnapshot.targets.map(target=>target.id),...executionSnapshot.blockedTargets.map(target=>target.targetId)]);
             for (const targetId of input.targets) if (!represented.has(targetId)) executionSnapshot.blockedTargets.push({targetId,code:"EXECUTION_ONLY_TARGET_UNVERIFIED",message:"目标没有独立的已保存执行输入"});
-            executionSnapshot.planHash = inputHash({canvasRevision:executionSnapshot.canvasRevision,defaults:executionSnapshot.defaults,targets:executionSnapshot.targets,blockedTargets:executionSnapshot.blockedTargets});
+            executionSnapshot.planHash = canvasExecutionPlanHash(executionSnapshot);
         }
         const executionDiagnostics: ProductionDiagnostic[] = [...missingMedia,
             ...executionSnapshot.blockedTargets.filter(item => !missingMedia.some(diagnostic => diagnostic.targetId === item.targetId && diagnostic.code === item.code && diagnostic.message === item.message))
@@ -3645,7 +3647,7 @@ export class EpisodeProductionService {
                     for (const [order, ref] of artifact.references.entries()) (executionProject.connections as any[]).push({ id: `published:${source.id}:${order}`, fromNodeId: ref.nodeId, toNodeId: source.id, order });
                 }
             }
-            const captured = captureCanvasInputs(executionProject, current.published, selectedTargets, executionDefaults, key => this.db.getMediaFile(key));
+            const captured = captureCanvasInputs(executionProject, current.published, selectedTargets, executionDefaults, key => this.db.getMediaFile(key), { kind: this.ownerKind, id: episodeId });
             const executionSnapshot = captured.targets.length === selectedTargets.length ? { ...captured, inputBasis: "published" as const } : null;
             return { selectedTargets, plan, workflow, runSettings, nextDraft, director, executionSnapshot };
     }
@@ -3659,7 +3661,10 @@ export class EpisodeProductionService {
                 if (!route) throw new Error("请选择固定且具备纯执行能力的模型");
                 const effective = effectiveTargetInput(snapshot.project,target.nodeId,target.segmentId,snapshot.defaults);
                 const refs = target.segmentId ? effective.references : target.command.references;
-                const count = Array.isArray(refs) ? refs.length : 0;
+                const node = (snapshot.project.nodes as any[]).find(item => item.id === target.nodeId);
+                const clips = node?.metadata?.segments || [];
+                const source = target.segmentId ? h3PreviousClip(snapshot.project, target.nodeId, target.segmentId, clips[clips.findIndex((clip: any) => clip.id === target.segmentId) - 1]).previous : undefined;
+                const count = (Array.isArray(refs) ? refs.length : 0) + (source?.tailFrameContinuation === true ? 1 : 0);
                 const probe = await new CanvasEngineClient(route.baseUrl,route.token,5000).modelInfo(route.model,{referenceCount:count, executionOnly:true,image:target.command.mode==="image"});
                 if (probe.dynamicRouting) throw new Error("请选择固定工作流，禁止使用 LLM 动态选流");
             } catch (error) {
@@ -3740,13 +3745,70 @@ export class EpisodeProductionService {
         return row ? this.batchFromRow(row) : null;
     }
 
+    /** Freeze only the exact selected output of a same-batch predecessor. A
+     * parent can contain multiple Clips; its first media item proves nothing. */
+    resolveCanvasContinuityDependency(id: string, runId: string, targetId: string, sourceTargetId: string, taskId: string): CanvasExecutionSnapshot {
+        const linked = this.linked(id); if (linked) return linked.service.resolveCanvasContinuityDependency(linked.id, runId, targetId, sourceTargetId, taskId);
+        this.db.db.exec("BEGIN IMMEDIATE");
+        try {
+            const batch = this.getBatch(id, runId), snapshot = batch?.executionSnapshot;
+            const target = snapshot?.targets.find(item => item.id === targetId);
+            const dependency = target?.dependencies.find(dep => dep.kind === "continuation" && dep.targetId === sourceTargetId);
+            const source = snapshot?.targets.find(item => item.id === sourceTargetId);
+            const task = this.db.getTask(taskId);
+            if (!snapshot || !target || !dependency || !source?.segmentId || source.nodeId !== dependency.nodeId || source.segmentId !== dependency.segmentId
+                || task?.kind !== "canvas-h3-run" || task.status !== "succeeded" || task.input.projectId !== snapshot.canvasId
+                || !batch!.submitted.some(item => item.id === sourceTargetId && item.taskId === taskId && item.nodeId === source.nodeId && item.segmentId === source.segmentId)) {
+                throw new Error("本批次续接依赖或精确前置任务无效");
+            }
+            const event = this.db.listTaskEvents(taskId).findLast(event => event.payload.nodeId === source.nodeId && event.payload.segmentId === source.segmentId
+                && ["clip_completed", "clip_reused", "specification_mismatch"].includes(event.type));
+            const storageKey = event && String((event.payload.output as any)?.storageKey || "");
+            if (!event || event.type === "specification_mismatch" || !storageKey) throw new Error("前置 Clip 缺少本轮正式收片回执");
+            const live = this.db.getCanvasProject(snapshot.canvasId);
+            const selectedNode = (live?.nodes as any[] || []).find(node => node.id === source.nodeId);
+            const selection = (selectedNode?.metadata?.segments || []).find((clip: any) => clip.id === source.segmentId);
+            const frozenNode = (snapshot.project.nodes as any[]).find(node => node.id === source.nodeId);
+            const frozen = (frozenNode?.metadata?.segments || []).find((clip: any) => clip.id === source.segmentId);
+            const receipt = selectedH3Take(selection);
+            if (!selection || !frozen || selection.productionClipProjection?.targetId !== sourceTargetId.slice("segment:".length)
+                || selection.status !== "success" || selection.parentTaskId || selection.runtimeTaskId || selection.firstPassReady || selection.inputOutdated
+                || selection.resultStorageKey !== storageKey || (event.type === "clip_completed"
+                    ? !receipt?.taskId || receipt.taskId !== event.payload.childTaskId
+                    : !selection.generationLogId || selection.generationLogId !== frozen.generationLogId || !selection.cacheFingerprint || selection.cacheFingerprint !== event.payload.fingerprint)) {
+                throw new Error("前置 Clip 尚无属于本轮任务的当前正式选片，不能接续旧视频");
+            }
+            const media = this.db.getMediaFile(storageKey);
+            const sha256 = media?.mimeType.toLowerCase().startsWith("video/") ? selectedVideoArchiveDigest(media) : null;
+            if (!sha256) throw new Error("前置 Clip 的已选视频归档不存在或内容已变化");
+            const digests = (snapshot.project.canvasReferenceDigests || {}) as Record<string, string>;
+            if ((dependency.taskId && (dependency.taskId !== taskId || dependency.storageKey !== storageKey || dependency.sha256 !== sha256))
+                || (Object.hasOwn(digests, storageKey) && digests[storageKey] !== sha256)) throw new Error("冻结前置视频不可替换");
+            const tailKey = exactH3TailFrameKey(selection);
+            const tailMedia = tailKey && this.db.getMediaFile(tailKey);
+            const tailSha = tailMedia && tailMedia.mimeType.toLowerCase().startsWith("image/") ? selectedVideoArchiveDigest(tailMedia) : null;
+            if (tailSha && Object.hasOwn(digests, tailKey) && digests[tailKey] !== tailSha) throw new Error("冻结前置尾帧归档已变化");
+            Object.assign(dependency, { taskId, storageKey, sha256 });
+            snapshot.project.canvasReferenceDigests = { ...digests, [storageKey]: sha256, ...(tailSha ? { [tailKey]: tailSha } : {}) };
+            // Preserve authored settings and boundary intent. Only the selected
+            // runtime media is projected; stale anchors may be re-extracted by H3.
+            Object.assign(frozen, { result: `/media/${encodeURIComponent(storageKey)}`, resultStorageKey: storageKey,
+                generationLogId: selection.generationLogId, cacheFingerprint: selection.cacheFingerprint,
+                status: "success", firstPassReady: false, inputOutdated: false, parentTaskId: undefined, runtimeTaskId: undefined,
+                tailFrameAnchor: tailSha ? selection.tailFrameAnchor : undefined });
+            this.prepare("UPDATE episode_production_batches SET execution_snapshot_json=? WHERE episode_id=? AND run_id=?").run(JSON.stringify(snapshot), id, runId);
+            this.db.db.exec("COMMIT");
+            return snapshot;
+        } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
+    }
+
     resolveCanvasDependency(id: string, runId: string, targetId: string, nodeId: string, taskId: string, storageKey: string): CanvasExecutionSnapshot {
         const linked = this.linked(id); if (linked) return linked.service.resolveCanvasDependency(linked.id, runId, targetId, nodeId, taskId, storageKey);
         this.db.db.exec("BEGIN IMMEDIATE");
         try {
             const batch = this.getBatch(id, runId), snapshot = batch?.executionSnapshot;
             const target = snapshot?.targets.find(target => target.id === targetId);
-            const dependencies = target?.dependencies.filter(dependency => dependency.nodeId === nodeId);
+            const dependencies = target?.dependencies.filter(dependency => dependency.kind !== "continuation" && dependency.nodeId === nodeId);
             const task = this.db.getTask(taskId), media = this.db.getMediaFile(storageKey);
             if (!snapshot || !target || !dependencies?.length || !task || task.status !== "succeeded" || !media?.mimeType.toLowerCase().startsWith("image/")) throw new Error("前置任务或冻结依赖无效");
             const outputs = [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as any[] : [])];
@@ -5681,8 +5743,52 @@ export class EpisodeProductionService {
         const taskLogs = op.generationLogId ? [] : this.db.listGenerationLogs({ projectId: canvasId || undefined, nodeId: op.nodeId, runtimeTaskId: op.taskId, status: "success", limit: 2 }).filter(item => !item.segmentId);
         if (!op.generationLogId && taskLogs.length !== 1) throw new Error("任务没有唯一对应的成功归档日志；请回读节点历史后重试");
         const log = this.db.getGenerationLog(op.generationLogId || taskLogs[0].id);
-        if (!node || !log || log.status !== "success" || log.projectId !== canvasId || log.nodeId !== op.nodeId) throw new Error("历史结果不属于当前制作节点，或尚未成功归档");
+        if (!node || !log || !canvasId || log.status !== "success") throw new Error("历史结果不属于当前制作节点，或尚未成功归档");
         if (Number(project!.revision) !== op.canvasRevision) throw new Error("画布已变化，请刷新历史后重新选择");
+        // A cross-episode receipt grants exact archived video reuse, not ownership
+        // of the original creative input. Native restores keep their full path below.
+        if (log.projectId !== canvasId && this.ownerKind === "episode" && op.targetKind === "segment" && op.generationLogId) {
+            const director = draft.director;
+            const group = draft.clipGroups.find(group => group.id === op.targetId);
+            if (!director || !group || group.nodeId !== op.nodeId || !group.segmentId) throw new Error("找不到当前正式 Clip");
+            const clip = clipRows(record(node.metadata).segments).find(clip => clip.id === group.segmentId);
+            const proof = findVerifiedInheritedClipCandidate(this.db, {episodeId, projectId:canvasId, targetId:op.targetId,
+                nodeId:op.nodeId, segmentId:group.segmentId, storageKey:op.storageKey, generationLogId:log.id});
+            if (!clip || !proof) throw new Error("历史视频缺少可核验的跨集继承凭据，或当前分段正在执行");
+            const archived = this.db.db.prepare("SELECT json_extract(snapshot_json,'$.director.sourceHash') AS hash FROM episode_production_versions WHERE episode_id=? AND version=?")
+                .get(proof.source_episode_id,proof.source_version);
+            const sourceHash = String(archived?.hash || "");
+            const media = this.db.getMediaFile(op.storageKey);
+            if (!media || !sourceHash) throw new Error("继承视频缺少历史正式归档");
+            const selectedResult = {generationLogId:log.id,taskId:proof.source_task_id,sourceVersion:proof.source_version,sourceHash,sourceNodeId:proof.source_node_id};
+            const changed = clip.resultStorageKey !== op.storageKey || selectedH3Take(clip)?.generationLogId !== log.id || clip.inputOutdated !== true;
+            const operations: Array<Record<string, unknown> & {type:string}> = [];
+            if (changed) {
+                operations.push({type:"update_h3_segment",nodeId:op.nodeId,segmentId:group.segmentId,
+                    expectedFields:{resultStorageKey:clip.resultStorageKey,status:clip.status,prompt:clip.prompt,
+                        generationLogId:clip.generationLogId, historySelectionId:clip.historySelectionId},
+                    patch:{...restoredH3Output(clip,{storageKey:op.storageKey,mimeType:media.mimeType,generationLogId:log.id,taskId:proof.source_task_id,productionSelection:selectedResult}),
+                        status:"success",progress:1,runtimeTaskId:"",parentTaskId:"",errorDetails:"", inputOutdated:true}});
+                const dependent = new Set((director.boundaries || []).filter(boundary => boundary.from === op.targetId &&
+                    (boundary.tailFrame || boundary.motionContext || boundary.videoContinuation)).map(boundary => boundary.to));
+                for (const next of draft.clipGroups) {
+                    if (!dependent.has(next.id)) continue;
+                    next.inputOutdated = true;
+                    if (next.nodeId && next.segmentId && (project!.nodes as Record<string, any>[]).some(row =>
+                        row.id === next.nodeId && clipRows(record(row.metadata).segments).some(part => part.id === next.segmentId)))
+                        operations.push({type:"update_h3_segment",nodeId:next.nodeId,segmentId:next.segmentId,patch:{inputOutdated:true}});
+                }
+                const final = director.workflow?.finalResource as Record<string, unknown> | undefined;
+                if (final?.storageKey) director.workflow.finalResource = {...final,stale:true};
+            }
+            Object.assign(group,{selectedResult,inputOutdated:true});
+            if (canvasCommits && operations.length) this.db.applyCanvasProjectOperations(canvasId,op.canvasRevision,operations,{
+                operationId:`${operationId}:result:${op.targetKind}:${op.targetId}`,runtimeWrite:true,withinTransaction:true,deferredCommits:canvasCommits,
+                source:{kind:"system",clientId:"production:history",label:"选用跨集继承视频"}});
+            return {code:"HISTORY_INPUT_SNAPSHOT_INCOMPLETE",severity:"warning",path:"request.ops",targetId:op.targetId,
+                message:"已选用经核验的跨集继承视频；当前提示词和分镜保持不变，历史生成输入仍需核对。"} satisfies ProductionDiagnostic;
+        }
+        if (log.projectId !== canvasId || log.nodeId !== op.nodeId) throw new Error("历史结果不属于当前制作节点，或尚未成功归档");
         const task = log.runtimeTaskId && this.db.getTask(log.runtimeTaskId);
         if (!task || task.status !== "succeeded" || task.projectId !== canvasId || task.nodeId !== op.nodeId || task.segmentId !== log.segmentId) throw new Error("历史结果缺少可核验的成功任务");
         const suppliedParent = task.parentTaskId || record(task.params).parentTaskId;

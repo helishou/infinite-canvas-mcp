@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
+import type { GenerationLog } from "../engine-contract/contracts.js";
 import { BackendDatabase } from "../db.js";
 import { FinalComposer, collectFinalVideos, isFinalStale, renderReadiness, type RecomposeDeps } from "./final-composer.js";
 
@@ -32,7 +33,7 @@ type Fixture = {
     state: {
         final: Record<string, unknown> | undefined;
         revision: number;
-        logs: Record<string, { finishedAt?: string; startedAt?: string }>;
+        logs: Record<string, GenerationLog>;
         runCalls: Array<{ videos: string[]; clientTaskId?: string; durations?: number[] }>;
         edits: Array<Record<string, any>>;
         events: Array<Record<string, any>>;
@@ -54,7 +55,7 @@ function fixture(t: TestContext, options: { noFinal?: boolean; generatedAt?: str
         : { storageKey: "video:old-final", at: FINAL_AT, stale: false };
     const state: Fixture["state"] = {
         final, revision: 7,
-        logs: { log1: { finishedAt: generatedAt } },
+        logs: {},
         runCalls: [], edits: [], events: {}, tasks: {},
     } as Fixture["state"];
     state.events = [];
@@ -68,6 +69,12 @@ function fixture(t: TestContext, options: { noFinal?: boolean; generatedAt?: str
     persisted.upsertMediaFile({ storageKey: "video:new-final", filePath, bytes: statSync(filePath).size, mimeType: "video/mp4",
         width: 0, height: 0, durationMs: 0, createdAt: NOW });
     for (const node of graph.nodes as any[]) for (const clip of node.metadata.segments) {
+        for (const take of clip.results ?? []) {
+            if (!take.generationLogId) continue;
+            state.logs[take.generationLogId] = {id:take.generationLogId,projectId:"canvas",nodeId:node.id,segmentId:clip.id,
+                status:"success",platform:"fixture",references:[],inputCounts:{}, startedAt:generatedAt,finishedAt:generatedAt,
+                durationMs:1000,outputs:[{storageKey:take.storageKey}],params:{},createdAt:generatedAt,updatedAt:generatedAt};
+        }
         if (clip.resultStorageKey) persisted.upsertMediaFile({ storageKey: clip.resultStorageKey, filePath, bytes: statSync(filePath).size,
             mimeType: "video/mp4", width: 16, height: 9, durationMs: 3000, createdAt: NOW });
     }
@@ -78,7 +85,7 @@ function fixture(t: TestContext, options: { noFinal?: boolean; generatedAt?: str
             db: persisted.db, getDramaEpisode: persisted.getDramaEpisode.bind(persisted),
             getMediaFile: persisted.getMediaFile.bind(persisted), setEpisodeFinalResource: persisted.setEpisodeFinalResource.bind(persisted),
             getCanvasProject: (id) => id === "canvas" ? { ...graph, id } : null,
-            getGenerationLog: (id) => state.logs[id] || null,
+            getGenerationLog: (id) => state.logs[id] || null, getTask: persisted.getTask.bind(persisted),
         },
         planner: { selectedOutputStates: project => (project.nodes as any[]).flatMap(node => node.metadata.segments.map((clip: any) => ({
             nodeId: node.id, segmentId: clip.id, state: clip.inputOutdated ? "outdated" : "current",
@@ -303,8 +310,10 @@ test("locked selected video with two matching takes cannot be silently omitted o
             { id: "a", resultStorageKey: "video:a" }, { id: "locked", resultStorageKey: "video:b",
                 results: [{ storageKey: "video:b", generationLogId: "1" }, { storageKey: "video:b", generationLogId: "2" }] },
         ] } }] } });
-    assert.deepEqual(await new FinalComposer(f.deps).recomposeIfStale("ep", { force: true }),
-        { status: "skipped", episodeId: "ep", reason: "clips-unverified" });
+    const result = await new FinalComposer(f.deps).recomposeIfStale("ep", { force: true });
+    assert.equal(result.status,"skipped");
+    assert.equal(result.status==="skipped" && result.reason,"clips-unverified");
+    assert.equal(result.status==="skipped" && result.diagnostics?.find(row=>row.targetId==="locked")?.reason, "ambiguous_selection");
     assert.equal(f.state.runCalls.length, 0);
 });
 

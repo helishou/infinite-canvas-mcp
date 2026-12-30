@@ -10,7 +10,7 @@ import { fetchWorkspaceMedia } from "./drama/workspace-media.js";
 import { pipelineRequest,deliverySchema } from "./drama/pipeline-api.js";
 import { BackendClientError, type BackendClient } from "./runtime/backend-client.js";
 
-const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
+const usage = "canvas media fetch --storage-key KEY --sha256 HASH --out FILE | canvas project inspect --drama ID | canvas project checkout --drama ID --dir DIR [--episodes ID,...] | canvas episode deliver --drama ID --episode ID --operation-id UUID [--execution-only] | canvas episode progress|watch --drama ID --episode ID [--operation-id UUID] | canvas episode split-preview --episode ID --after N,N [--titles TITLE|TITLE|TITLE] | canvas episode split --plan FILE --operation-id ID | canvas episode inherit-preview --episode ID --source-episode ID --source-version N | canvas episode inherit --plan FILE --operation-id ID | canvas episode render --episode ID | canvas episode inspect --episode ID | canvas episode checkout --episode ID --dir DIR | canvas episode write-storyboard --episode ID --input FILE | canvas diff DIR | canvas apply DIR --edit-only [--agent-authored] | canvas episode preflight --episode ID | canvas episode run --episode ID --run-id ID --revision N --targets segment:ID,... [--execution-only] | canvas episode results|review --episode ID | canvas episode inspect-visual --episode ID --target ID --basis HASH --model MODEL | canvas episode record-review --episode ID --target ID --basis HASH --decision STATUS --note TEXT --operation-id ID | canvas episode repair-edit --episode ID --target ID --basis HASH --prompt-file FILE --operation-id ID | canvas episode repair --drama ID --episode ID --target ID --basis HASH [--edit-operation-id ID] | canvas episode submission --episode ID --target ID | canvas run status|watch|pause|resume --episode ID --run-id ID";
 function parse(args:string[]) {
     const position:string[]=[], flags:Record<string,string|boolean>=Object.create(null);
     for(let i=0;i<args.length;i++){
@@ -49,6 +49,44 @@ export async function runCanvasCli(args:string[]) {
         return {project,assetCoverage,production};
     }
     if(position[0]==="episode"){
+        if(position[1]==="split-preview"){
+            allowed(["--episode","--after","--titles"],2);
+            const episodeId=owner().id;
+            const numbers=flag("--after").split(",").map(value=>{if(!/^\d+$/.test(value.trim()))throw new Error("Invalid split cut number");return Number(value);});
+            if(numbers.some((n,i)=>!Number.isSafeInteger(n)||n<1||(i>0&&n<=numbers[i-1])))throw new Error("Split cuts must be positive, strictly increasing Clip numbers");
+            const clipIds:Record<number,string>={};let cursor:string|null=null;
+            do {
+                const query=new URLSearchParams({view:"numbering",snapshot:"draft",pageSize:"50",...(cursor?{cursor}:{})});
+                const result:{production:{numbering:{items:Array<{clipNumber:number;segmentId:string}>;nextCursor:string|null;total:number}}}=await api.get("/drama/episodes/"+encodeURIComponent(episodeId)+"/production?"+query);
+                for(const item of result.production.numbering.items){if(clipIds[item.clipNumber])throw new Error("Ambiguous Clip number");clipIds[item.clipNumber]=item.segmentId;}
+                cursor=result.production.numbering.nextCursor;
+            }while(cursor);
+            const count=Object.keys(clipIds).length;
+            if(numbers.some(n=>n>=count||!clipIds[n]))throw new Error("Split cuts must be before the last Clip");
+            const titles=flags["--titles"]?flag("--titles").split("|").map(title=>title.trim()):undefined;
+            if(titles&&(titles.length!==numbers.length+1||titles.some(title=>!title)))throw new Error("Provide one title for each split group");
+            const input={afterTargetIds:numbers.map(n=>clipIds[n]),...(titles?{titles}:{})};
+            const preview=await api.post("/drama/episodes/"+encodeURIComponent(episodeId)+"/production/split-preview",input);
+            return {kind:"episode-split-plan",episodeId,input,preview};
+        }
+        if(position[1]==="inherit-preview"){
+            allowed(["--episode","--source-episode","--source-version"],2);
+            const episodeId=owner().id, sourceVersion=Number(flag("--source-version"));
+            if(!Number.isSafeInteger(sourceVersion)||sourceVersion<1)throw new Error("Invalid source version");
+            const input={sourceEpisodeId:flag("--source-episode"),sourceVersion};
+            const preview=await api.post("/drama/episodes/"+encodeURIComponent(episodeId)+"/production/media-inheritance/preview",input);
+            return {kind:"episode-inheritance-plan",episodeId,input,preview};
+        }
+        if(position[1]==="split"||position[1]==="inherit"){
+            allowed(["--plan","--operation-id"],2);
+            const split=position[1]==="split", plan=JSON.parse(readFileSync(flag("--plan"),"utf8"));
+            if(plan?.kind!==(split?"episode-split-plan":"episode-inheritance-plan")||typeof plan.episodeId!=="string"||!plan.episodeId||!plan.input||typeof plan.input!=="object")throw new Error("Invalid episode plan; run the matching preview command first");
+            const preview=plan.preview?.preview??plan.preview;
+            if(typeof preview?.planHash!=="string"||!/^[a-f0-9]{64}$/i.test(preview.planHash))throw new Error("Missing reviewed plan hash");
+            if(split?(preview.sourceEpisodeId!==plan.episodeId||preview.blockedIssues?.length):(preview.destinationEpisodeId!==plan.episodeId||preview.blockedCount>0))throw new Error("The reviewed plan is blocked or has a mismatched episode");
+            const input=split?{afterTargetIds:plan.input.afterTargetIds,titles:plan.input.titles}:{sourceEpisodeId:plan.input.sourceEpisodeId,sourceVersion:plan.input.sourceVersion};
+            return api.post("/drama/episodes/"+encodeURIComponent(plan.episodeId)+"/production/"+(split?"split":"media-inheritance/apply"),{...input,expectedPlanHash:preview.planHash,operationId:flag("--operation-id")});
+        }
         if(position[1]==="deliver"){
             allowed(["--drama","--episode","--operation-id","--model","--resolution","--aspect-ratio","--execution-only"],2);
             const delivery=deliverySchema.parse({operationId:flag("--operation-id"),...(flags["--execution-only"]?{executionOnly:true}:{}),
@@ -120,6 +158,7 @@ export async function runCanvasCli(args:string[]) {
                 targetId:clip.targetId,nodeId:clip.nodeId,segmentId:clip.segmentId,duration:clip.duration,
                 actualDuration:typeof clip.selectedResult?.durationMs==="number"?clip.selectedResult.durationMs/1000:undefined,
                 storageKey:clip.selectedResult?.storageKey,generationLogId:clip.selectedResult?.generationLogId,inputOutdated:clip.selectedResult?.inputOutdated,
+                takeVersion:clip.selectedResult?.takeVersion,takeSha256:clip.selectedResult?.takeSha256,provenance:clip.selectedResult?.provenance,
             })));
             return {owner:snapshot.owner,finalResource:snapshot.finalResource??null,finalInputSummary,
                 clips:snapshot.clips.map(({targetId,clipNumber,bindingStatus,selectedResult})=>({targetId,clipNumber,bindingStatus,selectedResult:selectedResult??null}))};

@@ -71,6 +71,16 @@ canvas episode submission --episode <stable-episode-id> --target <stable-segment
 canvas episode render --episode <stable-episode-id>
 ```
 
+Episode structure changes require a reviewed Backend plan. The preview resolves display numbers to stable formal Clip IDs; the apply command reads the saved plan and uses its hash and explicit operation ID. It cannot generate new media and will refuse stale or conflicting input. Recovery of an already-split episode uses the original stable episode ID and published version; locally generated destination takes are retained.
+
+```sh
+canvas episode split-preview --episode <stable-episode-id> --after 12,26 --titles 'Part 1|Part 2|Part 3' > split-plan.json
+canvas episode split --plan split-plan.json --operation-id <stable-operation-id>
+canvas episode inherit-preview --episode <destination-id> --source-episode <original-id> --source-version 4 > inheritance-plan.json
+canvas episode inherit --plan inheritance-plan.json --operation-id <stable-operation-id>
+canvas episode render --episode <destination-id>
+```
+
 Project checkout exports the full story, shared catalog and selected episode directories with per-Clip shot, reference and result files (media keys only). The project manifest identifies independent episode snapshots, not an atomic project-wide snapshot; run diff/apply in an individual episode directory.
 
 Fetch individual archived reference images or selected videos on demand, without bulk-copying media. Use the storage key and SHA-256 from the checkout or exact selected receipt; a changed archive or existing output path is rejected.

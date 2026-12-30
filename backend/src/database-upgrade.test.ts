@@ -105,3 +105,26 @@ for (const version of [0, 13, 38, 50, 51]) test(`pre-baseline schema ${version} 
     assert.deepEqual(fs.readFileSync(file), bytes);
     assert.deepEqual(fs.readdirSync(directory), ["runtime.sqlite"]);
 });
+
+test("schema 55 -> 56 adds cross-episode receipts transactionally after a verified backup", t => {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"schema56-upgrade-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite"), fresh=new BackendDatabase(file);
+    fresh.db.exec("DROP TABLE episode_structure_operations; DROP TABLE clip_media_inheritances; UPDATE schema_migrations SET version=55 WHERE version=56");
+    fresh.db.prepare("INSERT INTO runtime_settings(key,value_json,updated_at) VALUES('preserve','42','now')").run();
+    fresh.close();
+    const current=new BackendDatabase(file);
+    try {
+        assert.equal(current.db.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,56);
+        assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE name='clip_media_inheritances'").get());
+        assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE name='episode_structure_operations'").get());
+        assert.equal(current.getSetting("preserve"),42);
+        const snapshots=fs.readdirSync(dir).filter(file=>file.startsWith("runtime.sqlite.pre-schema-v55-to-v56"));
+        assert.equal(snapshots.length,1);
+        const copy=new DatabaseSync(path.join(dir,snapshots[0]),{readOnly:true});
+        try { assert.equal(copy.prepare("PRAGMA integrity_check").get()?.integrity_check,"ok");
+            assert.equal(copy.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,55);
+            assert.equal(copy.prepare("SELECT 1 FROM sqlite_master WHERE name='clip_media_inheritances'").get(),undefined);
+        } finally {copy.close();}
+    } finally {current.close();}
+});

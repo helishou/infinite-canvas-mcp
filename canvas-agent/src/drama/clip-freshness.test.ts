@@ -61,3 +61,14 @@ test("mixed generation and postprocessed selections require the exact same take 
     assert.equal(episodeFinalInputSummary(final,[...rows.slice(0,8),{...rows[8],takeSha256:"dc".repeat(32)}]).assembly,"unverified");
     assert.equal(episodeFinalInputSummary(final,[...rows.slice(0,8),{...rows[8],takeSha256:undefined}]).assembly,"unverified");
 });
+
+test("a frozen inherited manifest matches only its exact reverified receipt", async () => {
+    const {episodeFinalInputSummary} = await import("./clip-freshness.js");
+    const inherited={sourceEpisodeId:"ep-source",sourceProjectId:"canvas-source",sourceNodeId:"node-source",sourceSegmentId:"seg-source",sourceTargetId:"clip",sourceVersion:4,sourceTaskId:"source-task",sha256:"aa".repeat(32),operationId:"split"};
+    const clip={targetId:"clip",nodeId:"node",segmentId:"seg",storageKey:"video:one",duration:4.25,generationLogId:"log"};
+    const final={storageKey:"video:final",clipManifest:{version:1,clips:[{...clip,inherited}]}};
+    assert.equal(episodeFinalInputSummary(final,[clip]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final,[{...clip,provenance:{state:"inherited_verified",eligible:true,inherited}}]).assembly,"selection_matched");
+    assert.equal(episodeFinalInputSummary(final,[{...clip,provenance:{state:"rejected",eligible:false,inherited}}]).assembly,"unverified");
+    assert.equal(episodeFinalInputSummary(final,[{...clip,provenance:{state:"inherited_verified",eligible:true,inherited:{...inherited,operationId:"changed"}}}]).assembly,"unverified");
+});

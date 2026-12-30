@@ -1,6 +1,5 @@
 import { isOwnedH3ExecutionNode, segmentExecutionIndex } from "@basketikun/canvas-agent/drama/segment-execution-targets";
-import { statSync } from "node:fs";
-import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { selectedClipProvenance, type ClipProvenance, type InheritedClipEvidence, type SelectedClipDb } from "./selected-clip-provenance.js";
 import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 成片自动重合成（影策 finalStale 真链路）。
@@ -110,7 +109,7 @@ function currentVideo(segment: RenderRecord | undefined): string {
     return String(history.findLast((result) => Boolean(result?.storageKey))?.storageKey ?? "");
 }
 
-export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean; takeVersion?: number; takeSha256?: string; plannedDuration?: number };
+export type SelectedRenderClip = RenderClipInput & { targetId: string; nodeId: string; segmentId: string; generationLogId: string; sourceTaskId: string; selected: boolean; takeVersion?: number; takeSha256?: string; inherited?: InheritedClipEvidence; plannedDuration?: number };
 
 /** duration 只用于成片时间轴。保留计划值供写回时检测并发改镜，不改动分镜或视频生成参数。 */
 function useSelectedMediaDuration(clip: SelectedRenderClip, durationMs: number | null | undefined) {
@@ -167,37 +166,25 @@ export function renderReadiness(
 /** Resolve the exact draft-order inputs eligible for actual final output. Old
  * historical media remains playable in legacy views, never input to a new final. */
 export function resolveCurrentFinalSelection(episodeId: string, production: Pick<RenderProduction, "draft" | "published">,
-    project: CanvasProject | null, planner: Pick<H3RunPlanner, "selectedOutputStates">, db: Pick<BackendDatabase, "getMediaFile">):
+    project: CanvasProject | null, planner: Pick<H3RunPlanner, "selectedOutputStates">, db: SelectedClipDb):
     { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified" } {
-    const manifest = automaticRenderManifest(production);
-    if (manifest && renderReadiness(project, manifest.groups, manifest.sources).missing) return { clips: [], reason: "missing-clips" };
-    const clips = selectedRenderClips(project, manifest);
-    if (!project || !clips.length) return { clips: [], reason: "no-videos" };
+    const selected = resolveSelectedFinalSelection(episodeId,production,project,db);
+    if (selected.reason || !project) return selected;
+    // Frozen delivery still insists on current input fingerprints. A legitimate
+    // inherited archive is evidence of old production, not a new input receipt.
     const states = currentFinalClipAddresses(planner.selectedOutputStates(project));
-    const owner = { kind: "episode" as const, id: episodeId };
-    const ownedAddresses = new Map<string, number>();
-    for (const node of (project.nodes ?? []) as RenderRecord[]) {
-        if (!isOwnedH3ExecutionNode(node, owner)) continue;
-        for (const segment of Array.isArray(node.metadata?.segments) ? node.metadata.segments : []) {
-            const address = clipAddress(String(node.id ?? ""), String(segment.id ?? ""));
-            ownedAddresses.set(address, (ownedAddresses.get(address) || 0) + 1);
-        }
-    }
-    const addresses = clips.map(clip => clipAddress(clip.nodeId, clip.segmentId));
-    if (new Set(addresses).size !== addresses.length
-        || clips.some((clip, i) => !clip.selected || ownedAddresses.get(addresses[i]) !== 1 || !states.has(addresses[i]))) {
-        return { clips: [], reason: "clips-unverified" };
-    }
-    for (const clip of clips) useSelectedMediaDuration(clip, db.getMediaFile(clip.storageKey)?.durationMs);
-    return { clips };
+    if (selected.clips.some(clip => !clip.selected || !states.has(clipAddress(clip.nodeId,clip.segmentId))))
+        return {clips:[],reason:"clips-unverified"};
+    return selected;
 }
 
 /** Ordinary composition uses the explicitly selected archive, not the generation
  * fingerprint. All formal Clips must be present in order; never use results[]
  * history as a substitute for a missing selection. */
+export type SelectedClipDiagnostic = ClipProvenance & {targetId:string;nodeId:string;segmentId:string;storageKey:string};
 export function resolveSelectedFinalSelection(episodeId: string, production: Pick<RenderProduction, "draft" | "published">,
-    project: CanvasProject | null, db: Pick<DbLike, "getGenerationLog"> & Pick<BackendDatabase, "getMediaFile" | "db">):
-    { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified" } {
+    project: CanvasProject | null, db: SelectedClipDb):
+    { clips: SelectedRenderClip[]; reason?: "missing-clips" | "no-videos" | "clips-unverified"; diagnostics?: SelectedClipDiagnostic[] } {
     const manifest = automaticRenderManifest(production);
     if (!project) return { clips: [], reason: "no-videos" };
     const positions = canvasRenderPositions(project, manifest).filter((row): row is RenderPosition => !!row);
@@ -218,39 +205,28 @@ export function resolveSelectedFinalSelection(episodeId: string, production: Pic
     const targetIndex = segmentExecutionIndex(project.nodes, owner);
     const addresses = clips.map(clip => clipAddress(clip.nodeId, clip.segmentId));
     if (clips.length !== positions.length || (targets && new Set(targets).size !== targets.length)
-        || new Set(addresses).size !== addresses.length || clips.some((clip, i) => {
-            const {segment} = positions[i];
-            // A legacy selected archive without a retained log is allowed; an
-            // ambiguous selection or explicitly foreign receipt is not.
-            const matches = (Array.isArray(segment.results) ? segment.results : []).filter((row: RenderRecord) =>
-                row.storageKey === clip.storageKey && (!segment.generationLogId || row.generationLogId === segment.generationLogId));
-            const projected = segment.productionClipProjection?.targetId;
-            const indexed = projected && targetIndex.byTarget.get(clip.targetId);
-            if ((projected && (!indexed || indexed.nodeId !== clip.nodeId || indexed.segmentId !== clip.segmentId))
-                || owned.get(addresses[i]) !== 1 || (!selectedH3Take(segment) && matches.length > 1)
-                || (segment.generationLogId && !selectedH3Take(segment) && matches.length === 0 && Array.isArray(segment.results) && segment.results.length)
-                || segment.firstPassReady === true || ["loading", "queued", "running", "awaiting_confirmation"].includes(String(segment.status))) return true;
-            const log = clip.generationLogId ? db.getGenerationLog(clip.generationLogId) : null;
-            if (log && ((log.projectId && log.projectId !== project.id) || (log.nodeId && log.nodeId !== clip.nodeId)
-                || (log.segmentId && log.segmentId !== clip.segmentId) || (log.status && log.status !== "success")
-                || (log.outputs?.length && !log.outputs.some(row => row.storageKey === clip.storageKey)))) return true;
-            const media = db.getMediaFile(clip.storageKey);
-            useSelectedMediaDuration(clip, media?.durationMs);
-            try {
-                const file = media && statSync(media.filePath, { throwIfNoEntry: false });
-                return !media?.mimeType.startsWith("video/") || !file?.isFile() || file.size <= 0 || file.size !== media.bytes
-                    || (clip.takeSha256 !== undefined && (selectedVideoArchiveDigest(media) !== clip.takeSha256
-                        || !db.db.prepare("SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' AND source='take' AND version=? AND storage_key=? AND (sha256='' OR sha256=?)")
-                            .get(episodeId,clip.targetId,clip.takeVersion ?? 0,clip.storageKey,clip.takeSha256)));
-            } catch { return true; }
-        })) return { clips: [], reason: "clips-unverified" };
+        || new Set(addresses).size !== addresses.length) return { clips: [], reason: "clips-unverified" };
+    const diagnostics: SelectedClipDiagnostic[] = [];
+    for (const [i, clip] of clips.entries()) {
+        const {segment} = positions[i];
+        const projected = segment.productionClipProjection?.targetId;
+        const indexed = projected && targetIndex.byTarget.get(clip.targetId);
+        const proof: ClipProvenance = (projected && (!indexed || indexed.nodeId !== clip.nodeId || indexed.segmentId !== clip.segmentId))
+            || owned.get(addresses[i]) !== 1
+            ? {state:"rejected",eligible:false,reason:"ambiguous_selection"}
+            : selectedClipProvenance(db, {episodeId,projectId:project.id,targetId:clip.targetId,nodeId:clip.nodeId,segmentId:clip.segmentId,clip:segment});
+        if (proof.inherited) clip.inherited = proof.inherited;
+        useSelectedMediaDuration(clip, db.getMediaFile(clip.storageKey)?.durationMs);
+        diagnostics.push({targetId:clip.targetId, nodeId:clip.nodeId, segmentId:clip.segmentId, storageKey:clip.storageKey, ...proof});
+    }
+    if (diagnostics.some(row => !row.eligible)) return {clips:[],reason:"clips-unverified",diagnostics};
     return { clips };
 }
 
 export type DbLike = {
     getDramaEpisode(id: string): { id: string; canvasId?: string | null; finalResource: string } | null;
     getCanvasProject(id: string): CanvasProject | null;
-    getGenerationLog(id: string): { finishedAt?: string; startedAt?: string; projectId?: string; nodeId?: string; segmentId?: string; status?: string; outputs?: Array<Record<string, unknown>> } | null;
+    getGenerationLog: BackendDatabase["getGenerationLog"];
 };
 
 type RenderProduction = { revision: number; draft?: unknown; published?: unknown; archivedAt?: string | null };
@@ -277,7 +253,7 @@ export type VideoConcatLike = {
 };
 
 export type RecomposeDeps = {
-    db: DbLike & Pick<BackendDatabase, "db" | "getMediaFile" | "setEpisodeFinalResource">;
+    db: DbLike & SelectedClipDb & Pick<BackendDatabase, "setEpisodeFinalResource">;
     planner: Pick<H3RunPlanner, "selectedOutputStates">;
     production: ProductionLike;
     videoConcat: VideoConcatLike;
@@ -290,7 +266,7 @@ export type RecomposeDeps = {
 
 export type RecomposeResult =
     | { status: "composed"; episodeId: string; storageKey: string; at: string; videos: number }
-    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "archived" | "no-videos" | "not-stale" | "missing-clips" | "clips-unverified" | "inputs-changed" }
+    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "archived" | "no-videos" | "not-stale" | "missing-clips" | "clips-unverified" | "inputs-changed"; diagnostics?: SelectedClipDiagnostic[] }
     | { status: "busy"; episodeId: string }
     | { status: "failed"; episodeId: string; error: string };
 
@@ -364,8 +340,8 @@ export class FinalComposer {
         const manifest = automaticRenderManifest(production);
         // A first final requires a formal sequence, not an arbitrary free canvas.
         if (!hasFinal && !manifest) return { status: "skipped", episodeId, reason: "no-final" };
-        const { clips, reason } = resolveSelectedFinalSelection(episodeId, production, canvas, db);
-        if (reason) return { status: "skipped", episodeId, reason };
+        const { clips, reason, diagnostics } = resolveSelectedFinalSelection(episodeId, production, canvas, db);
+        if (reason) return { status: "skipped", episodeId, reason, ...(diagnostics ? { diagnostics } : {}) };
         const manifestChanged = final?.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips)
             && commandFingerprint(finalClipManifest(final.clipManifest.clips)) !== commandFingerprint(finalClipManifest(clips));
         const hasManifest = final?.clipManifest?.version === 1 && Array.isArray(final.clipManifest.clips);

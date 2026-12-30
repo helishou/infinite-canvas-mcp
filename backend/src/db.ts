@@ -4,7 +4,7 @@ import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, create
 import { SHARED_PROJECTION_OUTBOX_DDL } from "./canvas/shared-projection-outbox-schema.js";
 import { isSharedKind, resolveExactSharedIdentity } from "./drama/shared-identity.js";
 import { SHARED_IDENTITY_DDL } from "./drama/shared-identity-schema.js";
-import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
+import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, EPISODE_STRUCTURE_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
 import { markSegmentInputChanged, markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
@@ -388,7 +388,7 @@ export class BackendDatabase {
         // schema 54（阶段1）：加 episode_segment_prompt_states 并回填。53 库直接走本步；52 库先跑存储格式收敛再走本步。
         // 旧库重开若只差本表（53→54），不重放 52 存储格式（该格式已在 53 收敛，重复执行会误判旧 gzip）。
         const PREVIOUS_SCHEMA_VERSION = 53;
-        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION && version !== 54) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
+        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION && version !== 54 && version !== 55) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
         if (!versions && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()) throw new Error("Unversioned existing database; refusing to initialize over user data.");
         if (versions && version === 0) throw new Error("Empty schema version history; refusing to modify existing data.");
         this.db.exec("BEGIN IMMEDIATE");
@@ -426,6 +426,7 @@ export class BackendDatabase {
                 backfillSegmentPromptStates(this.db, new Date().toISOString());
             }
             this.db.exec(SHARED_IDENTITY_DDL + SHARED_PROJECTION_OUTBOX_DDL); // 54 → 55: additive only, no historical backfill.
+            this.db.exec(EPISODE_STRUCTURE_DDL); // 55 → 56: durable inheritance receipt tables, no historical backfill.
             this.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, new Date().toISOString());
             this.db.exec("COMMIT");
         } catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); throw error; }

@@ -61,7 +61,7 @@ export function prepareCopy(source:string,directory:string,scope:string,mediaRoo
     try {
         const actualDir=fs.realpathSync(dir);
         const drama=normalizeScope(scope);
-        if(Number(input.prepare("SELECT max(version) AS v FROM schema_migrations").get()?.v)!==55)throw Error("Rehearsal requires the application's schema 55 on a separate upgraded copy. Source was not upgraded.");
+        if(Number(input.prepare("SELECT max(version) AS v FROM schema_migrations").get()?.v) < 55 || Number(input.prepare("SELECT max(version) AS v FROM schema_migrations").get()?.v) > 56)throw Error("Rehearsal requires schema 55 or 56 on a separate upgraded copy. Source was not upgraded.");
         const backup=createDatabaseSnapshot(input,work,"identity-backup");
         const snap=ro(backup);
         let base:Envelope;

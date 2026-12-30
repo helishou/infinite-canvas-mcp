@@ -258,6 +258,9 @@ export class H3ChildSubmission {
         const seamNeedsPrevious = h3SeamNeedsPrevious(params);
         if (useTailFrame && !previous?.result) throw new Error(`Clip ${plan.segmentIndex} 已开启尾帧参考，但上一段没有可用成品视频`);
         if (useVideoContinuation && !previous?.result) throw new Error(`上一段（Clip ${plan.segmentIndex - 1}）已开启视频续写、对本段生效，但上一段没有可用成品视频，请先生成上一段`);
+        if (previous && (needsPreviousVideo || seamNeedsPrevious)) {
+            await media.verifyFrozenReferences(input, [{ storageKey: previous.resultStorageKey, url: previous.result }, ...(exactH3TailFrameKey(previous) ? [{ storageKey: exactH3TailFrameKey(previous) }] : [])]);
+        }
         const previousPath = (needsPreviousVideo || seamNeedsPrevious) && previous?.result
             ? await media.resolveRef({ url: previous.result, storageKey: previous.resultStorageKey, name: `clip-${plan.segmentIndex}.mp4`, type: "video" })
             : "";

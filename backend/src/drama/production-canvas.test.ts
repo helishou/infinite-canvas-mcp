@@ -30,6 +30,7 @@ import { entityNodeId } from "./entity-nodes.js";
 import { sourceOf } from "../canvas/drama-asset-library.js";
 import { directorHash, projectDirector, promptHash, publicProductionRecord, withoutDirectorProjection } from "./director.js";
 import { recordTake } from "./clip-video-versions.js";
+import { applyMediaInheritance, previewMediaInheritance, findVerifiedInheritedClip, findVerifiedInheritedClipCandidate } from "./clip-inheritance.js";
 import { decodeReceipt } from "./receipt-storage.js";
 import { createManualDirectorAsset as createManualDirectorAssetSource } from "./director-asset-delete.js";
 import { productionScriptNodes } from "./script-nodes.js";
@@ -4566,4 +4567,73 @@ test("agent direct authored blank episode preserves full source, explicit refere
     assert.notEqual(blocked.status,200);assert.match(JSON.stringify(blocked.body),/EXECUTION_ONLY_OLD_JOB_PENDING/);
     assert.equal(f.episode.get("ep").revision,start+2);
     assert.equal(wakes,0);assert.equal(f.stores.tasks.list().length,0);
+});
+
+test("F16 HTTP: historical inherited video remains selectable after local replacement, with exact receipt and CAS", async t => {
+    const f = await historyFixture(t), dest = f.episode.get("ep"), group = dest.draft.clipGroups[1];
+    const nodeId = group.nodeId!, segmentId = group.segmentId!, sourceCanvas = ensureProductionCanvas(f.db,"episode","ep2").project.id;
+    const sourceSnap = structuredClone(dest.draft), revision = 4;
+    const now = new Date().toISOString();
+    const movedSnapshot = structuredClone(sourceSnap);
+    const old = sourceSnap.director!;
+    old.source = {...old.source, segments:(old.source.segments as any[]).filter(s=>s.id!==group.id)};
+    old.sourceHash = directorHash(old.source);
+    f.db.db.prepare("INSERT INTO episode_production_versions(episode_id,version,stage,snapshot_json,impact_json,created_at) VALUES(?,?,?,?,?,?)")
+        .run("ep2",revision,"director",JSON.stringify(movedSnapshot),"{}",now);
+    f.db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_version,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(episode_id) DO UPDATE SET draft_json=excluded.draft_json")
+        .run("ep2",revision,JSON.stringify(sourceSnap),revision,now);
+    const originKey="video:original-split", pathName=path.join(f.directory,"old-split.mp4"), content=Buffer.from("archived split"), digest=crypto.createHash("sha256").update(content).digest("hex");
+    fs.writeFileSync(pathName,content);
+    f.db.upsertMediaFile({storageKey:originKey,filePath:pathName,mimeType:"video/mp4",bytes:content.length,width:8,height:8,durationMs:5000,createdAt:now,sha256:digest});
+    const originalTask=f.db.createTask("source-split","canvas-video",{projectId:sourceCanvas,nodeId:"source-node",segmentId:"source-segment"},{});
+    const originalLog=f.db.createGenerationLog({projectId:sourceCanvas,nodeId:"source-node",segmentId:"source-segment",runtimeTaskId:originalTask.id,status:"success",platform:"h3",
+        references:[],inputCounts:{},startedAt:now,durationMs:1000,outputs:[{storageKey:originKey,mimeType:"video/mp4",sha256:digest}],
+        params:{submission:{shotSnapshot:{targetId:group.id,shots:group.shotIds.map(id=>({id}))}}}});
+    f.db.updateTask(originalTask.id,{status:"succeeded",result:{media:[{storageKey:originKey,mimeType:"video/mp4",sha256:digest}]}});
+    const get=()=>f.db.getCanvasProject(f.projectId)!;
+    const live=(id=segmentId)=>(get().nodes as any[]).flatMap(n=>n.metadata?.segments||[]).find(s=>s.id===id);
+    const take={storageKey:originKey,generationLogId:originalLog.id,taskId:originalTask.id};
+    const local1=f.result("segment","seg1","video:local-one");
+    const local2=f.result("segment","seg2","video:local-two");
+    const local1Group=dest.draft.clipGroups[0];
+    const amend=(target:any,patch:Record<string,unknown>)=>f.db.applyCanvasProjectOperations(f.projectId,Number(get().revision),
+        [{type:"update_h3_segment",nodeId:target.nodeId,segmentId:target.segmentId,patch}],{runtimeWrite:true});
+    amend(local1Group,{status:"success",resultStorageKey:local1.storageKey,generationLogId:local1.generationLogId,results:[{storageKey:local1.storageKey,generationLogId:local1.generationLogId,taskId:"history:seg1"}]});
+    amend(group,{status:"success",resultStorageKey:originKey,generationLogId:originalLog.id,results:[take]});
+    const input={sourceEpisodeId:"ep2",sourceVersion:revision};
+    const preview=previewMediaInheritance(f.db,"ep",input);
+    assert.equal(preview.blockedCount,0,JSON.stringify(preview));
+    applyMediaInheritance(f.db,"ep",{...input,expectedPlanHash:preview.planHash,operationId:"historical-inheritance"});
+    amend(group,{status:"success",resultStorageKey:local2.storageKey,generationLogId:local2.generationLogId,results:[take,{storageKey:local2.storageKey,generationLogId:local2.generationLogId,taskId:"history:seg2"}]});
+    const address={episodeId:"ep",projectId:f.projectId,nodeId,segmentId,targetId:group.id,storageKey:originKey,generationLogId:originalLog.id};
+    assert.ok(findVerifiedInheritedClipCandidate(f.db,address));
+    assert.equal(findVerifiedInheritedClip(f.db,address),null);
+    const app=express(); app.use(express.json()); registerDramaProductionRoutes(app,f.episode);
+    registerGenerationLogHttpRoutes(app,{db:f.db,stores:f.stores,events:f.events});
+    const server=app.listen(0,"127.0.0.1"); await once(server,"listening"); t.after(()=>{server.closeAllConnections();server.close()});
+    const host="http://127.0.0.1:"+(server.address() as {port:number}).port;
+    const receipt=()=>fetch(host+"/generation-logs/"+originalLog.id+"/selection-receipt?"+new URLSearchParams({projectId:f.projectId,nodeId,segmentId,storageKey:originKey}));
+    assert.deepEqual(await (await receipt()).json(),{ok:true,exists:true,inherited:true});
+    const select=(canvasRevision=Number(get().revision))=>fetch(host+"/drama/episodes/ep/production/ops",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+        operationId:crypto.randomUUID(),expectedRevision:f.episode.get("ep").revision,ops:[{type:"select_director_result",targetKind:"segment",targetId:group.id,nodeId,storageKey:originKey,generationLogId:originalLog.id,canvasRevision}]})});
+    const before=structuredClone(live()), formalBefore=structuredClone(f.episode.get("ep").draft.director!.source);
+    fs.writeFileSync(pathName,Buffer.alloc(content.length));
+    assert.equal((await receipt()).status,409); assert.notEqual((await select()).status,200);
+    fs.writeFileSync(pathName,content);
+    f.db.db.prepare("UPDATE tasks SET status='cancelled' WHERE id=?").run(originalTask.id);
+    assert.equal((await receipt()).status,409); assert.notEqual((await select()).status,200);
+    f.db.db.prepare("UPDATE tasks SET status='succeeded' WHERE id=?").run(originalTask.id);
+    amend(group,{status:"loading"});
+    assert.equal((await receipt()).status,409); assert.notEqual((await select()).status,200);
+    amend(group,{status:"success"});
+    assert.notEqual((await select(Number(get().revision)-1)).status,200);
+    assert.equal(live().resultStorageKey,local2.storageKey);
+    const response=await select(), body=await response.json();
+    assert.equal(response.status,200,JSON.stringify(body));
+    assert.equal(live().resultStorageKey,originKey); assert.equal(live().generationLogId,originalLog.id);
+    assert.equal(live().prompt,before.prompt); assert.deepEqual(live().storyboardShots,before.storyboardShots);
+    assert.equal(live().inputOutdated,true); assert.equal(live().results.length,2);
+    assert.deepEqual(f.episode.get("ep").draft.director!.source,formalBefore);
+    assert.equal(f.db.getGenerationLog(originalLog.id)!.projectId,sourceCanvas);
+    assert.ok(findVerifiedInheritedClip(f.db,address),"the newly selected inherited video must pass the composer proof");
 });

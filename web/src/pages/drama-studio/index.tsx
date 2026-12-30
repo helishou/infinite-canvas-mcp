@@ -51,6 +51,7 @@ import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { StudioEpisodeIssues } from "./studio-episode-issues";
+import { StudioEpisodeSplit } from "./studio-episode-split";
 import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { currentStudioBlocker, episodeSchedulerLabel } from "./studio-episode-scheduler";
@@ -1137,6 +1138,7 @@ function DramaStudioInner() {
 
     // 删集确认弹窗：客户端初判可先给快速确认，最终以服务端 409 为准动态切换成输入确认。
     const [episodeDeleteDraft, setEpisodeDeleteDraft] = useState<EpisodeDeleteDraft | null>(null);
+    const [episodeSplitDraft, setEpisodeSplitDraft] = useState<StudioEpisode | null>(null);
     const [episodeDeleteTyped, setEpisodeDeleteTyped] = useState("");
 
     // 剧目切换时重载该剧目的制作设置
@@ -2754,6 +2756,7 @@ function DramaStudioInner() {
             { key: "before", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在前面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "before") },
             { key: "after", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在后面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "after") },
             { type: "divider" },
+            { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => setEpisodeSplitDraft(ep) },
             { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
             { key: "delete", label: "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
         ],
@@ -4447,6 +4450,8 @@ function DramaStudioInner() {
                         className="w-full resize-y rounded-md border border-border bg-background p-2 text-xs leading-relaxed outline-none focus:border-primary" />
                 </div>
             </Modal>
+
+            {episodeSplitDraft && <StudioEpisodeSplit key={episodeSplitDraft.id} episode={episodeSplitDraft} onClose={()=>setEpisodeSplitDraft(null)} onChanged={refreshAll} />}
 
             {/* 删集确认：对齐影策 episode-delete-modal.tsx:65-88；客户端初判可快速确认，
                 服务端 409 时动态切成输入「第 N 集」，以服务端 reasons 为准。 */}

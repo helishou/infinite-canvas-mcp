@@ -27,6 +27,7 @@ import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
+import { selectedClipProvenance } from "../drama/selected-clip-provenance.js";
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
@@ -53,6 +54,8 @@ import { auditDirectorPrompts, saveDirectorVisualReview, saveDirectorVisualRepai
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import { readStudioClipVideoResolution, saveStudioClipVideoResolution, saveStudioClipVideoResolutions } from "../drama/studio-clip-video-resolution.js";
+import { applyMediaInheritance, previewMediaInheritance } from "../drama/clip-inheritance.js";
+import { previewEpisodeSplit, applyEpisodeSplit } from "../drama/episode-split.js";
 import { readProductionContext } from "../drama/production-context.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
@@ -230,7 +233,9 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const durationMs = videoDurationMs.get(storageKey);
                 const output = evidence?.get(JSON.stringify([nodeId, segmentId]));
                 state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey,
-                    state: output?.state ?? "none", ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}),
+                    state: output?.state ?? "none",
+                    ...(owner.kind === "episode" && storageKey ? { provenance: selectedClipProvenance(backend, {episodeId:owner.id,projectId:canvasId,targetId,nodeId,segmentId,clip:segment}) } : {}),
+                    ...(output?.reviewReason ? { reviewReason: output.reviewReason } : {}),
                     ...(output?.reviewOutputSha256 ? { reviewOutputSha256: output.reviewOutputSha256, reviewTakeIdentity: output.reviewTakeIdentity } : {}),
                     ...(dimensions ? { dimensions } : {}), ...(durationMs ? { durationMs } : {}) };
                 if (!queue && Array.isArray(segment.referenceBindings)
@@ -602,6 +607,33 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }
     }
     refreshes.recover();
+    if (base === PRODUCTION_OWNER_ROUTES.episode) {
+        const splitRequest=z.object({afterTargetIds:z.array(z.string().min(1)).min(1).max(200),titles:z.array(z.string().min(1).max(256)).optional()}).strict();
+        router.post(`${base}/split-preview`,(req,res)=>{
+            try {res.json({ok:true,...previewEpisodeSplit(service.storageDatabase(),String(req.params.episodeId),splitRequest.parse(req.body))});}
+            catch(error){handle(res,error);}
+        });
+        router.post(`${base}/split`,(req,res)=>{
+            try {
+                const result=applyEpisodeSplit(service.storageDatabase(),String(req.params.episodeId),splitRequest.extend({operationId:z.string().min(1).max(256),expectedPlanHash:z.string().regex(/^[a-f0-9]{64}$/)}).parse(req.body));
+                if(!result.replayed) for(const group of result.groups)events?.publish({type:"drama-production.updated",entityId:group.episodeId,payload:{split:true}});
+                res.json({ok:true,...result});
+            }catch(error){if ((error as {code?:string})?.code === "REVISION_CONFLICT") { res.status(409).json({ok:false,code:"REVISION_CONFLICT",error:String((error as Error).message)});return;}handle(res,error);}
+        });
+        const request = z.object({ sourceEpisodeId: z.string().min(1), sourceVersion: z.number().int().positive() }).strict();
+        router.post(`${base}/media-inheritance/preview`, (req, res) => {
+            try { res.json({ok:true,...previewMediaInheritance(service.storageDatabase(),String(req.params.episodeId),request.parse(req.body))}); }
+            catch (error) { handle(res,error); }
+        });
+        router.post(`${base}/media-inheritance/apply`, (req, res) => {
+            try { res.json({ok:true,...applyMediaInheritance(service.storageDatabase(),String(req.params.episodeId),request.extend({
+                expectedPlanHash:z.string().regex(/^[a-f0-9]{64}$/),operationId:z.string().min(1).max(256),
+            }).parse(req.body))}); } catch (error) {
+                if ((error as {code?:string})?.code === "REVISION_CONFLICT") { res.status(409).json({ok:false,code:"REVISION_CONFLICT",error:String((error as Error).message)}); return; }
+                handle(res,error);
+            }
+        });
+    }
     const handle = (res: { status: (code: number) => { json: (body: unknown) => void } }, error: unknown) => {
         if (error instanceof ProductionValidationError) {
             const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");

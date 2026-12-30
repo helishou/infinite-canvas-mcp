@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { productionNumbering, type DirectorProduction, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { compileReferenceSubmission, type ReferenceIssue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
 import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { selectedClipProvenance, type ClipProvenance } from "./selected-clip-provenance.js";
+import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 import { inputHash } from "./canvas-inputs.js";
 import { segmentExecutionIndex } from "./segment-execution.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
@@ -53,7 +54,7 @@ export function clipPromptBasis(source: DirectorProduction["source"], targetId: 
 type CheckoutClip = Omit<ReturnType<typeof productionNumbering>["clips"][number],"segmentId"> & {
     targetId:string; nodeId:string|null;segmentId:string|null; bindingStatus:"resolved"|"missing"|"ambiguous";prompt:string|null;promptBasis:string|null;
     references?:CheckoutReference[];referenceIssues?:ReferenceIssue[];
-    selectedResult?:{storageKey:string;sha256:string|null;durationMs:number|null;generationLogId:unknown;inputOutdated:boolean}|null;
+    selectedResult?:{storageKey:string;sha256:string|null;durationMs:number|null;generationLogId:unknown;inputOutdated:boolean;provenance?:ClipProvenance;takeVersion?:number;takeSha256?:string}|null;
 };
 export type EpisodeCheckout = {
     owner:{kind:"episode"|"canvas";id:string};dramaId:string|null;episodeId:string;revision:number;publishedVersion:number;
@@ -87,7 +88,8 @@ export function readEpisodeCheckout(service: EpisodeProductionService, id: strin
             const media = resultKey ? db.getMediaFile(resultKey) : null;
             return {...row,targetId:row.segmentId,bindingStatus:"resolved",nodeId:live.nodeId,segmentId:live.segmentId,
                 prompt:String(live.clip.prompt || ""),promptBasis:basis,references,referenceIssues:issues,
-                selectedResult: resultKey ? {storageKey:resultKey,sha256:media?.sha256??null,durationMs:media?.durationMs??null,generationLogId:take?.generationLogId || live.clip.generationLogId || null,inputOutdated:live.clip.inputOutdated===true}:null};
+                selectedResult: resultKey ? {storageKey:resultKey,sha256:media?.sha256??null,durationMs:media?.durationMs??null,generationLogId:take?.generationLogId || live.clip.generationLogId || null,inputOutdated:live.clip.inputOutdated===true, ...takeSelectionEvidence(take),
+                    ...(owner.kind==="episode"?{provenance:selectedClipProvenance(db,{episodeId:owner.id,projectId:project.id,targetId:row.segmentId,nodeId:live.nodeId,segmentId:live.segmentId,clip:live.clip})}:{})}:null};
         });
         const body = {
             owner,dramaId:info.dramaId ?? null,episodeId:current.episodeId,revision:current.revision,

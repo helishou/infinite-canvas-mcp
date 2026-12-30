@@ -129,3 +129,28 @@ test("selected run watch reconnects after clean EOF, does not re-read replayed n
     const result:any=await watchRun(client,{kind:"episode",id:"ep",runId:"r"},v=>{updates.push(v);if(updates.length===1){status="succeeded";firstStream!.end();}});
     assert.equal(result.run.status,"succeeded");assert.equal(streams,2);assert.equal(reads,2);assert.equal(posts,0);
 });
+
+test("split preview resolves formal Clip numbers and apply sends the exact reviewed hash without re-resolving", {timeout:5000}, async t=>{
+    const {runCanvasCli}=await import("./canvas-cli.js");
+    const {mkdtempSync,writeFileSync,rmSync}=await import("node:fs");const {tmpdir}=await import("node:os");const {join}=await import("node:path");
+    const requests:Array<{url:string;body?:unknown}>=[];const hash="a".repeat(64);
+    const server=http.createServer(async(req,res)=>{
+        const parts:Buffer[]=[];for await(const part of req)parts.push(part as Buffer);
+        const body=parts.length?JSON.parse(Buffer.concat(parts).toString()):undefined;requests.push({url:req.url!,body});
+        res.setHeader("content-type","application/json");
+        if(req.url?.includes("?view=numbering")){res.end(JSON.stringify({production:{numbering:{items:[{clipNumber:1,segmentId:"SEG-a"},{clipNumber:2,segmentId:"stable-z"},{clipNumber:3,segmentId:"SEG-k"}],total:3,nextCursor:null}}}));return;}
+        if(req.url?.endsWith("/split-preview")){res.end(JSON.stringify({sourceEpisodeId:"ep",planHash:hash,groups:[],blockedIssues:[],predictedNewVideoGenerations:0}));return;}
+        res.end(JSON.stringify({applied:true,planHash:hash}));
+    });server.listen(0,"127.0.0.1");await once(server,"listening");
+    const original=process.env.INFINITE_CANVAS_BACKEND_URL, token=process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_URL="http://127.0.0.1:"+(server.address() as any).port;process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    const dir=mkdtempSync(join(tmpdir(),"split-cli-"));t.after(()=>{server.closeAllConnections();server.close();rmSync(dir,{recursive:true,force:true});if(original===undefined)delete process.env.INFINITE_CANVAS_BACKEND_URL;else process.env.INFINITE_CANVAS_BACKEND_URL=original;if(token===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;});
+    const p=await runCanvasCli(["episode","split-preview","--episode","ep","--after","2","--titles","one|two"]);
+    assert.deepEqual(requests[1].body,{afterTargetIds:["stable-z"],titles:["one","two"]});
+    const file=join(dir,"plan.json");writeFileSync(file,JSON.stringify(p));
+    await runCanvasCli(["episode","split","--plan",file,"--operation-id","once"]);
+    assert.equal(requests.length,3);assert.equal(requests[2].url,"/drama/episodes/ep/production/split");
+    assert.deepEqual(requests[2].body,{afterTargetIds:["stable-z"],titles:["one","two"],expectedPlanHash:hash,operationId:"once"});
+    await assert.rejects(runCanvasCli(["episode","split-preview","--episode","ep","--after","2,2"]),/strictly increasing/);
+    assert.equal(requests.length,3);
+});

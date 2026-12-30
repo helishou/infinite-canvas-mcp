@@ -922,6 +922,44 @@ CREATE TABLE IF NOT EXISTS clip_release_selections (
     PRIMARY KEY (episode_id, version, clip_id)
 );
 
+
+`;
+
+/** Schema 56: immutable cross-episode media and structural operation evidence. */
+export const EPISODE_STRUCTURE_DDL = String.raw`
+-- Cross-episode selected-result authority. The original generation log/task stays
+-- in its original canvas; this immutable destination receipt authorizes use of
+-- that one archive only. No cascading deletion can erase historical proof.
+CREATE TABLE IF NOT EXISTS clip_media_inheritances (
+    destination_episode_id TEXT NOT NULL,
+    destination_project_id TEXT NOT NULL,
+    destination_node_id TEXT NOT NULL,
+    destination_segment_id TEXT NOT NULL,
+    destination_target_id TEXT NOT NULL,
+    source_episode_id TEXT NOT NULL,
+    source_project_id TEXT NOT NULL,
+    source_node_id TEXT NOT NULL,
+    source_segment_id TEXT NOT NULL,
+    source_target_id TEXT NOT NULL,
+    source_version INTEGER NOT NULL,
+    storage_key TEXT NOT NULL,
+    generation_log_id TEXT NOT NULL,
+    source_task_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(destination_episode_id,destination_project_id,destination_node_id,destination_segment_id,destination_target_id,storage_key,generation_log_id)
+);
+CREATE INDEX IF NOT EXISTS idx_clip_media_inheritances_source ON clip_media_inheritances(source_episode_id,source_target_id);
+CREATE TABLE IF NOT EXISTS episode_structure_operations (
+    operation_id TEXT PRIMARY KEY,
+    operation_kind TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 `;
 
 /**

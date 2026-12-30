@@ -1,3 +1,4 @@
+import type { SelectedClipProvenanceSummary } from "@basketikun/canvas-agent/drama/clip-freshness";
 import { takePromptEvidence, type TakePromptEvidence } from "./studio-version-clip-videos";
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
@@ -203,6 +204,7 @@ export type StudioClipMedia = {
     inputOutdated: boolean;
     /** 产生当前视频的 generation_log id（画布段 results[].generationLogId），用于回查产物时间。 */
     generationLogId?: string;
+    provenance?: SelectedClipProvenanceSummary;
     takeVersion?: number;
     takeSha256?: string;
     /** 该日志的 finishedAt/startedAt；查不到日志时缺省，不猜时间。 */
@@ -270,7 +272,7 @@ export type StudioSegmentState = {
     videoStatus?: string;
     videoTaskId?: string;
     videoParentTaskId?: string;
-    selectedVideo?: { reviewOutputSha256?: string; reviewTakeIdentity?: string; canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions; durationMs?: number };
+    selectedVideo?: { provenance?: SelectedClipProvenanceSummary; reviewOutputSha256?: string; reviewTakeIdentity?: string; canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason; dimensions?: StudioVideoDimensions; durationMs?: number };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -766,6 +768,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             storageKey: key, outputState,
             outputReviewReason: outputState === "unverified" ? (matchingEvidence?.reviewReason ?? (evidence && !matchingEvidence ? "evidence_out_of_sync" : undefined)) : undefined,
             videoDimensions: key ? matchingEvidence?.dimensions : undefined,
+            provenance:matchingEvidence?.provenance,
             reviewOutputSha256: matchingEvidence?.reviewOutputSha256,
             reviewTakeIdentity: matchingEvidence?.reviewTakeIdentity,
             duration: Number(s.duration || 0),

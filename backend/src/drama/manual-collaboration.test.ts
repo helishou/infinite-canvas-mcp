@@ -3,6 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { h3Prompt } from '../../tests/h3-prompt.js';
 import { BackendDatabase, type RuntimeTask } from '../db.js';
 import { CanvasVideoDispatcher, type CanvasVideoGenerationInput } from '../canvas/video-dispatcher.js';
@@ -169,7 +170,7 @@ function queuedH3Fixture(t: test.TestContext) {
     ], { runtimeWrite: true });
     const request = { runId: 'queued', idempotencyKey: 'queued', expectedRevision: 0, targets: ['segment:G'] };
     const runner = new EpisodeProductionRunner(f.service, f.stores, generation);
-    return { ...f, runner, generation, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
+    return { ...f, runner, generation, h3, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
 }
 
 for (const scenario of ['same-scene', 'distinct-scene', 'changed-legacy-archive']) test(`queued H3 projects late scene references: ${scenario}`, async t => {
@@ -684,4 +685,107 @@ test('execution-only selected CLI/HTTP batch persists exact authored target and 
     assert.equal(requests.length,count,"receipt replay never probes or creates another task");
     assert.equal(f.dispatched.length,1);
     assert.equal(requests.includes("TEXT"),false);
+});
+
+/** Same batch: current production's formal boundary crosses two physical H3
+ * nodes, including stale prior media. Use the real H3 runner and its receipts. */
+function queuedTailBatchFixture(t: test.TestContext) {
+    const f = queuedH3Fixture(t);
+    const director = f.data.director!;
+    const source = director.source as any;
+    source.shots.push({ ...source.shots[0], id: 'S2', story_order: 1 }, { ...source.shots[0], id: 'S3', story_order: 2 });
+    source.segments.push({ ...source.segments[0], id: 'G2', shot_ids: ['S2'] }, { ...source.segments[0], id: 'G3', shot_ids: ['S3'] });
+    director.boundaries = [{ from: 'G', to: 'G2', tailFrame: true, motionContext: false, reason: 'continuous cut' }, { from: 'G2', to: 'G3', tailFrame: false, motionContext: false, reason: 'new shot' }];
+    director.sourceHash = directorHash(source);
+    f.db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(withoutDirectorProjection(f.data)));
+    const meta = (id: string, targetId: string) => ({ productionOwnerId: 'ep', productionOwnerKind: 'episode', segments: [{ id, taskMode: 't2v', prompt: h3Prompt(`A normal shot ${id}.`), duration: 5, aspectRatio: '16:9', sampler: 'euler', productionClipProjection: { targetId, sourceHash: director.sourceHash } }] });
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'add_node', id: 'h3-2', nodeType: 'minimax-h3', metadata: meta('clip2', 'G2') },
+        { type: 'add_node', id: 'h3-3', nodeType: 'minimax-h3', metadata: meta('clip3', 'G3') },
+    ], { runtimeWrite: true });
+    return f;
+}
+
+test('same-batch formal tail source is a pending dependency even if the consumer is listed first; an unselected missing predecessor is blocked', async t => {
+    const f = queuedTailBatchFixture(t);
+    const snapshot = f.service.canvasExecution('ep', ['segment:G2', 'segment:G3', 'segment:G']);
+    assert.deepEqual(snapshot.targets.find(target => target.id === 'segment:G2')?.dependencies, [{ kind: 'continuation', targetId: 'segment:G', nodeId: 'h3', segmentId: 'clip' }]);
+    assert.equal(snapshot.targets.length, 3, JSON.stringify(snapshot.blockedTargets));
+    assert.equal(snapshot.targets.find(target => target.id === 'segment:G3')?.dependencies.length, 0);
+    const standalone = f.service.canvasExecution('ep', ['segment:G2']);
+    assert.ok(standalone.blockedTargets.find(target => target.code === 'H3_CONTINUITY_SOURCE_UNAVAILABLE'), JSON.stringify(standalone));
+});
+
+for (const scenario of ['success', 'failed', 'cancelled', 'missing-selection', 'wrong-clip-receipt', 'restart'] as const) test(`F17 hosted batch uses exact selected predecessor: ${scenario}`, async t => {
+    const f = queuedTailBatchFixture(t);
+    const calls: string[] = [];
+    const start = async (command: any, options: any) => {
+        calls.push(command.segmentId);
+        const task = f.stores.tasks.create(command.idempotencyKey, 'canvas-h3-run', command, {});
+        if (command.segmentId === 'clip' && (scenario === 'failed' || scenario === 'cancelled')) {
+            f.stores.tasks.update(task.id, { status: scenario, error: 'predecessor did not complete' });
+            return { taskId: task.id };
+        }
+        if (command.segmentId === 'clip2') {
+            const prev = options.executionProject.nodes.find((node: any) => node.id === 'h3').metadata.segments[0];
+            assert.equal(prev.resultStorageKey, 'video:clip');
+            assert.equal(prev.status, 'success');
+            assert.ok(options.executionProject.canvasReferenceDigests['video:clip']);
+        }
+        const output = f.stores.media.store(Buffer.from('accepted output ' + command.segmentId), { name: command.segmentId + '.mp4', storageKey: 'video:' + command.segmentId, mimeType: 'video/mp4' });
+        const result = { storageKey: output.storageKey, url: f.stores.media.url(output) };
+        const childTaskId = 'child:' + command.segmentId;
+        if (!(command.segmentId === 'clip' && scenario === 'missing-selection')) {
+            f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: command.nodeId, segmentId: command.segmentId,
+                patch: { status: 'success', result: result.url, resultStorageKey: result.storageKey, inputOutdated: false, generationLogId: 'log:' + command.segmentId,
+                    results: [{ storageKey: result.storageKey, url: result.url, generationLogId: 'log:' + command.segmentId, taskId: childTaskId }] } }], { runtimeWrite: true });
+        }
+        f.stores.tasks.addEvent(task.id, 'clip_completed', { nodeId: command.nodeId, segmentId: command.segmentId === 'clip' && scenario === 'wrong-clip-receipt' ? 'different-clip' : command.segmentId,
+            childTaskId, output: result, fingerprint: 'fixture-fingerprint' });
+        f.stores.tasks.update(task.id, { status: 'succeeded', result: { media: [result] } });
+        if (command.segmentId === 'clip' && scenario === 'restart') f.service.pauseBatch('ep', request.runId);
+        return { taskId: task.id };
+    };
+    const request = { ...f.request, targets: ['segment:G2', 'segment:G', 'segment:G3'] };
+    const generation = { start } as unknown as CanvasGenerationService;
+    const batch = await f.service.startBatch('ep', request);
+    await new EpisodeProductionRunner(f.service, f.stores, generation).runBatch('ep', batch.runId);
+    if (scenario === 'restart') {
+        assert.equal(f.service.getBatch('ep', batch.runId)!.status, 'paused');
+        assert.equal(calls.filter(row => row === 'clip').length, 1);
+        assert.ok(!calls.includes('clip2'));
+        f.service.resumeBatch('ep', batch.runId);
+        await new EpisodeProductionRunner(f.service, f.stores, generation).runBatch('ep', batch.runId);
+    }
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    const success = ['success', 'restart'].includes(scenario);
+    assert.equal(finished.status, success ? 'succeeded' : 'failed', finished.error || '');
+    assert.equal(calls.filter(row => row === 'clip').length, 1);
+    assert.equal(calls.filter(row => row === 'clip2').length, success ? 1 : 0);
+    assert.equal(calls.filter(row => row === 'clip3').length, 1, 'independent Clip must still run');
+    if (success) {
+        assert.ok(calls.indexOf('clip') < calls.indexOf('clip2'));
+        assert.equal(finished.executionSnapshot?.targets.find(row => row.id === 'segment:G2')?.dependencies[0].storageKey, 'video:clip');
+    }
+});
+
+
+test('F17 real canvas execution produces the exact newly selected prior video as a tail reference rather than a frozen empty or old take', async t => {
+    const f = queuedTailBatchFixture(t);
+    const tail = f.stores.media.store(await sharp({ create: { width: 8, height: 8, channels: 3, background: '#113355' } }).png().toBuffer(), { name: 'fixture-tail.png', mimeType: 'image/png' });
+    const captured: string[] = [];
+    Object.assign(f.h3, { captureTailFrame: async (source: string) => { captured.push(source); return tail; } });
+    const request = { ...f.request, targets: ['segment:G2', 'segment:G', 'segment:G3'] };
+    const batch = await f.service.startBatch('ep', request);
+    await f.runner.runBatch('ep', batch.runId);
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    assert.equal(finished.status, 'succeeded', finished.error || '');
+    assert.equal(f.dispatched.length, 3);
+    const first = f.dispatched.find(row => (row.params!.canvasBinding as any).segmentId === 'clip')!;
+    const second = f.dispatched.find(row => (row.params!.canvasBinding as any).segmentId === 'clip2')!;
+    assert.ok(f.dispatched.indexOf(first) < f.dispatched.indexOf(second));
+    const digest = finished.executionSnapshot!.targets.find(row => row.id === 'segment:G2')!.dependencies[0];
+    assert.equal(digest.storageKey, first.clientTaskId);
+    assert.ok(captured.includes(f.stores.media.meta(first.clientTaskId!)!.filePath));
+    assert.deepEqual(second.references?.map(row => row.storageKey), [tail.storageKey]);
 });

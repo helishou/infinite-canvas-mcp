@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import type { BackendDatabase } from "../db.js";
 import type { RuntimeTask } from "../engine-contract/contracts.js";
+import type { InheritedClipEvidence } from "./selected-clip-provenance.js";
 import { recordTake } from "./clip-video-versions.js";
 
 export type RenderClipInput = { storageKey: string; duration: number };
@@ -84,8 +85,8 @@ export function writeArchivedFinal(db: Pick<BackendDatabase, "db" | "getMediaFil
 
 /** Keep an ordered, versioned record of what was actually assembled, not what is currently selected. */
 export function finalClipManifest(clips: readonly (RenderClipInput & {
-    targetId: string; nodeId: string; segmentId: string; generationLogId: string; takeVersion?: number; takeSha256?: string;
+    targetId: string; nodeId: string; segmentId: string; generationLogId: string; takeVersion?: number; takeSha256?: string; inherited?: InheritedClipEvidence;
 })[]) {
-    return { version: 1 as const, clips: clips.map(({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, takeVersion, takeSha256 }) =>
-        ({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, ...(takeVersion && takeSha256 ? {takeVersion, takeSha256} : {}) })) };
+    return { version: 1 as const, clips: clips.map(({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, takeVersion, takeSha256, inherited }) =>
+        ({ targetId, nodeId, segmentId, storageKey, duration, generationLogId, ...(takeVersion && takeSha256 ? {takeVersion, takeSha256} : {}), ...(inherited ? { inherited } : {}) })) };
 }

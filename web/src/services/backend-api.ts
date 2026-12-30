@@ -955,6 +955,15 @@ export async function fetchProductionClipNumbers(owner: ProductionTarget) {
     } while (cursor);
     return clipNumbers;
 }
+export type EpisodeSplitInput = { afterTargetIds: string[]; titles?: string[] };
+export type EpisodeSplitPlan = { sourceEpisodeId: string; planHash: string; groups: Array<{ episodeId: string; episodeNumber: number; title: string; targetIds: string[]; selectedVideos: number }>; blockedIssues: string[]; predictedNewVideoGenerations: 0 };
+export async function previewEpisodeSplit(episodeId: string, input: EpisodeSplitInput) {
+    const result = await request<EpisodeSplitPlan | { preview: EpisodeSplitPlan }>("POST", `${productionPath(episodeId)}/split-preview`, input);
+    return "preview" in result ? result.preview : result;
+}
+export function applyEpisodeSplit(episodeId: string, input: EpisodeSplitInput & { expectedPlanHash: string; operationId: string }) {
+    return request<EpisodeSplitPlan & { applied: true; replayed: boolean }>("POST", `${productionPath(episodeId)}/split`, input);
+}
 export type StudioFinalCompose = {
     canvasId: string; previousFinal: { storageKey: string; at: string; episodeStorageKey: string }; storageKey: string; taskId?: string;
     clips: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }>;

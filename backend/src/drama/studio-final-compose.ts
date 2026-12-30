@@ -2,6 +2,7 @@ import { closeSync, createReadStream, fstatSync, openSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { selectedClipProvenance, type InheritedClipEvidence } from "./selected-clip-provenance.js";
 import { selectedH3Take, takeSelectionEvidence } from "@basketikun/canvas-agent/runtime-fields";
 import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { commandFingerprint } from "../canvas/collaboration.js";
@@ -36,7 +37,7 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
     const targets = segmentExecutionTargets(project.nodes, { kind: "episode", id: episodeId });
     const groups = new Map(current.draft.clipGroups.map(group => [group.id, group]));
     const seen = new Set<string>();
-    const selectedClips: Array<ComposeInput["clips"][number] & ReturnType<typeof takeSelectionEvidence>> = [];
+    const selectedClips: Array<ComposeInput["clips"][number] & ReturnType<typeof takeSelectionEvidence> & { inherited?: InheritedClipEvidence }> = [];
     for (const [i, expected] of input.clips.entries()) {
         const live = targets.get(expected.targetId), group = groups.get(expected.targetId);
         if (seen.has(expected.targetId) || segments[i]?.id !== expected.targetId || !live) changed();
@@ -48,16 +49,13 @@ function validateManualSelection(db: BackendDatabase, episodeId: string, current
             || live.clip.resultStorageKey !== expected.storageKey || !clipDurationMatches(expected.duration, plannedDuration, actualDuration)
             || (selectedH3Take(live.clip)?.generationLogId || live.clip.generationLogId || "") !== expected.generationLogId) changed();
         const evidence = takeSelectionEvidence(selectedH3Take(live.clip));
-        if (evidence.takeSha256 && (db.getMediaFile(expected.storageKey)?.sha256 !== evidence.takeSha256
-            || !db.db.prepare("SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' AND source='take' AND version=? AND storage_key=? AND (sha256='' OR sha256=?)")
-                .get(episodeId,expected.targetId,evidence.takeVersion ?? 0,expected.storageKey,evidence.takeSha256))) changed();
-        selectedClips.push({...expected, ...evidence});
+        const provenance = selectedClipProvenance(db, {episodeId,projectId:input.canvasId,targetId:expected.targetId,nodeId:live.nodeId,segmentId:live.segmentId,clip:live.clip});
+        if (!provenance.eligible) {
+            if (provenance.reason === "archive_invalid") unreadable(expected.storageKey);
+            changed();
+        }
+        selectedClips.push({...expected, ...evidence, ...(provenance.inherited ? { inherited:provenance.inherited } : {})});
         seen.add(expected.targetId);
-        // An old take without a retained log is valid if selected by this Clip.
-        // A retained receipt explicitly belonging to a different owner is not valid.
-        const log = expected.generationLogId ? db.getGenerationLog(expected.generationLogId) : null;
-        if (log && (log.projectId !== input.canvasId || log.nodeId !== expected.nodeId || (log.segmentId && log.segmentId !== expected.segmentId) || log.status !== "success"
-            || (log.outputs.length > 0 && !log.outputs.some(row => row.storageKey === expected.storageKey)))) changed();
     }
     if (input.clips.length === 1) {
         if (input.taskId || input.storageKey !== input.clips[0].storageKey) changed();

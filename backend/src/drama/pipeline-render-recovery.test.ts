@@ -26,6 +26,11 @@ import { ensureProductionCanvas } from "./production-canvas.js";
 
 type Row = Record<string, any>;
 
+/** Tests must use the same authoritative backend log as live selected media. */
+function successfulClipLog(db: BackendDatabase, projectId: string, group: {nodeId?: string|null;segmentId?: string|null}, key: string, fixtureId: string) {
+    return db.createGenerationLog({ projectId,nodeId:group.nodeId!,segmentId:group.segmentId!,platform:"fixture",status:"success",references:[],inputCounts:{},
+        startedAt:new Date().toISOString(),durationMs:1000,outputs:[{storageKey:key,mimeType:"video/mp4"}],params:{legacyLogId:fixtureId} }).id;
+}
 async function fixture(t: TestContext) {
     const dir = mkdtempSync(join(tmpdir(), "render-recovery-"));
     const file = join(dir, "runtime.sqlite");
@@ -68,7 +73,7 @@ async function fixture(t: TestContext) {
     function select(index: number, key: string) {
         video(key);
         const group = groups[index];
-        const generationLogId = "fixture-log:" + key;
+        const generationLogId = successfulClipLog(db,canvasId,group,key,"fixture-log:" + key);
         const taskId = "fixture-child:" + key;
         const patch = (data: Row) => db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!,
             segmentId: group.segmentId!, patch: data }], { runtimeWrite: true });
@@ -384,6 +389,7 @@ test("Studio deferred concat: switching B preserves the historical final, select
     // Synthetic takes, with fingerprints from the real read-only planner and files in a temporary archive.
     function select(i: number, key: string, generationLogId: string) {
         archive(key);
+        generationLogId=successfulClipLog(db,canvasId,groups[i],key,generationLogId);
         patchClip(i, { prompt: "An actor enters.", status: "success", result: "/media/" + key, resultStorageKey: key,
             generationLogId, results: [{ storageKey: key, generationLogId }], inputOutdated: false, tailFrameContinuation: false });
         const project = planner.projectWithDerivedStoryboard(canvasId).project!;
@@ -573,6 +579,7 @@ test("Automatic deferred concat rechecks takes, durations, and final pointers in
     }], { runtimeWrite: true });
     function select(i: number, key: string, log: string, duration?: number) {
         archive(key);
+        log=successfulClipLog(db,canvasId,groups[i],key,log);
         patchClip(i, { status: "success", result: "/media/" + key, resultStorageKey: key, prompt: "Enter.",
             generationLogId: log, results: [{ storageKey: key, generationLogId: log }], inputOutdated: false,
             ...(duration === undefined ? {} : { duration }) });
@@ -717,7 +724,7 @@ test("committed last Clip wakes first automatic final, uses real FFmpeg, retains
     // Terminal notification before the original task's canvas result write.
     db.updateTask(parent.id,{status:"succeeded"});
     events.publish({type:"task.completed",entityId:parent.id,payload:db.getTask(parent.id)});
-    patch(1,{resultStorageKey:"B",generationLogId:"fixture-log:B",status:"success",inputOutdated:true});
+    patch(1,{resultStorageKey:"B",generationLogId:successfulClipLog(db,canvasId,groups[1],"B","fixture-log:B"),status:"success",inputOutdated:true});
     events.publish({type:"task.completed",entityId:parent.id,payload:db.getTask(parent.id)});
     await Promise.race([completion,new Promise<never>((_,reject) => {const timer = setTimeout(() => reject(new Error("auto concat did not complete: "+JSON.stringify(errors))),10000);timer.unref();})]);
     assert.deepEqual(errors,[]);

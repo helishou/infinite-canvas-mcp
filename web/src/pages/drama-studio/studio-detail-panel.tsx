@@ -5869,7 +5869,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const finalInputSummary = useMemo(() => episodeFinalInputSummary(finalResource, slots.map((clip, index) => ({
         targetId: str(segments[index]?.id), nodeId: clip?.nodeId, segmentId: clip?.id,
         storageKey: clip?.selectedStorageKey === clip?.storageKey ? clip?.storageKey : undefined,
-        generationLogId: clip?.generationLogId, takeVersion: clip?.takeVersion, takeSha256: clip?.takeSha256, inputOutdated: clip?.inputOutdated, duration: clip?.duration, actualDuration: clip?.videoDurationSec,
+        generationLogId: clip?.generationLogId, provenance:clip?.provenance, takeVersion: clip?.takeVersion, takeSha256: clip?.takeSha256, inputOutdated: clip?.inputOutdated, duration: clip?.duration, actualDuration: clip?.videoDurationSec,
     }))), [finalResource, slots, segments]);
     const finalUsesOldInput = !finalStale && finalInputSummary.assembly === "selection_matched" && finalInputSummary.outdated > 0;
     // Keep the saved full cut playable after its inputs go stale. Segment review is a separate,
@@ -5985,7 +5985,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         return Boolean(clip) && clip?.outputState !== "archive_missing" && clip?.outputState !== "none";
     });
     const allCurrent = readiness.ready === segments.length;
-    const composeReady = hasVideoEverywhere;
+    const provenanceIssues = slots.flatMap((clip,index) => clip?.provenance && !clip.provenance.eligible
+        ? [{index,reason:clip.provenance.reason,state:clip.provenance.state}] : []);
+    const inheritedCount = slots.filter(clip => clip?.provenance?.state === "inherited_verified").length;
+    const composeReady = hasVideoEverywhere && !provenanceIssues.length;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
     const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);
     const playerKey = previewFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview) : "";
@@ -6435,6 +6438,13 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             readiness.missing > 0 && t("studioLayout.finalMissingCount", { count: readiness.missing }),
                         ].filter(Boolean).join(" · ")}</div>}
                         
+                        {(inheritedCount > 0 || provenanceIssues.length > 0) && <div className="mt-1 text-muted-foreground" data-studio-final-provenance>
+                            {inheritedCount > 0 && <div>{t("studioLayout.finalInheritedCount",{count:inheritedCount})}</div>}
+                            {provenanceIssues.length > 0 && <div role="status" className="text-amber-600 dark:text-amber-300">
+                                {t("studioLayout.finalProvenanceBlocked",{count:provenanceIssues.length,clips:provenanceIssues.map(row=>row.index+1).join(", ")})}
+                                {provenanceIssues.some(row=>row.state==="recoverable") && <div>{t("studioLayout.finalInheritanceRequired")}</div>}
+                            </div>}
+                        </div>}
                         {previewTimeline.shots.length ? <div className="mt-1 text-muted-foreground" data-studio-preview-count>{t(previewFinal ? "studioLayout.finalComposedShots" : "studioLayout.finalPlannedShots", { count: previewTimeline.shots.length })}</div> : null}
                         {nextPlayableShot && (
                             <button type="button" onClick={() => seekPreviewShot(nextPlayableShot)} data-studio-next-preview-clip
@@ -6451,7 +6461,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                     <div className="grid grid-cols-2 gap-2">
                         {/* 影策 final-view.tsx:97-106：disabled=仅缺视频的段（未核实/已过期不再禁用）、loading=合成中、title 说明原因。 */}
                         <button type="button" onClick={() => onCompose(clips)} disabled={!composeReady || rendering}
-                            title={composeReady ? (rendering ? "正在合成成片" : allCurrent ? "按各段视频实测时长重新拼接成片" : `按各段当前选定视频拼接；${readiness.blockers.length} 段与当前输入不完全一致（见下方）`) : "每个剧情段都有成片后就能合成"}
+                            title={composeReady ? (rendering ? "正在合成成片" : allCurrent ? "按各段视频实测时长重新拼接成片" : `按各段当前选定视频拼接；${readiness.blockers.length} 段与当前输入不完全一致（见下方）`) : provenanceIssues.length ? t("studioLayout.finalProvenanceBlocked",{count:provenanceIssues.length,clips:provenanceIssues.map(row=>row.index+1).join(", ")}) : "每个剧情段都有成片后就能合成"}
                             data-studio-compose
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] transition hover:bg-muted disabled:opacity-50">
                             {rendering ? <LoaderCircle className="size-3.5 animate-spin" /> : <Film className="size-3.5" />} {rendering ? "合成中…" : "合成成品"}

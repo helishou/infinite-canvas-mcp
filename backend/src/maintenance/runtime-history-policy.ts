@@ -298,6 +298,15 @@ export function evaluateRetention(db: DatabaseSync, config: HistoryPolicyConfig)
         }
     }
 
+    // Durable cross-episode receipts authorize exact original generation evidence.
+    // Keep the original child and log even after its original Clip/node is moved.
+    if (tableExists(db, "clip_media_inheritances")) {
+        for (const row of db.prepare("SELECT source_task_id,generation_log_id FROM clip_media_inheritances").all() as Array<{source_task_id:string;generation_log_id:string}>) {
+            if (taskIds.has(row.source_task_id)) { protectedTasks.add(row.source_task_id); addReason(row.source_task_id,"referenced-by-production-record"); }
+            if (logIds.has(row.generation_log_id)) { protectedLogs.add(row.generation_log_id); addReason(row.generation_log_id,"referenced-by-production-record"); }
+        }
+    }
+
     // 4b. canvas_projects.data_json → 节点 metadata 中的 task ID
     const existingNodeIds = new Set<string>();
     for (const rawProject of iterateRawProjects(db)) {
