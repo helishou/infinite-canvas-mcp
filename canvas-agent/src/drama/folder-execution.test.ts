@@ -9,7 +9,7 @@ import {folderClipInput,folderExecutionHash,readFolderHistory,appendFolderHistor
 import {selectFolderVideo} from "./folder-transactions.js";
 
 function fixture(t:import("node:test").TestContext){
-    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"folder-take-")),root=path.join(dir,"show");t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"folder-take-")),root=path.join(dir,"万妖 工程 [试验]");t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     initFolderProject(root,{title:"Test",id:"show"});const put=(name:string,value:unknown)=>{const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof value==="string"?value:JSON.stringify(value));};
     put("project.json",{formatVersion:1,id:"show",title:"Test",episodes:["ep"]});
     put("episodes/ep/episode.json",{id:"ep",title:"Ep",scenes:["scene"]});put("episodes/ep/script.md","Story");
@@ -43,4 +43,42 @@ test("freeze exact prompt, per-shot basis and ordered references; reject absent 
     f.put("episodes/ep/prompts/clip.md","<Picture 1> is not present");assert.throws(()=>folderClipInput(f.read(),"ep","clip"),/absent Picture/);
     f.put(".canvas/history/ep/clip/attempt-"+id+".json",{...attempt,input:{...input,clip:{...clip,sourcePrompt:"tampered"}}});
     assert.throws(()=>readFolderHistory(f.read(),"ep","clip"),/digest mismatch/);
+});
+
+test("copied archive uses a writable flush handle and failed flush keeps the original selection and history",t=>{
+    const f=fixture(t),p=f.read(),oldFile=path.join(f.root,"media/videos/old.mp4");
+    const expected=hashFolderFile(f.root,"media/videos/old.mp4"),originalOpen=fs.openSync.bind(fs);
+    const opened:string[]=[];
+    let targetFd:number|undefined;
+    const open=t.mock.method(fs,"openSync",((file:any,flags:any,mode?:number)=>{
+        const fd=originalOpen(file,flags,mode);
+        if(typeof file==="string"&&file.endsWith(".tmp")&&file.includes("videos")){
+            opened.push(String(flags));
+            if(flags==="r+")targetFd=fd;
+        }
+        return fd;
+    }) as typeof fs.openSync);
+    const originalFlush=fs.fsyncSync.bind(fs);
+    const flush=t.mock.method(fs,"fsyncSync",(fd:number)=>{
+        if(fd===targetFd)throw Object.assign(new Error("Simulated Windows flush failure"),{code:"EPERM"});
+        originalFlush(fd);
+    });
+    assert.throws(()=>importFolderVideo(f.root,oldFile,expected,"mp4"),/Simulated Windows flush failure/);
+    assert.ok(opened.includes("r+"));
+    assert.equal(fs.existsSync(path.join(f.root,"media/videos",expected+".mp4")),false);
+    assert.equal(fs.readFileSync(oldFile,"utf8"),"old bytes");
+    assert.equal(readFolderHistory(p,"ep","clip").takes.length,0);
+    open.mock.restore();flush.mock.restore();
+    const next=preserveFolderSelection(p,"ep","clip")!;
+    assert.equal(hashFolderFile(f.root,next.file),expected);
+    assert.equal(readFolderHistory(p,"ep","clip").takes.length,1);
+});
+
+test("an interrupted archive journal cannot become an adopted take or start another attempt",t=>{
+    const f=fixture(t),p=f.read(),known=preserveFolderSelection(p,"ep","clip")!;
+    f.put(".canvas/history/ep/clip/.interrupted.tmp","{incomplete");
+    f.put("media/videos/.interrupted.tmp","partial media");
+    assert.deepEqual(readFolderHistory(p,"ep","clip").takes.map(take=>take.id),[known.id]);
+    assert.equal(preserveFolderSelection(p,"ep","clip")?.id,known.id);
+    assert.equal(f.read().episodes.ep.selections.clip.file,"media/videos/old.mp4");
 });

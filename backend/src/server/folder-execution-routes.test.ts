@@ -14,7 +14,7 @@ const MP4=Buffer.from("00000018667479706d703432000000006d70343269736f6d","hex");
 const revision="v1:"+"a".repeat(64);
 
 test("folder public HTTP uses actual dispatcher, persistent exact receipts, archive and explicit adoption without extra submissions",async t=>{
-    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-execution-")),root=path.join(tmp,"show");
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-execution-")),root=path.join(tmp,"万妖 工程 [执行]");
     const previous=process.env.INFINITE_CANVAS_DATA_DIR;process.env.INFINITE_CANVAS_DATA_DIR=tmp;
     const previousMedia=process.env.INFINITE_CANVAS_MEDIA_DIR;process.env.INFINITE_CANVAS_MEDIA_DIR=path.join(tmp,"archive");
     const [{BackendDatabase},{createStores},{CanvasVideoDispatcher},{CanvasGenerationService},{BackendEventBus},{FolderExecutionService},{registerFolderProjectRoutes}]=await Promise.all([

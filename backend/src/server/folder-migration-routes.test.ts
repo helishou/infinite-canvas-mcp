@@ -50,8 +50,23 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const call=async(action:string,body:unknown,token="test")=>{const r=await fetch(url+"/folder-projects/migration/"+action,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
     const sourceRequest={dramaId:"show",episodeIds:["ep"]},preview=await call("preview",sourceRequest);assert.equal(preview.status,200,JSON.stringify(preview.data));assert.deepEqual(preview.data.blocking,[]);
     assert.deepEqual(snapshot(),before);assert.equal((await call("preview",sourceRequest,"bad")).status,403);
-    const destination=path.join(tmp,"portable"),request={...sourceRequest,expectedHash:preview.data.planHash,directory:destination};
+    const destination=path.join(tmp,"万妖 工程 [迁移]"),request={...sourceRequest,expectedHash:preview.data.planHash,directory:destination};
     assert.equal((await call("copy",{...request,expectedHash:"0".repeat(64)})).status,400);assert.equal(fs.existsSync(destination),false);
+    const flushBefore=fs.fsyncSync.bind(fs),openBefore=fs.openSync.bind(fs);let copiedFd:number|undefined;
+    const opened=t.mock.method(fs,"openSync",((file:any,flags:any,mode?:number)=>{
+        const fd=openBefore(file,flags,mode);
+        if(typeof file==="string"&&file.includes(".canvas-migration-")&&file.endsWith(".mp4")&&flags==="r+")copiedFd=fd;
+        return fd;
+    }) as typeof fs.openSync);
+    const failedFlush=t.mock.method(fs,"fsyncSync",(fd:number)=>{
+        if(fd===copiedFd)throw Object.assign(new Error("Simulated copied-media fsync failure"),{code:"EPERM"});
+        flushBefore(fd);
+    });
+    const failed=await call("copy",request);
+    assert.equal(failed.status,400,JSON.stringify(failed.data));assert.match(failed.data.error,/Simulated copied-media fsync failure/);
+    assert.equal(fs.existsSync(destination),false);assert.deepEqual(snapshot(),before);
+    assert.ok(fs.readdirSync(tmp).some(name=>name.startsWith(".canvas-migration-")));
+    opened.mock.restore();failedFlush.mock.restore();
     const copied=await call("copy",request);assert.equal(copied.status,200,JSON.stringify(copied.data));assert.deepEqual(snapshot(),before);
     const folder=readFolderProject(destination),ep=folder.episodes.ep;
     assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 1> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");

@@ -108,13 +108,21 @@ test("reject unsafe path traversal, Windows path aliases, reserved names, links 
     const f=fixture(t);f.fill();
     for(const invalid of ["../secret.txt","/etc/passwd","C:\\test","assets/../project.json","assets/CON.txt","assets/project.json:stream","assets/trailing. "])
         assert.throws(()=>resolveFolderPath(f.root,invalid),/portable relative path/);
-    fs.symlinkSync(path.join(f.root,f.base,"script.md"),path.join(f.root,"link.md"));
-    assert.throws(()=>resolveFolderPath(f.root,"link.md"),/Symbolic links/);
-    fs.symlinkSync(path.join(f.root,"assets"),path.join(f.root,"bad-dir"),"dir");
+    fs.symlinkSync(path.join(f.root,"assets"),path.join(f.root,"bad-dir"),process.platform==="win32"?"junction":"dir");
     assert.throws(()=>resolveFolderPath(f.root,"bad-dir/characters/char-muli/asset.json"),/Symbolic links/);
     f.write(f.base+"/episode.json","{broken-json");
     assert.equal(validateFolderProject(f.root).issues[0].code,"INVALID_JSON");
     assert.equal(fs.readFileSync(path.join(f.root,f.base,"episode.json"),"utf8"),"{broken-json");
+});
+
+test("file symlinks are rejected when the filesystem supports their creation",t=>{
+    const f=fixture(t);f.fill();
+    try{fs.symlinkSync(path.join(f.root,f.base,"script.md"),path.join(f.root,"link.md"),"file");}
+    catch(error){
+        if(process.platform==="win32"&&["EPERM","EACCES"].includes((error as NodeJS.ErrnoException).code??"")){t.skip("Windows file symlink creation requires Developer Mode or elevated privileges; directory junction and alias checks run independently");return;}
+        throw error;
+    }
+    assert.throws(()=>resolveFolderPath(f.root,"link.md"),/Symbolic links/);
 });
 
 test("IDs, clip membership and 15-second cap enforced on authored files",t=>{

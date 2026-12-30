@@ -121,7 +121,8 @@ export function importFolderVideo(root:string,source:string,expectedSha256:strin
     try{
         fs.copyFileSync(source,temp,fs.constants.COPYFILE_EXCL);
         if(hashFolderFile(root,tempRel)!==expectedSha256)throw Error("Source video changed before portable archive");
-        const fd=fs.openSync(temp,"r");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        // Windows FlushFileBuffers requires a writable handle even for an already copied file.
+        const fd=fs.openSync(temp,"r+");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
         publishNew(temp,absolute);
         if(hashFolderFile(root,relative)!==expectedSha256)throw Error("Portable video digest mismatch");
         return relative;

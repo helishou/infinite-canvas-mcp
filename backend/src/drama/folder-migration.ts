@@ -303,7 +303,8 @@ export class FolderMigrationService {
                 const target=path.join(stage,file);fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});fs.copyFileSync(source,target,fs.constants.COPYFILE_EXCL);
                 const expected=expectedMedia.get(file)??path.basename(file).split(".")[0];
                 if(hashFolderFile(stage,file)!==expected)throw Error("Copied archive changed: "+file);
-                const fd=fs.openSync(target,"r");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+                // Windows FlushFileBuffers requires a writable handle even for an already copied file.
+                const fd=fs.openSync(target,"r+");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
             }
             const loaded=readFolderProject(stage),resolved=resolveFolderReferences(loaded);
             // Verify the exact legacy slot ordering and membership, not just

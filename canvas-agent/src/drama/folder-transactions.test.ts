@@ -12,7 +12,7 @@ const json=(value:unknown)=>JSON.stringify(value,null,2)+"\n";
 function fixture(t:test.TestContext){
     const base=fs.mkdtempSync(path.join(os.tmpdir(),"canvas-folder-transactions-"));
     t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
-    const root=path.join(base,"project");
+    const root=path.join(base,"万妖 工程 [编辑]");
     initFolderProject(root,{id:"work",title:"Folder project"});
     const write=(relative:string,content:string)=>{
         const dest=path.join(root,relative);
@@ -105,16 +105,45 @@ test("cooperating writer lock fails closed and never removes another owner's evi
     fs.unlinkSync(path.join(f.root,lockFile));
     assert.equal(applyFolderEditPlan(f.root,plan).writes,1);
 });
-test("transaction and destination symlinks are refused without modifying the pointed-to bytes",t=>{
+test("transaction directory junction/symlink is refused without modifying the source",t=>{
     const f=fixture(t),plan=f.next(),old=f.read(assetFile);
     const alias=path.join(f.root,".canvas","transactions");
     fs.renameSync(alias,alias+"-original");
-    fs.symlinkSync(alias+"-original",alias,"dir");
+    fs.symlinkSync(alias+"-original",alias,process.platform==="win32"?"junction":"dir");
     assert.throws(()=>applyFolderEditPlan(f.root,plan),/symbolic links/);
-    fs.unlinkSync(alias);fs.renameSync(alias+"-original",alias);
+    assert.equal(f.read(assetFile),old);
+    // rmdir on Windows removes the junction itself, never its destination.
+    if(process.platform==="win32")fs.rmdirSync(alias);else fs.unlinkSync(alias);
+    fs.renameSync(alias+"-original",alias);
+});
+test("destination file symlink is refused without modifying pointed-to bytes",t=>{
+    const f=fixture(t),plan=f.next(),old=f.read(assetFile);
     const outside=path.join(f.root,"copy.json");
     fs.renameSync(path.join(f.root,assetFile),outside);
-    fs.symlinkSync(outside,path.join(f.root,assetFile));
+    try{fs.symlinkSync(outside,path.join(f.root,assetFile),"file");}
+    catch(error){
+        if(process.platform==="win32"&&["EPERM","EACCES"].includes((error as NodeJS.ErrnoException).code??"")){t.skip("Windows file symlink privilege unavailable; directory junction tested separately");return;}
+        throw error;
+    }
     assert.throws(()=>applyFolderEditPlan(f.root,plan),/Symbolic links/);
     assert.equal(fs.readFileSync(outside,"utf8"),old);
+});
+test("a destination directory cannot replace an authored file or become an edit target",t=>{
+    const f=fixture(t),plan=f.next(),original=f.read(assetFile),destination=path.join(f.root,assetFile);
+    fs.renameSync(destination,destination+".backup");
+    fs.mkdirSync(destination);
+    assert.throws(()=>applyFolderEditPlan(f.root,plan),/Unexpected file type/);
+    assert.equal(fs.readFileSync(destination+".backup","utf8"),original);
+    assert.equal(fs.statSync(destination).isDirectory(),true);
+});
+test("an occupied source rejects an atomic rename without replacing old content and allows exact retry",t=>{
+    const f=fixture(t),plan=f.next(),old=f.read(assetFile);
+    const rename=t.mock.method(fs,"renameSync",()=>{throw Object.assign(new Error("Simulated locked Windows file"),{code:"EPERM"});});
+    assert.throws(()=>applyFolderEditPlan(f.root,plan),/Simulated locked Windows file/);
+    assert.equal(f.read(assetFile),old);
+    assert.equal(fs.existsSync(path.join(f.root,lockFile)),false);
+    assert.deepEqual(fs.readdirSync(path.join(f.root,"assets/characters/hero")).filter(n=>n.endsWith(".tmp")),[]);
+    rename.mock.restore();
+    assert.equal(applyFolderEditPlan(f.root,plan).writes,1);
+    assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"b");
 });
