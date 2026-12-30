@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { initFolderProject, readFolderProject, hashFolderFile, resolveFolderPath, folderAssetRelativePath, type FolderAsset, type FolderShot, type FolderScene } from "@basketikun/canvas-agent/drama/folder-project";
 import { resolveFolderReferences, type FolderClipReferences } from "@basketikun/canvas-agent/drama/folder-references";
 import { folderExecutionHash, folderClipInput, appendFolderHistory, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
-import { resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
+import { resolveSubjectPictureBindingIds, workspaceDefaultIdentityBinding } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "./production.js";
 import { readEpisodeCheckout } from "./episode-checkout.js";
@@ -142,6 +142,9 @@ export class FolderMigrationService {
                 for(const [assetId,binding] of Object.entries(record.published?.director?.assets??{}))if(binding.storageKey)refMedia(binding.storageKey,binding.sha256,{episodeId,message:"Published asset "+assetId});
                 const source=record.draft.director?.source,subjects=new Map(rows(source?.subject_registry).map(s=>[String(s.id),s]));
                 const shotMap=new Map(snap.shots.map(s=>[String(s.id),s])),used=new Set<string>(),sceneMap=new Map<string,FolderScene>(),selections:Row=Object.create(null);
+                // Only the same proven node-selected default can become an
+                // inherited folder look. Other selections stay per-shot.
+                const candidates=new Map<string,{lookIds:Set<string>;refs:FolderShot["characters"][number][]}>();
                 if(!source&&snap.clips.length)issues.push({episodeId,message:"Director source missing"});
                 if(snap.clips.length!==snap.segments.length)issues.push({episodeId,message:"Clip membership count mismatch"});
                 if(snap.archived)warnings.push({episodeId,message:"Archived episode copied as a separate folder; original archive status retained"});
@@ -188,11 +191,16 @@ export class FolderMigrationService {
                             const subject=subjects.get(String(usage.subjectId));
                             if(!subject||!["character","scene","prop"].includes(subject.kind)){issues.push({...at,message:"Unknown Subject identity"});continue;}
                             const presentation=usage.presentation;
-                            if(presentation==="offscreen"&&subject.kind==="character"){
+                            if(presentation==="offscreen_voice"&&subject.kind==="character"){
                                 const asset=ensureAsset(subject,"unpictured",{});entry.characters.push({assetId:asset.id,lookId:"unpictured",presentation:"offscreen"});continue;
                             }
-                            if(presentation!=="visible"){if(presentation!=="state_context"||(Array.isArray(usage.pictureBindingIds)?usage.pictureBindingIds.length:0))issues.push({...at,message:"Unsupported subject presentation: "+presentation});continue;}
                             const selected=resolveSubjectPictureBindingIds(subject,usage);
+                            if(presentation!=="visible"){
+                                if(presentation!=="state_context"){issues.push({...at,message:"Unsupported subject presentation: "+presentation});continue;}
+                                if(selected.issues.length){issues.push({...at,message:"State context cannot be mapped: "+selected.issues.join("; ")});continue;}
+                                if(!selected.bindingIds.length)continue;
+                                if(subject.kind!=="scene"){issues.push({...at,message:"Non-scene state-context pictures not representable as visible folder subjects"});continue;}
+                            }
                             const selectedIds=selected.bindingIds;
                             const resolved=(bySubject.get(String(subject.id))??[]).filter(r=>selectedIds.includes(String(r.pictureBindingId)));
                             if(selected.issues.length||!resolved.length||resolved.length!==selectedIds.length){issues.push({...at,message:"Subject picture binding cannot be matched to exact current slots"});continue;}
@@ -210,7 +218,15 @@ export class FolderMigrationService {
                             const asset=ensureAsset(subject,lookId,{...Object.fromEntries(mapped.map(r=>[r.type!,r.m!.sha256+"."+extension[r.m!.mimeType]])),legacyBindings:Object.fromEntries(mapped.map(r=>[r.type==="portrait"?"identity":r.type==="fullbody"?"body":subject.kind==="scene"?"environment":"prop",r.r.pictureBindingId]))});
                             for(const r of mapped)paths.set(folderAssetRelativePath(asset)+"/"+r.m!.sha256+"."+extension[r.m!.mimeType],paths.get(r.m!.file)!);
                             const ref={assetId:asset.id,lookId};
-                            if(subject.kind==="character")entry.characters.push({...ref,presentation:"visible"});
+                            if(subject.kind==="character"){
+                                const character={...ref,presentation:"visible" as const};
+                                entry.characters.push(character);
+                                const defaultUse=workspaceDefaultIdentityBinding(subject,raw);
+                                if("bindingId" in defaultUse&&mapped.length===1&&mapped[0].r.pictureBindingId===defaultUse.bindingId){
+                                    const candidate=candidates.get(asset.id)??{lookIds:new Set<string>(),refs:[]};
+                                    candidate.lookIds.add(lookId);candidate.refs.push(character);candidates.set(asset.id,candidate);
+                                }
+                            }
                             else if(subject.kind==="scene"){if(entry.scene)issues.push({...at,message:"Multiple scene references in a shot"});else entry.scene=ref;}
                             else entry.props!.push(ref);
                         }
@@ -243,8 +259,16 @@ export class FolderMigrationService {
                 }
                 if(used.size!==snap.shots.length)issues.push({episodeId,message:"Not every original shot has a migrated membership"});
                 if(folderExecutionHash([...sceneMap.values()].flatMap(s=>s.clips.map(c=>c.legacyTargetId)))!==folderExecutionHash(snap.clips.map(c=>c.targetId)))issues.push({episodeId,message:"Scene grouping would change original Clip order"});
+                const cast:Record<string,{lookId:string}>=Object.create(null);
+                for(const [assetId,candidate] of candidates){
+                    if(candidate.lookIds.size!==1){
+                        warnings.push({episodeId,message:"Node-selected identity has several archived looks; retaining explicit shot choices for "+assetId});continue;
+                    }
+                    cast[assetId]={lookId:[...candidate.lookIds][0]};
+                    for(const ref of candidate.refs)delete ref.lookId;
+                }
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
-                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }

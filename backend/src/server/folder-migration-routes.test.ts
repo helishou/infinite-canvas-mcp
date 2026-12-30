@@ -13,7 +13,8 @@ import {directorHash,withoutDirectorProjection} from "../drama/director.js";
 import {emptyEpisodeProduction} from "@basketikun/canvas-agent/drama/production-contract";
 import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
 import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
-import {resolveFolderReferences} from "@basketikun/canvas-agent/drama/folder-references";
+import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
+import {applyFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {registerFolderProjectRoutes} from "./folder-project-routes.js";
 
 test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes without writing source, reject stale/bad/occupied copies and verify rollback",async t=>{
@@ -23,6 +24,8 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const files:Record<string,{sha256:string;path:string}>={};
     for(const [key,filename,mimeType,bytes] of [
         ["image:hero","hero.png","image/png",Buffer.from("image-bytes")],
+        ["image:hero-night","hero-night.png","image/png",Buffer.from("night-image-bytes")],
+        ["image:scene","scene.png","image/png",Buffer.from("scene-bytes")],
         ["video:current","current.mp4","video/mp4",Buffer.from("current video")],
         ["video:older","older.mp4","video/mp4",Buffer.from("older video")],
         ["video:final","final.mp4","video/mp4",Buffer.from("final video")]
@@ -30,14 +33,28 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
         const filePath=path.join(tmp,filename),sha256=createHash("sha256").update(bytes).digest("hex");fs.writeFileSync(filePath,bytes);
         db.upsertMediaFile({storageKey:key,filePath,mimeType,bytes:bytes.length,width:64,height:64,durationMs:mimeType.startsWith("video")?4000:null,createdAt:now,sha256});files[key]={sha256,path:filePath};
     }
-    const subject={id:"hero",kind:"character",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"character",id:"hero"},pictureBindings:[{id:"portrait",assetId:"asset-hero",sourceNode:{projectId:"canvas",nodeId:"portrait"},selection:{mode:"latest_success"},provides:["identity"],defaultFor:["identity"],retain:[],exclude:[],applicableState:{}}]};
+    const subject={id:"hero",kind:"character",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"character",id:"hero"},pictureBindings:[{id:"portrait",assetId:"asset-hero",sourceNode:{projectId:"canvas",nodeId:"portrait"},selection:{mode:"node_selection"},provides:["identity"],defaultFor:["identity"],retain:[],exclude:[],applicableState:{}}]};
+    const pinned={...subject.pictureBindings[0],id:"pinned",selection:{mode:"selected_result",resultId:"portrait:character-image:image:hero-night"},defaultFor:[]};
+    subject.pictureBindings.push(pinned as any);
+    const room={id:"room-sub",kind:"scene",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"scene",id:"room"},pictureBindings:[{id:"room-pic",assetId:"asset-room",sourceNode:{projectId:"canvas",nodeId:"room"},selection:{mode:"node_selection"},provides:["environment"],defaultFor:["environment"],retain:[],exclude:[],applicableState:{}}]};
     const source={version:2,prompt_assembly:{version:2},fps_num:24,fps_den:1,background_music_enabled:false,ledger:{contract_version:2,facts:[],timelines:[{id:"main",start_frame:0}],initial:[],events:[],requirements:[],coverage:[]},
-        script_scenes:[{id:"scene",scene_id:"room",scene_name:"Room",text:"Original"}],asset_plan:[{id:"asset-hero",kind:"character"}],character_registry:[{id:"hero",name:"Hero"}],scene_registry:[],subject_registry:[subject],
+        script_scenes:[{id:"scene",scene_id:"room",scene_name:"Room",text:"Original"}],asset_plan:[{id:"asset-hero",kind:"character"}],character_registry:[{id:"hero",name:"Hero"}],scene_registry:[{id:"room",name:"Room"}],subject_registry:[subject,room],
         shots:[{id:"shot",source_scene_id:"scene",scene_id:"room",timeline_id:"main",story_order:0,duration_frames:96,visual:"Actor enters.",camera:{framing:"MS"},subject_usages:[{subjectId:"hero",presentation:"visible",pictureBindingIds:["portrait"],referencePurpose:["identity"],continuityFactIds:[],stateRequirements:[]}],keyframes:[],utterance_refs:[]}],
         segments:[{id:"target",timeline_id:"main",shot_ids:["shot"],mode:"Ref2VA"}],utterances:[]};
+    const first=source.shots[0],roomUsage={subjectId:"room-sub",presentation:"state_context",pictureBindingIds:[],referencePurpose:["environment"],continuityFactIds:[],stateRequirements:[]};
+    source.shots=Array.from({length:26},(_,i)=>({...structuredClone(first),id:i===0?"shot":"shot-"+(i+1),story_order:i,subject_usages:[
+        roomUsage,...(i===25?[]:[{...first.subject_usages[0],presentation:i===24?"offscreen_voice":"visible",pictureBindingIds:i===23?["pinned"]:i===24?[]:["portrait"]}])
+    ]}));
+    source.segments=source.shots.map((shot,i)=>({id:i===0?"target":"target-"+(i+1),timeline_id:"main",shot_ids:[shot.id],mode:"Ref2VA"}));
     const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{finalResource:{storageKey:"video:final",at:now,stale:false}},boundaries:[],assets:{},shotInputs:{}} as any;
-    db.createCanvasProject({id:"canvas",title:"Fixture",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",productionSceneId:"scene",segments:[{id:"physical",duration:4,taskMode:"ref2va",productionClipProjection:{targetId:"target"},prompt:"The actor <Picture 1> enters.",resultStorageKey:"video:current",status:"success",inputOutdated:true,results:[{storageKey:"video:current"}],
-        referenceBindings:[{id:"reference",assetId:"asset-hero",subjectId:"hero",pictureBindingId:"portrait",picturePurpose:["identity"],storageKey:"image:hero",role:"character_identity",usage:"reference",mediaType:"image",enabled:true,label:"Hero",tags:[],mediaBinding:"fixed_archive"}]}]}}],connections:[]});
+    const segments=source.segments.map((segment,i)=>{
+        const refs=[{id:"scene-"+i,assetId:"asset-room",subjectId:"room-sub",pictureBindingId:"room-pic",picturePurpose:["environment"],storageKey:"image:scene",role:"scene"}];
+        if(i<24)refs.push({id:"reference-"+i,assetId:"asset-hero",subjectId:"hero",pictureBindingId:i===23?"pinned":"portrait",picturePurpose:["identity"],storageKey:i===23?"image:hero-night":"image:hero",role:"character_identity"});
+        return {id:i===0?"physical":"physical-"+(i+1),duration:4,taskMode:"ref2va",productionClipProjection:{targetId:segment.id},
+            prompt:i<24?"The actor <Picture 2> enters.":"Room <Picture 1>.",...(i===0?{resultStorageKey:"video:current",status:"success",inputOutdated:true,results:[{storageKey:"video:current"}]}:{}),
+            referenceBindings:refs.map(r=>({...r,usage:"reference",mediaType:"image",enabled:true,label:r.subjectId,tags:[],mediaBinding:"fixed_archive"}))};
+    });
+    db.createCanvasProject({id:"canvas",title:"Fixture",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",productionSceneId:"scene",segments}}],connections:[]});
     db.upsertDramaEpisode({id:"ep",dramaId:"show",episodeNumber:6,title:"Episode",synopsis:" synopsis ",sourceText:"原文全文",canvasId:"canvas",createdAt:now,updatedAt:now});
     db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_version,updated_at) VALUES(?,?,?,?,?)").run("ep",9,JSON.stringify(withoutDirectorProjection(draft)),0,now);
     db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,source,kind,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run("ep",2,"target","physical","Old","video:older","take","video",files["video:older"].sha256,now,now);
@@ -69,8 +86,27 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     opened.mock.restore();failedFlush.mock.restore();
     const copied=await call("copy",request);assert.equal(copied.status,200,JSON.stringify(copied.data));assert.deepEqual(snapshot(),before);
     const folder=readFolderProject(destination),ep=folder.episodes.ep;
-    assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 1> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
-    assert.equal(resolveFolderReferences(folder)[0].references[0].sha256,files["image:hero"].sha256);
+    assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 2> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
+    const originalRefs=resolveFolderReferences(folder);
+    assert.equal(originalRefs.length,26);assert.equal(originalRefs[0].references[0].sha256,files["image:scene"].sha256);
+    assert.equal(originalRefs[0].references[1].sha256,files["image:hero"].sha256);
+    const hero=Object.values(folder.assets).find(a=>a.legacySubjectId==="hero")!,nextLook=originalRefs[23].references[1].lookId;
+    assert.equal(originalRefs[24].references.length,1);assert.equal(originalRefs[25].references.length,1);
+    const look=previewFolderLook(folder,{assetId:hero.id,lookId:nextLook,episodeId:"ep"});
+    assert.equal(look.affected.length,23);assert.deepEqual(look.unchanged.map(c=>c.reason),["overridden","offscreen","unrelated"]);
+    assert.equal(look.plan?.changes.length,1);
+    assert.equal(applyFolderEditPlan(destination,look.plan!).writes,1);
+    const afterLook=readFolderProject(destination),rebound=resolveFolderReferences(afterLook);
+    assert.equal(rebound.filter((r,i)=>i<23&&r.references[1].sha256===files["image:hero-night"].sha256).length,23);
+    assert.equal(rebound[23].references[1].sha256,originalRefs[23].references[1].sha256);
+    assert.deepEqual(rebound.slice(24),originalRefs.slice(24));
+    assert.equal(afterLook.episodes.ep.prompts.target,ep.prompts.target);
+    assert.deepEqual(afterLook.episodes.ep.selections,ep.selections);
+    assert.deepEqual(snapshot(),before);
+    assert.equal(applyFolderEditPlan(destination,look.plan!).writes,0);
+    // Return only this independent test copy to its original source basis for the existing verify tests.
+    const reverse=previewFolderLook(afterLook,{assetId:hero.id,lookId:originalRefs[0].references[1].lookId,episodeId:"ep"});
+    assert.equal(applyFolderEditPlan(destination,reverse.plan!).writes,1);
     assert.equal(hashFolderFile(destination,ep.selections.target.file),files["video:current"].sha256);
     const historyBackup=JSON.parse(fs.readFileSync(path.join(destination,".canvas/migration/ep/all-video-versions.json"),"utf8"));
     assert.ok(historyBackup.some((v:any)=>v.clip_id==="removed-target"&&v.sha256===files["video:older"].sha256));
