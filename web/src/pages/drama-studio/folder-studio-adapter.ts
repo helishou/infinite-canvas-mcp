@@ -3,6 +3,8 @@ import type { StudioAsset, StudioClipMedia, StudioEpisode } from "./use-studio-d
 import type { FolderSnapshot } from "@/services/folder-project-api";
 import { folderMedia } from "@/services/folder-project-api";
 
+const shotSeconds=(shot:Record<string,unknown>)=>Number(shot.duration_seconds??shot.duration??0)||0;
+
 /** Folder snapshot → the exact view model consumed by the original DramaStudioInner.
  * No database row is created or imported; every value is derived from formal files. */
 export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] {
@@ -50,17 +52,44 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
     const ep = snapshot.episodes[episodeId];
     const scenes = ep ? Object.values(ep.sceneRecords).map(record => ({ id: record.id, shots: record.shots })) : [];
     const shots = scenes.flatMap(scene => scene.shots);
-    const clipGroups = ep ? Object.values(ep.sceneRecords).flatMap(record => record.clips.map((clip, i) => ({
-        id: clip.id, sceneId: record.id, shotIds: clip.shotIds,
-        segmentNo: i + 1, prompt: ep.prompts[clip.id] ?? "",
-    }))) : [];
+    const segmentByShot = new Map<string, string>();
+    const clipGroups = ep ? Object.values(ep.sceneRecords).flatMap(record => record.clips.map((clip, i) => {
+        for (const shotId of clip.shotIds) segmentByShot.set(shotId, clip.id);
+        return { id: clip.id, sceneId: record.id, shotIds: clip.shotIds, segmentId: clip.id,
+            nodeId: null, sourceVersion: 1, segmentNo: i + 1, prompt: ep.prompts[clip.id] ?? "",
+            state: { promptStatus: String(ep.prompts[clip.id] ?? "").trim() ? "ready" : "none" } };
+    })) : [];
+    const segments = clipGroups.map(group => ({ id: group.id, shot_ids: group.shotIds,
+        prompt: group.prompt, state: group.state }));
+    const sceneNames = new Map<string, string>();
+    for (const row of snapshot.references) {
+        if (row.episodeId !== episodeId) continue;
+        for (const pic of row.references) {
+            if (pic.purpose === "environment" && pic.name && !sceneNames.has(pic.assetId)) sceneNames.set(pic.assetId, pic.name);
+        }
+    }
+    const shotInputs: Record<string, { sceneAssetId?: string }> = {};
+    for (const shot of shots) {
+        const assetId = (shot as Record<string, unknown>).scene && typeof (shot as any).scene === "object" ? String((shot as any).scene.assetId || "") : "";
+        if (assetId) shotInputs[shot.id] = { sceneAssetId: assetId };
+    }
+    const sourceShots = shots.map(shot => {
+        const seconds = shotSeconds(shot as Record<string, unknown>);
+        const sceneAssetId = (shot as Record<string, unknown>).scene && typeof (shot as any).scene === "object" ? String((shot as any).scene.assetId || "") : "";
+        return { ...shot, segment_id: segmentByShot.get(shot.id) ?? "",
+            scene_name: sceneNames.get(sceneAssetId) || "",
+            duration_frames: Math.round(seconds * 24), durationMs: Math.round(seconds * 1000) };
+    });
     const draft = {
         script: ep?.script ?? "",
-        scenes, shots, clipGroups,
-        segments: clipGroups.map(group => ({ id: group.id, shotIds: group.shotIds, prompt: group.prompt })),
-        director: { source: {
-            segments: clipGroups.map(group => ({ id: group.id, prompt: group.prompt, shot_ids: group.shotIds })),
-            shots: shots.map(shot => ({ id: shot.id, duration: shot.duration, visual: shot.visual ?? "" })),
+        scenes, shots: sourceShots, clipGroups, segments,
+        director: { workflow: { finalCutpointReviews: [], finalReviewNotes: [] }, source: {
+            segments, shots: sourceShots, shotInputs,
+            scene_registry: [...sceneNames].map(([id, name]) => ({ id, name })),
+            asset_plan: [...sceneNames].map(([id, name]) => ({ id, entity_id: id, asset_name: name, kind: "scene" })),
+            script_scenes: ep ? Object.values(ep.sceneRecords).map((record, i) => ({
+                scene_id: record.id, scene_name: `场${i + 1}`, scene_name_resolved: `场${i + 1}`,
+            })) : [],
         } },
     };
     return { episodeId, revision: 1, draft: draft as unknown as EpisodeProduction["draft"],
@@ -70,14 +99,31 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
 export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: string): StudioClipMedia[] {
     const ep = snapshot.episodes[episodeId];
     if (!ep) return [];
-    return Object.entries(ep.selections).map(([clipId, selection]) => {
-        const url = folderMedia(snapshot, selection.file);
+    const refsByClip = new Map(snapshot.references.filter(row => row.episodeId === episodeId)
+        .map(row => [row.clipId, row.references]));
+    const clips = Object.values(ep.sceneRecords).flatMap(record => record.clips);
+    return clips.map((clip, index) => {
+        const selection = ep.selections[clip.id];
+        const folderVideoUrl = selection ? folderMedia(snapshot, selection.file) : undefined;
+        const seconds = clip.shotIds.reduce((sum, shotId) => {
+            const shot = Object.values(ep.sceneRecords).flatMap(r => r.shots).find(s => s.id === shotId);
+            return sum + (shot ? shotSeconds(shot as Record<string, unknown>) : 0);
+        }, 0);
+        const bindings = (refsByClip.get(clip.id) ?? []).map((pic, ri) => ({
+            id: `${clip.id}-ref-${ri + 1}`, assetId: pic.assetId, name: pic.name,
+            role: pic.purpose, ordinal: pic.picture,
+            url: folderMedia(snapshot, pic.file) || "",
+            storageKey: "",
+        }));
         return {
-            targetId: clipId, segmentId: clipId,
-            storageKey: selection.file,
-            selectedStorageKey: selection.file,
-            prompt: ep.prompts[clipId] ?? "",
-            mediaUrl: url,
+            id: clip.id, targetId: clip.id, title: `第 ${index + 1} 段`,
+            storageKey: selection?.file ?? "", folderVideoUrl,
+            selectedStorageKey: selection?.file ?? "",
+            outputState: selection ? "current" : undefined,
+            prompt: ep.prompts[clip.id] ?? "", duration: seconds,
+            status: selection ? "succeeded" : "idle", inputOutdated: false,
+            referenceBindings: bindings,
+            videoDimensions: undefined,
         } as unknown as StudioClipMedia;
-    }).filter(row => Boolean((row as unknown as { mediaUrl?: string }).mediaUrl));
+    });
 }

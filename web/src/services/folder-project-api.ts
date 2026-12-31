@@ -16,6 +16,8 @@ export type FolderSnapshot = {
 export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string};
 export type FolderConflict={file:string;baseline:string;local:string;remote:string;remoteHash:string;conflicts:Array<{path:string}>};
 const base="/folder-projects";
+export type FolderCatalogEntry={directory:string;id:string;title:string;formatVersion:number;episodeCount:number};
+export const fetchFolderCatalog=()=>request<{ok:true;dataDir:string;root:string;projects:FolderCatalogEntry[];mediaSubmitted:false}>("GET",base+"/catalog");
 export const openFolder=(directory:string,title?:string)=>request<FolderSnapshot>("POST",base+"/open",{directory,...(title?{title}:{})});
 export const refreshFolder=(sessionId:string,revision:string,signal?:AbortSignal)=>request<FolderSnapshot|{unchanged:true;revision:string}>("GET",base+"/"+encodeURIComponent(sessionId)+"?revision="+encodeURIComponent(revision),undefined,{signal});
 export const saveFolder=(sessionId:string,draft:FolderDraft)=>request<FolderSnapshot & {merged:boolean;receipt:{writes:number}}>("POST",base+"/"+encodeURIComponent(sessionId)+"/save",draft);

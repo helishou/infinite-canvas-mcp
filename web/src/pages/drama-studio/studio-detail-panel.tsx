@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
+import { useStudioSourceApi } from "./studio-source-api";
+import { useStudioProjectSource } from "./studio-project-source";
 import { nanoid } from "nanoid";
 import { isPausedVideoQueueJob, resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -1572,6 +1574,7 @@ const rememberSourceSnapshot = (key: string, snapshot: SourceSnapshot) => {
 };
 
 function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChanged, rescripting, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: { ep: StudioEpisode; production: EpisodeProduction | undefined; dramaId?: string | null; episodeError: string; onRescript: () => void; onChanged?: () => void; rescripting?: boolean; scriptReview?: ScriptReviewTarget; onScriptReviewChanged?: () => void | Promise<void>; /** 影策 detail.scriptJob：本集 script 作业存在才显示「改编过程」。 */ scriptProcessJob?: { id: string; label: string } | null; onOpenScriptProcess?: (jobId: string) => void; onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void }) {
+    const studioSource = useStudioProjectSource();
     const { message, modal } = App.useApp();
     // 原文栏显隐（影策 script-view.tsx:80,126-135 sourceOpen；纯 UI，不影响原文真值）。
     const { t } = useTranslation();
@@ -1636,6 +1639,13 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             setChapterSource(""); setSourceChapters([]); setActiveChapter(null); setSourceLoading(false);
         };
         if (!ep?.id) { clearSource(); return () => { alive = false; }; }
+        // 文件工程原文就是本集正式 script.md，不读数据库章节接口。
+        if (studioSource.kind === "folder") {
+            const body = String(ep.fullPlot || "");
+            if (body) commit({ sourceChapters: [{ no: 1, id: ep.id, title: ep.title, body }], chapterSource: body, activeChapter: 1 });
+            else clearSource();
+            return () => { alive = false; };
+        }
         void getEpisodeChapters(ep.id).then((res) => {
             if (!alive) return;
             const chapters = Array.isArray(res?.chapters) ? res.chapters : [];
@@ -1652,7 +1662,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             commit({ chapterSource: rows.map((r) => r.body).join("\n\n"), sourceChapters: rows, activeChapter: rows[0]?.no ?? null });
         }).catch(() => { if (alive) setSourceLoading(false); });
         return () => { alive = false; };
-    }, [sourceKey, chapterEditVersion]);
+    }, [sourceKey, chapterEditVersion, studioSource.kind, ep.fullPlot]);
     /** 切章同时更新缓存，后台暂时不可用时重挂载也停在同一章。 */
     const selectChapter = (no: number) => {
         setActiveChapter(no);
@@ -1703,6 +1713,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
 
     /** 按章编辑：列本集覆盖章节，真值来自 GET /drama/episodes/:id/chapters（非剧目全文派生）。 */
     const openChapterEdit = async () => {
+        if (studioSource.kind === "folder") { message.info("文件工程请直接编辑本集 script.md 正式文件"); return; }
         if (!ep?.id) { message.warning("请先选中本集中的一集"); return; }
         setChapterLoading(true);
         try {
@@ -2426,8 +2437,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const clip = clipByTarget.get(segId);
         const clipKey = str(clip?.storageKey);
         // 只有本段真实 video: 产物才给 URL；其余段保持空串走占位分支。
-        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:")
-            ? backendMediaUrl(clipKey) + (clip?.reviewOutputSha256 ? `&reviewSha256=${encodeURIComponent(clip.reviewOutputSha256)}` : "") : "";
+        const videoUrl = clip?.folderVideoUrl || (clip?.outputState !== "archive_missing" && clipKey.startsWith("video:")
+            ? backendMediaUrl(clipKey) + (clip?.reviewOutputSha256 ? `&reviewSha256=${encodeURIComponent(clip.reviewOutputSha256)}` : "") : "");
         const videoInputOutdated = Boolean(clip?.inputOutdated || clip?.outputState === "outdated");
         const rawClipStatus = str(clip?.status);
         // 单一派生：最新子任务终态覆盖画布 status（loading 残留不再让卡片冒充生成中）。
@@ -2669,6 +2680,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     onOpenShotContinuity?: (shotId: string) => void;
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
+    const sourceApi = useStudioSourceApi();
     const { message, modal } = App.useApp();
     // 同文案 toast 去重：停止链等幂等提示 3s 内只弹一条（防双击/重渲染重复叠弹）。
     const toastSeenRef = useRef<Map<string, number>>(new Map());
@@ -3324,7 +3336,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         const verify = () => verifyStudioClipStopTarget(intent, async (taskId, summary) => {
             if (useBackendStore.getState().url !== backendUrl) return [];
             // A task-id lookup does not contact the live engine or reuse a pre-confirmation in-flight read.
-            return (await fetchBackendTasks({ taskId, summary }, new AbortController().signal)).tasks || [];
+            return (await sourceApi.fetchBackendTasks({ taskId, summary }, new AbortController().signal)).tasks || [];
         });
         setCancellingSegment(card.id);
         let confirming = false;
@@ -3733,7 +3745,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         if (!refManageOpen || refManageSource !== "episode" || !ep?.canvasId) return;
         let cancelled = false;
         setRefManageLoading(true);
-        fetchBackendProject(ep.canvasId)
+        sourceApi.fetchBackendProject(ep.canvasId)
             .then((res) => {
                 const project = ((res as any).project || res) as Row;
                 const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];

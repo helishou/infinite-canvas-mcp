@@ -102,7 +102,8 @@ import { updateRescriptingIds } from "./studio-rescript-state";
 import { pendingScriptReviews, rescriptPollResult } from "./studio-script-review";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
-import { StudioProjectProvider, useStudioProjectSource } from "./studio-project-source";
+import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
+import { fetchFolderCatalog, openFolder as openFolderApi, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -485,6 +486,9 @@ export default function DramaStudioPage() {
     const search = new URLSearchParams(location.search);
     const folderSource = isFolderWorkbench(search);
     const directory = folderSource ? search.get("dir") || "" : undefined;
+    // 直接进 /folder-project 或 ?source=folder 时自动恢复最近打开的文件工程，免手输路径。
+    const recent = folderSource && !directory ? recentFolderProjects()[0] : undefined;
+    if (recent) return <Navigate replace to={{ pathname: location.pathname, search: `?source=folder&dir=${encodeURIComponent(recent.directory)}` }} />;
     const migrated = migrateSeriesLocation(search);
     if (migrated && !folderSource) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
     return <StudioProjectProvider kind={folderSource ? "folder" : "database"} directory={directory}>
@@ -540,6 +544,37 @@ function subscribeStudioViewport(read: () => void) {
 }
 function DramaStudioInner() {
     const source = useStudioProjectSource();
+    const [folderOpenModal, setFolderOpenModal] = useState(false);
+    const [recentFolders, setRecentFolders] = useState<RecentFolderProject[]>(() => recentFolderProjects());
+    const [catalog, setCatalog] = useState<{ root: string; dataDir: string; projects: FolderCatalogEntry[] }>({ root: "", dataDir: "", projects: [] });
+    const [newFolderTitle, setNewFolderTitle] = useState("");
+    const loadCatalog = useCallback(async () => {
+        try {
+            const next = await fetchFolderCatalog();
+            setCatalog({ root: next.root, dataDir: next.dataDir, projects: next.projects });
+        } catch { /* local-only folder routes unavailable: keep database drama list */ }
+    }, []);
+    useEffect(() => { void loadCatalog(); }, [loadCatalog, source.folder.snapshot]);
+    const openFolderDirectory = (dir: string) => {
+        const clean = dir.trim();
+        if (!clean) return;
+        setFolderOpenModal(false);
+        navigate(`/drama-studio?source=folder&dir=${encodeURIComponent(clean)}`);
+    };
+    const createFolderProject = async () => {
+        const title = newFolderTitle.trim();
+        if (!title || !catalog.root) return;
+        const safeName = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "").trim().slice(0, 64);
+        if (!safeName) return;
+        const dir = catalog.root + (catalog.root.includes("\\") ? "\\" : "/") + safeName;
+        try {
+            await openFolderApi(dir, title);
+            setNewFolderTitle("");
+            await loadCatalog();
+            openFolderDirectory(dir);
+        } catch (e) { message.error(e instanceof Error ? e.message : String(e)); }
+    };
+    const folderBlock = () => { if (source.kind === "folder") { message.warning("当前为文件工程：此操作仍属数据库制作台能力，请通过正式文件工程入口或命令行执行，不会写入数据库"); return true; } return false; };
     const queryClient = useQueryClient();
     const navigate = useNavigate();
     const canvasHost = useWorkbenchCanvas();
@@ -555,6 +590,12 @@ function DramaStudioInner() {
             : folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
         [source.kind, folderSnapshot, folders],
     );
+    const projectOptions = useMemo(() => {
+        const db = source.kind === "folder" ? [] : dramaFolders.map(folder => ({ value: folder.id, label: folder.name }));
+        const catalogOptions = catalog.projects.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程）` }));
+        const recentOnly = recentFolders.filter(row => !catalog.projects.some(p => p.directory === row.directory));
+        return [...db, ...catalogOptions, ...recentOnly.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程 · 外部目录）` }))];
+    }, [dramaFolders, recentFolders, catalog.projects, source.kind, source.folder.directory, source.folder.snapshot]);
 
     // dramaId 来自 URL；没有则默认取最近更新的剧目并写回 URL。
     const urlDramaId = query.get("dramaId");
@@ -1240,7 +1281,7 @@ function DramaStudioInner() {
 
     /** Show and freeze the exact admission list. This API starts the drama pipeline, not an exclusive per-episode run. */
     const confirmReleaseAll = () => {
-        if (cannotToggle) return;
+        if (folderBlock() || cannotToggle) return;
         const targets = studioMediaAdmissionTargets(episodes);
         if (!targets.length) return void message.info("当前没有可加入制作的分集");
         modal.confirm({
@@ -1298,7 +1339,7 @@ function DramaStudioInner() {
     // Normalize initial defaults before input is painted, preserving newer tab/episode
     // intents and using one owner-scoped replacement rather than two competing effects.
     const focusEpisodeId = !loading && episodes.length
-        ? (episodes.find(ep => ep.status === "制作中") || episodes[episodes.length - 1]).id : undefined;
+        ? (source.kind === "folder" ? episodes[0] : (episodes.find(ep => ep.status === "制作中") || episodes[episodes.length - 1])).id : undefined;
     useLayoutEffect(() => {
         updateQuery(current => defaultStudioSelection(current, urlDramaId, dramaId, focusEpisodeId), { replace: true });
     }, [urlDramaId, dramaId, focusEpisodeId, query, updateQuery]);
@@ -1718,6 +1759,7 @@ function DramaStudioInner() {
         }
     };
     const confirmJianying = async () => {
+        if (folderBlock()) return;
         const problem = jianyingRootProblem(jianyingRoot);
         if (problem) return void message.warning(problem);
         if (!jianyingPreview || jianyingBusy) return;
@@ -1739,6 +1781,7 @@ function DramaStudioInner() {
     };
     /** 一键导入剪映：与 ZIP 导出共用同一套预检 / revision 防篡改 / 放行，之后由服务端把草稿直接写进剪映草稿目录并登记草稿列表。 */
     const confirmJianyingImport = async () => {
+        if (folderBlock()) return;
         const problem = jianyingRootProblem(jianyingRoot);
         if (problem) return void message.warning(problem);
         if (!current) return void message.warning("请先选一集");
@@ -1775,6 +1818,7 @@ function DramaStudioInner() {
     };
     /** #5 一键打包全部资产：多选剧集（全选/取消）+ 媒体/提示词选项，选中集逐个产出真实 .mmxpack.zip。 */
     const exportPack = async (episodeIds: string[], opts: { media: boolean; prompts: boolean }) => {
+        if (folderBlock()) return;
         const chosen = episodes.filter((ep) => episodeIds.includes(ep.id) && ep.shotCount > 0);
         if (!chosen.length) return void message.warning("请先选择至少一个已拆分的剧集");
         if (!opts.media && !opts.prompts) return void message.warning("请至少选择媒体或提示词其中一项");
@@ -1860,6 +1904,7 @@ function DramaStudioInner() {
     };
     /** #6 确认后按选项写入：参考图入库 + 段提示词/分镜写回制作稿并上画布。 */
     const confirmImportPack = async () => {
+        if (folderBlock()) return;
         if (!importPack || !current) return;
         const rawEp = rawEpisodes.find((ep) => ep.id === current.id);
         if (!rawEp) return void message.warning("找不到本集的原始数据");
@@ -2137,6 +2182,7 @@ function DramaStudioInner() {
 
     /** 内联保存集标题（对齐影策：失焦/回车保存，Esc 取消）。 */
     const saveEpisodeTitle = async (ep: StudioEpisode, raw: string) => {
+        if (folderBlock()) return;
         const next = raw.trim();
         setRenaming(false);
         if (!next || next === ep.title) return;
@@ -2171,7 +2217,7 @@ function DramaStudioInner() {
     };
 
     const changePipeline = async (action: PipelineRequest["action"], includeBatch = false, wholeDrama = false, startTargets?: string[]) => {
-        if (!dramaId || cannotToggle || (startTargets && !startTargets.length) || activePipelineOwner.current !== pipelineOwner || pipelineSubmitInFlight.current === pipelineOwner) return;
+        if (folderBlock() || !dramaId || cannotToggle || (startTargets && !startTargets.length) || activePipelineOwner.current !== pipelineOwner || pipelineSubmitInFlight.current === pipelineOwner) return;
         const owner = pipelineOwner;
         pipelineSubmitInFlight.current = owner;
         setRequest({ owner, action, state: "submitting" });
@@ -2276,7 +2322,7 @@ function DramaStudioInner() {
     };
 
     const confirmRetryJob = (item: StudioInboxItem) => {
-        if (!studioRetryCandidates([item], true).size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
+        if (folderBlock() || !studioRetryCandidates([item], true).size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
         retryConfirmOpen.current = true;
         modal.confirm({
             title: `重试：${item.title}？`,
@@ -2756,7 +2802,7 @@ function DramaStudioInner() {
         : `更多操作：${pipelineLabel} / 工具`;
     const moreMenu: MenuProps = {
         items: [
-            { key: "open-folder-project", icon: <FolderOpen className="size-3.5" />, label: t("folderProject.open"), onClick: () => navigate(folderWorkbenchPath()) },
+            { key: "open-folder-project", icon: <FolderOpen className="size-3.5" />, label: t("folderProject.open"), onClick: () => { void loadCatalog(); setFolderOpenModal(true); } },
             ...(pipeline?.activeScope?.kind === "episode" ? [{
                 key: "resume-whole-drama", label: "继续整剧", disabled: cannotToggle,
                 onClick: confirmWholeDrama,
@@ -2940,11 +2986,15 @@ function DramaStudioInner() {
                         {currentFolder ? (
                             <div className="relative min-w-0 flex-1 md:max-w-[220px]">
                                 <select
-                                    value={dramaId || ""}
+                                    value={source.kind === "folder" ? `folder:${source.folder.directory}` : (dramaId || "")}
                                     onChange={(e) => {
+                                        const value = e.target.value;
+                                        if (value.startsWith("folder:")) { openFolderDirectory(value.slice("folder:".length)); return; }
                                         updateQuery(latest => {
                                             const next = studioNavigationParams(latest);
-                                            next.set("dramaId", e.target.value);
+                                            next.delete("source");
+                                            next.delete("dir");
+                                            next.set("dramaId", value);
                                             next.delete("episodeId");
                                             return next;
                                         });
@@ -2953,8 +3003,8 @@ function DramaStudioInner() {
                                     aria-label="切换剧目"
                                     title={currentFolder.name}
                                 >
-                                    {dramaFolders.map((folder) => (
-                                        <option key={folder.id} value={folder.id}>{folder.name}</option>
+                                    {projectOptions.map((option) => (
+                                        <option key={option.value} value={option.value}>{option.label}</option>
                                     ))}
                                 </select>
                                 <ChevronDown className="pointer-events-none absolute right-0 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -4469,6 +4519,55 @@ function DramaStudioInner() {
                         ) : null}
                     </div>
                 ) : null}
+            </Modal>
+            {/* 文件工程固定目录入口：所有剧目收在画布数据目录的 folder-projects 下，自动列出。 */}
+            <Modal
+                title="文件工程（画布数据目录）"
+                open={folderOpenModal}
+                onCancel={() => setFolderOpenModal(false)}
+                footer={null}
+                width={560}
+                destroyOnClose
+            >
+                <div className="space-y-3">
+                    <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                        <p className="font-medium">固定剧目目录</p>
+                        <p className="mt-0.5 truncate text-muted-foreground" title={catalog.root}>{catalog.root || "读取中…"}</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">把剧目文件夹放进此目录（含 project.json），画布数据目录自动识别；文件为正式来源，不写入数据库。</p>
+                    </div>
+                    {catalog.projects.length ? (
+                        <div className="space-y-1">
+                            <p className="text-xs text-muted-foreground">目录内剧目</p>
+                            {catalog.projects.map(row => (
+                                <button key={row.directory} type="button" onClick={() => openFolderDirectory(row.directory)}
+                                    className="flex w-full items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs hover:bg-muted">
+                                    <span className="font-medium">{row.title}</span>
+                                    <span className="text-muted-foreground">{row.episodeCount} 集</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                    <div className="flex gap-2">
+                        <input value={newFolderTitle} onChange={e => setNewFolderTitle(e.target.value)} aria-label="新剧目名称"
+                            onKeyDown={e => { if (e.key === "Enter") void createFolderProject(); }}
+                            placeholder="在固定目录新建剧目，输入剧目名称" className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-xs" />
+                        <button type="button" disabled={!newFolderTitle.trim() || !catalog.root} onClick={() => void createFolderProject()}
+                            className="shrink-0 rounded-md border border-border px-3 py-2 text-xs hover:bg-muted disabled:opacity-50">新建并打开</button>
+                    </div>
+                    {recentFolders.some(row => !catalog.projects.some(p => p.directory === row.directory)) ? (
+                        <div className="space-y-1">
+                            <p className="text-xs text-muted-foreground">固定目录外的最近工程</p>
+                            {recentFolders.filter(row => !catalog.projects.some(p => p.directory === row.directory)).map(row => (
+                                <button key={row.directory} type="button" onClick={() => openFolderDirectory(row.directory)}
+                                    className="flex w-full items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs hover:bg-muted">
+                                    <span className="truncate font-medium">{row.title}</span>
+                                    <span className="truncate text-muted-foreground" title={row.directory}>{row.directory}</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                    {source.folder.error ? <p className="text-xs text-rose-500">{source.folder.error}</p> : null}
+                </div>
             </Modal>
         </div>
     );

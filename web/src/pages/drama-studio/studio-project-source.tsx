@@ -29,6 +29,25 @@ const noopFolder: StudioFolderState = {
     clearConflict: () => {}, mediaUrl: () => undefined, sourceFile: () => undefined,
 };
 
+export type RecentFolderProject = { directory: string; title: string };
+const RECENT_KEY = "studio-project-source:recent";
+const MAX_RECENT = 6;
+
+export function recentFolderProjects(): RecentFolderProject[] {
+    try {
+        const rows = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+        if (!Array.isArray(rows)) return [];
+        return rows.filter((row): row is RecentFolderProject =>
+            row && typeof row.directory === "string" && row.directory.length > 0 && typeof row.title === "string").slice(0, MAX_RECENT);
+    } catch { return []; }
+}
+function rememberFolderProject(directory: string, title: string) {
+    try {
+        const next = [{ directory, title }, ...recentFolderProjects().filter(row => row.directory !== directory)].slice(0, MAX_RECENT);
+        localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    } catch { /* localStorage unavailable: recent list is optional */ }
+}
+
 const StudioProjectContext = createContext<SourceValue>({ kind: "database", folder: noopFolder });
 
 export function StudioProjectProvider({ kind, directory, children }: { kind: StudioSourceKind; directory?: string; children: ReactNode }) {
@@ -46,6 +65,7 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
         try {
             const next = await openFolder(clean);
             latest.current = next; setSnapshot(next);
+            rememberFolderProject(next.directory, next.project.title);
             return next;
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
@@ -60,6 +80,7 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
             const next = await refreshFolder(current.sessionId, current.revision);
             if ("unchanged" in next) return;
             latest.current = next; setSnapshot(next); setError("");
+            rememberFolderProject(next.directory, next.project.title);
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
         }

@@ -215,6 +215,8 @@ export type StudioClipMedia = {
     takeSha256?: string;
     /** 该日志的 finishedAt/startedAt；查不到日志时缺省，不猜时间。 */
     generatedAt?: string;
+    /** Folder-source media URL; kept separate from backend `video:` storage keys. */
+    folderVideoUrl?: string;
     /** 画布 H3 节点 metadata.errorDetails（节点级真实失败原因）。段卡片失败态据此显示原因，无则不编造。 */
     errorDetails?: string;
     /** 画布 H3 段的创作真值：提示词与参考图绑定。制作台段卡优先显示画布内容，artifact 只作 fallback。 */
@@ -807,12 +809,12 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     return { clips: out, errorsByTarget, h3Segments, ambiguous, physicalIdCounts: studioPhysicalClipIdCounts(canvas?.nodes) };
 }
 
-function useDatabaseStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
+function useDatabaseStudioData(source: ReturnType<typeof useStudioProjectSource>, dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
     const queryClient = useQueryClient();
     const backendUrl = useBackendStore((state) => state.url);
     const connected = useBackendStore((state) => state.connected);
     const config = useConfigStore((state) => state.config);
-    const enabled = Boolean(dramaId) && connected;
+    const enabled = source.kind === "database" && Boolean(dramaId) && connected;
     const scope: StudioScope = [backendUrl, dramaId];
 
     const episodesQuery = useQuery({
@@ -2047,6 +2049,6 @@ function useDatabaseStudioData(dramaId: string | null, episodeId: string | null,
 export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
     const source = useStudioProjectSource();
     const folderData = useFolderStudioData(source.folder, episodeId);
-    const databaseData = useDatabaseStudioData(dramaId, episodeId, options);
+    const databaseData = useDatabaseStudioData(source, dramaId, episodeId, options);
     return source.kind === "folder" ? folderData as unknown as ReturnType<typeof useDatabaseStudioData> : databaseData;
 }

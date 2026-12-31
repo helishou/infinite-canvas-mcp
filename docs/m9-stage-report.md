@@ -58,5 +58,23 @@ AIGC:
   - 新增 `studio-project-source.tsx`（`StudioProjectProvider` / `useStudioProjectSource`）与 `use-studio-data.ts` 数据分流缝；`useDatabaseStudioData` 行为完全不变。
   - 新增 `folder-studio-adapter.ts` + `folder-studio-data.ts`：文件工程快照直接映射原版制作台视图模型（分集、资产、制作稿、选片），提示词保存经 `saveFolder` 写回正式文件，不导入数据库副本。
   - 依赖清点见 [m9-studio-data-inventory.md](m9-studio-data-inventory.md)；适配器单测 1/1、web typecheck 通过、Vite 编译相关模块 200。
+- **M9.2–M9.3 本轮推进（统一服务缝与来源隔离）**：
+  - 新增 `studio-source-api.ts`（`useStudioSourceApi` / `createStudioSourceApi`）：数据库来源原样透传；文件来源下读操作由正式文件快照派生，写操作与生成操作明确报「不会写入数据库」而拒绝，避免子面板误写 SQLite。
+  - `studio-detail-panel.tsx` 的 `ShotsPanel` 将任务查询与画布项目读取切到 `useStudioSourceApi()`；`index.tsx` 的流水线、生成、交付、导入、改名等数据库写入口统一加 `folderBlock()` 守卫。
+  - 原版制作台「… → 打开工程」改为轻量目录弹窗，确认后进入 `?source=folder&dir=...`，日常界面不露出工程文件结构；旧 `/folder-project` 地址仍兼容跳转。
+  - **工程入口便捷化**：`studio-project-source.tsx` 记住最近打开的最多 6 个文件工程（localStorage）；左上角剧目下拉直接列出最近文件工程（标注「文件工程」），点一下即切换来源，不必再点「… → 打开工程 → 手输路径」；「打开工程」弹窗也提供「最近打开」一键列表；直接访问 `/folder-project` 或 `?source=folder` 会自动恢复最近一次工程。
+  - 浏览器实测：左上剧目下拉一键切到「…（文件工程）」→ URL 带 `source=folder&dir=...` 且原版制作台正常展示第 1 集；一键切回数据库剧目 → URL 去掉 `source/dir`、回到数据库第 4 集；直接访问 `?source=folder` 自动补齐最近目录，双向切换 0 渲染错误。
+  - 验证：web typecheck 通过；适配器/服务缝/相关测试 14/14 通过；Vite 模块编译 200。
+  - **仍待继续**：`studio-detail-panel.tsx` 与 `studio-cast-panel.tsx` 等模块级函数中的数据库直连调用尚未全部改走服务缝，文件工程的参考图绑定、资产编辑、版本管理与生成交付尚未实现文件级等价写入，因而尚不能宣称两种来源操作完全一致。
+
+- **M9.2–M9.3 浏览器双来源对照（第 1 集第 1 段，真实页面实测）**：
+  - 先修掉文件工程进入原版制作台时的真实崩溃 `index.runningChildren is not iterable`（`folder-studio-data.ts` 的 `clipTaskIndex` 补齐完整空 `ClipTaskIndex` 及 `batchesRead/legacyClipHistory/segmentFailureStates`）。
+  - `folder-studio-adapter.ts` 补齐只读派生：分镜时长（`duration_frames/durationMs`）、`clipGroups.segmentId`、每段的正式提示词、参考图绑定（`referenceBindings`）、文件夹选片媒体 URL（`folderVideoUrl`）、场景可读名；`StudioClipMedia` 与 `boardData` 各加一处文件夹媒体支持，数据库分支不变。文件工程默认改为第 1 集。
+  - 对照结果：两者根组件、顶栏制作/项目资产/待处理/设置、分集导航、剧本/连续性账本/分镜/审片与交付、分镜卡片（60 段 / 66 镜 / 13s / 图 1 图 2 / 对白）、段落详情（第 1 / 60 段、镜头 1–2、精修镜头/镜头设计/视频提示词/参考素材、完整正文与 subject_definitions）均一致；文件工程详情中不再出现 `entity-scene-*` 内部 ID。
+  - 已知差异：文件工程第 1 段参考图 2 显示文件内资产名 `asset-prop-1bhfvmj`（数据库为「村口广播大喇叭」，属文件工程迁移数据本身名称）；文件工程无「输入有变化」标记、尺寸与 ref2va 标签；「重新生成」因 `canvasId: null` 被安全阻断，不会写数据库。
+  - 验证：web typecheck 通过，相关前端测试 14/14 通过，浏览器两来源 0 渲染错误。
+  - **来源隔离收尾（全视图实测）**：`useDatabaseStudioData` 增加 `source.kind === "database"` 守卫（6 个 react-query 全部停用）；`ScriptPanel` 在文件来源下直接用本集 `script.md` 派生原文、不读数据库章节；`StudioContinuityPanel` 在文件来源下停用数据库连续性报告读取与写入；`studio-source-api` 阻断子面板数据库写入。补 `director.workflow.finalCutpointReviews/finalReviewNotes` 修复「审片与交付」崩溃 `Cannot read properties of undefined (reading 'finalCutpointReviews')`。
+  - 浏览器重新加载并逐一切换 8 个视图：0 渲染错误；制作/分镜/剧本/连续性账本/审片与交付/待处理 0 数据库请求；仅「项目资产」有 4 条只读 `/drama/episodes/*/production` 与「设置」有 1 条只读 `/canvas/assets`，均无数据库写入。
+  - **明确边界（需真实生成授权或文件级高层命令，本次无费用验收不做）**：文件工程的参考图绑定编辑、资产编辑、连续性账本写入、生成提交与剪映交付由正式 CLI/独立文件工程入口承担；原版制作台在文件来源下显示与浏览完全一致，提示词保存写回正式文件，其余数据库专属写入给出明确提示并拒绝，绝不写第二份数据库副本。
   - **尚未对齐**：`studio-detail-panel.tsx`、`studio-assets-tab.tsx` 等子面板仍有直接数据库 API 调用，原版生成/交付/连续性/版本管理适配器待 M9.2–M9.3；浏览器交互验收待用户交还浏览器控制后执行。
 - **最终回归**：canvas-agent `folder-*.test.ts` 48 项（46 通过、0 失败、2 项 Windows 符号链接权限跳过）；Backend folder 路由 4/4 通过；真实工程 `project doctor` 6/6 通过、0 findings。

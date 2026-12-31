@@ -11,6 +11,7 @@ import { ContinuityPanel } from "@/pages/drama/continuity-panel";
 import { records } from "@/pages/drama/director-display";
 import { ProductionPageHeading } from "@/pages/drama/production-page-heading";
 import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
+import { useStudioProjectSource } from "./studio-project-source";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { studioProductionQuery } from "./studio-queries";
 import { continuityLedgerChanges, studioContinuityShot } from "./studio-continuity-ledger";
@@ -31,6 +32,7 @@ type Props = {
 export function StudioContinuityPanel({ episode, dramaName, production, onChanged, onLocate }: Props) {
     const { t } = useTranslation();
     const { message } = App.useApp();
+    const studioSourceState = useStudioProjectSource();
     const episodeId = episode.id;
     const [query] = useSearchParams();
     const queryClient = useQueryClient();
@@ -52,6 +54,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
     }, [message]);
 
     const loadReport = useCallback(async (nextSnapshot: "draft" | "published") => {
+        if (studioSourceState.kind === "folder") { setReport(undefined); setSnapshotLoading(false); return; }
         const seq = ++readSeq.current;
         setSnapshotLoading(true);
         try {
@@ -62,7 +65,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
         } finally {
             if (seq === readSeq.current) setSnapshotLoading(false);
         }
-    }, [episodeId, fail]);
+    }, [episodeId, fail, studioSourceState.kind]);
 
     useEffect(() => {
         setDraftValue(undefined);
@@ -72,6 +75,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
     useEffect(() => () => { readSeq.current += 1; }, [episodeId]);
 
     const edit = async (ops: any[], attempted?: Row): Promise<boolean> => {
+        if (studioSourceState.kind === "folder") { message.warning("文件工程连续性账本写入请通过正式文件入口或命令行，不会写入数据库"); return false; }
         if (busy || conflict) return false;
         setBusy(true);
         try {
@@ -109,6 +113,7 @@ export function StudioContinuityPanel({ episode, dramaName, production, onChange
     };
 
     const checkContinuity = async () => {
+        if (studioSourceState.kind === "folder") { message.warning("文件工程连续性检查请通过 canvas project doctor / refs audit，不会写入数据库"); return; }
         if (busy || snapshotLoading) return;
         setBusy(true);
         try {

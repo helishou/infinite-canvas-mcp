@@ -18,7 +18,10 @@ const snapshot = {
         },
         ep2: { id: "ep2", title: "第二集", scenes: [], script: "", sceneRecords: {}, prompts: {}, selections: {} },
     },
-    references: [], files: [],
+    references: [{ episodeId: "ep1", sceneId: "sc1", clipId: "c1", references: [{
+        picture: 1, assetId: "room", name: "房间", lookId: "main", purpose: "environment",
+        file: "assets/scenes/room/r.webp", sha256: "c".repeat(64),
+    }], warnings: [], issues: [] }], files: [],
     media: [
         { file: "assets/characters/hero/p.webp", sha256: "b".repeat(64) },
         { file: "assets/scenes/room/r.webp", sha256: "c".repeat(64) },
@@ -44,7 +47,16 @@ test("folder adapter derives original studio view model from formal files only",
 
     const production = folderStudioProduction(snapshot, "ep1");
     assert.equal(production.draft.shots?.length, 1);
+    assert.equal((production.draft.shots as any[])[0].duration_frames, 96);
+    assert.equal((production.draft.director as any).source.segments[0].shot_ids[0], "s1");
     assert.equal(production.draft.clipGroups?.length, 1);
-    assert.equal(folderStudioClipMedia(snapshot, "ep1").length, 1);
+    assert.equal((production.draft.clipGroups as any[])[0].segmentId, "c1");
+    const clipMedia = folderStudioClipMedia(snapshot, "ep1");
+    assert.equal(clipMedia.length, 1);
+    assert.equal(clipMedia[0].prompt, "提示词");
+    assert.equal(clipMedia[0].duration, 4);
+    assert.ok(clipMedia[0].folderVideoUrl?.includes("/folder-projects/"));
+    assert.equal(clipMedia[0].referenceBindings?.length, 1);
+    assert.equal((clipMedia[0].referenceBindings as any[])[0].name, "房间");
     assert.equal(folderStudioClipMedia(snapshot, "ep2").length, 0);
 });

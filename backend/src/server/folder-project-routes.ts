@@ -15,6 +15,7 @@ import { FolderMigrationService } from "../drama/folder-migration.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
 import { isLocalConnection } from "./connection-routes.js";
+import { DATA_DIR } from "../config.js";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=z.string().min(1);
@@ -31,6 +32,7 @@ class FolderSessionExpired extends Error {}
 export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
+    const catalogRoot=()=>path.join(DATA_DIR,"folder-projects");
     app.use(base,(req,res,next)=>{
         const token=req.headers.authorization?.replace(/^Bearer\s+/i,"")??req.query.token;
         // The managed desktop proxy preserves the actual loopback peer and
@@ -105,6 +107,26 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             try{const input=z.object({directory:key}).strict().parse(req.body);res.json({ok:true,...migration.verify(directory(input.directory))});}catch(error){handle(res,error);}
         });
     }
+    app.get(base+"/catalog",(_req,res)=>{
+        try{
+            const root=catalogRoot(),projects:Array<{directory:string;id:string;title:string;formatVersion:number;episodeCount:number}>=[];
+            if(fs.existsSync(root)){
+                for(const entry of fs.readdirSync(root,{withFileTypes:true})){
+                    if(!entry.isDirectory()||entry.isSymbolicLink())continue;
+                    const dir=path.join(root,entry.name),manifest=path.join(dir,"project.json");
+                    if(!fs.existsSync(manifest))continue;
+                    try{
+                        const raw=JSON.parse(fs.readFileSync(manifest,"utf8"));
+                        if(typeof raw?.id!=="string"||typeof raw?.title!=="string")continue;
+                        projects.push({directory:dir,id:raw.id,title:raw.title,
+                            formatVersion:Number(raw.formatVersion??1),episodeCount:Array.isArray(raw.episodes)?raw.episodes.length:0});
+                    }catch{/* skip an invalid manifest without exposing its contents */}
+                }
+            }
+            projects.sort((a,b)=>a.title.localeCompare(b.title,"zh-CN"));
+            res.json({ok:true,dataDir:DATA_DIR,root,projects,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
     app.post(base+"/open",(req,res)=>{
         try{
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
