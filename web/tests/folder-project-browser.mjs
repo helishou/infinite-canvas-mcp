@@ -195,6 +195,68 @@ try{
     await batch.getByRole("button",{name:/^关\s*闭$/}).click();
     await batch.waitFor({state:"hidden"});
     assert.ok(JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8")).c.takeId);
+    // Current file selections can be reviewed continuously without a compose or
+    // generation request. Keep original numbers across an absent middle slot.
+    const updatedScene=JSON.parse(fs.readFileSync(path.join(root,file),"utf8"));
+    for(const [id,clipId] of [["review-a","review-first"],["review-missing","review-gap"],["review-z","review-last"]]){
+        updatedScene.shots.push({id,duration:4,characters:[],visual:id});
+        updatedScene.clips.push({id:clipId,shotIds:[id]});put(base+"/prompts/"+clipId+".md","Review fixture");
+    }
+    put(file,updatedScene);
+    const media="media/videos/review.webm";
+    fs.mkdirSync(path.dirname(path.join(root,media)),{recursive:true});
+    fs.writeFileSync(path.join(root,media),Buffer.from(fs.readFileSync(path.join(import.meta.dirname,"folder-project-review.webm.base64"),"utf8"),"base64"));
+    const selections=JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8"));
+    selections["review-first"]={file:media};selections["review-last"]={file:media};put(base+"/selections.json",selections);
+    const preserved=fs.readFileSync(path.join(root,base+"/selections.json"),"utf8");
+    const sentBefore=(await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent;
+    await page.getByRole("button",{name:"刷新",exact:true}).click();
+    await page.getByRole("button",{name:"4",exact:true}).waitFor();
+    await page.getByRole("button",{name:"1",exact:true}).click();
+    await editor.fill("{{character:hero.identity}} 审片草稿不变");
+    const writes=[];const observe=r=>{if(r.method()==="POST")writes.push(new URL(r.url()).pathname);};page.on("request",observe);
+    await page.getByRole("button",{name:"连续预览当前分段",exact:true}).click();
+    const review=page.getByTestId("folder-continuous-review");await review.waitFor();
+    await review.getByText("连续播放 3/4 段 · 缺片自动跳过，原段号保留",{exact:true}).waitFor();
+    assert.equal(await review.getByRole("button",{name:"第 3 段 · 暂无可播放选片",exact:true}).isDisabled(),true);
+    await review.getByRole("button",{name:"第 2 段",exact:true}).click();
+    const reviewVideo=review.getByTestId("folder-review-video");
+    await reviewVideo.evaluate(async video=>{if(video.readyState<1)await new Promise(resolve=>video.addEventListener("loadedmetadata",resolve,{once:true})); video.muted=false;video.volume=.37;video.playbackRate=1.25;});
+    // User gesture, not programmatic play. The media fixture contains an audio stream.
+    await review.getByRole("button",{name:"播放本段",exact:true}).click();
+    await review.getByTestId("folder-review-current").filter({hasText:"第 4 段"}).waitFor();
+    await page.waitForFunction(()=>{const video=document.querySelector('[data-testid="folder-review-video"]'); return video?.readyState>=1&&video.volume===.37&&video.playbackRate===1.25&&!video.muted;});
+    // Browser policies may reject a new element's play() even after starting
+    // the previous one by click; the visible Continue button must cover that case.
+    const continueButton=review.getByRole("button",{name:"继续播放",exact:true});
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-testid="folder-review-video"]');return v?.currentTime>0||Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="继续播放");});
+    const policyBlocked=await continueButton.isVisible();
+    if(policyBlocked)await continueButton.click();
+    await page.waitForFunction(()=>document.querySelector('[data-testid="folder-review-video"]')?.currentTime>0);
+    console.log("Folder audible handoff",policyBlocked?"explicit continuation":"native continuation");
+    // Force a single destination play rejection to exercise the fallback even
+    // on engines that permit native continuation (then restore real playback).
+    await review.getByRole("button",{name:"第 2 段",exact:true}).click();
+    await page.evaluate(()=>{const original=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=function(){if(document.querySelector('[data-testid="folder-review-current"]')?.textContent.includes("第 4 段")){HTMLMediaElement.prototype.play=original;return Promise.reject(new DOMException("Fixture autoplay blocked","NotAllowedError"));}return original.call(this);};});
+    await review.getByRole("button",{name:"播放本段",exact:true}).click();
+    await continueButton.waitFor();assert.equal(await reviewVideo.evaluate(v=>v.muted),false);
+    await continueButton.click();
+    await page.waitForFunction(()=>document.querySelector('[data-testid="folder-review-video"]')?.currentTime>0);
+    // A removed or changed exact selection is not an implicit decision to play a
+    // different video. External valid project edits are reflected with a paused source.
+    const alternate="media/videos/review-alternate.webm";
+    fs.copyFileSync(path.join(root,media),path.join(root,alternate));
+    const changedSelections=JSON.parse(preserved);changedSelections["review-last"]={file:alternate};put(base+"/selections.json",changedSelections);
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-testid="folder-review-video"]');return v?.currentSrc.includes("review-alternate.webm")&&v.paused;},{},{timeout:15000});
+    assert.match(await review.getByTestId("folder-review-current").innerText(),/第 4 段/);
+    put(base+"/selections.json",JSON.parse(preserved));
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-testid="folder-review-video"]');return v?.currentSrc.includes("review.webm")&&v.paused;},{},{timeout:15000});
+    await page.getByRole("dialog",{name:/连续预览当前分段/}).getByRole("button",{name:"Close"}).click();
+    await review.waitFor({state:"hidden"});
+    page.off("request",observe);
+    assert.deepEqual(writes,[]);assert.equal(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8"),preserved);
+    assert.match(await editor.inputValue(),/审片草稿不变/);
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,sentBefore);
     assert.deepEqual(errors,[]);
     console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");
 }finally{await browser?.close();await server?.close();if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}

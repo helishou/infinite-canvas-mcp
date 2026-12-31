@@ -82,18 +82,24 @@ Only a single verified node-selected identity per visible shot is eligible; expl
 After building the Canvas Agent package, use the installed `canvas` command (or `node canvas-agent/dist/canvas-cli.js` in a checkout). Uses the same Backend HTTP API and configured Backend token as the Agent.
 
 ```sh
+canvas capabilities
+canvas project find --title "My drama"
 canvas project inspect --drama <stable-drama-id>
 canvas project checkout --drama <stable-drama-id> --dir ./show [--episodes <episode-id>,<episode-id>]
 canvas episode inspect --episode <stable-episode-id>
 canvas episode checkout --episode <stable-episode-id> --dir ./ep06
 canvas diff ./ep06
 canvas apply ./ep06 --edit-only
+canvas refs review-context --episode <stable-episode-id>
+canvas refs review-apply --episode <stable-episode-id> --plan reviewed-edits.json --edit-only
 canvas episode preflight --episode <stable-episode-id>
 canvas episode results --episode <stable-episode-id>
 canvas episode review --episode <stable-episode-id>
 canvas episode submission --episode <stable-episode-id> --target <stable-segment-id>
 canvas episode render --episode <stable-episode-id>
 ```
+
+For semantic reference-conflict review and the exact edit plan format, use the [official Agent operation index](../docs/agent-operations/index.md) and [review workflow](../docs/agent-operations/review-reference-conflicts.md). The active author inspects the archived evidence and supplies text; the Backend does not call an extra model.
 
 Episode structure changes require a reviewed Backend plan. The preview resolves display numbers to stable formal Clip IDs; the apply command reads the saved plan and uses its hash and explicit operation ID. It cannot generate new media and will refuse stale or conflicting input. Recovery of an already-split episode uses the original stable episode ID and published version; locally generated destination takes are retained.
 

@@ -1,4 +1,5 @@
 import { FolderDeliveryPanel } from "./delivery-panel";
+import { FolderReviewPanel } from "./review-panel";
 import { FolderReferencePanel } from "./reference-panel";
 import { FolderBatchExecutionPanel } from "./batch-execution-panel";
 import { FolderExecutionPanel } from "./execution-panel";
@@ -28,6 +29,8 @@ export default function FolderProjectPage(){
     const [snapshot,setSnapshot]=useState<FolderSnapshot|null>(null),[drafts,setDrafts]=useState<Record<string,FolderDraft>>({});
     const [episode,setEpisode]=useState(""),[file,setFile]=useState(""),[clip,setClip]=useState("");
     const [ratio,setRatio]=useState(65);
+    const [reviewOpen,setReviewOpen]=useState(false);
+    const editingVideoRef=useRef<HTMLVideoElement>(null);
     const [busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
     const [readError,setReadError]=useState("");
     const [conflict,setConflict]=useState<FolderConflict|null>(null);
@@ -96,7 +99,7 @@ export default function FolderProjectPage(){
             if(backend!==getBackendUrl())throw Error(label("reopen"));
             storageKey.current=key;openedBackend.current=getBackendUrl();draftRef.current=saved??{};setDrafts(saved??{});
             setOpenedDirectory(next.directory);setDirectory(next.directory);try{localStorage.setItem(recentKey,next.directory);localStorage.setItem(resumeKey(backend),JSON.stringify({directory:next.directory,id:next.project.id}));}catch{}
-            setFile("");setClip("");setConflict(null);setReadError("");accept(next);setCreate(false);
+            setFile("");setClip("");setReviewOpen(false);setConflict(null);setReadError("");accept(next);setCreate(false);
         }catch(e){setError(errorText(e));}
         finally{busyRef.current=false;setBusy(false);}
     };
@@ -132,6 +135,10 @@ export default function FolderProjectPage(){
     const currentClip=clips.find(c=>c.id===clip)??clips[0],refs=snapshot?.references.find(r=>r.episodeId===episode&&r.clipId===currentClip?.id);
     const selected=currentClip&&ep?.selections[currentClip.id];
     const video=selected&&snapshot?folderMedia(snapshot,selected.file):undefined;
+    const reviewSlots=clips.map(c=>{
+        const selection=ep?.selections[c.id];
+        return {id:c.id,sceneId:c.sceneId,src:snapshot&&selection&&/\.(mp4|webm)$/i.test(selection.file)?folderMedia(snapshot,selection.file):undefined};
+    });
     const visibleFiles=snapshot?.files.filter(row=>row.file==="project.json"||row.file.startsWith("story/")||row.file.startsWith("assets/")||row.file.startsWith("episodes/"+episode+"/"))??[];
     const selectClip=(id:string)=>{setClip(id);setFile("episodes/"+episode+"/prompts/"+id+".md");};
     const sceneFile=currentClip?"episodes/"+episode+"/scenes/"+currentClip.sceneId+".json":"";
@@ -169,7 +176,7 @@ export default function FolderProjectPage(){
                 <h2 className="text-lg font-semibold">{snapshot.project.title}</h2><span className="truncate text-xs text-muted-foreground">{openedDirectory}</span>
                 <Tag color={Object.keys(drafts).length?"orange":"green"}>{label(Object.keys(drafts).length?"unsaved":"saved")} {Object.keys(drafts).length||""}</Tag>
                 <Select aria-label={label("episode")} value={episode||undefined} style={{minWidth:160}} options={snapshot.project.episodes.map(id=>({value:id,label:snapshot.episodes[id].title}))}
-                    onChange={id=>{setEpisode(id);setClip("");setFile("episodes/"+id+"/script.md");}}/>
+                    onChange={id=>{setReviewOpen(false);setEpisode(id);setClip("");setFile("episodes/"+id+"/script.md");}}/>
                 {ep&&<FolderBatchExecutionPanel key={JSON.stringify(["batch",snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} clips={clips.map((c,i)=>({id:c.id,title:(i+1)+" · "+c.sceneId+" · "+c.id}))} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
                 {ep&&<FolderDeliveryPanel key={JSON.stringify(["delivery",snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
             </div>
@@ -207,8 +214,9 @@ export default function FolderProjectPage(){
                 </section>} side={<aside className="min-w-0 space-y-3">
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Film className="size-4"/>{label("selectedVideo")}</h3>
-                        {video?<video key={video} controls preload="metadata" className="w-full rounded bg-black" src={video}/>:<div className="py-6 text-center text-sm text-muted-foreground">{label("noVideo")}</div>}
+                        {video?<video ref={editingVideoRef} key={video} controls playsInline preload="metadata" className="w-full rounded bg-black" src={video}/>:<div className="py-6 text-center text-sm text-muted-foreground">{label("noVideo")}</div>}
                         {video&&<p className="mt-1 text-xs text-muted-foreground">{label("selectionDetails")}</p>}
+                        {ep&&<Button size="small" className="!mt-2 !w-full" icon={<Film className="size-3.5"/>} disabled={busy||!!readError||!reviewSlots.some(row=>row.src)} onClick={()=>{editingVideoRef.current?.pause();setReviewOpen(true);}}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>}
                     </div>
                     {currentClip&&snapshot.continuity?.[episode]&&<section className="rounded-lg border border-border bg-card p-3 space-y-2" data-testid="folder-continuity">
                         <h3 className="font-semibold">{label("continuity")}</h3>
@@ -233,6 +241,7 @@ export default function FolderProjectPage(){
                 </aside>}/></div>
             </div>
         </div>:<div className="rounded-lg border border-border bg-card p-8 text-center text-muted-foreground">{label("intro")}</div>}
+        {reviewOpen&&ep&&<FolderReviewPanel key={JSON.stringify([snapshot?.project.id,episode])} slots={readError?reviewSlots.map(row=>({...row,src:undefined})):reviewSlots} title={ep.title} onClose={()=>setReviewOpen(false)}/>}
         <Modal open={create} title={label("new")} onCancel={()=>setCreate(false)} onOk={()=>void open(true)} okButtonProps={{disabled:!title.trim()||busy}} confirmLoading={busy}>
             <p className="mb-2 text-sm text-muted-foreground">{label("newHint")}</p><Input aria-label={label("title")} value={title} onChange={e=>setTitle(e.target.value)}/>
         </Modal>

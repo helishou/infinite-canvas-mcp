@@ -50,7 +50,7 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
-import { previewEpisodeReferenceRepair,applyEpisodeReferenceRepair,referenceRepairRequest,referenceRepairApply } from "../drama/episode-reference-repair.js";
+import { previewEpisodeReferenceRepair,applyEpisodeReferenceRepair,previewEpisodeAuthorReview,applyEpisodeAuthorReview,referenceRepairRequest,referenceRepairApply,referenceAuthorApply } from "../drama/episode-reference-repair.js";
 import { previewSceneReferenceBatch, sceneReferenceBatchRequest } from "../drama/scene-reference-batch.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { inspectDirectorVideo } from "../drama/director-visual-inspection.js";
@@ -1004,6 +1004,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         });
         router.post<Record<string,string>>(`${base}/reference-repair/apply`,(req,res)=>{
             try{res.json(applyEpisodeReferenceRepair(service,req.params.episodeId,referenceRepairApply.parse(req.body)));}catch(error){handle(res,error);}
+        });
+        router.post<Record<string,string>>(`${base}/reference-repair/review-context`,(req,res)=>{
+            try{res.json(previewEpisodeAuthorReview(service,req.params.episodeId,referenceRepairRequest.parse(req.body??{})));}catch(error){handle(res,error);}
+        });
+        router.post<Record<string,string>>(`${base}/reference-repair/author-apply`,(req,res)=>{
+            try{res.json(applyEpisodeAuthorReview(service,req.params.episodeId,referenceAuthorApply.parse(req.body)));}catch(error){handle(res,error);}
         });
     }
     router.get<Record<string, string>>(`${base}/reference-audit`, (req, res) => {

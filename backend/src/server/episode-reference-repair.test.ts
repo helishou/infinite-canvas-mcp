@@ -46,7 +46,7 @@ test("formal reference repair is previewed, exact, transactional, idempotent and
         character_registry:[{id:"actor-entity",name:"Actor"},{id:"other-entity",name:"Other"}],
         subject_registry:subjects,
         shots:Array.from({length:45},(_,i)=>({id:"shot-"+i,source_scene_id:"occurrence",scene_id:"old-room",timeline_id:"main",story_order:i,duration_frames:96,
-            visual:"Scene",camera:{framing:"MS"},referenceAuthority:"explicit",subject_usages:[usage("environment","state_context","environment"),usage("actor",i===0?"offscreen_voice":"visible","identity")],
+            visual:"Scene",camera:{framing:"MS"},...(i===6||i===7?{dialogues:[{speaker:"Actor",text:"原文对白"}]}:{}),referenceAuthority:"explicit",subject_usages:[usage("environment","state_context","environment"),usage("actor",i===0?"offscreen_voice":"visible","identity")],
             keyframes:[],utterance_refs:[]})),
         segments:Array.from({length:45},(_,i)=>({id:"formal-"+i,timeline_id:"main",shot_ids:["shot-"+i],mode:"Ref2VA"})),utterances:[]};
     const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},
@@ -83,10 +83,11 @@ test("formal reference repair is previewed, exact, transactional, idempotent and
     update("formal-5",{prompt:pending.prompt,productionClipProjection:pending.productionClipProjection,referenceBindings:[actor,room],referenceOrder:["actor","env"],resultStorageKey:"video:old",status:"success",results:[{storageKey:"video:old"}]});
     assert.ok(compileReferenceSubmission(db.getCanvasProject("canvas")!,get("formal-5")).issues.some(i=>i.code==="prompt_reference_identity_changed"));
     // Different identity: same position and bytes do not prove the old semantic reference.
-    const wrong={...original,referenceBindings:[{...room,id:"old-room",subjectId:"old-env",assetId:"asset-old-room",pictureBindingId:"old-room-picture"},actor],referenceOrder:["old-room","actor"]};
+    const fullPrompt=(description:string)=>`subject_definitions:\n<Subject 1> is the scene in <Picture 1>.\n<Subject 2> is the actor in <Picture 2>.\nsummary:\n${description}\nretention_analysis:\nNatural action.\ndetailed_description:\n[Shot 1] 0-4s - ${description} <Subject 2> (S1) says: <d>[Chinese]原文对白</d>\noverall_soundscape:\nQuiet room.\nnon_diegetic_music:\nN/A`;
+    const wrong={...original,prompt:fullPrompt("Old room <Picture 1> framing."),referenceBindings:[{...room,id:"old-room",subjectId:"old-env",assetId:"asset-old-room",pictureBindingId:"old-room-picture",storageKey:"image:old-room"},actor],referenceOrder:["old-room","actor"]};
     const changed={...wrong,referenceBindings:[room,actor],referenceOrder:["env","actor"]};
     const wrongPatch=referencePromptEditPatch(db.getCanvasProject("canvas")!,wrong,changed);
-    update("formal-6",{prompt:changed.prompt,referenceBindings:changed.referenceBindings,referenceOrder:changed.referenceOrder,...wrongPatch,productionClipProjection:{...wrongPatch.productionClipProjection,targetId:"formal-6"}});
+    for(const no of [6,7])update("formal-"+no,{prompt:changed.prompt,referenceBindings:changed.referenceBindings,referenceOrder:changed.referenceOrder,...wrongPatch,productionClipProjection:{...wrongPatch.productionClipProjection,targetId:"formal-"+no},sourceShotId:"shot-"+no,storyboardShots:[{id:"shot-"+no,duration:4}],resultStorageKey:"video:old",results:[{storageKey:"video:old"}],status:"success"});
     const post=async(action:string,body:unknown)=>{const r=await fetch(url.replace(/reference-audit$/,"reference-repair/"+action),{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
     const snapshot=state();
     const preview=await post("preview",{targetIds:["formal-5","formal-6"]});
@@ -118,4 +119,51 @@ test("formal reference repair is previewed, exact, transactional, idempotent and
     assert.equal(replay.replayed,true);assert.equal(replay.canvasRevision,saved.canvasRevision);
     const after=await post("preview",{targetIds:["formal-5","formal-6"]});
     assert.equal(after.data.rows[0].status,"unchanged");assert.equal(after.data.rows[1].status,"author_review");
+
+    // M8: one actual Backend snapshot, author-only edit scope (no background model),
+    // verified current and recorded old archives, actual CLI and transactional replay.
+    const reviewed=await cli(["refs","review-context","--episode","ep","--clips","formal-5,formal-6,formal-7"]);
+    assert.deepEqual(reviewed.rows.map((r:any)=>r.status),["unchanged","author_review","author_review"]);
+    assert.deepEqual(reviewed.rows.map((r:any)=>r.clipNumber),[6,7,8]);
+    assert.ok(reviewed.rows[1].authorBasis,JSON.stringify(reviewed.rows[1]));
+    assert.ok(reviewed.rows[2].authorBasis,JSON.stringify(reviewed.rows[2]));
+    assert.ok(reviewed.archives.some((a:any)=>a.storageKey==="image:old-room"&&a.sha256===files["image:old-room"].sha256&&a.verified));
+    assert.equal(reviewed.mediaSubmitted,false);assert.equal(reviewed.mediaAuthorized,false);
+    assert.equal(reviewed.rows[1].shots[0].source_scene_id,"occurrence");
+    const correction=fullPrompt("The current room <Picture 1> at eye level.").replace("<Subject 1> is the scene in <Picture 1>.","<Subject 1> is the current scene Room in <Picture 1>.");
+    const edits=reviewed.rows.slice(1).map((row:any)=>({targetId:row.targetId,basis:row.authorBasis,prompt:correction}));
+    assert.equal(reviewed.rows[1].dialogue[0].dialogues[0].text,"原文对白");
+    const frozen=state(),apply=(edits:any[])=>post("author-apply",{editOnly:true,edits});
+    assert.equal((await apply([edits[0],edits[0]])).status,400);assert.deepEqual(state(),frozen);
+    assert.equal((await post("author-apply",{edits})).status,400);
+    assert.equal((await apply([edits[0],{...edits[1],basis:"0".repeat(64)}])).status,409);
+    assert.deepEqual(state(),frozen);
+    assert.equal((await apply([edits[0],{...edits[1],prompt:changed.prompt+" Unrelated flourish."}])).status,400);
+    assert.deepEqual(state(),frozen);
+    assert.equal((await apply([edits[0],{...edits[1],prompt:correction.replace("Quiet room.","<d>[Chinese]新增台词</d>")}])).status,400);
+    assert.equal((await apply([edits[0],{...edits[1],prompt:correction.replace("原文对白","擅改台词")}])).status,400);
+    assert.deepEqual(state(),frozen);
+    fs.writeFileSync(files["image:old-room"].path,"tampered historical evidence");
+    assert.equal((await apply(edits)).status,409);assert.deepEqual(state(),frozen);
+    fs.writeFileSync(files["image:old-room"].path,"old-room-bytes");
+    fs.writeFileSync(files["image:room"].path,"tampered current evidence");
+    assert.equal((await apply(edits)).status,409);assert.deepEqual(state(),frozen);
+    fs.writeFileSync(files["image:room"].path,"room-bytes");
+    const authorPlan=path.join(tmp,"author-review.json");fs.writeFileSync(authorPlan,JSON.stringify({episodeId:"ep",edits}));
+    const applied=await cli(["refs","review-apply","--episode","ep","--plan",authorPlan,"--edit-only"]);
+    assert.equal(applied.repaired,2);assert.equal(applied.mediaSubmitted,false);assert.equal(applied.mediaAuthorized,false);
+    assert.equal(applied.canvasRevision,Number(frozen.project!.revision)+1);
+    for(const id of ["formal-6","formal-7"]){
+        assert.equal(get(id).prompt,correction);assert.equal(get(id).resultStorageKey,"video:old");
+        assert.deepEqual(get(id).results,[{storageKey:"video:old"}]);assert.equal(get(id).inputOutdated,true);
+    }
+    assert.deepEqual(state().episode,frozen.episode);assert.deepEqual(state().production,frozen.production);assert.deepEqual(state().tasks,frozen.tasks);assert.deepEqual(state().media,frozen.media);
+    assert.equal(state().tasks.length,0);
+    const untouched=(project:any)=>project.nodes.map((node:any)=>node.id!=="h3"?node:{...node,metadata:{...node.metadata,segments:node.metadata.segments.filter((clip:any)=>!["formal-6","formal-7"].includes(clip.productionClipProjection?.targetId))}});
+    assert.deepEqual(untouched(state().project),untouched(frozen.project));
+    assert.equal(get("formal-5").prompt,"The room <Picture 2>. Actor <Picture 1>. <d>Keep <Picture 1></d>");
+    const noChanges=state(),authorReplay=await cli(["refs","review-apply","--episode","ep","--plan",authorPlan,"--edit-only"]);
+    assert.equal(authorReplay.replayed,true);assert.equal(authorReplay.canvasRevision,applied.canvasRevision);assert.deepEqual(state(),noChanges);
+    const audited=await cli(["refs","audit","--episode","ep","--clips","formal-6,formal-7"]);
+    assert.equal(audited.summary.errorCount,0,JSON.stringify(audited));
 });

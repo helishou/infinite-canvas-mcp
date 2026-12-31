@@ -209,3 +209,33 @@ test("saved citation repair uses unique old identities, reports specific prose a
     const replaced={...unrelated,referenceBindings:[b,{...c,storageKey:a.storageKey}],referenceOrder:["Bert","Cora"]};
     assert.equal(previewReferenceCitationRepair({},replaced).status,"author_review");
 });
+
+test("semantic review evidence preserves recorded old identities, explicit current slots and never guesses archives",async()=>{
+    const {referenceCitationReviewEvidence}=await import("./reference-contract.js");
+    const first=clip("The room <Picture 1>.\n<Subject 1> is here.\n<d>Literal <Picture 1></d>",[{...a,role:"scene"},b]);
+    const updated=edit(first,[{...c,role:"scene"},b]);
+    const restored=JSON.parse(JSON.stringify(updated));
+    const evidence=referenceCitationReviewEvidence({},restored);
+    const picture=evidence.citations.find(c=>c.token==="<Picture 1>")!;
+    assert.equal(picture.original?.subjectId,a.subjectId);
+    assert.equal(picture.original?.pictureBindingId,a.pictureBindingId);
+    assert.deepEqual(picture.original?.archiveKeys,[a.storageKey]);
+    assert.deepEqual(picture.current?.referenceIds,[c.id]);
+    assert.deepEqual(picture.originalDestinations,[]);
+    const subject=evidence.citations.find(c=>c.token==="<Subject 1>")!;
+    assert.equal(subject.original?.subjectId,a.subjectId);
+    assert.deepEqual(subject.original?.archiveKeys,[a.storageKey]);
+    assert.equal(subject.current?.subjectId,c.subjectId);
+    assert.equal(evidence.references.find(r=>r.id===c.id)?.storageKey,c.storageKey);
+    // Old persisted Subject-only baseline has no archived image identity.
+    const subjectOnly=edit(clip("Follow <Subject 1>.",[a]),[c]);
+    delete subjectOnly.productionClipProjection.referencePromptBaseline.citations["<Subject 1>"].archiveKeys;
+    const legacy=referenceCitationReviewEvidence({},subjectOnly).citations[0];
+    assert.equal(legacy.original?.archiveEvidence,"unavailable");
+    assert.deepEqual(legacy.original?.archiveKeys,[]);
+    // A remote URL must not be surfaced as an archive location.
+    const urlOnly=edit(clip("See <Picture 1>.",[{...a,storageKey:"",url:"https://example.test/private?token=do-not-return"}]),[c]);
+    const urlEvidence=referenceCitationReviewEvidence({},urlOnly);
+    assert.equal(urlEvidence.citations[0].original?.archiveEvidence,"unavailable");
+    assert.ok(!JSON.stringify(urlEvidence).includes("do-not-return"));
+});

@@ -43,6 +43,7 @@ import { StudioQualityReview, type QualityCue, type QualitySlot } from "./studio
 import { studioEditorVisibleSegments } from "./studio-editor-filter";
 import { studioPromptDrafts } from "./studio-prompt-drafts";
 import { SegmentEditorSplit } from "./studio-segment-editor-layout";
+import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, type PreviewPlayback } from "./studio-preview-playback";
 import { StudioTakeComparison } from "./studio-take-comparison";
 import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
@@ -5995,7 +5996,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const videoRef = useRef<HTMLVideoElement>(null);
     // 视频播放器的进度按片源隔离；跨段 seek 只在目标片源 metadata 到齐之后执行。
     const [previewPosition, setPreviewPosition] = useState({ key: "", time: 0, duration: 0 });
-    const pendingSeekRef = useRef<{ key: string; seconds: number; duration: number; resume: boolean; playback?: {muted:boolean;volume:number;rate:number} } | null>(null);
+    const pendingSeekRef = useRef<{ key: string; seconds: number; duration: number; resume: boolean; playback?: PreviewPlayback } | null>(null);
+    const [resumeNeededKey,setResumeNeededKey] = useState("");
     const [followActiveShot, setFollowActiveShot] = useState(true);
     const previewListRef = useRef<HTMLDivElement>(null);
     const previewRowRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -6120,7 +6122,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const playerEvents = {
         onLoadStart: () => setBuffering(true),
         onWaiting: () => setBuffering(true),
-        onPlaying: () => setBuffering(false),
+        onPlaying: () => {setBuffering(false);setResumeNeededKey("");},
         onCanPlay: () => setBuffering(false),
         onError: () => setPlayerState({ key: playerKey, buffering: false, error: "视频加载失败，请检查网络或稍后重试" }),
     };
@@ -6133,8 +6135,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             pendingSeekRef.current = null;
             const start = duration && seek.duration ? seek.seconds * duration / seek.duration : seek.seconds;
             try { video.currentTime = Math.min(duration || Infinity, Math.max(0, start + 0.001)); } catch { /* 媒体不支持跳转 */ }
-            if (seek.playback) { video.muted = seek.playback.muted; video.volume = seek.playback.volume; video.playbackRate = seek.playback.rate; }
-            if (seek.resume) void video.play().catch(() => { /* 浏览器拒绝自动续播时保留已定位画面 */ });
+            if (seek.playback) restorePreviewPlayback(video,seek.playback);
+            if (seek.resume) void resumePreviewPlayback(video,() => {if(videoRef.current===video&&video.paused)setResumeNeededKey(key);});
         }
         const time = Number.isFinite(video.currentTime) ? video.currentTime : 0;
         setPreviewPosition(previous => previous.key === key && previous.time === time && previous.duration === duration ? previous : { key, time, duration });
@@ -6271,7 +6273,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     };
     // Preview only archived media; the next playable segment may be beyond a missing one.
     const nextPlayableClip = !previewFinal && clipPreview
-        ? slots.findIndex((clip, index) => index > activeClip && playablePreviewClip(clip)) : -1;
+        ? nextPlayablePreviewIndex(slots,activeClip,playablePreviewClip) : -1;
     const nextPlayableShot = nextPlayableClip >= 0
         ? previewTimeline.shots.find(shot => shot.segmentIndex === nextPlayableClip && Boolean(shot.clipKey)) : undefined;
     const seekPreviewShot = useCallback((shot: FinalPreviewShot, playNext = false) => {
@@ -6284,11 +6286,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         if (!key) return;
         const samePlayer = key === playerKey;
         const resume = !samePlayer && (playNext || (videoRef.current && !videoRef.current.paused) || pendingSeekRef.current?.resume === true);
-        if(!samePlayer)setQualityMedia(null);
+        if(!samePlayer){setResumeNeededKey("");setQualityMedia(null);}
         pendingSeekRef.current = {
             key, resume: Boolean(resume), seconds: seekInFinal ? shot.start : shot.clipStart,
             duration: seekInFinal ? previewTimeline.totalSec : shot.clipDuration,
-            playback: !samePlayer && videoRef.current ? {muted:videoRef.current.muted,volume:videoRef.current.volume,rate:videoRef.current.playbackRate} : undefined,
+            playback: !samePlayer && videoRef.current ? readPreviewPlayback(videoRef.current) : undefined,
         };
         setFollowActiveShot(true);
         if (previewFinalIsStale) setPreviewCurrentSegments(true);
@@ -6356,7 +6358,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const video = videoRef.current;
         if (!video) return;
         if (e.key === " ") {
-            if (video.paused) void video.play().catch(() => { /* 媒体未就绪时忽略 */ });
+            if (video.paused) void resumePreviewPlayback(video,()=>{if(videoRef.current===video&&video.paused)setResumeNeededKey(playerKey);});
             else video.pause();
         } else {
             const cap = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
@@ -6477,6 +6479,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     <p className="mt-2 text-xs">{STAGE_LABEL[ep.stage] || STAGE_LABEL.draft} · {rendering ? "正在合成成片…" : "当前分段暂无可播放的选片；已有历史成片可切换回看"}</p>
                                 </div>
                             )}
+                            {resumeNeededKey===playerKey&&playerKey&&!playerView.error&&<button type="button" className="absolute left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 rounded-md bg-black/80 px-3 py-2 text-sm font-medium text-white" data-studio-resume-preview
+                                onClick={()=>{const video=videoRef.current;if(video)void resumePreviewPlayback(video,()=>{if(videoRef.current===video&&video.paused)setResumeNeededKey(playerKey);});}}>
+                                {t("studioLayout.finalContinuePlayback")}
+                            </button>}
                             {playerView.error ? (
                                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 px-4 text-center text-xs text-rose-300" role="alert" data-studio-player-error>
                                     <AlertCircle className="size-6" aria-hidden />
@@ -6577,7 +6583,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         ) : null}
                         {hasArchivedFinal ? (
                             <button type="button" data-studio-preview-source-toggle
-                                onClick={() => {pendingSeekRef.current=null;setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
+                                onClick={() => {pendingSeekRef.current=null;setResumeNeededKey("");setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
                                 className="mt-2 inline-flex items-center rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>

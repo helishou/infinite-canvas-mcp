@@ -1,6 +1,6 @@
 import { normalizeEntityPrimaryMedia } from "./shared-asset-reference.js";
 import { savedReferencePromptIssues } from "./reference-prompt-edit.js";
-export { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, referencePromptEditPatch, referencePromptCorrectionPatch, previewReferenceCitationRepair, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline, type ReferenceCitationRepair } from "./reference-prompt-edit.js";
+export { storyboardCuesForAuthoredEdit, promptWithoutOwnedStoryboardCues, referencePromptEditPatch, referencePromptCorrectionPatch, previewReferenceCitationRepair, referenceCitationReviewEvidence, REFERENCE_PROMPT_IDENTITY_ISSUE, type ReferencePromptBaseline, type ReferenceCitationRepair } from "./reference-prompt-edit.js";
 export { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";

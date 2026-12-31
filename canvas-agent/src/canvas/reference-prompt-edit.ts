@@ -5,7 +5,7 @@ import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-
 
 type Clip = Record<string, unknown>;
 type Manifest = { references: CompiledReference[]; subjectMap: H3SubmissionSubject[]; legacyPromptPictureOrdinals?: Readonly<Record<string, number>> };
-type Citation = { id: string; use: string; formal?: string };
+type Citation = { id: string; use: string; formal?: string; archiveKeys?: string[] };
 /** Only used while a saved draft refers to a removed or reassigned identity. No copy of the editable prompt. */
 export type ReferencePromptBaseline = { version: 1; citations: Record<string, Citation>; generatedLegend?: string };
 type EditPatch = { storyboardPromptCues?: StoryboardCue[]; prompt?: string; productionClipProjection?: Clip; referencePromptBaseline?: ReferencePromptBaseline | null };
@@ -101,6 +101,58 @@ export type ReferenceCitationRepair = {
     moves:Array<{from:string;to:string;id:string}>;
     patch?:EditPatch;
 };
+
+/** Exact recorded archive references, never a remote URL or a path. Older
+ * baselines may lack this evidence; do not look up a newer cover to invent it. */
+function archiveKey(value: unknown): string | undefined {
+    if (typeof value !== "string" || value.length > 512 || /[\\/\x00-\x1f]/u.test(value)) return undefined;
+    return /^(?:image|video|audio|file):[^:]+$/u.test(value) ? value : undefined;
+}
+function tuple(value: unknown): unknown[] {
+    if (typeof value !== "string") return [];
+    try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+}
+const stringOrNull = (value: unknown) => typeof value === "string" && value ? value : null;
+function refsForSlot(manifest: Manifest, slot: Slot) {
+    if (slot.use !== "subject") return manifest.references.filter(ref => ref.id === slot.id);
+    const subject = manifest.subjectMap.find(row => row.ordinal === Number(slot.token.match(/^<Subject (\d+)>$/u)?.[1]));
+    return subject ? manifest.references.filter(ref => ref.mediaType === "image" && subject.pictures.includes(ref.ordinal)) : [];
+}
+function originalReviewEvidence(cue: Citation, prior: ReferencePromptBaseline) {
+    const kind = tuple(cue.use), formal = tuple(cue.formal), isSubject = cue.use === "subject";
+    // A historical Subject citation is not an image proof. Only link old
+    // Picture citations whose recorded owner is exactly the old Subject.
+    const related = isSubject ? Object.values(prior.citations).filter(row => tuple(row.use)[3] === cue.id) : [cue];
+    const archiveKeys = [...new Set([...(Array.isArray(cue.archiveKeys) ? cue.archiveKeys : []), archiveKey(formal[6]),
+        ...related.flatMap(row => [...(Array.isArray(row.archiveKeys) ? row.archiveKeys : []), archiveKey(tuple(row.formal)[6])])]
+        .map(archiveKey).filter((key): key is string => !!key))].sort();
+    return {id:cue.id,slotKind:isSubject?"subject" as const:kind.length===8?"media" as const:"unknown" as const,
+        subjectId:isSubject?cue.id:stringOrNull(kind[3]),pictureBindingId:stringOrNull(kind[4]),assetId:stringOrNull(kind[6]),
+        sourceNodeId:stringOrNull(kind[7]),role:stringOrNull(kind[1]),usage:stringOrNull(kind[2]),
+        picturePurpose:Array.isArray(kind[5])?kind[5].filter((item):item is string=>typeof item==="string"):[],
+        groupOutfit:Array.isArray(kind[6])&&kind[6].length===2&&kind[6].every(item=>typeof item==="string")?kind[6] as string[]:null,archiveKeys,
+        archiveEvidence:archiveKeys.length?"recorded" as const:"unavailable" as const};
+}
+
+/** A semantic reviewer sees the recorded historical binding, the actual
+ * current token mapping, and any uniquely proven old destination separately.
+ * Neither an occupied ordinal nor a repeated picture is an identity match. */
+export function referenceCitationReviewEvidence(project:Clip,clip:Clip) {
+    const manifest=compileReferenceSubmission(project,clip),live=slots(manifest),prior=saved(clip);
+    const check=previewReferenceCitationRepair(project,clip);
+    const citations=check.conflicts.map(({token,reason})=>{
+        const cue=token&&prior?.citations[token],slot=token?atToken(live,token):undefined;
+        const refs=slot?refsForSlot(manifest,slot):[];
+        const uniqueDestination=cue?destination(live,cue):undefined;
+        return {token,reason,original:cue&&prior?originalReviewEvidence(cue,prior):null,
+            current:slot?{slotId:slot.id,subjectId:slot.use==="subject"?slot.id:stringOrNull(tuple(slot.use)[3]),
+                referenceIds:refs.map(ref=>ref.id)}:null,
+            originalDestinations:uniqueDestination?[uniqueDestination.token]:[]};
+    });
+    return {citations,subjects:manifest.subjectMap,
+        references:manifest.references.map(({id,assetId,ordinal,token,role,usage,mediaType,subjectId,pictureBindingId,picturePurpose,sourceNodeId,groupId,outfitId,storageKey,label})=>
+            ({id,assetId,ordinal,token,role,usage,mediaType,subjectId,pictureBindingId,picturePurpose,sourceNodeId,groupId,outfitId,storageKey:archiveKey(storageKey)??null,label}))};
+}
 /** Recover a saved citation only when the original identity has a unique live
  * destination. Do not infer a new scene/character from an equal ordinal,
  * image bytes, or a user-facing name. Preserve authored text and dialogue. */
@@ -215,8 +267,10 @@ function rebaseAuthorCitations(project: Clip, previous: Clip, next: Clip): EditP
         if (witness) citations[token] = witness;
         else if (old) {
             const { id, use, formal } = old;
+            const archiveKeys=[...new Set(refsForSlot(before,old).map(ref=>archiveKey(ref.storageKey)).filter((key):key is string=>!!key))].sort();
             // Only an originally unique formal identity can witness a physical row remint.
-            citations[token] = { id, use, ...(formal && oldSlots.filter(s => s.formal === formal).length === 1 ? { formal } : {}) };
+            citations[token] = { id, use, ...(formal && oldSlots.filter(s => s.formal === formal).length === 1 ? { formal } : {}),
+                ...(archiveKeys.length?{archiveKeys}:{}) };
         }
     });
     const moves = new Map<string, string>();

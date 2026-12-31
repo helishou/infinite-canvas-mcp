@@ -12,8 +12,8 @@ export async function checkStudioFinal(page, origin, theme) {
     try {
         const file = path.join(dir, "clip.webm");
         // Use a seekable file rather than a pipe, so WebM writes its 5s duration into the header.
-        execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=5",
-            "-vf", "drawbox=c=red:w=iw:h=ih:t=fill:enable='eq(n,39)'", "-c:v", "libvpx", "-threads", "1", file]);
+        execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=5", "-f", "lavfi", "-i", "sine=frequency=480:sample_rate=48000:duration=4.98",
+            "-vf", "drawbox=c=red:w=iw:h=ih:t=fill:enable='eq(n,39)'", "-c:v", "libvpx", "-c:a", "libopus", "-b:a", "24k", "-threads", "1", file]);
         media = readFileSync(file);
         opening = execFileSync("ffmpeg", ["-v","error","-i",file,"-frames:v","1","-threads","1","-c:v","png","-f","image2pipe","pipe:1"]);
     } finally {
@@ -263,9 +263,26 @@ export async function checkStudioFinal(page, origin, theme) {
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
     // Seek near actual end and let the real media play through the gap to segment 3.
-    await panel.locator("[data-studio-player] video").evaluate(async el=>{el.muted=true;el.currentTime=el.duration-0.15;await el.play();});
-    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused;});
-    await panel.locator("[data-studio-player] video").evaluate(el=>el.pause());
+    const continuousVideo=panel.locator("[data-studio-player] video");
+    await continuousVideo.evaluate(el=>{el.muted=false;el.volume=.37;el.playbackRate=1.25;el.currentTime=el.duration-0.15;});
+    // Deliberate user keyboard gesture on an actual review control; audible tone
+    // fixture exercises policy behavior as well as native video decode.
+    await panel.locator('[data-studio-shot-note="1"]').press("Space");
+    const continuePreview=panel.locator('[data-studio-resume-preview]');
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&(!v.paused||document.querySelector('[data-studio-resume-preview]'));});
+    if(await continuePreview.isVisible())await continuePreview.click();
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&!v.muted&&v.volume===.37&&v.playbackRate===1.25;});
+    await continuousVideo.evaluate(el=>el.pause());
+    // Deterministic policy rejection on the destination element must expose
+    // Continue rather than silently leave a paused frame (never force mute).
+    await row(1).locator("[data-studio-preview-action]").click();await expectShot(1,"video:first",0);
+    await continuousVideo.evaluate(el=>{el.muted=false;el.currentTime=el.duration-.15;});
+    await page.evaluate(()=>{const play=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=function(){if(decodeURIComponent(this.currentSrc).includes('video:third')){HTMLMediaElement.prototype.play=play;return Promise.reject(new DOMException('Fixture autoplay blocked','NotAllowedError'));}return play.call(this);};});
+    await panel.locator('[data-studio-shot-note="1"]').press("Space");
+    await continuePreview.waitFor();assert.equal(await continuousVideo.evaluate(el=>el.muted),false);
+    await continuePreview.click();
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&v.currentTime>0;});
+    await continuousVideo.evaluate(el=>el.pause());
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1,"video:first",0);
     assert.deepEqual(concat,[],"continuous playback does not create an MP4");

@@ -154,3 +154,40 @@ test("split preview resolves formal Clip numbers and apply sends the exact revie
     await assert.rejects(runCanvasCli(["episode","split-preview","--episode","ep","--after","2,2"]),/strictly increasing/);
     assert.equal(requests.length,3);
 });
+
+test("project discovery and semantic review CLI group exact identities, preserve evidence and send one scoped edit-only apply",async t=>{
+    const {runCanvasCli}=await import("./canvas-cli.js");
+    const {mkdtempSync,writeFileSync,rmSync}=await import("node:fs");const {tmpdir}=await import("node:os");const {join}=await import("node:path");
+    const requests:Array<{url:string;body?:unknown}>=[];const basis="a".repeat(64),digest="b".repeat(64);
+    const evidence=(physical:string,assetId="new-room")=>({references:[{id:physical,assetId,ordinal:1,token:"<Picture 1>",role:"scene",usage:"reference",mediaType:"image",subjectId:assetId,pictureBindingId:"binding-"+assetId,picturePurpose:["environment"],storageKey:"image:"+assetId,label:assetId}],subjects:[],citations:[{
+        token:"<Picture 1>",original:{id:"old-slot-"+physical,slotKind:"media",subjectId:"old-room",pictureBindingId:"old-binding",assetId:"old-room",sourceNodeId:null,role:"scene",usage:"reference",picturePurpose:["environment"],archiveKeys:["image:old-room"],archiveEvidence:"recorded"},current:{slotId:physical,subjectId:assetId,referenceIds:[physical]},originalDestinations:[],reason:"No unique original identity in current manifest"}]});
+    const archive={storageKey:"image:old-room",sha256:digest,mimeType:"image/png",verified:true};
+    const rows=["clip-A","clip-B","clip-C","clip-D","clip-E"].map((id,i)=>({targetId:id,status:"author_review",clipNumber:i+1,authorBasis:basis,prompt:"Original <Picture 1>. <d>Keep it.</d>",
+        citationEvidence:evidence("live"+i,i<2?"new-room":"different-room"),archives:[archive,{...archive,storageKey:i<2?"image:new-room":"image:different-room"}],dialogue:["Keep it."]}));
+    for (const row of rows.slice(3)) {row.citationEvidence.citations[0].original.archiveEvidence="unavailable";row.citationEvidence.citations[0].original.archiveKeys=[];}
+    const server=http.createServer(async(req,res)=>{
+        const parts:Buffer[]=[];for await(const part of req)parts.push(part as Buffer);
+        const body=parts.length?JSON.parse(Buffer.concat(parts).toString()):undefined; requests.push({url:req.url!,body});
+        res.setHeader("Content-Type","application/json");
+        if(req.url?.startsWith("/drama/projects/search?")){res.end(JSON.stringify({ok:true,matches:[{dramaId:"drama",episodeId:"ep",episodeNumber:7,dramaName:"万妖姬录传"}],hasMore:false}));return;}
+        if(req.url?.endsWith("/review-context")){res.end(JSON.stringify({ok:true,episodeId:"ep",canvasId:"canvas",revision:3,canvasRevision:5,rows,mediaSubmitted:false,mediaAuthorized:false}));return;}
+        res.end(JSON.stringify({ok:true,episodeId:"ep",repaired:1,targets:[{targetId:"clip-A",nodeId:"node",segmentId:"physical",promptHash:basis}],mediaSubmitted:false,mediaAuthorized:false}));
+    });server.listen(0,"127.0.0.1");await once(server,"listening");
+    const original=process.env.INFINITE_CANVAS_BACKEND_URL,token=process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_URL="http://127.0.0.1:"+(server.address() as any).port;process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    const dir=mkdtempSync(join(tmpdir(),"review-cli-"));t.after(()=>{server.closeAllConnections();server.close();rmSync(dir,{recursive:true,force:true});if(original===undefined)delete process.env.INFINITE_CANVAS_BACKEND_URL;else process.env.INFINITE_CANVAS_BACKEND_URL=original;if(token===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;});
+    const found=await runCanvasCli(["project","find","--title","万妖姬录传"]) as any;
+    assert.equal(found.matches[0].episodeId,"ep");assert.equal(new URL(requests[0].url,"http://local").searchParams.get("keyword"),"万妖姬录传");
+    const result=await runCanvasCli(["refs","review-context","--episode","ep"]) as any;
+    assert.equal(requests.length,2);assert.equal(requests[1].url,"/drama/episodes/ep/production/reference-repair/review-context");assert.deepEqual(requests[1].body,{});
+    assert.equal(result.groups.length,4);assert.deepEqual(result.groups[0].targets.map((r:any)=>r.targetId),["clip-A","clip-B"]);
+    assert.equal(result.archives.length,3);assert.equal(result.archives[0].fetch.sha256,digest);
+    assert.deepEqual(result.rows[0].dialogue,["Keep it."]);assert.equal(result.rows.length,5);
+    const file=join(dir,"review.json"),plan={episodeId:"ep",edits:[{targetId:"clip-A",basis,prompt:"Corrected <Picture 1>. <d>Keep it.</d>"}]};
+    writeFileSync(file,JSON.stringify(plan));
+    await assert.rejects(runCanvasCli(["refs","review-apply","--episode","ep","--plan",file]),/edit-only/);
+    await assert.rejects(runCanvasCli(["refs","review-apply","--episode","different","--plan",file,"--edit-only"]),/exact episode/);
+    assert.equal(requests.length,2);
+    await runCanvasCli(["refs","review-apply","--episode","ep","--plan",file,"--edit-only"]);
+    assert.equal(requests.length,3);assert.equal(requests[2].url,"/drama/episodes/ep/production/reference-repair/author-apply");assert.deepEqual(requests[2].body,{editOnly:true,edits:plan.edits});
+});
