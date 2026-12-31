@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
-import {hashFolderFile, readFolderProject, resolveFolderPath} from "./folder-project.js";
+import {hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
+import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
+import {canonicalProduction} from "./production-canonical.js";
 
 export type FolderFileChange = {path:string;beforeSha256:string;after:string};
 export type FolderEditPlan = {
@@ -10,6 +12,7 @@ export type FolderEditPlan = {
     inputs:Record<string,string>;
     changes:FolderFileChange[];
     id:string;
+    readPaths?:string[];
 };
 export type FolderApplyResult = {
     planId:string;
@@ -54,7 +57,7 @@ function canonicalInputs(inputs:Readonly<Record<string,string>>) {
 /** Build the immutable plan from the bytes actually observed at preview time.
  * The content ID detects accidental changes to the reviewed plan; it is not
  * an authorization token. The caller must constrain the requested operation. */
-export function buildFolderEditPlan(inputs:Readonly<Record<string,string>>,changes:readonly PlanChange[]):FolderEditPlan {
+export function buildFolderEditPlan(inputs:Readonly<Record<string,string>>,changes:readonly PlanChange[],scope?:{readPaths:readonly string[]}):FolderEditPlan {
     const snapshot=canonicalInputs(inputs);
     if(!Array.isArray(changes))throw new Error("Invalid folder changes");
     const seen=new Set<string>(),next:FolderFileChange[]=[];
@@ -70,20 +73,22 @@ export function buildFolderEditPlan(inputs:Readonly<Record<string,string>>,chang
     }
     // Multi-file changes are committed through a recoverable journal below;
     // single-file plans keep the same direct atomic-rename path.
-    const payload={version:1 as const,inputs:snapshot,changes:next};
+    const readPaths=scope&&[...new Set(["project.json",...scope.readPaths,...next.map(c=>c.path)])].sort();
+    if(readPaths?.some(file=>!Object.hasOwn(snapshot,file)))throw Error("Scoped read path is absent from preview");
+    const payload={version:1 as const,inputs:snapshot,changes:next,...(readPaths?{readPaths}:{})};
     return {...payload,id:sha(JSON.stringify(payload))};
 }
 
 function verifiedPlan(value:FolderEditPlan):FolderEditPlan {
     if(!value||value.version!==1||!hex(value.id)||!Array.isArray(value.changes)||
         value.changes.some(change=>!change||!hex(change.beforeSha256)))throw new Error("Invalid folder edit plan");
-    const plan=buildFolderEditPlan(value.inputs,value.changes);
+    const plan=buildFolderEditPlan(value.inputs,value.changes,value.readPaths===undefined?undefined:{readPaths:value.readPaths});
     if(plan.id!==value.id||plan.changes.length!==value.changes.length)throw new Error("Folder edit plan digest mismatch");
     return plan;
 }
 
-function mismatches(actual:Readonly<Record<string,string>>,expected:Readonly<Record<string,string>>):string[] {
-    return [...new Set([...Object.keys(actual),...Object.keys(expected)])].filter(file=>
+function mismatches(actual:Readonly<Record<string,string>>,expected:Readonly<Record<string,string>>,readPaths?:readonly string[]):string[] {
+    return (readPaths??[...new Set([...Object.keys(actual),...Object.keys(expected)])]).filter(file=>
         !Object.hasOwn(actual,file)||!Object.hasOwn(expected,file)||actual[file]!==expected[file]
     ).sort();
 }
@@ -107,13 +112,30 @@ function fsyncDirectory(dir:string) {
     try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
 }
 
-function withFolderLock<T>(root:string,planId:string,work:()=>T):T {
+export function withFolderLock<T>(root:string,planId:string,work:()=>T):T {
     const dir=checkedTransactionDir(root),lock=path.join(dir,"edit.lock");
     let fd:number;
-    try{fd=fs.openSync(lock,"wx",0o600);}
-    catch(error){
-        if((error as NodeJS.ErrnoException).code==="EEXIST")throw new Error("Folder edit is locked by another writer or interrupted session (.canvas/transactions/edit.lock). Verify the writer has stopped before removing a stale lock.");
-        throw error;
+    const deadline=Date.now()+15_000;
+    let unidentifiedSince=0;
+    for(;;){
+        try{fd=fs.openSync(lock,"wx",0o600);break;}
+        catch(error){
+            if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;
+            // Wait only for an identified cooperating writer, never break an
+            // interrupted lock. The bounded wait is outside the critical section.
+            let active=false;
+            try{
+                const owner=JSON.parse(fs.readFileSync(lock,"utf8"));
+                if(owner.host===os.hostname()&&Number.isInteger(owner.pid)&&owner.pid>0){
+                    try{process.kill(owner.pid,0);active=true;}catch(e){active=(e as NodeJS.ErrnoException).code==="EPERM";}
+                }
+            }catch{/* lock may still be being written; retry briefly below */}
+            if(!fs.existsSync(lock)){unidentifiedSince=0;continue;}
+            if(active)unidentifiedSince=0;
+            else if(!unidentifiedSince)unidentifiedSince=Date.now();
+            if(Date.now()>=deadline||unidentifiedSince&&Date.now()-unidentifiedSince>=1000)throw new Error("Folder edit is locked by another writer or interrupted session (.canvas/transactions/edit.lock). Verify the writer has stopped before removing a stale lock.");
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+        }
     }
     const owned=fs.fstatSync(fd);
     try{
@@ -162,7 +184,7 @@ type FolderJournal = {
 };
 type FolderReceipt = {
     version:1; planId:string; projectId:string; status:"applied"|"already-applied"|"no-changes";
-    writes:number; postHashes:Record<string,string>; completedAt:string; mediaSubmitted:false;
+    writes:number; postHashes:Record<string,string>; completedAt:string; mediaSubmitted:false; readPaths?:string[];
 };
 function writeAtomicFile(dir:string,name:string,content:string) {
     const target=path.join(dir,name),temp=path.join(dir,"."+name+"."+randomUUID()+".tmp");
@@ -188,6 +210,28 @@ export function pendingFolderJournals(root:string) {
     const dir=checkedTransactionDir(root);
     return fs.readdirSync(dir).filter(name=>/^journal-[a-f0-9]{64}\.json$/.test(name)).map(name=>name.slice(8,-5));
 }
+/** A caller-supplied receipt must never alias an authored source, archive,
+ * or an unrelated user's file. Reject links at every parent component and
+ * only replace an existing receipt for the same plan. */
+function checkedReceiptPath(root:string,receiptFile:string,planId:string){
+    const file=path.resolve(receiptFile),dir=path.dirname(file);
+    const relative=path.relative(path.resolve(root),file);
+    if(!relative.startsWith(".."+path.sep)&&relative!==".."&&!path.isAbsolute(relative)&&file!==path.join(checkedTransactionDir(root),"receipt-"+planId+".json"))
+        throw Error("Receipt path must not target a project source or archive");
+    for(let ancestor=dir;;ancestor=path.dirname(ancestor)){
+        const stat=fs.lstatSync(ancestor);
+        if(!stat.isDirectory()||stat.isSymbolicLink())throw Error("Unsafe receipt directory");
+        if(path.dirname(ancestor)===ancestor)break;
+    }
+    const existing=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(existing){
+        if(!existing.isFile()||existing.isSymbolicLink()||existing.nlink!==1)throw Error("Unsafe receipt file");
+        let receipt:FolderReceipt;
+        try{receipt=JSON.parse(fs.readFileSync(file,"utf8"));}catch{throw Error("Receipt path already contains unrelated data");}
+        if(receipt.version!==1||receipt.planId!==planId||receipt.mediaSubmitted!==false)throw Error("Receipt path already contains unrelated data");
+    }
+    return file;
+}
 /** Use exact project hashes and a fully validated prospective file set. No
  * runtime/back-end dependency, no generation, no mutation of historical media.
  * Cooperating writers serialize their actual edits; uncooperative editors
@@ -196,28 +240,29 @@ export function pendingFolderJournals(root:string) {
  * interrupted commit can be resumed or rejected without half-applied state. */
 export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile?:string):FolderApplyResult {
     const plan=verifiedPlan(input),changes=plan.changes;
+    if(receiptFile)receiptFile=checkedReceiptPath(root,receiptFile,plan.id);
     const afterHashes={...plan.inputs};
     for(const change of changes)afterHashes[change.path]=sha(change.after);
     const result=(status:FolderApplyResult["status"],writes=0,projectId=""):FolderApplyResult=>{
-        const receipt:FolderReceipt={version:1,planId:plan.id,projectId,status,writes,postHashes:afterHashes,completedAt:new Date().toISOString(),mediaSubmitted:false};
-        if(receiptFile)fs.writeFileSync(receiptFile,JSON.stringify(receipt,null,2)+"\n");
+        const receipt:FolderReceipt={version:1,planId:plan.id,projectId,status,writes,postHashes:plan.readPaths?Object.fromEntries(plan.readPaths.map(file=>[file,afterHashes[file]])):afterHashes,completedAt:new Date().toISOString(),mediaSubmitted:false,...(plan.readPaths?{readPaths:plan.readPaths}:{})};
+        if(receiptFile){const file=checkedReceiptPath(root,receiptFile,plan.id);writeAtomicFile(path.dirname(file),path.basename(file),JSON.stringify(receipt,null,2)+"\n");}
         return {planId:plan.id,status,writes,mediaSubmitted:false};
     };
+    return withFolderLock(root,plan.id,()=>{
+        const pending=pendingFolderJournals(root).filter(id=>id!==plan.id);
+        if(pending.length)throw new Error("An unfinished folder transaction exists; resume or inspect journal "+pending[0]+" before editing");
     if(!changes.length){
-        const stale=mismatches(readFolderProject(root).inputHashes,plan.inputs);
+        const stale=mismatches(readFolderProject(root).inputHashes,plan.inputs,plan.readPaths);
         if(stale.length)throw new FolderEditConflict(stale);
         return result("no-changes",0,readFolderProject(root).project.id);
     }
     const allDone=changes.every(change=>hashFolderFile(root,change.path)===afterHashes[change.path]);
     if(allDone&&!readJournal(root,plan.id)){
-        const changed=mismatches(readFolderProject(root).inputHashes,afterHashes);
+        const changed=mismatches(readFolderProject(root).inputHashes,afterHashes,plan.readPaths);
         if(changed.length)throw new FolderEditConflict(changed);
         return result("already-applied",0,readFolderProject(root).project.id);
     }
-    return withFolderLock(root,plan.id,()=>{
         const existing=readJournal(root,plan.id);
-        const others=pendingFolderJournals(root).filter(id=>id!==plan.id);
-        if(others.length)throw new Error("An unfinished folder transaction exists; resume or inspect journal "+others[0]+" before editing");
         const dir=checkedTransactionDir(root),journalFile=journalPath(root,plan.id);
         const backupDir=path.join(dir,"backup-"+plan.id);
         let journal:FolderJournal;
@@ -226,6 +271,14 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
             if(current.project.id!==existing.projectId)throw new Error("Folder transaction journal belongs to a different project");
             const expected=existing.changes.map(change=>change.path).sort();
             if(JSON.stringify(expected)!==JSON.stringify(changes.map(change=>change.path).sort()))throw new Error("Folder transaction journal does not match the reviewed plan");
+            const currentExpected={...plan.inputs};
+            for(const change of changes){
+                const actual=current.inputHashes[change.path],after=sha(change.after);
+                if(actual===after)currentExpected[change.path]=after;
+                else if(actual!==change.beforeSha256||existing.completed.includes(change.path))throw new FolderEditConflict([change.path]);
+            }
+            const stale=mismatches(current.inputHashes,currentExpected,plan.readPaths);
+            if(stale.length)throw new FolderEditConflict(stale);
             journal=existing;
         }else{
             // Validate the proposed poststate against all unchanged dependencies
@@ -233,12 +286,15 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
             const overrides:Record<string,string>={};
             for(const change of changes)overrides[change.path]=change.after;
             const prospective=readFolderProject(root,{textOverrides:overrides});
-            const changed=mismatches(prospective.inputHashes,afterHashes);
+            const changed=mismatches(prospective.inputHashes,afterHashes,plan.readPaths);
             if(changed.length)throw new FolderEditConflict(changed);
-            const current=readFolderProject(root);
+            const current=readFolderProject(root,{includeSourceFiles:true});
+            const stale=mismatches(current.inputHashes,plan.inputs,plan.readPaths);
+            if(stale.length)throw new FolderEditConflict(stale);
             for(const change of changes){
                 if(current.inputHashes[change.path]!==change.beforeSha256)throw new FolderEditConflict([change.path]);
             }
+            recordFolderEditSnapshot(root,current,{kind:"before",operationId:plan.id});
             fs.mkdirSync(backupDir,{recursive:true,mode:0o700});
             for(const change of changes){
                 const backup=path.join(backupDir,change.path.replaceAll("/","__"));
@@ -260,8 +316,10 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
             journal.completed.push(change.path);
             writeAtomicFile(dir,path.basename(journalFile),JSON.stringify(journal,null,2)+"\n");
         }
-        const finalHashes=mismatches(readFolderProject(root).inputHashes,afterHashes);
+        const final=readFolderProject(root,{includeSourceFiles:true});
+        const finalHashes=mismatches(final.inputHashes,afterHashes,plan.readPaths);
         if(finalHashes.length)throw new FolderEditConflict(finalHashes);
+        recordFolderEditSnapshot(root,final,{kind:"after",operationId:plan.id});
         fs.rmSync(journalFile,{force:true});
         fs.rmSync(backupDir,{recursive:true,force:true});
         return result(writes===0&&!existing?"already-applied":"applied",writes,journal.projectId);
@@ -274,7 +332,7 @@ export function verifyFolderEditReceipt(root:string,receipt:unknown) {
     const value=receipt as FolderReceipt;
     if(!value||value.version!==1||!hex(value.planId)||!value.postHashes||typeof value.postHashes!=="object")throw new Error("Invalid folder edit receipt");
     const actual=readFolderProject(root).inputHashes;
-    const diverged=mismatches(actual,value.postHashes);
+    const diverged=mismatches(actual,value.postHashes,value.readPaths);
     return {planId:value.planId,ok:!diverged.length,diverged,mediaSubmitted:false as const};
 }
 
@@ -288,27 +346,74 @@ export function createFolderEditPlan(root:string,inputPaths:readonly string[],ch
 }
 export {hashFolderFile};
 
-/** Select a verified local video through the existing single-file writer.
- * Selections may introduce/remove media dependencies, unlike a normal text
- * edit. Revalidate the actual prestate under the same lock and verify every
- * prospective dependency, including the selected digest, before replacing it. */
-export function selectFolderVideo(root:string,episodeId:string,clipId:string,selection:{file:string;sha256:string;takeId?:string},expectedSelectionHash:string,expectedProjectId:string){
-    if(!hex(expectedSelectionHash)||!hex(selection.sha256))throw Error("Invalid selection basis");
+/** Clip-level CAS token, independent of unrelated clips and JSON formatting.
+ * Include the actual selected digest even for legacy entries lacking sha256. */
+export function folderSelectionVersion(project:FolderProject,episodeId:string,clipId:string):string {
+    const episode=project.episodes[episodeId];
+    if(!episode||!Object.hasOwn(episode.prompts,clipId))throw Error("Selection target no longer exists");
+    const selected=episode.selections[clipId];
+    return sha(canonicalProduction([project.project.id,episodeId,clipId,selected??null,selected?project.inputHashes[selected.file]??null:null]));
+}
+
+export type FolderSelectionBasis = string | {selectionVersion:string;selectionHash?:string};
+export function selectFolderVideo(root:string,episodeId:string,clipId:string,selection:{file:string;sha256:string;takeId?:string},basis:FolderSelectionBasis,expectedProjectId:string,
+    preservePrevious?:(project:FolderProject)=>unknown){
+    if(!hex(typeof basis==="string"?basis:basis.selectionVersion)||!hex(selection.sha256))throw Error("Invalid selection basis");
     const relative="episodes/"+episodeId+"/selections.json";
     if(!isEditableFolderSource(relative)||!/^media\/videos\//.test(selection.file))throw Error("Invalid selection target");
+    const operationId=sha(canonicalProduction([expectedProjectId,episodeId,clipId,selection,basis]));
     return withFolderLock(root,"selection:"+clipId,()=>{
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists; resume it before editing");
         const project=readFolderProject(root,{includeSourceFiles:true});
         if(project.project.id!==expectedProjectId||!Object.hasOwn(project.episodes,episodeId)||!Object.hasOwn(project.episodes[episodeId].prompts,clipId))throw Error("Selection target no longer exists");
+        if(hashFolderFile(root,selection.file)!==selection.sha256)throw Error("Selected media changed");
         const old=project.episodes[episodeId].selections[clipId];
-        if(old?.file===selection.file&&old.sha256===selection.sha256&&old.takeId===selection.takeId)return {writes:0};
-        if(project.inputHashes[relative]!==expectedSelectionHash)throw new FolderEditConflict([relative]);
+        if(old?.file===selection.file&&old.sha256===selection.sha256&&old.takeId===selection.takeId){
+            const snapshots=listFolderEditSnapshots(root).filter(s=>s.operationId===operationId);
+            if(snapshots.some(s=>s.kind==="before")&&!snapshots.some(s=>s.kind==="after")){
+                recordFolderEditSnapshot(root,project,{kind:"after",operationId});
+            }
+            return {writes:0};
+        }
+        const before=project.inputHashes[relative];
+        if(typeof basis==="string"?before!==basis:folderSelectionVersion(project,episodeId,clipId)!==basis.selectionVersion)throw new FolderEditConflict([relative+"#"+clipId]);
         const next=JSON.stringify({...project.episodes[episodeId].selections,[clipId]:selection},null,2)+"\n";
         const prospective=readFolderProject(root,{textOverrides:{[relative]:next}});
-        for(const [file,digest] of Object.entries(project.inputHashes)){
-            if(file!==relative&&Object.hasOwn(prospective.inputHashes,file)&&prospective.inputHashes[file]!==digest)throw new FolderEditConflict([file]);
-        }
         if(prospective.inputHashes[selection.file]!==selection.sha256)throw Error("Selected media changed");
-        replaceFolderSource(root,{path:relative,beforeSha256:expectedSelectionHash,after:next});
+        recordFolderEditSnapshot(root,project,{kind:"before",operationId});
+        preservePrevious?.(project);
+        replaceFolderSource(root,{path:relative,beforeSha256:before,after:next});
+        const final=readFolderProject(root,{includeSourceFiles:true});
+        recordFolderEditSnapshot(root,final,{kind:"after",operationId});
         return {writes:1};
+    });
+}
+
+/** Publish a checkpoint from a validated caller snapshot without rereading
+ * or hashing media while holding the cooperative authoring lock. */
+export function checkpointFolderEditSnapshot(root:string,project:FolderProject,operator?:string){
+    return withFolderLock(root,"checkpoint",()=>{
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists; resume it before checkpointing");
+        if(!project.sourceFiles)throw Error("Validated source files required");
+        for(const [file,text] of Object.entries(project.sourceFiles)){
+            if(isEditableFolderSource(file)&&hashFolderFile(root,file)!==sha(text))throw new FolderEditConflict([file]);
+        }
+        // Parse all current source paths under the lock; already reviewed
+        // media digests suffice to compare the exact source shape, rather
+        // than rehashing potentially large videos. Newly referenced media
+        // is a source-basis conflict and requires a new validated read.
+        const fresh=readFolderProject(root,{includeSourceFiles:true,mediaHash:(_root,file)=>{
+            if(!Object.hasOwn(project.inputHashes,file))throw new FolderEditConflict([file]);
+            resolveFolderPath(root,file);
+            return project.inputHashes[file];
+        }});
+        const files=Object.fromEntries(Object.keys(fresh.sourceFiles!).filter(isEditableFolderSource).map(file=>[file,fresh.inputHashes[file]]));
+        const expected=Object.fromEntries(Object.keys(project.sourceFiles).filter(isEditableFolderSource).map(file=>[file,project.inputHashes[file]]));
+        const changed=mismatches(files,expected);
+        if(changed.length)throw new FolderEditConflict(changed);
+        const mediaHashes=Object.fromEntries(Object.entries(project.inputHashes).filter(([file])=>!Object.hasOwn(project.sourceFiles!,file)));
+        const latest=listFolderEditSnapshots(root)[0];
+        if(latest?.projectId===project.project.id&&canonicalProduction(latest.files)===canonicalProduction(files)&&canonicalProduction(latest.mediaHashes??{})===canonicalProduction(mediaHashes))return latest;
+        return recordFolderEditSnapshot(root,project,{kind:"checkpoint",operator});
     });
 }

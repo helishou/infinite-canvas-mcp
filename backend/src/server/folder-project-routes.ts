@@ -6,7 +6,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, FolderValidationError } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
@@ -119,11 +119,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
             if(input.title)initFolderProject(root,{title:input.title});
             const p=readFolderProject(root,{includeSourceFiles:true});
+            const checkpoint=checkpointFolderEditSnapshot(root,p);
             const existing=[...sessions.values()].find(s=>s.root===root&&s.projectId===p.project.id);
             // One session per root per Backend process, with source always read on demand.
             const s=existing??{root,projectId:p.project.id,token:randomUUID(),cachedMedia:new Map()};
             sessions.set(s.token,s);
-            res.json({ok:true,...snapshot(s,p)});
+            res.json({ok:true,...snapshot(s,p),...(checkpoint?{editCheckpointId:checkpoint.id}:{})});
         }catch(error){handle(res,error);}
     });
     app.get(base+"/:sessionId",(req,res)=>{
@@ -156,7 +157,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 }
                 for(const [clipId,value] of Object.entries(next??{}))if(!Object.hasOwn(old,clipId)&&(value as {takeId?:string})?.takeId)throw Error("Use the take adoption action to select a historical take");
             }
-            const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}]);
+            // Saving direct authoring text does not depend on the selected videos in
+            // other Clips. The written file remains CAS protected and the complete
+            // prospective project is still validated by the transaction.
+            const authoring=/^episodes\/[A-Za-z0-9_-]+\/(prompts\/[A-Za-z0-9_-]+\.md|scenes\/[A-Za-z0-9_-]+\.json)$/.test(input.file);
+            const scope=authoring?{readPaths:[input.file,input.file.split("/").slice(0,2).join("/")+"/episode.json"]}:undefined;
+            const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}],scope);
             const receipt=applyFolderEditPlan(s.root,plan);
             const next=load(s);
             res.json({ok:true,...snapshot(s,next),receipt,merged:merged!==input.text});

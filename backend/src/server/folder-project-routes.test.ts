@@ -36,6 +36,13 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     const expired=await call("/expired");
     assert.equal(expired.status,404);assert.equal(expired.data.code,"FOLDER_SESSION_EXPIRED");
     let opened=await call("/open",{directory:root});assert.equal(opened.status,200,JSON.stringify(opened.data));
+    assert.match(opened.data.editCheckpointId,/^[a-f0-9]{64}$/);
+    const historyDir=path.join(root,".canvas","history","edits","commits");
+    const firstCheckpoint=opened.data.editCheckpointId;
+    const repeated=await call("/open",{directory:root});
+    assert.equal(repeated.status,200);
+    assert.equal(repeated.data.editCheckpointId,firstCheckpoint);
+    assert.equal(fs.readdirSync(historyDir).filter(x=>x.endsWith(".json")).length,1);
     const id=opened.data.sessionId,old=opened.data.files.find((x:any)=>x.file===file);
     assert.equal(opened.data.mediaSubmitted,false);assert.equal(opened.data.files.find((r:any)=>r.file==="story/世界观.md").text,"世界观");assert.equal(opened.data.files.some((r:any)=>r.file==="secret.txt"),false);
     assert.equal((await call("/"+id+"?revision="+opened.data.revision)).data.unchanged,true);

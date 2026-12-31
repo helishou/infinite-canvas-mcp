@@ -120,14 +120,14 @@ canvas folder history ./show --episode ep --clip c
 canvas folder reclaim ./show --episode ep --clip c --attempt-id UUID
 canvas folder capture ./show --episode ep --clip c --attempt-id UUID
 canvas folder record-local ./show --episode ep --clip c
-canvas folder adopt ./show --episode ep --clip c --take TAKE_UUID --basis SELECTION_HASH
+canvas folder adopt ./show --episode ep --clip c --take TAKE_UUID --selection-version SELECTION_VERSION
 ```
 
 Use the real model identity returned by models, the preview's inputHash, a newly generated UUID per authorized attempt, and the exact original ID for retries after a disconnect. An immutable attempt record is published to .canvas/history before dispatch. It binds the source/compiled text, shots, reference ordering and hashes, duration, selected model, route digest and fixed workflow revision. The Backend's original task and events own status, cancellation, engine receipts, submission reconciliation and media staging; no duplicate canvas project or separate scheduler is created. The folder alone owns creative inputs and selected output. Repeating an admitted operation returns the original receipt even if the authored prompt subsequently changes. An interrupted registration without a task can resume the same reviewed input on the original Backend; an unresolved original attempt blocks a different attempt. Restoring historical database backups or moving an in-flight directory is not a way to prove that an original task was never submitted.
 
 The episode header also offers **Batch generation**: choose explicit Clip IDs (1–64), review each exact preflight, then submit the passing subset. Blocked rows are excluded and exposed, not silently repaired. The reviewed plan binds the original local Backend and folder identity, per-Clip request hashes and attempt IDs; replays return original receipts, including across Backend restart. Changed inputs fail independently without undoing successful siblings. Keep the plan file or reopen the same UI review to recover after a disconnect; discarding it and creating a new plan explicitly authorizes new attempts rather than retries. Existing selections remain unchanged.
 
-On success use **Archive to folder** to copy the exact Backend video into media/videos under its verified content digest. This checks original task, fixed workflow receipt, Picture fingerprints and archive bytes; it does not generate again. Then preview and select a take explicitly. Any previously selected local video is preserved as a portable historical take with unknown generation provenance; adopting a new or old take changes only selections.json through the single-file compare-and-swap writer and does not rewrite creative inputs. If inputs have changed, the history exposes the older-input status. Historical takes and their byte hashes can be carried with the project, but the original task evidence is verified only when the original directory and Backend task database are available. A raw external editor can replace or delete files independently; the system does not claim to intercept those writes.
+On success use **Archive to folder** to copy the exact Backend video into media/videos under its verified content digest. This checks original task, fixed workflow receipt, Picture fingerprints and archive bytes; it does not generate again. Then preview and select a take explicitly. Any previously selected local video is preserved as a portable historical take with unknown generation provenance; adopting a new or old take changes only the exact Clip selection in selections.json through the single-file compare-and-swap writer and does not rewrite creative inputs. If inputs have changed, the history exposes the older-input status. Historical takes and their byte hashes can be carried with the project, but the original task evidence is verified only when the original directory and Backend task database are available. A raw external editor can replace or delete files independently; the system does not claim to intercept those writes.
 
 M4 supports single-Clip MP4/WebM results and ordinary ordered image references. Advanced workflow field overrides, timeline/episode assembly, automatic continuous production, full archival migration, real provider/GPU execution and Windows relocation are outside this pilot's verified scope. Tests use actual HTTP, the normal dispatcher, temporary SQLite, isolated files, a simulated engine and browser; no production data or real inference.
 
@@ -177,3 +177,18 @@ A new folder attempt reserves its identity in the original Backend before the po
 
 
 Opening a complete existing runtime database for the first time with the folder admission fence is a schema change even when the version label remains v56. The Backend takes and integrity-checks a separate pre-folder-admission SQLite snapshot before installation; on a read-only research/migration preview use a separate copy or an already-running Backend. Before a real Windows rollout, independently verify the startup database and backup receipt.
+
+## M10 edit history and concurrent selections (first safety batch)
+
+Keep a checkpoint before handing a directory to an external editor or several Agents:
+
+```bash
+canvas edit-history checkpoint DIR
+canvas edit-history list DIR
+canvas edit-history restore-preview DIR --snapshot ID --episode EP_ID
+canvas edit-history restore-apply DIR --plan PLAN.json --edit-only
+```
+
+Review the printed plan and save it as PLAN.json before applying. The recovery operation restores **missing** historical prompt files with verified identity and bytes; it does not replace existing newer prose or media. Formal transactions preserve content-addressed authoring history in .canvas/history/edits. Direct external edits are not automatically intercepted, and changes made entirely offline before any checkpoint may be unrecoverable. Do not clear history to resolve an edit conflict.
+
+Use the target Clip's selectionVersion from `canvas folder history` for normal take adoption (`--selection-version`). An older client's whole-file `--basis` remains supported but is more restrictive. Independent target selections do not conflict merely because they share selections.json. A real same-target conflict requires reviewing the new selection; the attempted Take remains archived.

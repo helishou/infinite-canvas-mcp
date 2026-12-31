@@ -78,7 +78,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
             <p>{take.createdAt}</p><div className="flex gap-1 mt-1">
                 <Button size="small" disabled={!take.available} onClick={()=>showTake(take)}>{label("viewTake")}</Button>
                 <Button size="small" disabled={!take.available||take.selected||!enabled||busy||hasDraft} onClick={()=>act(async()=>{
-                    const next=await adoptFolderTake(snapshot.sessionId,target,take.id,history.selectionHash);
+                    const next=await adoptFolderTake(snapshot.sessionId,target,take.id,history);
                     if(stillHere())accept(next);
                 })}>{label("adoptTake")}</Button></div>
         </div>)}

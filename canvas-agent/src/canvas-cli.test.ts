@@ -191,3 +191,27 @@ test("project discovery and semantic review CLI group exact identities, preserve
     await runCanvasCli(["refs","review-apply","--episode","ep","--plan",file,"--edit-only"]);
     assert.equal(requests.length,3);assert.equal(requests[2].url,"/drama/episodes/ep/production/reference-repair/author-apply");assert.deepEqual(requests[2].body,{editOnly:true,edits:plan.edits});
 });
+
+test("folder take adoption accepts Clip selection version or explicit legacy whole-file hash, never both",async t=>{
+    const {runCanvasCli}=await import("./canvas-cli.js");
+    const requests:any[]=[];
+    const server=http.createServer(async(req,res)=>{
+        let body="";for await(const chunk of req)body+=chunk;
+        const value=body?JSON.parse(body):undefined;
+        requests.push({url:req.url,value});
+        res.setHeader("content-type","application/json");
+        res.end(JSON.stringify(req.url==="/folder-projects/open"?{sessionId:"fixture"}:{ok:true}));
+    });
+    server.listen(0,"127.0.0.1");await once(server,"listening");
+    const previous=process.env.INFINITE_CANVAS_BACKEND_URL,token=process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_URL="http://127.0.0.1:"+(server.address() as any).port;
+    process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    t.after(()=>{server.closeAllConnections();server.close();if(previous===undefined)delete process.env.INFINITE_CANVAS_BACKEND_URL;else process.env.INFINITE_CANVAS_BACKEND_URL=previous;if(token===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;});
+    const args=["folder","adopt",".","--episode","ep","--clip","c1","--take","take1"],hash="a".repeat(64);
+    await runCanvasCli([...args,"--selection-version",hash]);
+    assert.deepEqual(requests[1].value,{episodeId:"ep",clipId:"c1",takeId:"take1",selectionVersion:hash});
+    await runCanvasCli([...args,"--basis",hash]);
+    assert.deepEqual(requests[3].value,{episodeId:"ep",clipId:"c1",takeId:"take1",selectionHash:hash});
+    await assert.rejects(runCanvasCli([...args,"--basis",hash,"--selection-version",hash]),/exactly one selection basis/);
+    assert.equal(requests.length,4);
+});

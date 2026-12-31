@@ -13,7 +13,7 @@ import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../can
 import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
-import { selectFolderVideo, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { selectFolderVideo, folderSelectionVersion, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 
 const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
@@ -30,7 +30,7 @@ export const folderBatchRunInput=batchBody.extend({planId:sha}).strict().superRe
 });
 export const folderTargetInput=z.object({episodeId:identity,clipId:identity}).strict();
 export const folderAttemptInput=folderTargetInput.extend({attemptId:z.string().uuid()}).strict();
-export const folderAdoptInput=folderTargetInput.extend({takeId:z.string().uuid(),selectionHash:sha}).strict();
+export const folderAdoptInput=folderTargetInput.extend({takeId:z.string().uuid(),selectionHash:sha.optional(),selectionVersion:sha.optional()}).strict().refine(v=>!!v.selectionHash||!!v.selectionVersion,"A selection basis is required");
 const imageMime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp"};
 
 const taskIdOf=(scope:string,id:string)=>"folder-video-"+folderExecutionHash([scope,id]);
@@ -147,7 +147,7 @@ export class FolderExecutionService {
         let current:string|undefined;
         try{current=folderExecutionHash(folderClipInput(project,episodeId,clipId));}catch{/* source invalid, retain history */}
         const selection=project.episodes[episodeId].selections[clipId];
-        return {selectionHash:project.inputHashes["episodes/"+episodeId+"/selections.json"],
+        return {selectionHash:project.inputHashes["episodes/"+episodeId+"/selections.json"],selectionVersion:folderSelectionVersion(project,episodeId,clipId),
             attempts:history.attempts.map(a=>({...a,...this.status(project,a,history.takes.some(t=>t.attemptId===a.id))})),
             takes:history.takes.map(t=>{
                 let available=false,verified=false;
@@ -261,9 +261,8 @@ export class FolderExecutionService {
     adopt(project:FolderProject,request:z.infer<typeof folderAdoptInput>){
         const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),take=history.takes.find(t=>t.id===request.takeId);
         if(!take||hashFolderFile(p.root,take.file)!==take.sha256)throw Error("Take media unavailable or changed");
-        if(p.inputHashes["episodes/"+request.episodeId+"/selections.json"]!==request.selectionHash&&p.episodes[request.episodeId].selections[request.clipId]?.takeId!==take.id)throw new FolderEditConflict(["selections.json"]);
-        preserveFolderSelection(p,request.episodeId,request.clipId);
-        return selectFolderVideo(p.root,request.episodeId,request.clipId,{file:take.file,sha256:take.sha256,takeId:take.id},request.selectionHash,p.project.id);
+        const basis=request.selectionVersion?{selectionVersion:request.selectionVersion}:request.selectionHash!;
+        return selectFolderVideo(p.root,request.episodeId,request.clipId,{file:take.file,sha256:take.sha256,takeId:take.id},basis,p.project.id,current=>preserveFolderSelection(current,request.episodeId,request.clipId));
     }
     localTake(project:FolderProject,request:z.infer<typeof folderTargetInput>){return preserveFolderSelection(fresh(project),request.episodeId,request.clipId);}
 }

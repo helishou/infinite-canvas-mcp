@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- M10 safety batch: open a complete folder to checkpoint its formal authoring sources, edit and recover missing prompts via history, apply concurrent exact Clip selections and independent scoped edits, and simulate interrupted writes. Preserve existing newer source, selected media and original task history; no real generation.
+
 - Folder Studio canvas: open an episode from the existing Studio canvas switch, inspect file-derived segment/asset nodes and ordered reference edges, drag a node and reopen to verify its layout in episode.json, edit a prompt or shot and return to the unchanged Studio, and preview/apply a dropped scene reference to one segment. History is available via the existing folder execution panel; unsupported free-form DB canvas operations are not routed to the old project. No generation is triggered by layout or reference edits.
 
 - M9.7 unified studio (swap storage, keep the studio): the same `DramaStudioInner` root component serves database and folder projects through one data-access layer; compare the same episode and segment side by side across original storyboard cards, segment detail, prompt editor, references, assets, versions and delivery, with the database project unchanged.

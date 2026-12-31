@@ -22,6 +22,7 @@
         "./drama/folder-project": "./dist/drama/folder-project.js",
         "./drama/folder-references": "./dist/drama/folder-references.js",
         "./drama/folder-transactions": "./dist/drama/folder-transactions.js",
+        "./drama/folder-edit-history": "./dist/drama/folder-edit-history.js",
         "./drama/clip-freshness": "./dist/drama/clip-freshness.js",
         "./drama/subject-assembly": "./dist/drama/subject-assembly.js",
         "./agent/delegation": "./dist/agent/delegation.js",

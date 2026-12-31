@@ -147,3 +147,62 @@ test("an occupied source rejects an atomic rename without replacing old content 
     assert.equal(applyFolderEditPlan(f.root,plan).writes,1);
     assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"b");
 });
+
+test("10 real processes select disjoint Clips from the same preview and preserve all independent writes",async t=>{
+    const f=fixture(t),base="episodes/episode-a";
+    const {selectFolderVideo,folderSelectionVersion}=await import("./folder-transactions.js");
+    const {execFile}=await import("node:child_process"),{promisify}=await import("node:util");
+    const shots=Array.from({length:10},(_,i)=>({id:"shot"+i,duration:5,characters:[]}));
+    f.write(base+"/scenes/scene-a.json",json({id:"scene-a",shots,clips:shots.map((s,i)=>({id:"clip"+i,shotIds:[s.id]}))}));
+    for(let i=0;i<10;i++){
+        f.write(base+"/prompts/clip"+i+".md","Exact prompt "+i);
+        f.write("media/videos/new"+i+".mp4","new-video-"+i);
+    }
+    f.write(base+"/selections.json","{}");
+    const source=readFolderProject(f.root),prompts=source.episodes["episode-a"].prompts;
+    const child=path.join(f.root,"worker.mjs"),moduleUrl=new URL("./folder-transactions.ts",import.meta.url).href;
+    fs.writeFileSync(child,`import {selectFolderVideo} from "${moduleUrl}";const [root,c,selection,basis]=process.argv.slice(2);console.log(JSON.stringify(selectFolderVideo(root,"episode-a",c,JSON.parse(selection),JSON.parse(basis),"work")));`);
+    const tsx=import.meta.resolve("tsx");
+    const select=(i:number)=>({file:"media/videos/new"+i+".mp4",sha256:source.inputHashes["media/videos/new"+i+".mp4"]??hashFolderFile(f.root,"media/videos/new"+i+".mp4")});
+    const basis=(i:number)=>({selectionVersion:folderSelectionVersion(source,"episode-a","clip"+i)});
+    const results=await Promise.all(shots.map((_s,i)=>promisify(execFile)(process.execPath,["--import",tsx,child,f.root,"clip"+i,JSON.stringify(select(i)),JSON.stringify(basis(i))])));
+    assert.equal(results.filter(r=>JSON.parse(r.stdout).writes===1).length,10);
+    const next=readFolderProject(f.root);
+    assert.deepEqual(next.episodes["episode-a"].prompts,prompts);
+    for(let i=0;i<10;i++)assert.deepEqual(next.episodes["episode-a"].selections["clip"+i],select(i));
+    const {listFolderEditSnapshots}=await import("./folder-edit-history.js");
+    const count=listFolderEditSnapshots(f.root).length;
+    assert.equal(selectFolderVideo(f.root,"episode-a","clip0",select(0),basis(0),"work").writes,0);
+    assert.equal(listFolderEditSnapshots(f.root).length,count);
+    assert.throws(()=>selectFolderVideo(f.root,"episode-a","clip0",select(1),basis(0),"work"),FolderEditConflict);
+    assert.deepEqual(readFolderProject(f.root).episodes["episode-a"].selections,next.episodes["episode-a"].selections);
+});
+
+test("receipt cannot alias source or existing unrelated data",t=>{
+    const f=fixture(t),plan=f.next(),before=f.read(assetFile);
+    const source=path.join(f.root,assetFile);
+    assert.throws(()=>applyFolderEditPlan(f.root,plan,source),/Receipt path/);
+    const linked=path.join(path.dirname(f.root),"alias.json");
+    fs.linkSync(source,linked);
+    assert.throws(()=>applyFolderEditPlan(f.root,plan,linked),/Unsafe receipt/);
+    fs.unlinkSync(linked);fs.writeFileSync(linked,"unrelated");
+    assert.throws(()=>applyFolderEditPlan(f.root,plan,linked),/unrelated data/);
+    assert.equal(f.read(assetFile),before);
+    assert.equal(fs.readFileSync(linked,"utf8"),"unrelated");
+    const receipt=path.join(f.root,".canvas/transactions/receipt-"+plan.id+".json");
+    assert.equal(applyFolderEditPlan(f.root,plan,receipt).writes,1);
+    assert.equal(applyFolderEditPlan(f.root,plan,receipt).writes,0);
+});
+
+test("checkpoint skips unchanged authoring sources and records external edits",async t=>{
+    const f=fixture(t),{checkpointFolderEditSnapshot}=await import("./folder-transactions.js");
+    const {listFolderEditSnapshots}=await import("./folder-edit-history.js");
+    const before=readFolderProject(f.root,{includeSourceFiles:true});
+    const first=checkpointFolderEditSnapshot(f.root,before);
+    assert.equal(checkpointFolderEditSnapshot(f.root,before).id,first.id);
+    f.write("episodes/episode-a/prompts/clip.md","External editor changes");
+    assert.throws(()=>checkpointFolderEditSnapshot(f.root,before),FolderEditConflict);
+    const changed=checkpointFolderEditSnapshot(f.root,readFolderProject(f.root,{includeSourceFiles:true}));
+    assert.notEqual(changed.id,first.id);
+    assert.equal(listFolderEditSnapshots(f.root).length,2);
+});

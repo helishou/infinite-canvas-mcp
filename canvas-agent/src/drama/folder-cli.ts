@@ -7,9 +7,10 @@ import { auditFolderReferences, compileFolderPrompt, folderReferenceUsage, previ
 import { doctorFolderProject } from "./folder-doctor.js";
 import { runFolderGeneratePlan } from "./folder-generate-plan.js";
 import { explainFolderClipReferences, inspectFolderProject } from "./folder-inspect.js";
-import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFolderEditReceipt } from "./folder-transactions.js";
+import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFolderEditReceipt,checkpointFolderEditSnapshot } from "./folder-transactions.js";
 import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceControl } from "./folder-reference-control.js";
 import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
+import {listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
  * character/asset default transition derived by the resolver may be applied. */
@@ -76,6 +77,20 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         if(typeof v!=="string"||!v.trim())throw new Error("Missing "+key);
         return v;
     };
+    if(group==="edit-history"){
+        if(command==="checkpoint"){
+            allowed("--operator");
+            return checkpointFolderEditSnapshot(root,readFolderProject(root,{includeSourceFiles:true}),flag("--operator",false));
+        }
+        if(command==="list"){allowed();return listFolderEditSnapshots(root);}
+        if(command==="restore-preview"){allowed("--snapshot","--episode");return previewFolderMissingRestore(root,flag("--snapshot")!,flag("--episode")!);}
+        if(command==="restore-apply"){
+            allowed("--plan","--edit-only");
+            if(flags["--edit-only"]!==true)throw Error("Recovery requires --edit-only");
+            return applyFolderMissingRestore(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+        }
+        fail();
+    }
     if(group==="project"&&command==="init"){
         allowed("--title","--id");
         return initFolderProject(root,{title:flag("--title")!,id:flag("--id",false)});

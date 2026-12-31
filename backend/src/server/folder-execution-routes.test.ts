@@ -93,6 +93,18 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const latest=await history();assert.equal((await action("adopt",{...target,takeId:old.id,selectionHash:latest.data.selectionHash})).status,200);
     assert.equal(readFolderProject(root).episodes.ep.selections.c.takeId,old.id);
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"{{character:hero.identity}} changed after the task.");
+    // The per-Clip token survives an independent selection write. The legacy
+    // whole-file token remains strict and conflicting same-Clip intent fails.
+    const clipBasis=await history();
+    put("media/videos/other.mp4","other-video");
+    const previousSelections=readFolderProject(root).episodes.ep.selections;
+    put(base+"/selections.json",{...previousSelections,other:{file:"media/videos/other.mp4"}});
+    assert.equal((await action("adopt",{...target,takeId:take.id,selectionHash:clipBasis.data.selectionHash})).status,409);
+    assert.equal((await action("adopt",{...target,takeId:take.id,selectionVersion:clipBasis.data.selectionVersion})).status,200);
+    assert.equal(readFolderProject(root).episodes.ep.selections.other.file,"media/videos/other.mp4");
+    assert.equal((await action("adopt",{...target,takeId:old.id,selectionVersion:clipBasis.data.selectionVersion})).status,409);
+    assert.equal((await action("adopt",{...target,takeId:take.id,selectionVersion:clipBasis.data.selectionVersion})).data.receipt.writes,0);
+    put(base+"/selections.json",previousSelections);
     const media=await fetch(url+"/"+session+"/media?"+new URLSearchParams({...target,file:take.file,sha256:take.sha256,token:"test"}));assert.equal(media.status,200);assert.deepEqual(Buffer.from(await media.arrayBuffer()),MP4);
     assert.equal(requests.length,1);assert.equal(stores.tasks.list({kind:"canvas-video"}).length,1);
     const {execFile}=await import("node:child_process"),{promisify}=await import("node:util");

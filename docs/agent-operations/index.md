@@ -12,6 +12,7 @@
 | Explain · 解释某段实际 Picture 绑定来源 | `canvas refs explain DIR --episode ID --clip ID` |
 | Compare / Pin / Inherit · 引用对照与显式固定 | `canvas refs compare DIR --asset ID --look ID`、`canvas refs pin/inherit DIR` |
 | Batch Edit · 多文件编辑计划与回执 | [batch-edit](batch-edit.md) |
+| History · 正式创作快照、缺失提示词恢复 | `canvas edit-history checkpoint/list/restore-preview/restore-apply DIR`（[文件工程](../folder-first-project.md)） |
 | 批量换场景 | [replace-scene](replace-scene.md) |
 | 切换角色造型、查看参考图使用范围 | [replace-look](replace-look.md) |
 | Audit · 参考一致性汇总 | [audit-references](audit-references.md) |
