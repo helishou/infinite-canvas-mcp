@@ -40,15 +40,24 @@ try {
     await page.locator('[data-studio-panel="script"]').waitFor({timeout:180000});
     await page.getByRole("button",{name:"分镜",exact:true}).click({timeout:90000});
     await page.locator("[data-studio-open-segment-title]").first().click();
+    // Ant Design retains the preceding dropdown during its exit animation.
+    // Follow the active combobox's accessibility relationship, not every
+    // option in the document; both controls intentionally offer the same scenes.
+    async function chooseScene(control, name) {
+        await control.click();
+        await control.and(page.locator('[aria-expanded="true"]')).waitFor({state:"visible"});
+        const listId=await control.getAttribute("aria-controls");
+        assert.ok(listId,"Open scene picker must identify its own listbox");
+        await page.locator(`[id=${JSON.stringify(listId)}]`).getByRole("option",{name,exact:true}).click();
+        await control.and(page.locator('[aria-expanded="false"]')).waitFor({state:"visible"});
+    }
     const shot=page.locator('[data-studio-scene-reference="S1"]');
-    await shot.getByRole("combobox",{name:"换本镜场景"}).click();
-    await page.getByRole("option",{name:"庭院",exact:true}).click();
+    await chooseScene(shot.getByRole("combobox",{name:"换本镜场景"}),"庭院");
     await page.waitForFunction(()=>document.querySelector('[data-studio-shot-id="S1"] [data-studio-shot-card-fields]')?.textContent.includes("庭院"));
     assert.deepEqual(edits[0].shotIds,["S1"]);
     assert.equal(director.shotInputs.S2.sceneAssetId,"asset-A");
     const clip=page.locator('[data-studio-scene-reference="segment"]');
-    await clip.getByRole("combobox",{name:"换整段场景"}).click();
-    await page.getByRole("option",{name:"庭院",exact:true}).click();
+    await chooseScene(clip.getByRole("combobox",{name:"换整段场景"}),"庭院");
     await page.waitForFunction(()=>document.querySelector('[data-studio-shot-id="S2"] [data-studio-shot-card-fields]')?.textContent.includes("庭院"));
     assert.deepEqual(edits[1].shotIds,["S1","S2"]);
     assert.equal(edits.length,2);assert.equal(generations.length,0);
