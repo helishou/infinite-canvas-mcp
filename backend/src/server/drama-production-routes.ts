@@ -22,6 +22,7 @@ import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/com
 import { deriveSegmentStates, segmentPromptStatus, withSegmentState, type SegmentStateBinding, type SegmentStateClip, type SegmentStateRuntime } from "../drama/segment-state.js";
 import { applySegmentReferenceOverrides } from "../drama/clip-inputs.js";
 import { deriveSegmentReferenceBindings } from "../drama/segment-reference-bindings.js";
+import { readEpisodeMediaReconciliation } from "../drama/episode-media-reconciliation.js";
 import { entityStorageMap } from "../drama/reference-storage.js";
 import type { CanvasProject } from "../db.js";
 import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment-execution.js";
@@ -1014,6 +1015,13 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             }).parse(req.query ?? {});
             res.json({ ok: true, audit: service.referenceAudit(req.params.episodeId, query.targetIds || [], query.detail === "true") });
         } catch (error) { handle(res, error); }
+    });
+    // Formal current/archived media reconciliation never adopts, rewrites or generates anything.
+    if (base === PRODUCTION_OWNER_ROUTES.episode) router.get<Record<string,string>>(`${base}/media-reconciliation`, (req,res)=>{
+        try {
+            const query=z.object({detail:z.enum(["true","false"]).optional()}).strict().parse(req.query??{});
+            res.json({ok:true,reconciliation:readEpisodeMediaReconciliation(service,req.params.episodeId,query.detail==="true")});
+        } catch(error) { handle(res,error); }
     });
     router.post<Record<string, string>>(`${base}/jianying/preflight`, (req, res) => {
         try {

@@ -11,6 +11,7 @@
 | 切换角色造型、查看参考图使用范围 | [replace-look](replace-look.md) |
 | 参考一致性汇总 | [audit-references](audit-references.md) |
 | 修改正文与镜头 | [edit-prompt](edit-prompt.md) |
+| 正式分段/历史媒体对账 | [reconcile-media](reconcile-media.md) |
 | 生成与回捞 | [generate-video](generate-video.md) |
 
 角色替换、批量道具替换、跨多个文件的原子改绑及全剧自动合并尚无对应的高层批量命令，不能宣称完成。文件工程的具体角色/道具引用可在单个正式镜头文件中由 Agent 编辑；保持既有身份、按语义确认歧义、重新离线校验。需要多文件时逐个明确事务边界，保留历史媒体。
