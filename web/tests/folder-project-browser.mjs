@@ -11,12 +11,12 @@ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-browser-")),root=path.joi
 initFolderProject(root,{id:"browser-test",title:"文件工程实测"});
 const put=(relative,value)=>{const f=path.join(root,relative);fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");};
 const base="episodes/ep",file=base+"/scenes/sc.json",prompt=base+"/prompts/c.md";
-const scene={id:"sc",shots:[{id:"sa",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"原镜头A",dialogues:[{speaker:"主角",text:"你好"}],utterance_refs:[{utteranceId:"u1",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:2}],subtitleUtterances:[{id:"u1",speakerName:"主角",text:"你好",start:{shotId:"sa"}}]},{id:"sb",duration:4,characters:[],visual:"原镜头B"}],clips:[{id:"c",shotIds:["sa","sb"]}]};
+const scene={id:"sc",shots:[{id:"sa",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"原镜头A",dialogues:[{speaker:"主角",text:"你好"}],utterance_refs:[{utteranceId:"u1",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:2}],subtitleUtterances:[{id:"u1",speakerName:"主角",text:"你好",start:{shotId:"sa",localFrame:0},end:{shotId:"sa",localFrame:2}}]},{id:"sb",duration:4,characters:[],visual:"原镜头B"}],clips:[{id:"c",shotIds:["sa","sb"]}]};
 put("project.json",{formatVersion:1,id:"browser-test",title:"文件工程实测",episodes:["ep"]});
 put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"主角",defaultLook:"default",looks:{default:{portrait:"a.png"},night:{portrait:"b.png"}}});
 fs.writeFileSync(path.join(root,"assets/characters/hero/a.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==","base64"));
 fs.copyFileSync(path.join(root,"assets/characters/hero/a.png"),path.join(root,"assets/characters/hero/b.png"));
-put(base+"/episode.json",{id:"ep",title:"第六集",scenes:["sc"]});put(base+"/script.md","原文");put(file,scene);put(prompt,"{{character:hero.identity}} 原正文");put(base+"/selections.json",{});
+put(base+"/episode.json",{id:"ep",title:"第六集",scenes:["sc"],fps_num:24,fps_den:1});put(base+"/script.md","原文");put(file,scene);put(prompt,"{{character:hero.identity}} 原正文");put(base+"/selections.json",{});
 const backend=spawn(process.execPath,["--import","tsx","--input-type=module","-e",`
 import express from "express";
 import {registerFolderProjectRoutes} from "./src/server/folder-project-routes.ts";
@@ -132,6 +132,17 @@ try{
     await section.getByLabel("选择固定视频模型").click();
     await page.getByText("fixed",{exact:true}).last().click();
     await section.getByLabel("尺寸（可选）").fill("864x480");
+    // Malformed explicit utterances remain exact preflight blockers, rather
+    // than opening a generation confirmation dialog or dropping their timing.
+    const validScene=JSON.parse(fs.readFileSync(path.join(root,file),"utf8"));
+    const invalidScene=structuredClone(validScene);
+    delete invalidScene.shots[0].subtitleUtterances[0].end;
+    put(file,invalidScene);
+    await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
+    await section.getByText(/DIRECTING_RULES_BLOCKED.*UTTERANCE_SHOT_UNRESOLVED/).waitFor();
+    assert.equal(await page.getByRole("dialog",{name:"核对与生成当前段"}).count(),0);
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,0);
+    put(file,validScene);
     await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
     const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();
     assert.match(await modal.innerText(),/刷新后恢复草稿/);
