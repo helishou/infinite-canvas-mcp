@@ -3964,6 +3964,69 @@ test("repartition materializes an unbound episode in the source commit and repla
     assert.match(changed.body.error, /operationId 已用于不同/);
 });
 
+test("repartition split of a produced pair keeps one canvas row per new Clip when one Shot is a solo offscreen close-up", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director(), source = d.source as Record<string, any>;
+    // 现场形状：镜 A 单人近景（一人出镜、另一人画外），镜 B 双人中景；时长不同。
+    source.character_registry = [{ id: "CHAR_LU", name: "陆沉" }, { id: "CHAR_MU", name: "慕璃" }];
+    source.subject_registry = [
+        { id: "CHAR_LU", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "CHAR_LU" }, pictureBindings: [] },
+        { id: "CHAR_MU", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "CHAR_MU" }, pictureBindings: [] },
+        { id: "room", kind: "scene", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "scene", id: "room" }, pictureBindings: [] },
+    ];
+    source.shots = [
+        { ...source.shots[0], id: "s1", story_order: 0, source_scene_id: "morning", duration_frames: 120,
+            characters: ["CHAR_LU"], offscreen_character_ids: ["CHAR_MU"],
+            dialogues: [{ speaker: "慕璃", text: "画外追问。" }],
+            subject_usages: [
+                { subjectId: "CHAR_LU", presentation: "visible", pictureBindingMode: "default", pictureBindingIds: [], referencePurpose: ["identity"] },
+                { subjectId: "room", presentation: "state_context", pictureBindingMode: "default", pictureBindingIds: [], referencePurpose: ["environment"] }] },
+        { ...source.shots[0], id: "s2", story_order: 1, source_scene_id: "morning", duration_frames: 168,
+            characters: ["CHAR_LU", "CHAR_MU"], offscreen_character_ids: [],
+            dialogues: [{ speaker: "慕璃", text: "收尾句。" }],
+            subject_usages: [
+                { subjectId: "CHAR_LU", presentation: "visible", pictureBindingMode: "default", pictureBindingIds: [], referencePurpose: ["identity"] },
+                { subjectId: "CHAR_MU", presentation: "visible", pictureBindingMode: "default", pictureBindingIds: [], referencePurpose: ["identity"] },
+                { subjectId: "room", presentation: "state_context", pictureBindingMode: "default", pictureBindingIds: [], referencePurpose: ["environment"] }] },
+    ];
+    source.segments = [{ ...source.segments[0], shot_ids: ["s1", "s2"] }];
+    d.shotInputs = { s1: { assetIds: ["ROLE"], keyframePolicy: "none" }, s2: { assetIds: ["ROLE"], keyframePolicy: "none" } };
+    d.artifacts = []; d.assets = {}; source.asset_plan = [];
+    const before = await save(f.episode, "ep", d);
+    await f.episode.publish("ep", { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, stage: "director" });
+    const old = f.episode.get("ep").draft.clipGroups[0];
+    assert.deepEqual(old.shotIds, ["s1", "s2"]);
+    // 旧段已出 12s 成片，两镜各有画布图像槽（live 现场 clip-23a030a8fe08dc5f803b13ec 的形状）。
+    f.db.applyCanvasProjectOperations(projectId, Number(f.db.getCanvasProject(projectId)!.revision), [
+        { type: "update_h3_segment", nodeId: old.nodeId!, segmentId: old.segmentId!, patch: {
+            status: "success", resultStorageKey: "video:old", duration: 12,
+            referenceBindings: [{ id: "bind-lu", mediaType: "image", role: "character", storageKey: "image:lu" }, { id: "bind-mu", mediaType: "image", role: "character", storageKey: "image:mu" }],
+            referenceOrder: ["bind-lu", "bind-mu"],
+            storyboardShots: [{ id: "s1", duration: 5, referenceBindingId: "bind-lu" }, { id: "s2", duration: 7, referenceBindingId: "bind-mu" }],
+        } },
+    ], { runtimeWrite: true });
+    const current = f.episode.get("ep");
+    const saved = await f.episode.edit("ep", { operationId: "split-solo-plus-pair", expectedRevision: current.revision, ops: [{
+        type: "repartition_director_clips", shotIds: ["s1", "s2"],
+        segments: [{ shot_ids: ["s1"] }, { shot_ids: ["s2"] }],
+    }] });
+    assert.deepEqual(saved.draft.clipGroups.map(group => group.shotIds), [["s1"], ["s2"]]);
+    const rows = (f.db.getCanvasProject(projectId)!.nodes as any[])
+        .flatMap(node => (node.metadata?.segments || []).map((s: any) => ({ node: node.id, id: s.id, src: s.sourceShotId, target: s.productionClipProjection?.targetId, dur: s.duration, results: (s.results || []).map((item: any) => item.storageKey), resultStorageKey: s.resultStorageKey })));
+    assert.equal(rows.length, 2, "两个新分组各自 materialize 一条画布段落，不共享也不互相覆盖");
+    for (const group of saved.draft.clipGroups) {
+        const row = rows.find(item => item.target === group.id);
+        assert.ok(row, `分组 ${group.id} 缺少画布段落`);
+        assert.equal(row.src, group.shotIds.join("~"), `分组 ${group.id} 的 sourceShotId 未被兄弟分组覆盖`);
+    }
+    const durationOf = (shotIds: string[]) => rows.find(item => item.target === saved.draft.clipGroups.find(group => group.shotIds.join("~") === shotIds.join("~"))!.id)!.dur;
+    assert.deepEqual([durationOf(["s1"]), durationOf(["s2"])], [5, 7]);
+    // 旧段的成片进入版本历史，不再占用活动段身份。
+    const retired = rows.find(item => item.id === old.segmentId)!;
+    assert.deepEqual(retired.results, ["video:old"]);
+    assert.equal(retired.resultStorageKey, undefined);
+});
+
 test("MCP storyboard and dialogue retry retain the authored request and the original committed revision", async t => {
     const f = fixture(t), d = director(), source = d.source as Record<string, any>;
     source.shots[0] = { ...source.shots[0], source_scene_id: "morning", dialogues: [{ speaker: "甲", text: "旧台词。" }] };

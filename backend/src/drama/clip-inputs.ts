@@ -2098,6 +2098,14 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const node = nodes.find(item => String(item.id) === nodeId);
         const segments = Array.isArray(object(node?.metadata).segments) ? object(node?.metadata).segments as Array<Record<string, any>> : [];
         const activeTargetIds = new Set(groups.map(group => group.id));
+        // projectDirector hands a same-scene runtime row to one new group on a
+        // boundary split. A row already owned by a sibling group (by row id or
+        // projection target) must never be offered to another group, or both
+        // updates rewrite one segment and the loser's target disappears.
+        const siblingOwned = new Set(segments
+            .filter(segment => groups.some(group => String(segment.id) === String(group.segmentId || "")
+                || String(object(segment.productionClipProjection).targetId || "") === group.id))
+            .map(segment => String(segment.id)));
         const candidates = groups.flatMap(group => {
             if ((onlyTargets && !onlyTargets.has(group.id)) || structure?.freshTargets?.has(group.id)) return [];
             const bound = segments.some(segment => String(segment.id) === String(group.segmentId || "")
@@ -2107,6 +2115,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             return segments.flatMap(segment => {
                 const projection = object(segment.productionClipProjection), targetId = String(projection.targetId || "");
                 if (!targetId || activeTargetIds.has(targetId) || hasActiveH3SegmentTask(segment)) return [];
+                if (siblingOwned.has(String(segment.id))) return [];
                 const overlap = String(segment.sourceShotId || object(projection.nextValues).sourceShotId || "").split("~").filter(id => shotSet.has(id)).length;
                 return overlap ? [{ group, segment, overlap }] : [];
             });
