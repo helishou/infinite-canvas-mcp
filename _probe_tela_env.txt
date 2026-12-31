@@ -1,0 +1,5 @@
+COMFYUI2API_LAUNCH_TELA_ARGS=["--models", "D:/ComfyUIV16/ComfyUI/models", "--checkpoint", "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "--quant", "dit=int8", "--quant", "text=int8", "--quant", "vae-video-dec=int8", "--text-encoder", "qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors", "--spark", "on", "--spark-reblock-reuse", "on", "--step-cache", "reuse", "--spectral", "off", "--vram-budget", "28gb", "--preview", "off", "--work-dir", "D:/Tela/cache/serve-work"]
+COMFYUI2API_LAUNCH_TELA_EXE=D:\Tela\bin\tela.exe
+COMFYUI2API_TELA_URL=http://127.0.0.1:8765
+TELA_MODELS=D:\Tela\models
+COMFYUI_MODELS=D:\ComfyUIV16\ComfyUI

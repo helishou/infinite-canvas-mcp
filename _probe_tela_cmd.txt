@@ -1,0 +1,15 @@
+
+
+ProcessId    : 45796
+CreationDate : 2026/12/31 1:00:26
+CommandLine  : D:\Tela\bin\tela.exe serve --models D:/ComfyUIV16/ComfyUI/models
+                --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors 
+               --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --
+               text-encoder qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int
+               8_convrot.safetensors --spark on --spark-reblock-reuse on --step
+               -cache reuse --spectral off --vram-budget 28gb --preview off --w
+               ork-dir D:/Tela/cache/serve-work --listen 127.0.0.1:8765 --idle-
+               unload-seconds 300
+
+
+
