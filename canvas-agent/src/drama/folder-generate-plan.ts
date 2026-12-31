@@ -1,6 +1,7 @@
 import { readFolderProject, type FolderProject } from "./folder-project.js";
 import { folderBatchDependencies, folderBatchChunks, folderBatchRequestLimit, type FolderDependencyRow } from "./folder-batch-dependencies.js";
 import { folderClipInput, folderExecutionHash, readFolderHistory } from "./folder-execution.js";
+import { resolveFolderReferences } from "./folder-references.js";
 
 export type FolderPlanCategory =
     | "reusable"
@@ -23,14 +24,24 @@ export function folderGeneratePlan(project:FolderProject,episodeId:string,clipId
     const all=clipIds??Object.keys(ep.prompts);
     if(new Set(all).size!==all.length)throw new Error("Duplicate Clip ID in generation plan");
     for(const clipId of all)if(!Object.hasOwn(ep.prompts,clipId))throw new Error("Unknown Clip: "+episodeId+"/"+clipId);
-    const dependencies=folderBatchDependencies(project,episodeId,all);
+    // Resolve exactly once from this immutable authoring snapshot; direct
+    // passage of each row also avoids repeatedly searching the full array.
+    // Keep the prior per-row compiler error behavior on an invalid snapshot.
+    let resolved:ReturnType<typeof resolveFolderReferences>;
+    let resolutionError:unknown;
+    let resolutionFailed=false;
+    try{resolved=resolveFolderReferences(project);}
+    catch(error){resolutionFailed=true;resolutionError=error;resolved=[];}
+    const clipReferences=new Map(resolved.filter(r=>r.episodeId===episodeId).map(r=>[r.clipId,[r]]));
+    const dependencies=folderBatchDependencies(project,episodeId,all,resolved);
     const dependencyByClip=new Map(dependencies.map(row=>[row.clipId,row]));
     const rows:FolderPlanRow[]=[];
     for(const clipId of all){
         const dependency=dependencyByClip.get(clipId)!;
         let inputHash:string|undefined;
         try{
-            inputHash=folderExecutionHash(folderClipInput(project,episodeId,clipId));
+            if(resolutionFailed)throw resolutionError;
+            inputHash=folderExecutionHash(folderClipInput(project,episodeId,clipId,clipReferences.get(clipId)??[]));
         }catch(error){
             rows.push({episodeId,clipId,category:"missing-reference",dependency,reason:error instanceof Error?error.message:String(error)});
             continue;

@@ -11,7 +11,7 @@ import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFol
 import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceControl } from "./folder-reference-control.js";
 import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
 import {scanFolderMediaUsage} from "./folder-media-usage.js";
-import {listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
+import {diffFolderEditSnapshot,listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
 import {previewFolderSplitClip,applyFolderSplitClip} from "./folder-structure.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
@@ -94,6 +94,7 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
             return checkpointFolderEditSnapshot(root,readFolderProject(root,{includeSourceFiles:true}),flag("--operator",false));
         }
         if(command==="list"){allowed();return listFolderEditSnapshots(root);}
+        if(command==="diff"){allowed("--snapshot");return diffFolderEditSnapshot(root,flag("--snapshot")!);}
         if(command==="restore-preview"){allowed("--snapshot","--episode");return previewFolderMissingRestore(root,flag("--snapshot")!,flag("--episode")!);}
         if(command==="restore-apply"){
             allowed("--plan","--edit-only");

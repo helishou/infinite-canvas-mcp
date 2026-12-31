@@ -100,3 +100,31 @@ test("dependency evidence distinguishes exact current selected receipt, outdated
     assert.equal(plan().rows[1].dependency?.selectionEvidence,"source-input-changed");
     assert.equal(plan().rows[1].category,"waiting-tailframe");
 });
+
+test("100-clip plan reuses one reference projection and preserves exact per-clip input digests",t=>{
+    const f=fixture(t),project=f.read();
+    const scene=project.episodes.ep.sceneRecords.scene;
+    let projectionVisits=0;
+    // resolveFolderReferences walks each scene's shot array once for every
+    // full projection. Counting this actual array operation avoids wall-clock
+    // assumptions while still using the real resolver and compiler.
+    const shots=scene.shots;
+    const originalMap=shots.map.bind(shots);
+    Object.defineProperty(shots,"map",{value:(...args:Parameters<typeof shots.map>)=>{
+        projectionVisits++;
+        return originalMap(...args);
+    }});
+    const before=performance.now(),hashes=new Map<string,string>();
+    for(const clipId of f.ids){
+        try{hashes.set(clipId,folderExecutionHash(folderClipInput(project,"ep",clipId)));}catch{/* same invalid Picture as the batch plan */}
+    }
+    const baselineMs=performance.now()-before;
+    assert.equal(projectionVisits,100);
+    projectionVisits=0;
+    const start=performance.now(),plan=folderGeneratePlan(project,"ep");
+    const planMs=performance.now()-start;
+    assert.equal(projectionVisits,1);
+    for(const row of plan.rows)assert.equal(row.inputHash,hashes.get(row.clipId),row.clipId);
+    assert.equal(plan.mediaSubmitted,false);
+    t.diagnostic("Measured same 100-clip fixture, baseline independent compilations "+baselineMs.toFixed(2)+"ms / batch plan "+planMs.toFixed(2)+"ms; full resolver passes 100 → 1 (99% fewer)");
+});

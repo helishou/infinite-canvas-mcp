@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {initFolderProject,readFolderProject} from "./folder-project.js";
-import {recordFolderEditSnapshot,readFolderEditSnapshot,listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
+import {diffFolderEditSnapshot,recordFolderEditSnapshot,readFolderEditSnapshot,listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
 const encode=(value:unknown)=>JSON.stringify(value,null,2)+"\n";
 function fixture(t:TestContext){
     const parent=fs.mkdtempSync(path.join(os.tmpdir(),"edit-history-")),root=path.join(parent,"工程");
@@ -99,4 +99,34 @@ test("changed bound asset bytes block recovery despite unchanged asset metadata"
     const plan=previewFolderMissingRestore(f.root,snapshot.id,"e1");
     assert.equal(plan.missing.length,0);
     assert.equal(plan.preserved[0].reason,"identity-changed");
+});
+
+test("read-only diff diagnoses 49 missing out of 60 formal prompts even when complete reader fails",t=>{
+    const f=fixture(t),shots=Array.from({length:60},(_,i)=>({id:"s"+i,duration:2,characters:[]}));
+    f.write("episodes/e1/scenes/scene.json",encode({id:"scene",shots,clips:shots.map((shot,i)=>({id:"c"+i,shotIds:[shot.id]}))}));
+    for(let i=0;i<60;i++)f.write("episodes/e1/prompts/c"+i+".md","original "+i);
+    const snapshot=f.checkpoint();
+    for(let i=0;i<49;i++)f.remove("episodes/e1/prompts/c"+i+".md");
+    f.write("episodes/e1/prompts/c49.md","newer independently edited");
+    f.write("story/new.md","new story file");
+    assert.throws(()=>readFolderProject(f.root),/missing/);
+    const result=diffFolderEditSnapshot(f.root,snapshot.id);
+    assert.deepEqual(result.episodes,[{episodeId:"e1",formalPrompts:60,present:11,missing:49,unknown:0,recoverable:49,needsReview:0}]);
+    assert.equal(result.counts.changed,1);
+    assert.equal(result.counts.new,1);
+    assert.equal(result.counts.missing,49);
+    assert.equal(result.entries.find(e=>e.path.endsWith("/c49.md"))?.status,"changed");
+    assert.equal(f.read("episodes/e1/prompts/c49.md"),"newer independently edited");
+    assert.equal(fs.existsSync(path.join(f.root,"episodes/e1/prompts/c0.md")),false);
+    assert.equal(listFolderEditSnapshots(f.root).length,1);
+});
+test("diff does not follow links or report link destination as missing",t=>{
+    const f=fixture(t),snapshot=f.checkpoint();
+    const prompt="episodes/e1/prompts/c1.md";f.remove(prompt);
+    try{fs.symlinkSync(path.join(f.root,"episodes/e1/script.md"),path.join(f.root,prompt),"file");}catch(err){if(["EPERM","ENOSYS","EACCES"].includes((err as NodeJS.ErrnoException).code??"")){t.skip("symlink permission unavailable");return;}throw err;}
+    const result=diffFolderEditSnapshot(f.root,snapshot.id);
+    assert.equal(result.entries.find(e=>e.path===prompt)?.status,"unsafe");
+    assert.equal(result.episodes[0].unknown,1);
+    assert.equal(result.episodes[0].missing,0);
+    assert.ok(result.episodes[0].recoveryBlocked);
 });

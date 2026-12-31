@@ -8,7 +8,7 @@ import {initFolderProject,readFolderProject,hashFolderFile} from "./folder-proje
 import {appendFolderHistory,folderClipInput,folderExecutionHash} from "./folder-execution.js";
 import {previewFolderSplitClip,applyFolderSplitClip,type FolderSplitClipRequest} from "./folder-structure.js";
 import {pendingFolderJournals} from "./folder-transactions.js";
-import {listFolderEditSnapshots,readFolderEditSnapshot} from "./folder-edit-history.js";
+import {diffFolderEditSnapshot,listFolderEditSnapshots,readFolderEditSnapshot} from "./folder-edit-history.js";
 const json=(v:unknown)=>JSON.stringify(v,null,2)+"\n";
 const sha=(v:string)=>createHash("sha256").update(v).digest("hex");
 function fixture(t:TestContext){
@@ -51,6 +51,10 @@ test("split preserves source, shot bytes/meaning, old selection lineage and medi
     const beforeSnapshot=snapshots.find(s=>s.kind==="before")!;
     assert.equal(readFolderEditSnapshot(f.root,beforeSnapshot.id).files[f.base+"/prompts/c.md"],sha("old source prompt"));
     assert.equal(f.read(".canvas/history/edits/objects/"+beforeSnapshot.files[f.base+"/prompts/c.md"]),"old source prompt");
+    const diff=diffFolderEditSnapshot(f.root,beforeSnapshot.id);
+    assert.equal(diff.entries.find(row=>row.path===f.base+"/prompts/c.md")?.status,"retired-historical");
+    assert.equal(diff.entries.find(row=>row.path===f.base+"/prompts/c1.md")?.status,"new");
+    assert.equal(diff.episodes[0].missing,0);
     assert.equal(pendingFolderJournals(f.root).length,0);
     assert.equal(applyFolderSplitClip(f.root,plan).status,"already-applied");
 });

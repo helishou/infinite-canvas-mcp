@@ -185,11 +185,12 @@ Keep a checkpoint before handing a directory to an external editor or several Ag
 ```bash
 canvas edit-history checkpoint DIR
 canvas edit-history list DIR
+canvas edit-history diff DIR --snapshot ID
 canvas edit-history restore-preview DIR --snapshot ID --episode EP_ID
 canvas edit-history restore-apply DIR --plan PLAN.json --edit-only
 ```
 
-Review the printed plan and save it as PLAN.json before applying. The recovery operation restores **missing** historical prompt files with verified identity and bytes; it does not replace existing newer prose or media. Formal transactions preserve content-addressed authoring history in .canvas/history/edits. Direct external edits are not automatically intercepted, and changes made entirely offline before any checkpoint may be unrecoverable. Do not clear history to resolve an edit conflict.
+The diff command diagnoses missing, changed and newly added formal sources without requiring the entire project to validate; retired historical prompts remain distinct from active prompts. Review the printed plan and save it as PLAN.json before applying. The recovery operation restores **missing** historical prompt files with verified identity and bytes; it does not replace existing newer prose or media. Formal transactions preserve content-addressed authoring history in .canvas/history/edits. Direct external edits are not automatically intercepted, and changes made entirely offline before any checkpoint may be unrecoverable. Do not clear history to resolve an edit conflict.
 
 Use the target Clip's selectionVersion from `canvas folder history` for normal take adoption (`--selection-version`). An older client's whole-file `--basis` remains supported but is more restrictive. Independent target selections do not conflict merely because they share selections.json. A real same-target conflict requires reviewing the new selection; the attempted Take remains archived.
 
@@ -218,6 +219,6 @@ For new authored prompts, optionally place this version marker and JSON in the e
 
 Stable shot IDs and order must match the formal Clip. The compiler adds only local shot timecodes from millisecond-aligned formal durations and resolves existing explicit semantic reference tags; it never rewrites dialogue, action or appearance. Explicit `<d>` dialogue that appears longer than its shot receives a pacing warning (not ASR proof). Unmarked handwritten prompts are preserved; do not bulk-convert them heuristically.
 
-Ordinary media streaming uses the last validated session's exact media path/digest authorization or an exact per-Clip history receipt and verifies only the requested file. Changing source or media still requires the normal refresh, and production boundaries continue to revalidate actual bytes. Full-project write/initial-open and large-archive capture remain potential performance bottlenecks; no real SSD latency claim is made yet.
+Ordinary media streaming uses the last validated session's exact media path/digest authorization or an exact per-Clip history receipt and verifies only the requested file. Changing source or media still requires the normal refresh, and production boundaries continue to revalidate actual bytes. The isolated 100-Clip generation planning regression verifies one shared reference resolution instead of 100, with identical per-Clip digests. Full-project write/initial-open and large-archive capture remain potential performance bottlenecks; no real SSD latency claim is made yet.
 
 `canvas project media-usage DIR` and `canvas project gc-preview DIR` scan existing media and references read-only. Current selections, asset looks, historic takes (including retired Clips), frozen attempt inputs, migration archives and exports stay protected. Identical bytes and physical hardlinks are separately reported. An unknown/unreferenced file is merely a review candidate: `releasableBytes` remains zero until external references and retention decisions can be proven. There is no delete action.

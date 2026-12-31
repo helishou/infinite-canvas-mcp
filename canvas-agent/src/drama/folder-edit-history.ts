@@ -174,3 +174,126 @@ export function applyFolderMissingRestore(root:string,plan:MissingFolderRestoreP
         return {restored:current.missing.length,mediaSubmitted:false as const};
     });
 }
+
+type FolderDiffEntry={
+    path:string;status:"unchanged"|"changed"|"missing"|"new"|"unsafe"|"retired-historical";
+    snapshotSha256?:string;currentSha256?:string;reason?:string;
+};
+type FolderDiffIssue={path:string;message:string};
+
+/** Byte comparison over the allowlisted authoring tree. Unlike the normal
+ * complete reader this does not require every prompt or asset to exist. It
+ * never enumerates or opens video/image media, and never interprets absence
+ * as permission to delete or replace files. */
+export function diffFolderEditSnapshot(root:string,snapshotId:string){
+    const snapshot=readFolderEditSnapshot(root,snapshotId),issues:FolderDiffIssue[]=[];
+    const current=new Map<string,string>(),unsafe=new Map<string,string>();
+    const note=(file:string,error:unknown)=>issues.push({path:file,message:error instanceof Error?error.message:String(error)});
+    const visit=(relative:string,include:(relative:string)=>boolean,descend:(relative:string)=>boolean)=>{
+        let dir:string;
+        try{dir=checkedDir(root,relative.split("/"));}catch(error){
+            // Check each ancestor without following an unsafe directory.
+            let cursor=checkedDir(root,[]);
+            for(const part of relative.split("/")){
+                cursor=path.join(cursor,part);
+                const stat=fs.lstatSync(cursor,{throwIfNoEntry:false});
+                if(!stat)break;
+                if(!stat.isDirectory()||stat.isSymbolicLink()){unsafe.set(relative,"Missing or unsafe directory");note(relative,error);break;}
+            }
+            return;
+        }
+        try{
+            for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+                const file=relative+"/"+entry.name;
+                if(!safePart(entry.name)){unsafe.set(file,"Unsafe portable path");note(file,"Unsafe portable path");continue;}
+                if(entry.isSymbolicLink()){if(include(file)||descend(file)){unsafe.set(file,"Symbolic link");note(file,"Symbolic link");}continue;}
+                if(entry.isDirectory()){if(descend(file))visit(file,include,descend);else if(include(file)){unsafe.set(file,"Unexpected directory");note(file,"Unexpected directory");}continue;}
+                if(!include(file))continue;
+                if(!entry.isFile()){unsafe.set(file,"Unexpected file type");note(file,"Unexpected file type");continue;}
+                try{current.set(file,hashFolderFile(root,file));}catch(error){unsafe.set(file,"Unreadable or changed during scan");note(file,error);}
+            }
+        }catch(error){unsafe.set(relative,"Directory scan failed");note(relative,error);}
+    };
+    const readPath=(file:string)=>{
+        if(!sourcePath(file))throw Error("Unsafe diff source path");
+        const parts=file.split("/");
+        let absolute=checkedDir(root,[]);
+        for(const [i,part] of parts.entries()){
+            absolute=path.join(absolute,part);
+            const stat=fs.lstatSync(absolute,{throwIfNoEntry:false});
+            if(!stat)return;
+            if(stat.isSymbolicLink()||(i<parts.length-1?!stat.isDirectory():!stat.isFile())){
+                unsafe.set(file,"Unsafe source path");note(file,"Unsafe source path");return;
+            }
+        }
+        try{current.set(file,hashFolderFile(root,file));}catch(error){unsafe.set(file,"Unreadable or changed during scan");note(file,error);}
+    };
+    readPath("project.json");
+    let manifest:ReturnType<typeof folderProjectSchema.parse>|undefined;
+    if(current.has("project.json")){
+        try{manifest=folderProjectSchema.parse(JSON.parse(readRegular(resolveFolderPath(root,"project.json")).toString("utf8")));}catch(error){note("project.json",error);}
+        if(manifest&&manifest.id!==snapshot.projectId)throw Error("Snapshot belongs to a different project");
+    }else note("project.json","Current project identity unavailable; snapshot comparison cannot authorize recovery");
+    visit("story",sourcePath,()=>true);
+    for(const kind of ["characters","scenes","props"]){
+        visit("assets/"+kind,sourcePath,file=>file.split("/").length===3&&stableId(file.split("/")[2]));
+    }
+    visit("episodes",sourcePath,file=>{
+        const parts=file.split("/");
+        return parts.length===2&&stableId(parts[1])||parts.length===3&&["scenes","prompts"].includes(parts[2]);
+    });
+    // Explicitly recheck snapshot paths so a blocked/symlink ancestor cannot
+    // become a false claim of disappearance.
+    for(const file of Object.keys(snapshot.files))if(!current.has(file)&&!unsafe.has(file))readPath(file);
+    const retired=new Set<string>(),formal=new Set<string>(),episodeReports:{episodeId:string;formalPrompts:number;present:number;missing:number;unknown:number;recoverable?:number;needsReview?:number;recoveryBlocked?:string}[]=[];
+    for(const episodeId of manifest?.episodes??[]){
+        const base="episodes/"+episodeId,episodeFile=base+"/episode.json";
+        try{
+            const ep=folderEpisodeSchema.parse(JSON.parse(readRegular(resolveFolderPath(root,episodeFile)).toString("utf8")));
+            if(ep.id!==episodeId)throw Error("Episode identity mismatch");
+            let complete=true;
+            const promptPaths=new Set<string>();
+            for(const sceneId of ep.scenes){
+                const sceneFile=base+"/scenes/"+sceneId+".json";
+                try{
+                    const scene=folderSceneSchema.parse(JSON.parse(readRegular(resolveFolderPath(root,sceneFile)).toString("utf8")));
+                    if(scene.id!==sceneId)throw Error("Scene identity mismatch");
+                    for(const clip of scene.clips){
+                        const file=base+"/prompts/"+clip.id+".md";
+                        if(promptPaths.has(file)){note(sceneFile,"Duplicate formal Clip ID");complete=false;}
+                        promptPaths.add(file);formal.add(file);
+                        if(!current.has(file)&&!unsafe.has(file))readPath(file);
+                    }
+                    for(const value of Array.isArray(scene.clipLineage)?scene.clipLineage:[]){
+                        if(!value||typeof value!=="object"||value.kind!=="split-clip"||value.projectId!==snapshot.projectId||value.episodeId!==episodeId||value.sceneId!==scene.id||!stableId(value.sourceClip?.id))continue;
+                        const file=base+"/prompts/"+value.sourceClip.id+".md";
+                        if(value.sourcePrompt?.path===file&&snapshot.files[file]===value.sourcePrompt?.sha256&&current.get(file)===value.sourcePrompt.sha256)retired.add(file);
+                    }
+                }catch(error){note(sceneFile,error);complete=false;}
+            }
+            const paths=[...promptPaths];
+            const report:typeof episodeReports[number]={episodeId,formalPrompts:paths.length,present:paths.filter(p=>current.has(p)).length,missing:paths.filter(p=>!current.has(p)&&!unsafe.has(p)).length,unknown:paths.filter(p=>unsafe.has(p)).length};
+            if(!complete)report.recoveryBlocked="Some formal scene identities are unreadable; counts are a partial lower bound";
+            else {
+                try{
+                    const plan=previewFolderMissingRestore(root,snapshotId,episodeId);
+                    report.recoverable=plan.missing.length;
+                    report.needsReview=plan.preserved.filter(p=>p.reason==="identity-changed").length;
+                }catch(error){report.recoveryBlocked=error instanceof Error?error.message:String(error);}
+            }
+            episodeReports.push(report);
+        }catch(error){note(episodeFile,error);}
+    }
+    const all=new Set([...Object.keys(snapshot.files),...current.keys(),...unsafe.keys()].filter(sourcePath));
+    const entries:FolderDiffEntry[]=[...all].sort().map(file=>{
+        const prior=snapshot.files[file],live=current.get(file),problem=unsafe.get(file)??[...unsafe.entries()].find(([parent])=>file.startsWith(parent+"/"))?.[1];
+        const status:FolderDiffEntry["status"]=problem?"unsafe":live===undefined?"missing":prior===undefined?"new":retired.has(file)&&!formal.has(file)?"retired-historical":live===prior?"unchanged":"changed";
+        return {path:file,status,...(prior?{snapshotSha256:prior}:{}),...(live?{currentSha256:live}:{}),...(problem?{reason:problem}:{})};
+    });
+    // Formal paths newly required but absent from both snapshot and disk
+    // are diagnostics, not an inferred historical deletion.
+    for(const file of formal)if(!all.has(file))entries.push({path:file,status:"missing",reason:"Required by current formal Clip; no snapshot bytes"});
+    entries.sort((a,b)=>a.path.localeCompare(b.path));
+    const counts=Object.fromEntries(["unchanged","changed","missing","new","unsafe","retired-historical"].map(status=>[status,entries.filter(e=>e.status===status).length]));
+    return {snapshotId,projectId:snapshot.projectId,identityVerified:manifest?.id===snapshot.projectId,counts,entries,episodes:episodeReports,issues,mediaSubmitted:false as const};
+}
