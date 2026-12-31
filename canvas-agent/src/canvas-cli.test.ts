@@ -250,3 +250,22 @@ test("unattended folder CLI previews explicit stable scopes and starts only revi
     await runCanvasCli(["production","preview",root,"--episode","ep","--clips","clip","--model","fixed"]);assert.deepEqual(requests[7].body,{targets:[{episodeId:"ep",clipId:"clip"}],skipCurrentSelected:true,model:"fixed"});
     await assert.rejects(runCanvasCli(["production","preview",root,"--episode","ep","--clips","missing","--model","fixed"]),/existing stable clip IDs/);assert.equal(requests.length,8);
 });
+
+test("formal folder directing rules and storyboard commands read saved policy and do not mutate authoring",async t=>{
+ const {runCanvasCli}=await import("./canvas-cli.js"),fs=await import("node:fs"),os=await import("node:os"),path=await import("node:path");
+ const {initFolderProject}=await import("./drama/folder-project.js");
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"director-policy-cli-")),root=path.join(temp,"show");t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));initFolderProject(root,{id:"show",title:"Fixture"});
+ const put=(p:string,v:unknown)=>{const file=path.join(root,p);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof v==="string"?v:JSON.stringify(v));};
+ put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["ep"],directingRules:{pacing:"standard"}});
+ put("episodes/ep/episode.json",{id:"ep",title:"E",scenes:["scene"],directingRules:{dialogueDensity:"sparse"}});
+ put("episodes/ep/script.md","Original");put("episodes/ep/scenes/scene.json",{id:"scene",shots:[{id:"s",duration:12,characters:[]}],clips:[{id:"clip",shotIds:["s"]}]});put("episodes/ep/prompts/clip.md","Original Prompt");put("episodes/ep/selections.json",{});
+ const rules:any=await runCanvasCli(["rules","inspect",root,"--episode","ep"]);
+ assert.equal(rules.rules.pacing,"standard");assert.equal(rules.settings.Dialogue,"sparse");
+ const audit:any=await runCanvasCli(["storyboard","audit",root,"--episode","ep","--clips","clip"]);
+ assert.equal(audit.metrics.averageShotSeconds,12);assert.equal(audit.metrics.targetAverageSeconds,3.5);
+ assert.ok(audit.findings.some((f:any)=>f.code==="SHOT_LONGER_THAN_PACING"&&f.severity==="warning"));
+ assert.equal(audit.mediaSubmitted,false);
+ const context:any=await runCanvasCli(["storyboard","context",root,"--episode","ep"]);
+ assert.equal(context.clips[0].prompt,"Original Prompt");
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/clip.md"),"utf8"),"Original Prompt");
+});

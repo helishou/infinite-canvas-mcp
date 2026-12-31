@@ -190,3 +190,9 @@ test("没有镜头的已编排段保留时长，不将真实空窗高亮成下�
     assert.equal(shots[2].clipKey,"");
     assert.equal(activePreviewShotIndex(shots,6.5),-1);
 });
+
+test("ms-only shot and formal frame shot use seconds weighting, not mixed-frame arithmetic",()=>{
+    const mixed={fps_num:25,fps_den:1,shots:[{id:"a",durationMs:4000,story_order:0},{id:"b",duration_frames:25,durationMs:3000,story_order:1}],segments:[{id:"segment",shot_ids:["a","b"]}]};
+    const {shots,totalSec}=finalPreviewTimeline(mixed,[{id:"clip",targetId:"segment",storageKey:"video:example",duration:5}]);
+    assert.equal(totalSec,5);assert.deepEqual(shots.map(s=>[s.start,s.end]),[[0,4],[4,5]]);
+});

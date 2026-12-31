@@ -1,3 +1,5 @@
+import {resolveDirectingRules} from "./directing-rules.js";
+import {auditFolderRhythm} from "./folder-rhythm-audit.js";
 import fs, { readFileSync } from "node:fs";
 import path from "node:path";
 import {folderContinuity} from "./folder-continuity.js";
@@ -79,6 +81,24 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         if(typeof v!=="string"||!v.trim())throw new Error("Missing "+key);
         return v;
     };
+    if(group==="rules"||group==="storyboard"){
+        allowed("--episode","--clips");const p=readFolderProject(root),episodeId=flag("--episode")!,episode=p.episodes[episodeId];
+        if(!episode)throw Error("Unknown folder episode");
+        const effective=resolveDirectingRules(p.project.directingRules,episode.directingRules);
+        if(group==="rules"&&command==="inspect"){if(flags["--clips"])fail();return {...effective,episodeId,mediaSubmitted:false};}
+        if(group!=="storyboard"||!["budget","audit","context"].includes(command))fail();
+        const clipIds=flag("--clips",false)?.split(",");
+        const audit=auditFolderRhythm(p,episodeId,{settings:effective.settings,targetEpisodeSeconds:effective.rules.episodeSeconds,...(clipIds?{clipIds}:{})});
+        if(command==="budget")return {effective,episodeId,metrics:audit.metrics,mediaSubmitted:false};
+        if(command==="audit")return {...audit,effective};
+        const clips=episode.scenes.flatMap(id=>episode.sceneRecords[id].clips).filter(c=>!clipIds||clipIds.includes(c.id));
+        const shotIds=new Set(clips.flatMap(c=>c.shotIds));
+        return {effective,episodeId,metrics:audit.metrics,findings:audit.findings,
+            shots:episode.scenes.flatMap(id=>episode.sceneRecords[id].shots).filter(shot=>shotIds.has(shot.id)),
+            clips:clips.map(clip=>({...clip,prompt:episode.prompts[clip.id]})),
+            references:validateFolderReferences(p).filter(row=>row.episodeId===episodeId&&clips.some(clip=>clip.id===row.clipId)),
+            mediaSubmitted:false};
+    }
     if(group==="structure"){
         if(command==="merge-clips-preview"||command==="split-shot-preview"||command==="move-clip-preview"){
             allowed("--request");const request=JSON.parse(readFileSync(flag("--request")!,"utf8"));

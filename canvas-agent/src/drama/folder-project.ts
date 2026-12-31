@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import {directingRulesSchema} from "./directing-rules.js";
 
 const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const portablePart = (part: string) => !!part && part !== "." && part !== ".." &&
@@ -16,7 +17,7 @@ const lookSchema = z.object({
     portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
     description:z.string().optional(),
 }).passthrough();
-export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier)}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),directingRules:directingRulesSchema.optional()}).passthrough();
 export const folderAssetSchema = z.object({
     id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
     looks:z.record(identifier,lookSchema),
@@ -39,6 +40,7 @@ const canvasPosition=z.object({x:z.number().finite().min(-1e6).max(1e6),y:z.numb
 export const folderEpisodeSchema = z.object({
     canvasLayout:z.object({version:z.literal(1),positions:z.record(z.string().min(1),canvasPosition)}).passthrough().optional(),
     id:identifier,title,scenes:z.array(identifier),
+    directingRules:directingRulesSchema.optional(),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
     defaults:z.object({cast:castSchema.optional()}).passthrough().optional(),

@@ -1,3 +1,4 @@
+import {BoundsMs} from "./pacing.js";
 /**
  * 章节分镜草案 → 正式制作稿的 Shot / Clip 计划（纯函数，不写库、不调模型）。
  *
@@ -540,6 +541,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 diagnostics.push(`镜头「${String(beat.title || `镜头 ${beatIndex + 1}`)}」台词拟合时长 ${(rawFrames / fps).toFixed(1)}s 超过 H3 单段上限 15s，已压到 15s；建议在草案里把该镜台词拆成两镜`);
             }
             // 单镜超过 5 秒会让一段只剩一镜；超过时留诊断，提示把长台词按 16 字拆成多镜。
+            if (authored && (beat.seconds*1000>BoundsMs(resolvedPacing)[1])) diagnostics.push(`镜头「${beat.title}」${beat.seconds}s 超出当前节奏建议范围；保留作者时长，检查创作意图及对白承载。`);
             if (!authored && cappedFrames > Math.round(5 * fps)) {
                 const dialogueRun = Array.from(String(beat.dialogue || "")).length;
                 diagnostics.push(`镜头「${String(beat.title || `镜头 ${beatIndex + 1}`)}」${(cappedFrames / fps).toFixed(1)}s 偏长${dialogueRun > 16 ? `（台词 ${dialogueRun} 字，建议拆成多镜，每镜 ≤16 字）` : ""}；建议压缩 seconds 或拆镜`);

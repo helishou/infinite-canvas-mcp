@@ -546,6 +546,11 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
                     if (replay) return productionWriteReceipt(replay, { tool: name, input });
                     throw new Error("REVISION_CONFLICT: 制作稿已更新，请读取当前版本后重新规划");
                 }
+                const effective=projection?.directingRules;
+                if(effective?.formal){
+                    input.pacing=effective.settings.Pacing;
+                    input.dialogueMode=effective.settings.Dialogue;
+                }
                 const parts = projection?.sources;
                 const source = parts ? { ...parts.context, ...parts } : projection?.source ?? projection?.draft?.director?.source;
                 if (!Array.isArray(source?.shots) || !Array.isArray(source?.segments) || !Array.isArray(source?.script_scenes)) {

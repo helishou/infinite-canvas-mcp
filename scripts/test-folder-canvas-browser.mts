@@ -63,6 +63,23 @@ try{
  await page.addInitScript(({endpoint})=>{localStorage.setItem("backend-url",endpoint);localStorage.setItem("backend-token","test");}, {endpoint});
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"在画布中打开本集"}).waitFor({timeout:90000});
+ // Formal director rules are editable in the existing Studio; save on
+ // the folder source only, then verify the audit with the same live routes.
+ const initialPrompt=fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8");
+ const initialSelection=fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8");
+ await page.getByRole("button",{name:"设置",exact:true}).click();
+ const directorRules=page.locator("[data-studio-directing-rules]");await directorRules.waitFor();
+ await directorRules.getByLabel("镜头节奏").selectOption("standard");
+ await directorRules.getByRole("button",{name:"保存正式规则"}).click();
+ await directorRules.getByText(/正式规则已保存/).waitFor();
+ assert.equal(JSON.parse(fs.readFileSync(path.join(root,"project.json"),"utf8")).directingRules.pacing,"standard");
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8"),initialPrompt);
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
+ const ruleOpened=await (await fetch(endpoint+"/folder-projects/open?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
+ const audit=await (await fetch(endpoint+"/folder-projects/"+ruleOpened.sessionId+"/storyboard-audit?token=test&episodeId=ep")).json();
+ assert.equal(audit.effective.rules.pacing,"standard");assert.equal(audit.metrics.averageShotSeconds,4);assert.equal(audit.mediaSubmitted,false);
+ await page.getByRole("button",{name:"制作",exact:true}).click();
+ await page.getByRole("button",{name:"在画布中打开本集"}).waitFor();
  await page.getByRole("button",{name:"在画布中打开本集"}).click();
  const canvas=page.getByTestId("folder-canvas-view");
  await canvas.waitFor({timeout:20000});

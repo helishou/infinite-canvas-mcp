@@ -1,3 +1,4 @@
+import { authorFps, authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 import { useStudioProjectSource } from "./studio-project-source";
 import { useFolderStudioData } from "./folder-studio-data";
 import type { SelectedClipProvenanceSummary } from "@basketikun/canvas-agent/drama/clip-freshness";
@@ -694,23 +695,21 @@ function withSegmentDurations(production: EpisodeProduction | undefined): Episod
     const draft = production.draft as Record<string, any>;
     const source = (draft.director as Record<string, any> | undefined)?.source as Record<string, any> | undefined;
     const segments = Array.isArray(source?.segments) ? source!.segments : null;
-    if (!segments?.length || segments.every((seg: any) => Number(seg?.duration_frames) > 0)) return production;
-    const framesById = new Map<string, number>();
+    if (!segments?.length || segments.every((seg: any) => authorDurationSeconds(seg,source) > 0)) return production;
+    const secondsById = new Map<string, number>();
     for (const shot of (Array.isArray(source?.shots) ? source!.shots : []) as any[]) {
-        const frames = Number(shot?.duration_frames);
-        if (shot?.id && Number.isFinite(frames) && frames > 0) framesById.set(String(shot.id), frames);
+        const seconds = authorDurationSeconds(shot,source);
+        if (shot?.id && seconds > 0) secondsById.set(String(shot.id), seconds);
     }
-    if (!framesById.size) return production;
+    if (!secondsById.size) return production;
     const enriched = segments.map((seg: any) => {
-        if (Number(seg?.duration_frames) > 0) return seg;
-        let frames = 0;
-        let found = false;
-        for (const shotId of (Array.isArray(seg?.shot_ids) ? seg.shot_ids : []) as any[]) {
-            const value = framesById.get(String(shotId));
-            if (value !== undefined) { frames += value; found = true; }
-        }
-        // 段 state 是后端派生真值，补时长时必须原样透传，不能在这层丢掉。
-        return found ? { ...seg, duration_frames: frames, ...(seg?.state ? { state: seg.state } : {}) } : seg;
+        if (authorDurationSeconds(seg,source) > 0) return seg;
+        const shotIds=(Array.isArray(seg?.shot_ids) ? seg.shot_ids : []) as any[];
+        const seconds=shotIds.map(id=>secondsById.get(String(id)));
+        if(!seconds.length||seconds.some(value=>value===undefined))return seg;
+        const total=seconds.reduce<number>((sum,value)=>sum+(value??0),0);
+        // Derived display copy, never mutate formal duration or manufacture frame counts.
+        return { ...seg, durationMs: total*1000 };
     });
     if (enriched.every((seg: any, i: number) => seg === segments[i])) return production;
     const nextSource = { ...source!, segments: enriched };
@@ -1696,7 +1695,7 @@ function useDatabaseStudioData(source: ReturnType<typeof useStudioProjectSource>
         const dir = draft.director || {};
         const source = (dir.source || {}) as Record<string, any>;
         const scenes = (Array.isArray(source.scene_registry) ? source.scene_registry : []) as any[];
-        const fps = (Number(source.fps_num || 24) / Number(source.fps_den || 1)) || 24;
+        const fps = authorFps(source);
 
         // 段与所属镜头
         const groups = (Array.isArray(draft.clipGroups) ? draft.clipGroups : []) as any[];

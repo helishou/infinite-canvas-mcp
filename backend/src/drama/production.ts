@@ -4068,6 +4068,7 @@ export class EpisodeProductionService {
             // back (canvas ops, pending model handoff, receipts and deferred broadcasts).
             prepareCanvas?.(current, canvasCommits);
             const metadata = !sceneRuntime && !overwriteCompiledPromptTargets?.size && !prepareCanvas && isolatedMetadataEdit(input);
+            if (metadata && metadata.type === "set_settings" && Object.hasOwn(metadata.patch, "directingRules") && current.revision !== input.expectedRevision) throw new ProductionConflictError(current);
             const candidate = metadata ? {
                 draft: withEpisodeMetadata(current.draft, metadata), published: current.published,
                 directPromptWrites: new Map<string, { prompt: string; sourceHash: string }>(),
@@ -4786,6 +4787,7 @@ export class EpisodeProductionService {
         if (metadata) {
             // Administrative settings and story beats belong to the draft; preserve authored source, published outputs and the canvas.
             return this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, current => {
+                if (metadata.type === "set_settings" && Object.hasOwn(metadata.patch, "directingRules") && current.revision !== input.expectedRevision) throw new ProductionConflictError(current);
                 const draft = withEpisodeMetadata(current.draft, metadata);
                 return draft === current.draft ? current : { ...current, draft, updatedAt: new Date().toISOString() };
             }, { skipCanvasProjection: true, beforeMutation: input.agentAuthored ? claimAgentEdit : undefined, beforeCommit, onStage });

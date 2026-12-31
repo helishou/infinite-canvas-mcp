@@ -1,3 +1,4 @@
+import { directingRulesSchema } from "@basketikun/canvas-agent/drama/directing-rules";
 import { SCRIPT_REVIEW_SUFFIX, scriptReviewDecisionSchema as reviewDecisionSchema } from "@basketikun/canvas-agent/drama/pipeline-api";
 import type { Router } from "express";
 import { z } from "zod";
@@ -777,6 +778,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
 
 
 const planningPatchSchema = z.object({
+    directingRules: directingRulesSchema.nullable().optional(),
     sourceScript: z.string().max(400000).optional(),
     sourceFormat: z.enum(["novel", "script", "storyboard"]).optional(),
     outline: z.string().max(400000).optional(),
@@ -821,6 +823,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
             topic: plan.topic,
             outlineDetail: plan.outlineDetail,
             outlineModel: plan.outlineModel,
+            directingRules: plan.directingRules ?? null,
             episodeMode: plan.episodeMode || "chapter",
             modelEpisodeGroups: plan.modelEpisodeGroups,
             planCursor: planning?.planCursor ?? 0,
@@ -838,6 +841,9 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const current = dramaProductionPlanSchema.parse(folder.productionPlan || {});
         const patch = parsed.data;
+        if (patch.directingRules !== undefined && !patch.expectedUpdatedAt) {
+            return void res.status(400).json({ ok: false, error: "DIRECTING_RULES_REVISION_REQUIRED: save with current expectedUpdatedAt" });
+        }
         const planning = db.getEpisodePlanningState(folder.id);
         // sourceScript 停写留档：原文真值只在 source_chapters。若章节表尚为空（老剧目/首次导入尚未切章），
         // 本次 PATCH 作为一次性导入网关：落进章节表后清掉副本；已有章节时拒绝改副本（改走按章编辑）。
@@ -881,6 +887,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
         const plan = dramaProductionPlanSchema.parse({
             ...current,
             ...(patch.outlineModel === undefined ? {} : { outlineModel: patch.outlineModel }),
+            ...(patch.directingRules === undefined ? {} : { directingRules: patch.directingRules ?? undefined }),
             ...(patch.sourceScript === undefined ? {} : { sourceScript: patch.sourceScript }),
             ...(patch.episodeMode === undefined ? {} : { episodeMode: patch.episodeMode }),
             ...(patch.modelEpisodeGroups === undefined ? {} : { modelEpisodeGroups: patch.modelEpisodeGroups }),

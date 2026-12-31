@@ -1,3 +1,5 @@
+import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
+import {auditFolderRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -108,10 +110,22 @@ export class FolderExecutionService {
         if(hashFolderFile(p.root,source.sourceFile)!==source.sourceSha256||await inspectTailFrame(png)!=="visible")throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: predecessor changed or black tail frame");
         return {proof:{...source,artifactSha256:digest(png),captureMethod:"last-decoded-v1" as const,slot:"first_frame" as const},png};
     }
+    private readonly rhythmReports=new WeakMap<FolderProject,Map<string,ReturnType<typeof auditFolderRhythm>>>();
     async previewFrozen(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,false);}
     async preview(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,true);}
     private async previewInput(project:FolderProject,request:z.infer<typeof choice>,resolveTail:boolean){
         assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
+        // A freshly loaded project object is immutable for this preview pass;
+        // one episode audit is shared across all target previews in the batch.
+        let reports=this.rhythmReports.get(project);
+        if(!reports){reports=new Map();this.rhythmReports.set(project,reports);}
+        let audit=reports.get(request.episodeId);
+        if(!audit){const effective=resolveDirectingRules(project.project.directingRules,project.episodes[request.episodeId]?.directingRules);
+            audit=auditFolderRhythm(project,request.episodeId,{settings:effective.settings});reports.set(request.episodeId,audit);}
+        const targetFindings=audit.findings.filter(f=>f.clipId===request.clipId);
+        const errors=targetFindings.filter(f=>f.severity==="error");
+        if(errors.length)throw Error("DIRECTING_RULES_BLOCKED: "+errors.map(f=>f.code+": "+f.message).join("; "));
+
         const clip=folderClipInput(project,request.episodeId,request.clipId),{config,target,routeHash}=this.target(request.model);
         if(clip.references.some(r=>!imageMime[path.extname(r.file).toLowerCase()]))throw Error("Folder reference must be PNG, JPEG or WebP");
         const check=checkVideoPromptLength(config,request.model,clip.compiledPrompt);
@@ -129,7 +143,7 @@ export class FolderExecutionService {
         const tail=wantsTail&&resolveTail?await this.prepareTail(project,request.episodeId,request.clipId):undefined;
         const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash,...(tail?{tailFrame:tail.proof}:{})});
         if(tail)this.assertTailBasis(fresh(project),input);
-        return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId)};
+        return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId),ruleAudit:targetFindings};
     }
     verifySelectedForProduction(project:FolderProject,request:z.infer<typeof choice>,pin:{workflowRevision:string;routeHash:string}){
         const selection=project.episodes[request.episodeId]?.selections[request.clipId];

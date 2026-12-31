@@ -1,3 +1,4 @@
+import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 /**
  * 成片预览（逐帧拉片式）时间轴：把制作稿的镜头映射到成片/单段视频的真实时间轴。
  *
@@ -67,20 +68,12 @@ export function composeClipSeconds(clip: { duration?: number; videoDurationSec?:
     return actual > 0 ? actual : num(clip?.duration);
 }
 
-function fpsOf(source: StudioSource): number {
-    const fps = num(source.fps_num || 24) / (num(source.fps_den) || 1);
-    return fps > 0 ? fps : 24;
-}
-
-/** duration_frames 是创作真值；兼容历史 durationMs。f>100 当帧数的旧启发式已废弃。 */
+/** Explicitly separate formal frames and legacy milliseconds. */
 function shotSec(sh: StudioRow, source: StudioSource): number {
-    const frames = num(sh.duration_frames ?? sh.durationMs);
-    return frames > 0 ? frames / fpsOf(source) : 0;
+    return authorDurationSeconds(sh, source);
 }
-
 function segmentSec(seg: StudioRow, source: StudioSource): number {
-    const frames = num(seg.duration_frames ?? seg.durationMs);
-    return frames > 0 ? frames / fpsOf(source) : 0;
+    return authorDurationSeconds(seg, source);
 }
 
 const str = (value: unknown): string =>

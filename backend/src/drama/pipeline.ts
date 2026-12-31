@@ -1,3 +1,4 @@
+import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
 import { lookupReferenceBudget, ordinaryReferenceBudget, type ReferenceBudgetEvidence } from "./model-reference-budget.js";
 import { defaultDirectorBoundary } from "./continuity-defaults.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, hasH3WorkflowOutputOverride } from "../canvas/h3-run-input.js";
@@ -3460,14 +3461,16 @@ export class DramaPipeline {
         const allowedSceneIds = new Set(environments.map(item => item.id));
 
         const opts = scriptOpts;
-        const rules = opts.storyboardRules || {};
+        const projectRules = (await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}`).catch(()=>undefined))?.drama?.productionPlan?.directingRules;
+        const effectiveRules = resolveDirectingRules(projectRules, production?.draft?.settings?.directingRules, {...opts.storyboardRules,performanceIntensity:opts.performanceIntensity,cameraDynamics:opts.cameraDynamics});
+        const rules = effectiveRules.rules;
         // 分镜规则软约束：把单集时长/段时长/对白密度/转场/节奏并入拆镜 prompt 的 chapterBody
         // （canvas-agent 的 ChapterDemandPromptInput 无这些字段，用文本注入避免改契约/dist）。
         const ruleLines: string[] = [];
         if (rules.episodeSeconds) ruleLines.push(`本集时长约 ${rules.episodeSeconds} 秒。`);
         if (rules.segmentRange) ruleLines.push(`每个剧情段控制在 ${rules.segmentRange.min}-${rules.segmentRange.max} 秒。`);
         if (rules.dialogueDensity && rules.dialogueDensity !== "standard") {
-            ruleLines.push(`对白密度：${{ dense: "密集，多场对话", restrained: "克制，少对白多动作", custom: "按剧情需要" }[rules.dialogueDensity] || rules.dialogueDensity}。`);
+            ruleLines.push(`对白密度：${{ dense: "密集，多场对话", sparse: "克制，少对白多动作", custom: "按剧情需要" }[rules.dialogueDensity] || rules.dialogueDensity}。`);
         }
         if (rules.transitionMode && rules.transitionMode !== "smart") {
             // 对齐影策 transition 规范值：hard=cut硬切 / fade=fadeblack黑场过渡 / flash=fadewhite闪白；
@@ -3476,7 +3479,8 @@ export class DramaPipeline {
         } else if (rules.transitionMode === "smart") {
             ruleLines.push("场景衔接：智能(auto)，按场景切换自行选择硬切或过渡。");
         }
-        if (rules.pacing && rules.pacing !== "标准") ruleLines.push(`整体节奏：${rules.pacing}。`);
+        if (rules.pacing && rules.pacing !== "standard") ruleLines.push(`整体节奏：${rules.pacing}。`);
+        if(rules.directorNotes)ruleLines.push(`导演补充说明：${rules.directorNotes}`);
         // 写作技能（分镜拆分）：用 resolveSlotSkill 而非 resolveTextSkill——
         // 槽位空时回退技能市场真实 slug drama-05-board。制作台 structured 用 silent 会话会跳过
         // Hermes 的 skills.auto_load，若这里也不拼 skill 正文，拆镜就没有方法约束、回包易非 JSON 走兜底。
@@ -3688,11 +3692,7 @@ export class DramaPipeline {
 
         // 影策节奏：把制作台的中文 pacing 档位映射到英文枚举，传给 planChapterStoryboard 做硬约束。
         // 未配置时用 relaxed（舒缓）：解决旧逻辑"所有镜头写死3秒→急得跟投胎"的问题。
-        const pacingMap: Record<string, string> = {
-            "极快": "rapid", "快": "fast", "标准": "standard", "舒缓": "relaxed", "慢": "slow",
-            rapid: "rapid", fast: "fast", standard: "standard", relaxed: "relaxed", slow: "slow",
-        };
-        const pacing = pacingMap[String(rules.pacing || "").trim()] || "relaxed";
+        const pacing = effectiveRules.settings.Pacing;
         const referenceEvidence = this.versionedReview() && this.settingsStore
             ? await lookupReferenceBudget(this.settingsStore.get("ai.config"), String(scriptOpts.videoModel || "")) : undefined;
         // A 0/1-multi route cannot prove the separate single-reference route's capacity.
@@ -3706,9 +3706,11 @@ export class DramaPipeline {
             scenes: planScenes,
             fps: this.fpsOf(source),
             // 对齐影策：剧情段目标 8–15 秒（影策真实段多为 10–11 秒），不再用旧的 5 秒。
-            clipSeconds: 10,
+            clipSeconds: rules.segmentMode==="fixed" ? rules.segmentRange?.max ?? 10 : 10,
             ...(this.versionedReview() ? { maxReferenceImages: referenceBudget, reserveTailImage: true } : {}),
             pacing,
+            dialogueMode: effectiveRules.settings.Dialogue,
+            episodeSeconds: rules.episodeSeconds,
             // 制作台设置的真实切段规则：不下发时 planChapterStoryboard 走旧的按场景装箱，
             // 镜头 6–7 秒就会一镜一段。这里把 auto / range / fixed 与时长上下限一并透传。
             segmentMode: rules.segmentMode || "auto",
@@ -4487,24 +4489,26 @@ export class DramaPipeline {
         }
 
 
-        const promptRules = promptOpts.storyboardRules || {};
+        const projectRules = (await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}`).catch(()=>undefined))?.drama?.productionPlan?.directingRules;
+        const promptRules = resolveDirectingRules(projectRules, production?.draft?.settings?.directingRules, promptOpts.storyboardRules).rules;
         // 分镜规则 → 段提示词的 style 软约束（与前端手动撰写同源，全自动流水线现在也读设置）。
         const ruleStyle: string[] = [];
         if (promptRules.dialogueDensity && promptRules.dialogueDensity !== "standard") {
-            ruleStyle.push(`对白${{ dense: "密集", restrained: "克制", custom: "按需" }[promptRules.dialogueDensity] || promptRules.dialogueDensity}`);
+            ruleStyle.push(`对白${{ dense: "密集", sparse: "克制", custom: "按需" }[promptRules.dialogueDensity] || promptRules.dialogueDensity}`);
         }
         if (promptRules.transitionMode && promptRules.transitionMode !== "smart") {
             ruleStyle.push(`转场${{ hard: "硬切(cut)", fade: "黑场淡入淡出(fadeblack)", flash: "闪白(fadewhite)" }[promptRules.transitionMode] || promptRules.transitionMode}${promptRules.transitionMs ? `约${promptRules.transitionMs}ms` : ""}`);
         } else if (promptRules.transitionMode === "smart") {
             ruleStyle.push("转场智能(auto)，按场景切换自行选择");
         }
-        if (promptRules.pacing && promptRules.pacing !== "标准") ruleStyle.push(`节奏${promptRules.pacing}`);
+        if (promptRules.pacing && promptRules.pacing !== "standard") ruleStyle.push(`节奏${promptRules.pacing}`);
+        if(promptRules.directorNotes)ruleStyle.push(promptRules.directorNotes);
 
         // 影策 PromptRules：表演强度/运镜动感 1-10 档 → 5 档硬文本（与手动路径同源）。
         // performanceIntensity 是前端设置项原名，作为兼容别名；两者都不配时按 5（自然档）注入。
-        const perfValue = promptOpts.performance ?? promptOpts.performanceIntensity;
+        const perfValue = promptRules.performanceIntensity ?? promptOpts.performance ?? promptOpts.performanceIntensity;
         const perfStyle = performanceStyleText(perfValue);
-        const cameraMotion = cameraMotionStyleText(promptOpts.cameraDynamics);
+        const cameraMotion = cameraMotionStyleText(promptRules.cameraDynamics ?? promptOpts.cameraDynamics);
         // 表演档位与分镜规则软约束合并成 style，二者不互相覆盖。
         const styleParts = [perfStyle, ...ruleStyle];
         const sceneNodes = canvasNodes.filter(node => node.type === "scene");

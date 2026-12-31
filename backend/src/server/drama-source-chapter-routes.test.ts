@@ -286,3 +286,26 @@ test("episode discovery paginates names and resolves outline aliases without an 
     assert.equal((await search("圣地图鉴")).data.matches[0].matchedBy, "drama-tag");
     assert.deepEqual((await search("极乐圣地·四手局", { dramaId: "drama" })).data.matches, []);
 });
+
+test("formal directing rules have revision-checked persistent project metadata and do not touch episodes or source", async t=>{
+    const f=await httpFixture(t);
+    const before=await f.call("GET","/drama/drama/planning");
+    assert.equal(before.data.directingRules,null);
+    const episodes=f.db.listDramaEpisodes("drama");
+    const previousPlan=f.db.listCanvasFolders("drama")[0].productionPlan;
+    assert.equal((await f.call("PATCH","/drama/drama/planning",{directingRules:{pacing:"standard"}})).status,400);
+    assert.equal((await f.call("PATCH","/drama/drama/planning",{expectedUpdatedAt:before.data.updatedAt,directingRules:{segmentRange:{min:4,max:23}}})).status,400);
+    const rules={pacing:"standard",dialogueDensity:"sparse",segmentRange:{min:4,max:15}};
+    const saved=await f.call("PATCH","/drama/drama/planning",{expectedUpdatedAt:before.data.updatedAt,directingRules:rules});
+    assert.equal(saved.status,200,JSON.stringify(saved.data));
+    assert.deepEqual((await f.call("GET","/drama/drama/planning")).data.directingRules,rules);
+    const actual=await f.call("GET","/drama/projects/drama");
+    assert.deepEqual(actual.data.drama.productionPlan.directingRules,rules);
+    assert.deepEqual(f.db.listDramaEpisodes("drama"),episodes);
+    const {directingRules:_,...rest}=actual.data.drama.productionPlan;
+    assert.deepEqual(rest,previousPlan);
+    assert.equal((await f.call("PATCH","/drama/drama/planning",{expectedUpdatedAt:before.data.updatedAt,directingRules:{pacing:"slow"}})).status,409);
+    const clear=await f.call("PATCH","/drama/drama/planning",{expectedUpdatedAt:saved.data.updatedAt,directingRules:null});
+    assert.equal(clear.status,200,JSON.stringify(clear.data));
+    assert.equal((await f.call("GET","/drama/drama/planning")).data.directingRules,null);
+});

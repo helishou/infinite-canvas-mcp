@@ -245,7 +245,8 @@ function TickSlider({ value, labels, tickValues, min, max, onValue, readout, bub
     );
 }
 
-export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged }: {
+export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged, formalRules }: {
+    formalRules?: React.ReactNode;
     editWork?: boolean;
     dramaId: string | null;
     settings: StudioProductionSettings;
@@ -924,7 +925,7 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
                                         )}
                                     </Section>
 
-                    <Section marker="storyboard-rules" icon={<Rows3 className="size-4" />} title="分镜规则" aside="对之后改编的集生效；已改编的集可在剧本页“重新改编”">
+                    {formalRules ?? <Section marker="storyboard-rules" icon={<Rows3 className="size-4" />} title="分镜规则" aside="对之后改编的集生效；已改编的集可在剧本页“重新改编”">
                                         {/* 影策顺序：单集时长 → 剧情段 → 镜头节奏 → 对白密度 → 表演强度 → 运镜动感 → 转场 → 转场时长 → 摘要。 */}
                                         <Field label="单集时长">
                                             <input type="text" inputMode="text" value={episodeSecondsDraft} placeholder="如 90、5分钟、2:30"
@@ -1082,7 +1083,7 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
                                                 {modelLabel}单次最长 {maxVideoSeconds} 秒，剧情段上限按 {maxVideoSeconds} 秒执行。
                                             </p>
                                         ) : null}
-                                    </Section>
+                                    </Section>}
 
                     <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则默认用 Acheng 导演对应模块（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
                                         {([

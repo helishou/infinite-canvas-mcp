@@ -1,3 +1,4 @@
+import {directingRulesSchema} from "./directing-rules.js";
 import { episodeStoryBeatsSchema } from "./episode-story-beats.js";
 import type { BatchPreflightSummary, DialogueAwareWarning } from "../canvas/generation-contract.js";
 import { z } from "zod";
@@ -787,6 +788,7 @@ export const productionStageNames = ["script", "assets", "spatial", "shots", "ke
 export type ProductionStageName = (typeof productionStageNames)[number];
 
 export const productionSettingsSchema = z.object({
+    directingRules: directingRulesSchema.nullable().optional(),
     /** Explicit opt-in; absent legacy settings compile without background music. */
     backgroundMusicEnabled: z.boolean().optional().describe("Off by default. Enable only when the user explicitly requests background scoring; otherwise compile non_diegetic_music as N/A."),
     parallelScenes: z.boolean().optional(),
@@ -900,6 +902,7 @@ export const modelEpisodeGroupSchema = z.object({
 export type ModelEpisodeGroup = z.infer<typeof modelEpisodeGroupSchema>;
 
 export const dramaProductionPlanSchema = z.object({
+    directingRules: directingRulesSchema.optional(),
     backgroundMusicEnabled: productionSettingsSchema.shape.backgroundMusicEnabled,
     parallelScenes: productionSettingsSchema.shape.parallelScenes,
     reviewPolicy: directorReviewPolicySchema.default(defaultDirectorReviewPolicy),

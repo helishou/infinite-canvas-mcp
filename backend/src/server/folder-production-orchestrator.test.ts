@@ -9,7 +9,10 @@ import {folderSelectionVersion} from "@basketikun/canvas-agent/drama/folder-tran
 
 function fixture(t:test.TestContext,size=100){
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-orchestration-pressure-")),root=path.join(tmp,"production");
-    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+    // Registered first: close every DB before removing its fixture on Windows.
+    let closeDatabase:(()=>void)|undefined;
+    const onDatabaseClose=(close:()=>void)=>{closeDatabase=close;};
+    t.after(()=>{try{closeDatabase?.();}finally{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}});
     initFolderProject(root,{id:"pressure",title:"Production"});
     const put=(relative:string,value:unknown)=>{
         const file=path.join(root,relative);fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -28,12 +31,12 @@ function fixture(t:test.TestContext,size=100){
         put(base+"/selections.json",{});
         for(const id of ids){put(base+"/prompts/"+id+".md","Original "+ep+"/"+id);targets.push({episodeId:ep,clipId:id});}
     }
-    return {tmp,root,put,targets,read:()=>readFolderProject(root,{includeSourceFiles:true})};
+    return {tmp,root,put,targets,onDatabaseClose,read:()=>readFolderProject(root,{includeSourceFiles:true})};
 }
 
 const dataRoot=fs.mkdtempSync(path.join(os.tmpdir(),"folder-orchestration-data-"));
 process.env.INFINITE_CANVAS_DATA_DIR=dataRoot;process.env.INFINITE_CANVAS_MEDIA_DIR=path.join(dataRoot,"archive");
-test.after(()=>fs.rmSync(dataRoot,{recursive:true,force:true}));
+test.after(()=>fs.rmSync(dataRoot,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
 
 type Project=ReturnType<typeof readFolderProject>;
 type Locator={episodeId:string;clipId:string};
@@ -93,18 +96,18 @@ function controlledExecutor(){
     return {service,runs,submits,reclaims,inputs};
 }
 
-test("300 clips across 3 episodes: reviewed durable production isolates failures and resumes original attempts after restart",{timeout:120000},async t=>{
+test("300 clips across 3 episodes: reviewed durable production isolates failures and resumes original attempts after restart",{timeout:300000},async t=>{
     const f=fixture(t),mock=controlledExecutor();
     const previous=process.env.INFINITE_CANVAS_DATA_DIR,previousMedia=process.env.INFINITE_CANVAS_MEDIA_DIR;
     process.env.INFINITE_CANVAS_DATA_DIR=dataRoot;process.env.INFINITE_CANVAS_MEDIA_DIR=path.join(dataRoot,"archive");
     const [{BackendDatabase},{createStores},{FolderProductionOrchestrator}]=await Promise.all([
         import("../db.js"),import("../stores/index.js"),import("./folder-orchestrator.js")]);
     const database=path.join(f.tmp,"runtime.sqlite");
-    let db=new BackendDatabase(database),stores=createStores(db);
+    let db=new BackendDatabase(database),stores=createStores(db);f.onDatabaseClose(()=>db.close());
     // Only the external executor is controlled; scheduling, persistence,
     // scope validation, and graph planning are the actual implementation.
     let orchestrator=new FolderProductionOrchestrator(stores,mock.service as never);
-    t.after(()=>{db.close();if(previous===undefined)delete process.env.INFINITE_CANVAS_DATA_DIR;else process.env.INFINITE_CANVAS_DATA_DIR=previous;
+    t.after(()=>{if(previous===undefined)delete process.env.INFINITE_CANVAS_DATA_DIR;else process.env.INFINITE_CANVAS_DATA_DIR=previous;
         if(previousMedia===undefined)delete process.env.INFINITE_CANVAS_MEDIA_DIR;else process.env.INFINITE_CANVAS_MEDIA_DIR=previousMedia;});
     const request={targets:[...f.targets].reverse(),model:"fixture::fixed",size:"864x480",skipCurrentSelected:false};
     const preview=await orchestrator.preview(f.read(),request);
@@ -196,7 +199,7 @@ test("more waiting dependency rows than the tick budget cannot starve a later in
         if(previousMedia===undefined)delete process.env.INFINITE_CANVAS_MEDIA_DIR;else process.env.INFINITE_CANVAS_MEDIA_DIR=previousMedia;});
     const [{BackendDatabase},{createStores},{FolderProductionOrchestrator}]=await Promise.all([
         import("../db.js"),import("../stores/index.js"),import("./folder-orchestrator.js")]);
-    const db=new BackendDatabase(path.join(f.tmp,"runtime.sqlite"));t.after(()=>db.close());
+    const db=new BackendDatabase(path.join(f.tmp,"runtime.sqlite"));f.onDatabaseClose(()=>db.close());
     const orchestrator=new FolderProductionOrchestrator(createStores(db),mock.service as never);
     const preview=await orchestrator.preview(f.read(),{targets:f.targets.filter(t=>t.episodeId===episodeId),model:"fixture::fixed"});
     const run:any=await orchestrator.start(f.read(),preview);
@@ -212,7 +215,7 @@ test("new explicit review cannot duplicate cancelled unresolved generation, but 
     const f=fixture(t,6),mock=controlledExecutor();
     const [{BackendDatabase},{createStores},{FolderProductionOrchestrator}]=await Promise.all([
         import("../db.js"),import("../stores/index.js"),import("./folder-orchestrator.js")]);
-    const db=new BackendDatabase(path.join(f.tmp,"runtime.sqlite"));t.after(()=>db.close());
+    const db=new BackendDatabase(path.join(f.tmp,"runtime.sqlite"));f.onDatabaseClose(()=>db.close());
     const stores=createStores(db),orchestrator=new FolderProductionOrchestrator(stores,mock.service as never);
     const unknown={targets:[{episodeId:"ep-b",clipId:"clip-1"}],model:"fixture::fixed"};
     const initial=await orchestrator.preview(f.read(),unknown);

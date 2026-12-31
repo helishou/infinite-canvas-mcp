@@ -1,3 +1,7 @@
+import {resolveDirectingRules,type DirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
+import {auditStoryboardRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { authorFps, authorDurationSeconds, authorDurationFrames } from "@basketikun/canvas-agent/drama/author-timing";
 import type { EpisodeReviewReadiness } from "./studio-review-banner";
 import { createPortal } from "react-dom";
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
@@ -1125,14 +1129,6 @@ async function applyVoiceOverridePatch(truth: SegmentVoiceTruth, patch: Record<s
     }], Number(project?.revision || truth.revision || 0));
 }
 
-/** duration_frames 一律按制作稿 fps_num/fps_den 换算（默认 24）；旧的 f>100 启发式会把 96 帧当成 96 秒，已废弃。 */
-function framesToSec(frames: unknown, source?: Source): number {
-    const f = Number(frames || 0);
-    if (!Number.isFinite(f) || f <= 0) return 0;
-    const fps = Number(source?.fps_num || 24) / Number(source?.fps_den || 1) || 24;
-    return f / fps;
-}
-
 function sourceOf(production: EpisodeProduction | undefined): Source {
     const draft = (production?.draft || {}) as Record<string, unknown>;
     return ((draft.director as Record<string, unknown> | undefined)?.source as Source) || {};
@@ -1156,9 +1152,7 @@ const DIALOGUE_SUMMARY: Record<string, string> = {
     dense: "密集", standard: "标准", sparse: "克制",
     密集: "密集", 标准: "标准", 克制: "克制",
 };
-/** 制作设置真值（localStorage `drama-studio:settings:<剧目ID>`）→ 分镜规则展示字段。
- *  这是唯一权威源（studio-settings-store）；制作稿 source 从不写 settings/storyboard_rules，
- *  此前读不到便回退写死「标准节奏（平均 3.5 秒/镜）…」，与真实档位和实际镜头平均时长对不上。 */
+/** 已解析的正式导演规则 → 制作台紧凑摘要。 */
 export function storyboardRuleSummary(settings: {
     pacing?: string; dialogueDensity?: string;
     segmentRange?: { min?: number; max?: number }; transitionMode?: string;
@@ -1175,15 +1169,15 @@ export function storyboardRuleSummary(settings: {
     return parts.join(" · ");
 }
 
-function scriptData(ep: StudioEpisode, source: Source, dramaId?: string | null) {
+function scriptData(ep: StudioEpisode, source: Source, projectRules?:DirectingRules, episodeRules?:DirectingRules) {
     const scenes = rows(source.script_scenes);
     const synopsis = String(ep.synopsis || "").trim();
-    // 分镜规则单一权威源：制作设置（localStorage）。制作稿 source 无此字段（全仓无写入点），
-    // 故不再读 source.settings/storyboard_rules——读不到时只显示实际统计，不编造档位。
-    const rule = storyboardRuleSummary(loadStudioSettings(dramaId ?? null));
-    const shotCount = rows(source.shots).length;
-    const totalSec = rows(source.shots).reduce((s, sh) => s + framesToSec(sh.duration_frames || sh.durationMs, source), 0);
-    return { scenes, synopsis, rule, shotCount, totalSec: Math.round(totalSec) };
+    const effective=resolveDirectingRules(projectRules,episodeRules);
+    const rule=storyboardRuleSummary(effective.rules);
+    const shots=rows(source.shots).map(sh=>({...sh,id:String(sh.id),duration:authorDurationSeconds(sh,source)}));
+    const clips=rows(source.segments).map(clip=>({id:String(clip.id),shotIds:Array.isArray(clip.shot_ids)?clip.shot_ids.map(String):[]}));
+    const audit=auditStoryboardRhythm({shots,clips,utterances:rows(source.utterances),fps:source.fps_num&&source.fps_den?Number(source.fps_num)/Number(source.fps_den):undefined},{settings:effective.settings,targetEpisodeSeconds:effective.rules.episodeSeconds});
+    return {scenes,synopsis,rule,shotCount:audit.metrics.shotCount,totalSec:audit.metrics.totalSeconds,effective,audit};
 }
 
 /**
@@ -1252,8 +1246,8 @@ function screenplayData(source: Source): { scenes: ScreenplayScene[] } {
         if (id && name) sceneName.set(id, name);
     }
     const speakerReg = speakerRegistryOf(source);
-    const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1) || 24;
-    const shotSec = (sh: Row) => Number(sh.duration_frames || sh.durationMs || 0) / fps;
+    const fps = authorFps(source);
+    const shotSec = (sh: Row) => authorDurationSeconds(sh, source);
 
     const scenes: ScreenplayScene[] = [];
     shots.forEach((sh, idx) => {
@@ -1282,7 +1276,7 @@ function screenplayData(source: Source): { scenes: ScreenplayScene[] } {
             // ShotCamera 只有 description（没有 movement）：先读真字段，再兼容历史/自由文本 movement。
             movement: str(cam.movement) || str(cam.description),
             sec,
-            durationFrames: Number(sh.duration_frames || sh.durationMs || 0),
+            durationFrames: authorDurationFrames(sh, source),
             action: str(sh.action),
             sourceQuote: str(sh.sourceQuote),
             imagePrompt: str(sh.imagePrompt),
@@ -1596,7 +1590,11 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
     const source = useMemo(() => sourceOf(production), [production]);
     // The candidate may need review; keep rendering persisted shots until the server actually changes them.
     const displayedSource = source;
-    const d = useMemo(() => scriptData(ep, displayedSource, dramaId), [ep, displayedSource, dramaId]);
+    const databaseRules=useCanvasStore(state=>state.folders.find(f=>f.id===dramaId)?.productionPlan as {directingRules?:DirectingRules}|undefined)?.directingRules;
+    const snapshot=studioSource.kind==="folder"?studioSource.folder.snapshot:undefined;
+    const projectRules=studioSource.kind==="folder"?snapshot?.project.directingRules:databaseRules;
+    const episodeRules=studioSource.kind==="folder"?snapshot?.episodes[ep.id]?.directingRules:(production?.draft.settings as {directingRules?:DirectingRules}|undefined)?.directingRules;
+    const d = useMemo(() => scriptData(ep, displayedSource, projectRules,episodeRules), [ep, displayedSource,projectRules,episodeRules]);
     const { hook, cliffhanger } = readEpisodeStoryBeats(production?.draft);
     const sp = useMemo(() => screenplayData(displayedSource), [displayedSource]);
     // 素材类型：episode 真有 sourceFormat 才读（novel/script/storyboard），本地当前无此字段则回落小说原文。
@@ -1816,7 +1814,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         } finally { setChapterSavingAll(false); }
     };
 
-    const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1) || 24;
+    const fps = authorFps(source);
     const singleShotClips = useMemo(() => singleShotClipByShot(source), [source]);
 
     /** 写回单镜头：commitProductionOps 读最新 revision 并做 409 回读重试，连续失焦多字段不丢写；camera 由后端深合并。 */
@@ -1942,8 +1940,10 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                     <div className="mt-3 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 border-t border-border pt-2.5 text-[11px] text-muted-foreground">
                         <Clapperboard className="size-3 shrink-0 self-center" />
                         <span className="font-medium">分镜规则</span>
-                        {d.rule ? <b className="font-medium text-foreground/80">{d.rule}</b> : null}
-                        <span>· 实际 {d.shotCount} 镜 · {d.totalSec} 秒{d.shotCount ? ` · 平均 ${(d.totalSec / d.shotCount).toFixed(1)} 秒/镜` : ""}</span>
+                        {d.rule ? <b className="font-medium text-foreground/80">{d.rule}</b> : null}<span>· {d.effective.formal?"正式规则":"尚未保存正式规则，按默认评估"} · 历史创作规则未知</span>
+                        <span>· 实际 {d.shotCount} 镜 · {d.totalSec} 秒{d.shotCount ? ` · 平均 ${d.audit.metrics.averageShotSeconds?.toFixed(2)} 秒/镜 · 目标 ${d.audit.metrics.targetAverageSeconds} 秒/镜` : ""}</span>
+                        {d.audit.metrics.averageDeviationPercent!==null&&Math.abs(d.audit.metrics.averageDeviationPercent)>15&&<span className="text-amber-500">偏差 {d.audit.metrics.averageDeviationPercent}% · 建议约 {d.audit.metrics.targetShotCount} 镜</span>}
+                        {d.audit.findings.length>0&&<details className="w-full"><summary>查看异常镜头（{d.audit.findings.length}）</summary><div className="max-h-36 overflow-auto">{d.audit.findings.map((f,i)=><p key={i}>{f.shotId&&<button type="button" className="mr-1 underline" onClick={()=>setSelectedShot(f.shotId!)}>{f.shotId}</button>}{f.code} · {f.message}</p>)}</div></details>}
                     </div>
                 </section>
 
@@ -2427,8 +2427,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const name = sceneDisplayName(str(sc.scene_name || sc.heading || sc.title));
         if (id && name) sceneName.set(id, name);
     }
-    const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1) || 24;
-    const shotSec = (sh: Row) => framesToSec(sh.duration_frames || sh.durationMs, source);
+    const fps = authorFps(source);
+    const shotSec = (sh: Row) => authorDurationSeconds(sh, source);
     const totalSec = shots.reduce((s, sh) => s + shotSec(sh), 0);
 
     const currentReview = new Map(reviewReadiness?.segments.map(segment => [segment.segmentId, segment]));
@@ -5033,8 +5033,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 这里再加 max-h + 内滚动会出现“框内滚动条 + 内容被裁”的双滚动。 */}
                             <div className="space-y-2 rounded-[8px] border border-border p-2.5" data-studio-seg-shot-cards>
                                 {c.shotViews.map(({ shot: sh, lines, effectiveSceneName }, si) => {
-                                    const frames = Number(sh?.duration_frames || sh?.durationMs || 0);
-                                    const startFrame = c.shots.slice(0, si).reduce((sum: number, prev: any) => sum + Number(prev?.duration_frames || prev?.durationMs || 0), 0);
+                                    const shotSeconds = authorDurationSeconds(sh, sourceOf(production));
+                                    const frames = shotSeconds * fps;
+                                    const startSec = c.shots.slice(0, si).reduce((sum: number, prev: any) => sum + authorDurationSeconds(prev, sourceOf(production)), 0);
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
                                     const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
@@ -5043,7 +5044,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     const editing = Boolean(shotId) && editingShotId === shotId;
                                     const shotView: ScreenplayShot = {
                                         no: String(si + 1).padStart(2, "0"), id: shotId, title: str(sh?.title), visual: str(sh?.visual),
-                                        framing, movement: str(cam.movement) || str(cam.description), sec: frames / fps, durationFrames: frames,
+                                        framing, movement: str(cam.movement) || str(cam.description), sec: shotSeconds, durationFrames: frames,
                                         action: str(sh?.action), imagePrompt: str(sh?.imagePrompt), transition: str(sh?.transition),
                                         sourceQuote: str(sh?.sourceQuote), lines,
                                     };
@@ -5054,8 +5055,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                                                     <button type="button" disabled={!c.videoUrl || c.videoInputOutdated} title={c.videoInputOutdated ? "旧版视频无法可靠定位当前镜头" : "按实际视频时长估算镜头位置"} onClick={() => seekShot(shotId)} className="flex size-6 shrink-0 items-center justify-center rounded-full border border-border bg-background text-xs font-medium disabled:opacity-60" data-studio-shot-seek={shotId}>{si + 1}</button>
                                                     {kind ? <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">{kind}镜头</span> : null}
-                                                    <span className="font-mono text-[10px] text-muted-foreground" title="起止时间（duration_frames / fps）" data-studio-shot-time>{secText(startFrame / fps)}–{secText((startFrame + frames) / fps)}</span>
-                                                    <span className="font-mono text-[10px] text-muted-foreground" title="本镜时长（duration_frames / fps）" data-studio-shot-duration>{secText(frames / fps)}</span>
+                                                    <span className="font-mono text-[10px] text-muted-foreground" title="起止时间（duration_frames / fps）" data-studio-shot-time>{secText(startSec)}–{secText(startSec + shotSeconds)}</span>
+                                                    <span className="font-mono text-[10px] text-muted-foreground" title="本镜时长（duration_frames / fps）" data-studio-shot-duration>{secText(shotSeconds)}</span>
                                                     {str(sh?.title) ? <span className="min-w-0 truncate text-[10px] text-muted-foreground">{str(sh.title)}</span> : null}
                                                 </div>
                                                 <div className="flex shrink-0 flex-wrap items-center gap-1" data-studio-shot-actions>
@@ -5079,7 +5080,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                         ...(shotId ? [{ key: "delete", label: "删除镜头", danger: true, disabled: savingShot }] : []),
                                                     ], onClick: ({key}) => {
                                                         if (key === "continuity") onOpenShotContinuity?.(shotId);
-                                                        else if (key === "discuss") onDiscussShot?.({ title: str(sh?.title), visual: str(sh?.visual), camera: sh?.camera, duration_seconds: frames / fps, dialogues: sh?.dialogues });
+                                                        else if (key === "discuss") onDiscussShot?.({ title: str(sh?.title), visual: str(sh?.visual), camera: sh?.camera, duration_seconds: shotSeconds, dialogues: sh?.dialogues });
                                                         else if (key === "duplicate") void submitShotOp([{ type: "edit_director_shot", action: "duplicate", shotId, newShotId: "SHOT_" + nanoid() }], "已复制镜头");
                                                         else if (key === "delete") {
                                                             if (c.shots.length === 1) deleteSingleShotClip(c.id, shotId);

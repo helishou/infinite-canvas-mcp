@@ -58,6 +58,14 @@ test("a real saved episode can preflight and persist isolated administrative edi
     const beats = { operationId: "offline-beats", ops: [{ type: "set_director_story_beats", hook: "新的开头", cliffhanger: "" }] };
     assert.equal((await preflight(beats)).valid, true);
     assert.equal((await service.edit("ep", beats)).draft.storyBeats?.hook, "新的开头");
+    const directingRules={pacing:"standard",segmentRange:{min:4,max:15},dialogueDensity:"sparse"};
+    assert.equal(service.get("ep").draft.settings.directingRules,undefined);
+    const currentRevision=service.get("ep").revision;
+    const ruleEdit={expectedRevision:currentRevision,operationId:"formal-rules",ops:[{type:"set_settings",patch:{directingRules}}]};
+    assert.equal((await preflight(ruleEdit)).valid,true);
+    assert.deepEqual((await service.edit("ep",ruleEdit)).draft.settings.directingRules,directingRules);
+    assert.equal((await preflight({...ruleEdit,expectedRevision:currentRevision-1,operationId:"formal-rules-stale"})).valid,false);
+    assert.equal((await preflight({...ruleEdit,expectedRevision:undefined,operationId:"formal-rules-missing"})).valid,false);
     const current = service.get("ep");
     assert.deepEqual(current.draft.director, snapshot.draft.director);
     assert.deepEqual(current.draft.shots, snapshot.draft.shots);

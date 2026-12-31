@@ -245,3 +245,15 @@ canvas production cancel DIR --plan-id PLAN_ID
 The Backend stores the exact reviewed creative inputs, route revision, selection version and deterministic attempt IDs. It admits tasks through the existing execution service, captures successful media, and adopts only if input and selection still match. A dependent clip only releases after the exact preceding selection is verified; already-current selections require matching input, archived bytes and original engine receipt. Supported native Tela tail-only dependencies use the decoded predecessor frame. Motion context and unsupported continuation are explicitly blocked. Independent clips can proceed when another chain fails or has an unknown result. Pause/cancel stop new admissions; already admitted tasks still settle and retain their receipts. Closing the browser or Agent has no effect on a running Backend; restarting the same local Backend resumes its original plan. The original folder and runtime database must remain available. No new attempt is automatically created for an uncertain submission. A fresh reviewed plan is a separate deliberate production decision, not a replay of the previous attempt. Re-review explicitly selected failed clips with --episode and --clips; unresolved original attempts remain blocked even after cancellation.
 
 A controlled 300-Clip/3-episode temporary SQLite test checks unique admissions, pause/restart identity, unknown receipts, failed downstream chains and independent progress. This is not real GPU throughput or visual-quality acceptance.
+
+### M10.11 formal directing policy
+
+Project and episode manifests may contain optional `directingRules` (validated against the same formal policy schema). Episode settings override project fields; absent fields use evaluation defaults. Historical creation-time policy remains unknown unless explicit evidence exists. Studio's existing settings section supports CAS saves; exact media and authoring files stay unchanged.
+
+```bash
+canvas rules inspect DIR --episode EP
+canvas storyboard budget DIR --episode EP
+canvas storyboard context DIR --episode EP --clips CLIP1,CLIP2
+canvas storyboard audit DIR --episode EP
+```
+The audit separates formal Shot timing, Clip duration, estimated dialogue timing, and exact structured-prompt identity. Legacy free text remains unverifiable, never automatically rewritten. Only deterministic target errors block file execution; advisory rhythm deviations remain visible in reviewed unattended plans. Existing file structure preview/apply operations remain the path for deliberate editing. Actual media cut detection and ASR are distinct future verification work.

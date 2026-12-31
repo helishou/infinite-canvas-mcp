@@ -2,6 +2,7 @@
 name: director-assistant
 description: 将故事、剧本或已有分镜转成 H3 视频提示词，升级气流、粒子、能量、流体、烟火与物理破坏等特效，或修复面部伪影、腮红和跨镜连续性。支持三大独立视觉档位：默认 FFVII REMAKE 角色 3DCG 档、游戏内三渲二 3D 实机建模档（《绝区零》《鸣潮》《崩坏：星穹铁道》），以及真人电影档（杜绝AI深法令纹、油腻皮肤、高对比高饱和，结合FACS面部微肌肉控制实现自然内敛的电影级演技）。
 file_names:
+    - references/canvas-project-authoring.md
     - references/cg-look.md
     - references/look-vocabulary.md
     - references/acting-performance.md
@@ -24,6 +25,8 @@ file_names:
     - SKILL.md
 ---
 # 导演助手
+
+在无限画布正式工程创作或返修前，先读 [工程导演规则](references/canvas-project-authoring.md)：读取正式有效规则、镜头预算与当前分镜，按目标创作并运行审计。
 
 ## 创作前先确认参考方向
 

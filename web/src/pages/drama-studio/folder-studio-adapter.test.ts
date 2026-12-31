@@ -90,3 +90,19 @@ test("file studio agrees with canvas episode order and never calls a legacy sele
     assert.deepEqual((folderStudioProduction(next,"ep1").draft.clipGroups as any[]).map(c=>[c.id,c.segmentNo]),[["c2",1],["c1",2]]);
     assert.equal(folderStudioClipMedia(next,"ep1")[1].outputState,"unverified");
 });
+
+test("folder adapter carries rational FPS and preserves canonical seconds independently of projected frames",()=>{
+    for(const [num,den] of [[24,1],[25,1],[30,1],[24000,1001]]){
+        const folder=structuredClone(snapshot),ep=folder.episodes.ep1 as any;
+        ep.fps_num=num;ep.fps_den=den;
+        ep.sceneRecords.sc1.shots[0].duration=4.123;
+        const production=folderStudioProduction(folder,"ep1");
+        const source=(production.draft as any).director.source;
+        assert.equal(source.fps_num,num);assert.equal(source.fps_den,den);
+        assert.equal(source.durationAuthority,"seconds");
+        assert.equal(source.shots[0].duration_seconds,4.123);
+        assert.equal(source.shots[0].duration_frames,Math.round(4.123*num/den));
+        assert.equal(folderStudioClipMedia(folder,"ep1")[0].duration,4.123);
+        assert.equal(ep.sceneRecords.sc1.shots[0].duration,4.123);
+    }
+});

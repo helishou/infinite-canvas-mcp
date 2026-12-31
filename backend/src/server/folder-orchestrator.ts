@@ -9,7 +9,7 @@ import {buildFolderProductionPlan,folderProductionPlanRequestSchema,folderProduc
 import type {FolderExecutionService} from "./folder-execution-service.js";
 
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
-const fixedPin=z.object({workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),routeHash:sha}).strict();
+const fixedPin=z.object({workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),routeHash:sha,advisories:z.array(z.object({code:z.string(),message:z.string()}).strict()).optional()}).strict();
 const blockedPin=z.object({blocked:z.string().min(1)}).strict();
 export const folderProductionPreviewInput=folderProductionPlanRequestSchema;
 const reviewedBody=z.object({version:z.literal(1),reviewId:z.string().uuid(),scope:sha,plan:folderProductionPlanSchema,pins:z.array(z.union([fixedPin,blockedPin,z.null()]))}).strict();
@@ -70,7 +70,7 @@ export class FolderProductionOrchestrator {
             try{this.assertNoUnresolvedAttempt(p,target);const live=await this.execution.previewFrozen(p,choice(target));
             if(folderExecutionHash(live.input.clip)!==target.creativeInputHash||live.selectionVersion!==target.selectionVersion)
                 throw Error("Production target changed during preview: "+locator(target));
-            const pin=fixedPin.parse({workflowRevision:live.input.workflowRevision,routeHash:live.input.routeHash});
+            const pin=fixedPin.parse({workflowRevision:live.input.workflowRevision,routeHash:live.input.routeHash,...(live.ruleAudit?.length?{advisories:live.ruleAudit.filter(f=>f.severity!=="error").map(({code,message})=>({code,message}))}:{})});
             if(target.disposition==="skip")this.execution.verifySelectedForProduction(p,choice(target),pin);
             pins.push(pin);
             }catch(error){pins.push({blocked:errorText(error)});}

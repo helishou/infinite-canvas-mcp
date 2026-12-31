@@ -151,3 +151,21 @@ test("prospective text override validates without modifying source or media",t=>
     assert.throws(()=>readFolderProject(f.root,{textOverrides:{[file]:JSON.stringify({...f.character,defaultLook:"unknown"})}}),/Default look/);
     assert.throws(()=>readFolderProject(f.root,{textOverrides:{"media/videos/clip-a.mp4":"malicious"}}),/consumed editable text file/);
 });
+
+test("optional formal directing rules are preserved in old folder projects without changing selections",t=>{
+    const f=fixture(t);f.fill();
+    const old=readFolderProject(f.root);
+    assert.equal(old.project.directingRules,undefined);
+    assert.equal(old.episodes[f.episodeId].directingRules,undefined);
+    f.write("project.json",{...old.project,directingRules:{pacing:"standard",segmentRange:{min:6,max:15}}});
+    const epFile=f.base+"/episode.json",ep=JSON.parse(fs.readFileSync(path.join(f.root,epFile),"utf8"));
+    f.write(epFile,{...ep,directingRules:{cameraDynamics:8,dialogueDensity:"sparse"}});
+    const updated=readFolderProject(f.root);
+    assert.deepEqual(updated.project.directingRules,{pacing:"standard",segmentRange:{min:6,max:15}});
+    assert.deepEqual(updated.episodes[f.episodeId].directingRules,{cameraDynamics:8,dialogueDensity:"sparse"});
+    assert.deepEqual(updated.episodes[f.episodeId].selections,old.episodes[f.episodeId].selections);
+    assert.deepEqual(updated.episodes[f.episodeId].prompts,old.episodes[f.episodeId].prompts);
+    assert.equal(updated.inputHashes["media/videos/clip-a.mp4"],old.inputHashes["media/videos/clip-a.mp4"]);
+    f.write(epFile,{...ep,directingRules:{segmentRange:{min:4,max:23}}});
+    assert.equal(validateFolderProject(f.root).valid,false);
+});

@@ -21,7 +21,7 @@ export async function extractLastVideoFrame(videoPath: string): Promise<Buffer> 
                 await execFileAsync(mediaToolPath("ffmpeg"), [
                     "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-y",
                     "-protocol_whitelist", "file", "-threads:v", "1", ...seek,
-                    "-i", videoPath, "-map", "0:V:0", "-map_metadata", "-1", "-filter_threads", "1", "-vf", scale, "-vsync", "0",
+                    "-i", videoPath, "-map", "0:V:0", "-map_metadata", "-1", "-filter_threads", "1", "-vf", scale, "-fps_mode", "passthrough",
                     "-threads:v", "1", "-c:v", "png", "-f", "image2", "-update", "1", target,
                 ], { windowsHide: true });
             } catch (error) {

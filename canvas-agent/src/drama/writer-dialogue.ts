@@ -1,3 +1,4 @@
+import { authorDurationSeconds } from "./author-timing.js";
 import { DialogueStandard, dialogueRules, SpokenMs } from "./pacing.js";
 
 type Row = Record<string, any>;
@@ -18,22 +19,25 @@ export type WriterDialogueShot = { startSec: number; endSec: number; dialogues: 
 /** One projection for the Studio writer and the automatic writer; never writes timing back to the screenplay. */
 export function projectWriterDialogue(source: Row, shots: Row[], fps: number, utterances: unknown = source.utterances): WriterDialogueShot[] {
     const rate = Number.isFinite(fps) && fps > 0 ? fps : 24;
+    // Maintain a common frame-coordinate accumulator for exact authored frame
+    // anchors (including rational FPS). Millisecond durations are explicitly
+    // converted into equivalent frame coordinates, never interpreted as frames.
     let cursor = 0;
     const spans = shots.map(shot => {
-        const frames = Math.max(1, frame(shot.duration_frames) ?? 1);
-        const start = cursor;
-        cursor += frames;
-        return { start, frames };
+        const formal=frame(shot.duration_frames);
+        const frames=source.durationAuthority!=="seconds"&&formal!==undefined&&formal>0?formal:authorDurationSeconds(shot,source,rate)*rate;
+        const start=cursor;cursor+=frames;
+        return {start,frames};
     });
     const output: WriterDialogueShot[] = spans.map(({ start, frames }) => ({
-        startSec: start / rate, endSec: (start + frames) / rate, dialogues: [], continuesDialogue: false,
+        startSec: start/rate, endSec: (start+frames)/rate, dialogues: [], continuesDialogue: false,
     }));
     const index = new Map(shots.map((s, i) => [String(s.id), i]));
     const subjects = new Map(rows(source.subject_registry).map(s => [s.id, s]));
     const characters = new Map(rows(source.character_registry).flatMap(c => [c.id, c.entity_id].filter(Boolean).map(id => [id, c] as const)));
     const toSeconds = (i: number, local: unknown) => {
         const n = frame(local);
-        return n === undefined || n > spans[i].frames ? undefined : (spans[i].start + n) / rate;
+        return n === undefined || n > spans[i].frames + 1e-9 ? undefined : (spans[i].start+n)/rate;
     };
     const line = (u: Row): WriterDialogue => {
         const subject = subjects.get(u.speakerSubjectId);

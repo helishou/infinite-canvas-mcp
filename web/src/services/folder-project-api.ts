@@ -1,12 +1,13 @@
+import type {DirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { getBackendUrl, request } from "./backend-api";
 
 export type SourceFile = {file:string;text:string;sha256:string};
 export type Picture = {picture:number;assetId:string;name:string;lookId:string;purpose:string;file:string;sha256:string};
 export type FolderSnapshot = {
-    sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[]};
+    sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];directingRules?:DirectingRules};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
-    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;
+    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[]}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
@@ -84,7 +85,7 @@ export const folderQualityReview=(sessionId:string,episodeId:string,signal?:Abor
 export const recordFolderQuality=(sessionId:string,input:{episodeId:string;clipId:string;basis:string;dimension:"visual"|"audio";decision:FolderManualReviewDecision;note:string;operationId:string})=>request<{receipt:FolderManualReviewReceipt;mediaSubmitted:false}>("POST",route(sessionId,"quality-review"),input);
 
 export type FolderProductionTarget={episodeId:string;clipId:string;model:string;size?:string;creativeInputHash:string;selectionVersion:string;disposition:"generate"|"skip"|"blocked";reason?:string;predecessor?:{mode:"planned"|"selected";episodeId:string;clipId:string}};
-export type FolderReviewedProductionPlan={version:1;reviewId:string;scope:string;planId:string;plan:{version:1;id:string;projectId:string;targets:FolderProductionTarget[]};pins:Array<{workflowRevision:string;routeHash:string}|{blocked:string}|null>};
+export type FolderReviewedProductionPlan={version:1;reviewId:string;scope:string;planId:string;plan:{version:1;id:string;projectId:string;targets:FolderProductionTarget[]};pins:Array<{workflowRevision:string;routeHash:string;advisories?:Array<{code:string;message:string}>}|{blocked:string}|null>};
 export type FolderProductionState="pending"|"waiting-tailframe"|"submitting"|"running"|"capturing"|"completed"|"skipped"|"blocked"|"failed"|"reconciling"|"cancelled";
 export type FolderProductionStatus={planId:string;state:"running"|"paused"|"cancelled"|"finished";rows:Array<FolderProductionTarget&{ordinal:number;attemptId:string;taskId?:string;state:FolderProductionState;reason?:string}>;counts:Record<string,number>};
 export const folderProductionPreview=(sessionId:string,input:{targets:FolderTarget[];model:string;size?:string;skipCurrentSelected:boolean})=>request<{plan:FolderReviewedProductionPlan}>("POST",route(sessionId,"production/preview"),input);

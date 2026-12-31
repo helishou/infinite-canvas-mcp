@@ -306,7 +306,7 @@ export class FolderMigrationService {
                 }
                 if(boundaries.some(b=>b.tailFrame||b.motionContext||b.videoContinuation))warnings.push({episodeId,message:"Continuation decisions preserved; folder execution cannot yet consume their dependent targets"});
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
-                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),...(record.draft.settings?.directingRules?{directingRules:record.draft.settings.directingRules}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }
@@ -316,7 +316,7 @@ export class FolderMigrationService {
                 if(asset.defaultLook==="unpictured")asset.defaultLook=Object.keys(asset.looks).find(k=>k!=="unpictured")??"unpictured";
                 put(folderAssetRelativePath(asset)+"/asset.json",asset);
             }
-            put("project.json",{formatVersion:1,id:projectId,title:drama.name,episodes:projectEpisodes,legacyDramaId:drama.id,legacyMigration:true});
+            put("project.json",{formatVersion:1,id:projectId,title:drama.name,episodes:projectEpisodes,...(drama.productionPlan?.directingRules?{directingRules:drama.productionPlan.directingRules}:{}),legacyDramaId:drama.id,legacyMigration:true});
             const anticipated=Object.entries(files).filter(([k])=>k.endsWith("/asset.json"));
             // Preflight is read-only; ordering checks use the same resolver on
             // the prospective source and exact known media digests.

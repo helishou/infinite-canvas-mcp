@@ -37,7 +37,7 @@ test("sparse VFR and an audio stream extending past video EOF still use the last
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const file = path.join(dir, "variable.mkv");
     run([...rgbInput, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=5", "-map", "1:a", "-map", "0:v",
-        "-vf", "setpts='if(eq(N,0),0,if(eq(N,1),3,90))'", "-vsync", "0", ...output, "-c:a", "pcm_s16le", file],
+        "-vf", "setpts='if(eq(N,0),0,if(eq(N,1),3,90))'", "-fps_mode", "passthrough", ...output, "-c:a", "pcm_s16le", file],
     frames([blue, red, green]));
     assert.deepEqual(pixels(await extractLastVideoFrame(file)), frames([green]));
 });
@@ -64,7 +64,7 @@ test("B-frame reordering retains the last displayed image, rather than the last 
     run([...rgbInput, "-c:v", "mpeg4", "-bf", "2", "-g", "30", "-q:v", "2", "-threads:v", "1", file],
         frames([...Array(121).fill(blue), red, green, red, green]));
     // Independent reference: decode every display frame sequentially to RGB without timestamp-based sampling.
-    const decoded = run(["-i", file, "-map", "0:v:0", "-vsync", "0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+    const decoded = run(["-i", file, "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
     const size = 4 * 4 * 3;
     assert.notDeepEqual(decoded.subarray(-size), decoded.subarray(-2 * size, -size));
     assert.deepEqual(pixels(await extractLastVideoFrame(file)), decoded.subarray(-size));

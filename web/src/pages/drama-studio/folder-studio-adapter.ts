@@ -1,10 +1,11 @@
+import { authorFps } from "@basketikun/canvas-agent/drama/author-timing";
 import type { EpisodeProduction } from "@/services/backend-api";
 import type { StudioAsset, StudioClipMedia, StudioEpisode } from "./use-studio-data";
 import type { FolderSnapshot } from "@/services/folder-project-api";
 import { folderMedia } from "@/services/folder-project-api";
 
 const orderedScenes = (ep: FolderSnapshot["episodes"][string]) => ep.scenes.map(id => ep.sceneRecords[id]).filter(Boolean);
-const shotSeconds=(shot:Record<string,unknown>)=>Number(shot.duration_seconds??shot.duration??0)||0;
+const shotSeconds=(shot:Record<string,unknown>)=>Number(shot.duration??shot.duration_seconds??0)||0;
 
 /** Folder snapshot → the exact view model consumed by the original DramaStudioInner.
  * No database row is created or imported; every value is derived from formal files. */
@@ -80,18 +81,22 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
         const assetId = (shot as Record<string, unknown>).scene && typeof (shot as any).scene === "object" ? String((shot as any).scene.assetId || "") : "";
         if (assetId) shotInputs[shot.id] = { sceneAssetId: assetId };
     }
+    // Portable shot durations are canonical seconds. Projected frames are
+    // display compatibility only and must never override exact seconds.
+    const timingSource={fps_num:(ep as unknown as Record<string,unknown>)?.fps_num??24,fps_den:(ep as unknown as Record<string,unknown>)?.fps_den??1,durationAuthority:"seconds"};
+    const fps=authorFps(timingSource);
     const sourceShots = shots.map(shot => {
         const seconds = shotSeconds(shot as Record<string, unknown>);
         const sceneAssetId = (shot as Record<string, unknown>).scene && typeof (shot as any).scene === "object" ? String((shot as any).scene.assetId || "") : "";
         return { ...shot, segment_id: segmentByShot.get(shot.id) ?? "",
             scene_name: sceneNames.get(sceneAssetId) || "",
-            duration_frames: Math.round(seconds * 24), durationMs: Math.round(seconds * 1000) };
+            duration_seconds: seconds, duration_frames: Math.round(seconds * fps), durationMs: seconds * 1000 };
     });
     const draft = {
         script: ep?.script ?? "",
         scenes, shots: sourceShots, clipGroups, segments,
         director: { workflow: { finalCutpointReviews: [], finalReviewNotes: [] }, source: {
-            segments, shots: sourceShots, shotInputs,
+            ...timingSource, segments, shots: sourceShots, shotInputs,
             scene_registry: [...sceneNames].map(([id, name]) => ({ id, name })),
             asset_plan: [...sceneNames].map(([id, name]) => ({ id, entity_id: id, asset_name: name, kind: "scene" })),
             script_scenes: ep ? orderedScenes(ep).map((record, i) => ({

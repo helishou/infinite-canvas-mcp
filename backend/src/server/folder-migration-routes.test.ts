@@ -11,7 +11,7 @@ import {BackendDatabase} from "../db.js";
 import {FolderMigrationService} from "../drama/folder-migration.js";
 import {EpisodeProductionService} from "../drama/production.js";
 import {directorHash,withoutDirectorProjection} from "../drama/director.js";
-import {emptyEpisodeProduction} from "@basketikun/canvas-agent/drama/production-contract";
+import {emptyEpisodeProduction,dramaProductionPlanSchema} from "@basketikun/canvas-agent/drama/production-contract";
 import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
 import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
 import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
@@ -22,7 +22,7 @@ import {registerFolderProjectRoutes} from "./folder-project-routes.js";
 test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes without writing source, reject stale/bad/occupied copies and verify rollback",async t=>{
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-migration-")),db=new BackendDatabase(path.join(tmp,"db.sqlite")),now="2026-01-01T00:00:00.000Z";
     t.after(()=>{db.close();fs.rmSync(tmp,{recursive:true,force:true});});
-    db.upsertCanvasFolder({id:"show",name:"Fixture",description:"世界观",outline:"大纲",isDrama:true,createdAt:now});
+    db.upsertCanvasFolder({id:"show",name:"Fixture",description:"世界观",outline:"大纲",isDrama:true,createdAt:now,productionPlan:dramaProductionPlanSchema.parse({directingRules:{pacing:"standard",dialogueDensity:"sparse"}})});
     const files:Record<string,{sha256:string;path:string}>={};
     for(const [key,filename,mimeType,bytes] of [
         ["image:hero","hero.png","image/png",Buffer.from("image-bytes")],
@@ -56,7 +56,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     Object.assign(source.shots[0],{dialogues:[{speaker:"Hero",text:"你好"}],utterance_refs:[{utteranceId:"hello",role:"speaker",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:24}]});
     (source.utterances as any[]).push({id:"hello",speakerSubjectId:"hero",text:"你好",start:{shotId:"shot",localFrame:0},end:{shotId:"shot",localFrame:24}});
     source.segments=source.shots.map((shot,i)=>({id:i===0?"target":"target-"+(i+1),timeline_id:"main",shot_ids:[shot.id],mode:"Ref2VA"}));
-    const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{finalResource:{storageKey:"video:final",at:now,stale:false}},boundaries:[{from:"target",to:"target-2",tailFrame:true,motionContext:false,reason:"Original action edge"}],assets:{},shotInputs:{}} as any;
+    const draft=emptyEpisodeProduction();draft.settings.directingRules={cameraDynamics:8};draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{finalResource:{storageKey:"video:final",at:now,stale:false}},boundaries:[{from:"target",to:"target-2",tailFrame:true,motionContext:false,reason:"Original action edge"}],assets:{},shotInputs:{}} as any;
     const segments=source.segments.map((segment,i)=>{
         const refs=[{id:"scene-"+i,assetId:"asset-room",subjectId:"room-sub",pictureBindingId:"room-pic",picturePurpose:["environment"],storageKey:"image:scene",role:"scene"}];
         if(i<24)refs.push({id:"reference-"+i,assetId:"asset-hero",subjectId:"hero",pictureBindingId:i===23?"pinned":"portrait",picturePurpose:["identity"],storageKey:i===23?"image:hero-night":"image:hero",role:"character_identity"});
@@ -125,6 +125,8 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     opened.mock.restore();failedFlush.mock.restore();
     const copied=await call("copy",request);assert.equal(copied.status,200,JSON.stringify(copied.data));assert.deepEqual(snapshot(),before);
     const folder=readFolderProject(destination),ep=folder.episodes.ep;
+    assert.deepEqual(folder.project.directingRules,{pacing:"standard",dialogueDensity:"sparse"});
+    assert.deepEqual(ep.directingRules,{cameraDynamics:8});
     assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 2> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
     assert.deepEqual(ep.boundaries,[{from:"target",to:"target-2",tailFrame:true,motionContext:false,reason:"Original action edge"}]);
     assert.equal(ep.fps_num,24);assert.equal(ep.fps_den,1);

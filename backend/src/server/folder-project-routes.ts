@@ -1,3 +1,5 @@
+import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
+import {auditFolderRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -268,6 +270,13 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     app.post(base+"/:sessionId/quality-review",(req,res)=>{
         try{const s=sessionOf(req);directory(s.root);const manifest=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(s.root,"project.json"),"utf8")));
             if(manifest.id!==s.projectId)throw Error("Project identity changed; reopen explicitly");res.json({ok:true,...recordFolderQualityReview(s.root,qualityDecision.parse(req.body))});}catch(error){handle(res,error);}
+    });
+    app.get(base+"/:sessionId/storyboard-audit",(req,res)=>{
+        try{const p=load(sessionOf(req)),episodeId=key.parse(req.query.episodeId),episode=p.episodes[episodeId];
+            if(!episode)throw Error("Unknown folder episode");
+            const effective=resolveDirectingRules(p.project.directingRules,episode.directingRules);
+            res.json({ok:true,effective,...auditFolderRhythm(p,episodeId,{settings:effective.settings,targetEpisodeSeconds:effective.rules.episodeSeconds})});
+        }catch(error){handle(res,error);}
     });
     if(production){
         const productionId=z.string().regex(/^[a-f0-9]{64}$/);

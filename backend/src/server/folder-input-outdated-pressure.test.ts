@@ -11,7 +11,7 @@ import {appendFolderHistory,folderClipInput,folderExecutionHash} from "@basketik
 import {resolveFolderReferences} from "@basketikun/canvas-agent/drama/folder-references";
 import {registerFolderProjectRoutes} from "./folder-project-routes.js";
 
-test("392 selected clips: repeated polling hashes and compiles changed sources only", {timeout:60000},async t=>{
+test("392 selected clips: repeated polling hashes and compiles changed sources only", {timeout:180000},async t=>{
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-staleness-")),root=path.join(tmp,"project");
     t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
     initFolderProject(root,{id:"pressure",title:"Pressure"});

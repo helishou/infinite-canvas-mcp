@@ -1,3 +1,5 @@
+import {StudioDirectingRules} from "./studio-directing-rules";
+import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 import {FolderProductionPanel} from "@/pages/folder-project/production-panel";
 import {FolderRecoveryPanel} from "@/pages/folder-project/recovery-panel";
 import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
@@ -2378,11 +2380,7 @@ function DramaStudioInner() {
     const directorSource = (draft.director as Record<string, unknown> | undefined)?.source as Record<string, unknown> | undefined;
     const shots = Array.isArray(draft.shots) ? draft.shots : Array.isArray(directorSource?.shots) ? directorSource!.shots : [];
     // 影策详情头显示时长：帧按制作稿 fps_num/fps_den 换算（默认 24）。
-    const headFps = Number(directorSource?.fps_num || 24) / Number(directorSource?.fps_den || 1) || 24;
-    const headDurationSec = shots.reduce((sum, s) => {
-        const f = Number((s as Record<string, unknown>)?.duration_frames || 0);
-        return sum + (Number.isFinite(f) && f > 0 ? f / headFps : 0);
-    }, 0);
+    const headDurationSec = shots.reduce<number>((sum, s) => sum + authorDurationSeconds(s as Record<string, unknown>, directorSource), 0);
 
     const inbox = useMemo<StudioInboxItem[]>(() => {
         const coveredRuntime = new Set(formalRecoveryItems.filter(item => item.runtimeTaskId)
@@ -3917,6 +3915,7 @@ function DramaStudioInner() {
                         />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
+                            formalRules={<StudioDirectingRules dramaId={dramaId} episodeId={current?.id??null} folder={source.kind==="folder"?source.folder:undefined} onSaved={refreshAll}/>}
                             editWork={query.get("studioSection") === "work"}
                             dramaId={dramaId}
                             settings={studioSettings}

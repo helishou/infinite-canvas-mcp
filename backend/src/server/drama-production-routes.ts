@@ -1,3 +1,6 @@
+import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
+import {auditStoryboardRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
+import {authorDurationSeconds,authorFps} from "@basketikun/canvas-agent/drama/author-timing";
 import { WORK_ASSET_IMPORT_ROUTE, workAssetImportSchema } from "@basketikun/canvas-agent/drama/work-asset-import-api";
 import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
@@ -904,6 +907,22 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try{res.json(previewSceneReferenceBatch(service,req.params.episodeId,sceneReferenceBatchRequest.parse(req.body)));}
         catch(error){handle(res,error);}
     });
+    if(base===PRODUCTION_OWNER_ROUTES.episode)router.get<Record<string,string>>(`${base}/storyboard-audit`,(req,res)=>{
+        try{
+            const record=service.getForRead(req.params.episodeId),db=service.storageDatabase();
+            const owner=db.getDramaEpisode(req.params.episodeId);
+            if(!owner)throw Error("Unknown episode");
+            const projectRules=(db.listCanvasFolders(owner.dramaId)[0]?.productionPlan as any)?.directingRules;
+            const effective=resolveDirectingRules(projectRules,record.draft.settings.directingRules??undefined);
+            const source=record.draft.director?.source??{};
+            const shots=Array.isArray(source.shots)?source.shots:[],clips=Array.isArray(source.segments)?source.segments:[];
+            const clipIds=typeof req.query.clipIds==="string"?req.query.clipIds.split(","):undefined;
+            const audit=auditStoryboardRhythm({shots:shots.map((s:any)=>({...s,id:String(s.id),duration:authorDurationSeconds(s,source)})),
+                clips:clips.map((c:any)=>({id:String(c.id),shotIds:Array.isArray(c.shot_ids)?c.shot_ids.map(String):[]})),
+                utterances:Array.isArray(source.utterances)?source.utterances:[],fps:authorFps(source)},{settings:effective.settings,targetEpisodeSeconds:effective.rules.episodeSeconds,clipIds});
+            res.json({ok:true,episodeId:req.params.episodeId,effective,...audit});
+        }catch(error){handle(res,error);}
+    });
     router.get<Record<string, string>>(`${base}`, (req, res) => {
         try {
             const query = productionReadSchema.parse({ ...req.query, view: req.query.view || "full", targetIds: typeof req.query.targetIds === "string" ? req.query.targetIds.split(",") : req.query.targetIds,
@@ -952,6 +971,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             };
             const selected = projectProductionRead(query.view === "full" ? production : { ...production, ...owner, ...canvasIdentity }, query,
                 value => crypto.createHash("sha256").update(value).digest("hex"), undefined, staleReason);
+            if (base===PRODUCTION_OWNER_ROUTES.episode&&query.view==="source"&&query.snapshot==="draft"&&!query.fields&&
+                (query.sourceSections?.includes("context")||query.sourceSection==="context")&&!(selected as any).unchanged){
+                const db=service.storageDatabase(),episode=db.getDramaEpisode(req.params.episodeId);
+                if(episode){const projectRules=(db.listCanvasFolders(episode.dramaId)[0]?.productionPlan as any)?.directingRules;
+                    (selected as any).directingRules=resolveDirectingRules(projectRules,production.draft?.settings?.directingRules??undefined);}
+            }
             if (!query.fields) {
                 // 生成回执列表单条可达数百字节、整包实测可到 ~90 KB，且与「读某一段源稿/某个产物」无关。
                 const includeRefreshes = includeClipRefreshesByDefault(query.view, (req.query as any).includeRefreshes);
