@@ -49,6 +49,7 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission, selectedStudioSubmission } from "../drama/studio-clip-submission.js";
+import { previewEpisodeReferenceRepair,applyEpisodeReferenceRepair,referenceRepairRequest,referenceRepairApply } from "../drama/episode-reference-repair.js";
 import { previewSceneReferenceBatch, sceneReferenceBatchRequest } from "../drama/scene-reference-batch.js";
 import { readEpisodeCheckout, chunkEpisodeCheckout } from "../drama/episode-checkout.js";
 import { inspectDirectorVideo } from "../drama/director-visual-inspection.js";
@@ -996,6 +997,14 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         } catch (error) { handle(res, error); }
     });
     // 制作台侧检验（只读）：替代 draft→canvas 的参考绑定同步，只报差异不改画布。
+    if(base===PRODUCTION_OWNER_ROUTES.episode){
+        router.post<Record<string,string>>(`${base}/reference-repair/preview`,(req,res)=>{
+            try{res.json(previewEpisodeReferenceRepair(service,req.params.episodeId,referenceRepairRequest.parse(req.body??{})));}catch(error){handle(res,error);}
+        });
+        router.post<Record<string,string>>(`${base}/reference-repair/apply`,(req,res)=>{
+            try{res.json(applyEpisodeReferenceRepair(service,req.params.episodeId,referenceRepairApply.parse(req.body)));}catch(error){handle(res,error);}
+        });
+    }
     router.get<Record<string, string>>(`${base}/reference-audit`, (req, res) => {
         try {
             const query = z.object({

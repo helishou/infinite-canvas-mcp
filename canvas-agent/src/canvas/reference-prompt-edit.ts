@@ -95,6 +95,61 @@ export function savedReferencePromptIssues(clip: Clip, manifest: Manifest): Refe
             message: `正文中的 ${token} 已不再对应原绑定（${cue.id}）。请修改这处引用，或恢复原参考后再生成。` }] : []);
 }
 
+export type ReferenceCitationRepair = {
+    status:"unchanged"|"repairable"|"author_review";
+    conflicts:Array<{token:string;originalId:string;clauses:string[];reason:string}>;
+    moves:Array<{from:string;to:string;id:string}>;
+    patch?:EditPatch;
+};
+/** Recover a saved citation only when the original identity has a unique live
+ * destination. Do not infer a new scene/character from an equal ordinal,
+ * image bytes, or a user-facing name. Preserve authored text and dialogue. */
+export function previewReferenceCitationRepair(project:Clip,clip:Clip):ReferenceCitationRepair {
+    const prompt=String(clip.prompt||""),prior=saved(clip);
+    const unchanged:ReferenceCitationRepair={status:"unchanged",conflicts:[],moves:[]};
+    if(!prior)return unchanged;
+    const manifest=compileReferenceSubmission(project,clip),live=slots(manifest),body=withoutLegend(prompt,manifest.references,prior);
+    const used=new Set(cited(body)),witnessed=namedSubjectCitations(clip,body,manifest);
+    const unresolved:ReferenceCitationRepair["conflicts"]=[],moves:ReferenceCitationRepair["moves"]=[];
+    const targets=new Map<string,string>();
+    const seenDestinations=new Map<string,string>();
+    const clauses=(token:string)=>noDialogue(body).split(/(?<=[。！？；!?;])|\r?\n/u)
+        .filter(line=>cited(line).includes(token)).map(line=>line.trim()).filter(Boolean);
+    // Every cited tag must have a consistent destination, including tags
+    // that were not in the stale baseline. Never alias two different uses.
+    for(const token of used){
+        const cue=prior.citations[token],current=atToken(live,token);
+        const found=cue&&!witnessed.has(token)?destination(live,cue):current;
+        if(!found||token.startsWith("{{")&&current!==found){
+            unresolved.push({token,originalId:cue?.id??"",clauses:clauses(token),reason:"No unique original identity in current manifest"});continue;
+        }
+        const final=token.startsWith("{{")?token:found.token;
+        const competing=targets.get(final),sourceIdentity=cue&&!witnessed.has(token)?cue.id+"|"+cue.use:found.id+"|"+found.use;
+        const destinationIdentity=found.id+"|"+found.use;
+        const otherSource=seenDestinations.get(destinationIdentity);
+        if((competing&&competing!==destinationIdentity)||(otherSource&&otherSource!==sourceIdentity)){
+            unresolved.push({token,originalId:cue?.id??found.id,clauses:clauses(token),reason:"Two authored uses collide at one current token"});continue;
+        }
+        targets.set(final,destinationIdentity);seenDestinations.set(destinationIdentity,sourceIdentity);
+        if(token!==final)moves.push({from:token,to:final,id:found.id});
+    }
+    if(unresolved.length)return {status:"author_review",conflicts:unresolved,moves:[]};
+    const map=new Map(moves.map(m=>[m.from,m.to]));
+    const remapped=mapH3PromptOutsideDialogue(body,part=>part.replace(tokens,tag=>{
+        const to=map.get(canonical(tag)),n=to?.match(/\d+/u)?.[0];
+        return n?tag.replace(/\d+/u,n):tag;
+    }));
+    const repaired=body===prompt?remapped:ensurePictureTagsForBindings(remapped,manifest.references);
+    const patch:EditPatch={...patchBaseline(clip,null),...(repaired!==prompt?{prompt:repaired}:{})};
+    const check=compileReferenceSubmission(project,{...clip,...patch},{strictAuthoredReferences:true});
+    const errors=check.issues.filter(issue=>issue.severity==="error");
+    if(errors.length)return {status:"author_review",conflicts:errors.map(error=>({token:"",originalId:"",clauses:[],reason:error.message})),moves:[]};
+    // Repair only the baseline and numeric tags. A generated storyboard cue is
+    // another authored input; don't relabel it without its own proven update.
+    if(moves.length&&savedStoryboardCues(clip).length)return {status:"author_review",conflicts:[{token:"",originalId:"",clauses:[],reason:"Storyboard cue ownership requires explicit review"}],moves:[]};
+    return {status:"repairable",conflicts:[],moves,patch};
+}
+
 /** Persists references immediately. The prompt is rewritten only if ALL used references
  * still have unique destinations. A subsequent edit always starts with the saved intent. */
 export function referencePromptEditPatch(project: Clip, previous: Clip, next: Clip): EditPatch {

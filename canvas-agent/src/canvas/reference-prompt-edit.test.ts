@@ -191,3 +191,21 @@ test("after the author deletes and later retypes a cue, unbinding preserves that
     const detached = { ...retyped, ...empty, prompt: retyped.prompt };
     assert.equal(({ ...detached, ...referencePromptEditPatch({}, retyped, detached) }).prompt, retyped.prompt);
 });
+
+test("saved citation repair uses unique old identities, reports specific prose and never retargets a different scene",async()=>{
+    const {previewReferenceCitationRepair}=await import("./reference-contract.js");
+    const original=clip("Ada at <Picture 1> meets Bert in <Picture 2>.\n<d>Literal <Picture 1></d>",[a,b]);
+    const unrelated=edit(original,[b]);
+    const conflict=previewReferenceCitationRepair({},unrelated);
+    assert.equal(conflict.status,"author_review");
+    assert.ok(conflict.conflicts.some(c=>c.token==="<Picture 1>"&&c.clauses.some(line=>line.includes("Ada"))));
+    assert.equal(conflict.patch,undefined);
+    const restoredWithoutRebase={...unrelated,referenceBindings:[b,a],referenceOrder:["Bert","Ada"]};
+    const plan=previewReferenceCitationRepair({},restoredWithoutRebase);
+    assert.equal(plan.status,"repairable",JSON.stringify(plan));
+    assert.equal(plan.patch?.prompt,"Ada at <Picture 2> meets Bert in <Picture 1>.\n<d>Literal <Picture 1></d>");
+    assert.deepEqual(blocked({...restoredWithoutRebase,...plan.patch}),[]);
+    assert.equal(previewReferenceCitationRepair({}, {...restoredWithoutRebase,...plan.patch}).status,"unchanged");
+    const replaced={...unrelated,referenceBindings:[b,{...c,storageKey:a.storageKey}],referenceOrder:["Bert","Cora"]};
+    assert.equal(previewReferenceCitationRepair({},replaced).status,"author_review");
+});
