@@ -19,6 +19,7 @@ import {
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { useStudioSourceApi } from "./studio-source-api";
+import { FolderQualityReviewPanel } from "../folder-project/quality-review-panel";
 import { FolderReviewPanel } from "../folder-project/review-panel";
 import { FolderDeliveryPanel } from "../folder-project/delivery-panel";
 import { folderReviewSlots } from "../folder-project/folder-review-slots";
@@ -6716,6 +6717,7 @@ function FolderFinalPanel({episodeId}: {episodeId: string}) {
                 {t("studioLayout.finalSegmentNumber",{segment:i+1})} · {slot.src ? t("folderProject.canvasHasVideo") : t("folderProject.canvasNoVideo")}
             </div>)}
         </div>
+        <FolderQualityReviewPanel snapshot={snapshot} episodeId={episodeId} />
         {playing && <FolderReviewPanel slots={slots} title={ep.title} onClose={()=>setPlaying(false)} />}
     </section>;
 }

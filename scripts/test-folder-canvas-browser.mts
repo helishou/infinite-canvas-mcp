@@ -120,6 +120,21 @@ try{
  await reviewHistory.getByText("已恢复文件数 1").waitFor();
  assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/c2.md"),"utf8"),"External prompt <Picture 1>");
  await reviewHistory.getByRole("button",{name:"重新打开"}).click();await recovery.waitFor({state:"detached"});
+ await page.getByText("审片与交付",{exact:true}).first().click();
+ const quality=page.getByTestId("folder-quality-review");await quality.waitFor({timeout:20000});
+ const qualityCalls:string[]=[];page.on("request",r=>{if(r.url().includes("quality-review")||r.url().includes("dialogue-audit")||r.url().includes("director-prompt-audit"))qualityCalls.push(r.url());});
+ await quality.getByRole("button",{name:"加载质量证据"}).click();
+ await quality.getByText("文件摘要已核验",{exact:true}).waitFor();
+ await quality.getByRole("button",{name:"预览与记录"}).first().click();
+ const qualityDialog=page.getByRole("dialog",{name:"预览与记录"});await qualityDialog.waitFor();
+ await qualityDialog.locator("video").waitFor();
+ await qualityDialog.getByRole("combobox").nth(1).click();
+ await page.getByRole("option",{name:"已实际观察 · 可用"}).click();
+ await qualityDialog.getByPlaceholder("审片备注（可选）").fill("fixture manual observation");
+ await qualityDialog.getByRole("button",{name:"保存审片记录"}).click();await qualityDialog.waitFor({state:"hidden"});
+ await quality.getByText("fixture manual observation").waitFor();
+ assert.ok(qualityCalls.some(u=>u.includes("/folder-projects/")&&u.includes("quality-review")));
+ assert.equal(qualityCalls.filter(u=>u.includes("/drama/episodes/")).length,0);
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
- console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh and missing-prompt recovery passed.");
+ console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review passed.");
 }catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}

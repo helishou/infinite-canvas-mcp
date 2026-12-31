@@ -8,7 +8,7 @@ export type FolderSnapshot = {
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
     episodes:Record<string,{id:string;title:string;scenes:string[];script:string;
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[]}>}>;
-        prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string}>}>;
+        prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
     continuity?:Record<string,{rows:Array<{from:string;to:string;decision:{tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean;reason:string}|null;status:string;executionBlocked:boolean;findings:Array<{code:string;message:string}>}>;orphaned:Array<{code:string;message:string}>}>;
     files:SourceFile[];media:Array<{file:string;sha256:string}>;
@@ -74,3 +74,11 @@ export const folderRecoveryHistory=(directory:string)=>request<FolderRecoveryHis
 export const folderRecoveryDiff=(directory:string,snapshotId:string)=>request<FolderRecoveryDiff>("POST",base+"/recovery/diff",{directory,snapshotId});
 export const folderRecoveryPreview=(directory:string,snapshotId:string,episodeId:string)=>request<{plan:FolderRecoveryPlan}>("POST",base+"/recovery/preview",{directory,snapshotId,episodeId});
 export const folderRecoveryApply=(directory:string,snapshotId:string,plan:FolderRecoveryPlan)=>request<{restored:number;mediaSubmitted:false}>("POST",base+"/recovery/apply",{directory,snapshotId,episodeId:plan.episodeId,planId:plan.id});
+
+export type FolderManualReviewState="not_checked"|"manual_observed"|"needs_repair"|"uncertain"|"stale";
+export type FolderManualReviewDecision="acceptable"|"needs_repair"|"uncertain";
+export type FolderManualReviewReceipt={operationId:string;dimension:"visual"|"audio";decision:FolderManualReviewDecision;note:string;createdAt:string;basis:string};
+export type FolderQualityRow={clipId:string;selection?:{file:string;sha256:string;takeId?:string};basis?:string;selectionVersion?:string;archiveState:"missing"|"verified_bytes"|"insufficient";inputState:"current"|"outdated"|"unverified";provenance:"portable_execution_receipt"|"unverified"|"none";visual:{state:FolderManualReviewState;receipt?:FolderManualReviewReceipt};audio:{state:FolderManualReviewState;receipt?:FolderManualReviewReceipt};issues:string[]};
+export type FolderQualityReport={episodeId:string;projectId:string;rows:FolderQualityRow[];automatedReview:false;mediaSubmitted:false};
+export const folderQualityReview=(sessionId:string,episodeId:string,signal?:AbortSignal)=>request<FolderQualityReport>("GET",route(sessionId,"quality-review")+"?"+new URLSearchParams({episodeId}),undefined,{signal});
+export const recordFolderQuality=(sessionId:string,input:{episodeId:string;clipId:string;basis:string;dimension:"visual"|"audio";decision:FolderManualReviewDecision;note:string;operationId:string})=>request<{receipt:FolderManualReviewReceipt;mediaSubmitted:false}>("POST",route(sessionId,"quality-review"),input);

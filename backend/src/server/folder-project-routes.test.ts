@@ -46,6 +46,14 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     const id=opened.data.sessionId,old=opened.data.files.find((x:any)=>x.file===file);
     assert.equal(opened.data.mediaSubmitted,false);assert.equal(opened.data.files.find((r:any)=>r.file==="story/世界观.md").text,"世界观");assert.equal(opened.data.files.some((r:any)=>r.file==="secret.txt"),false);
     assert.equal((await call("/"+id+"?revision="+opened.data.revision)).data.unchanged,true);
+    const review=await call("/"+id+"/quality-review?episodeId=ep");assert.equal(review.status,200,JSON.stringify(review.data));
+    assert.equal(review.data.automatedReview,false);assert.equal(review.data.rows[0].archiveState,"verified_bytes");assert.equal(review.data.rows[0].inputState,"unverified");
+    const reviewRequest={episodeId:"ep",clipId:"c",basis:review.data.rows[0].basis,dimension:"visual",decision:"acceptable",note:"manual observed",operationId:"11111111-1111-4111-8111-111111111111"};
+    assert.equal((await call("/"+id+"/quality-review",reviewRequest,"bad")).status,403);
+    const recorded=await call("/"+id+"/quality-review",reviewRequest);assert.equal(recorded.status,200,JSON.stringify(recorded.data));assert.equal(recorded.data.mediaSubmitted,false);
+    assert.equal((await call("/"+id+"/quality-review",reviewRequest)).data.status,"already-recorded");
+    const reviewed=await call("/"+id+"/quality-review?episodeId=ep");assert.equal(reviewed.data.rows[0].visual.state,"manual_observed");assert.equal(reviewed.data.rows[0].audio.state,"not_checked");
+    assert.equal(reviewed.data.rows[0].inputState,"unverified");
     // Recovery endpoints are available even when a missing formal prompt makes
     // the ordinary open invalid. They use only reviewed exact identity.
     fs.unlinkSync(path.join(root,prompt));
@@ -91,6 +99,8 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     const saved=JSON.parse(fs.readFileSync(path.join(root,file),"utf8"));
     assert.deepEqual(saved.shots.map((s:any)=>s.visual),["local","external"]);
     assert.equal(changed.data.receipt.writes,1);
+    const staleReview=await call("/"+id+"/quality-review?episodeId=ep");assert.equal(staleReview.data.rows[0].visual.state,"stale");
+    assert.notEqual((await call("/"+id+"/quality-review",reviewRequest)).status,200);
     const conflict=await call("/"+id+"/save",{file,baseline:old.text,baselineHash:old.sha256,text:JSON.stringify({...scene,shots:[{...scene.shots[0],visual:"competing"},scene.shots[1]]})});
     assert.equal(conflict.status,409);assert.equal(conflict.data.code,"FOLDER_MERGE_CONFLICT");assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,file),"utf8")),saved);
     const asset=changed.data.media.find((m:any)=>m.file==="media/videos/old.mp4");

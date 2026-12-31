@@ -118,7 +118,8 @@ function unique(ids:string[],file:string) {
     const seen=new Set<string>();
     for(const id of ids){const key=id.toLowerCase();if(seen.has(key))fail("DUPLICATE_ID",file,"Duplicate or differing-case identity: "+id);seen.add(key);}
 }
-type FolderReadOptions={textOverrides?:Readonly<Record<string,string>>;allowMissingPromptOverrides?:readonly string[];structuralRecoveryId?:string;ordinaryRecoveryId?:string;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string};
+export type FolderSourceText={text:string;sha256:string};
+type FolderReadOptions={sourceText?:(root:string,relative:string)=>FolderSourceText;textOverrides?:Readonly<Record<string,string>>;allowMissingPromptOverrides?:readonly string[];structuralRecoveryId?:string;ordinaryRecoveryId?:string;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string};
 function folderTransactionReadFence(root:string,options?:FolderReadOptions):string {
     const relative=".canvas/transactions",transactions=path.join(root,relative);
     const parent=fs.lstatSync(path.join(root,".canvas"),{throwIfNoEntry:false});
@@ -161,6 +162,12 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
             const stat=fs.lstatSync(file,{throwIfNoEntry:false});
             if(stat&&(!stat.isFile()||stat.isSymbolicLink()))fail("UNSAFE_PATH",relative,"Unexpected virtual prompt destination");
         }else file=resolveFolderPath(root,relative);
+        if(!overridden&&options?.sourceText){
+            const cached=options.sourceText(root,relative);
+            inputHashes[relative]=cached.sha256;
+            if(options.includeSourceFiles)sourceFiles[relative]=cached.text;
+            return cached.text;
+        }
         const bytes=overridden?Buffer.from(options!.textOverrides![relative],"utf8"):fs.readFileSync(file);
         inputHashes[relative]=sha(bytes);
         try{

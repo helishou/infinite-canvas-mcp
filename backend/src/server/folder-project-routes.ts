@@ -3,11 +3,12 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
-import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, FolderValidationError } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
+import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
@@ -25,7 +26,7 @@ const openInput=z.object({directory:key,title:key.optional()}).strict();
 const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string()}).strict();
 const mime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".wav":"audio/wav",".mp3":"audio/mpeg"};
 type Loaded=ReturnType<typeof readFolderProject>;
-type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>;viewedMedia:Map<string,string>;lastView?:Loaded};
+type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>;cachedSource:Map<string,FolderSourceText&{stat:string}>;cachedClipBasis:Map<string,{basis:string;inputHash?:string}>;viewedMedia:Map<string,string>;lastView?:Loaded};
 class FolderSessionExpired extends Error {}
 
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
@@ -65,19 +66,38 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         if(fs.realpathSync(check)!==check)throw Error("Linked or redirected project roots are not supported");
         return absolute;
     };
+    const signature=(file:string)=>{
+        const st=fs.statSync(file,{bigint:true});
+        return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(":");
+    };
     const cachedDigest=(session:Session,file:string)=>{
-        const absolute=resolveFolderPath(session.root,file),st=fs.statSync(absolute);
-        const signature=JSON.stringify([st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs]);
+        const absolute=resolveFolderPath(session.root,file),stat=signature(absolute);
         const cached=session.cachedMedia.get(file);
-        if(cached?.stat===signature)return cached.digest;
-        const digest=hashFolderFile(session.root,file),after=fs.statSync(resolveFolderPath(session.root,file));
-        if(signature!==JSON.stringify([after.dev,after.ino,after.size,after.mtimeMs,after.ctimeMs]))throw Error("Media changed during read: "+file);
-        session.cachedMedia.set(file,{stat:signature,digest});return digest;
+        if(cached?.stat===stat)return cached.digest;
+        const digest=hashFolderFile(session.root,file);
+        if(stat!==signature(resolveFolderPath(session.root,file)))throw Error("Media changed during read: "+file);
+        session.cachedMedia.set(file,{stat,digest});return digest;
+    };
+    const cachedSourceText=(session:Session,file:string):FolderSourceText=>{
+        const absolute=resolveFolderPath(session.root,file),stat=signature(absolute);
+        const cached=session.cachedSource.get(file);
+        if(cached?.stat===stat)return cached;
+        const bytes=fs.readFileSync(absolute);
+        if(stat!==signature(resolveFolderPath(session.root,file)))throw Error("Source changed during read: "+file);
+        let text:string;
+        try{text=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);}
+        catch{throw new FolderValidationError([{code:"INVALID_UTF8",path:file,message:"Expected UTF-8 text"}]);}
+        const result={stat,text,sha256:createHash("sha256").update(bytes).digest("hex")};
+        session.cachedSource.set(file,result);return result;
     };
     const load=(session:Session,fresh=false)=>{
         directory(session.root);
-        const p=readFolderProject(session.root,{includeSourceFiles:true,mediaHash:fresh?undefined:(_root,file)=>cachedDigest(session,file)});
+        // Only advisory reads use process-local stat caches; every authoritative
+        // write, submission, adoption and delivery calls load(session,true).
+        const p=readFolderProject(session.root,{includeSourceFiles:true,
+            ...(fresh?{}:{mediaHash:(_root,file)=>cachedDigest(session,file),sourceText:(_root,file)=>cachedSourceText(session,file)})});
         if(p.project.id!==session.projectId)throw Error("Project identity changed; reopen explicitly");
+        if(!fresh)for(const file of session.cachedSource.keys())if(!Object.hasOwn(p.sourceFiles??{},file))session.cachedSource.delete(file);
         return p;
     };
     const snapshot=(session:Session,p:Loaded)=>{
@@ -153,7 +173,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const checkpoint=checkpointFolderEditSnapshot(root,p);
             const existing=[...sessions.values()].find(s=>s.root===root&&s.projectId===p.project.id);
             // One session per root per Backend process, with source always read on demand.
-            const s=existing??{root,projectId:p.project.id,token:randomUUID(),cachedMedia:new Map(),viewedMedia:new Map()};
+            const s=existing??{root,projectId:p.project.id,token:randomUUID(),cachedMedia:new Map(),cachedSource:new Map(),cachedClipBasis:new Map(),viewedMedia:new Map()};
             sessions.set(s.token,s);
             res.json({ok:true,...snapshot(s,p),...(checkpoint?{editCheckpointId:checkpoint.id}:{})});
         }catch(error){handle(res,error);}
@@ -238,6 +258,15 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             await writeJianyingExport(plan.draft,writer,plan.evidence);res.end();
         }catch(error){writer?.terminate();if(res.headersSent)res.destroy();else handle(res,error);}
     });
+    const qualityDecision=z.object({episodeId:key,clipId:key,basis:z.string().regex(/^[a-f0-9]{64}$/),dimension:z.enum(["visual","audio"]),decision:z.enum(["acceptable","needs_repair","uncertain"]),note:z.string().max(4096),operationId:z.string().uuid()}).strict();
+    app.get(base+"/:sessionId/quality-review",(req,res)=>{
+        try{const s=sessionOf(req);directory(s.root);const report=listFolderQualityReviews(s.root,key.parse(req.query.episodeId));
+            if(report.projectId!==s.projectId)throw Error("Project identity changed; reopen explicitly");res.json({ok:true,...report});}catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/quality-review",(req,res)=>{
+        try{const s=sessionOf(req);directory(s.root);const manifest=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(s.root,"project.json"),"utf8")));
+            if(manifest.id!==s.projectId)throw Error("Project identity changed; reopen explicitly");res.json({ok:true,...recordFolderQualityReview(s.root,qualityDecision.parse(req.body))});}catch(error){handle(res,error);}
+    });
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){
         app.get(base+"/:sessionId/models",(req,res)=>{
@@ -281,20 +310,39 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 const ep=p.episodes[episodeId];
                 if(!ep)throw Error("Unknown folder episode");
                 const outdated:Record<string,true>={},resolved=resolveFolderReferences(p);
+                const rows=new Map(resolved.filter(r=>r.episodeId===episodeId).map(r=>[r.clipId,r]));
+                const clips=new Map(ep.scenes.flatMap(sceneId=>{
+                    const scene=ep.sceneRecords[sceneId],shots=new Map(scene.shots.map(sh=>[sh.id,sh]));
+                    return scene.clips.map(clip=>[clip.id,{sceneId,clip,shots:clip.shotIds.map(id=>shots.get(id))}] as const);
+                }));
+                let compiledClips=0;
+                for(const cacheKey of s.cachedClipBasis.keys())if(cacheKey.startsWith(episodeId+"/")&&!Object.hasOwn(ep.prompts,cacheKey.slice(episodeId.length+1)))s.cachedClipBasis.delete(cacheKey);
                 for(const [clipId,selection] of Object.entries(ep.selections)){
                     const history=readFolderHistory(p,episodeId,clipId);
                     const take=history.takes.find(t=>t.file===selection.file&&(!selection.sha256||t.sha256===selection.sha256)&&(!selection.takeId||t.id===selection.takeId));
                     if(!take)continue;
                     const attempt=history.attempts.find(a=>a.id===take.attemptId);
-                    let current:string|undefined;
-                    try{current=folderExecutionHash(folderClipInput(p,episodeId,clipId,resolved));}catch{outdated[clipId]=true;continue;}
+                    // Use the exact fields consumed by folderClipInput, including
+                    // ordered resolved Picture slots, formal shots, incoming edge,
+                    // FPS and authored text. Cache only this advisory result.
+                    const scoped=clips.get(clipId),row=rows.get(clipId),cacheKey=episodeId+"/"+clipId;
+                    const basis=folderExecutionHash([scoped,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),row]);
+                    let compiled=s.cachedClipBasis.get(cacheKey);
+                    if(compiled?.basis!==basis){
+                        compiledClips++;
+                        let inputHash:string|undefined;
+                        try{inputHash=folderExecutionHash(folderClipInput(p,episodeId,clipId,row?[row]:[]));}catch{/* invalid current input */}
+                        compiled={basis,inputHash};s.cachedClipBasis.set(cacheKey,compiled);
+                    }
+                    const current=compiled.inputHash;
+                    if(!current){outdated[clipId]=true;continue;}
                     const stale=attempt?current!==folderExecutionHash(attempt.input.clip)||!folderTailBasisMatches(p,attempt.input,resolved)
                         :take.legacy?.inputOutdated===true?true
                         :take.legacy?.folderBasis?current!==take.legacy.folderBasis
                         :take.legacy?.inputOutdated??false;
                     if(stale)outdated[clipId]=true;
                 }
-                res.json({ok:true,episodeId,outdated});
+                res.json({ok:true,episodeId,outdated,diagnostics:{compiledClips}});
             }catch(error){handle(res,error);}
         });
     }
@@ -318,9 +366,9 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const absolute=resolveFolderPath(s.root,file),fd=fs.openSync(absolute,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
             let transferred=false;
             try{
-                const st=fs.fstatSync(fd),live=fs.statSync(resolveFolderPath(s.root,file));
-                const signature=(v:fs.Stats)=>JSON.stringify([v.dev,v.ino,v.size,v.mtimeMs,v.ctimeMs]);
-                if(!st.isFile()||signature(st)!==signature(live)||signature(st)!==s.cachedMedia.get(file)?.stat)throw Error("Media changed before stream");
+                const st=fs.fstatSync(fd),exact=fs.fstatSync(fd,{bigint:true});
+                const fdSignature=[exact.dev,exact.ino,exact.size,exact.mtimeNs,exact.ctimeNs].join(":");
+                if(!st.isFile()||fdSignature!==signature(resolveFolderPath(s.root,file))||fdSignature!==s.cachedMedia.get(file)?.stat)throw Error("Media changed before stream");
                 res.type(mime[path.extname(file).toLowerCase()]).setHeader("Content-Security-Policy","default-src 'none'; sandbox");
                 res.setHeader("Accept-Ranges","bytes");
                 const bytes=st.size,range=req.headers.range;let start=0,end=bytes-1;
