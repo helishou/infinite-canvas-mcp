@@ -9,10 +9,10 @@ import { defaultAchengHome } from "@basketikun/canvas-agent/skills/acheng";
 
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = [path.resolve(moduleDirectory, "../../.."), path.resolve(moduleDirectory, "../..")]
-    .find((candidate) => fs.existsSync(path.join(candidate, ".agents/skills/acheng-director"))) || path.resolve(moduleDirectory, "../../..");
-const skillRoots = [".agents/skills/acheng-director", ".agents/skills/canvas-video-production-sop"];
+    .find((candidate) => fs.existsSync(path.join(candidate, ".agents/runtime/acheng-director"))) || path.resolve(moduleDirectory, "../../..");
+const skillRoots = [".agents/runtime/acheng-director", ".agents/runtime/canvas-video-production-sop"];
 const roots = skillRoots.map((relative) => path.resolve(repositoryRoot, relative));
-const sourceRegistryPath = path.join(repositoryRoot, ".agents", "skills", "acheng-director", "data", "module-registry.json");
+const sourceRegistryPath = path.join(repositoryRoot, ".agents", "runtime", "acheng-director", "data", "module-registry.json");
 const maxFileBytes = 512 * 1024;
 const digest = (value: Buffer | string) => crypto.createHash("sha256").update(value).digest("hex");
 const execFileAsync = promisify(execFile);
@@ -25,7 +25,7 @@ function readSourceRegistry() {
 
 function resolveMarkdown(relative: unknown) {
     if (typeof relative !== "string" || !relative.endsWith(".md") || relative.includes("\0")) return null;
-    const absolute = path.resolve(repositoryRoot, relative);
+    const absolute = path.resolve(repositoryRoot, relative.replace(/^\.agents\/skills\//, ".agents/runtime/"));
     if (!roots.some((root) => absolute.startsWith(root + path.sep))) return null;
     const segments = path.relative(repositoryRoot, absolute).split(path.sep);
     let current = repositoryRoot;
@@ -35,7 +35,7 @@ function resolveMarkdown(relative: unknown) {
             if (fs.lstatSync(current).isSymbolicLink()) return null;
         }
     } catch { return null; }
-    return { absolute, relative: segments.join("/") };
+    return { absolute, relative: segments.join("/").replace(".agents/runtime/", ".agents/skills/") };
 }
 
 function collect(directory: string): string[] {
@@ -48,7 +48,7 @@ function collect(directory: string): string[] {
 }
 
 function readSkill(file: string) {
-    const relative = path.relative(repositoryRoot, file).split(path.sep).join("/");
+    const relative = path.relative(repositoryRoot, file).split(path.sep).join("/").replace(".agents/runtime/", ".agents/skills/");
     const content = fs.readFileSync(file, "utf8");
     const title = content.match(/^name:\s*["']?(.+?)["']?\s*$/m)?.[1] || content.match(/^#\s+(.+)$/m)?.[1] || path.basename(path.dirname(file));
     const description = content.match(/^description:\s*(.+)$/m)?.[1] || "项目维护的 Acheng 创作技能";

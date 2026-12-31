@@ -16,7 +16,7 @@ jobs:
       # Main-repo checks consume the pinned public compiler, not the private,
       # separately deployed ComfyUI engine. Keep private credentials out of PR jobs.
       - name: Fetch pinned Acheng test source
-        run: git submodule update --init --depth=1 -- .agents/skills/acheng-director
+        run: git submodule update --init --depth=1 -- .agents/runtime/acheng-director
       - uses: pnpm/action-setup@v4
         with:
           run_install: false

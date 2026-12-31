@@ -1,9 +1,14 @@
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
+import path from "node:path";
 import {folderContinuity} from "./folder-continuity.js";
 import { canonicalProduction } from "./production-canonical.js";
 import { folderAssetRelativePath, initFolderProject, readFolderProject, resolveFolderPath, FolderValidationError } from "./folder-project.js";
 import { auditFolderReferences, compileFolderPrompt, folderReferenceUsage, previewFolderLook, previewFolderScene, validateFolderReferences } from "./folder-references.js";
-import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict } from "./folder-transactions.js";
+import { doctorFolderProject } from "./folder-doctor.js";
+import { explainFolderClipReferences, inspectFolderProject } from "./folder-inspect.js";
+import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFolderEditReceipt } from "./folder-transactions.js";
+import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceControl } from "./folder-reference-control.js";
+import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
  * character/asset default transition derived by the resolver may be applied. */
@@ -74,6 +79,14 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         allowed("--title","--id");
         return initFolderProject(root,{title:flag("--title")!,id:flag("--id",false)});
     }
+    if(group==="project"&&command==="doctor"){
+        allowed();
+        return doctorFolderProject(root);
+    }
+    if(group==="project"&&command==="inspect"){
+        allowed("--episode","--asset","--issues");
+        return inspectFolderProject(readFolderProject(root),{episodeId:flag("--episode",false),assetId:flag("--asset",false),issuesOnly:flags["--issues"]===true});
+    }
     if(group==="project"&&command==="continuity"){
         allowed("--episode");return folderContinuity(readFolderProject(root),flag("--episode")!);
     }
@@ -113,9 +126,61 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         allowed("--episode","--details","--clips");
         return auditFolderReferences(readFolderProject(root),flag("--episode")!,flags["--details"]===true,flag("--clips",false)?.split(","));
     }
+    if(group==="refs"&&command==="explain"){
+        allowed("--episode","--clip");
+        return explainFolderClipReferences(readFolderProject(root),flag("--episode")!,flag("--clip")!);
+    }
     if(group==="refs"&&command==="compile"){
         allowed("--episode","--clip");
         return compileFolderPrompt(readFolderProject(root),flag("--episode")!,flag("--clip")!);
+    }
+    if(group==="refs"&&command==="compare"){
+        allowed("--asset","--look","--episode");
+        return compareFolderLook(readFolderProject(root,{includeSourceFiles:true}),{assetId:flag("--asset")!,lookId:flag("--look")!,episodeId:flag("--episode",false)});
+    }
+    if(group==="refs"&&command==="pin"||group==="refs"&&command==="inherit"){
+        allowed("--episode","--clip","--asset","--look","--shot");
+        const mode=command==="pin"?"pin":"inherit";
+        const input={episodeId:flag("--episode")!,clipId:flag("--clip")!,assetId:flag("--asset")!,
+            ...(mode==="pin"?{lookId:flag("--look")!}:{}),...(flags["--shot"]?{shotId:flag("--shot")}:{})};
+        return planFolderReferenceControl(readFolderProject(root,{includeSourceFiles:true}),input,mode);
+    }
+    if(group==="refs"&&(command==="pin-apply"||command==="inherit-apply")){
+        allowed("--plan","--edit-only");
+        if(flags["--edit-only"]!==true)throw Error("Explicit --edit-only is required");
+        const raw=JSON.parse(readFileSync(flag("--plan")!,"utf8"));
+        return applyFolderReferenceControl(root,raw.query,command==="pin-apply"?"pin":"inherit",raw.plan??raw);
+    }
+    if(group==="edit"&&command==="preview"){
+        allowed("--plan");
+        return previewFolderEditPlan(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+    }
+    if(group==="edit"&&command==="apply"){
+        allowed("--plan","--edit-only","--receipt");
+        if(flags["--edit-only"]!==true)throw Error("Explicit --edit-only is required");
+        const raw=JSON.parse(readFileSync(flag("--plan")!,"utf8"));
+        const candidate=raw?.plan??raw;
+        const journalId=typeof candidate?.id==="string"&&/^[a-f0-9]{64}$/.test(candidate.id)?candidate.id:"";
+        const txDir=path.join(root,".canvas","transactions");
+        const journalFile=journalId?path.join(txDir,"journal-"+journalId+".json"):"";
+        const receiptFile=journalId?path.join(txDir,"receipt-"+journalId+".json"):"";
+        // An interrupted multi-file commit resumes from its own journal; a
+        // completed replay is recognized from its receipt. Both intentionally
+        // skip re-previewing against a changed live prestate.
+        const resumed=journalFile&&fs.existsSync(journalFile)||receiptFile&&fs.existsSync(receiptFile)&&verifyFolderEditReceipt(root,JSON.parse(readFileSync(receiptFile,"utf8"))).ok;
+        const plan=resumed?candidate:verifiedFolderEditPlan(root,raw);
+        const receiptPath=flag("--receipt",false)??path.join(root,".canvas","transactions","receipt-"+plan.id+".json");
+        return {...applyFolderEditPlan(root,plan,receiptPath),receiptPath};
+    }
+    if(group==="edit"&&command==="verify"){
+        allowed("--receipt");
+        const explicit=flag("--receipt",false);
+        const dir=path.join(root,".canvas","transactions");
+        const candidates=fs.readdirSync(dir).filter(name=>/^receipt-[a-f0-9]{64}\.json$/.test(name))
+            .map(name=>({name,time:fs.statSync(path.join(dir,name)).mtimeMs})).sort((a,b)=>b.time-a.time);
+        const file=explicit??(candidates.length?path.join(dir,candidates[0].name):undefined);
+        if(!file)throw Error("No edit receipt found");
+        return verifyFolderEditReceipt(root,JSON.parse(readFileSync(file,"utf8")));
     }
     return fail();
 }

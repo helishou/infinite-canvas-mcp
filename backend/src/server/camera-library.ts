@@ -12,7 +12,7 @@ import type { Express, Request, Response } from "express";
  */
 export const CAMERA_LIBRARY_MEDIA_PATH = "/camera-library/media";
 
-const SKILL_RELATIVE_PATH = path.join(".agents", "skills", "acheng-director");
+const SKILL_RELATIVE_PATH = path.join(".agents", "runtime", "acheng-director");
 const CATALOG_RELATIVE_PATH = path.join("data", "camera-moves.json");
 const MEDIA_RELATIVE_PATH = "camera-moves-whitebox-132";
 const MANIFEST_RELATIVE_PATH = path.join(MEDIA_RELATIVE_PATH, "manifest.json");

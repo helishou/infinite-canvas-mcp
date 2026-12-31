@@ -7,6 +7,10 @@
 | 意图 / Intent | 正式入口 |
 |--|--|
 | Inspect · 查项目/分集归属与范围 | [inspect-project](inspect-project.md) |
+| Doctor · 工程健康检查与处置分类 | `canvas project doctor DIR`（只读） |
+| Explain · 解释某段实际 Picture 绑定来源 | `canvas refs explain DIR --episode ID --clip ID` |
+| Compare / Pin / Inherit · 引用对照与显式固定 | `canvas refs compare DIR --asset ID --look ID`、`canvas refs pin/inherit DIR` |
+| Batch Edit · 多文件编辑计划与回执 | [batch-edit](batch-edit.md) |
 | 批量换场景 | [replace-scene](replace-scene.md) |
 | 切换角色造型、查看参考图使用范围 | [replace-look](replace-look.md) |
 | Audit · 参考一致性汇总 | [audit-references](audit-references.md) |
@@ -16,7 +20,14 @@
 | Generate · 生成与回捞 | [generate-video](generate-video.md) |
 | Deliver · 选片交付 | [generate-video](generate-video.md)、[文件工程交付](../folder-first-project.md) |
 
-角色替换、批量道具替换、跨多个文件的原子改绑及全剧自动合并尚无对应的高层批量命令，不能宣称完成。文件工程的具体角色/道具引用可在单个正式镜头文件中由 Agent 编辑；保持既有身份、按语义确认歧义、重新离线校验。需要多文件时逐个明确事务边界，保留历史媒体。
+## Agent 工作流收敛（正常生产任务）
+
+- 创作与质量复核由 `director-assistant` 负责；工程操作由工程根目录 `AGENTS.md` 与 `canvas capabilities DIR` 说明；镜头质量、表演、特效和提示词方法只查 `director-assistant`；代码开发走 `canvas-h3-implementation`。
+- 正常生产任务按「读 AGENTS.md → capabilities / project inspect → 预览 → 一次提交 → 校验（doctor / audit）」推进，≤ 3 次工程查询定位正式入口。
+- 禁止在正常生产任务中：读 Backend 源码、grep `productionScriptGroups` / `set_director_production`、翻 scratch 目录、找历史临时脚本或报告、研究 SQLite 表结构、重写批量 Python 脚本、逐段 MCP 或 HTTP 循环、固定 sleep。只有正式入口确实出现缺陷时才切换工程诊断。
+- 创作权由当前 Agent 持有：默认不启动 Hermes 拆镜、后台自动润色、二次 Prompt 创作、模型自动重排用户正文、后台自动补写对白，以及未授权的图片/视频生成。
+
+文件工程根目录提供简短 `AGENTS.md` 自描述；`canvas project inspect DIR` 一次给出分集、资产和问题摘要，动态信息一律由正式命令读取。多文件批量编辑已通过 `edit preview/apply/verify` 与可恢复事务日志支持，角色默认造型、分集默认造型、场景环境与正文的批量改绑有高层操作；`refs compare/pin/inherit` 用于对照与显式固定。批量道具替换与全剧自动合并尚无对应的高层批量命令，不能宣称完成。`canvas project doctor DIR` 汇总结构、身份、引用、资产、历史媒体与未完成事务，默认只读，按可确定性修复 / 需要 Agent 创作复核 / 需要补充资产分类，不删除历史或清空绑定。保持既有身份、按语义确认歧义、重新离线校验，保留历史媒体。
 
 
 ### 审片与整集文件

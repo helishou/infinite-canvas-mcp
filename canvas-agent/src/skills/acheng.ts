@@ -207,7 +207,7 @@ function digestCompilerFiles(files: Array<{ key: string; path: string }>) {
 function compilerHashesFor(runtimePath: string, overlayDirectory?: string): AchengCompilerHashes {
     const runtimeModule = fileURLToPath(import.meta.url);
     const projectRoot = overlayDirectory ? path.resolve(overlayDirectory, "../..") : "";
-    const projectSkillScripts = projectRoot ? path.join(projectRoot, ".agents/skills/acheng-director/scripts") : "";
+    const projectSkillScripts = projectRoot ? path.join(projectRoot, ".agents/runtime/acheng-director/scripts") : "";
     const runtimeFiles = (files: string[]) => files.map(file => ({ key: `runtime:${file}`, path: path.join(runtimePath, file) }));
     const overlayFiles = (files: string[]) => overlayDirectory ? files.map(file => ({ key: `overlay:${file}`, path: path.join(overlayDirectory, file) })) : [];
     const assetFiles = [
@@ -252,7 +252,7 @@ function liveCompilerOverlay(runtimePath: string) {
         "audit_storyboard_quality.py", "render_delivery_view.py",
     ];
     for (const file of assetCompilerFiles) {
-        const target = path.join(projectRoot, ".agents/skills/acheng-director/scripts", file);
+        const target = path.join(projectRoot, ".agents/runtime/acheng-director/scripts", file);
         if (fs.existsSync(target)) digest.update(file).update("\0").update(fs.readFileSync(target)).update("\0");
     }
     const runtimeModule = fileURLToPath(import.meta.url);

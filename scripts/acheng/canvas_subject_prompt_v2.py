@@ -10,7 +10,7 @@ from pathlib import Path
 
 _continuity_path = Path(__file__).with_name("continuity_v2.py")
 if not _continuity_path.is_file():
-    _continuity_path = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "acheng-director" / "scripts" / "continuity_v2.py"
+    _continuity_path = Path(__file__).resolve().parents[2] / ".agents" / "runtime" / "acheng-director" / "scripts" / "continuity_v2.py"
 _runtime_scripts = _continuity_path.parent
 if str(_runtime_scripts) not in sys.path:
     sys.path.insert(0, str(_runtime_scripts))
@@ -1172,7 +1172,7 @@ def _camera_move_catalog():
     roots = [script.parent, Path.cwd(), *list(script.parents)[1:6]]
     for root in roots:
         for candidate in (root / "data" / "camera-moves.json",
-                          root / ".agents" / "skills" / "acheng-director" / "data" / "camera-moves.json"):
+                          root / ".agents" / "runtime" / "acheng-director" / "data" / "camera-moves.json"):
             try:
                 if not candidate.is_file():
                     continue
@@ -1759,7 +1759,7 @@ def _load_runtime_helper(name):
         return sys.modules[name]
     candidate = Path(__file__).resolve().parent / f"{name}.py"
     if not candidate.is_file():
-        candidate = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "acheng-director" / "scripts" / f"{name}.py"
+        candidate = Path(__file__).resolve().parents[2] / ".agents" / "runtime" / "acheng-director" / "scripts" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(name, candidate)
     module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
 

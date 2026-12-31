@@ -252,6 +252,22 @@ export function validateFolderProject(root:string):{valid:boolean;issues:FolderI
     try{readFolderProject(root);return {valid:true,issues:[]};}
     catch(err){return {valid:false,issues:err instanceof FolderValidationError?err.issues:[{code:"READ_FAILED",path:".",message:err instanceof Error?err.message:String(err)}]};}
 }
+export function folderAgentsDocument() {
+    return [
+        "# 工程操作说明",
+        "",
+        "- 工程类型：文件工程，离线创作源；格式版本与剧目身份见 `project.json`。分集身份以稳定 ID 为准，不按集数或标题推断。",
+        "- 正式创作文件：`story/`、`assets/characters|scenes|props/<id>/asset.json`、`episodes/<episodeId>/episode.json`、`script.md`、`scenes/*.json`、`prompts/*.md`、`selections.json`、`media/`。",
+        "- 直接编辑：剧本、镜头正文、提示词、资产清单与选片记录；普通正文编辑不得改身份字段与显式 `pictureOrder`。",
+        "- 批量改绑与多文件修改：先 `canvas edit preview DIR --plan FILE` 预览影响，再 `canvas edit apply DIR --plan FILE --edit-only` 一次提交，最后 `canvas edit verify DIR` 核对回执；造型/场景改绑可用 `canvas refs preview/apply`、`scene-preview/scene-apply`、`compare`、`pin/inherit`。",
+        "- 查询入口：`canvas capabilities DIR`、`canvas project inspect DIR [--episode ID | --asset ID | --issues]`、`canvas project doctor DIR`、`canvas refs explain DIR --episode ID --clip ID`、`canvas refs audit DIR --episode ID`。",
+        "- 校验与边界：编辑后运行 `canvas project doctor DIR` 并按需 `refs audit`；编辑不授权生成，生成、选片与交付是独立显式授权。不要为通过检查而删除历史或清空绑定。",
+        "- 编辑后验证：`canvas project validate DIR --offline`，按需再用 `refs audit` / `refs explain` 核对引用来源。",
+        "- 生成与交付：编辑不触发生成；显式执行走 `canvas folder preview/batch-preview/batch-run --execution-only`，交付走 `canvas folder handoff`。",
+        "- 引用优先级：shot > clip > scene > episode > asset；画外音不绑人物图；历史选片与归档媒体在编辑中保留。",
+        "",
+    ].join("\n");
+}
 export function initFolderProject(root:string,input:{id?:string;title:string}) {
     const project=folderProjectSchema.parse({formatVersion:1,id:input.id??randomUUID(),title:input.title,episodes:[]});
     const absolute=path.resolve(root);
@@ -261,6 +277,7 @@ export function initFolderProject(root:string,input:{id?:string;title:string}) {
     for(const dir of dirs)fs.mkdirSync(path.join(absolute,dir),{recursive:true,mode:0o700});
     const write=(name:string,value:string)=>fs.writeFileSync(path.join(absolute,name),value,{flag:"wx",mode:0o600});
     write("README.md","# "+project.title+"\n\nFolder project (format 1). Edit story, assets and stable episode files offline. Validate before production. No generation is triggered by editing.\n");
+    write("AGENTS.md",folderAgentsDocument());
     // Publish the root manifest last so an interrupted initialization is never read as a complete project.
     write("project.json",JSON.stringify(project,null,2)+"\n");
     return {root:absolute,project};

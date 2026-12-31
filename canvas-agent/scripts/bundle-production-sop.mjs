@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const source = path.resolve(packageRoot, "..", ".agents", "skills", "canvas-video-production-sop");
+const source = path.resolve(packageRoot, "..", ".agents", "runtime", "canvas-video-production-sop");
 const target = path.join(packageRoot, "dist", "bundled-skills", "canvas-video-production-sop");
 const packageReal = fs.realpathSync(packageRoot);
 const insidePackage = (candidate) => {

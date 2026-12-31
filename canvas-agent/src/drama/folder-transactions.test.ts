@@ -82,14 +82,14 @@ test("invalid proposed content never reaches disk",t=>{
     assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"a");
     assert.equal(fs.existsSync(path.join(f.root,lockFile)),false);
 });
-test("tamper, missing basis, non-source, traversal, and multi-file edits fail closed",t=>{
+test("tamper, missing basis, and non-source edits fail closed",t=>{
     const f=fixture(t),basis=readFolderProject(f.root).inputHashes,plan=f.next();
     const modified={...plan,changes:[{...plan.changes[0],after:json({...f.asset,defaultLook:"b",name:"Tampered"})}]};
     assert.throws(()=>applyFolderEditPlan(f.root,modified),/digest mismatch/);
     assert.throws(()=>buildFolderEditPlan(basis,[{path:assetFile,beforeSha256:"0".repeat(64),after:"{}"}]),/hash does not match/);
     assert.throws(()=>buildFolderEditPlan(basis,[{path:"../asset.json",after:"{}"}]),/noneditable/);
     assert.throws(()=>buildFolderEditPlan(basis,[{path:"media/videos/selected.mp4",after:"changed"}]),/noneditable/);
-    assert.throws(()=>buildFolderEditPlan(basis,[{path:assetFile,after:json({...f.asset,defaultLook:"b"})},{path:"episodes/episode-a/script.md",after:"Changed"}]),/Multi-file/);
+    assert.equal(buildFolderEditPlan(basis,[{path:assetFile,after:json({...f.asset,defaultLook:"b"})},{path:"episodes/episode-a/script.md",after:"Changed"}]).changes.length,2);
     assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"a");
     assert.equal(f.read("episodes/episode-a/script.md"),"Original story");
     assert.equal(fs.existsSync(path.join(f.root,lockFile)),false);

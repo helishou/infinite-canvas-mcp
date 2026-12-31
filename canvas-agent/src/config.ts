@@ -88,7 +88,7 @@ function initializeWorkspace(workspacePath: string, refreshSkills = false) {
         if (!current || current.startsWith("# Infinite Canvas Agent")) fs.writeFileSync(instructionsFile, AGENT_PROMPT);
     }
     const bundle = fileURLToPath(new URL("./bundled-skills/canvas-video-production-sop/", import.meta.url));
-    const developmentSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".agents", "skills", "canvas-video-production-sop");
+    const developmentSource = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".agents", "runtime", "canvas-video-production-sop");
     syncBundledProductionSkills(workspacePath, fs.existsSync(bundle) ? bundle : developmentSource);
     const targetInstructions = path.join(workspacePath, "instructions");
     fs.mkdirSync(targetInstructions, { recursive: true });

@@ -17,7 +17,7 @@ description: 修改或排查无限画布 H3 插件、Backend、MCP 与 ComfyUI �
 | H3 布局、控件、状态、输出恢复 | [UI 排障](references/h3-ui-state.md) | 用户动作和目标区域行为正确 |
 | 页面视觉、缩放与指针命中 | [页面验证](references/live-page-verification.md) | 独立测试页中的可观察结果 |
 | 通用工作流导入、配置、模型路由 | [工作流](references/workflow-import.md) | 配置往返和实际执行路由正确 |
-| 调度纪律、操作预算、批量读写与等待 | [原生 MCP 操作预算](../canvas-video-production-sop/references/native-mcp-operation-budget.md) | 调用轮次与批次数下降、回执可重放 |
+| 调度纪律、操作预算、批量读写与等待 | [原生 MCP 操作预算](../../runtime/canvas-video-production-sop/references/native-mcp-operation-budget.md) | 调用轮次与批次数下降、回执可重放 |
 
 ## 工作方法
 
@@ -31,4 +31,4 @@ description: 修改或排查无限画布 H3 插件、Backend、MCP 与 ComfyUI �
 
 操作真实画布时使用既有画布 MCP/受支持命令，不直写数据库，不绕开画布提交 ComfyUI 再补造记录。修工程问题不自动获得付费生成、删除资产、重启无关服务或修改创作方案的授权。
 
-任务属于制作内容时，转[生产 SOP](../canvas-video-production-sop/SKILL.md)的当前阶段，工程诊断结论不能替代视觉与剧情验收。
+任务属于制作内容时，转[生产 SOP](../../runtime/canvas-video-production-sop/SKILL.md)的当前阶段，工程诊断结论不能替代视觉与剧情验收。

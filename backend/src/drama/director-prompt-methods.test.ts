@@ -8,7 +8,7 @@ import { DIRECTOR_PROMPT_MODULES, loadDirectorPromptMethods } from "./director-p
 test("only bundled decision guides are read; missing guide is reported without fabricated content", () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(),"director-methods-"));
     try {
-        const root = path.join(workspace,".agents","skills","acheng-director");
+        const root = path.join(workspace,".agents","runtime","acheng-director");
         const shots = path.join(root,DIRECTOR_PROMPT_MODULES.shots);
         fs.mkdirSync(path.dirname(shots), {recursive:true});
         fs.writeFileSync(shots,"actual photography guide");

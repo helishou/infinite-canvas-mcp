@@ -1385,8 +1385,8 @@ export class DramaPipeline {
             "22-movie-storyboard-shot-cutting.md",// 影视分镜剪辑与镜头排布实例
         ];
         const homes = [
-            path.resolve(process.cwd(), "..", ".agents", "skills", "acheng-director"),
-            path.resolve(process.cwd(), ".agents", "skills", "acheng-director"),
+            path.resolve(process.cwd(), "..", ".agents", "runtime", "acheng-director"),
+            path.resolve(process.cwd(), ".agents", "runtime", "acheng-director"),
         ];
         for (const home of homes) {
             const parts: string[] = [];

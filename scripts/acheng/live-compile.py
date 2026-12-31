@@ -123,7 +123,7 @@ load("canvas_source_contract", overlay / "source-contract.py")
 if str(runtime_scripts) in sys.path:
     sys.path.remove(str(runtime_scripts))
 sys.path.insert(0, str(runtime_scripts))
-project_asset_scripts = (overlay.parent.parent / ".agents/skills/acheng-director/scripts").resolve()
+project_asset_scripts = (overlay.parent.parent / ".agents/runtime/acheng-director/scripts").resolve()
 if runtime_scripts.resolve() == project_asset_scripts:
     # Project-owned asset compiler helpers are already the selected source of
     # truth; compatibility replacements are only for the immutable managed runtime.

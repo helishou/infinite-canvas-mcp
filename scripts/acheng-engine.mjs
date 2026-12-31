@@ -106,7 +106,7 @@ export class AchengEngine {
   constructor(home, upstream = UPSTREAM, repository = projectRoot, sourceDirectory = process.env.ACHENG_SOURCE) {
     this.repository = path.resolve(repository);
     this.home = path.resolve(home || defaultAchengHome(this.repository)); this.upstream = upstream;
-    this.projectSkill = path.join(this.repository, '.agents', 'skills', 'acheng-director');
+    this.projectSkill = path.join(this.repository, '.agents', 'runtime', 'acheng-director');
     this.base = path.join(this.home, 'skill-runtimes', 'acheng-director');
     this.source = sourceDirectory ? path.resolve(sourceDirectory) : this.projectSkill;
     this.entry = path.join(this.home, 'skills', 'acheng-director');
@@ -137,7 +137,7 @@ export class AchengEngine {
   cleanSource() {
     const status = this.projectSkillStatus();
     if (!status.installed) throw new Error(this.source === this.projectSkill
-      ? 'Acheng submodule is not initialized; run git submodule update --init -- .agents/skills/acheng-director'
+      ? 'Acheng submodule is not initialized; run git submodule update --init -- .agents/runtime/acheng-director'
       : 'Configured Acheng source is not initialized; run update to clone the fork before building locally');
     if (status.modifiedFiles.length) throw new Error('Acheng source has local changes; commit them in the submodule before building or updating. No files were overwritten.');
     return status;

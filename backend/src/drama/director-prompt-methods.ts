@@ -17,7 +17,7 @@ export type DirectorPromptMethods = { modules: Partial<Record<DirectorPromptModu
 export function loadDirectorPromptMethods(workspace: string): DirectorPromptMethods {
     const modules: DirectorPromptMethods["modules"] = {};
     const missing: DirectorPromptModule[] = [];
-    const root = path.join(workspace, ".agents", "skills", "acheng-director");
+    const root = path.join(workspace, ".agents", "runtime", "acheng-director");
     for (const [module, relative] of Object.entries(DIRECTOR_PROMPT_MODULES) as [DirectorPromptModule, string][]) {
         try {
             const file = path.join(root, relative);

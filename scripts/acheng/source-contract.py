@@ -9,13 +9,13 @@ import importlib.util
 # Standalone validator spawns (post-compile source contract check) run this overlay file
 # directly with cwd at the managed runtime package, while sys.path[0] is this overlay
 # directory. Runtime helper modules (audit_storyboard_quality etc.) must resolve from there.
-# 两处来源都要试：托管运行时包的 scripts/，以及本仓库 .agents/skills/acheng-director/scripts/。
+# 两处来源都要试：托管运行时包的 scripts/，以及本仓库 .agents/runtime/acheng-director/scripts/。
 # 只认 cwd/scripts 会让从仓库根或 backend 目录发起的编译直接 ModuleNotFoundError。
 _script_dir = Path(__file__).resolve().parent
 _runtime_candidates = [
     Path.cwd() / "scripts",
     _script_dir,
-    _script_dir.parents[1] / ".agents/skills/acheng-director/scripts",
+    _script_dir.parents[1] / ".agents/runtime/acheng-director/scripts",
 ]
 for _candidate in _runtime_candidates:
     if (_candidate / "audit_storyboard_quality.py").is_file() and str(_candidate) not in sys.path:
@@ -27,7 +27,7 @@ if continuity_module is None:
     continuity_path = Path(__file__).with_name("continuity_v2.py")
     if not continuity_path.is_file():
         repository = Path(__file__).resolve().parents[2]
-        continuity_path = repository / ".agents/skills/acheng-director/scripts/continuity_v2.py"
+        continuity_path = repository / ".agents/runtime/acheng-director/scripts/continuity_v2.py"
     continuity_spec = importlib.util.spec_from_file_location("continuity_v2", continuity_path)
     continuity_module = importlib.util.module_from_spec(continuity_spec)
     sys.modules["continuity_v2"] = continuity_module

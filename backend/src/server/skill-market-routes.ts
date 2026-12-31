@@ -18,7 +18,7 @@ import { loadDirectorPromptMethods } from "../drama/director-prompt-methods.js";
 
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = [path.resolve(moduleDirectory, "../../.."), path.resolve(moduleDirectory, "../..")]
-    .find((candidate) => fs.existsSync(path.join(candidate, ".agents/skills/acheng-director"))) || path.resolve(moduleDirectory, "../../..");
+    .find((candidate) => fs.existsSync(path.join(candidate, ".agents/runtime/acheng-director"))) || path.resolve(moduleDirectory, "../../..");
 
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const CATEGORIES = ["drama", "ecommerce", "creative", "social", "others"] as const;
@@ -419,8 +419,10 @@ export function registerSkillMarketRoutes(app: Express) {
             const workspacePath = assertWorkspace(req);
             const name = String(req.query.name || "");
             const installedDir = safeDirectory(workspacePath, name, false).absolute;
+            const template = ["drama-01-outline", "drama-02-character", "drama-05-board", "drama-06-h3-prompt"].includes(name)
+                ? path.join(repositoryRoot, ".agents", "runtime", "templates", name + ".md") : undefined;
             const entryFile = fs.existsSync(path.join(installedDir, "SKILL.md"))
-                ? path.join(installedDir, "SKILL.md") : findCatalogEntry(workspacePath, name);
+                ? path.join(installedDir, "SKILL.md") : findCatalogEntry(workspacePath, name) || (template && fs.existsSync(template) ? template : undefined);
             if (!entryFile || fs.lstatSync(entryFile).isSymbolicLink()) {
                 return void res.status(404).json({ ok: false, error: "找不到技能入口 SKILL.md" });
             }
