@@ -21,6 +21,10 @@ export function mergeFolderSource(file:string,baseline:string,local:string,remot
         if(equal(l,r))return l;
         if(equal(l,b))return r;
         if(equal(r,b))return l;
+        if(b===undefined&&plain(l)&&plain(r)&&(at==="$/canvasLayout"||at==="$/canvasLayout/positions")){
+            // Two view-only edits introducing the layout concurrently: preserve independent node coordinates.
+            return merge({},l,r,at);
+        }
         if(plain(b)&&plain(l)&&plain(r)){
             const out:Record<string,unknown>=Object.create(null);
             for(const k of new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)])){

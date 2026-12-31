@@ -102,6 +102,7 @@ import { updateRescriptingIds } from "./studio-rescript-state";
 import { pendingScriptReviews, rescriptPollResult } from "./studio-script-review";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
+import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
 import { fetchFolderCatalog, openFolder as openFolderApi, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
@@ -544,6 +545,8 @@ function subscribeStudioViewport(read: () => void) {
 }
 function DramaStudioInner() {
     const source = useStudioProjectSource();
+    const [folderCanvas, setFolderCanvas] = useState<{ episodeId: string; focus?: string } | null>(null);
+    const [folderCanvasCloseRequest, setFolderCanvasCloseRequest] = useState(0);
     const [folderOpenModal, setFolderOpenModal] = useState(false);
     const [recentFolders, setRecentFolders] = useState<RecentFolderProject[]>(() => recentFolderProjects());
     const [catalog, setCatalog] = useState<{ root: string; dataDir: string; projects: FolderCatalogEntry[] }>({ root: "", dataDir: "", projects: [] });
@@ -556,6 +559,7 @@ function DramaStudioInner() {
     }, []);
     useEffect(() => { void loadCatalog(); }, [loadCatalog, source.folder.snapshot]);
     const openFolderDirectory = (dir: string) => {
+        if (folderCanvas) { message.warning(t("folderProject.saveBeforeEdit")); return; }
         const clean = dir.trim();
         if (!clean) return;
         setFolderOpenModal(false);
@@ -1575,6 +1579,10 @@ function DramaStudioInner() {
 
     const openInCanvas = (target?: string | StudioCanvasTarget) => {
         if (!dramaId || !current) return;
+        if (source.kind === "folder") {
+            setFolderCanvas({ episodeId: current.id, focus: typeof target === "string" ? target : target?.segmentId });
+            return;
+        }
         // 影策「在画布中打开本集」是在制作台内原地打开精修画布浮层，不跳到老版 /production。
         // 段编辑入口传制作稿段 id，画布 H3 Clip 另有一套 id：先经 clipMedia 映射成画布节点 + Clip，
         // 否则画布按 segmentId 找不到节点，看起来就是"点了没跳转/没定位"。
@@ -2978,7 +2986,7 @@ function DramaStudioInner() {
                         <button
                             type="button"
                             aria-label="返回"
-                            onClick={() => navigate(-1)}
+                            onClick={() => folderCanvas ? setFolderCanvasCloseRequest(n => n + 1) : navigate(-1)}
                             className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8"
                         >
                             <ArrowLeft className="size-4" />
@@ -2986,6 +2994,7 @@ function DramaStudioInner() {
                         {currentFolder ? (
                             <div className="relative min-w-0 flex-1 md:max-w-[220px]">
                                 <select
+                                    disabled={Boolean(folderCanvas)}
                                     value={source.kind === "folder" ? `folder:${source.folder.directory}` : (dramaId || "")}
                                     onChange={(e) => {
                                         const value = e.target.value;
@@ -3016,6 +3025,7 @@ function DramaStudioInner() {
                             type="button"
                             aria-label="新建短剧"
                             title="新建短剧：从小说原文/剧本/分镜开始"
+                            disabled={Boolean(folderCanvas)}
                             onClick={() => navigate("/drama-studio/new")}
                             className="flex size-10 shrink-0 items-center justify-center gap-1 rounded-md border border-border text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8 2xl:w-auto 2xl:px-2"
                         >
@@ -3024,8 +3034,8 @@ function DramaStudioInner() {
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
                             studioAnchor
-                            mode={canvasHost?.visible ? "canvas" : "production"}
-                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
+                            mode={source.kind === "folder" ? (folderCanvas ? "canvas" : "production") : canvasHost?.visible ? "canvas" : "production"}
+                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else if (source.kind === "folder") setFolderCanvasCloseRequest(n => n + 1); else canvasHost?.collapse?.(); }}
                         />
                         <button type="button" aria-controls="studio-progress-controls studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
                             onClick={() => { setProgressDetailsOpen(false); setControlsOpen(open => !open); }}
@@ -3218,8 +3228,10 @@ function DramaStudioInner() {
                 </div>
             </div>
 
+            {/* The original Studio stays mounted while the folder canvas is open. */}
+            {source.kind === "folder" && folderCanvas && <FolderCanvasView key={JSON.stringify([source.folder.directory, folderCanvas.episodeId])} episodeId={folderCanvas.episodeId} focus={folderCanvas.focus} closeRequest={folderCanvasCloseRequest} onClose={() => setFolderCanvas(null)} />}
             {/* 主体两栏 */}
-            <div className="flex min-h-0 flex-1">
+            <div className={cn("flex min-h-0 flex-1", source.kind === "folder" && folderCanvas && "hidden")} inert={Boolean(source.kind === "folder" && folderCanvas)}>
                 {/* 左栏：剧集列表。影策只有「制作」页带集列表侧栏；项目资产 / 待处理 / 设置是全宽页面。 */}
                 {topTab === "制作" ? <aside id="studio-episodes"
                     onKeyDown={event => { if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) setEpisodeRailOpen(false); }}

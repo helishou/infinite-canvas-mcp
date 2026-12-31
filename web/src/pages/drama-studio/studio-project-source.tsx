@@ -11,6 +11,7 @@ export type StudioFolderState = {
     conflict: FolderConflict | null;
     open: (directory: string) => Promise<FolderSnapshot>;
     refresh: () => Promise<void>;
+    acceptSnapshot: (snapshot: FolderSnapshot) => void;
     saveFile: (draft: FolderDraft) => Promise<FolderSnapshot>;
     clearConflict: () => void;
     mediaUrl: (file: string) => string | undefined;
@@ -25,7 +26,7 @@ type SourceValue = {
 const noopFolder: StudioFolderState = {
     directory: "", snapshot: null, loading: false, error: "", conflict: null,
     open: async () => { throw new Error("Folder source is not active"); },
-    refresh: async () => {}, saveFile: async () => { throw new Error("Folder source is not active"); },
+    refresh: async () => {}, acceptSnapshot: () => {}, saveFile: async () => { throw new Error("Folder source is not active"); },
     clearConflict: () => {}, mediaUrl: () => undefined, sourceFile: () => undefined,
 };
 
@@ -57,28 +58,37 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
     const [conflict, setConflict] = useState<FolderConflict | null>(null);
     const latest = useRef<FolderSnapshot | null>(null);
     const busy = useRef(false);
+    const generation = useRef(0);
+    const acceptSnapshot = useCallback((next: FolderSnapshot) => {
+        const current = latest.current;
+        if (!current || current.sessionId !== next.sessionId || current.directory !== next.directory || current.project.id !== next.project.id) throw Error("Folder identity changed");
+        generation.current++; latest.current = next; setSnapshot(next); setError("");
+    }, []);
 
     const open = useCallback(async (dir: string) => {
         const clean = dir.trim();
         if (!clean) throw new Error("请填写文件工程目录");
+        const epoch = ++generation.current;
         busy.current = true; setLoading(true); setError(""); setConflict(null);
         try {
             const next = await openFolder(clean);
+            if (epoch !== generation.current) return next;
             latest.current = next; setSnapshot(next);
             rememberFolderProject(next.directory, next.project.title);
             return next;
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
             throw e;
-        } finally { busy.current = false; setLoading(false); }
+        } finally { if (epoch === generation.current) { busy.current = false; setLoading(false); } }
     }, []);
 
     const refresh = useCallback(async () => {
         const current = latest.current;
         if (!current || busy.current) return;
+        const epoch = generation.current;
         try {
             const next = await refreshFolder(current.sessionId, current.revision);
-            if ("unchanged" in next) return;
+            if ("unchanged" in next || busy.current || epoch !== generation.current || latest.current !== current) return;
             latest.current = next; setSnapshot(next); setError("");
             rememberFolderProject(next.directory, next.project.title);
         } catch (e) {
@@ -89,10 +99,15 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
     const saveFile = useCallback(async (draft: FolderDraft) => {
         const current = latest.current;
         if (!current) throw new Error("文件工程尚未打开");
-        const next = await saveFolder(current.sessionId, draft);
-        latest.current = next; setSnapshot(next); setError("");
-        return next;
-    }, []);
+        if (busy.current) throw Error("Folder is busy");
+        const epoch = ++generation.current; busy.current = true;
+        try {
+            const next = await saveFolder(current.sessionId, draft);
+            if (epoch !== generation.current || latest.current !== current) throw Error("Folder changed during save; refresh to verify receipt");
+            acceptSnapshot(next);
+            return next;
+        } finally { if (latest.current?.sessionId === current.sessionId) busy.current = false; }
+    }, [acceptSnapshot]);
 
     useEffect(() => {
         if (kind !== "folder" || !directory || latest.current?.directory === directory) return;
@@ -109,11 +124,11 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
 
     const folder = useMemo<StudioFolderState>(() => ({
         directory: snapshot?.directory ?? directory ?? "",
-        snapshot, loading, error, conflict, open, refresh, saveFile,
+        snapshot, loading, error, conflict, open, refresh, saveFile, acceptSnapshot,
         clearConflict: () => setConflict(null),
         mediaUrl: (file: string) => snapshot ? folderMedia(snapshot, file) : undefined,
         sourceFile: (file: string) => snapshot?.files.find(row => row.file === file)?.text,
-    }), [snapshot, directory, loading, error, conflict, open, refresh, saveFile]);
+    }), [snapshot, directory, loading, error, conflict, open, refresh, saveFile, acceptSnapshot]);
 
     return <StudioProjectContext.Provider value={{ kind, folder }}>{children}</StudioProjectContext.Provider>;
 }

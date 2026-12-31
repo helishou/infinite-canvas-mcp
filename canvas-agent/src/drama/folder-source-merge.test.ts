@@ -22,3 +22,12 @@ test("nonoverlapping independent scene row edits with one insertion preserve ord
     assert.deepEqual(JSON.parse(mergeFolderSource("scene.json",j(b),j(l),j(r)).text!),[{id:"x"},{id:"a",text:"remote"}]);
     assert.ok(mergeFolderSource("scene.json",j(b),j(l),j([{id:"y"},...b])).conflicts.length);
 });
+
+test("first independent canvas layout drags merge without dropping either node",()=>{
+    const base={id:"ep",scenes:["scene"]};
+    const local={...base,canvasLayout:{version:1,positions:{a:{x:5,y:6}}}};
+    const remote={...base,canvasLayout:{version:1,positions:{b:{x:8,y:9}}}};
+    const next=mergeFolderSource("episode.json",JSON.stringify(base),JSON.stringify(local),JSON.stringify(remote));
+    assert.equal(next.conflicts.length,0);
+    assert.deepEqual(JSON.parse(next.text!).canvasLayout,{version:1,positions:{a:{x:5,y:6},b:{x:8,y:9}}});
+});

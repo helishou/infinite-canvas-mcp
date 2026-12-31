@@ -8,7 +8,7 @@ import { useBackendStore } from "@/stores/use-backend-store";
 import { settleStudioClipStop, studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import { StudioEpisodeIssues, type EpisodeIssue } from "./studio-episode-issues";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
-import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
+import { App, Button, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
     BookOpen, Sparkles, RefreshCw, Clapperboard, Download, Film, Play, FileUp,
     AlertCircle, LoaderCircle, Loader2, Check, Eye, Info, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
@@ -19,6 +19,9 @@ import {
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { useStudioSourceApi } from "./studio-source-api";
+import { FolderReviewPanel } from "../folder-project/review-panel";
+import { FolderDeliveryPanel } from "../folder-project/delivery-panel";
+import { folderReviewSlots } from "../folder-project/folder-review-slots";
 import { useStudioProjectSource } from "./studio-project-source";
 import { nanoid } from "nanoid";
 import { isPausedVideoQueueJob, resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
@@ -6681,6 +6684,30 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     );
 }
 
+function FolderFinalPanel({episodeId}: {episodeId: string}) {
+    const {t} = useTranslation();
+    const snapshot = useStudioProjectSource().folder.snapshot;
+    const [playing, setPlaying] = useState(false);
+    const ep = snapshot?.episodes[episodeId];
+    if (!snapshot || !ep) return null;
+    const slots = folderReviewSlots(snapshot, episodeId);
+    return <section className="min-h-0 flex-1 overflow-auto p-4 space-y-3" data-testid="folder-final-panel">
+        <h3 className="font-semibold">{ep.title}</h3>
+        <p className="text-xs text-muted-foreground">{t("folderProject.reviewHint")}</p>
+        <div>{t("studioLayout.finalContinuousPreview",{available:slots.filter(s=>!!s.src).length,total:slots.length})}</div>
+        <div className="flex gap-2 flex-wrap">
+            <Button type="primary" onClick={()=>setPlaying(true)} disabled={!slots.some(s=>s.src)}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>
+            <FolderDeliveryPanel snapshot={snapshot} episodeId={episodeId} enabled />
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-6 gap-2">
+            {slots.map((slot,i)=><div key={slot.id} className="rounded border border-border p-2 text-xs">
+                {t("studioLayout.finalSegmentNumber",{segment:i+1})} · {slot.src ? t("folderProject.canvasHasVideo") : t("folderProject.canvasNoVideo")}
+            </div>)}
+        </div>
+        {playing && <FolderReviewPanel slots={slots} title={ep.title} onClose={()=>setPlaying(false)} />}
+    </section>;
+}
+
 export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
@@ -6735,6 +6762,8 @@ export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, r
     onOpenShotContinuity?: (shotId: string) => void;
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
+    const source = useStudioProjectSource();
+    if (tab === "clips" && source.kind === "folder") return <FolderFinalPanel key={episode.id} episodeId={episode.id} />;
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptReview={scriptReview} onScriptReviewChanged={onScriptReviewChanged} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
     if (tab === "shots") return <ShotsPanel key={JSON.stringify([episode.id, episode.canvasId, dramaId])} segmentFilter={segmentFilter} onSegmentFilterChange={onSegmentFilterChange} issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;

@@ -3,6 +3,7 @@ import type { StudioAsset, StudioClipMedia, StudioEpisode } from "./use-studio-d
 import type { FolderSnapshot } from "@/services/folder-project-api";
 import { folderMedia } from "@/services/folder-project-api";
 
+const orderedScenes = (ep: FolderSnapshot["episodes"][string]) => ep.scenes.map(id => ep.sceneRecords[id]).filter(Boolean);
 const shotSeconds=(shot:Record<string,unknown>)=>Number(shot.duration_seconds??shot.duration??0)||0;
 
 /** Folder snapshot → the exact view model consumed by the original DramaStudioInner.
@@ -12,8 +13,8 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
     snapshot.project.episodes.forEach((id, index) => {
         const ep = snapshot.episodes[id];
         if (!ep) return;
-        const clips = Object.values(ep.sceneRecords).flatMap(scene => scene.clips);
-        const shots = Object.values(ep.sceneRecords).flatMap(scene => scene.shots);
+        const clips = orderedScenes(ep).flatMap(scene => scene.clips);
+        const shots = orderedScenes(ep).flatMap(scene => scene.shots);
         const selections = Object.keys(ep.selections);
         const promptCount = Object.values(ep.prompts).filter(text => String(text || "").trim()).length;
         rows.push({
@@ -50,13 +51,14 @@ export function folderStudioAssets(snapshot: FolderSnapshot): StudioAsset[] {
 
 export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: string): EpisodeProduction {
     const ep = snapshot.episodes[episodeId];
-    const scenes = ep ? Object.values(ep.sceneRecords).map(record => ({ id: record.id, shots: record.shots })) : [];
+    const scenes = ep ? orderedScenes(ep).map(record => ({ id: record.id, shots: record.shots })) : [];
     const shots = scenes.flatMap(scene => scene.shots);
     const segmentByShot = new Map<string, string>();
-    const clipGroups = ep ? Object.values(ep.sceneRecords).flatMap(record => record.clips.map((clip, i) => {
+    let segmentNo = 0;
+    const clipGroups = ep ? orderedScenes(ep).flatMap(record => record.clips.map((clip) => {
         for (const shotId of clip.shotIds) segmentByShot.set(shotId, clip.id);
         return { id: clip.id, sceneId: record.id, shotIds: clip.shotIds, segmentId: clip.id,
-            nodeId: null, sourceVersion: 1, segmentNo: i + 1, prompt: ep.prompts[clip.id] ?? "",
+            nodeId: null, sourceVersion: 1, segmentNo: ++segmentNo, prompt: ep.prompts[clip.id] ?? "",
             state: { promptStatus: String(ep.prompts[clip.id] ?? "").trim() ? "ready" : "none" } };
     })) : [];
     const segments = clipGroups.map(group => ({ id: group.id, shot_ids: group.shotIds,
@@ -87,7 +89,7 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
             segments, shots: sourceShots, shotInputs,
             scene_registry: [...sceneNames].map(([id, name]) => ({ id, name })),
             asset_plan: [...sceneNames].map(([id, name]) => ({ id, entity_id: id, asset_name: name, kind: "scene" })),
-            script_scenes: ep ? Object.values(ep.sceneRecords).map((record, i) => ({
+            script_scenes: ep ? orderedScenes(ep).map((record, i) => ({
                 scene_id: record.id, scene_name: `场${i + 1}`, scene_name_resolved: `场${i + 1}`,
             })) : [],
         } },
@@ -101,12 +103,12 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
     if (!ep) return [];
     const refsByClip = new Map(snapshot.references.filter(row => row.episodeId === episodeId)
         .map(row => [row.clipId, row.references]));
-    const clips = Object.values(ep.sceneRecords).flatMap(record => record.clips);
+    const clips = orderedScenes(ep).flatMap(record => record.clips);
     return clips.map((clip, index) => {
         const selection = ep.selections[clip.id];
         const folderVideoUrl = selection ? folderMedia(snapshot, selection.file) : undefined;
         const seconds = clip.shotIds.reduce((sum, shotId) => {
-            const shot = Object.values(ep.sceneRecords).flatMap(r => r.shots).find(s => s.id === shotId);
+            const shot = orderedScenes(ep).flatMap(r => r.shots).find(s => s.id === shotId);
             return sum + (shot ? shotSeconds(shot as Record<string, unknown>) : 0);
         }, 0);
         const bindings = (refsByClip.get(clip.id) ?? []).map((pic, ri) => ({
@@ -119,7 +121,7 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
             id: clip.id, targetId: clip.id, title: `第 ${index + 1} 段`,
             storageKey: selection?.file ?? "", folderVideoUrl,
             selectedStorageKey: selection?.file ?? "",
-            outputState: selection ? "current" : undefined,
+            outputState: selection ? "unverified" : undefined,
             prompt: ep.prompts[clip.id] ?? "", duration: seconds,
             status: selection ? "succeeded" : "idle", inputOutdated: false,
             referenceBindings: bindings,

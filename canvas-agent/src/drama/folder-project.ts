@@ -35,7 +35,9 @@ export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
 export const folderBoundarySchema=z.object({from:identifier,to:identifier,tailFrame:z.boolean(),motionContext:z.boolean(),videoContinuation:z.boolean().optional(),reason:z.string()}).strict();
+const canvasPosition=z.object({x:z.number().finite().min(-1e6).max(1e6),y:z.number().finite().min(-1e6).max(1e6)}).strict();
 export const folderEpisodeSchema = z.object({
+    canvasLayout:z.object({version:z.literal(1),positions:z.record(z.string().min(1),canvasPosition)}).passthrough().optional(),
     id:identifier,title,scenes:z.array(identifier),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),

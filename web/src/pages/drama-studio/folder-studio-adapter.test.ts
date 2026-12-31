@@ -60,3 +60,14 @@ test("folder adapter derives original studio view model from formal files only",
     assert.equal((clipMedia[0].referenceBindings as any[])[0].name, "房间");
     assert.equal(folderStudioClipMedia(snapshot, "ep2").length, 0);
 });
+
+test("file studio agrees with canvas episode order and never calls a legacy selected video verified", () => {
+    const next = structuredClone(snapshot);
+    const ep = next.episodes.ep1;
+    ep.scenes = ["second","sc1"];
+    ep.sceneRecords.second = {id:"second",shots:[{id:"s2",duration:6}],clips:[{id:"c2",shotIds:["s2"]}]};
+    ep.prompts.c2 = "Second";
+    assert.deepEqual(folderStudioClipMedia(next,"ep1").map(c=>c.id),["c2","c1"]);
+    assert.deepEqual((folderStudioProduction(next,"ep1").draft.clipGroups as any[]).map(c=>[c.id,c.segmentNo]),[["c2",1],["c1",2]]);
+    assert.equal(folderStudioClipMedia(next,"ep1")[1].outputState,"unverified");
+});

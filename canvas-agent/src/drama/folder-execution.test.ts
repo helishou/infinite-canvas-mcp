@@ -82,3 +82,14 @@ test("an interrupted archive journal cannot become an adopted take or start anot
     assert.equal(preserveFolderSelection(p,"ep","clip")?.id,known.id);
     assert.equal(f.read().episodes.ep.selections.clip.file,"media/videos/old.mp4");
 });
+
+test("folder canvas layout is excluded from frozen execution input and selected history",t=>{
+    const f=fixture(t);
+    const before=f.read(),input=folderExecutionHash(folderClipInput(before,"ep","clip"));
+    const manifest={id:"ep",title:"Ep",scenes:["scene"]};
+    f.put("episodes/ep/episode.json",{...manifest,canvasLayout:{version:1,positions:{'["clip","clip"]':{x:10,y:50}}}});
+    const after=f.read();
+    assert.equal(folderExecutionHash(folderClipInput(after,"ep","clip")),input);
+    assert.deepEqual(after.episodes.ep.selections,before.episodes.ep.selections);
+    assert.deepEqual(readFolderHistory(after,"ep","clip"),readFolderHistory(before,"ep","clip"));
+});

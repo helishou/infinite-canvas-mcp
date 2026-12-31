@@ -423,6 +423,7 @@ export default {
         splitLocal: "按章节切分（不花模型）",
     },
     folderProject: {
+        canvasLoading: "正在读取工程草稿…", canvasTitle: "文件工程画布", canvasBack: "返回制作台", canvasLocate: "定位分段", canvasSelect: "选择", canvasPan: "平移", canvasHint: "拖动节点标题保存位置；拖场景参考到目标段预览改绑。", canvasSceneOnly: "目前画布仅支持拖入场景参考进行定向改绑；人物造型和道具请使用正式资产编辑。", canvasUnavailable: "文件工程或分集未就绪", canvasDragReference: "拖到分段改绑", canvasHasVideo: "已选视频 · 点击分段查看", canvasNoVideo: "尚无选片", canvasEditClip: "编辑分段", canvasReplaceTarget: "选择目标分段", canvasPrompt: "视频提示词", canvasSave: "保存", canvasDiscard: "放弃本次编辑",
         continuity: "连续性检查", continuity_cut: "明确断开", continuity_unreviewed: "未登记", continuity_conflict: "决定冲突", continuity_continuation: "需要续接", continuity_tail: "尾帧参考", continuity_video: "视频续写", continuityBlocked: "文件工程尚未支持此续接执行；禁止静默降级为独立生成。", continuityHint: "仅检查已登记的相邻段决定，不代表实际视频画面或声音已验收。",
         batchExecution: "批量生成", batchClips: "明确选择待生成段落（最多64段）", batchHint: "先核对各段实际输入；只提交通过预检的已选段落。旧视频保留。同一计划重复执行只恢复原任务；新计划需重新核对。", batchClose: "关闭", batchNewReview: "放弃本次计划并重新核对", batchSubmit: "提交已核对段落", batchResume: "继续原计划（不重复提交）", batchReady: "预检通过", batchBlocked: "需处理", batchReviewed: "已核对",
         cancelRun: "取消当前任务",
