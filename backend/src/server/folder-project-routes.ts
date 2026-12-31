@@ -8,7 +8,7 @@ import { validateFolderReferences, previewFolderLook, previewFolderScene } from 
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
-import { FolderExecutionService, folderPreviewInput, folderRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
+import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService } from "../drama/folder-migration.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
@@ -193,6 +193,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         });
         app.post(base+"/:sessionId/run",async(req,res)=>{
             try{res.status(201).json({ok:true,...await execution.run(load(sessionOf(req),true),folderRunInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/batch-preview",async(req,res)=>{
+            try{res.json({ok:true,...await execution.previewBatch(load(sessionOf(req),true),folderBatchPreviewInput.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/batch-run",async(req,res)=>{
+            try{res.status(201).json({ok:true,...await execution.runBatch(load(sessionOf(req),true),folderBatchRunInput.parse(req.body))});}catch(error){handle(res,error);}
         });
         app.post(base+"/:sessionId/close-unsubmitted",(req,res)=>{
             try{res.json({ok:true,...execution.closeUnsubmitted(load(sessionOf(req),true),folderAttemptInput.parse(req.body)),mediaSubmitted:false});}catch(error){handle(res,error);}

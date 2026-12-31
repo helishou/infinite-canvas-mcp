@@ -35,6 +35,11 @@ export const folderModels=(sessionId:string)=>request<{models:{id:string;name:st
 export const folderHistory=(sessionId:string,target:FolderTarget,signal?:AbortSignal)=>request<FolderHistory>("GET",route(sessionId,"history")+"?"+new URLSearchParams(target),undefined,{signal});
 export const previewFolderRun=(sessionId:string,input:FolderPreviewRequest)=>request<FolderExecutionPreview>("POST",route(sessionId,"preview"),input);
 export const submitFolderRun=(sessionId:string,input:FolderPreviewRequest&{attemptId:string;expectedHash:string})=>request<{attempt:FolderAttempt;status:string}>("POST",route(sessionId,"run"),input);
+export type FolderBatchPlan={version:1;projectId:string;scope:string;planId:string;requests:Array<FolderPreviewRequest&{attemptId:string;expectedHash:string}>};
+export type FolderBatchPreview={plan:FolderBatchPlan|null;rows:Array<FolderTarget&{preview?:FolderExecutionPreview;error?:string}>};
+export type FolderBatchResult={planId:string;rows:Array<FolderTarget&{attemptId:string;result?:{attempt:FolderAttempt;status:string};error?:string}>};
+export const previewFolderBatch=(sessionId:string,input:{episodeId:string;clipIds:string[];model:string;size?:string})=>request<FolderBatchPreview>("POST",route(sessionId,"batch-preview"),input);
+export const submitFolderBatch=(sessionId:string,plan:FolderBatchPlan)=>request<FolderBatchResult>("POST",route(sessionId,"batch-run"),plan);
 export const closeFolderUnsubmitted=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"close-unsubmitted"),{...target,attemptId});
 export const reclaimFolderRun=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"reclaim"),{...target,attemptId});
 export const captureFolderTake=(sessionId:string,target:FolderTarget,attemptId:string)=>request<{take:FolderTake}>("POST",route(sessionId,"capture"),{...target,attemptId});

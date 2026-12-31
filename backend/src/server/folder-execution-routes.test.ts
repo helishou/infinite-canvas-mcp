@@ -166,4 +166,49 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal((await action("close-unsubmitted",{...other,attemptId:r1.attemptId})).status,400);
     assert.equal((await otherHistory()).data.attempts.find((a:any)=>a.id===r1.attemptId).status,"pruned");
 
+    // Explicit multi-Clip review: no submission at preview, exact scope,
+    // invalid references or stale inputs do not block independent siblings.
+    loseResponse=false;
+    const sceneFile=base+"/scenes/sc.json",scene=JSON.parse(fs.readFileSync(path.join(root,sceneFile),"utf8"));
+    for(const id of ["batchA","batchB","invalid","untouched"]){
+        scene.shots.push({id:"shot_"+id,duration:4,characters:[]});
+        scene.clips.push({id,shotIds:["shot_"+id]});
+        put(base+"/prompts/"+id+".md",id==="invalid"?"<Picture 8>":id);
+    }
+    put(sceneFile,scene);
+    const batchRequest={episodeId:"ep",clipIds:["batchA","batchB","invalid"],model,size:"864x480"};
+    assert.equal((await action("batch-preview",{...batchRequest,clipIds:["batchA","batchA"]})).status,400);
+    const batch=await action("batch-preview",batchRequest);
+    assert.equal(batch.status,200,JSON.stringify(batch.data));
+    assert.equal(batch.data.mediaSubmitted,false);
+    assert.deepEqual(batch.data.plan.requests.map((r:any)=>r.clipId),["batchA","batchB"]);
+    assert.match(batch.data.rows[2].error,/absent Picture/);
+    assert.equal(requests.length,4);
+    const planFile=path.join(tmp,"reviewed-batch.json");fs.writeFileSync(planFile,JSON.stringify(batch.data));
+    assert.equal((await action("batch-run",{...batch.data.plan,planId:"0".repeat(64)})).status,400);
+    const reopenedCopy=await call("/open",{directory:copy});
+    assert.equal(reopenedCopy.status,200);
+    assert.equal((await call("/"+reopenedCopy.data.sessionId+"/batch-run",batch.data.plan)).status,400);
+    put(base+"/prompts/batchA.md","Edited after review");
+    const batchResult=await cli(["folder","batch-run",root,"--plan",planFile,"--execution-only"]);
+    assert.equal(batchResult.rows.length,2);
+    assert.match(batchResult.rows[0].error,/changed|conflict/i);
+    const sibling=batchResult.rows[1].result.attempt.taskId;
+    for(let i=0;i<200&&stores.tasks.get(sibling)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(sibling)?.status,"succeeded");
+    assert.equal(requests.length,5);
+    assert.equal(requests[4].prompt,"batchB");
+    assert.deepEqual(readFolderHistory(readFolderProject(root),"ep","untouched").attempts,[]);
+    await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
+    const repeat=await action("batch-run",batch.data.plan);
+    assert.equal(repeat.data.rows[1].result.attempt.taskId,sibling);assert.equal(requests.length,5);
+    put(base+"/prompts/batchA.md","batchA");
+    const restored=await action("batch-run",batch.data.plan);
+    assert.equal(restored.status,201,JSON.stringify(restored.data));const restoredId=restored.data.rows[0].result.attempt.taskId;
+    for(let i=0;i<200&&stores.tasks.get(restoredId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(restoredId)?.status,"succeeded");assert.equal(requests.length,6);
+    assert.equal(readFolderProject(root).episodes.ep.selections.c.takeId,old.id);
+    assert.equal((await action("batch-run",batch.data.plan)).data.rows[0].result.attempt.taskId,restoredId);
+    assert.equal(requests.length,6);
+
 });

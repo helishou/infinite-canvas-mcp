@@ -104,7 +104,7 @@ Opening, refreshing, saving and resolving conflicts remain edit-only: no enqueue
 
 ## M4 explicit execution and portable video takes
 
-Use the right-side **Execution & takes** panel of a selected Clip. Save the draft, select a configured video model and optional pixel size, review the exact compiled prompt, ordered image list and source duration, then explicitly confirm generation for that one Clip. The fixed workflow must attest execution-only capability and an enforceable revision through the existing engine; unsupported routes fail before sending a video request. There is no text-model rewrite, automatic retry with a new request ID, full-episode generation, or automatic replacement of the selected video.
+Use the right-side **Execution & takes** panel of a selected Clip. Save the draft, select a configured video model and optional pixel size, review the exact compiled prompt, ordered image list and source duration, then explicitly confirm generation for that one Clip. The fixed workflow must attest execution-only capability and an enforceable revision through the existing engine; unsupported routes fail before sending a video request. There is no text-model rewrite, automatic retry with a new request ID, implicit full-episode generation, or automatic replacement of the selected video.
 
 The same authenticated local Backend routes are available to CLI:
 
@@ -112,6 +112,8 @@ The same authenticated local Backend routes are available to CLI:
 canvas folder models ./show
 canvas folder preview ./show --episode ep --clip c --model 'engine-local::fixed' --size 864x480
 canvas folder run ./show --episode ep --clip c --model 'engine-local::fixed' --size 864x480 --attempt-id UUID --basis INPUT_HASH --execution-only
+canvas folder batch-preview ./show --episode ep --clips c,c2 --model 'engine-local::fixed' --size 864x480 > reviewed-batch.json
+canvas folder batch-run ./show --plan reviewed-batch.json --execution-only
 canvas folder history ./show --episode ep --clip c
 canvas folder reclaim ./show --episode ep --clip c --attempt-id UUID
 canvas folder capture ./show --episode ep --clip c --attempt-id UUID
@@ -120,6 +122,8 @@ canvas folder adopt ./show --episode ep --clip c --take TAKE_UUID --basis SELECT
 ```
 
 Use the real model identity returned by models, the preview's inputHash, a newly generated UUID per authorized attempt, and the exact original ID for retries after a disconnect. An immutable attempt record is published to .canvas/history before dispatch. It binds the source/compiled text, shots, reference ordering and hashes, duration, selected model, route digest and fixed workflow revision. The Backend's original task and events own status, cancellation, engine receipts, submission reconciliation and media staging; no duplicate canvas project or separate scheduler is created. The folder alone owns creative inputs and selected output. Repeating an admitted operation returns the original receipt even if the authored prompt subsequently changes. An interrupted registration without a task can resume the same reviewed input on the original Backend; an unresolved original attempt blocks a different attempt. Restoring historical database backups or moving an in-flight directory is not a way to prove that an original task was never submitted.
+
+The episode header also offers **Batch generation**: choose explicit Clip IDs (1–64), review each exact preflight, then submit the passing subset. Blocked rows are excluded and exposed, not silently repaired. The reviewed plan binds the original local Backend and folder identity, per-Clip request hashes and attempt IDs; replays return original receipts, including across Backend restart. Changed inputs fail independently without undoing successful siblings. Keep the plan file or reopen the same UI review to recover after a disconnect; discarding it and creating a new plan explicitly authorizes new attempts rather than retries. Existing selections remain unchanged.
 
 On success use **Archive to folder** to copy the exact Backend video into media/videos under its verified content digest. This checks original task, fixed workflow receipt, Picture fingerprints and archive bytes; it does not generate again. Then preview and select a take explicitly. Any previously selected local video is preserved as a portable historical take with unknown generation provenance; adopting a new or old take changes only selections.json through the single-file compare-and-swap writer and does not rewrite creative inputs. If inputs have changed, the history exposes the older-input status. Historical takes and their byte hashes can be carried with the project, but the original task evidence is verified only when the original directory and Backend task database are available. A raw external editor can replace or delete files independently; the system does not claim to intercept those writes.
 

@@ -1,5 +1,6 @@
 import { FolderDeliveryPanel } from "./delivery-panel";
 import { FolderReferencePanel } from "./reference-panel";
+import { FolderBatchExecutionPanel } from "./batch-execution-panel";
 import { FolderExecutionPanel } from "./execution-panel";
 import { SegmentEditorSplit } from "../drama-studio/studio-segment-editor-layout";
 import { folderShotField, folderShotFields, patchFolderShotField, type FolderShotField } from "./shot-fields";
@@ -169,6 +170,7 @@ export default function FolderProjectPage(){
                 <Tag color={Object.keys(drafts).length?"orange":"green"}>{label(Object.keys(drafts).length?"unsaved":"saved")} {Object.keys(drafts).length||""}</Tag>
                 <Select aria-label={label("episode")} value={episode||undefined} style={{minWidth:160}} options={snapshot.project.episodes.map(id=>({value:id,label:snapshot.episodes[id].title}))}
                     onChange={id=>{setEpisode(id);setClip("");setFile("episodes/"+id+"/script.md");}}/>
+                {ep&&<FolderBatchExecutionPanel key={JSON.stringify([snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} clips={clips.map((c,i)=>({id:c.id,title:(i+1)+" · "+c.sceneId+" · "+c.id}))} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
                 {ep&&<FolderDeliveryPanel key={JSON.stringify([snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
             </div>
             <div className="grid gap-3 lg:grid-cols-[minmax(170px,220px)_minmax(0,1fr)]">

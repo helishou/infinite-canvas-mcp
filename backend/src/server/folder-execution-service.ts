@@ -19,6 +19,14 @@ const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
 export const folderPreviewInput=choice;
 export const folderRunInput=choice.extend({attemptId:z.string().uuid(),expectedHash:sha}).strict();
+// A batch is a set of individually reviewed, immutable execution requests.
+const batchChoice=z.object({episodeId:identity,clipIds:z.array(identity).min(1).max(64),model:choice.shape.model,size:choice.shape.size}).strict().refine(v=>new Set(v.clipIds).size===v.clipIds.length,"Duplicate Clip in batch");
+export const folderBatchPreviewInput=batchChoice;
+const batchBody=z.object({version:z.literal(1),projectId:identity,scope:sha,requests:z.array(folderRunInput).min(1).max(64)}).strict();
+export const folderBatchRunInput=batchBody.extend({planId:sha}).strict().superRefine((v,ctx)=>{
+    if(new Set(v.requests.map(r=>r.episodeId+"/"+r.clipId)).size!==v.requests.length||new Set(v.requests.map(r=>r.attemptId)).size!==v.requests.length||new Set(v.requests.map(r=>r.episodeId)).size!==1)
+        ctx.addIssue({code:"custom",message:"Batch must have distinct Clip and attempt identities in one episode"});
+});
 export const folderTargetInput=z.object({episodeId:identity,clipId:identity}).strict();
 export const folderAttemptInput=folderTargetInput.extend({attemptId:z.string().uuid()}).strict();
 export const folderAdoptInput=folderTargetInput.extend({takeId:z.string().uuid(),selectionHash:sha}).strict();
@@ -72,6 +80,35 @@ export class FolderExecutionService {
         if(info.imageInput.counts.length&&!info.imageInput.counts.includes(clip.references.length))throw Error("Workflow does not support this number of references");
         const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash});
         return {input,inputHash:folderExecutionHash(input)};
+    }
+    async previewBatch(project:FolderProject,request:z.infer<typeof folderBatchPreviewInput>){
+        const p=fresh(project),rows=[],requests:z.infer<typeof folderRunInput>[]=[];
+        for(const clipId of request.clipIds){
+            const target={episodeId:request.episodeId,clipId},choice={...target,model:request.model,size:request.size};
+            try{
+                const history=this.history(p,target.episodeId,target.clipId);
+                if(history.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id)))throw Error("Original Clip task still requires reconciliation");
+                const preview=await this.preview(p,choice);
+                requests.push({...choice,attemptId:randomUUID(),expectedHash:preview.inputHash});
+                rows.push({...target,preview});
+            }catch(error){rows.push({...target,error:error instanceof Error?error.message:String(error)});}
+        }
+        const body={version:1 as const,projectId:p.project.id,scope:this.scopeOf(p),requests};
+        return {rows,plan:requests.length?{...body,planId:folderExecutionHash(body)}:null,mediaSubmitted:false};
+    }
+    async runBatch(project:FolderProject,plan:z.infer<typeof folderBatchRunInput>){
+        const {planId,...body}=plan;
+        if(body.projectId!==project.project.id||body.scope!==this.scopeOf(project)||folderExecutionHash(body)!==planId)throw Error("Batch identity or digest mismatch; preview this project again");
+        // Stable per-Clip attempt IDs survive transport loss and process restart.
+        // The existing run pathway revalidates inputs at admission; a stale or
+        // unknown sibling cannot make the remaining independent Clips rerun.
+        const rows=[];
+        for(const r of body.requests){
+            const target={episodeId:r.episodeId,clipId:r.clipId,attemptId:r.attemptId};
+            try{rows.push({...target,result:await this.run(project,r)});}
+            catch(error){rows.push({...target,error:error instanceof Error?error.message:String(error)});}
+        }
+        return {planId,rows};
     }
     private ownedTask(p:FolderProject,a:FolderAttempt){
         if(a.taskId!==taskIdOf(a.scope,a.id)||a.scope!==this.scopeOf(p))return null;

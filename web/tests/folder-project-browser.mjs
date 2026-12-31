@@ -156,6 +156,42 @@ try{
     assert.equal(manifest.media.length,1);assert.equal(manifest.media[0].archiveVerified,true);
     assert.equal(manifest.media[0].durationEstimated,false);assert.equal(manifest.subtitles.captionCount,1);assert.match(strFromU8(archive["subtitles/main.srt"]),/你好/);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
+    // Real browser batch review: the selected Clip is never silently submitted
+    // on open or preview, and replay of the retained plan uses the same receipt.
+    await page.getByRole("button",{name:"批量生成",exact:true}).click();
+    const batch=page.getByRole("dialog",{name:"批量生成"});await batch.waitFor();
+    const pick=async(control,name)=>{
+        await control.click();
+        await control.and(page.locator('[aria-expanded="true"]')).waitFor({state:"visible"});
+        const id=await control.getAttribute("aria-controls");
+        await page.locator(`[id=${JSON.stringify(id)}]`).getByRole("option",{name,exact:true}).click();
+    };
+    const batchClips=batch.getByRole("combobox",{name:"明确选择待生成段落（最多64段）"});
+    await pick(batchClips,"1 · sc · c");
+    await batchClips.press("Escape");
+    await batchClips.and(page.locator('[aria-expanded="false"]')).waitFor({state:"visible"});
+    await pick(batch.getByRole("combobox",{name:"选择固定视频模型"}),"fixed");
+    await batch.getByLabel("尺寸（可选）").fill("864x480");
+    await batch.getByRole("button",{name:"核对实际输入",exact:true}).click();
+    const submit=batch.getByRole("button",{name:"提交已核对段落 (1)",exact:true});await submit.waitFor();
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
+    await submit.and(page.locator(":not([disabled])")).waitFor();
+    const submitted=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/batch-run")&&r.request().method()==="POST");
+    await submit.click();
+    const submission=await submitted;
+    assert.equal(submission.status(),201,await submission.text());
+    const resume=batch.getByRole("button",{name:"继续原计划（不重复提交） (1)",exact:true});await resume.waitFor();
+    await page.waitForFunction(async port=>(await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent===2,port);
+    await resume.and(page.locator(":not([disabled])")).waitFor();
+    const replayed=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/batch-run")&&r.request().method()==="POST");
+    await resume.click();
+    const replayResponse=await replayed;
+    assert.equal(replayResponse.status(),201,await replayResponse.text());
+    await resume.and(page.locator(":not([disabled])")).waitFor();
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,2);
+    await batch.getByRole("button",{name:/^关\s*闭$/}).click();
+    await batch.waitFor({state:"hidden"});
+    assert.ok(JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8")).c.takeId);
     assert.deepEqual(errors,[]);
     console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");
 }finally{await browser?.close();await server?.close();if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}
