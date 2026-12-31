@@ -87,7 +87,12 @@ function verifiedLog(db:BackendDatabase,log:GenerationLog,storageKey:string,arch
     if (Object.entries({projectId:log.projectId,nodeId:log.nodeId,segmentId:log.segmentId,generationLogId:log.id}).some(([k,v])=>binding[k]!=null && binding[k]!==v)) return false;
     const outputs=[...rows(task.outputs),...rows(task.result?.videos),...rows(task.result?.media)].filter(o=>o.storageKey===storageKey);
     const logged=log.outputs.filter(o=>o.storageKey===storageKey);
-    return logged.length===1 && outputs.length>0 && [...logged,...outputs].every(o=>!o.sha256 || o.sha256===archive.sha256);
+    // A mutable catalog hash doesn't, by itself, attest to the original
+    // generation. Older output receipts often omit their SHA; keep their
+    // history and byte availability but don't grant identical-input reuse.
+    const claims=[...logged,...outputs];
+    return logged.length===1 && outputs.length>0 && claims.some(o=>o.sha256===archive.sha256)
+        && claims.every(o=>!o.sha256 || o.sha256===archive.sha256);
 }
 
 /**
@@ -179,7 +184,8 @@ export function readEpisodeMediaReconciliation(service:EpisodeProductionService,
             let state:CurrentState,reason:string;
             if (archive.state==="missing" || archive.state==="invalid") {state="needs_review";reason=archive.reason||"archive_invalid";}
             else if (!selectedReceiptVerified) {
-                state="needs_review";reason=targetConflict?"historical_target_conflict":!explicitOwner?"formal_owner_unverified":provenance.reason||archive.reason||"producer_unverified";
+                state="needs_review";reason=targetConflict?"historical_target_conflict":!explicitOwner?"formal_owner_unverified":
+                    provenance.reason||archive.reason||"producer_unverified";
             } else if (clip.inputOutdated===true || freshness?.state==="outdated" || contentChanged) {
                 state="outdated";reason=contentChanged?"frozen_shots_changed":"current_inputs_changed";
             } else if (freshness?.state==="current" && historical && formal && !uncertainReference) {state="reusable";reason="verified_selected_archive_and_current_inputs";}

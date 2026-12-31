@@ -186,3 +186,23 @@ test("F24 a verified catalog hash cannot hide corrupted reference bytes or contr
     assert.equal(log.reason,"conflicting_formal_targets");
     assert.deepEqual(f.state(),before);
 });
+
+test("F24 producer receipts without their own SHA cannot attest to historical bytes after catalog and file replacement",t=>{
+    const f=fixture(t);
+    const clip=()=>readEpisodeMediaReconciliation(f.service,"ep",true).clips.find(c=>c.targetId==="kept")!;
+    assert.equal(clip().state,"reusable");
+    const selected=clip() as {storageKey:string;generationLogId:string};
+    const log=f.db.getGenerationLog(selected.generationLogId)!;
+    const output={storageKey:selected.storageKey,mimeType:"video/mp4"};
+    f.db.updateGenerationLog(log.id,{outputs:[output]});
+    f.db.updateTask(log.runtimeTaskId!,{result:{media:[output]},outputs:[]});
+    assert.equal(clip().state,"needs_review");
+    const replacement=Buffer.alloc(Buffer.byteLength("artifact:"+selected.storageKey),9);
+    writeFileSync(f.files[selected.storageKey],replacement);
+    const media=f.db.getMediaFile(selected.storageKey)!;
+    f.db.upsertMediaFile({...media,sha256:sha(replacement)});
+    const after=clip();
+    assert.equal(after.state,"needs_review");
+    assert.equal(after.reason,"producer_unverified");
+    assert.equal(after.archive?.state,"verified"); // file still matches the current catalog
+});
