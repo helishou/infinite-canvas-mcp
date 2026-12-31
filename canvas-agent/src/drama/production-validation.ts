@@ -514,7 +514,7 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
     }
 
 /** Continuation decisions belong to the authored adjacent edges, not inferred Clip defaults. */
-export function continuityBoundaryDiagnostics(director: DirectorProduction, stage: "edit" | "compile" | "publish" | "generate" = "compile"): ProductionDiagnostic[] {
+export function continuityBoundaryDiagnostics(director: Pick<DirectorProduction,"source"|"boundaries">, stage: "edit" | "compile" | "publish" | "generate" = "compile"): ProductionDiagnostic[] {
     const segments = (Array.isArray(director.source.segments) ? director.source.segments : []) as Array<Record<string, any>>;
     const boundaries = Array.isArray(director.boundaries) ? director.boundaries : [];
     const ids = segments.map(segment => String(segment.id || ""));
@@ -526,7 +526,7 @@ export function continuityBoundaryDiagnostics(director: DirectorProduction, stag
         const rows = boundaries.filter(edge => edge.from === pair.from && edge.to === pair.to);
         if (rows.length !== 1) issue(rows.length ? "DUPLICATE_CONTINUITY_BOUNDARY" : "MISSING_CONTINUITY_BOUNDARY", pair.from, `${pair.from} → ${pair.to} 必须登记唯一的尾帧与潜空间决定；缺项不能当作关闭`);
         else if (typeof rows[0].tailFrame !== "boolean" || typeof rows[0].motionContext !== "boolean") issue("MISSING_CONTINUITY_FLAGS", pair.from, `${pair.from} → ${pair.to} 两项开关必须显式为 true 或 false`);
-        else if (rows[0].tailFrame && rows[0].motionContext) issue("CONTINUITY_MODES_CONFLICT", pair.from, `${pair.from} → ${pair.to} 尾帧参考与 Motion Context 不能同时开启；请选择一种衔接方式，或两项都关闭`);
+        else if (Number(rows[0].tailFrame)+Number(rows[0].motionContext)+Number(rows[0].videoContinuation===true)>1) issue("CONTINUITY_MODES_CONFLICT", pair.from, `${pair.from} → ${pair.to} 尾帧参考、Motion Context、视频续写不能同时开启；请选择一种衔接方式，或全部关闭`);
         else if (typeof rows[0].reason !== "string" || !rows[0].reason.trim()) issue("CONTINUITY_REASON_REQUIRED", pair.from, `${pair.from} → ${pair.to} 需要说明承接的动作/状态或断链的叙事事实`);
     }
     for (const edge of boundaries) if (!expected.some(pair => pair.from === edge.from && pair.to === edge.to)) issue("NON_ADJACENT_CONTINUITY_BOUNDARY", edge.from, `${edge.from} → ${edge.to} 不是当前相邻 Segment，不能连接旧边界或末段`);

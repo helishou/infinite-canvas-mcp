@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { hashFolderFile, resolveFolderPath, type FolderProject } from "./folder-project.js";
+import { hashFolderFile, resolveFolderPath, folderBoundarySchema, type FolderProject } from "./folder-project.js";
 import { compileFolderPrompt } from "./folder-references.js";
 import { canonicalProduction } from "./production-canonical.js";
 import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
@@ -13,7 +13,7 @@ const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const file=z.string().regex(/^media\/videos\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|webm)$/i);
 export const folderExecutionHash=(value:unknown)=>createHash("sha256").update(canonicalProduction(value)).digest("hex");
 const pictureSchema=z.object({picture:z.number().int().positive(),assetId:id,lookId:id,purpose:z.string(),role:z.string(),file:z.string(),sha256:sha,name:z.string(),kind:z.string(),shotIds:z.array(id)}).strict();
-const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z.string(),compiledPrompt:z.string(),subtitleFps:z.tuple([z.number().int().positive(),z.number().int().positive()]).optional(),shots:z.array(z.record(z.string(),z.unknown())),seconds:z.number().positive().max(15),references:z.array(pictureSchema),warnings:z.array(z.string())}).strict();
+const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z.string(),compiledPrompt:z.string(),subtitleFps:z.tuple([z.number().int().positive(),z.number().int().positive()]).optional(),shots:z.array(z.record(z.string(),z.unknown())),incomingBoundary:folderBoundarySchema.optional(),seconds:z.number().positive().max(15),references:z.array(pictureSchema),warnings:z.array(z.string())}).strict();
 export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha}).strict();
 export type FolderExecutionInput=z.infer<typeof folderExecutionInputSchema>;
 const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema}).strict();
@@ -39,7 +39,8 @@ export function folderClipInput(project:FolderProject,episodeId:string,clipId:st
         return part;
     });
     const shots=clip.shotIds.map(s=>scene.shots.find(row=>row.id===s)!);
-    return clipInputSchema.parse({episodeId,clipId,sceneId:scene.id,sourcePrompt:ep.prompts[clipId],compiledPrompt:compiled.compiledPrompt,...(ep.fps_num!==undefined||ep.fps_den!==undefined?{subtitleFps:[ep.fps_num??24,ep.fps_den??1]}:{}),shots,seconds:shots.reduce((sum,s)=>sum+s.duration,0),references:compiled.references,warnings:compiled.warnings});
+    const incoming=ep.boundaries?.filter(b=>b.to===clipId);
+    return clipInputSchema.parse({episodeId,clipId,sceneId:scene.id,sourcePrompt:ep.prompts[clipId],compiledPrompt:compiled.compiledPrompt,...(ep.fps_num!==undefined||ep.fps_den!==undefined?{subtitleFps:[ep.fps_num??24,ep.fps_den??1]}:{}),shots,...(incoming?.length===1?{incomingBoundary:incoming[0]}:{}),seconds:shots.reduce((sum,s)=>sum+s.duration,0),references:compiled.references,warnings:compiled.warnings});
 }
 
 function historyDir(root:string,episodeId:string,clipId:string,create=false){

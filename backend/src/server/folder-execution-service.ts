@@ -12,6 +12,7 @@ import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-vid
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
 import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
+import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { selectFolderVideo, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 
 const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
@@ -68,6 +69,7 @@ export class FolderExecutionService {
         return {config,target,routeHash:folderExecutionHash([target.channelId,normalizeWorkflowEngineUrl(target.baseUrl),target.model])};
     }
     async preview(project:FolderProject,request:z.infer<typeof choice>){
+        assertFolderContinuityExecutable(project,request.episodeId,request.clipId);
         const clip=folderClipInput(project,request.episodeId,request.clipId),{config,target,routeHash}=this.target(request.model);
         if(clip.references.some(r=>!imageMime[path.extname(r.file).toLowerCase()]))throw Error("Folder reference must be PNG, JPEG or WebP");
         const check=checkVideoPromptLength(config,request.model,clip.compiledPrompt);
@@ -179,6 +181,7 @@ export class FolderExecutionService {
         const plan=await this.preview(p,request);
         if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
         p=fresh(p);
+        assertFolderContinuityExecutable(p,request.episodeId,request.clipId);
         if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
         if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
         history=readFolderHistory(p,request.episodeId,request.clipId);

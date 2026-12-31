@@ -10,6 +10,7 @@ export type FolderSnapshot = {
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[]}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
+    continuity?:Record<string,{rows:Array<{from:string;to:string;decision:{tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean;reason:string}|null;status:string;executionBlocked:boolean;findings:Array<{code:string;message:string}>}>;orphaned:Array<{code:string;message:string}>}>;
     files:SourceFile[];media:Array<{file:string;sha256:string}>;
 };
 export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string};

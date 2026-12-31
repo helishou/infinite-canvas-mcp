@@ -125,6 +125,8 @@ try{
     // Saved draft and explicit, single-Clip run through the actual Backend + simulated engine.
     await page.getByRole("button",{name:"保存文件",exact:true}).click();
     await page.getByText("已保存",{exact:true}).first().waitFor();
+    const continuity=page.getByTestId("folder-continuity");
+    await continuity.waitFor();assert.match(await continuity.innerText(),/不代表实际视频画面或声音已验收/);
     const section=page.getByTestId("folder-execution");
     await section.getByLabel("选择固定视频模型").click();
     await page.getByText("fixed",{exact:true}).last().click();

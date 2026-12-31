@@ -30,8 +30,10 @@ export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifi
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
+export const folderBoundarySchema=z.object({from:identifier,to:identifier,tailFrame:z.boolean(),motionContext:z.boolean(),videoContinuation:z.boolean().optional(),reason:z.string()}).strict();
 export const folderEpisodeSchema = z.object({
     id:identifier,title,scenes:z.array(identifier),
+    boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
     defaults:z.object({cast:castSchema.optional()}).passthrough().optional(),
 }).passthrough();

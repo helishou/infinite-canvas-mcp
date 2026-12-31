@@ -210,5 +210,21 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(readFolderProject(root).episodes.ep.selections.c.takeId,old.id);
     assert.equal((await action("batch-run",batch.data.plan)).data.rows[0].result.attempt.taskId,restoredId);
     assert.equal(requests.length,6);
+    const manifest=JSON.parse(fs.readFileSync(path.join(root,base+"/episode.json"),"utf8"));
+    manifest.boundaries=[{from:"batchA",to:"batchB",tailFrame:true,motionContext:false,reason:"continue action"}];
+    put(base+"/episode.json",manifest);
+    const continuityPreview=await action("batch-preview",{episodeId:"ep",clipIds:["batchA","batchB"],model});
+    assert.deepEqual(continuityPreview.data.plan.requests.map((r:any)=>r.clipId),["batchA"]);
+    assert.match(continuityPreview.data.rows[1].error,/FOLDER_CONTINUITY_REVIEW_REQUIRED/);
+    // Already admitted receipt stays observable after source changes.
+    assert.equal((await action("batch-run",batch.data.plan)).data.rows[1].result.attempt.taskId,sibling);
+    assert.equal(requests.length,6);
+    manifest.boundaries=[{from:"batchA",to:"batchB",tailFrame:false,motionContext:false,reason:"explicit cut"}];
+    put(base+"/episode.json",manifest);
+    const cut=await action("preview",{episodeId:"ep",clipId:"batchB",model});
+    assert.equal(cut.status,200);assert.equal(cut.data.input.clip.incomingBoundary.reason,"explicit cut");
+    manifest.boundaries[0].reason="new authored reason";put(base+"/episode.json",manifest);
+    const stale=await action("run",{episodeId:"ep",clipId:"batchB",model,expectedHash:cut.data.inputHash,attemptId:randomUUID()});
+    assert.equal(stale.status,409);assert.equal(requests.length,6);
 
 });

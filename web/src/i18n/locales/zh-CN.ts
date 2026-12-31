@@ -423,6 +423,7 @@ export default {
         splitLocal: "按章节切分（不花模型）",
     },
     folderProject: {
+        continuity: "连续性检查", continuity_cut: "明确断开", continuity_unreviewed: "未登记", continuity_conflict: "决定冲突", continuity_continuation: "需要续接", continuity_tail: "尾帧参考", continuity_video: "视频续写", continuityBlocked: "文件工程尚未支持此续接执行；禁止静默降级为独立生成。", continuityHint: "仅检查已登记的相邻段决定，不代表实际视频画面或声音已验收。",
         batchExecution: "批量生成", batchClips: "明确选择待生成段落（最多64段）", batchHint: "先核对各段实际输入；只提交通过预检的已选段落。旧视频保留。同一计划重复执行只恢复原任务；新计划需重新核对。", batchClose: "关闭", batchNewReview: "放弃本次计划并重新核对", batchSubmit: "提交已核对段落", batchResume: "继续原计划（不重复提交）", batchReady: "预检通过", batchBlocked: "需处理", batchReviewed: "已核对",
         cancelRun: "取消当前任务",
         delivery: "交付剪映", exportDelivery: "下载剪映草稿", deliveryHint: "按正式选片顺序和实测视频时长生成剪映草稿包；只有可核对当前输入的时间窗才生成原文字幕，未核实的对白列出待核对清单。", subtitleCount: "原文字幕条", subtitleUnresolved: "待核对对白", allowHistorical: "已核对历史选片或输入来源未知，允许交付这些视频",

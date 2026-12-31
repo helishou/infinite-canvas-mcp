@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import {folderContinuity} from "./folder-continuity.js";
 import { canonicalProduction } from "./production-canonical.js";
 import { folderAssetRelativePath, initFolderProject, readFolderProject, resolveFolderPath, FolderValidationError } from "./folder-project.js";
 import { auditFolderReferences, compileFolderPrompt, folderReferenceUsage, previewFolderLook, previewFolderScene, validateFolderReferences } from "./folder-references.js";
@@ -72,6 +73,9 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
     if(group==="project"&&command==="init"){
         allowed("--title","--id");
         return initFolderProject(root,{title:flag("--title")!,id:flag("--id",false)});
+    }
+    if(group==="project"&&command==="continuity"){
+        allowed("--episode");return folderContinuity(readFolderProject(root),flag("--episode")!);
     }
     if(group==="project"&&command==="validate"){
         allowed("--offline");

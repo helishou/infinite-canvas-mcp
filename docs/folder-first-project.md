@@ -130,6 +130,10 @@ On success use **Archive to folder** to copy the exact Backend video into media/
 M4 supports single-Clip MP4/WebM results and ordinary ordered image references. Advanced workflow field overrides, timeline/episode assembly, automatic continuous production, full archival migration, real provider/GPU execution and Windows relocation are outside this pilot's verified scope. Tests use actual HTTP, the normal dispatcher, temporary SQLite, isolated files, a simulated engine and browser; no production data or real inference.
 
 
+## Adjacent Clip continuity
+
+A folder episode may declare `boundaries` in episode.json with `from`, `to`, `tailFrame`, `motionContext`, optional `videoContinuation`, and `reason`, matching the database authoring contract. Inspect it from the Studio continuity card or `canvas project continuity DIR --episode EP_ID` offline. A missing decision is visibly unreviewed, not an inferred cut. Conflicting or nonadjacent edges are reported. Dependent Clip execution is blocked when the folder executor cannot supply the declared context; independent targets continue. Explicit cut decisions are part of the frozen Clip input. This check does not certify actual visual or audio continuity. Migration preserves formal edges and blocks unmatched live continuation rather than losing it. Actual tail, Motion Context and video-extension execution in folder mode still need support and verification.
+
 ## M5 legacy database copy and verification
 
 Run these commands against the authenticated local Backend that owns the original project. Select explicit stable episode IDs (or omit the episode option to inspect the whole drama). Pause the original production and finish or reconcile active tasks first; preview will report blocking conditions.

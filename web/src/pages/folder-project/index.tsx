@@ -210,6 +210,17 @@ export default function FolderProjectPage(){
                         {video?<video key={video} controls preload="metadata" className="w-full rounded bg-black" src={video}/>:<div className="py-6 text-center text-sm text-muted-foreground">{label("noVideo")}</div>}
                         {video&&<p className="mt-1 text-xs text-muted-foreground">{label("selectionDetails")}</p>}
                     </div>
+                    {currentClip&&snapshot.continuity?.[episode]&&<section className="rounded-lg border border-border bg-card p-3 space-y-2" data-testid="folder-continuity">
+                        <h3 className="font-semibold">{label("continuity")}</h3>
+                        {snapshot.continuity[episode].rows.filter(r=>r.from===currentClip.id||r.to===currentClip.id).map(r=><div key={r.from+"→"+r.to} className="text-xs">
+                            <div>{clips.findIndex(c=>c.id===r.from)+1} → {clips.findIndex(c=>c.id===r.to)+1} · <Tag color={r.executionBlocked?"orange":r.status==="cut"?"green":undefined}>{label("continuity_"+r.status)}</Tag></div>
+                            {r.decision&&<p>{r.decision.reason} {r.decision.tailFrame?" · "+label("continuity_tail"):""}{r.decision.motionContext?" · Motion Context":""}{r.decision.videoContinuation?" · "+label("continuity_video"):""}</p>}
+                            {r.executionBlocked&&<p className="text-orange-500">{label("continuityBlocked")}</p>}
+                            {r.findings.map(f=><p key={f.code} className="text-muted-foreground">{f.message}</p>)}
+                        </div>)}
+                        {snapshot.continuity[episode].orphaned.map((r,i)=><p key={i} className="text-xs text-orange-500">{r.message}</p>)}
+                        <p className="text-xs text-muted-foreground">{label("continuityHint")}</p>
+                    </section>}
                     {currentClip&&<FolderReferencePanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.sceneId])} snapshot={snapshot} episodeId={episode} sceneId={currentClip.sceneId} enabled={!busy&&!readError&&!Object.keys(drafts).length} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     {currentClip&&<FolderExecutionPanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.id])} snapshot={snapshot} episodeId={episode} clipId={currentClip.id}
                         hasDraft={Object.keys(drafts).length>0} selected={!!video} enabled={!busy&&!readError} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}

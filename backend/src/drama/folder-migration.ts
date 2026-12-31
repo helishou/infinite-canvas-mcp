@@ -276,8 +276,21 @@ export class FolderMigrationService {
                     cast[assetId]={lookId:[...candidate.lookIds][0]};
                     for(const ref of candidate.refs)delete ref.lookId;
                 }
+                // Preserve authored adjacent edges. Report rather than guessing
+                // if the live physical Clip enables a continuation not recorded
+                // in the formal source. Such a copy must not silently lose it.
+                const boundaries=record.draft.director?.boundaries??[];
+                const liveCanvas=snap.canvasId?this.db.getCanvasProject(snap.canvasId):null;
+                for(const [i,clip] of snap.clips.entries()){
+                    const physical=rows(liveCanvas?.nodes).find(n=>n.id===clip.nodeId);
+                    const live=rows(physical?.metadata?.segments).find(s=>s.id===clip.segmentId);
+                    const edge=boundaries.find(b=>b.from===clip.targetId&&b.to===snap.clips[i+1]?.targetId);
+                    if(live&&((live.tailFrameContinuation===true&&!edge?.tailFrame)||(live.motionContextEnabled===true&&!edge?.motionContext)||(live.videoContinuation===true&&!edge?.videoContinuation)))
+                        issues.push({episodeId,clipId:stable(clip.targetId),message:"Live continuation is not represented by the formal adjacent edge; reconcile before migration"});
+                }
+                if(boundaries.some(b=>b.tailFrame||b.motionContext||b.videoContinuation))warnings.push({episodeId,message:"Continuation decisions preserved; folder execution cannot yet consume their dependent targets"});
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
-                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }

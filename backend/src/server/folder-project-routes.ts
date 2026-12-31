@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, FolderValidationError } from "@basketikun/canvas-agent/drama/folder-project";
+import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -72,6 +73,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             for(const f of [look.portrait,look.fullbody,look.main])if(f)media.add("assets/"+({character:"characters",scene:"scenes",prop:"props"} as const)[asset.kind]+"/"+asset.id+"/"+f);
         for(const ep of Object.values(p.episodes))for(const selection of Object.values(ep.selections))media.add(selection.file);
         return {sessionId:session.token,directory:session.root,project:p.project,assets:p.assets,episodes:p.episodes,references:refs,
+            continuity:Object.fromEntries(p.project.episodes.map(id=>[id,folderContinuity(p,id)])),
             files:Object.entries(p.sourceFiles??{}).filter(([file])=>isEditableFolderSource(file)).map(([file,text])=>({file,text,sha256:p.inputHashes[file]})),
             media:[...media].filter(file=>/^(assets|media)\//.test(file)&&mime[path.extname(file).toLowerCase()]&&Object.hasOwn(p.inputHashes,file)).map(file=>({file,sha256:p.inputHashes[file]})),
             revision:hash(JSON.stringify(Object.entries(p.inputHashes).sort(([a],[b])=>a.localeCompare(b)))),mediaSubmitted:false};
