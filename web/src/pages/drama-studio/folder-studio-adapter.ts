@@ -10,6 +10,9 @@ const shotSeconds=(shot:Record<string,unknown>)=>Number(shot.duration_seconds??s
  * No database row is created or imported; every value is derived from formal files. */
 export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] {
     const rows: StudioEpisode[] = [];
+    const chapters = (snapshot.files ?? [])
+        .filter(file => /^story\/chapters\/[0-9]+.*\.md$/.test(file.file))
+        .sort((a, b) => a.file.localeCompare(b.file));
     snapshot.project.episodes.forEach((id, index) => {
         const ep = snapshot.episodes[id];
         if (!ep) return;
@@ -17,10 +20,12 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
         const shots = orderedScenes(ep).flatMap(scene => scene.shots);
         const selections = Object.keys(ep.selections);
         const promptCount = Object.values(ep.prompts).filter(text => String(text || "").trim()).length;
+        const chapter = chapters[index];
         rows.push({
             id, no: index + 1, title: ep.title || `第 ${index + 1} 集`,
             synopsis: String(ep.script || "").slice(0, 160),
             fullPlot: ep.script || "",
+            sourceChapters: chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : [],
             canvasId: null,
             status: selections.length === clips.length && clips.length > 0 ? "已完成" : "待生成",
             progress: clips.length > 0 ? Math.min(4, Math.round((selections.length / clips.length) * 4)) : 0,
@@ -98,7 +103,7 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
         published: null, publishedVersion: 0, updatedAt: new Date().toISOString() };
 }
 
-export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: string): StudioClipMedia[] {
+export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: string, outdated: Record<string, boolean> = {}): StudioClipMedia[] {
     const ep = snapshot.episodes[episodeId];
     if (!ep) return [];
     const refsByClip = new Map(snapshot.references.filter(row => row.episodeId === episodeId)
@@ -106,6 +111,9 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
     const clips = orderedScenes(ep).flatMap(record => record.clips);
     return clips.map((clip, index) => {
         const selection = ep.selections[clip.id];
+        // 原版审片/交付管线用 storageKey 的 "video:" 前缀识别可用成片；
+        // 文件工程的选片路径仍由 folderVideoUrl 提供真实媒体地址，不写数据库。
+        const storageKey = selection ? `video:${selection.file}` : "";
         const folderVideoUrl = selection ? folderMedia(snapshot, selection.file) : undefined;
         const seconds = clip.shotIds.reduce((sum, shotId) => {
             const shot = orderedScenes(ep).flatMap(r => r.shots).find(s => s.id === shotId);
@@ -119,11 +127,12 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
         }));
         return {
             id: clip.id, targetId: clip.id, title: `第 ${index + 1} 段`,
-            storageKey: selection?.file ?? "", folderVideoUrl,
-            selectedStorageKey: selection?.file ?? "",
-            outputState: selection ? "unverified" : undefined,
+            storageKey, folderVideoUrl,
+            selectedStorageKey: storageKey,
+            // 文件工程选片没有画布生成回执：输入未变也只能标 unverified；输入变化优先标 outdated。
+            outputState: selection ? (outdated[clip.id] ? "outdated" : "unverified") : undefined,
             prompt: ep.prompts[clip.id] ?? "", duration: seconds,
-            status: selection ? "succeeded" : "idle", inputOutdated: false,
+            status: selection ? "succeeded" : "idle", inputOutdated: Boolean(outdated[clip.id]),
             referenceBindings: bindings,
             videoDimensions: undefined,
         } as unknown as StudioClipMedia;

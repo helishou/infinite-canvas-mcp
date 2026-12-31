@@ -133,6 +133,8 @@ export type StudioEpisode = {
     /** 建集时导入的本集原文/素材类型；「原文对照」在无章节映射时据此显示本集自己的原文。 */
     sourceText?: string;
     sourceFormat?: string;
+    /** 文件工程的本集原文对照：按集序映射 story/chapters 下的正式章节文件，不拿分场 script.md 冒充原文。 */
+    sourceChapters?: Array<{ no: number; id: string; title: string; body: string; sourceFormat: string }>;
     canvasId: string | null;
     status: StudioStatus;
     /** 0..4 */

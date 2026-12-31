@@ -64,6 +64,9 @@ AIGC:
   - 原版制作台「… → 打开工程」改为轻量目录弹窗，确认后进入 `?source=folder&dir=...`，日常界面不露出工程文件结构；旧 `/folder-project` 地址仍兼容跳转。
   - **工程入口便捷化**：`studio-project-source.tsx` 记住最近打开的最多 6 个文件工程（localStorage）；左上角剧目下拉直接列出最近文件工程（标注「文件工程」），点一下即切换来源，不必再点「… → 打开工程 → 手输路径」；「打开工程」弹窗也提供「最近打开」一键列表；直接访问 `/folder-project` 或 `?source=folder` 会自动恢复最近一次工程。
   - 浏览器实测：左上剧目下拉一键切到「…（文件工程）」→ URL 带 `source=folder&dir=...` 且原版制作台正常展示第 1 集；一键切回数据库剧目 → URL 去掉 `source/dir`、回到数据库第 4 集；直接访问 `?source=folder` 自动补齐最近目录，双向切换 0 渲染错误。
+  - **固定画布数据目录（用户最终选定）**：复用 Backend dataDir（当前 C:\Users\wxy\.infinite-canvas）下的 folder-projects/ 作为所有文件工程的固定根目录；`GET /folder-projects/catalog` 只读扫描一级子目录的 `project.json`（纯函数 `listFolderProjects`，忽略符号链接与无效清单），自动在左上角剧目下拉列出全部文件工程剧目；「… → 打开工程」弹窗显示固定根目录、目录内剧目一键打开、以及「新建并打开」（只填剧目名，无需手输路径）。
+  - 现有《政治理论通关指南 · 讲课稿故事版》已从 F:\无限画布\政治理论通关指南·讲课稿故事版-独立工程 直接移动为 C:\Users\wxy\.infinite-canvas\folder-projects\政治理论通关指南·讲课稿故事版（1337 文件、4 集、45 资产、122 选片与 AGENTS.md 均完整）；旧路径自动从最近工程移除。
+  - 浏览器实测：catalog 返回固定根目录与该剧目；数据库剧目下拉与固定目录文件工程一键双向切换、0 渲染错误；弹窗显示固定目录与目录内剧目；后端 `folder-catalog.test.ts` + `folder-project-routes.test.ts` 3/3、前端相关测试 3/3、前后端 tsc 均通过。
   - 验证：web typecheck 通过；适配器/服务缝/相关测试 14/14 通过；Vite 模块编译 200。
   - **仍待继续**：`studio-detail-panel.tsx` 与 `studio-cast-panel.tsx` 等模块级函数中的数据库直连调用尚未全部改走服务缝，文件工程的参考图绑定、资产编辑、版本管理与生成交付尚未实现文件级等价写入，因而尚不能宣称两种来源操作完全一致。
 

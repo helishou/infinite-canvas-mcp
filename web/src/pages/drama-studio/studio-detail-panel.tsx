@@ -79,6 +79,9 @@ import { dialogueShotLinesOf, speakerRegistryOf, utterancesOfShot, type ShotUtte
 import { cn } from "@/lib/utils";
 import { modelOptionLabel, modelVideoCapabilitiesOf, selectableModelsByCapability, segmentAudioLimitOf, useConfigStore } from "@/stores/use-config-store";
 
+/** 视频模型列表可达数十项，限制弹出菜单高度并允许滚动，避免超出屏幕看不到后面的模型。 */
+const VIDEO_MODEL_MENU_STYLE: CSSProperties = { maxHeight: "min(60vh, 420px)", overflowY: "auto" };
+
 /** 影策 segment-dialog.tsx:442-459 HighlightCast：镜头正文里的设定名高亮，名字来自 assetNames 真值。 */
 function highlightAssetNames(text: string, names: readonly string[]): ReactNode {
     const valid = names.filter((n) => n.trim().length >= 2);
@@ -1617,7 +1620,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
     const chapterFileInputRef = useRef<HTMLInputElement>(null);
     const chapterImportTarget = useRef<string | null>(null);
     // 原文对照只读本集关联章节（与 pipeline.runScript 同源）；手工加集的原文由后端合成为该集章节，不再跨集派生。
-    const sourceKey = `${dramaId || ""}\u0000${ep?.id || ""}\u0000${ep?.no ?? ""}`;
+    const sourceKey = `${studioSource.kind}\u0000${dramaId || ""}\u0000${ep?.id || ""}\u0000${ep?.no ?? ""}`;
     const cachedSource = lastGoodSourceByEpisode.get(sourceKey);
     const [chapterSource, setChapterSource] = useState(cachedSource?.chapterSource ?? "");
     const [sourceChapters, setSourceChapters] = useState<ChapterSourceRow[]>(cachedSource?.sourceChapters ?? []);
@@ -1642,10 +1645,10 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             setChapterSource(""); setSourceChapters([]); setActiveChapter(null); setSourceLoading(false);
         };
         if (!ep?.id) { clearSource(); return () => { alive = false; }; }
-        // 文件工程原文就是本集正式 script.md，不读数据库章节接口。
+        // 文件工程原文是 story/chapters 下的正式章节文件；script.md 是分场稿，不能冒充原文。
         if (studioSource.kind === "folder") {
-            const body = String(ep.fullPlot || "");
-            if (body) commit({ sourceChapters: [{ no: 1, id: ep.id, title: ep.title, body }], chapterSource: body, activeChapter: 1 });
+            const chapters = ep.sourceChapters ?? [];
+            if (chapters.length) commit({ sourceChapters: chapters, chapterSource: chapters.map(row => row.body).join("\n\n"), activeChapter: chapters[0].no });
             else clearSource();
             return () => { alive = false; };
         }
@@ -1665,7 +1668,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             commit({ chapterSource: rows.map((r) => r.body).join("\n\n"), sourceChapters: rows, activeChapter: rows[0]?.no ?? null });
         }).catch(() => { if (alive) setSourceLoading(false); });
         return () => { alive = false; };
-    }, [sourceKey, chapterEditVersion, studioSource.kind, ep.fullPlot]);
+    }, [sourceKey, chapterEditVersion, studioSource.kind, ep.sourceChapters]);
     /** 切章同时更新缓存，后台暂时不可用时重挂载也停在同一章。 */
     const selectChapter = (no: number) => {
         setActiveChapter(no);
@@ -4265,6 +4268,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     selectedKeys: batchVideoModel ? [batchVideoModel] : [],
                                     items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
                                     onClick: ({ key }) => void applyBatchVideoModel(key || null),
+                                    style: VIDEO_MODEL_MENU_STYLE,
                                 }}
                             >
                                 <button type="button" className="flex h-7 min-w-0 max-w-[40vw] items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-segment-batch-model>
@@ -4801,6 +4805,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     selectedKeys: [segmentModelOverrides[c.id] || ""],
                                     items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
                                     onClick: ({ key }) => void handleChangeVideoModel(c.id, key || null),
+                                    style: VIDEO_MODEL_MENU_STYLE,
                                 } satisfies MenuProps}
                             >
                                 <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); }}
@@ -6130,6 +6135,13 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         &&(!clipPreview.reviewOutputSha256||clipPreview.reviewOutputSha256===qualityMedia.sha256)&&(!clipPreview.takeSha256||clipPreview.takeSha256===qualityMedia.sha256)?qualityMedia.sha256:undefined;
     const playerKey = previewFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview,qualityMediaSha) : "";
     const previewDigest=qualityMediaSha;
+    // 文件工程的选片由文件夹媒体路由提供，数据库归档地址仅在有 storageKey 时用。
+    const clipPreviewSrc = clipPreview
+        ? clipPreview.folderVideoUrl || (backendMediaUrl(clipPreview.storageKey) + (previewDigest ? `&reviewSha256=${previewDigest}` : ""))
+        : "";
+    const clipPreviewPoster = clipPreview && !clipPreview.folderVideoUrl
+        ? backendVideoPosterUrl(clipPreview.storageKey) + (previewDigest ? `&reviewSha256=${previewDigest}` : "")
+        : undefined;
     const { time: previewTime, duration: previewDuration } = previewPosition.key === playerKey ? previewPosition : { time: 0, duration: 0 };
     const [playerState, setPlayerState] = useState<{ key: string; buffering: boolean; error: string }>({ key: "", buffering: false, error: "" });
     const playerView = playerState.key === playerKey ? playerState : { key: playerKey, buffering: false, error: "" };
@@ -6477,8 +6489,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 <video
                                     key={playerKey}
                                     ref={videoRef}
-                                    src={backendMediaUrl(clipPreview.storageKey)+(previewDigest?`&reviewSha256=${previewDigest}`:"")}
-                                    poster={backendVideoPosterUrl(clipPreview.storageKey)+(previewDigest?`&reviewSha256=${previewDigest}`:"")}
+                                    src={clipPreviewSrc}
+                                    poster={clipPreviewPoster}
                                     controls
                                     playsInline
                                     preload="metadata"
@@ -6650,7 +6662,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-foreground transition hover:bg-muted disabled:opacity-40" data-studio-download-final>
                             <Download className="size-3.5" /> {finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片"}
                         </button>
-                        <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
+                        <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(currentClip.folderVideoUrl || backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Download className="size-3.5" /> 下载当前片段
                         </button>
                         {<StudioDialogueAudit episodeId={ep.id} sourceHash={production?.draft?.director?.sourceHash} revision={production?.revision}

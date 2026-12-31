@@ -1,4 +1,5 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { folderInputOutdated } from "@/services/folder-project-api";
 import type { StudioProjectProvider } from "./studio-project-source";
 import { folderStudioAssets, folderStudioClipMedia, folderStudioEpisodes, folderStudioProduction } from "./folder-studio-adapter";
 
@@ -22,8 +23,17 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
     const episodes = useMemo(() => snapshot ? folderStudioEpisodes(snapshot) : [], [snapshot]);
     const assets = useMemo(() => snapshot ? folderStudioAssets(snapshot) : [], [snapshot]);
     const currentEpisodeId = episodeId && snapshot?.episodes[episodeId] ? episodeId : episodes[0]?.id ?? null;
+    const [outdated, setOutdated] = useState<Record<string, boolean>>({});
+    useEffect(() => {
+        if (!snapshot || !currentEpisodeId) { setOutdated({}); return; }
+        const controller = new AbortController();
+        void folderInputOutdated(snapshot.sessionId, currentEpisodeId, controller.signal)
+            .then(result => { if (!controller.signal.aborted) setOutdated(result.outdated); })
+            .catch(() => { if (!controller.signal.aborted) setOutdated({}); });
+        return () => controller.abort();
+    }, [snapshot?.sessionId, snapshot?.revision, currentEpisodeId]);
     const production = useMemo(() => snapshot && currentEpisodeId ? folderStudioProduction(snapshot, currentEpisodeId) : undefined, [snapshot, currentEpisodeId]);
-    const clipMedia = useMemo(() => snapshot && currentEpisodeId ? folderStudioClipMedia(snapshot, currentEpisodeId) : [], [snapshot, currentEpisodeId]);
+    const clipMedia = useMemo(() => snapshot && currentEpisodeId ? folderStudioClipMedia(snapshot, currentEpisodeId, outdated) : [], [snapshot, currentEpisodeId, outdated]);
 
     const saveSegmentPrompt = useCallback(async (ep: string, segmentId: string, text: string, _custom: boolean, _write?: unknown, baseline?: string) => {
         if (!snapshot) throw new Error("文件工程尚未打开");

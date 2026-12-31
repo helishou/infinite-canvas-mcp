@@ -48,6 +48,10 @@ function rememberFolderProject(directory: string, title: string) {
         localStorage.setItem(RECENT_KEY, JSON.stringify(next));
     } catch { /* localStorage unavailable: recent list is optional */ }
 }
+export function forgetFolderProject(directory: string) {
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentFolderProjects().filter(row => row.directory !== directory))); }
+    catch { /* localStorage unavailable */ }
+}
 
 const StudioProjectContext = createContext<SourceValue>({ kind: "database", folder: noopFolder });
 
@@ -77,6 +81,7 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
             rememberFolderProject(next.directory, next.project.title);
             return next;
         } catch (e) {
+            forgetFolderProject(clean);
             setError(e instanceof Error ? e.message : String(e));
             throw e;
         } finally { if (epoch === generation.current) { busy.current = false; setLoading(false); } }

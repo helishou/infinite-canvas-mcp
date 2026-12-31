@@ -92,6 +92,30 @@ test("folder project routes open actual files, merge distinct shots, reject conf
 });
 
 
+test("folder media serves files when the project root lives under a dot-directory",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-dot-")),root=path.join(tmp,".infinite-canvas","show");
+    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+    fs.mkdirSync(path.dirname(root),{recursive:true});
+    initFolderProject(root,{id:"show",title:"Fixture"});
+    const put=(relative:string,value:unknown)=>{
+        const f=path.join(root,relative);fs.mkdirSync(path.dirname(f),{recursive:true});
+        fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");
+    };
+    put("assets/scenes/room/asset.json",{id:"room",name:"Room",kind:"scene",defaultLook:"main",looks:{main:{main:"room.png"}}});
+    put("assets/scenes/room/room.png","fixture room");
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const opened=await (await fetch(url+"/open?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
+    assert.equal(opened.ok,true,JSON.stringify(opened));
+    const row=opened.media.find((m:any)=>m.file==="assets/scenes/room/room.png");
+    assert.ok(row);
+    const media=await fetch(url+"/"+opened.sessionId+"/media?"+new URLSearchParams({file:row.file,sha256:row.sha256,token:"test"}));
+    assert.equal(media.status,200);assert.equal(await media.text(),"fixture room");
+});
+
+
 test("strict deployed mode continues to reject folder operations, including authenticated direct and managed proxy requests",async t=>{
     const app=express();app.use(express.json());
     registerFolderProjectRoutes(app,{token:"test",requireNetworkToken:true},undefined,undefined,"test-private-proof");

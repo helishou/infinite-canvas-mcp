@@ -10,12 +10,13 @@ import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, Folde
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
-import { readFolderHistory, preserveFolderSelection } from "@basketikun/canvas-agent/drama/folder-execution";
+import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService } from "../drama/folder-migration.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
 import { isLocalConnection } from "./connection-routes.js";
 import { DATA_DIR } from "../config.js";
+import { listFolderProjects } from "./folder-catalog.js";
 
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=z.string().min(1);
@@ -109,22 +110,8 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     }
     app.get(base+"/catalog",(_req,res)=>{
         try{
-            const root=catalogRoot(),projects:Array<{directory:string;id:string;title:string;formatVersion:number;episodeCount:number}>=[];
-            if(fs.existsSync(root)){
-                for(const entry of fs.readdirSync(root,{withFileTypes:true})){
-                    if(!entry.isDirectory()||entry.isSymbolicLink())continue;
-                    const dir=path.join(root,entry.name),manifest=path.join(dir,"project.json");
-                    if(!fs.existsSync(manifest))continue;
-                    try{
-                        const raw=JSON.parse(fs.readFileSync(manifest,"utf8"));
-                        if(typeof raw?.id!=="string"||typeof raw?.title!=="string")continue;
-                        projects.push({directory:dir,id:raw.id,title:raw.title,
-                            formatVersion:Number(raw.formatVersion??1),episodeCount:Array.isArray(raw.episodes)?raw.episodes.length:0});
-                    }catch{/* skip an invalid manifest without exposing its contents */}
-                }
-            }
-            projects.sort((a,b)=>a.title.localeCompare(b.title,"zh-CN"));
-            res.json({ok:true,dataDir:DATA_DIR,root,projects,mediaSubmitted:false});
+            const root=catalogRoot();
+            res.json({ok:true,dataDir:DATA_DIR,root,projects:listFolderProjects(root),mediaSubmitted:false});
         }catch(error){handle(res,error);}
     });
     app.post(base+"/open",(req,res)=>{
@@ -249,6 +236,30 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         app.post(base+"/:sessionId/adopt",(req,res)=>{
             try{const s=sessionOf(req),receipt=execution.adopt(load(s,true),folderAdoptInput.parse(req.body));res.json({ok:true,...snapshot(s,load(s)),receipt});}catch(error){handle(res,error);}
         });
+        // Bulk staleness read for the studio cards: same basis as history(),
+        // without hashing every historical video on each media request.
+        app.get(base+"/:sessionId/input-outdated",(req,res)=>{
+            try{
+                const s=sessionOf(req),episodeId=key.parse(req.query.episodeId),p=load(s);
+                const ep=p.episodes[episodeId];
+                if(!ep)throw Error("Unknown folder episode");
+                const outdated:Record<string,true>={};
+                for(const [clipId,selection] of Object.entries(ep.selections)){
+                    const history=readFolderHistory(p,episodeId,clipId);
+                    const take=history.takes.find(t=>t.file===selection.file&&(!selection.sha256||t.sha256===selection.sha256)&&(!selection.takeId||t.id===selection.takeId));
+                    if(!take)continue;
+                    const attempt=history.attempts.find(a=>a.id===take.attemptId);
+                    let current:string|undefined;
+                    try{current=folderExecutionHash(folderClipInput(p,episodeId,clipId));}catch{outdated[clipId]=true;continue;}
+                    const stale=attempt?current!==folderExecutionHash(attempt.input.clip)
+                        :take.legacy?.inputOutdated===true?true
+                        :take.legacy?.folderBasis?current!==take.legacy.folderBasis
+                        :take.legacy?.inputOutdated??false;
+                    if(stale)outdated[clipId]=true;
+                }
+                res.json({ok:true,episodeId,outdated});
+            }catch(error){handle(res,error);}
+        });
     }
     app.get(base+"/:sessionId/media",(req,res)=>{
         try{
@@ -258,9 +269,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const historyTarget=folderTargetInput.safeParse({episodeId:req.query.episodeId,clipId:req.query.clipId});
             const historical=!row&&historyTarget.success&&readFolderHistory(p,historyTarget.data.episodeId,historyTarget.data.clipId).takes.some(t=>t.file===file&&t.sha256===expected)&&hashFolderFile(s.root,file)===expected;
             if(!row&&!historical)return res.status(404).json({ok:false,error:"Media unavailable or changed"});
-            const absolute=resolveFolderPath(s.root,file);
+            // Validate containment against the manifest root before handing a relative path
+            // to sendFile. Without root, sendFile checks every segment of the absolute path
+            // for dotfiles, which rejects projects stored under ".infinite-canvas".
+            resolveFolderPath(s.root,file);
             res.type(mime[path.extname(file).toLowerCase()]).setHeader("Content-Security-Policy","default-src 'none'; sandbox");
-            res.sendFile(absolute,{dotfiles:"deny",acceptRanges:true},error=>{if(error&&!res.headersSent)res.status(404).end();});
+            res.sendFile(file,{root:s.root,dotfiles:"deny",acceptRanges:true},error=>{if(error&&!res.headersSent)res.status(404).end();});
         }catch(error){handle(res,error);}
     });
 }

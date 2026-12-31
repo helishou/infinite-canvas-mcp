@@ -36,6 +36,7 @@ export type FolderHistory={selectionHash:string;attempts:FolderAttempt[];takes:F
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));
 export const folderHistory=(sessionId:string,target:FolderTarget,signal?:AbortSignal)=>request<FolderHistory>("GET",route(sessionId,"history")+"?"+new URLSearchParams(target),undefined,{signal});
+export const folderInputOutdated=(sessionId:string,episodeId:string,signal?:AbortSignal)=>request<{ok:true;episodeId:string;outdated:Record<string,true>}>("GET",route(sessionId,"input-outdated")+"?"+new URLSearchParams({episodeId}),undefined,{signal});
 export const previewFolderRun=(sessionId:string,input:FolderPreviewRequest)=>request<FolderExecutionPreview>("POST",route(sessionId,"preview"),input);
 export const submitFolderRun=(sessionId:string,input:FolderPreviewRequest&{attemptId:string;expectedHash:string})=>request<{attempt:FolderAttempt;status:string}>("POST",route(sessionId,"run"),input);
 export type FolderBatchPlan={version:1;projectId:string;scope:string;planId:string;requests:Array<FolderPreviewRequest&{attemptId:string;expectedHash:string}>};

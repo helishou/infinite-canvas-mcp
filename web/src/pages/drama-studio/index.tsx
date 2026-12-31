@@ -104,7 +104,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { fetchFolderCatalog, openFolder as openFolderApi, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -588,18 +588,23 @@ function DramaStudioInner() {
     const hydrated = useCanvasStore((state) => state.hydrated);
     const folderSnapshot = source.kind === "folder" ? source.folder.snapshot : null;
 
+    const dbDramaFolders = useMemo(
+        () => folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
+        [folders],
+    );
     const dramaFolders = useMemo(
         () => source.kind === "folder"
             ? (folderSnapshot ? [{ id: folderSnapshot.project.id, name: folderSnapshot.project.title, isDrama: true, updatedAt: new Date().toISOString(), createdAt: new Date().toISOString() }] as typeof folders : [])
-            : folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
-        [source.kind, folderSnapshot, folders],
+            : dbDramaFolders,
+        [source.kind, folderSnapshot, dbDramaFolders],
     );
     const projectOptions = useMemo(() => {
-        const db = source.kind === "folder" ? [] : dramaFolders.map(folder => ({ value: folder.id, label: folder.name }));
+        // 数据库剧目与文件工程始终同列：切到文件工程后不能把数据库剧目藏掉，否则无法一键切回。
+        const db = dbDramaFolders.map(folder => ({ value: folder.id, label: folder.name }));
         const catalogOptions = catalog.projects.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程）` }));
         const recentOnly = recentFolders.filter(row => !catalog.projects.some(p => p.directory === row.directory));
         return [...db, ...catalogOptions, ...recentOnly.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程 · 外部目录）` }))];
-    }, [dramaFolders, recentFolders, catalog.projects, source.kind, source.folder.directory, source.folder.snapshot]);
+    }, [dbDramaFolders, recentFolders, catalog.projects, source.kind, source.folder.directory, source.folder.snapshot]);
 
     // dramaId 来自 URL；没有则默认取最近更新的剧目并写回 URL。
     const urlDramaId = query.get("dramaId");
@@ -3714,6 +3719,7 @@ function DramaStudioInner() {
                                     })()}
                                     rescripting={rescriptingIds.has(current.id) || (pipeline?.jobs || []).some(job => job.episodeId === current.id && job.stage === "script" && Boolean(job.manualRescriptId) && ["queued", "running"].includes(String(job.status)))}
                                     onCompose={(clips) => void (async () => {
+                                        if (folderBlock()) return;
                                         const composeId = current.id;
                                         // 合成切点按实际生成时长（媒体归档实测）；拿不到实测才回退分镜计划秒数。
                                         // 模型出片普遍比计划长 0.3~0.7s，按计划秒数裁切会把尾句/收尾动作切掉。
@@ -3745,7 +3751,37 @@ function DramaStudioInner() {
                                             message.error(`合成失败：${error instanceof Error ? error.message : String(error)}`);
                                         } finally { markComposing(composeId, false); }
                                     })()}
-                                    onExportJianying={() => openJianyingModal()}
+                                    onExportJianying={() => {
+                                        if (source.kind !== "folder") { openJianyingModal(); return; }
+                                        void (async () => {
+                                            const snapshot = source.folder.snapshot;
+                                            if (!snapshot || !current) return;
+                                            try {
+                                                const { preview, unknownInputs } = await previewFolderDelivery(snapshot.sessionId, current.id);
+                                                if (!preview.totalSegments || preview.missingSegments) {
+                                                    message.warning(`当前有 ${preview.missingSegments} 段缺少可用选片，无法导出剪映草稿`);
+                                                    return;
+                                                }
+                                                const allowHistorical = preview.staleSegments > 0 || unknownInputs > 0;
+                                                if (allowHistorical) {
+                                                    const confirmed = await new Promise<boolean>(resolve => modal.confirm({
+                                                        title: "按历史版本导出剪映草稿？",
+                                                        content: `本集有 ${preview.staleSegments} 段旧版本选片${unknownInputs > 0 ? `、${unknownInputs} 项未核实输入` : ""}，将按当前选片导出。`,
+                                                        okText: "仍要导出", cancelText: "取消",
+                                                        onOk: () => resolve(true), onCancel: () => resolve(false),
+                                                    }));
+                                                    if (!confirmed) return;
+                                                }
+                                                const blob = await exportFolderDelivery(snapshot.sessionId, current.id, preview.revision, allowHistorical);
+                                                const url = URL.createObjectURL(blob);
+                                                const a = document.createElement("a");
+                                                a.href = url;
+                                                a.download = `${snapshot.project.title || "工程"}-第${current.no}集-剪映草稿.zip`;
+                                                document.body.appendChild(a); a.click(); a.remove();
+                                                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                            } catch (e) { message.error(e instanceof Error ? e.message : String(e)); }
+                                        })();
+                                    }}
                                     onOpenCanvas={openInCanvas}
                                     onGenerateSegment={(segmentId) => void generateSegment(segmentId)}
                                     generatingSegmentIds={generatingSegmentIds}

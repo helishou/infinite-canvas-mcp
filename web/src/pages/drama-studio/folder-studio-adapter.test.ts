@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { folderStudioEpisodes, folderStudioAssets, folderStudioProduction, folderStudioClipMedia } from "./folder-studio-adapter";
+import { finalClipSlots, playablePreviewClip } from "./studio-final-preview";
 import type { FolderSnapshot } from "@/services/folder-project-api";
 
 const snapshot = {
@@ -21,7 +22,9 @@ const snapshot = {
     references: [{ episodeId: "ep1", sceneId: "sc1", clipId: "c1", references: [{
         picture: 1, assetId: "room", name: "房间", lookId: "main", purpose: "environment",
         file: "assets/scenes/room/r.webp", sha256: "c".repeat(64),
-    }], warnings: [], issues: [] }], files: [],
+    }], warnings: [], issues: [] }], files: [
+        { file: "story/chapters/000001-ch1.md", text: "开场：今天跟着幸福村走一天", sha256: "d".repeat(64) },
+    ],
     media: [
         { file: "assets/characters/hero/p.webp", sha256: "b".repeat(64) },
         { file: "assets/scenes/room/r.webp", sha256: "c".repeat(64) },
@@ -39,6 +42,10 @@ test("folder adapter derives original studio view model from formal files only",
     assert.equal(episodes[0].canvasId, null);
     assert.equal(episodes[0].status, "已完成");
     assert.equal(episodes[1].status, "待生成");
+    // 原文对照必须取 story/chapters 的正式章节正文，不能拿分场 script.md 充数。
+    assert.equal(episodes[0].sourceChapters?.[0]?.body, "开场：今天跟着幸福村走一天");
+    assert.equal(episodes[0].fullPlot, "开场");
+    assert.notEqual(episodes[0].fullPlot, episodes[0].sourceChapters?.[0]?.body);
 
     const assets = folderStudioAssets(snapshot);
     assert.equal(assets.length, 2);
@@ -59,6 +66,18 @@ test("folder adapter derives original studio view model from formal files only",
     assert.equal(clipMedia[0].referenceBindings?.length, 1);
     assert.equal((clipMedia[0].referenceBindings as any[])[0].name, "房间");
     assert.equal(folderStudioClipMedia(snapshot, "ep2").length, 0);
+    // 审片与交付用 storageKey 的 "video:" 前缀识别可用选片，不能用文件路径直接塞进原版管线。
+    const slots = finalClipSlots((production.draft.director as any).source, clipMedia as any, production.draft.clipGroups);
+    assert.equal(slots.length, 1);
+    assert.ok(slots[0]);
+    assert.equal(playablePreviewClip(slots[0]!), true);
+    assert.equal((slots[0] as unknown as typeof clipMedia[0]).folderVideoUrl, clipMedia[0].folderVideoUrl);
+    // 提示词/参考改动后，历史选片必须显示「输入有变化」，不能仍冒充当前版本。
+    const stale = folderStudioClipMedia(snapshot, "ep1", { c1: true });
+    assert.equal(stale[0].inputOutdated, true);
+    assert.equal(stale[0].outputState, "outdated");
+    assert.equal(clipMedia[0].inputOutdated, false);
+    assert.equal(clipMedia[0].outputState, "unverified");
 });
 
 test("file studio agrees with canvas episode order and never calls a legacy selected video verified", () => {

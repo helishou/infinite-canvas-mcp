@@ -338,6 +338,31 @@ export class BackendDatabase {
         this.db.prepare(`UPDATE drama_episodes SET ${sets.join(", ")} WHERE id=?`).run(...values);
     }
 
+    /**
+     * 段成片换件后核对集级成片清单：清单仍指向该段旧 storageKey 时把成片标过期（final_stale 真列）。
+     * 读取端 finalStale 为真列与制作稿 JSON stale 的或，写一列即可点亮界面与审片入口。
+     * 重跑/换件不会重合成 compose 快照；不核对会让成片永远「不 stale」，审片与交付读到旧链。
+     */
+    markFinalStaleOnResultMove(canvasProjectId: string, segmentId: string, newStorageKey: string): boolean {
+        if (!canvasProjectId || !segmentId || !newStorageKey) return false;
+        const ep = this.db.prepare("SELECT id FROM drama_episodes WHERE canvas_id=?").get(canvasProjectId) as { id?: string } | undefined;
+        if (!ep?.id) return false;
+        const prod = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep.id) as { draft_json?: unknown } | undefined;
+        let clips: unknown;
+        try {
+            const doc = decodeStoredJson<{ director?: { workflow?: { finalResource?: { clipManifest?: { clips?: unknown } } } } }>(prod?.draft_json);
+            clips = doc?.director?.workflow?.finalResource?.clipManifest?.clips;
+        } catch { return false; }
+        if (!Array.isArray(clips)) return false;
+        const hit = clips.find((item) => {
+            const entry = item as Record<string, unknown>;
+            return String(entry.segmentId || "") === segmentId || String(entry.targetId || "") === segmentId;
+        }) as Record<string, unknown> | undefined;
+        if (!hit || String(hit.storageKey || "") === String(newStorageKey)) return false;
+        this.setEpisodeFinalResource(ep.id, { stale: true });
+        return true;
+    }
+
     /** 流水线行级租约补列（老库重开不丢队列）：幂等 ALTER，不升 schema version。 */
     private ensurePipelineLeaseColumns() {
         const columns = this.db.prepare("PRAGMA table_info(drama_pipelines)").all() as Array<{ name: string }>;
@@ -1610,6 +1635,13 @@ export class BackendDatabase {
                 nodeId: binding.nodeId, segmentId: binding.segmentId,
                 generationLogId: binding.generationLogId ? String(binding.generationLogId) : "",
             });
+        }
+        // 成片换件后核对集级成片清单：compose 快照的 manifest 仍指向本段旧 key 时点亮 final_stale，
+        // 避免重跑后的成片继续以「未过期」身份进入审片与交付。核对失败不阻断回写。
+        if (output && segmentPatch.resultStorageKey) {
+            try {
+                this.markFinalStaleOnResultMove(binding.projectId, binding.segmentId, String(segmentPatch.resultStorageKey));
+            } catch { /* 核对属旁路，失败只影响 stale 标记 */ }
         }
         return { project: this.getCanvasProject(binding.projectId)!, log, operations };
     }
