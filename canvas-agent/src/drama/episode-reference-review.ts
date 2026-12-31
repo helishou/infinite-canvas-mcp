@@ -86,21 +86,23 @@ export async function readEpisodeReferenceReview(api:Api,episodeId:string,target
             ...(archive.verified&&archive.sha256&&/^(image|video)\//.test(archive.mimeType??"")?{fetch:{command:"canvas media fetch",storageKey:archive.storageKey,sha256:archive.sha256}}:{})})),
         guidance:{contextOnly:true,grouping:"Common identity transitions; each Clip still needs independent author judgment. Narrative scene != environment asset by default.",
             preserve:"Keep formal script/dialogue, character identity, timing, references and historical media. Change only text necessary for the reviewed conflict; fetch verified old/current pictures to judge visual meaning. Missing evidence is not proof.",
-            apply:{command:"canvas refs review-apply --episode ID --plan FILE --edit-only",planSchema:{episodeId,edits:[{targetId:"exact targetId",basis:"exact authorBasis",prompt:"corrected full prompt"}]},
+            apply:{command:"canvas refs review-apply --episode ID --plan FILE --edit-only",planSchema:{episodeId,edits:[{targetId:"exact targetId",basis:"exact authorBasis",prompt:"corrected full prompt",reviewedCitations:[{token:"conflicting citation",slotId:"exact current slotId, if retaining this tag after semantic editing"}]}]},
                 eligibleTargets:raw.rows.filter(row=>row.authorBasis).map(row=>row.targetId),noImplicitMediaSubmission:true},
             verify:"canvas refs audit --episode ID --details"}};
 }
 
-type AuthorEdit={targetId:string;basis:string;prompt:string};
+type AuthorEdit={targetId:string;basis:string;prompt:string;reviewedCitations?:{token:string;slotId:string}[]};
 export async function applyEpisodeReferenceReview(api:Api,episodeId:string,input:unknown){
     const plan=input as {episodeId?:unknown;edits?:unknown};
     if(!plan||typeof plan!=="object"||Array.isArray(plan)||Object.keys(plan).some(key=>key!=="episodeId"&&key!=="edits")||plan.episodeId!==episodeId||
         !Array.isArray(plan.edits)||!plan.edits.length)throw Error("Expected a reviewed edit-only plan for the exact episode");
     const seen=new Set<string>();
     const edits:AuthorEdit[]=plan.edits.map((row:any)=>{
-        if(!row||typeof row!=="object"||Array.isArray(row)||Object.keys(row).some(key=>!["targetId","basis","prompt"].includes(key))||
+        if(!row||typeof row!=="object"||Array.isArray(row)||Object.keys(row).some(key=>!["targetId","basis","prompt","reviewedCitations"].includes(key))||
             !identity(row.targetId)||seen.has(row.targetId)||!sha(row.basis)||!identity(row.prompt))throw Error("Invalid semantic edit target, basis or prompt");
-        seen.add(row.targetId);return {targetId:row.targetId,basis:row.basis,prompt:row.prompt};
+        const decisions=row.reviewedCitations;
+        if(decisions!==undefined&&(!Array.isArray(decisions)||!decisions.length||decisions.length>200||decisions.some((d:any)=>!d||typeof d!=="object"||Array.isArray(d)||Object.keys(d).some(key=>!["token","slotId"].includes(key))||!identity(d.token)||!identity(d.slotId))||new Set(decisions.map((d:any)=>d.token)).size!==decisions.length))throw Error("Invalid explicit citation review");
+        seen.add(row.targetId);return {targetId:row.targetId,basis:row.basis,prompt:row.prompt,...(decisions?{reviewedCitations:decisions}:{})};
     });
     const result=await api.post(base(episodeId)+"/author-apply",{editOnly:true,edits}) as any;
     if(result?.ok!==true||result.episodeId!==episodeId||result.mediaSubmitted!==false||result.mediaAuthorized!==false||

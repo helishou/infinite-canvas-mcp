@@ -21,7 +21,7 @@ const rowSchema=z.object({targetId:id,nodeId:id,segmentId:id,basis:sha,patchHash
 const planBody=z.object({version:z.literal(1),episodeId:id,canvasId:id,revision:z.number().int().nonnegative(),canvasRevision:z.number().int().nonnegative(),targets:z.array(rowSchema).min(1).max(500)}).strict();
 export const referenceRepairPlan=planBody.extend({planId:sha}).strict();
 export const referenceRepairApply=z.object({editOnly:z.literal(true),plan:referenceRepairPlan}).strict();
-const authorEdit=z.object({targetId:id,basis:sha,prompt:z.string().refine(value=>!!value.trim(),"Prompt must not be empty")}).strict();
+const authorEdit=z.object({targetId:id,basis:sha,prompt:z.string().refine(value=>!!value.trim(),"Prompt must not be empty"),reviewedCitations:z.array(z.object({token:id,slotId:id}).strict()).min(1).max(200).optional()}).strict();
 export const referenceAuthorApply=z.object({editOnly:z.literal(true),edits:z.array(authorEdit).min(1).max(500)}).strict();
 
 type ReviewEvidence={clipNumber:number;nodeId:string;segmentId:string;prompt:string;promptBasis:string;authorBasis?:string;
@@ -203,7 +203,16 @@ export function applyEpisodeAuthorReview(service:EpisodeProductionService,episod
                 throw conflict(edit.targetId,"语义复核证据已变化或当前段仍有阻塞；重新读取 review-context 后再提交");
             const previous=String(live.clip.prompt||"");
             if(edit.prompt===previous)fail(edit.targetId,"正文未修改；不能直接确认过期引用");
-            const correction=referencePromptCorrectionPatch(before,live.clip,edit.prompt);
+            const reviewedCitations=edit.reviewedCitations??[];
+            for(const decision of reviewedCitations){
+                const evidence=review.citationEvidence!.citations.find(c=>c.token===decision.token);
+                const refs=review.citationEvidence!.references.filter(r=>evidence?.current?.referenceIds.includes(r.id));
+                const archives=review.archives!;
+                const verified=(key:string)=>archives.some(a=>a.storageKey===key&&a.verified&&a.sha256&&a.mimeType?.startsWith("image/"));
+                if(!evidence?.original||evidence.original.archiveEvidence!=="recorded"||!evidence.original.archiveKeys.length||!evidence.original.archiveKeys.every(verified)||evidence.current?.slotId!==decision.slotId||!refs.length||!refs.every(r=>r.storageKey&&verified(r.storageKey)))
+                    fail(edit.targetId,"缺少已核验新旧图片或唯一当前引用："+decision.token);
+            }
+            const correction=referencePromptCorrectionPatch(before,live.clip,edit.prompt,reviewedCitations);
             const candidate={...live.clip,...correction,prompt:edit.prompt};
             // A genuine authored correction must survive the same strict H3 writer validation,
             // without clearing unresolved identity state by assignment or renumbering dialogue.
@@ -234,7 +243,7 @@ export function applyEpisodeAuthorReview(service:EpisodeProductionService,episod
                 }
             }
             // Re-evaluate citation ownership with the stored author text (not the dispatch rendering).
-            const patch={...referencePromptCorrectionPatch(before,live.clip,resolvedPrompt),prompt:resolvedPrompt,
+            const patch={...referencePromptCorrectionPatch(before,live.clip,resolvedPrompt,reviewedCitations),prompt:resolvedPrompt,
                 promptCustom:true,promptSourceHash:currentRecord.draft.director!.sourceHash,
                 ...((live.clip.resultStorageKey||live.clip.result)?{inputOutdated:true}:{})};
             const final={...live.clip,...patch};

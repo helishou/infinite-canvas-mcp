@@ -239,3 +239,18 @@ test("semantic review evidence preserves recorded old identities, explicit curre
     assert.equal(urlEvidence.citations[0].original?.archiveEvidence,"unavailable");
     assert.ok(!JSON.stringify(urlEvidence).includes("do-not-return"));
 });
+
+
+test("explicit reviewed citation retains generic clauses but never accepts an unrelated or formatting-only edit",()=>{
+    const prior=clip("Old room <Picture 1>.\nLook at <Picture 1>.\nSound: quiet.",[a,b]);
+    const pending=edit(prior,[c,b]);
+    const corrected="New room <Picture 1>.\nLook at <Picture 1>.\nSound: quiet.";
+    const choice=[{token:"<Picture 1>",slotId:c.id}];
+    assert.ok(blocked(correct(pending,corrected)).length);
+    const apply=(prompt:string,decisions:typeof choice)=>({...pending,...referencePromptCorrectionPatch({},pending,prompt,decisions),prompt});
+    assert.deepEqual(blocked(apply(corrected,choice)),[]);
+    assert.throws(()=>apply(corrected,[{...choice[0],slotId:a.id}]),/current slot/);
+    assert.throws(()=>apply(corrected,[...choice,...choice]),/current slot/);
+    assert.throws(()=>apply(pending.prompt.replace("quiet","loud"),choice),/current slot/);
+    assert.throws(()=>apply(pending.prompt.replace("Old room","Old room, "),choice),/current slot/);
+});

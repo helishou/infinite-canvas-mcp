@@ -83,7 +83,7 @@ test("formal reference repair is previewed, exact, transactional, idempotent and
     update("formal-5",{prompt:pending.prompt,productionClipProjection:pending.productionClipProjection,referenceBindings:[actor,room],referenceOrder:["actor","env"],resultStorageKey:"video:old",status:"success",results:[{storageKey:"video:old"}]});
     assert.ok(compileReferenceSubmission(db.getCanvasProject("canvas")!,get("formal-5")).issues.some(i=>i.code==="prompt_reference_identity_changed"));
     // Different identity: same position and bytes do not prove the old semantic reference.
-    const fullPrompt=(description:string)=>`subject_definitions:\n<Subject 1> is the scene in <Picture 1>.\n<Subject 2> is the actor in <Picture 2>.\nsummary:\n${description}\nretention_analysis:\nNatural action.\ndetailed_description:\n[Shot 1] 0-4s - ${description} <Subject 2> (S1) says: <d>[Chinese]原文对白</d>\noverall_soundscape:\nQuiet room.\nnon_diegetic_music:\nN/A`;
+    const fullPrompt=(description:string)=>`subject_definitions:\n<Subject 1> is the scene in <Picture 1>.\n<Subject 2> is the actor in <Picture 2>.\nsummary:\n${description}\nretention_analysis:\nNatural action in <Picture 1>.\ndetailed_description:\n[Shot 1] 0-4s - ${description} <Subject 2> (S1) says: <d>[Chinese]原文对白</d>\noverall_soundscape:\nQuiet room.\nnon_diegetic_music:\nN/A`;
     const wrong={...original,prompt:fullPrompt("Old room <Picture 1> framing."),referenceBindings:[{...room,id:"old-room",subjectId:"old-env",assetId:"asset-old-room",pictureBindingId:"old-room-picture",storageKey:"image:old-room"},actor],referenceOrder:["old-room","actor"]};
     const changed={...wrong,referenceBindings:[room,actor],referenceOrder:["env","actor"]};
     const wrongPatch=referencePromptEditPatch(db.getCanvasProject("canvas")!,wrong,changed);
@@ -131,9 +131,14 @@ test("formal reference repair is previewed, exact, transactional, idempotent and
     assert.equal(reviewed.mediaSubmitted,false);assert.equal(reviewed.mediaAuthorized,false);
     assert.equal(reviewed.rows[1].shots[0].source_scene_id,"occurrence");
     const correction=fullPrompt("The current room <Picture 1> at eye level.").replace("<Subject 1> is the scene in <Picture 1>.","<Subject 1> is the current scene Room in <Picture 1>.");
-    const edits=reviewed.rows.slice(1).map((row:any)=>({targetId:row.targetId,basis:row.authorBasis,prompt:correction}));
+    const edits=reviewed.rows.slice(1).map((row:any)=>({targetId:row.targetId,basis:row.authorBasis,prompt:correction,
+        reviewedCitations:row.citationEvidence.citations.filter((c:any)=>c.token==="<Picture 1>"||c.token==="<Subject 1>").map((c:any)=>({token:c.token,slotId:c.current.slotId}))}));
     assert.equal(reviewed.rows[1].dialogue[0].dialogues[0].text,"原文对白");
     const frozen=state(),apply=(edits:any[])=>post("author-apply",{editOnly:true,edits});
+    assert.ok(edits[0].reviewedCitations.length);
+    assert.equal((await apply(edits.map(({reviewedCitations,...e}:any)=>e))).status,400);
+    assert.equal((await apply([edits[0],{...edits[1],reviewedCitations:[{...edits[1].reviewedCitations[0],slotId:"wrong"}]}])).status,400);
+    assert.deepEqual(state(),frozen);
     assert.equal((await apply([edits[0],edits[0]])).status,400);assert.deepEqual(state(),frozen);
     assert.equal((await post("author-apply",{edits})).status,400);
     assert.equal((await apply([edits[0],{...edits[1],basis:"0".repeat(64)}])).status,409);

@@ -315,7 +315,7 @@ function cueClauseKeys(prompt: string) {
 /** Only a real prompt edit can re-author a citation. Changing a title, another sentence,
  * whitespace or quoted dialogue can't silently accept the drift. Reference-only saves
  * never use this path. Ordinary strict authored checks still run on the updated body. */
-export function referencePromptCorrectionPatch(project: Clip, previous: Clip, correctedPrompt: string): EditPatch {
+export function referencePromptCorrectionPatch(project: Clip, previous: Clip, correctedPrompt: string, explicitlyReviewed: readonly {token:string;slotId:string}[] = []): EditPatch {
     const prior = saved(previous);
     const owned = savedStoryboardCues(previous);
     // As soon as the author changes or removes a generated line, release its
@@ -323,7 +323,10 @@ export function referencePromptCorrectionPatch(project: Clip, previous: Clip, co
     const retainedShots = owned.length ? stripStoryboardCues(correctedPrompt, owned).removed : undefined;
     const ownership = retainedShots && retainedShots.size !== owned.length
         ? { storyboardPromptCues: owned.filter(cue => retainedShots.has(cue.shotId)) } : {};
-    if (!prior) return ownership;
+    if (!prior) {
+        if (explicitlyReviewed.length) throw Error("No saved citation conflict to review");
+        return ownership;
+    }
     const manifest = compileReferenceSubmission(project, { ...previous, prompt: correctedPrompt });
     const previousPrompt = String(previous.prompt || "");
     const before = cueClauseKeys(withoutLegend(previousPrompt, manifest.references, prior));
@@ -335,7 +338,18 @@ export function referencePromptCorrectionPatch(project: Clip, previous: Clip, co
     const live = slots(manifest);
     const witnessed = Object.keys(prior.citations).some(token => token.startsWith("<Subject "))
         ? namedSubjectCitations(previous, withoutLegend(correctedPrompt, manifest.references, prior), manifest) : new Set<string>();
+    // Explicit semantic review can retain a valid numeric tag and some unchanged
+    // clauses. Require the exact current slot and a changed citation clause.
+    const reviewed = new Set<string>();
+    for (const { token, slotId } of explicitlyReviewed) {
+        const cue = prior.citations[token], slot = atToken(live, token);
+        const changed = after.some(key => cited(key).includes(token) && !old.has(key));
+        if (reviewed.has(token) || !cue || !slot || slot.id !== slotId || agrees(cue, token, live)
+            || !changed || before.join("") === after.join(""))
+            throw Error("Explicit citation review does not match a changed clause and current slot: " + token);
+        reviewed.add(token);
+    }
     const citations = Object.fromEntries(Object.entries(prior.citations).filter(([token, cue]) =>
-        retained.has(token) && !witnessed.has(token) && !agrees(cue, token, live)));
+        retained.has(token) && !reviewed.has(token) && !witnessed.has(token) && !agrees(cue, token, live)));
     return { ...ownership, ...patchBaseline(previous, Object.keys(citations).length ? { ...prior, citations } : null) };
 }
