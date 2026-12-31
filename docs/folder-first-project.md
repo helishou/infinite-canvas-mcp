@@ -164,3 +164,6 @@ The legacy folder URL is a compatibility redirect to Studio; existing database w
 
 
 A new folder attempt reserves its identity in the original Backend before the portable journal is written. If interrupted before task admission, the same unchanged request can resume. If the authored input has since changed, use `canvas folder close-unsubmitted DIR --episode EP --clip CLIP --attempt-id UUID` (or the matching Studio action). The original executor closes only its exact durable reserved identity and atomically fences future admission; admitted, pruned, relocated, or pre-upgrade unknown records remain subject to original-receipt reconciliation. The old attempt and all selections remain in history; a new generation requires separate explicit review.
+
+
+Opening a complete existing runtime database for the first time with the folder admission fence is a schema change even when the version label remains v56. The Backend takes and integrity-checks a separate pre-folder-admission SQLite snapshot before installation; on a read-only research/migration preview use a separate copy or an already-running Backend. Before a real Windows rollout, independently verify the startup database and backup receipt.

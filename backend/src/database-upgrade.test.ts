@@ -128,3 +128,50 @@ test("schema 55 -> 56 adds cross-episode receipts transactionally after a verifi
         } finally {copy.close();}
     } finally {current.close();}
 });
+
+test("complete existing v56 database gets a verified snapshot before installing the admission fence, once", t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"folder-fence-upgrade-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite"), seed=new BackendDatabase(file);
+    seed.db.exec("DROP TRIGGER folder_admission_closed_guard; DROP TRIGGER folder_admission_mark; DROP TABLE folder_execution_admissions;");
+    seed.createTask("old-task","canvas-video",{prompt:"preserve me"},{});
+    seed.updateTask("old-task",{status:"succeeded"});
+    seed.close();
+    const original=fs.readFileSync(file),oldExec=DatabaseSync.prototype.exec;
+    const fail=t.mock.method(DatabaseSync.prototype,"exec",function(this:DatabaseSync,sql:string){
+        if(sql.startsWith("VACUUM INTO"))throw Error("folder snapshot unavailable");
+        return oldExec.call(this,sql);
+    });
+    assert.throws(()=>new BackendDatabase(file),/folder snapshot unavailable/);
+    fail.mock.restore();
+    assert.deepEqual(fs.readFileSync(file),original);
+    const current=new BackendDatabase(file);
+    try{
+        assert.equal(current.db.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,DATABASE_SCHEMA_VERSION);
+        assert.equal(current.getTask("old-task")?.status,"succeeded");
+        for(const name of ["folder_admission_closed_guard","folder_admission_mark"])
+            assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name));
+        const saved=fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-"));
+        assert.equal(saved.length,1);
+        const snapshot=new DatabaseSync(path.join(dir,saved[0]),{readOnly:true});
+        try{
+            assert.equal(snapshot.prepare("PRAGMA integrity_check").get()?.integrity_check,"ok");
+            assert.equal(snapshot.prepare("SELECT status FROM tasks WHERE id='old-task'").get()?.status,"succeeded");
+            assert.equal(snapshot.prepare("SELECT 1 FROM sqlite_master WHERE name='folder_execution_admissions'").get(),undefined);
+        }finally{snapshot.close();}
+        const scope="s",hash="h";
+        current.reserveFolderAdmission("closed",scope,"a",hash);
+        current.closeFolderAdmission("closed",scope,"a",hash);
+        assert.throws(()=>current.createTask("closed","canvas-video",{},{}),/closed before admission/);
+        current.reserveFolderAdmission("admitted",scope,"b",hash);
+        current.createTask("admitted","canvas-video",{},{});
+        assert.equal(current.folderAdmission("admitted")?.state,"admitted");
+        assert.throws(()=>current.closeFolderAdmission("admitted",scope,"b",hash),/cannot prove non-admission/);
+    }finally{current.close();}
+    const reopened=new BackendDatabase(file);
+    try{
+        assert.equal(reopened.folderAdmission("closed")?.state,"closed");
+        assert.equal(reopened.folderAdmission("admitted")?.state,"admitted");
+        assert.equal(fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-")).length,1);
+    }finally{reopened.close();}
+});

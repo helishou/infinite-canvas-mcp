@@ -236,7 +236,13 @@ export class BackendDatabase {
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
         this.db.exec(H3_TAIL_FRAME_DDL);
         this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
-        this.db.exec(FOLDER_ADMISSION_DDL);
+        // Legacy column-only readers need not initialize an executor. A complete
+        // runtime always installs both safety triggers; fail closed on DDL errors.
+        if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()) {
+            this.db.exec("BEGIN IMMEDIATE");
+            try { this.db.exec(FOLDER_ADMISSION_DDL); this.db.exec("COMMIT"); }
+            catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); this.db.close(); throw error; }
+        }
         this.ensureDirectorSourceMigrationsPrimaryKey();
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
