@@ -8,6 +8,7 @@ import { buildFolderEditPlan, type FolderEditPlan } from "./folder-transactions.
 import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
 import { roleForPicturePurposes, type ReferenceRole } from "../canvas/reference-contract.js";
 import { canonicalProduction } from "./production-canonical.js";
+import { renderFolderPromptTiming } from "./folder-prompt-timing.js";
 import { resolveSubjectPictureBindingIds } from "./production-contract.js";
 
 type AssetKind = FolderAsset["kind"];
@@ -171,14 +172,15 @@ export function compileFolderPrompt(project:FolderProject,episodeId:string,clipI
     if(source===undefined)throw new Error("Unknown clip: "+episodeId+"/"+clipId);
     const clip=(resolved??resolveFolderReferences(project)).find(row=>row.episodeId===episodeId&&row.clipId===clipId);
     if(!clip)throw new Error("Unknown clip: "+episodeId+"/"+clipId);
-    return compileResolvedFolderPrompt(source,clip);
+    return compileResolvedFolderPrompt(project,source,clip);
 }
 
-function compileResolvedFolderPrompt(source:string,clip:FolderClipReferences){
+function compileResolvedFolderPrompt(project:FolderProject,source:string,clip:FolderClipReferences){
+    const timing=renderFolderPromptTiming(project,clip.episodeId,clip.clipId,source);
     if(clip.issues.length)throw new Error(clip.issues.map(issue=>issue.message).join("\n"));
     const semanticTag=/\{\{([^{}\r\n]*)\}\}/gu;
     let hasNumberedPictures=false,hasSemanticTags=false;
-    const compiledPrompt=mapH3PromptOutsideDialogue(source,part=>{
+    const compiledPrompt=mapH3PromptOutsideDialogue(timing.text,part=>{
         if(/<Picture\s*\d+>/iu.test(part))hasNumberedPictures=true;
         const result=part.replace(semanticTag,(_tag:string,value:string)=>{
             hasSemanticTags=true;
@@ -196,7 +198,7 @@ function compileResolvedFolderPrompt(source:string,clip:FolderClipReferences){
     return {episodeId:clip.episodeId,clipId:clip.clipId,compiledPrompt,references:clip.references,
         // Explicitly state that legacy numeric references were preserved; no
         // automatic source-text inference or claim of semantic consistency.
-        warnings:[...(hasNumberedPictures?["Authored numeric Picture references were preserved; review them if reference order changes."]:[]),
+        warnings:[...timing.warnings,...(hasNumberedPictures?["Authored numeric Picture references were preserved; review them if reference order changes."]:[]),
             ...(!hasSemanticTags&&clip.references.length?["No stable semantic reference declarations; reference-to-text consistency must be reviewed."]:[])]};
 }
 
@@ -206,7 +208,7 @@ export function validateFolderReferences(project:FolderProject) {
     return resolveFolderReferences(project).map(clip=>{
         const source=project.episodes[clip.episodeId].prompts[clip.clipId];
         try{
-            const {warnings,compiledPrompt}=compileResolvedFolderPrompt(source,clip);
+            const {warnings,compiledPrompt}=compileResolvedFolderPrompt(project,source,clip);
             mapH3PromptOutsideDialogue(compiledPrompt,part=>{
                 for(const tag of part.matchAll(/<Picture\s*(\d+)>/giu))
                     if(Number(tag[1])<1||Number(tag[1])>clip.references.length)throw Error("Prompt refers to an absent Picture "+tag[1]);
@@ -266,7 +268,7 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
             if(source?.trim()){
                 promptReviewReasons.push("Reference images changed; verify described appearance/wardrobe against the new media.");
                 try{
-                    promptReviewReasons.push(...compileResolvedFolderPrompt(source,next).warnings);
+                    promptReviewReasons.push(...compileResolvedFolderPrompt(nextProject,source,next).warnings);
                 } catch(error){
                     // Explicitly report affected prompt failures and keep the
                     // edit-only change available; execution must separately
@@ -339,7 +341,7 @@ export function previewFolderScene(project:FolderProject,request:FolderSceneRequ
         if(signature(old.references)===signature(current.references)&&!existing.clips.find(c=>c.id===old.clipId)?.shotIds.some(id=>changedShotIds.includes(id)))continue;
         const promptReviewReasons=["Environment reference changed; verify authored scene descriptions against the new picture."];
         try{
-            promptReviewReasons.push(...compileResolvedFolderPrompt(episode.prompts[old.clipId],current).warnings);
+            promptReviewReasons.push(...compileResolvedFolderPrompt(next,episode.prompts[old.clipId],current).warnings);
         }catch(error){promptReviewReasons.push("Prompt reference blocked: "+(error instanceof Error?error.message:String(error)));}
         affected.push({...key,before:old.references,after:current.references,promptReviewRequired:true,promptReviewReasons,
             selectedMediaRetained:Object.hasOwn(episode.selections,old.clipId)});

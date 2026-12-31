@@ -1,5 +1,5 @@
 import {useCallback,useEffect,useRef,useState} from "react";
-import {Alert,Button,Input,Modal,Select,Tag} from "antd";
+import {Alert,Button,Checkbox,Input,Modal,Select,Tag} from "antd";
 import {useTranslation} from "react-i18next";
 import {cancelBackendTask,getBackendUrl} from "@/services/backend-api";
 import {folderModels,folderHistory,previewFolderRun,submitFolderRun,captureFolderTake,closeFolderUnsubmitted,reclaimFolderRun,recordFolderLocalTake,adoptFolderTake,folderHistoryMedia,type FolderSnapshot,type FolderPreviewRequest,type FolderExecutionPreview,type FolderHistory,type FolderAttempt,type FolderTake} from "@/services/folder-project-api";
@@ -9,6 +9,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
     const {t}=useTranslation(),label=(k:string)=>t("folderProject."+k);
     const [models,setModels]=useState<{id:string;name:string}[]>([]),[model,setModel]=useState(""),[size,setSize]=useState("");
     const [history,setHistory]=useState<FolderHistory|null>(null),[preview,setPreview]=useState<{request:FolderPreviewRequest;plan:FolderExecutionPreview;attemptId:string}|null>(null);
+    const [autoSelect,setAutoSelect]=useState(false);
     const [previewTake,setPreviewTake]=useState<FolderTake|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
     const taskBusy=useRef(false),live=useRef(true),base=useRef(getBackendUrl()),historyEpoch=useRef(0),target={episodeId,clipId};
     const stillHere=()=>live.current&&base.current===getBackendUrl();
@@ -33,14 +34,14 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
     const preflight=()=>act(async()=>{
         const request={...target,model,...(size.trim()?{size:size.trim()}:{})};
         const plan=await previewFolderRun(snapshot.sessionId,request);
-        if(stillHere())setPreview({request,plan,attemptId:crypto.randomUUID()});
+        if(stillHere()){setAutoSelect(false);setPreview({request,plan,attemptId:crypto.randomUUID()});}
     });
     const run=(p:NonNullable<typeof preview>)=>act(async()=>{
-        await submitFolderRun(snapshot.sessionId,{...p.request,expectedHash:p.plan.inputHash,attemptId:p.attemptId});
+        await submitFolderRun(snapshot.sessionId,{...p.request,expectedHash:p.plan.inputHash,attemptId:p.attemptId,...(autoSelect&&p.plan.selectionVersion?{selectIfUnchanged:{selectionVersion:p.plan.selectionVersion}}:{})});
         if(stillHere())setPreview(null);
     });
     const resume=(a:FolderAttempt)=>act(async()=>{
-        await submitFolderRun(snapshot.sessionId,{...target,model:a.input.model,size:a.input.size,expectedHash:a.inputHash,attemptId:a.id});
+        await submitFolderRun(snapshot.sessionId,{...target,model:a.input.model,size:a.input.size,expectedHash:a.inputHash,attemptId:a.id,...(a.selectIfUnchanged?{selectIfUnchanged:a.selectIfUnchanged}:{})});
     });
     const blocked=history?.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id));
     const showTake=(take:FolderTake)=>{setPreviewTake(take);};
@@ -59,7 +60,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
             const captured=history.takes.some(t=>t.attemptId===a.id);
             return <div key={a.id} className="rounded border border-border p-2 text-xs">
                 <div className="flex flex-wrap gap-2 items-center"><Tag>{label("status_"+a.status)}</Tag><span>{a.input.model}</span><span>{Math.round(a.progress*100)}%</span></div>
-                <p className="break-all text-muted-foreground">{a.taskId}</p>{a.error&&<p className="break-words text-orange-500">{a.error}</p>}
+                {a.capture&&<p className="text-xs">{label("capture_"+a.capture.state)}{a.capture.reason?" · "+a.capture.reason:""}</p>}<p className="break-all text-muted-foreground">{a.taskId}</p>{a.error&&<p className="break-words text-orange-500">{a.error}</p>}
                 <details><summary>{label("frozenInput")}</summary><p>{a.input.clip.seconds}s · {a.input.engineModel} · {a.input.size||label("modelDefault")}</p><pre className="max-h-40 overflow-auto whitespace-pre-wrap">{a.input.clip.compiledPrompt}</pre><p>{a.input.clip.references.map(r=>r.picture+" · "+r.name+" ("+r.lookId+")").join(" / ")}</p></details>
                 <div className="flex flex-wrap gap-1">
                     {a.status==="registered"&&<Button size="small" disabled={!enabled||busy||hasDraft} onClick={()=>resume(a)}>{label("resumeAttempt")}</Button>}
@@ -85,7 +86,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         <Modal open={!!preview} width={760} title={label("confirmExecution")} onCancel={()=>{if(!busy)setPreview(null);}} confirmLoading={busy}
             okText={label("generateOne")} okButtonProps={{disabled:hasDraft||!enabled}} onOk={()=>{if(preview)void run(preview);}}>
             {preview&&<><p>{preview.plan.input.engineModel} · {preview.plan.input.clip.seconds}s · {preview.plan.input.size||label("modelDefault")}</p>
-                <p className="text-sm">{label("oneClipOnly")}</p><pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-muted p-2">{preview.plan.input.clip.compiledPrompt}</pre>
+                <p className="text-sm">{label("oneClipOnly")}</p>{preview.plan.selectionVersion&&<Checkbox checked={autoSelect} disabled={busy} onChange={e=>setAutoSelect(e.target.checked)}>{label("selectIfUnchanged")}</Checkbox>}<pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-muted p-2">{preview.plan.input.clip.compiledPrompt}</pre>
                 <div className="grid grid-cols-3 gap-2">{preview.plan.input.clip.references.map(r=><div key={r.picture}><img alt={r.name} className="aspect-video w-full object-contain bg-muted" src={folderHistoryMedia(snapshot.sessionId,target,r)}/><p className="text-xs">{r.picture} · {r.name}</p></div>)}</div>
                 {preview.plan.input.clip.warnings.map(w=><p key={w} className="text-orange-500 text-xs">{w}</p>)}
                 {error&&<Alert type="warning" title={error}/>}</>}

@@ -29,8 +29,8 @@ export const folderMedia=(snapshot:FolderSnapshot,file:string)=>{
 
 export type FolderTarget={episodeId:string;clipId:string};
 export type FolderPreviewRequest=FolderTarget&{model:string;size?:string};
-export type FolderExecutionPreview={inputHash:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
-export type FolderAttempt=FolderExecutionPreview&{id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canCloseUnsubmitted?:boolean;canReclaim:boolean;error?:string};
+export type FolderExecutionPreview={inputHash:string;selectionVersion?:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
+export type FolderAttempt=FolderExecutionPreview&{id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canCloseUnsubmitted?:boolean;canReclaim:boolean;error?:string;capture?:{state:"pending"|"captured"|"selected"|"selection-skipped"|"blocked"|"terminal";reason?:string};selectIfUnchanged?:{selectionVersion:string}};
 export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
 export type FolderHistory={selectionHash:string;selectionVersion?:string;attempts:FolderAttempt[];takes:FolderTake[]};
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
@@ -38,11 +38,11 @@ export const folderModels=(sessionId:string)=>request<{models:{id:string;name:st
 export const folderHistory=(sessionId:string,target:FolderTarget,signal?:AbortSignal)=>request<FolderHistory>("GET",route(sessionId,"history")+"?"+new URLSearchParams(target),undefined,{signal});
 export const folderInputOutdated=(sessionId:string,episodeId:string,signal?:AbortSignal)=>request<{ok:true;episodeId:string;outdated:Record<string,true>}>("GET",route(sessionId,"input-outdated")+"?"+new URLSearchParams({episodeId}),undefined,{signal});
 export const previewFolderRun=(sessionId:string,input:FolderPreviewRequest)=>request<FolderExecutionPreview>("POST",route(sessionId,"preview"),input);
-export const submitFolderRun=(sessionId:string,input:FolderPreviewRequest&{attemptId:string;expectedHash:string})=>request<{attempt:FolderAttempt;status:string}>("POST",route(sessionId,"run"),input);
-export type FolderBatchPlan={version:1;projectId:string;scope:string;planId:string;requests:Array<FolderPreviewRequest&{attemptId:string;expectedHash:string}>};
+export const submitFolderRun=(sessionId:string,input:FolderPreviewRequest&{attemptId:string;expectedHash:string;selectIfUnchanged?:{selectionVersion:string}})=>request<{attempt:FolderAttempt;status:string}>("POST",route(sessionId,"run"),input);
+export type FolderBatchPlan={version:1;projectId:string;scope:string;planId:string;requests:Array<FolderPreviewRequest&{attemptId:string;expectedHash:string;selectIfUnchanged?:{selectionVersion:string}}>};
 export type FolderBatchPreview={plan:FolderBatchPlan|null;rows:Array<FolderTarget&{preview?:FolderExecutionPreview;error?:string}>};
 export type FolderBatchResult={planId:string;rows:Array<FolderTarget&{attemptId:string;result?:{attempt:FolderAttempt;status:string};error?:string}>};
-export const previewFolderBatch=(sessionId:string,input:{episodeId:string;clipIds:string[];model:string;size?:string})=>request<FolderBatchPreview>("POST",route(sessionId,"batch-preview"),input);
+export const previewFolderBatch=(sessionId:string,input:{episodeId:string;clipIds:string[];model:string;size?:string;selectIfUnchanged?:boolean})=>request<FolderBatchPreview>("POST",route(sessionId,"batch-preview"),input);
 export const submitFolderBatch=(sessionId:string,plan:FolderBatchPlan)=>request<FolderBatchResult>("POST",route(sessionId,"batch-run"),plan);
 export const closeFolderUnsubmitted=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"close-unsubmitted"),{...target,attemptId});
 export const reclaimFolderRun=(sessionId:string,target:FolderTarget,attemptId:string)=>request<unknown>("POST",route(sessionId,"reclaim"),{...target,attemptId});

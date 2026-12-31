@@ -10,7 +10,9 @@ import { explainFolderClipReferences, inspectFolderProject } from "./folder-insp
 import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFolderEditReceipt,checkpointFolderEditSnapshot } from "./folder-transactions.js";
 import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceControl } from "./folder-reference-control.js";
 import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
+import {scanFolderMediaUsage} from "./folder-media-usage.js";
 import {listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
+import {previewFolderSplitClip,applyFolderSplitClip} from "./folder-structure.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
  * character/asset default transition derived by the resolver may be applied. */
@@ -77,6 +79,15 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         if(typeof v!=="string"||!v.trim())throw new Error("Missing "+key);
         return v;
     };
+    if(group==="structure"){
+        if(command==="split-clip-preview"){allowed("--request");return previewFolderSplitClip(root,JSON.parse(readFileSync(flag("--request")!,"utf8")));}
+        if(command==="split-clip-apply"){
+            allowed("--plan","--edit-only");
+            if(flags["--edit-only"]!==true)throw Error("Structural edit requires --edit-only");
+            return applyFolderSplitClip(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+        }
+        fail();
+    }
     if(group==="edit-history"){
         if(command==="checkpoint"){
             allowed("--operator");
@@ -91,6 +102,7 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         }
         fail();
     }
+    if(group==="project"&&(command==="media-usage"||command==="gc-preview")){allowed();return scanFolderMediaUsage(root);}
     if(group==="project"&&command==="init"){
         allowed("--title","--id");
         return initFolderProject(root,{title:flag("--title")!,id:flag("--id",false)});

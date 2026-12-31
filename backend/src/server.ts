@@ -267,7 +267,9 @@ export function startServer(
     });
   });
   registerConnectionRoutes(app, config, stores.settings);
-  registerFolderProjectRoutes(app, config, deps.folderGeneration ? new FolderExecutionService(stores,deps.folderGeneration,deps.reclaimTask) : undefined, new FolderMigrationService(db));
+  const folderExecution=deps.folderGeneration ? new FolderExecutionService(stores,deps.folderGeneration,deps.reclaimTask) : undefined;
+  const stopFolderCapture=folderExecution?.startCaptureWorker();
+  registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db));
   registerLocalModelProxyRoutes(app);
   registerCameraLibraryRoutes(app);
   registerAchengSkillsRoutes(app);
@@ -293,6 +295,7 @@ export function startServer(
     app: app as Express, stores, events,
     drainHttpConnections() {
       // Responses completing after server.close() also need to release keep-alive.
+      stopFolderCapture?.();
       drainingConnections = true;
       for (const response of eventStreams) response.end();
       eventStreams.clear();

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { hashFolderFile, resolveFolderPath, folderBoundarySchema, type FolderProject } from "./folder-project.js";
-import { compileFolderPrompt } from "./folder-references.js";
+import { compileFolderPrompt,type FolderClipReferences } from "./folder-references.js";
 import { canonicalProduction } from "./production-canonical.js";
 import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
 
@@ -16,7 +16,7 @@ const pictureSchema=z.object({picture:z.number().int().positive(),assetId:id,loo
 const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z.string(),compiledPrompt:z.string(),subtitleFps:z.tuple([z.number().int().positive(),z.number().int().positive()]).optional(),shots:z.array(z.record(z.string(),z.unknown())),incomingBoundary:folderBoundarySchema.optional(),seconds:z.number().positive().max(15),references:z.array(pictureSchema),warnings:z.array(z.string())}).strict();
 export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha}).strict();
 export type FolderExecutionInput=z.infer<typeof folderExecutionInputSchema>;
-const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema}).strict();
+const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema,selectIfUnchanged:z.object({selectionVersion:sha}).strict().optional()}).strict();
 const takeSchema=z.object({version:z.literal(1),kind:z.literal("take"),id:uuid,projectId:id,episodeId:id,clipId:id,createdAt:z.string(),file,sha256:sha,source:z.enum(["local","execution"]),legacy:z.object({type:z.enum(["generation","take","release","selected"]),version:z.number().optional(),taskId:z.string().nullable().optional(),logId:z.string().nullable().optional(),generationLogId:z.unknown().optional(),createdAt:z.string().optional(),inputOutdated:z.boolean().optional(),folderBasis:sha.optional(),takeVersion:z.number().optional(),provenance:z.unknown().optional()}).optional(),taskId:z.string().optional(),attemptId:uuid.optional(),inputHash:sha.optional(),engineTaskId:z.string().optional(),requestId:z.string().optional(),actualReferences:z.array(z.object({sha256:sha,slot:z.string()}).strict()).optional()}).strict().superRefine((v,ctx)=>{
     if(v.source==="execution"&&(v.legacy||!v.taskId||!v.attemptId||!v.inputHash||!v.engineTaskId||!v.requestId||!v.actualReferences))ctx.addIssue({code:"custom",message:"Execution take requires exact task evidence"});
     if(v.source==="local"&&(v.taskId||v.attemptId||v.inputHash||v.engineTaskId||v.requestId||v.actualReferences))ctx.addIssue({code:"custom",message:"Local media cannot claim execution evidence"});
@@ -25,12 +25,12 @@ export type FolderAttempt=z.infer<typeof attemptSchema>;
 export type FolderTake=z.infer<typeof takeSchema>;
 export type FolderHistoryRecord=FolderAttempt|FolderTake;
 
-export function folderClipInput(project:FolderProject,episodeId:string,clipId:string){
+export function folderClipInput(project:FolderProject,episodeId:string,clipId:string,resolved?:readonly FolderClipReferences[]){
     const ep=Object.hasOwn(project.episodes,episodeId)?project.episodes[episodeId]:undefined;
     const scene=ep&&Object.values(ep.sceneRecords).find(s=>s.clips.some(c=>c.id===clipId));
     const clip=scene?.clips.find(c=>c.id===clipId);
     if(!ep||!scene||!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
-    const compiled=compileFolderPrompt(project,episodeId,clipId);
+    const compiled=compileFolderPrompt(project,episodeId,clipId,resolved);
     if(!compiled.compiledPrompt.trim())throw Error("Clip prompt is empty");
     // A legacy numbered tag is preserved by the authoring compiler but cannot
     // reference an absent picture in an actual execution request.

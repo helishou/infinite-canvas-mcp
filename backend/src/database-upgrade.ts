@@ -24,8 +24,8 @@ export function prepareDatabaseUpgrade(file: string): string | undefined {
         }
         const hasTasks=!!source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get();
         const hasFence=Number(source.prepare(`SELECT COUNT(*) n FROM sqlite_master WHERE
-            (type='table' AND name='folder_execution_admissions') OR
-            (type='trigger' AND name IN ('folder_admission_closed_guard','folder_admission_mark'))`).get()?.n)===3;
+            (type='table' AND name IN ('folder_execution_admissions','folder_capture_intents')) OR
+            (type='trigger' AND name IN ('folder_admission_closed_guard','folder_admission_mark'))`).get()?.n)===4;
         const sameVersionFence=version===DATABASE_SCHEMA_VERSION&&hasTasks&&!hasFence;
         if (version===DATABASE_SCHEMA_VERSION&&!sameVersionFence)return;
         const family=sameVersionFence?"pre-folder-admission":MIGRATION_SNAPSHOT_FAMILY;

@@ -1029,6 +1029,21 @@ CREATE TABLE IF NOT EXISTS folder_execution_admissions (
     created_at TEXT NOT NULL,
     closed_at TEXT
 );
+CREATE TABLE IF NOT EXISTS folder_capture_intents (
+    task_id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    clip_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    selection_version TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','blocked','captured','selected','selection-skipped','terminal')),
+    reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_folder_capture_intents_pending ON folder_capture_intents(state,updated_at,task_id);
 CREATE TRIGGER IF NOT EXISTS folder_admission_closed_guard BEFORE INSERT ON tasks
 WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='closed')
 BEGIN SELECT RAISE(ABORT,'folder attempt closed before admission'); END;

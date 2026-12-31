@@ -29,8 +29,9 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     put(prompt,"{{character:hero.identity}} walks.");put(base+"/prompts/other.md","Another shot");
     put("media/videos/original.mp4","old-video");put(base+"/selections.json",{c:{file:"media/videos/original.mp4"}});
     const requests:any[]=[];let workflowRevision=revision,allowExecution=true,hold=false,loseResponse=false;
+    let nextModelInfo:(()=>void)|undefined;
     const engine=express();engine.use(express.json({limit:"2mb"}));
-    engine.get("/v1/models/:name",(_req,res)=>res.json({id:"fixed",capability:"video",workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[0,1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}}));
+    engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:"fixed",capability:"video",workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[0,1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
     engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
     engine.get("/v1/videos/:id",(req,res)=>{res.json({id:req.params.id,status:hold?"running":"succeeded",progress:hold?0.5:1,media:hold?[]:[{url:engineUrl+"/media/output.mp4",mime_type:"video/mp4",filename:"output.mp4"}]});});
     engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(MP4));
@@ -39,15 +40,17 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const model="fixture::fixed";
     stores.settings.set("ai.config",{channels:[{id:"fixture",kind:"api",apiFormat:"openai",baseUrl:engineUrl,models:[{name:"fixed",capability:"video"}]}]});
     let failBeforeAdmission=false;
+    let captureWorker:InstanceType<typeof FolderExecutionService>;
+    let stopCaptureWorker:(()=>void)|undefined;
     let backend:ReturnType<typeof engine.listen>|undefined,dispatcher:InstanceType<typeof CanvasVideoDispatcher>,url:string,session:string;
     const setup=async()=>{
         dispatcher=new CanvasVideoDispatcher(stores,{} as never,{} as never);
         const gen=new CanvasGenerationService({} as never,stores,new BackendEventBus(),undefined,dispatcher);
-        const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},new FolderExecutionService(stores,{start:async(...args:Parameters<typeof gen.start>)=>{if(failBeforeAdmission)throw Error("simulated interruption before task admission");return gen.start(...args);}},task=>dispatcher.reclaim(task.id)));
+        const app=express();app.use(express.json());captureWorker=new FolderExecutionService(stores,{start:async(...args:Parameters<typeof gen.start>)=>{if(failBeforeAdmission)throw Error("simulated interruption before task admission");return gen.start(...args);}},task=>dispatcher.reclaim(task.id));registerFolderProjectRoutes(app,{token:"test"},captureWorker);
         backend=app.listen(0,"127.0.0.1");await once(backend,"listening");url="http://127.0.0.1:"+(backend.address() as any).port+"/folder-projects";
         const opened=await call("/open",{directory:root});assert.equal(opened.status,200,JSON.stringify(opened.data));session=opened.data.sessionId;
     };
-    const shutdown=async()=>{if(backend){backend.closeAllConnections();const b=backend;await new Promise<void>(r=>b.close(()=>r()));backend=undefined;}};
+    const shutdown=async()=>{stopCaptureWorker?.();stopCaptureWorker=undefined;if(backend){backend.closeAllConnections();const b=backend;await new Promise<void>(r=>b.close(()=>r()));backend=undefined;}};
     t.after(async()=>{await shutdown();engineServer.closeAllConnections();await new Promise<void>(r=>engineServer.close(()=>r()));db.close();if(previous===undefined)delete process.env.INFINITE_CANVAS_DATA_DIR;else process.env.INFINITE_CANVAS_DATA_DIR=previous;if(previousMedia===undefined)delete process.env.INFINITE_CANVAS_MEDIA_DIR;else process.env.INFINITE_CANVAS_MEDIA_DIR=previousMedia;fs.rmSync(tmp,{recursive:true,force:true});});
     const call=async(route:string,body?:unknown)=>{
         const r=await fetch(url+route,{method:body===undefined?"GET":"POST",headers:{authorization:"Bearer test","content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
@@ -238,5 +241,85 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     manifest.boundaries[0].reason="new authored reason";put(base+"/episode.json",manifest);
     const stale=await action("run",{episodeId:"ep",clipId:"batchB",model,expectedHash:cut.data.inputHash,attemptId:randomUUID()});
     assert.equal(stale.status,409);assert.equal(requests.length,6);
+    // Successful output capture uses the persisted pre-admission intent,
+    // without a browser open or another generation request. Restart before
+    // starting the worker, then verify archive-only and opt-in decisions.
+    for(const id of ["auto","edited","changedSelection","manual"]){
+        scene.shots.push({id:"shot_"+id,duration:4,characters:[]});
+        scene.clips.push({id,shotIds:["shot_"+id]});
+        put(base+"/prompts/"+id+".md",id);
+    }
+    put(sceneFile,scene);
+    const autoIds=["auto","edited","changedSelection","manual"];
+    const reviewed=await action("batch-preview",{episodeId:"ep",clipIds:autoIds.slice(0,3),model,selectIfUnchanged:true});
+    assert.equal(reviewed.status,200,JSON.stringify(reviewed.data));
+    assert.equal(reviewed.data.plan.requests.every((r:any)=>r.selectIfUnchanged?.selectionVersion),true);
+    const submitted=await action("batch-run",reviewed.data.plan);
+    assert.equal(submitted.status,201,JSON.stringify(submitted.data));
+    const manualPreview=await action("preview",{episodeId:"ep",clipId:"manual",model});
+    const manualRequest={episodeId:"ep",clipId:"manual",model,attemptId:randomUUID(),expectedHash:manualPreview.data.inputHash};
+    const manualSubmitted=await action("run",manualRequest);assert.equal(manualSubmitted.status,201);
+    const taskIds=[...submitted.data.rows.map((r:any)=>r.result.attempt.taskId),manualSubmitted.data.attempt.taskId];
+    for(let i=0;i<300&&taskIds.some(id=>stores.tasks.get(id)?.status!=="succeeded");i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(taskIds.every(id=>stores.tasks.get(id)?.status==="succeeded"),true);
+    assert.equal(requests.length,10);
+    assert.equal(taskIds.every(id=>stores.tasks.folderCaptureIntent(id)?.state==="pending"),true);
+    put(base+"/prompts/edited.md","A later creative change");
+    const selections=readFolderProject(root).episodes.ep.selections;
+    put(base+"/selections.json",{...selections,changedSelection:{file:"media/videos/original.mp4"}});
+    // Simulate Backend shutdown after successful engine archive but before
+    // any portable capture. No HTTP capture or repeat generation is used.
+    await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
+    stopCaptureWorker=captureWorker.startCaptureWorker(20);
+    for(let i=0;i<200&&taskIds.some(id=>["pending","blocked"].includes(stores.tasks.folderCaptureIntent(id)?.state??""));i++)await new Promise(r=>setTimeout(r,30));
+    stopCaptureWorker();stopCaptureWorker=undefined;
+    assert.deepEqual(taskIds.map(id=>stores.tasks.folderCaptureIntent(id)?.state),["selected","selection-skipped","selection-skipped","captured"]);
+    const newest=readFolderProject(root);
+    assert.equal(newest.episodes.ep.prompts.edited,"A later creative change");
+    assert.equal(newest.episodes.ep.selections.auto.takeId,reviewed.data.plan.requests[0].attemptId);
+    assert.equal(newest.episodes.ep.selections.edited,undefined);
+    assert.equal(newest.episodes.ep.selections.changedSelection.file,"media/videos/original.mp4");
+    assert.equal(newest.episodes.ep.selections.manual,undefined);
+    for(const id of autoIds){
+        const takes=readFolderHistory(newest,"ep",id).takes;
+        assert.equal(takes.length,1);assert.equal(takes[0].source,"execution");
+        assert.deepEqual(fs.readFileSync(path.join(root,takes[0].file)),MP4);
+    }
+    // Settled skip cannot later select stale work after its creative input
+    // returns to the original bytes; restarting is idempotent.
+    put(base+"/prompts/edited.md","edited");
+    captureWorker.settleCaptureIntents();
+    assert.equal(readFolderProject(root).episodes.ep.selections.edited,undefined);
+    assert.equal(requests.length,10);
+    assert.equal((await action("run",{...manualRequest,selectIfUnchanged:{selectionVersion:manualPreview.data.selectionVersion}})).status,400);
+    // A split racing an engine-preview round trip must either precede
+    // portable admission or fail against an unresolved attempt. Hook the
+    // mock engine response exactly in the unlocked preview window.
+    const {previewFolderSplitClip,applyFolderSplitClip}=await import("../../../canvas-agent/dist/drama/folder-structure.js");
+    const splitScene=JSON.parse(fs.readFileSync(path.join(root,sceneFile),"utf8"));
+    for(const id of ["raceSplit","raceAdmission"]){
+        splitScene.shots.push({id:id+"1",duration:3,characters:[]},{id:id+"2",duration:3,characters:[]});
+        splitScene.clips.push({id,shotIds:[id+"1",id+"2"]});
+        put(base+"/prompts/"+id+".md",id);
+    }
+    put(sceneFile,splitScene);
+    const splitRequest=(id:string)=>({episodeId:"ep",clipId:id,afterShotId:id+"1",firstClipId:id+"A",secondClipId:id+"B",firstPrompt:"First",secondPrompt:"Second",boundaryReason:"explicit cut",reviewAcknowledged:true as const});
+    const first=previewFolderSplitClip(root,splitRequest("raceSplit"));
+    const firstRun=await action("preview",{episodeId:"ep",clipId:"raceSplit",model});
+    nextModelInfo=()=>{applyFolderSplitClip(root,first);};
+    const lost=await action("run",{episodeId:"ep",clipId:"raceSplit",model,expectedHash:firstRun.data.inputHash,attemptId:randomUUID()});
+    assert.notEqual(lost.status,201);
+    assert.equal(requests.length,10);
+    const next=previewFolderSplitClip(root,splitRequest("raceAdmission"));
+    const reviewedRun=await action("preview",{episodeId:"ep",clipId:"raceAdmission",model});
+    failBeforeAdmission=true;
+    const rejected=await action("run",{episodeId:"ep",clipId:"raceAdmission",model,expectedHash:reviewedRun.data.inputHash,attemptId:randomUUID()});
+    assert.equal(rejected.status,400);
+    assert.throws(()=>applyFolderSplitClip(root,next),/unresolved attempt|preview no longer matches/);
+    assert.equal(readFolderHistory(readFolderProject(root),"ep","raceAdmission").attempts.length,1);
+    assert.equal(requests.length,10);
+    failBeforeAdmission=false;
+
+
 
 });

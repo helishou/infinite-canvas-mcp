@@ -1,0 +1,102 @@
+import test,{type TestContext} from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {createHash,randomUUID} from "node:crypto";
+import {initFolderProject,readFolderProject,hashFolderFile} from "./folder-project.js";
+import {appendFolderHistory,folderClipInput,folderExecutionHash} from "./folder-execution.js";
+import {previewFolderSplitClip,applyFolderSplitClip,type FolderSplitClipRequest} from "./folder-structure.js";
+import {pendingFolderJournals} from "./folder-transactions.js";
+import {listFolderEditSnapshots,readFolderEditSnapshot} from "./folder-edit-history.js";
+const json=(v:unknown)=>JSON.stringify(v,null,2)+"\n";
+const sha=(v:string)=>createHash("sha256").update(v).digest("hex");
+function fixture(t:TestContext){
+    const parent=fs.mkdtempSync(path.join(os.tmpdir(),"structural-")),root=path.join(parent,"工程");
+    t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));initFolderProject(root,{title:"title",id:"project"});
+    const write=(file:string,value:string)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,value);};
+    const read=(file:string)=>fs.readFileSync(path.join(root,file),"utf8");
+    const base="episodes/e",scenePath=base+"/scenes/sc.json",selectionPath=base+"/selections.json";
+    write("project.json",json({formatVersion:1,id:"project",title:"title",episodes:["e"]}));
+    write(base+"/episode.json",json({id:"e",title:"title",scenes:["sc"],boundaries:[{from:"c",to:"other",tailFrame:true,motionContext:false,reason:"keep dependency"}]}));
+    write(base+"/script.md","story");
+    write(scenePath,json({id:"sc",shots:[{id:"s1",characters:[],duration:6,dialogue:"一"},{id:"s2",characters:[],duration:9,dialogue:"二"},{id:"s3",characters:[],duration:4}],clips:[{id:"c",shotIds:["s1","s2"]},{id:"other",shotIds:["s3"]}]}));
+    write(base+"/prompts/c.md","old source prompt");write(base+"/prompts/other.md","unrelated prompt");
+    write("media/videos/selected.mp4","historical video");write("media/videos/other.mp4","other video");
+    const take={version:1 as const,kind:"take" as const,id:randomUUID(),projectId:"project",episodeId:"e",clipId:"c",createdAt:new Date().toISOString(),file:"media/videos/selected.mp4",sha256:sha("historical video"),source:"local" as const};
+    write(selectionPath,json({c:{file:take.file,sha256:take.sha256,takeId:take.id},other:{file:"media/videos/other.mp4",sha256:sha("other video")}}));
+    appendFolderHistory(readFolderProject(root),take);
+    const request:FolderSplitClipRequest={episodeId:"e",clipId:"c",afterShotId:"s1",firstClipId:"c1",secondClipId:"c2",firstPrompt:"first explicit prompt",secondPrompt:"second explicit prompt",boundaryReason:"independent cut",reviewAcknowledged:true};
+    return {root,base,scenePath,selectionPath,write,read,request,take};
+}
+test("split preserves source, shot bytes/meaning, old selection lineage and media; new clips unselected",t=>{
+    const f=fixture(t),before=readFolderProject(f.root),oldScene=before.episodes.e.sceneRecords.sc;
+    const plan=previewFolderSplitClip(f.root,f.request);
+    const result=applyFolderSplitClip(f.root,plan);
+    assert.equal(result.status,"applied");assert.equal(result.mediaSubmitted,false);
+    const final=readFolderProject(f.root),ep=final.episodes.e,scene=ep.sceneRecords.sc;
+    assert.deepEqual(scene.shots,oldScene.shots);
+    assert.deepEqual(scene.clips.map(c=>[c.id,c.shotIds]),[["c1",["s1"]],["c2",["s2"]],["other",["s3"]]]);
+    assert.equal(ep.prompts.c1,f.request.firstPrompt);assert.equal(ep.prompts.c2,f.request.secondPrompt);
+    assert.equal(ep.prompts.c,undefined);assert.equal(f.read(f.base+"/prompts/c.md"),"old source prompt");
+    assert.deepEqual(ep.selections,{other:before.episodes.e.selections.other});
+    assert.equal(f.read("media/videos/selected.mp4"),"historical video");
+    const lineage=(scene as any).clipLineage[0];
+    assert.equal(lineage.selection.takeId,f.take.id);assert.equal(lineage.sourcePrompt.sha256,sha("old source prompt"));
+    assert.equal(lineage.takes[0].id,f.take.id);
+    assert.equal(fs.existsSync(path.join(f.root,".canvas/history/e/c/take-"+f.take.id+".json")),true);
+    assert.deepEqual(ep.boundaries?.find(b=>b.to==="other")?.from,"c2");
+    const snapshots=listFolderEditSnapshots(f.root).filter(s=>s.operationId===plan.id);
+    assert.equal(snapshots.length,2);
+    const beforeSnapshot=snapshots.find(s=>s.kind==="before")!;
+    assert.equal(readFolderEditSnapshot(f.root,beforeSnapshot.id).files[f.base+"/prompts/c.md"],sha("old source prompt"));
+    assert.equal(f.read(".canvas/history/edits/objects/"+beforeSnapshot.files[f.base+"/prompts/c.md"]),"old source prompt");
+    assert.equal(pendingFolderJournals(f.root).length,0);
+    assert.equal(applyFolderSplitClip(f.root,plan).status,"already-applied");
+});
+test("reject invalid boundary, reused prompt ID, un-authored prompt, stale preview",t=>{
+    const f=fixture(t);
+    assert.throws(()=>previewFolderSplitClip(f.root,{...f.request,afterShotId:"s2"}),/interior/);
+    assert.throws(()=>previewFolderSplitClip(f.root,{...f.request,firstPrompt:""}),/explicit/);
+    f.write(f.base+"/prompts/c1.md","external file");
+    assert.throws(()=>previewFolderSplitClip(f.root,f.request),/identity is already used/);
+    fs.unlinkSync(path.join(f.root,f.base+"/prompts/c1.md"));
+    const plan=previewFolderSplitClip(f.root,f.request);
+    f.write(f.base+"/prompts/other.md","new edit");
+    assert.throws(()=>applyFolderSplitClip(f.root,plan),/inputs changed/);
+    assert.equal(fs.existsSync(path.join(f.root,f.base+"/prompts/c1.md")),false);
+    assert.equal(f.read(f.base+"/prompts/other.md"),"new edit");
+});
+test("interrupted structural transaction resumes from exact original plan and preserves old history",t=>{
+    const f=fixture(t),plan=previewFolderSplitClip(f.root,f.request);
+    const manifest=plan.changes.map(change=>({path:change.path,beforeSha256:change.before===null?null:sha(change.before),afterSha256:sha(change.after)}));
+    const prefix=plan.changes.slice(0,-1);
+    for(const change of prefix)f.write(change.path,change.after);
+    f.write(".canvas/transactions/journal-"+plan.id+".json",json({version:1,kind:"structural",planId:plan.id,projectId:plan.projectId,changes:manifest,completed:prefix.map(c=>c.path),createdAt:new Date().toISOString()}));
+    assert.throws(()=>readFolderProject(f.root),/Resume the original structural edit plan/);
+    const result=applyFolderSplitClip(f.root,plan);
+    assert.equal(result.status,"applied");
+    assert.equal(readFolderProject(f.root).episodes.e.prompts.c2,f.request.secondPrompt);
+    assert.equal(pendingFolderJournals(f.root).length,0);
+    assert.equal(f.read(f.base+"/prompts/c.md"),"old source prompt");
+});
+
+test("split refuses unresolved attempt and invalid new numeric reference",t=>{
+    const f=fixture(t);
+    assert.throws(()=>previewFolderSplitClip(f.root,{...f.request,firstPrompt:"<Picture 1>"}),/absent Picture/);
+    const project=readFolderProject(f.root),input={clip:folderClipInput(project,"e","c"),model:"model",workflowRevision:"v1:"+sha("workflow"),engineModel:"engine",channelId:"channel",routeHash:sha("route")};
+    appendFolderHistory(project,{version:1,kind:"attempt",id:randomUUID(),projectId:project.project.id,scope:sha("scope"),taskId:"folder-video-"+sha("task"),createdAt:new Date().toISOString(),inputHash:folderExecutionHash(input),input});
+    assert.throws(()=>previewFolderSplitClip(f.root,f.request),/unresolved attempt/);
+});
+
+test("explicit dialogue blocks are preserved, unwrapped content needs acknowledged semantic review",t=>{
+    const f=fixture(t);
+    const review=previewFolderSplitClip(f.root,{...f.request,reviewAcknowledged:undefined});
+    assert.ok(review.reviewRequired.length);
+    assert.throws(()=>applyFolderSplitClip(f.root,review),/review required/i);
+    f.write(f.base+"/prompts/c.md","<d>[A] 一</d> gesture <d>[B] 二</d>");
+    assert.throws(()=>previewFolderSplitClip(f.root,{...f.request,firstPrompt:"<d>[A] 一</d>",secondPrompt:"<d>[B] wrong</d>"}),/preserve exact original/);
+    const plan=previewFolderSplitClip(f.root,{...f.request,reviewAcknowledged:undefined,firstPrompt:"<d>[A] 一</d>",secondPrompt:"<d>[B] 二</d>"});
+    assert.equal(plan.reviewRequired.length,0);
+    assert.equal(applyFolderSplitClip(f.root,plan).status,"applied");
+});

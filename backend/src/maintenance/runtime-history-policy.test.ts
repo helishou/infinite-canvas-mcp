@@ -263,3 +263,17 @@ test("a locally terminal video still awaiting request evidence cannot be pruned"
     assert.ok(report.taskCandidates.find(task => task.id === "held-child")?.reasons.includes("submission-reconciliation-pending"));
     assert.equal(isProtected(report, "task", "resolved-video"), false);
 });
+
+test("folder capture intents keep original task evidence through pending and captured states",t=>{
+    const db=makeDb(t);
+    for(const id of ["pending","captured","terminal"]){
+        makeTask(db,id,"succeeded");
+        db.reserveFolderCaptureIntent({taskId:id,root:"/fixture",projectId:"project",episodeId:"episode",clipId:id,attemptId:id,scope:"sha",inputHash:"hash"});
+    }
+    db.settleFolderCaptureIntent("captured","captured");
+    db.settleFolderCaptureIntent("terminal","terminal");
+    const report=evaluateRetention(db.db,baseConfig);
+    assert.equal(isProtected(report,"task","pending"),true);
+    assert.equal(isProtected(report,"task","captured"),true);
+    assert.equal(isProtected(report,"task","terminal"),false);
+});

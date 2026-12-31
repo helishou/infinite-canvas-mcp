@@ -35,3 +35,5 @@
 ### 审片与整集文件
 
 制作台默认按当前正式分段的选定归档视频连续播放，缺段保留原编号并跳过。它不是新的合成文件，也不代表画面/对白验收已通过。普通流水线在正式选片齐全时即可收尾，后台自动合成默认为关闭（旧工作方式可通过 `IC_AUTO_FINAL_COMPOSE=1` 启用）。历史已合成 MP4 保留；需要独立 MP4 时按需合成，剪映草稿可直接消费选片。此前已登记、仍需恢复的合成请求，以及明确要求整集文件的交付/样片审批流程保留既有合同，不以连续播放冒充已交付。
+
+- Folder production safety: `canvas generate plan DIR --episode EP` includes explicit dependency evidence and bounded independent review groups; `canvas folder batch-preview ... --select-if-unchanged` opts into conditional adoption. Use `canvas structure split-clip-preview DIR --request FILE` and `canvas structure split-clip-apply DIR --plan FILE --edit-only` for explicit shot-boundary Clip splitting. Read-only `canvas project media-usage DIR` / `canvas project gc-preview DIR` never remove files. See [folder-first project](../folder-first-project.md) for the structured prompt and recovery contract.

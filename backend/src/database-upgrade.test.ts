@@ -163,6 +163,7 @@ test("complete existing v56 database gets a verified snapshot before installing 
         current.reserveFolderAdmission("closed",scope,"a",hash);
         current.closeFolderAdmission("closed",scope,"a",hash);
         assert.throws(()=>current.createTask("closed","canvas-video",{},{}),/closed before admission/);
+        current.reserveFolderCaptureIntent({taskId:"admitted",root:"/fixture",projectId:"project",episodeId:"ep",clipId:"clip",attemptId:"b",scope,inputHash:hash});
         current.reserveFolderAdmission("admitted",scope,"b",hash);
         current.createTask("admitted","canvas-video",{},{});
         assert.equal(current.folderAdmission("admitted")?.state,"admitted");
@@ -172,6 +173,7 @@ test("complete existing v56 database gets a verified snapshot before installing 
     try{
         assert.equal(reopened.folderAdmission("closed")?.state,"closed");
         assert.equal(reopened.folderAdmission("admitted")?.state,"admitted");
+        assert.equal(reopened.folderCaptureIntent("admitted")?.state,"pending");
         assert.equal(fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-")).length,1);
     }finally{reopened.close();}
 });

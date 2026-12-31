@@ -10,6 +10,10 @@ export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
             const t = db.getTaskTombstone(id);
             return t ? { taskId: t.taskId, terminalStatus: t.terminalStatus, prunedAt: t.prunedAt } : null;
         },
+        folderCaptureIntent: id=>db.folderCaptureIntent(id),
+        reserveFolderCaptureIntent: input=>db.reserveFolderCaptureIntent(input),
+        listFolderCapturePending: limit=>db.listFolderCapturePending(limit),
+        settleFolderCaptureIntent: (...args)=>db.settleFolderCaptureIntent(...args),
         folderAdmission: id=>db.folderAdmission(id),
         reserveFolderAdmission: (...args)=>db.reserveFolderAdmission(...args),
         closeFolderAdmission: (...args)=>db.closeFolderAdmission(...args),

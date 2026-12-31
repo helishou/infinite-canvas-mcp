@@ -200,8 +200,9 @@ function journalPath(root:string,planId:string) {
     return path.join(checkedTransactionDir(root),"journal-"+planId+".json");
 }
 function readJournal(root:string,planId:string):FolderJournal|null {
-    const file=journalPath(root,planId);
-    if(!fs.existsSync(file))return null;
+    const file=journalPath(root,planId),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat)return null;
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw Error("Unsafe transaction journal");
     const value=JSON.parse(fs.readFileSync(file,"utf8"));
     if(value?.version!==1||value.planId!==planId||!Array.isArray(value.changes)||!Array.isArray(value.completed))throw new Error("Invalid folder transaction journal");
     return value;
@@ -356,8 +357,14 @@ export function folderSelectionVersion(project:FolderProject,episodeId:string,cl
 }
 
 export type FolderSelectionBasis = string | {selectionVersion:string;selectionHash?:string};
+/** Durable successful adoption evidence prevents replay after a later
+ * manual selection, including a crash before Backend receipt settlement. */
+export function folderSelectionCommitted(root:string,episodeId:string,clipId:string,selection:{file:string;sha256:string;takeId?:string},basis:FolderSelectionBasis,expectedProjectId:string){
+    const operationId=sha(canonicalProduction([expectedProjectId,episodeId,clipId,selection,basis]));
+    return listFolderEditSnapshots(root).some(s=>s.kind==="after"&&s.operationId===operationId&&s.projectId===expectedProjectId);
+}
 export function selectFolderVideo(root:string,episodeId:string,clipId:string,selection:{file:string;sha256:string;takeId?:string},basis:FolderSelectionBasis,expectedProjectId:string,
-    preservePrevious?:(project:FolderProject)=>unknown){
+    preservePrevious?:(project:FolderProject)=>unknown, validateCurrent?:(project:FolderProject)=>void){
     if(!hex(typeof basis==="string"?basis:basis.selectionVersion)||!hex(selection.sha256))throw Error("Invalid selection basis");
     const relative="episodes/"+episodeId+"/selections.json";
     if(!isEditableFolderSource(relative)||!/^media\/videos\//.test(selection.file))throw Error("Invalid selection target");
@@ -367,6 +374,8 @@ export function selectFolderVideo(root:string,episodeId:string,clipId:string,sel
         const project=readFolderProject(root,{includeSourceFiles:true});
         if(project.project.id!==expectedProjectId||!Object.hasOwn(project.episodes,episodeId)||!Object.hasOwn(project.episodes[episodeId].prompts,clipId))throw Error("Selection target no longer exists");
         if(hashFolderFile(root,selection.file)!==selection.sha256)throw Error("Selected media changed");
+        if(validateCurrent&&folderSelectionCommitted(root,episodeId,clipId,selection,basis,expectedProjectId))return {writes:0};
+        validateCurrent?.(project);
         const old=project.episodes[episodeId].selections[clipId];
         if(old?.file===selection.file&&old.sha256===selection.sha256&&old.takeId===selection.takeId){
             const snapshots=listFolderEditSnapshots(root).filter(s=>s.operationId===operationId);
@@ -415,5 +424,105 @@ export function checkpointFolderEditSnapshot(root:string,project:FolderProject,o
         const latest=listFolderEditSnapshots(root)[0];
         if(latest?.projectId===project.project.id&&canonicalProduction(latest.files)===canonicalProduction(files)&&canonicalProduction(latest.mediaHashes??{})===canonicalProduction(mediaHashes))return latest;
         return recordFolderEditSnapshot(root,project,{kind:"checkpoint",operator});
+    });
+}
+
+/** Narrow structural extension: publish new prompt files and change existing
+ * sources, without deleting retired source/media. The caller must regenerate
+ * its reviewed, domain-specific operation from the virtual prestate. */
+export type FolderStructuralChange={path:string;before:string|null;after:string};
+export type FolderStructuralTransaction={
+    id:string;projectId:string;inputs:Record<string,string>;postHashes:Record<string,string>;
+    changes:FolderStructuralChange[];
+};
+function structuralDestination(root:string,file:string,created:boolean){
+    if(!safeRelative(file)||!isEditableFolderSource(file))throw Error("Invalid structural authoring path");
+    if(!created)return resolveFolderPath(root,file);
+    if(!/^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md$/.test(file))throw Error("Structural creation permits only new prompts");
+    let dir=path.resolve(root);
+    for(const part of ["",...file.split("/").slice(0,-1)]){
+        if(part)dir=path.join(dir,part);
+        const stat=fs.lstatSync(dir);
+        if(!stat.isDirectory()||stat.isSymbolicLink())throw Error("Unsafe structural destination");
+    }
+    return path.join(dir,path.basename(file));
+}
+function structuralCurrentHash(root:string,change:FolderStructuralChange){
+    const file=structuralDestination(root,change.path,change.before===null);
+    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat)return null;
+    if(!stat.isFile()||stat.isSymbolicLink())throw Error("Unsafe structural source");
+    return hashFolderFile(root,change.path);
+}
+function publishStructuralPrompt(root:string,change:FolderStructuralChange){
+    const target=structuralDestination(root,change.path,true),dir=path.dirname(target);
+    const temp=path.join(dir,"."+randomUUID()+".tmp"),fd=fs.openSync(temp,"wx",0o600);
+    try{
+        try{fs.writeFileSync(fd,change.after,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        if(structuralDestination(root,change.path,true)!==target)throw Error("Structural destination changed");
+        fs.linkSync(temp,target);fsyncDirectory(dir);
+    }finally{fs.unlinkSync(temp);}
+}
+export function applyFolderStructuralTransaction(root:string,transaction:FolderStructuralTransaction,validate:(before:FolderProject,after:FolderProject,replayOrResume:boolean)=>void){
+    const {id,inputs,postHashes,changes}=transaction;
+    if(!hex(id)||!changes.length)throw Error("Invalid structural transaction");
+    return withFolderLock(root,id,()=>{
+        const pending=pendingFolderJournals(root).filter(p=>p!==id);
+        if(pending.length)throw Error("Another unfinished folder transaction exists");
+        const dir=checkedTransactionDir(root),file=journalPath(root,id),existing=readJournal(root,id);
+        const manifest=changes.map(change=>({path:change.path,beforeSha256:change.before===null?null:sha(change.before),afterSha256:sha(change.after)}));
+        const expectedJournal={version:1,kind:"structural",planId:id,projectId:transaction.projectId,changes:manifest};
+        if(existing&&(canonicalProduction({...existing,completed:undefined,createdAt:undefined})!==canonicalProduction(expectedJournal)||
+            new Set(existing.completed).size!==existing.completed.length||existing.completed.some(p=>!changes.some(c=>c.path===p))))throw Error("Structural journal mismatch");
+        if(new Set(changes.map(c=>c.path.toLowerCase())).size!==changes.length)throw Error("Duplicate structural source path");
+        const oldOverrides:Record<string,string>={},nextOverrides:Record<string,string>={},created:string[]=[];
+        for(const change of changes){
+            if(change.before!==null){
+                if(inputs[change.path]!==sha(change.before)||postHashes[change.path]!==sha(change.after))throw Error("Invalid structural pre/post digest");
+                oldOverrides[change.path]=change.before;
+            }else{
+                if(Object.hasOwn(inputs,change.path)||postHashes[change.path]!==sha(change.after))throw Error("Invalid new prompt digest");
+                created.push(change.path);
+            }
+            nextOverrides[change.path]=change.after;
+        }
+        const allDone=changes.every(change=>structuralCurrentHash(root,change)===sha(change.after));
+        for(const change of changes){
+            const actual=structuralCurrentHash(root,change),prior=change.before===null?null:sha(change.before);
+            if(actual!==prior&&(!(existing||allDone)||actual!==sha(change.after)))throw new FolderEditConflict([change.path]);
+            if(existing?.completed.includes(change.path)&&actual!==sha(change.after))throw new FolderEditConflict([change.path]);
+        }
+        const before=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id,textOverrides:oldOverrides});
+        // Read consumed old source dependencies even when retired by the final graph.
+        const stale=mismatches(before.inputHashes,inputs);
+        if(stale.length)throw new FolderEditConflict(stale);
+        const after=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id,textOverrides:nextOverrides,allowMissingPromptOverrides:created});
+        const affected=mismatches(after.inputHashes,postHashes);
+        if(affected.length)throw new FolderEditConflict(affected);
+        if(before.project.id!==transaction.projectId||after.project.id!==transaction.projectId)throw Error("Structural project identity mismatch");
+        validate(before,after,!!existing||allDone);
+        if(allDone&&!existing)return {planId:id,status:"already-applied" as const,writes:0,mediaSubmitted:false as const};
+        let journal={...expectedJournal,completed:existing?.completed??[],createdAt:existing?.createdAt??new Date().toISOString()};
+        if(!existing){recordFolderEditSnapshot(root,before,{kind:"before",operationId:id});writeAtomicFile(dir,path.basename(file),JSON.stringify(journal,null,2)+"\n");}
+        let writes=0;
+        // New sources first; retire the old formal selection before activating
+        // its successor scene. Recovery uses the same saved plan if interrupted.
+        for(const change of changes){
+            const actual=structuralCurrentHash(root,change),afterHash=sha(change.after);
+            if(actual!==afterHash){
+                if(actual!==(change.before===null?null:sha(change.before)))throw new FolderEditConflict([change.path]);
+                if(change.before===null)publishStructuralPrompt(root,change);
+                else replaceFolderSource(root,{path:change.path,beforeSha256:sha(change.before),after:change.after});
+                writes++;
+            }
+            if(!journal.completed.includes(change.path))journal.completed.push(change.path);
+            writeAtomicFile(dir,path.basename(file),JSON.stringify(journal,null,2)+"\n");
+        }
+        const final=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id});
+        const broken=mismatches(final.inputHashes,postHashes);
+        if(broken.length)throw new FolderEditConflict(broken);
+        recordFolderEditSnapshot(root,final,{kind:"after",operationId:id});
+        fs.rmSync(file);fsyncDirectory(dir);
+        return {planId:id,status:"applied" as const,writes,mediaSubmitted:false as const};
     });
 }

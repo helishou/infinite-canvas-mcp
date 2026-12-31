@@ -3176,6 +3176,34 @@ export class BackendDatabase {
         return row;
     }
 
+    /** Background capture is an immutable, original-root local write intent,
+     * independent of runtime task admission and generation. */
+    folderCaptureIntent(taskId:string) {
+        const row=this.db.prepare("SELECT * FROM folder_capture_intents WHERE task_id=?").get(taskId);
+        return row?{taskId:String(row.task_id),root:String(row.root),projectId:String(row.project_id),episodeId:String(row.episode_id),clipId:String(row.clip_id),
+            attemptId:String(row.attempt_id),scope:String(row.scope),inputHash:String(row.input_hash),selectionVersion:row.selection_version?String(row.selection_version):undefined,
+            state:String(row.state) as "pending"|"blocked"|"captured"|"selected"|"selection-skipped"|"terminal",reason:row.reason?String(row.reason):undefined}:null;
+    }
+    reserveFolderCaptureIntent(input:{taskId:string;root:string;projectId:string;episodeId:string;clipId:string;attemptId:string;scope:string;inputHash:string;selectionVersion?:string}) {
+        this.db.prepare(`INSERT INTO folder_capture_intents(task_id,root,project_id,episode_id,clip_id,attempt_id,scope,input_hash,selection_version,state,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,'pending',?) ON CONFLICT(task_id) DO NOTHING`).run(input.taskId,input.root,input.projectId,input.episodeId,input.clipId,input.attemptId,input.scope,input.inputHash,input.selectionVersion??null,new Date().toISOString());
+        const row=this.folderCaptureIntent(input.taskId);
+        if(!row||(["taskId","root","projectId","episodeId","clipId","attemptId","scope","inputHash","selectionVersion"] as const).some(key=>row[key]!==input[key]))throw Error("Folder capture intent already has different identity or selection policy");
+        return row;
+    }
+    listFolderCapturePending(limit:number) {
+        return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
+            JOIN tasks t ON t.id=c.task_id
+            WHERE (c.state='pending' AND t.status IN ('succeeded','failed','cancelled'))
+                OR (c.state='blocked' AND t.status='succeeded')
+            ORDER BY c.updated_at,c.task_id LIMIT ?`).all(limit).map(row=>String(row.id));
+    }
+    settleFolderCaptureIntent(taskId:string,state:"blocked"|"captured"|"selected"|"selection-skipped"|"terminal",reason?:string) {
+        // A retry cannot change a settled selection decision.
+        this.db.prepare(`UPDATE folder_capture_intents SET state=?,reason=?,updated_at=? WHERE task_id=? AND state IN ('pending','blocked')`)
+            .run(state,reason??null,new Date().toISOString(),taskId);
+    }
+
     // ── tasks ─────────────────────────────────────────────────────────────
 
     createTask(idOrKind: string, inputOrKindOrInput?: string | Record<string, unknown>, paramsOrInput?: Record<string, unknown>, paramsOrParams?: Record<string, unknown>): RuntimeTask {

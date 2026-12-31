@@ -1,0 +1,66 @@
+import { folderExecutionHash, folderClipInput, readFolderHistory } from "./folder-execution.js";
+import { folderContinuity } from "./folder-continuity.js";
+import type { FolderProject } from "./folder-project.js";
+
+/** The current folder executor accepts at most 64 exact requests per plan.
+ * Offline grouping is advisory; every group still requires its own reviewed
+ * model/workflow preview before admission. */
+export const folderBatchRequestLimit=64;
+export function folderBatchChunks(clipIds: readonly string[]):string[][] {
+    const chunks:string[][]=[];
+    for(let i=0;i<clipIds.length;i+=folderBatchRequestLimit)
+        chunks.push(clipIds.slice(i,i+folderBatchRequestLimit));
+    return chunks;
+}
+
+type SelectionEvidence="missing-selection"|"missing-execution-receipt"|"selection-evidence-mismatch"|"source-input-changed"|"portable-receipt-current";
+export type FolderDependencyRow={
+    clipId:string;
+    predecessorClipId?:string;
+    predecessorInPlan?:boolean;
+    status:"independent"|"invalid-boundary"|"dependent";
+    mode?:"tail-frame"|"motion-context"|"video-continuation";
+    selectionEvidence?:SelectionEvidence;
+    predecessorTakeId?:string;
+    /** No portable tail/media-context receipt is currently supported by the
+     * Folder execution transport. A selected video is not such a receipt. */
+    executionBlocked:boolean;
+    reason?:string;
+};
+
+function predecessorEvidence(project:FolderProject,episodeId:string,clipId:string):{selectionEvidence:SelectionEvidence;predecessorTakeId?:string}{
+    const ep=project.episodes[episodeId],selection=ep.selections[clipId];
+    if(!selection)return {selectionEvidence:"missing-selection"};
+    try{
+        const history=readFolderHistory(project,episodeId,clipId);
+        const take=selection.takeId?history.takes.find(t=>t.id===selection.takeId):undefined;
+        const attempt=take?.attemptId?history.attempts.find(a=>a.id===take.attemptId):undefined;
+        if(!take||take.source!=="execution"||!attempt)return {selectionEvidence:"missing-execution-receipt"};
+        if(selection.file!==take.file||project.inputHashes[selection.file]!==take.sha256||
+            selection.sha256!==undefined&&selection.sha256!==take.sha256||
+            JSON.stringify(take.actualReferences?.map(r=>r.sha256))!==JSON.stringify(attempt.input.clip.references.map(r=>r.sha256)))
+            return {selectionEvidence:"selection-evidence-mismatch"};
+        if(folderExecutionHash(attempt.input.clip)!==folderExecutionHash(folderClipInput(project,episodeId,clipId)))
+            return {selectionEvidence:"source-input-changed"};
+        return {selectionEvidence:"portable-receipt-current",predecessorTakeId:take.id};
+    }catch{return {selectionEvidence:"selection-evidence-mismatch"};}
+}
+
+export function folderBatchDependencies(project:FolderProject,episodeId:string,clipIds:readonly string[]):FolderDependencyRow[]{
+    const ep=project.episodes[episodeId],report=folderContinuity(project,episodeId),scope=new Set(clipIds);
+    const rows=new Map(report.rows.map(r=>[r.to,r]));
+    const adjacencies=new Set(report.rows.map(r=>JSON.stringify([r.from,r.to])));
+    return clipIds.map(clipId=>{
+        const incoming=rows.get(clipId);
+        const invalid=ep.boundaries?.some(b=>b.to===clipId&&!adjacencies.has(JSON.stringify([b.from,b.to])))||
+            report.orphaned.some(d=>d.targetId===clipId)||incoming?.status==="conflict";
+        if(invalid)return {clipId,status:"invalid-boundary",executionBlocked:true,reason:"FOLDER_CONTINUITY_REVIEW_REQUIRED: Conflicting or non-adjacent continuity edge"};
+        if(incoming?.status!=="continuation"||!incoming.decision)return {clipId,status:"independent",executionBlocked:false};
+        const mode=incoming.decision.tailFrame?"tail-frame":incoming.decision.videoContinuation?"video-continuation":"motion-context";
+        const evidence=predecessorEvidence(project,episodeId,incoming.from);
+        return {clipId,predecessorClipId:incoming.from,predecessorInPlan:scope.has(incoming.from),status:"dependent",mode,
+            ...evidence,executionBlocked:true,
+            reason:"FOLDER_CONTINUITY_REVIEW_REQUIRED: "+incoming.from+" → "+clipId+
+                "; "+evidence.selectionEvidence+"; verified context artifact and fixed workflow transport are required"};
+    });
+}

@@ -215,3 +215,18 @@ test("folder take adoption accepts Clip selection version or explicit legacy who
     await assert.rejects(runCanvasCli([...args,"--basis",hash,"--selection-version",hash]),/exactly one selection basis/);
     assert.equal(requests.length,4);
 });
+
+
+test("folder conditional selection requires the reviewed Clip token and explicit opt-in",async t=>{
+    const {runCanvasCli}=await import("./canvas-cli.js");
+    const requests:any[]=[];const server=http.createServer(async(req,res)=>{let body="";for await(const chunk of req)body+=chunk;requests.push({url:req.url,body:JSON.parse(body||"null")});res.setHeader("content-type","application/json");res.end(JSON.stringify(req.url==="/folder-projects/open"?{sessionId:"fixture"}:{ok:true}));});
+    server.listen(0,"127.0.0.1");await once(server,"listening");
+    const previous=process.env.INFINITE_CANVAS_BACKEND_URL,token=process.env.INFINITE_CANVAS_BACKEND_TOKEN;
+    process.env.INFINITE_CANVAS_BACKEND_URL="http://127.0.0.1:"+(server.address() as any).port;process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    t.after(()=>{server.closeAllConnections();server.close();if(previous===undefined)delete process.env.INFINITE_CANVAS_BACKEND_URL;else process.env.INFINITE_CANVAS_BACKEND_URL=previous;if(token===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;});
+    const hash="a".repeat(64),selectionVersion="b".repeat(64),args=["folder","run",".","--episode","ep","--clip","clip","--model","fixed","--attempt-id","11111111-1111-4111-8111-111111111111","--basis",hash,"--execution-only"];
+    await assert.rejects(runCanvasCli([...args,"--select-if-unchanged"]),/requires both/);assert.equal(requests.length,0);
+    await runCanvasCli([...args,"--select-if-unchanged","--selection-version",selectionVersion]);assert.deepEqual(requests[1].body.selectIfUnchanged,{selectionVersion});
+    await runCanvasCli(args);assert.equal(requests[3].body.selectIfUnchanged,undefined);
+    await runCanvasCli(["folder","batch-preview",".","--episode","ep","--clips","c1,c2","--model","fixed","--select-if-unchanged"]);assert.equal(requests[5].body.selectIfUnchanged,true);
+});

@@ -118,13 +118,37 @@ function unique(ids:string[],file:string) {
     const seen=new Set<string>();
     for(const id of ids){const key=id.toLowerCase();if(seen.has(key))fail("DUPLICATE_ID",file,"Duplicate or differing-case identity: "+id);seen.add(key);}
 }
-export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string}):FolderProject {
+export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>;allowMissingPromptOverrides?:readonly string[];structuralRecoveryId?:string;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string}):FolderProject {
     root=rootPath(root);
+    // A structural edit can temporarily have valid source but inconsistent
+    // selection/continuity. Do not expose that intermediate graph to readers
+    // or generation. Only the exact journal's recovery path may inspect it.
+    const transactions=path.join(root,".canvas","transactions");
+    const parent=fs.lstatSync(path.join(root,".canvas"),{throwIfNoEntry:false});
+    const txStat=parent?.isDirectory()&&!parent.isSymbolicLink()?fs.lstatSync(transactions,{throwIfNoEntry:false}):undefined;
+    if(txStat?.isDirectory()&&!txStat.isSymbolicLink()){
+        for(const name of fs.readdirSync(transactions)){
+            if(!/^journal-[a-f0-9]{64}\.json$/.test(name)||name==="journal-"+options?.structuralRecoveryId+".json")continue;
+            const file=path.join(transactions,name),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+            if(!stat)continue;
+            if(!stat.isFile()||stat.isSymbolicLink())fail("UNSAFE_PATH",".canvas/transactions/"+name,"Unsafe transaction journal");
+            let journal:unknown;
+            try{journal=JSON.parse(fs.readFileSync(file,"utf8"));}catch(err){if((err as NodeJS.ErrnoException).code==="ENOENT")continue;throw err;}
+            if((journal as {kind?:string})?.kind==="structural")fail("STRUCTURAL_RECOVERY_REQUIRED",".canvas/transactions/"+name,"Resume the original structural edit plan before reading the project");
+        }
+    }
     const sourceFiles=map<string>();
     const inputHashes=map<string>(),overrides=new Set(Object.keys(options?.textOverrides??{}));
     const readText=(relative:string)=>{
-        const file=resolveFolderPath(root,relative);
         const overridden=overrides.delete(relative);
+        let file:string;
+        if(overridden&&options?.allowMissingPromptOverrides?.includes(relative)){
+            if(!/^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md$/.test(relative)||!relativeFile.safeParse(relative).success)fail("UNSAFE_PATH",relative,"Only explicitly named new prompt files may be virtual");
+            const parent=resolveEntry(root,relative.slice(0,relative.lastIndexOf("/")),true);
+            file=path.join(parent,relative.slice(relative.lastIndexOf("/")+1));
+            const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+            if(stat&&(!stat.isFile()||stat.isSymbolicLink()))fail("UNSAFE_PATH",relative,"Unexpected virtual prompt destination");
+        }else file=resolveFolderPath(root,relative);
         const bytes=overridden?Buffer.from(options!.textOverrides![relative],"utf8"):fs.readFileSync(file);
         inputHashes[relative]=sha(bytes);
         try{

@@ -192,3 +192,32 @@ canvas edit-history restore-apply DIR --plan PLAN.json --edit-only
 Review the printed plan and save it as PLAN.json before applying. The recovery operation restores **missing** historical prompt files with verified identity and bytes; it does not replace existing newer prose or media. Formal transactions preserve content-addressed authoring history in .canvas/history/edits. Direct external edits are not automatically intercepted, and changes made entirely offline before any checkpoint may be unrecoverable. Do not clear history to resolve an edit conflict.
 
 Use the target Clip's selectionVersion from `canvas folder history` for normal take adoption (`--selection-version`). An older client's whole-file `--basis` remains supported but is more restrictive. Independent target selections do not conflict merely because they share selections.json. A real same-target conflict requires reviewing the new selection; the attempted Take remains archived.
+
+## M10 production lifecycle, structural editing and timing
+
+New admitted folder tasks have durable capture intents in the original local Backend. A successful verified task is copied to the portable archive automatically, including after Backend restart, without resubmission. Explicit `capture` remains available for older attempts or manual recovery. To permit adoption only when both the frozen Clip source and previous selection still match, use the reviewed `selectionVersion` from the single-Clip preview:
+
+```bash
+canvas folder run DIR --episode EP --clip CLIP --model MODEL --attempt-id UUID --basis INPUT_HASH --execution-only --select-if-unchanged --selection-version VERSION
+canvas folder batch-preview DIR --episode EP --clips CLIPS --model MODEL --select-if-unchanged > reviewed.json
+canvas folder batch-run DIR --plan reviewed.json --execution-only
+```
+
+The default archives without changing selections. A changed prompt or selection makes the new video a historical candidate; the current user selection is preserved. Pending captures depend on the original directory and archived task records; unavailable directories or evidence are reported, never retried as generation.
+
+`canvas generate plan DIR --episode EP` reports explicit dependency edges and bounded preview groups (up to 64 independent candidates per group). A verified portable predecessor selection alone is not proof of a usable tail artifact: motion, tail-frame and video continuation dependencies retain their explicit blocked status until verified engine transport exists. No automatic submission of those targets occurs.
+
+The new `canvas structure split-clip-preview DIR --request REQUEST.json` / `canvas structure split-clip-apply DIR --plan PLAN.json --edit-only` operation splits at an interior stable shot boundary. It requires two new stable Clip IDs, two explicitly authored prompts and a cut reason; any opaque or unwrapped legacy source requiring review must be explicitly acknowledged. The original full-length Clip becomes immutable lineage with its old prompt, selection and takes preserved. It cannot masquerade as a new shorter take. An interrupted structural journal blocks ordinary reads and edits until the same plan completes. Other structural operations and the retired-history browser remain future work.
+
+For new authored prompts, optionally place this version marker and JSON in the existing `.md` prompt file (legacy Markdown is unchanged):
+
+```text
+<!-- canvas:structured-prompt:v1 -->
+{"header":"summary: ...","shots":[{"shotId":"SHOT_ID","text":"Authored action and dialogue."}],"footer":"overall_soundscape: ..."}
+```
+
+Stable shot IDs and order must match the formal Clip. The compiler adds only local shot timecodes from millisecond-aligned formal durations and resolves existing explicit semantic reference tags; it never rewrites dialogue, action or appearance. Explicit `<d>` dialogue that appears longer than its shot receives a pacing warning (not ASR proof). Unmarked handwritten prompts are preserved; do not bulk-convert them heuristically.
+
+Ordinary media streaming uses the last validated session's exact media path/digest authorization or an exact per-Clip history receipt and verifies only the requested file. Changing source or media still requires the normal refresh, and production boundaries continue to revalidate actual bytes. Full-project write/initial-open and large-archive capture remain potential performance bottlenecks; no real SSD latency claim is made yet.
+
+`canvas project media-usage DIR` and `canvas project gc-preview DIR` scan existing media and references read-only. Current selections, asset looks, historic takes (including retired Clips), frozen attempt inputs, migration archives and exports stay protected. Identical bytes and physical hardlinks are separately reported. An unknown/unreferenced file is merely a review candidate: `releasableBytes` remains zero until external references and retention decisions can be proven. There is no delete action.

@@ -13,15 +13,16 @@ import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../can
 import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
-import { selectFolderVideo, folderSelectionVersion, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { selectFolderVideo, folderSelectionVersion, folderSelectionCommitted, withFolderLock, pendingFolderJournals, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 
 const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
 export const folderPreviewInput=choice;
-export const folderRunInput=choice.extend({attemptId:z.string().uuid(),expectedHash:sha}).strict();
+const autoSelection=z.object({selectionVersion:sha}).strict();
+export const folderRunInput=choice.extend({attemptId:z.string().uuid(),expectedHash:sha,selectIfUnchanged:autoSelection.optional()}).strict();
 // A batch is a set of individually reviewed, immutable execution requests.
-const batchChoice=z.object({episodeId:identity,clipIds:z.array(identity).min(1).max(64),model:choice.shape.model,size:choice.shape.size}).strict().refine(v=>new Set(v.clipIds).size===v.clipIds.length,"Duplicate Clip in batch");
+const batchChoice=z.object({episodeId:identity,clipIds:z.array(identity).min(1).max(64),model:choice.shape.model,size:choice.shape.size,selectIfUnchanged:z.literal(true).optional()}).strict().refine(v=>new Set(v.clipIds).size===v.clipIds.length,"Duplicate Clip in batch");
 export const folderBatchPreviewInput=batchChoice;
 const batchBody=z.object({version:z.literal(1),projectId:identity,scope:sha,requests:z.array(folderRunInput).min(1).max(64)}).strict();
 export const folderBatchRunInput=batchBody.extend({planId:sha}).strict().superRefine((v,ctx)=>{
@@ -81,7 +82,7 @@ export class FolderExecutionService {
         if(info.driver!=="tela"&&clip.references.length>info.mediaInputs.images.length)throw Error("Workflow cannot accept all ordered reference images");
         if(info.imageInput.counts.length&&!info.imageInput.counts.includes(clip.references.length))throw Error("Workflow does not support this number of references");
         const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash});
-        return {input,inputHash:folderExecutionHash(input)};
+        return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId)};
     }
     async previewBatch(project:FolderProject,request:z.infer<typeof folderBatchPreviewInput>){
         const p=fresh(project),rows=[],requests:z.infer<typeof folderRunInput>[]=[];
@@ -91,7 +92,7 @@ export class FolderExecutionService {
                 const history=this.history(p,target.episodeId,target.clipId);
                 if(history.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id)))throw Error("Original Clip task still requires reconciliation");
                 const preview=await this.preview(p,choice);
-                requests.push({...choice,attemptId:randomUUID(),expectedHash:preview.inputHash});
+                requests.push({...choice,attemptId:randomUUID(),expectedHash:preview.inputHash,...(request.selectIfUnchanged?{selectIfUnchanged:{selectionVersion:preview.selectionVersion}}:{})});
                 rows.push({...target,preview});
             }catch(error){rows.push({...target,error:error instanceof Error?error.message:String(error)});}
         }
@@ -148,7 +149,10 @@ export class FolderExecutionService {
         try{current=folderExecutionHash(folderClipInput(project,episodeId,clipId));}catch{/* source invalid, retain history */}
         const selection=project.episodes[episodeId].selections[clipId];
         return {selectionHash:project.inputHashes["episodes/"+episodeId+"/selections.json"],selectionVersion:folderSelectionVersion(project,episodeId,clipId),
-            attempts:history.attempts.map(a=>({...a,...this.status(project,a,history.takes.some(t=>t.attemptId===a.id))})),
+            attempts:history.attempts.map(a=>{
+                const intent=this.stores.tasks.folderCaptureIntent(a.taskId);
+                return {...a,...this.status(project,a,history.takes.some(t=>t.attemptId===a.id)),...(intent?.scope===this.scopeOf(project)?{capture:{state:intent.state,reason:intent.reason}}:{})};
+            }),
             takes:history.takes.map(t=>{
                 let available=false,verified=false;
                 try{available=this.historyDigest(project,t.file)===t.sha256;}catch{/* missing/corrupt archive */}
@@ -170,7 +174,7 @@ export class FolderExecutionService {
         let existing=history.attempts.find(a=>a.id===request.attemptId);
         const checkExisting=()=>{
             if(!existing)return null;
-            if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash)throw Error("Attempt ID already used by different inputs");
+            if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash||existing.selectIfUnchanged?.selectionVersion!==request.selectIfUnchanged?.selectionVersion)throw Error("Attempt ID already used by different inputs");
             const task=this.ownedTask(p,existing);
             if(!task&&this.admission(p,existing)?.state==="closed")throw Error("Original attempt was closed before admission; review a new attempt");
             if(!task&&this.admission(p,existing)?.state==="admitted")throw Error("Original admitted task is unavailable; reconcile its receipt");
@@ -180,23 +184,10 @@ export class FolderExecutionService {
         if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
         const plan=await this.preview(p,request);
         if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
+        // Resolve and archive external media outside the short authoring lock.
+        // The frozen authoring and actual reference bytes are checked again
+        // before publishing the durable admission journal under that lock.
         p=fresh(p);
-        assertFolderContinuityExecutable(p,request.episodeId,request.clipId);
-        if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
-        if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
-        history=readFolderHistory(p,request.episodeId,request.clipId);
-        existing=history.attempts.find(a=>a.id===request.attemptId);
-        if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
-        for(const a of history.attempts){
-            if(a.id===request.attemptId)continue;
-            const status=this.status(p,a,history.takes.some(t=>t.attemptId===a.id));
-            if((status.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id))||status.pending||["queued","running","awaiting_confirmation"].includes(status.status))throw Error("Original Clip task still requires reconciliation: "+a.taskId);
-        }
-        if(this.stores.tasks.get(taskId))throw Error("Task identity already occupied");
-        const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),...plan};
-        // Keep the old visible result and its original bytes. A generation
-        // attempt never automatically selects or overwrites an old result.
-        preserveFolderSelection(p,request.episodeId,request.clipId);
         const refs=plan.input.clip.references.map(r=>{
             const bytes=fs.readFileSync(resolveFolderPath(p.root,r.file));
             if(digest(bytes)!==r.sha256)throw new FolderEditConflict([r.file]);
@@ -205,12 +196,39 @@ export class FolderExecutionService {
             if(archived.sha256!==r.sha256||!archived.mimeType.startsWith("image/"))throw Error("Reference archive mismatch");
             return {id:"picture-"+r.picture,name:r.name,storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:r.sha256};
         });
-        const target=this.target(request.model).target;
-        // Only attempts which were reserved before writing their immutable
-        // journal can later establish non-admission. A pre-upgrade journal
-        // without a receipt may resume unchanged but cannot be closed by absence.
-        if(!existing||this.admission(p,attempt))this.stores.tasks.reserveFolderAdmission(taskId,scope,attempt.id,attempt.inputHash);
-        appendFolderHistory(p,attempt);
+        const admitted=withFolderLock(p.root,"admission:"+taskId,()=>{
+            if(pendingFolderJournals(p.root).length)throw Error("An unfinished authoring transaction exists; finish it before admission");
+            p=fresh(p);
+            assertFolderContinuityExecutable(p,request.episodeId,request.clipId);
+            if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
+            if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
+            history=readFolderHistory(p,request.episodeId,request.clipId);
+            existing=history.attempts.find(a=>a.id===request.attemptId);
+            if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
+            for(const a of history.attempts){
+                if(a.id===request.attemptId)continue;
+                const status=this.status(p,a,history.takes.some(t=>t.attemptId===a.id));
+                if((status.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id))||status.pending||["queued","running","awaiting_confirmation"].includes(status.status))throw Error("Original Clip task still requires reconciliation: "+a.taskId);
+            }
+            if(this.stores.tasks.get(taskId))throw Error("Task identity already occupied");
+            if(request.selectIfUnchanged&&folderSelectionVersion(p,request.episodeId,request.clipId)!==request.selectIfUnchanged.selectionVersion)throw new FolderEditConflict(["Clip selection changed since preview"]);
+            const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),input:plan.input,inputHash:plan.inputHash,...(request.selectIfUnchanged?{selectIfUnchanged:request.selectIfUnchanged}:{})};
+            const target=this.target(request.model).target;
+            // Only attempts which were reserved before writing their immutable
+            // journal can later establish non-admission. A pre-upgrade journal
+            // without a receipt may resume unchanged but cannot be closed by absence.
+            if(!existing||this.admission(p,attempt))this.stores.tasks.reserveFolderAdmission(taskId,scope,attempt.id,attempt.inputHash);
+            // Intent is durable before the runtime task can become successful.
+            // It records the original authorized root, not a later copied folder.
+            this.stores.tasks.reserveFolderCaptureIntent({taskId,root:p.root,projectId:p.project.id,episodeId:request.episodeId,clipId:request.clipId,attemptId:attempt.id,scope,inputHash:attempt.inputHash,selectionVersion:attempt.selectIfUnchanged?.selectionVersion});
+            appendFolderHistory(p,attempt);
+            return {attempt,target};
+        });
+        if("status" in admitted)return admitted;
+        const {attempt,target}=admitted;
+        // The immutable unresolved attempt now fences a structural split.
+        // Preserve prior media without holding the authoring lock.
+        preserveFolderSelection(p,request.episodeId,request.clipId);
         const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
             seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
             folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
@@ -221,6 +239,7 @@ export class FolderExecutionService {
         const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),a=history.attempts.find(a=>a.id===request.attemptId);
         if(!a||history.takes.some(t=>t.attemptId===a.id)||this.ownedTask(p,a)||!this.admission(p,a))throw Error("Original executor cannot prove non-admission; reconcile the original receipt");
         this.stores.tasks.closeFolderAdmission(a.taskId,a.scope,a.id,a.inputHash);
+        this.stores.tasks.settleFolderCaptureIntent(a.taskId,"terminal","closed_unsubmitted");
         return {attempt:a,...this.status(p,a)};
     }
     async reclaim(project:FolderProject,request:z.infer<typeof folderAttemptInput>){
@@ -258,6 +277,71 @@ export class FolderExecutionService {
         const take:FolderTake={version:1,kind:"take",id:a.id,projectId:p.project.id,episodeId:request.episodeId,clipId:request.clipId,createdAt:task.updatedAt,file,sha256:media.sha256!,source:"execution",attemptId:a.id,taskId:a.taskId,inputHash:a.inputHash,engineTaskId,requestId,actualReferences};
         appendFolderHistory(p,take);return take;
     }
+    /** Capture confirmed archived successes only. Never call generation,
+     * reconciliation, engine startup or submit while settling this journal. */
+    settleCaptureIntents(limit=20){
+        for(const taskId of this.stores.tasks.listFolderCapturePending(limit)){
+            const intent=this.stores.tasks.folderCaptureIntent(taskId),task=this.stores.tasks.get(taskId);
+            if(!intent||!task||!(intent.state==="pending"||intent.state==="blocked"))continue;
+            if(task.status!=="succeeded"){
+                // Failed can still be an uncertain upstream/archived receipt;
+                // explicit reconciliation may later restore success.
+                if(task.status==="failed"||videoSubmissionNeedsReconciliation(task,this.stores.tasks.events(task.id))||archivedVideoReceipt(task)) {
+                    this.stores.tasks.settleFolderCaptureIntent(taskId,"blocked","Original task is not yet verified successful");
+                }else this.stores.tasks.settleFolderCaptureIntent(taskId,"terminal",task.status);
+                continue;
+            }
+            try{
+                // Never follow a path that was redirected after the user
+                // authorized opening the original local project.
+                if(fs.realpathSync(intent.root)!==intent.root)throw Error("Original folder root is redirected");
+                const p=readFolderProject(intent.root,{includeSourceFiles:true});
+                if(p.project.id!==intent.projectId||this.scopeOf(p)!==intent.scope)throw Error("Original folder identity unavailable or changed");
+                const a=readFolderHistory(p,intent.episodeId,intent.clipId).attempts.find(a=>a.id===intent.attemptId);
+                if(!a||a.taskId!==taskId||a.inputHash!==intent.inputHash||a.selectIfUnchanged?.selectionVersion!==intent.selectionVersion||!this.ownedTask(p,a))throw Error("Original folder capture receipt unavailable or changed");
+                const take=this.capture(p,intent);
+                const evidence=this.executionEvidence(a,task);
+                if(take.source!=="execution"||take.taskId!==taskId||take.inputHash!==intent.inputHash||take.engineTaskId!==evidence.engineTaskId||take.requestId!==evidence.requestId||take.sha256!==evidence.media.sha256||folderExecutionHash(take.actualReferences)!==folderExecutionHash(evidence.actualReferences))throw Error("Captured take does not match original archived receipt");
+                if(!intent.selectionVersion){
+                    this.stores.tasks.settleFolderCaptureIntent(taskId,"captured");
+                    continue;
+                }
+                // Validate frozen creative inputs and clip-specific selection
+                // under the SAME cooperative lock used by manual adoption.
+                // A stale result remains in portable history.
+                try{
+                    const selection={file:take.file,sha256:take.sha256,takeId:take.id},basis={selectionVersion:intent.selectionVersion};
+                    if(folderSelectionCommitted(p.root,intent.episodeId,intent.clipId,selection,basis,p.project.id)){
+                        this.stores.tasks.settleFolderCaptureIntent(taskId,"selected");
+                        continue;
+                    }
+                    selectFolderVideo(p.root,intent.episodeId,intent.clipId,selection,basis,p.project.id,
+                        cur=>preserveFolderSelection(cur,intent.episodeId,intent.clipId),cur=>{
+                        let currentHash:string;
+                        try{currentHash=folderExecutionHash(folderClipInput(cur,intent.episodeId,intent.clipId));}
+                        catch{throw new FolderEditConflict(["Clip input unavailable"]);}
+                        if(currentHash!==folderExecutionHash(a.input.clip))throw new FolderEditConflict(["Clip input changed"]);
+                    });
+                    this.stores.tasks.settleFolderCaptureIntent(taskId,"selected");
+                }catch(error){
+                    if(!(error instanceof FolderEditConflict))throw error;
+                    this.stores.tasks.settleFolderCaptureIntent(taskId,"selection-skipped",error.message);
+                }
+            }catch(error){
+                this.stores.tasks.settleFolderCaptureIntent(taskId,"blocked",error instanceof Error?error.message:String(error));
+            }
+        }
+    }
+    startCaptureWorker(intervalMs=3000){
+        const tick=()=>{try{this.settleCaptureIntents();}catch(error){console.error("Folder capture worker:",error);}};
+        // First tick uses persisted receipts, including completed tasks from
+        // the previous Backend. No browser/session is needed.
+        const timer=setInterval(tick,intervalMs);
+        timer.unref();
+        const initial=setTimeout(tick,0);initial.unref();
+        return ()=>{clearTimeout(initial);clearInterval(timer);};
+    }
+
     adopt(project:FolderProject,request:z.infer<typeof folderAdoptInput>){
         const p=fresh(project),history=readFolderHistory(p,request.episodeId,request.clipId),take=history.takes.find(t=>t.id===request.takeId);
         if(!take||hashFolderFile(p.root,take.file)!==take.sha256)throw Error("Take media unavailable or changed");

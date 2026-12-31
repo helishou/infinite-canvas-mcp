@@ -81,6 +81,12 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.equal((await call("/"+id+"/media?file=secret.txt&sha256="+asset.sha256)).status,404);
     assert.equal((await call("/"+id+"/save",{file:"secret.txt",baseline:"not referenced",baselineHash:old.sha256,text:"overwrite"})).status,400);
     put(file,"invalid json");assert.equal((await call("/"+id)).status,422);
+    // A previously admitted media URL still streams with unrelated authoring
+    // source invalid. This proves range requests no longer scan the project.
+    const range=()=>fetch(url+"/"+id+"/media?"+new URLSearchParams({file:asset.file,sha256:asset.sha256,token:"test"}),{headers:{range:"bytes=0-4"}});
+    assert.equal((await range()).status,206);
+    put(asset.file,"other video");assert.equal((await range()).status,404);
+    put(asset.file,"dummy video");
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");
     put(file,saved);const reopened=await call("/open",{directory:root});assert.equal(reopened.status,200);
     assert.deepEqual(reopened.data.episodes.ep.sceneRecords.sc.shots.map((s:any)=>s.visual),["local","external"]);
